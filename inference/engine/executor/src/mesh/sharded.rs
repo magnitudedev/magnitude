@@ -2793,7 +2793,16 @@ impl ControlSlab {
 /// buffers and `WholeStepGraphHold` reservations stay strictly bounded.
 pub const MAX_RETAINED_ROW_CLASSES: usize = 4;
 
+/// Monotonic identifier assigned to every built [`ShardedRowClassGraphs`]
+/// instance so external per-place `Front` slots in [`ShardedChainPassGroup`]
+/// can never alias a stale `NativeGraphPlan` after a `(segments, scored)` class
+/// switch or row-class eviction+rebuild.
+static NEXT_ROW_CLASS_GRAPH_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 struct ShardedRowClassGraphs {
+    /// Unique monotonic build identifier for this graph set instance.
+    instance_id: u64,
     /// Isolated per-row-class allocation ledger so ephemeral row-class blocks
     /// never share device blocks with permanent weights and release 100% of
     /// their backing memory immediately upon LRU eviction.
@@ -3608,6 +3617,7 @@ struct ShardedChainTailCombine {
     combine_hidden_in: Option<NativePort>,
     combine_back_ports: BackPorts,
     combine_output: WorkflowTensor,
+    _constants: Vec<Tensor>,
 }
 
 /// Elastic multi-place prompt-group pass buffers and graphs for one
@@ -3643,7 +3653,17 @@ struct ShardedChainPassGroup {
     chunk_rows: u64,
     places: usize,
     pass_places: usize,
+    /// Exact `(ShardedClassKey, ShardedRowClassGraphs::instance_id)` whose
+    /// per-layer `GroupedStreamed.front.plan` owns `front_slots` and
+    /// `front_outputs`. Prevents reusing stale `NativeGraphSlot`s across
+    /// `(segments, scored)` class transitions or row-class evict+rebuild.
+    front_class_key: ShardedClassKey,
+    front_graph_id: u64,
     charges: Rc<Charges>,
+    /// Isolated allocation ledger for `front_slots` (upload/sync/record
+    /// tables) so rebinding `front_slots` to a new `ShardedRowClassGraphs`
+    /// drops 100% of old front-slot device blocks before allocating new ones.
+    front_charges: Rc<Charges>,
     workspace_arena: seismic::NativeExecutionArena,
     front_output_arenas: Vec<seismic::NativeExecutionArena>,
     pass_output_arena: seismic::NativeExecutionArena,
@@ -3654,6 +3674,10 @@ struct ShardedChainPassGroup {
 }
 
 impl ShardedChainPassGroup {
+    fn front_matches(&self, full_class_key: ShardedClassKey, graph_id: Option<u64>) -> bool {
+        self.front_class_key == full_class_key && graph_id == Some(self.front_graph_id)
+    }
+
     fn arena_bytes(&self) -> u64 {
         let front_bytes: u64 = self
             .front_output_arenas
@@ -3666,6 +3690,34 @@ impl ShardedChainPassGroup {
             .saturating_add(self.pass_output_arena.bytes())
             .saturating_add(self.combine_output_arena.bytes())
     }
+}
+
+fn build_chain_front_slots_for_layer(
+    block_idx: usize,
+    front_plan: &NativeGraphPlan,
+    front_charges: &Charges,
+    workspace_arena: &seismic::NativeExecutionArena,
+    front_output_arenas: &[seismic::NativeExecutionArena],
+) -> Result<(Vec<NativeGraphSlot>, Vec<Option<NativeGraphOutputs>>), String> {
+    let places = front_output_arenas.len();
+    let mut front_slots = Vec::with_capacity(places);
+    let mut front_outputs = Vec::with_capacity(places);
+    for (p_idx, front_arena) in front_output_arenas.iter().enumerate() {
+        let slot = make_shared_slot(
+            front_plan,
+            front_charges,
+            workspace_arena,
+            &format!("block {block_idx} chain front slot {p_idx}"),
+        )?;
+        let out = make_shared_outputs(
+            front_plan,
+            front_arena,
+            &format!("block {block_idx} chain front outputs {p_idx}"),
+        )?;
+        front_slots.push(slot);
+        front_outputs.push(Some(out));
+    }
+    Ok((front_slots, front_outputs))
 }
 
 /// Per-rank state inside [`ShardedMeshExecutor`].
@@ -5433,10 +5485,10 @@ impl ShardedRank {
         }
     }
 
-    fn evict_lru_if_full(&mut self) {
+    fn evict_lru_if_full(&mut self, keep: Option<ShardedClassKey>) {
         let cap = self.max_retained_row_classes.max(1);
         while self.graphs.len() >= cap {
-            if !self.evict_one_idle_row_class(None) {
+            if !self.evict_one_idle_row_class(keep) {
                 break;
             }
         }
@@ -5447,6 +5499,7 @@ impl ShardedRank {
         key: ShardedClassKey,
         submission: SubmissionMode,
         allow_drop_pipelined: bool,
+        keep: Option<ShardedClassKey>,
     ) -> Result<Box<ShardedRowClassGraphs>, String> {
         loop {
             match self.build_graphs(key.rows, key.segments, key.scored, submission) {
@@ -5456,7 +5509,7 @@ impl ShardedRank {
                     // its own isolated `Charges` so eviction immediately frees
                     // 100% of its device blocks) and idle pipelined banks before
                     // failing.
-                    if self.evict_one_idle_row_class(None) {
+                    if self.evict_one_idle_row_class(keep) {
                         continue;
                     }
                     if allow_drop_pipelined && self.pipelined_banks.take().is_some() {
@@ -5472,16 +5525,24 @@ impl ShardedRank {
         &mut self,
         key: ShardedClassKey,
     ) -> Result<&mut ShardedRowClassGraphs, String> {
+        self.ensure_graphs_keeping(key, None)
+    }
+
+    fn ensure_graphs_keeping(
+        &mut self,
+        key: ShardedClassKey,
+        keep: Option<ShardedClassKey>,
+    ) -> Result<&mut ShardedRowClassGraphs, String> {
         self.graph_use_epoch = self.graph_use_epoch.wrapping_add(1);
         let epoch = self.graph_use_epoch;
         if let Some(existing) = self.graphs.get_mut(&key) {
             existing.last_used_epoch = epoch;
             return Ok(self.graphs.get_mut(&key).expect("present"));
         }
-        self.evict_lru_if_full();
+        self.evict_lru_if_full(keep);
         let limits = default_sharded_limits_for_method(key.rows.max(1), self.target_method);
         let submission = self.load_plan.target_prefill_submission(key.rows, limits);
-        let mut built = self.build_graphs_with_eviction(key, submission, true)?;
+        let mut built = self.build_graphs_with_eviction(key, submission, true, keep)?;
         built.last_used_epoch = epoch;
         self.graphs.insert(key, built);
         Ok(self.graphs.get_mut(&key).expect("inserted"))
@@ -6266,6 +6327,7 @@ impl ShardedRank {
         };
 
         let chain_charges = Rc::new(Charges::tally(&self.device));
+        let front_charges = Rc::new(Charges::tally(&self.device));
         let family_constants = FamilyConstants::default();
         let mut const_cache = ConstantTensors::new(&chain_charges);
         let mut retained_consts: Vec<Tensor> = Vec::new();
@@ -6273,6 +6335,7 @@ impl ShardedRank {
             .graphs
             .get(&full_class_key)
             .ok_or("missing full_class_key graphs when building chain pass group")?;
+        let front_graph_id = full_graphs.instance_id;
 
         let num_layers = decoder.blocks.len();
         let mut raw_layers: Vec<Option<Box<RawChainLayer>>> = Vec::with_capacity(num_layers);
@@ -6390,23 +6453,13 @@ impl ShardedRank {
                 Some(ShardedFfnGraph::GroupedStreamed(fg)) => &fg.front.plan,
                 _ => unreachable!("is_grouped verified above"),
             };
-            let mut front_slots = Vec::with_capacity(places);
-            let mut front_outputs = Vec::with_capacity(places);
-            for (p_idx, front_arena) in front_output_arenas.iter().enumerate() {
-                let slot = make_shared_slot(
-                    front_plan,
-                    &chain_charges,
-                    &workspace_arena,
-                    &format!("block {} chain front slot {p_idx}", raw.block_idx),
-                )?;
-                let out = make_shared_outputs(
-                    front_plan,
-                    front_arena,
-                    &format!("block {} chain front outputs {p_idx}", raw.block_idx),
-                )?;
-                front_slots.push(slot);
-                front_outputs.push(Some(out));
-            }
+            let (front_slots, front_outputs) = build_chain_front_slots_for_layer(
+                raw.block_idx,
+                front_plan,
+                &front_charges,
+                &workspace_arena,
+                &front_output_arenas,
+            )?;
             let pass_slot = make_shared_slot(
                 &raw.pass.plan,
                 &chain_charges,
@@ -6460,7 +6513,10 @@ impl ShardedRank {
             chunk_rows,
             places,
             pass_places,
+            front_class_key: full_class_key,
+            front_graph_id,
             charges: chain_charges,
+            front_charges,
             workspace_arena,
             front_output_arenas,
             pass_output_arena,
@@ -6469,6 +6525,123 @@ impl ShardedRank {
             _constants: retained_consts,
             layers,
         }))
+    }
+
+    /// Check read-only whether the currently open [`ShardedChainPassGroup`] can
+    /// rebind its per-place `front_slots` / `front_outputs` in place against
+    /// `self.graphs[full_class_key]` without rebuilding `pass`, `combine`,
+    /// `split`, or execution arenas.
+    fn can_rebind_chain_front_slots(&self, full_class_key: ShardedClassKey) -> bool {
+        let (Some(group), Some(full_graphs)) =
+            (self.chain_pass_group.as_ref(), self.graphs.get(&full_class_key))
+        else {
+            return false;
+        };
+        if group.layers.len() != full_graphs.layers.len()
+            || group.front_output_arenas.len() != group.places
+        {
+            return false;
+        }
+        for (block_idx, chain_layer_opt) in group.layers.iter().enumerate() {
+            let fg_opt = match full_graphs.layers[block_idx].ffn.as_ref() {
+                Some(ShardedFfnGraph::GroupedStreamed(fg)) => Some(fg),
+                _ => None,
+            };
+            match (chain_layer_opt, fg_opt) {
+                (Some(_), Some(fg)) => {
+                    if !fg.front.plan.has_prewritten_ports()
+                        && fg.front.plan.workspace_bytes() > group.workspace_arena.bytes()
+                    {
+                        return false;
+                    }
+                    if group
+                        .front_output_arenas
+                        .iter()
+                        .any(|a| fg.front.plan.output_bytes() > a.bytes())
+                    {
+                        return false;
+                    }
+                }
+                (None, None) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Rebind only `front_slots` and `front_outputs` of an existing warm
+    /// [`ShardedChainPassGroup`] to `self.graphs[full_class_key]` (e.g., when a
+    /// multi-chain prompt transitions from Chain 1 `segments = S1` to Chain 2
+    /// `segments = S2`, or `scored` flips, or `full_class_key` was evicted and
+    /// rebuilt). Drops old `front_slots` / `front_outputs` and their isolated
+    /// `front_charges` BEFORE allocating replacements so zero device blocks
+    /// leak. On any allocation failure, drops the group and resets bank places
+    /// so a half-rebound group can never be observed.
+    fn rebind_chain_front_slots(
+        &mut self,
+        full_class_key: ShardedClassKey,
+    ) -> Result<bool, String> {
+        let cur_graph_id = self.graphs.get(&full_class_key).map(|g| g.instance_id);
+        if self
+            .chain_pass_group
+            .as_ref()
+            .is_some_and(|g| g.front_matches(full_class_key, cur_graph_id))
+        {
+            return Ok(true);
+        }
+        if !self.can_rebind_chain_front_slots(full_class_key) {
+            return Ok(false);
+        }
+        let mut group = self.chain_pass_group.take().expect("checked");
+        // Drop old front slots & outputs first, then replace `front_charges` so
+        // 100% of old front-slot device blocks return before allocating new ones.
+        for layer in group.layers.iter_mut().flatten() {
+            layer.front_slots.clear();
+            layer.front_outputs.clear();
+        }
+        group.front_charges = Rc::new(Charges::tally(&self.device));
+
+        let full_graphs = self
+            .graphs
+            .get(&full_class_key)
+            .expect("checked in can_rebind_chain_front_slots");
+        let front_graph_id = full_graphs.instance_id;
+        let rebuild_res: Result<(), String> = (|| {
+            for (block_idx, layer_opt) in group.layers.iter_mut().enumerate() {
+                let Some(layer) = layer_opt.as_mut() else {
+                    continue;
+                };
+                let front_plan = match full_graphs.layers[block_idx].ffn.as_ref() {
+                    Some(ShardedFfnGraph::GroupedStreamed(fg)) => &fg.front.plan,
+                    _ => unreachable!("verified in can_rebind_chain_front_slots"),
+                };
+                let (front_slots, front_outputs) = build_chain_front_slots_for_layer(
+                    block_idx,
+                    front_plan,
+                    &group.front_charges,
+                    &group.workspace_arena,
+                    &group.front_output_arenas,
+                )?;
+                layer.front_slots = front_slots;
+                layer.front_outputs = front_outputs;
+            }
+            Ok(())
+        })();
+        match rebuild_res {
+            Ok(()) => {
+                group.front_class_key = full_class_key;
+                group.front_graph_id = front_graph_id;
+                self.chain_pass_group = Some(group);
+                Ok(true)
+            }
+            Err(err) => {
+                drop(group);
+                if let Some(bank) = &self.bank {
+                    let _ = bank.hold_places(crate::experts::Places::floor());
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Ensure the active [`ShardedChainPassGroup`] has lazy `tail_combine`
@@ -6500,7 +6673,6 @@ impl ShardedRank {
         let mut const_cache = ConstantTensors::new(&chain_charges);
         let num_layers = group.layers.len();
         let mut built: Vec<Option<Box<BuiltGroupedCombine>>> = Vec::with_capacity(num_layers);
-        let mut tail_consts: Vec<Tensor> = Vec::new();
         for block_idx in 0..num_layers {
             if self
                 .chain_pass_group
@@ -6512,7 +6684,7 @@ impl ShardedRank {
                 built.push(None);
                 continue;
             }
-            let mut item = self.build_grouped_combine_for_capacity(
+            let item = self.build_grouped_combine_for_capacity(
                 &chain_charges,
                 block_idx,
                 tail_rows,
@@ -6521,11 +6693,9 @@ impl ShardedRank {
                 &family_constants,
                 &mut const_cache,
             )?;
-            tail_consts.extend(std::mem::take(&mut item.constants));
             built.push(Some(item));
         }
         let group_mut = self.chain_pass_group.as_mut().expect("checked");
-        group_mut._constants.extend(tail_consts);
         for (block_idx, item) in built.into_iter().enumerate() {
             let Some(item) = item else {
                 continue;
@@ -6535,7 +6705,7 @@ impl ShardedRank {
                 hidden_in,
                 back_ports,
                 output,
-                ..
+                constants,
             } = *item;
             let lp = group_mut.layers[block_idx].as_mut().expect("present");
             let slot = make_shared_slot(
@@ -6561,6 +6731,7 @@ impl ShardedRank {
                 combine_hidden_in: hidden_in,
                 combine_back_ports: back_ports,
                 combine_output: output,
+                _constants: constants,
             });
         }
         Ok(())
@@ -6854,7 +7025,7 @@ impl ShardedRank {
                 banks.invalidate_and_recycle()?;
                 banks.refused_whole_prefill = None;
                 let mut bank_b =
-                    self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false)?;
+                    self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false, None)?;
                 bank_b.whole_step_hold = None;
                 self.pipelined_banks
                     .as_mut()
@@ -6871,11 +7042,11 @@ impl ShardedRank {
         // compile the rank's entire prefill pipeline (sublayers + Copy-Engine
         // collectives + argmax) into 1 `CompiledWholeStep` per rank.
         let mut bank_a =
-            self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false)?;
+            self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false, None)?;
         bank_a.whole_step_hold = None;
         let bank_b = if need_bank_b {
             let mut b =
-                self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false)?;
+                self.build_graphs_with_eviction(key, SubmissionMode::Graphed, false, None)?;
             b.whole_step_hold = None;
             Some(b)
         } else {
@@ -11382,6 +11553,7 @@ impl ShardedRank {
             };
 
         Ok(Box::new(ShardedRowClassGraphs {
+            instance_id: NEXT_ROW_CLASS_GRAPH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             charges: Rc::new(graph_charges),
             workspace_arena,
             output_arenas,
@@ -16474,6 +16646,12 @@ impl ShardedMeshExecutor {
                 rank.router_probe_graph_shape = new_shape.clone();
                 rank.graphs.clear();
                 rank.pipelined_banks = None;
+                if let Some(group) = rank.chain_pass_group.take() {
+                    drop(group);
+                    if let Some(bank) = &rank.bank {
+                        let _ = bank.hold_places(crate::experts::Places::floor());
+                    }
+                }
             }
         }
         self.router_probe = config;
@@ -21752,12 +21930,58 @@ impl ShardedMeshExecutor {
         desired_places: usize,
     ) -> Result<usize, String> {
         let already_warm = self.ranks.iter().all(|r| {
-            r.chain_pass_group
-                .as_ref()
-                .is_some_and(|g| g.chunk_rows == chunk_rows && g.places >= desired_places)
+            let cur_graph_id = r.graphs.get(&full_class_key).map(|g| g.instance_id);
+            r.chain_pass_group.as_ref().is_some_and(|g| {
+                g.chunk_rows == chunk_rows
+                    && g.places >= desired_places
+                    && g.front_matches(full_class_key, cur_graph_id)
+            })
         });
         if already_warm {
             return Ok(desired_places);
+        }
+        // Fast path: when `chunk_rows` and `places >= desired_places` are
+        // already warm on every rank and ONLY the `Front` graph instance
+        // changed (e.g. Chain 1 `segments = S1` -> Chain 2 `segments = S2`,
+        // `scored` flip, or `full_class_key` evicted and rebuilt), rebind only
+        // `front_slots` + `front_outputs` in place without rebuilding `pass`,
+        // `combine`, `split`, or shrinking `places`.
+        let can_rebind_all = self.ranks.iter().all(|r| {
+            r.chain_pass_group
+                .as_ref()
+                .is_some_and(|g| g.chunk_rows == chunk_rows && g.places >= desired_places)
+                && r.can_rebind_chain_front_slots(full_class_key)
+        });
+        if can_rebind_all {
+            let mut all_rebound = true;
+            let mut fatal_rebind_err: Option<String> = None;
+            for rank in self.ranks.iter_mut() {
+                match rank.rebind_chain_front_slots(full_class_key) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_rebound = false;
+                        break;
+                    }
+                    Err(err) => {
+                        if streamed_reclaim_need_for_error(&err).is_some() {
+                            all_rebound = false;
+                            break;
+                        }
+                        fatal_rebind_err = Some(format!(
+                            "rank {} rebind_chain_front_slots: {err}",
+                            rank.rank
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = fatal_rebind_err {
+                self.release_chain_pass_groups();
+                return Err(err);
+            }
+            if all_rebound {
+                return Ok(desired_places);
+            }
         }
         let mut places = desired_places;
         while places >= 2 {
@@ -22219,8 +22443,9 @@ impl ShardedMeshExecutor {
                     key,
                     all_have,
                     |ranks| {
+                        let keep = (key != full_class_key).then_some(full_class_key);
                         for rank in ranks.iter_mut() {
-                            rank.ensure_graphs(key)?;
+                            rank.ensure_graphs_keeping(key, keep)?;
                         }
                         Ok(())
                     },
@@ -22893,6 +23118,8 @@ impl ShardedMeshExecutor {
                                 .chain_pass_group
                                 .as_mut()
                                 .expect("chain pass group");
+                            let chain_front_class_key = chain_group.front_class_key;
+                            let chain_front_graph_id = chain_group.front_graph_id;
                             let chain_layer = chain_group.layers[layer_idx]
                                 .as_mut()
                                 .expect("chain grouped layer");
@@ -22947,6 +23174,14 @@ impl ShardedMeshExecutor {
                                         .map_err(|e| format!("bind chain front crossing: {e}"))?;
                                 }
                                 let (slot_ref, out_slot_ref) = if is_full_place {
+                                    debug_assert_eq!(
+                                        chain_front_class_key, ck,
+                                        "chain front_slots class_key mismatch"
+                                    );
+                                    debug_assert_eq!(
+                                        chain_front_graph_id, g.instance_id,
+                                        "chain front_slots graph instance mismatch"
+                                    );
                                     (
                                         &mut chain_layer.front_slots[place],
                                         &mut chain_layer.front_outputs[place],
@@ -24381,6 +24616,11 @@ impl ShardedMeshExecutor {
                 self.quarantine_row_class(full_class_key);
                 if has_tail_class {
                     self.quarantine_row_class(tail_class_key);
+                }
+                for rank in self.ranks.iter_mut() {
+                    if let Some(group) = rank.chain_pass_group.take() {
+                        std::mem::forget(group);
+                    }
                 }
                 std::mem::forget(conditioning_outputs);
                 std::mem::forget(conditioning_staging);
@@ -32287,7 +32527,7 @@ mod tests {
                     weights: package.as_ref(),
                     observer: &UnreportedTuning,
                     cache: None,
-                    numerical_profile: &numerical_profile,
+                    numerical_profile,
                     settings: TuningSettings::STANDARD,
                 },
                 UnpreparedUnits::ServeDefaults,
@@ -33047,10 +33287,10 @@ mod tests {
             MeshShardPlan::from_definition_with_k_align(&definition, &placement, 32, 32, 32)
                 .expect("MeshShardPlan");
         let ranges = [IndexRange::new(0, 64), IndexRange::new(64, 128)];
-        for r_idx in 0..2 {
+        for (r_idx, range) in ranges.into_iter().enumerate() {
             let exp = shard_plan.ranks[r_idx].expert.as_mut().expect("expert shard");
             exp.intermediate = IndexRange::new(0, inter);
-            exp.owned_experts = Some(ranges[r_idx]);
+            exp.owned_experts = Some(range);
             exp.sharded = true;
             exp.streamed_bank = true;
             exp.owns_shared = r_idx == 0;
@@ -33172,7 +33412,7 @@ mod tests {
                     weights: package.as_ref(),
                     observer: &UnreportedTuning,
                     cache: None,
-                    numerical_profile: &numerical_profile,
+                    numerical_profile,
                     settings: TuningSettings::STANDARD,
                 },
                 UnpreparedUnits::ServeDefaults,
@@ -33449,6 +33689,682 @@ mod tests {
             );
             mesh.release_sequence(seq).expect("release decode tail seq");
         }
+    }
+
+    #[test]
+    fn open_chain_pass_groups_rebinds_front_slots_across_class_key_eviction_and_multi_chain() {
+        let _placement = crate::test_support::process_placement();
+        use crate::domain::fixtures::loaded::fixture_valued;
+        use crate::memory::ledger::{CommittedKind, DeviceLedgers, LoadShape};
+        use crate::memory::ClaimDemand;
+        use crate::mesh::DeviceHostStagedEndpoint;
+        use crate::planning::fixtures::streamed_experts_manifest;
+        use crate::planning::Parking;
+        use crate::{
+            AttestedPrograms, ComponentSelection, DeviceReader, ExecutionPath, ExecutionPlanner,
+            FlightDepth, HostTier, LoadPools, MachineReading, PlannedMethod, ResidencyStore,
+            ResourceDomainId, ResourcePlanner, TuningContext, TuningSettings, UnpreparedUnits,
+            UnreportedTuning,
+        };
+        use magnitude_artifacts::gguf::Encoding;
+        use magnitude_artifacts::Package;
+        use magnitude_cost_model::{ExpertPlacement, IndexRange};
+        use magnitude_state::KvCodec;
+        use seismic::{BackendName, Charges, Grid};
+        use seismic_collectives::{
+            CollectiveError, CollectiveGroup, HostStagedConfig, HostStagedEndpoint,
+            HostStagedParticipantInfo,
+        };
+        use std::rc::Rc;
+
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct VirtualRankEndpoint {
+            info: HostStagedParticipantInfo,
+            inner: DeviceHostStagedEndpoint,
+        }
+        impl VirtualRankEndpoint {
+            fn new(rank: usize, device: seismic::Device) -> Self {
+                let backend = device.info().backend();
+                Self {
+                    info: HostStagedParticipantInfo::for_backend(
+                        backend,
+                        format!("{backend:?}:virtual-rebind-rank-{rank}"),
+                    ),
+                    inner: DeviceHostStagedEndpoint::new(rank, device),
+                }
+            }
+        }
+        impl HostStagedEndpoint for VirtualRankEndpoint {
+            fn info(&self) -> &HostStagedParticipantInfo {
+                &self.info
+            }
+            fn gather_to_host(
+                &mut self,
+                slot: usize,
+                sub: usize,
+                epoch: u32,
+                device_buffer: u64,
+                host_dst: &mut [u8],
+            ) -> Result<(), CollectiveError> {
+                self.inner
+                    .gather_to_host(slot, sub, epoch, device_buffer, host_dst)
+            }
+            fn scatter_from_host(
+                &mut self,
+                slot: usize,
+                sub: usize,
+                epoch: u32,
+                host_src: &[u8],
+                device_buffer: u64,
+            ) -> Result<(), CollectiveError> {
+                self.inner
+                    .scatter_from_host(slot, sub, epoch, host_src, device_buffer)
+            }
+            fn drain_slot(&mut self, slot: usize, epoch: u32) -> Result<(), CollectiveError> {
+                self.inner.drain_slot(slot, epoch)
+            }
+        }
+
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let release = crate::platform::ReleaseRate::of_machine(None);
+        let Some(gpu_backend) = [BackendName::Metal, BackendName::Cuda, BackendName::Vulkan]
+            .into_iter()
+            .find(|&b| {
+                crate::platform::select_device(
+                    &catalog,
+                    ExecutionPath::Native,
+                    crate::platform::DeviceRequest::Backend(b),
+                    &release,
+                )
+                .is_ok()
+            })
+        else {
+            return;
+        };
+
+        let (experts, selected, hidden, inter) = (128u64, 4u64, 64u64, 64u64);
+        let chunk_rows = 24u64;
+        let places = 4u64;
+        let mut definition =
+            test_routed_moe_definition(experts, selected, hidden, inter, Some(true));
+        definition.decoder.context_limit = 768;
+        let vocab = definition.decoder.vocabulary;
+        let (directory, base_def, base_package) = fixture_valued(
+            "streamed-bank-chain-rebind-p2",
+            definition,
+            streamed_experts_manifest,
+            &|name| match name {
+                "blk.0.ffn_norm" => Some(1.0),
+                "output_norm" => Some(8.0),
+                _ => None,
+            },
+        );
+        let _cleanup = CleanupDir(directory.clone());
+        drop(base_package);
+
+        let main_gguf = directory.join("qwen4exp-fixture.gguf");
+        let package = Arc::new(Package::open_without_projector(&main_gguf).expect("reopen GGUF"));
+        let mut def_owned = (*base_def).clone();
+        def_owned.artifact_identity = package.manifest().identity;
+        let definition = Rc::new(def_owned);
+
+        let dev0 =
+            crate::test_support::open_backend(&catalog, gpu_backend).expect("open GPU rank 0");
+        let dev1 =
+            crate::test_support::open_backend(&catalog, gpu_backend).expect("open GPU rank 1");
+        let devices = vec![dev0.clone(), dev1.clone()];
+        let collective = CollectiveGroup::host_staged_cross_backend(
+            HostStagedConfig::new(),
+            vec![
+                Box::new(VirtualRankEndpoint::new(0, dev0)),
+                Box::new(VirtualRankEndpoint::new(1, dev1)),
+            ],
+        )
+        .expect("host_staged_cross_backend P=2");
+        let device_group = DeviceGroup::new(devices.clone(), collective).expect("DeviceGroup::new");
+
+        let mut placement =
+            test_placement_for_definition(&definition, ExpertPlacement::Replicated, false);
+        placement.sublayers.attention.q_head_ranges = vec![
+            IndexRange::new(0, 4),
+            IndexRange::new(4, 8),
+        ];
+        placement.sublayers.attention.kv_head_ranges = vec![
+            IndexRange::new(0, 1),
+            IndexRange::new(1, 2),
+        ];
+        placement.sublayers.attention.kv_replicated = false;
+        placement.sublayers.vocab.ranges = vec![
+            IndexRange::new(0, vocab / 2),
+            IndexRange::new(vocab / 2, vocab),
+        ];
+        let mut shard_plan =
+            MeshShardPlan::from_definition_with_k_align(&definition, &placement, 32, 32, 32)
+                .expect("MeshShardPlan");
+        let ranges = [IndexRange::new(0, 64), IndexRange::new(64, 128)];
+        for (r_idx, range) in ranges.into_iter().enumerate() {
+            let exp = shard_plan.ranks[r_idx].expert.as_mut().expect("expert shard");
+            exp.intermediate = IndexRange::new(0, inter);
+            exp.owned_experts = Some(range);
+            exp.sharded = true;
+            exp.streamed_bank = true;
+            exp.owns_shared = r_idx == 0;
+            exp.shared_intermediate = (r_idx == 0).then(|| IndexRange::new(0, inter));
+        }
+        let target_artifact = package.target();
+        let resolve_encoding =
+            |w: &crate::WeightPlan| -> Result<(Encoding, Option<Grid>), crate::PlanError> {
+                let info = target_artifact
+                    .tensor(&w.descriptor.name)
+                    .map_err(|e| crate::PlanError::ResourcePlanning(e.to_string()))?;
+                Ok((info.encoding, None))
+            };
+        let pkg_manifest = package.manifest();
+        let selected_dev = crate::platform::select_device(
+            &catalog,
+            ExecutionPath::Native,
+            crate::platform::DeviceRequest::Backend(gpu_backend),
+            &release,
+        )
+        .expect("select GPU device");
+        let host_tier = crate::platform::host_tier(devices[0].topology(), devices[0].info())
+            .unwrap_or(HostTier::Unified(Parking::InKernels));
+        let substrate = crate::planning::bank_substrate(
+            gpu_backend,
+            seismic::NativeAllocations::EXACT,
+            Some(host_tier),
+            gpu_backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .expect("bank_substrate");
+
+        let mut staged = Vec::with_capacity(2);
+        for (rank, device) in devices.iter().enumerate() {
+            let sharded_def =
+                shard_model_definition(&definition, &shard_plan, rank).expect("shard def");
+            let base_draft = ExecutionPlanner::prepare(
+                &selected_dev,
+                &pkg_manifest,
+                &definition,
+                ComponentSelection {
+                    head: false,
+                    vision: false,
+                },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                default_sharded_limits_for_method_and_chain(
+                    chunk_rows,
+                    PlannedMethod::Plain,
+                    places as usize,
+                ),
+            )
+            .expect("prepare base draft");
+            let whole = base_draft
+                .load()
+                .clone()
+                .with_whole_expert_bank(&definition, Some(32), places, FlightDepth::PIPELINED, substrate)
+                .expect("whole bank");
+            let floor = whole.expert_bank().expect("bank").floor();
+            let banked_load = whole
+                .with_bank_slots(floor, floor)
+                .expect("shrink bank to floor");
+            let sharded_load = banked_load
+                .sliced_for_rank(&shard_plan, rank, &resolve_encoding)
+                .expect("sliced_for_rank");
+            staged.push((rank, device.clone(), base_draft, sharded_def, sharded_load));
+        }
+
+        let output_role = WeightRole {
+            scope: WeightScope::Target,
+            kind: WeightKind::Output,
+        };
+        let output_plans: Vec<&crate::WeightPlan> = staged
+            .iter()
+            .map(|(_, _, _, _, load)| {
+                load.weights()
+                    .find(|w| w.role == output_role)
+                    .expect("output weight plan")
+            })
+            .collect();
+        let (_, readout_vocabs) =
+            resolve_readout_vocab(&mut shard_plan, &output_plans, |r, start, end| {
+                output_plans[r]
+                    .resident
+                    .can_slice_leading(&output_plans[r].shape, start, end)
+            })
+            .expect("resolve_readout_vocab");
+        let _ = &mut placement;
+
+        let numerical_profile = crate::ResolvedNumericalProfile::standard();
+        let ledgers_scope = crate::memory::ledger::Ledgers::new();
+        let mut rank_inits = Vec::with_capacity(2);
+        for ((rank, device, base_draft, sharded_def, sharded_load), readout_vocab) in
+            staged.into_iter().zip(readout_vocabs)
+        {
+            let state_plan = plan_sharded_state_with_method_and_chain(
+                &sharded_def,
+                &sharded_load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                chunk_rows,
+                1u64 << 30,
+                places as usize,
+            )
+            .expect("plan_sharded_state");
+            let draft = base_draft
+                .with_sharded_load(&sharded_def, sharded_load.clone())
+                .expect("with_sharded_load");
+            let charges = Charges::tally(&device);
+            let prepare_def =
+                definition_for_readout_prepare(&sharded_def, readout_vocab).expect("prepare_def");
+            let attested = AttestedPrograms::prepare_draft(
+                &draft,
+                &charges,
+                TuningContext {
+                    definition: &prepare_def,
+                    weights: package.as_ref(),
+                    observer: &UnreportedTuning,
+                    cache: None,
+                    numerical_profile,
+                    settings: TuningSettings::STANDARD,
+                },
+                UnpreparedUnits::ServeDefaults,
+            )
+            .expect("prepare_draft");
+            let resources = ResourcePlanner::plan_sharded(state_plan.clone()).expect("plan_sharded");
+            let execution_plan = draft.admit(resources).expect("admit");
+            let attested_rc = Rc::new(attested);
+            let reader = DeviceReader::open(
+                Rc::new(MachineReading::new(Rc::new(
+                    seismic::Devices::discover(&[]).expect("discover"),
+                ))),
+                crate::platform::ReleaseRate::of_machine(None),
+                Rc::new(device.clone()),
+            )
+            .expect("DeviceReader");
+            let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
+                &ledgers_scope,
+                &device,
+                std::sync::Arc::new(LoadShape::of(&execution_plan)),
+                rank as u32,
+            ));
+            let _owner = ledgers.changes().own();
+            let pools =
+                LoadPools::open_at(&device, &ledgers, Some(&reading), &execution_plan).expect("pools");
+            let domain_id =
+                ResourceDomainId::new(format!("streamed-rebind-rank-{rank}")).expect("domain_id");
+            let host_tables = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        ClaimDemand::default(),
+                    )
+                })
+                .expect("host_tables");
+            let mut weight_demand = execution_plan.load().weight_demands().expect("demands")[0];
+            let host_tier_bytes = execution_plan.load().host_tier_bytes().expect("host_tier");
+            weight_demand.host = weight_demand
+                .host
+                .checked_add(host_tier_bytes)
+                .expect("host demand");
+            let mut weights = ledgers
+                .changes()
+                .back(|claiming| {
+                    ledgers.claim_at(
+                        &claiming,
+                        &reading,
+                        &device,
+                        CommittedKind::Component,
+                        weight_demand,
+                    )
+                })
+                .expect("claim banked weights");
+            let mut store = ResidencyStore::for_target(
+                Rc::new(device.clone()),
+                Rc::clone(&attested_rc),
+                execution_plan,
+                domain_id,
+                &ledgers,
+                &mut weights,
+                pools,
+            )
+            .expect("ResidencyStore::for_target");
+            let resident = weights
+                .allocate(&device, |bank_charges| {
+                    store.load_target_with_placement(
+                        bank_charges,
+                        &sharded_def,
+                        package.as_ref(),
+                        &host_tables,
+                        Box::new(|_, _| {}),
+                        rank == 0,
+                    )
+                })
+                .expect("load_target_with_placement");
+            rank_inits.push(ShardedRankInit {
+                rank,
+                device,
+                definition: sharded_def,
+                load_plan: sharded_load,
+                resident,
+                attested: attested_rc,
+                state_plan,
+                readout_vocab,
+                vision: None,
+                drafter: None,
+            });
+        }
+
+        let mut mesh = ShardedMeshExecutor::load(device_group, shard_plan, rank_inits, 768)
+            .expect("ShardedMeshExecutor::load");
+        let argmax = |logits: &[f32]| -> u32 {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|(i, a), (j, b)| a.total_cmp(b).then_with(|| j.cmp(i)))
+                .map(|(i, _)| i as u32)
+                .unwrap()
+        };
+
+        // 1. Direct `open_chain_pass_groups` reuse & rebind contract across
+        //    same-key reuse, `segments` change, `scored` flip, and eviction+rebuild.
+        let write_front_seq_port =
+            |rank: &mut ShardedRank, key: ShardedClassKey| -> Result<(), String> {
+                let g = rank.graphs.get(&key).expect("key ensured");
+                let ShardedFfnGraph::GroupedStreamed(grouped) =
+                    g.layers[0].ffn.as_ref().expect("grouped ffn")
+                else {
+                    panic!("expected GroupedStreamed on layer 0");
+                };
+                let si = grouped
+                    .front
+                    .bank_ports
+                    .step_inputs
+                    .as_ref()
+                    .expect("grouped front has step_inputs.sequence");
+                let chain_layer = rank
+                    .chain_pass_group
+                    .as_mut()
+                    .expect("chain_pass_group open")
+                    .layers[0]
+                    .as_mut()
+                    .expect("layer 0 chain pass");
+                let words = magnitude_kernels::step_words_for(1, 0, chunk_rows as u32);
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                chain_layer.front_slots[0]
+                    .write_input(&si.sequence, &bytes)
+                    .map_err(|e| e.to_string())
+            };
+
+        let key_a = ShardedClassKey {
+            rows: chunk_rows,
+            segments: 1,
+            scored: false,
+        };
+        let key_b = ShardedClassKey {
+            rows: chunk_rows,
+            segments: 2,
+            scored: false,
+        };
+        let key_c = ShardedClassKey {
+            rows: chunk_rows,
+            segments: 2,
+            scored: true,
+        };
+        for rank in mesh.ranks.iter_mut() {
+            rank.ensure_graphs(key_a).expect("ensure key_a");
+        }
+        assert_eq!(
+            mesh.open_chain_pass_groups(key_a, chunk_rows, places as usize)
+                .expect("open key_a"),
+            places as usize
+        );
+        let charges_ptrs_a: Vec<*const Charges> = mesh
+            .ranks
+            .iter()
+            .map(|r| Rc::as_ptr(&r.chain_pass_group.as_ref().expect("open").charges))
+            .collect();
+        let front_charges_ptrs_a: Vec<*const Charges> = mesh
+            .ranks
+            .iter()
+            .map(|r| Rc::as_ptr(&r.chain_pass_group.as_ref().expect("open").front_charges))
+            .collect();
+        let graph_ids_a: Vec<u64> = mesh
+            .ranks
+            .iter()
+            .map(|r| r.graphs.get(&key_a).expect("key_a").instance_id)
+            .collect();
+
+        // Same `key_a`, fewer places (`2 <= 4`): MUST reuse warm group & front_slots.
+        assert_eq!(
+            mesh.open_chain_pass_groups(key_a, chunk_rows, 2)
+                .expect("reuse key_a"),
+            2
+        );
+        for (r_idx, rank) in mesh.ranks.iter().enumerate() {
+            let g = rank.chain_pass_group.as_ref().expect("open");
+            assert_eq!(Rc::as_ptr(&g.charges), charges_ptrs_a[r_idx]);
+            assert_eq!(Rc::as_ptr(&g.front_charges), front_charges_ptrs_a[r_idx]);
+            assert_eq!(g.front_class_key, key_a);
+            assert_eq!(g.front_graph_id, graph_ids_a[r_idx]);
+            assert_eq!(g.places, places as usize);
+        }
+        write_front_seq_port(&mut mesh.ranks[0], key_a)
+            .expect("key_a port must bind cleanly to key_a front_slots");
+
+        // Different `segments` (`key_b`: 1 -> 2), fewer places (`2 <= 4`):
+        // MUST NOT reuse `key_a`'s `front_slots`; rebinds in place while keeping
+        // `pass`/`combine` charges and `places = 4` warm.
+        for rank in mesh.ranks.iter_mut() {
+            rank.ensure_graphs_keeping(key_b, Some(key_a))
+                .expect("ensure key_b");
+        }
+        assert_eq!(
+            mesh.open_chain_pass_groups(key_b, chunk_rows, 2)
+                .expect("rebind key_b"),
+            2
+        );
+        let graph_ids_b: Vec<u64> = mesh
+            .ranks
+            .iter()
+            .map(|r| r.graphs.get(&key_b).expect("key_b").instance_id)
+            .collect();
+        for (r_idx, rank) in mesh.ranks.iter().enumerate() {
+            let g = rank.chain_pass_group.as_ref().expect("open");
+            assert_eq!(Rc::as_ptr(&g.charges), charges_ptrs_a[r_idx]);
+            assert_ne!(Rc::as_ptr(&g.front_charges), front_charges_ptrs_a[r_idx]);
+            assert_eq!(g.front_class_key, key_b);
+            assert_eq!(g.front_graph_id, graph_ids_b[r_idx]);
+            assert_ne!(graph_ids_b[r_idx], graph_ids_a[r_idx]);
+            assert_eq!(g.places, places as usize);
+        }
+        write_front_seq_port(&mut mesh.ranks[0], key_b)
+            .expect("key_b port must bind cleanly after segments transition");
+        assert!(
+            write_front_seq_port(&mut mesh.ranks[0], key_a).is_err(),
+            "old key_a port must NOT be owned by key_b front_slots"
+        );
+
+        // Different `scored` (`key_c`: false -> true), fewer places (`2 <= 4`):
+        // MUST rebind `front_slots` to `key_c`.
+        for rank in mesh.ranks.iter_mut() {
+            rank.ensure_graphs_keeping(key_c, Some(key_b))
+                .expect("ensure key_c");
+        }
+        assert_eq!(
+            mesh.open_chain_pass_groups(key_c, chunk_rows, 2)
+                .expect("rebind key_c"),
+            2
+        );
+        let graph_id_c_r0 = mesh.ranks[0].graphs.get(&key_c).expect("key_c").instance_id;
+        assert_eq!(
+            mesh.ranks[0].chain_pass_group.as_ref().expect("open").front_class_key,
+            key_c
+        );
+        assert_eq!(
+            mesh.ranks[0].chain_pass_group.as_ref().expect("open").front_graph_id,
+            graph_id_c_r0
+        );
+        write_front_seq_port(&mut mesh.ranks[0], key_c)
+            .expect("key_c port must bind cleanly after scored transition");
+
+        // Evict & rebuild the SAME `ShardedClassKey` (`key_c`) on rank 0:
+        // `instance_id` advances and `open_chain_pass_groups` MUST rebind `front_slots`.
+        assert!(mesh.evict_rank_graphs(0, chunk_rows));
+        mesh.ranks[0]
+            .ensure_graphs(key_c)
+            .expect("rebuild key_c on rank 0");
+        let rebuilt_id_c_r0 = mesh.ranks[0]
+            .graphs
+            .get(&key_c)
+            .expect("rebuilt key_c")
+            .instance_id;
+        assert_ne!(rebuilt_id_c_r0, graph_id_c_r0);
+        assert_eq!(
+            mesh.open_chain_pass_groups(key_c, chunk_rows, 2)
+                .expect("rebind after same-key eviction+rebuild"),
+            2
+        );
+        assert_eq!(
+            mesh.ranks[0].chain_pass_group.as_ref().expect("open").front_graph_id,
+            rebuilt_id_c_r0
+        );
+        write_front_seq_port(&mut mesh.ranks[0], key_c)
+            .expect("rebuilt key_c port must bind cleanly after eviction+rebuild");
+
+        // 2. End-to-end multi-chain prompts crossing a KV page boundary (`page_rows = 256`)
+        //    over a pinned page so earlier chains run at `segments = 1` and later chains
+        //    transition to `segments = 2` on a warm `places = 4` `chain_pass_group`:
+        //    - `336 = 14 * 24` = Chain 1 (96, seg=1) + Chain 2 (96, seg=1) + Chain 3 (96, seg=2) + Chain 4 (48, seg=2)
+        //    - `356 = 14 * 24 + 20` (grouped tail > VERIFY_ROWS on Chain 4)
+        //    - `341 = 14 * 24 + 5` (short decode tail <= VERIFY_ROWS after Chain 4)
+        let page_rows = mesh
+            .mesh_state
+            .history_page_rows(magnitude_state::HistoryDomainId(0));
+        assert_eq!(page_rows, 256, "expected 256-row KV pages for fragmentation setup");
+        let multi_exact_tokens: Vec<i32> = (0..336)
+            .map(|i| ((i * 5 + 2) % (vocab as usize)) as i32)
+            .collect();
+        let multi_tail_tokens: Vec<i32> = (0..356)
+            .map(|i| ((i * 9 + 4) % (vocab as usize)) as i32)
+            .collect();
+        let multi_decode_tail_tokens: Vec<i32> = (0..341)
+            .map(|i| ((i * 3 + 7) % (vocab as usize)) as i32)
+            .collect();
+
+        let run_chunked_ref = |mesh: &mut ShardedMeshExecutor, toks: &[i32]| -> Vec<f32> {
+            let mut s = mesh.create_sequence().expect("create chunked ref seq");
+            let mut last_logits = Vec::new();
+            for chunk in toks.chunks(chunk_rows as usize) {
+                let (s_next, out) = mesh.step_tokens(s, chunk, true).expect("chunked ref step");
+                s = s_next;
+                last_logits = out.full_logits.expect("chunked ref logits");
+            }
+            mesh.release_sequence(s).expect("release chunked ref seq");
+            last_logits
+        };
+        let ref_336 = run_chunked_ref(&mut mesh, &multi_exact_tokens);
+        let ref_356 = run_chunked_ref(&mut mesh, &multi_tail_tokens);
+        let ref_341 = run_chunked_ref(&mut mesh, &multi_decode_tail_tokens);
+
+        // Fragment KV pool: occupy page 0 (`hole`, 24 tokens) + page 1 (`pin`, 24 tokens),
+        // then release `hole` so page 0 (`0..256`) is free while page 1 (`256..512`) is pinned.
+        // Any prompt > 256 tokens starts contiguously in page 0 (`segments = 1`) and spills
+        // past pinned page 1 into page 2 (`segments = 2`) mid-multi-chain!
+        mesh.release_chain_pass_groups();
+        let hole = mesh.create_sequence().expect("create hole seq");
+        let (hole, _) = mesh
+            .step_tokens(hole, &multi_exact_tokens[..24], false)
+            .expect("populate page-0 hole");
+        let pin = mesh.create_sequence().expect("create pin seq");
+        let (pin, _) = mesh
+            .step_tokens(pin, &multi_exact_tokens[..24], false)
+            .expect("populate page-1 pin");
+        mesh.release_sequence(hole).expect("release hole to fragment KV");
+        mesh.release_chain_pass_groups();
+
+        let steps_before = mesh.streamed_chain_steps();
+        let seq_336 = mesh.create_sequence().expect("create multi-chain 336");
+        let (seq_336, out_336) = mesh
+            .step_tokens(seq_336, &multi_exact_tokens, true)
+            .expect("multi-chain 336 must succeed across segments 1 -> 2 transition");
+        assert_eq!(mesh.streamed_chain_steps(), steps_before + 4);
+        assert!(
+            mesh.ranks[0]
+                .chain_pass_group
+                .as_ref()
+                .expect("chain_pass_group open after 336")
+                .front_class_key
+                .segments
+                >= 2,
+            "fragmented multi-chain 336 must transition later chains to segments >= 2"
+        );
+        let logits_336 = out_336.full_logits.expect("multi-chain 336 logits");
+        let diff_336 = ref_336
+            .iter()
+            .zip(&logits_336)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(out_336.argmax_token, argmax(&ref_336), "336 argmax mismatch");
+        assert!(
+            diff_336 < 1e-3,
+            "multi-chain 336 diverged vs chunked ref (max diff {diff_336:.4e})"
+        );
+        mesh.release_sequence(seq_336).expect("release multi-chain 336");
+
+        // Grouped-tail multi-chain: 356 = 3 * 96 + (2 * 24 + 20 grouped tail)
+        let seq_356 = mesh.create_sequence().expect("create multi-chain 356");
+        let (seq_356, out_356) = mesh
+            .step_tokens(seq_356, &multi_tail_tokens, true)
+            .expect("multi-chain 356 (grouped tail) must succeed across segments 1 -> 2");
+        assert_eq!(mesh.streamed_chain_steps(), steps_before + 8);
+        let logits_356 = out_356.full_logits.expect("multi-chain 356 logits");
+        let diff_356 = ref_356
+            .iter()
+            .zip(&logits_356)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(out_356.argmax_token, argmax(&ref_356), "356 argmax mismatch");
+        assert!(
+            diff_356 < 1e-3,
+            "multi-chain 356 diverged vs chunked ref (max diff {diff_356:.4e})"
+        );
+        mesh.release_sequence(seq_356).expect("release multi-chain 356");
+
+        // Decode-tail multi-chain: 341 = 3 * 96 + 48 + 5 (short decode tail)
+        let seq_341 = mesh.create_sequence().expect("create multi-chain 341");
+        let (seq_341, out_341) = mesh
+            .step_tokens(seq_341, &multi_decode_tail_tokens, true)
+            .expect("multi-chain 341 (decode tail) must succeed across segments 1 -> 2");
+        assert_eq!(mesh.streamed_chain_steps(), steps_before + 12);
+        assert!(
+            mesh.ranks.iter().all(|r| r.chain_pass_group.is_none()),
+            "short decode tail must release elastic chain_pass_group"
+        );
+        let logits_341 = out_341.full_logits.expect("multi-chain 341 logits");
+        let diff_341 = ref_341
+            .iter()
+            .zip(&logits_341)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(out_341.argmax_token, argmax(&ref_341), "341 argmax mismatch");
+        assert!(
+            diff_341 < 1e-3,
+            "multi-chain 341 diverged vs chunked ref (max diff {diff_341:.4e})"
+        );
+        mesh.release_sequence(seq_341).expect("release multi-chain 341");
+        mesh.release_sequence(pin).expect("release pin");
     }
 
     #[test]
