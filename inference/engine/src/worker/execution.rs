@@ -10,8 +10,8 @@ use magnitude_executor::{
     ShardedMeshExecutor, TokenId,
 };
 use magnitude_generation::{
-    FinishReason, FrontGrant, Generation, Method, MethodCheckpoint, MethodEffects, OutputToken,
-    PrefixReuse, RoundStart, StartedRound,
+    FinishReason, FrontGrant, Generation, Method, MethodCheckpoint, MethodChoice, MethodEffects,
+    OutputToken, PrefixReuse, RoundStart, StartedRound,
 };
 use magnitude_scheduler::{
     owner::{AdmissionError, Owner, Ran, Status},
@@ -779,9 +779,24 @@ fn admit_sharded_prefix(
 
     let prompt_boundary = generation.prompt().len().saturating_sub(1);
     if retain {
-        cache_points.retain(|&point| point > resumed_pos && point < prompt_boundary);
-        cache_points.sort_unstable();
-        cache_points.dedup();
+        let mut planned: BTreeSet<usize> = cache_points
+            .into_iter()
+            .filter(|&point| point > resumed_pos && point < prompt_boundary)
+            .collect();
+        let path = PrefixPath::of(generation);
+        let endpoint_only =
+            !seq.supports_unbounded_interior_fork() || path.method() != MethodChoice::Plain;
+        if endpoint_only && prefix_cache.max_entries() > 0 {
+            let stride = magnitude_scheduler::prefix_cache::periodic_checkpoint_stride(1);
+            magnitude_scheduler::prefix_cache::plan_periodic_checkpoints(
+                &mut planned,
+                path,
+                resumed_pos,
+                stride,
+                |point| prefix_cache.holds(path, point),
+            );
+        }
+        cache_points = planned.into_iter().collect();
     } else {
         cache_points.clear();
     }

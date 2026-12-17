@@ -652,6 +652,13 @@ impl MeshSequenceState {
         self.ranks.first().position()
     }
 
+    pub fn supports_unbounded_interior_fork(&self) -> bool {
+        self.ranks
+            .as_slice()
+            .iter()
+            .all(SequenceState::supports_unbounded_interior_fork)
+    }
+
     /// Page-rounded row demands for appending `rows` across all ranks
     /// (elementwise maximum so provisioning satisfies every rank).
     pub fn demands(&self, rows: usize) -> Vec<RowDemand> {

@@ -1759,6 +1759,23 @@ impl StateStore {
         !self.component_specs.is_empty()
     }
 
+    /// Whether checkpoints taken from this store can be forked at arbitrary
+    /// interior positions (`0 < position < checkpoint.position()`) without
+    /// dedicated interior checkpoints: true only for pure causal KV stores
+    /// with no recurrent components and no sliding-window or strided-block
+    /// domains (matching [`StateCheckpoint::can_fork_interior_at`]).
+    pub fn supports_unbounded_interior_fork(&self) -> bool {
+        !self.has_recurrent_components()
+            && self.domains.iter().all(|domain| {
+                matches!(
+                    domain.kind,
+                    HistoryDomainKind::Token
+                        | HistoryDomainKind::Shared { .. }
+                        | HistoryDomainKind::Block { rate: 1 }
+                )
+            })
+    }
+
     /// True iff this store holds zero live sequence/checkpoint/bank claims, zero
     /// reserved or extra slabs, and its exact startup empty allocation.
     pub(crate) fn is_pristine(&self) -> bool {
@@ -2949,6 +2966,9 @@ pub struct SequenceState {
 impl SequenceState {
     pub fn position(&self) -> usize {
         self.snapshot.position()
+    }
+    pub fn supports_unbounded_interior_fork(&self) -> bool {
+        self.snapshot.store.supports_unbounded_interior_fork()
     }
     pub fn belongs_to(&self, store: &Rc<StateStore>) -> bool {
         self.snapshot.belongs_to(store)

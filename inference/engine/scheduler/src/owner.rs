@@ -1568,6 +1568,12 @@ impl ReadingState {
     }
 }
 
+const ACTIVE_MIN_REREAD: Duration = Duration::from_millis(50);
+const ACTIVE_MAX_REREAD: Duration = Duration::from_secs(1);
+const OPPORTUNITY_REREAD: Duration = Duration::from_secs(2);
+const PENDING_RETRY_MIN_REREAD: Duration = Duration::from_millis(25);
+const PENDING_RETRY_MAX_REREAD: Duration = Duration::from_millis(50);
+
 /// Maximum interval between synchronous OS/driver memory readings during
 /// steady-state decode when our own `holdings_generation()` has not moved
 /// (external pressure, completed resizes, owed readings, and holdings changes
@@ -1596,6 +1602,15 @@ pub struct BetweenFlights {
     /// Whether a memory reading is owed and whether the worker is waking from
     /// an idle [`Reread::Settled`] period.
     reading: ReadingState,
+    /// Whether the worker currently holds a live scheduled reread timer
+    /// (`Rereading::Scheduled`): armed when `Owner::run` returns
+    /// `Reread::Stands` or `Reread::After`, cleared when `Owner::run` returns
+    /// `Reread::Settled` (including while a flight is in progress) or when
+    /// `Owner::reread` consumes a fired timer (`Rereading::Fired`). Prevents
+    /// an idle owner from returning `Reread::Unread` into a disarmed worker
+    /// while `admission_waits`, an active/opportunity standing, or a deferred
+    /// owed reading (`MemoryReading::Beside`) still requires a wake (#660).
+    worker_rereading: bool,
     /// The domain's `holdings_generation()` at the last completed memory
     /// reading: lets a pure speculative `Head` flight boundary skip redundant
     /// synchronous OS/driver reads when our own holdings did not change.
@@ -1627,6 +1642,7 @@ impl BetweenFlights {
             admission_waits: false,
             reclaim_pending: false,
             reading: ReadingState::Owed,
+            worker_rereading: false,
             last_read_holdings: None,
             last_read_at: None,
         }
@@ -1934,6 +1950,7 @@ impl<F: ProgramFamily> Owner<F> {
     /// The worker's timed reading of memory is due ([`Reread`]): the next
     /// run reads memory.
     pub fn reread(&mut self) {
+        self.service.memory.worker_rereading = false;
         self.service.memory.reading.owe();
         if std::mem::take(&mut self.service.memory.reclaim_pending) {
             self.service.advance_epoch();
@@ -1994,6 +2011,18 @@ impl<F: ProgramFamily> Owner<F> {
         match service.drive(pipeline, now) {
             Ok((pipeline, ran)) => {
                 if let Pipeline::Idle(_) = &pipeline {
+                    assert!(
+                        ran.unload
+                            || (!service.memory.admission_waits
+                                && !service.memory.reclaim_pending
+                                && !service.memory.reading.is_owed())
+                            || service.memory.worker_rereading,
+                        "invariant violated: an idle owner exited with admission_waits={}, reclaim_pending={}, reading_owed={} without an armed reread timer (reread={:?})",
+                        service.memory.admission_waits,
+                        service.memory.reclaim_pending,
+                        service.memory.reading.is_owed(),
+                        ran.reread,
+                    );
                     service.check_no_unwakeable_wait();
                 }
                 Ok((Owner { service, pipeline }, ran))
@@ -2155,6 +2184,27 @@ impl<F: ProgramFamily> Service<F> {
             if !self.prefix_cache.borrow().holds(path, point) {
                 plan_declared(&mut branches, point, resumed, path.len());
             }
+        }
+        // When retained checkpoints are endpoint-only (hybrid/recurrent or
+        // sliding-window models, or drafter-coupled states where interior
+        // forking is impossible), plan chunk-aligned periodic interior
+        // checkpoints so a follow-up request sharing a long single-message
+        // document prefix with a different trailing question hits the deepest
+        // stride checkpoint instead of cold-prefilling from token 0 (#532).
+        let endpoint_only = !self.domain.supports_unbounded_interior_fork()
+            || path.method() != MethodChoice::Plain;
+        if endpoint_only && self.prefix_cache.borrow().max_entries() > 0 {
+            let stride = crate::prefix_cache::periodic_checkpoint_stride(
+                self.scheduler.limits().prefill_tokens(),
+            );
+            let cache = self.prefix_cache.borrow();
+            crate::prefix_cache::plan_periodic_checkpoints(
+                &mut branches,
+                path,
+                resumed,
+                stride,
+                |point| cache.holds(path, point),
+            );
         }
         let mut deepest = self.prefix_cache.borrow().shared_boundary(path);
         // The deepest shared prefix a live peer is still prefilling toward
@@ -2433,7 +2483,11 @@ impl<F: ProgramFamily> Service<F> {
                         if let Some(trace) = &mut self.pre_submit {
                             trace.drive_exits += 1;
                         }
-                        return Ok((Pipeline::InFlight(round, active), self.ran(true, unload)));
+                        let ran = match self.ran(true, unload) {
+                            Ok(ran) => ran,
+                            Err(error) => return Err((Some(round.members), error)),
+                        };
+                        return Ok((Pipeline::InFlight(round, active), ran));
                     }
                     // Reconciling runs in-memory boundary bookkeeping and
                     // submits the round's next flight; routine OS/driver reads
@@ -2452,7 +2506,10 @@ impl<F: ProgramFamily> Service<F> {
                     // select, and observing again would decide it again.
                     if unload {
                         self.publish_ready().map_err(|error| (None, error))?;
-                        return Ok((Pipeline::Idle(bindings), self.ran(false, true)));
+                        return Ok((
+                            Pipeline::Idle(bindings),
+                            self.ran(false, true).map_err(|error| (None, error))?,
+                        ));
                     }
                     let t_pub = self.pre_submit.is_some().then(Instant::now);
                     self.publish_ready().map_err(|error| (None, error))?;
@@ -2471,18 +2528,36 @@ impl<F: ProgramFamily> Service<F> {
                         }
                         Selected::Retry => Pipeline::Idle(bindings),
                         Selected::Empty => {
-                            if std::mem::take(&mut deferred_boundary) {
+                            let had_admission_wait = self.memory.admission_waits;
+                            let holdings_changed_under_wait = had_admission_wait
+                                && self.memory.last_read_holdings
+                                    != Some(self.domain.byte_holdings_generation());
+                            if std::mem::take(&mut deferred_boundary) || holdings_changed_under_wait {
                                 self.step(Some(&mut bindings), true).map_err(|error| (None, error))?;
                                 unload |= std::mem::take(&mut self.unloaded);
                                 if unload {
                                     self.publish_ready().map_err(|error| (None, error))?;
-                                    return Ok((Pipeline::Idle(bindings), self.ran(false, true)));
+                                    return Ok((
+                                        Pipeline::Idle(bindings),
+                                        self.ran(false, true).map_err(|error| (None, error))?,
+                                    ));
+                                }
+                                // If retiring a finished request or settling yields
+                                // just cleared `admission_waits`, re-enter selection
+                                // immediately so waiting requests launch without
+                                // waiting for a timer tick.
+                                if had_admission_wait
+                                    && !self.memory.admission_waits
+                                    && !self.requests.is_empty()
+                                {
+                                    pipeline = Pipeline::Idle(bindings);
+                                    continue;
                                 }
                             }
                             // Waiting for work is no launch's service.
                             self.domain.host_idle();
                             self.pre_submit = None;
-                            let ran = self.ran(false, unload);
+                            let ran = self.ran(false, unload).map_err(|error| (None, error))?;
                             if ran.reread == Reread::Settled {
                                 self.memory.reading.mark_settled(self.domain.readings_generation());
                             }
@@ -2507,25 +2582,45 @@ impl<F: ProgramFamily> Service<F> {
     }
 
     /// What the run came to. A flight in progress, or an unload, owes no
-    /// timed reading (the flight's boundary reads next); otherwise the
-    /// last step that read memory this run sets it, and a run that read
-    /// none leaves it as it was.
-    fn ran(&mut self, in_flight: bool, unload: bool) -> Ran {
+    /// timed reading (`Reread::Settled`, clearing `worker_rereading`);
+    /// otherwise the last step that read memory this run sets it, and when
+    /// the worker has no live scheduled timer (`!worker_rereading` — e.g.
+    /// right after transitioning `InFlight -> Idle` within the steady-state
+    /// read interval, or after `Event::Reread` hit `MemoryReading::Beside`)
+    /// or `reclaim_pending` / `reading.is_owed()` / `admission_waits` stands,
+    /// `ran` re-derives the standing `Reread` so the worker never parks
+    /// unwakeable on the condvar (#660).
+    fn ran(&mut self, in_flight: bool, unload: bool) -> Result<Ran, RequestError> {
         let reread = std::mem::replace(&mut self.reread, Reread::Unread);
-        let reread = match in_flight || unload {
-            true => Reread::Settled,
-            false if self.memory.reclaim_pending
-                && matches!(reread, Reread::Unread | Reread::Settled) =>
-            {
-                Reread::Stands {
-                    cost: Duration::from_millis(25),
-                    changed: true,
-                    ceiling: Some(Duration::from_millis(50)),
-                }
-            }
-            false => reread,
+        let short_retry = || Reread::Stands {
+            cost: PENDING_RETRY_MIN_REREAD,
+            changed: true,
+            ceiling: Some(PENDING_RETRY_MAX_REREAD),
         };
-        Ran { in_flight, unload, reread }
+        let reread = if in_flight || unload {
+            Reread::Settled
+        } else {
+            let needs_short_retry = self.memory.reclaim_pending || self.memory.reading.is_owed();
+            match reread {
+                Reread::Stands { .. } | Reread::After(_) => reread,
+                Reread::Settled if needs_short_retry => short_retry(),
+                Reread::Settled if self.memory.admission_waits => {
+                    self.standing_reread(ACTIVE_MIN_REREAD, false)?
+                }
+                Reread::Settled => Reread::Settled,
+                Reread::Unread if needs_short_retry => short_retry(),
+                Reread::Unread if !self.memory.worker_rereading => {
+                    self.standing_reread(ACTIVE_MIN_REREAD, false)?
+                }
+                Reread::Unread => Reread::Unread,
+            }
+        };
+        match reread {
+            Reread::Stands { .. } | Reread::After(_) => self.memory.worker_rereading = true,
+            Reread::Settled => self.memory.worker_rereading = false,
+            Reread::Unread => {}
+        }
+        Ok(Ran { in_flight, unload, reread })
     }
 }
 
@@ -2675,14 +2770,29 @@ trait MemoryStep: MemoryHost + Sized {
         let changed = preempted
             || waited != response.admission_waits
             || self.domain().memory_generation() != read.generation;
-        const ACTIVE_MIN_REREAD: std::time::Duration = std::time::Duration::from_millis(50);
-        const ACTIVE_MAX_REREAD: std::time::Duration = std::time::Duration::from_secs(1);
-        const OPPORTUNITY_REREAD: std::time::Duration = std::time::Duration::from_secs(2);
-        let reread = match self.domain().memory_standing().map_err(classify_domain_error)? {
+        let reread = self.standing_reread(read.cost, changed)?;
+        Ok(Observed { unload: false, reread })
+    }
+
+    /// Derive the idle timed-reread schedule from the current memory standing.
+    /// While `admission_waits` holds new work back, the standing is always at
+    /// least `Active` even if preemption or cache shedding just relieved the
+    /// shortage, because only a subsequent reading clears `admission_waits`
+    /// (#660).
+    fn standing_reread(&mut self, cost: Duration, changed: bool) -> Result<Reread, RequestError> {
+        let standing = if self.memory().admission_waits {
+            magnitude_executor::MemoryStanding::Active
+        } else {
+            self.domain().memory_standing().map_err(classify_domain_error)?
+        };
+        Ok(match standing {
             magnitude_executor::MemoryStanding::Active => Reread::Stands {
-                cost: read.cost.max(ACTIVE_MIN_REREAD),
+                cost: cost.max(ACTIVE_MIN_REREAD),
                 changed,
-                ceiling: self.domain().others_interval().map(|interval| interval.clamp(ACTIVE_MIN_REREAD, ACTIVE_MAX_REREAD)),
+                ceiling: self
+                    .domain()
+                    .others_interval()
+                    .map(|interval| interval.clamp(ACTIVE_MIN_REREAD, ACTIVE_MAX_REREAD)),
             },
             magnitude_executor::MemoryStanding::Opportunity => Reread::Stands {
                 cost: OPPORTUNITY_REREAD,
@@ -2690,8 +2800,7 @@ trait MemoryStep: MemoryHost + Sized {
                 ceiling: Some(OPPORTUNITY_REREAD),
             },
             magnitude_executor::MemoryStanding::Settled => Reread::Settled,
-        };
-        Ok(Observed { unload: false, reread })
+        })
     }
 
     /// A resize of `tier`'s storage begun for `cause`, `held` the bytes the
@@ -5147,9 +5256,7 @@ impl<F: ProgramFamily> Service<F> {
     /// no epoch advance can come, so a wait on memory standing then is an
     /// invariant violation, never a silent park.
     fn check_no_unwakeable_wait(&self) {
-        let under_way = self.memory.admission_waits
-            || self.memory.reclaim_pending
-            || self.memory.reading.is_owed()
+        let under_way = self.memory.worker_rereading
             || self.memory.tiers.iter().any(|tier| tier.began.is_some())
             || self.domain.releasing_slots();
         if under_way {
@@ -9214,6 +9321,191 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             owner.snapshot(id2).unwrap().resident_position,
             64,
             "reactive ShrinkPrefill must step 160-row parked chunk down to 64 rows"
+        );
+    }
+
+    /// Regression test for #660: when an in-flight shadow memory reading sets
+    /// `admission_waits = true` (disarming the worker timer because
+    /// `ran(in_flight = true)` returned `Reread::Settled`), and the flight
+    /// completes within `STEADY_MEMORY_READ_INTERVAL` so the boundary skips
+    /// re-reading, an incoming Request 3 parked on `admission_waits` MUST
+    /// re-arm a timed `Reread::Stands` wake instead of returning
+    /// `Reread::Unread` into a disarmed worker (which hung Request 3 forever).
+    #[test]
+    fn issue_660_inflight_admission_wait_rearms_reread_on_idle_transition() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+
+        // Reproduce the exact post-Request-2 state from #660:
+        // - shadow read during `InFlight` saw FloorShort -> `admission_waits = true`,
+        //   `last_read_at = now`, `last_read_holdings = current`.
+        // - `ran(in_flight = true, false)` cleared `worker_rereading = false`.
+        // - Request 2 finished < 250ms later, leaving `reading = Active`.
+        owner.service.memory.admission_waits = true;
+        owner.service.memory.reading = ReadingState::Active;
+        owner.service.memory.worker_rereading = false;
+        owner.service.memory.last_read_at = Some(std::time::Instant::now());
+        owner.service.memory.last_read_holdings =
+            Some(owner.service.domain.byte_holdings_generation());
+
+        // Request 3 arrives < 250ms later.
+        let (req3, _rx3) = owner
+            .admit(
+                fresh(vocabulary),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                0,
+            )
+            .unwrap();
+        let (mut owner, ran) = owner.run(0).expect("owner run succeeds");
+        assert!(
+            !ran.in_flight,
+            "Request 3 waits while admission_waits stands"
+        );
+        assert!(
+            matches!(ran.reread, Reread::Stands { .. }),
+            "idle owner with admission_waits=true and disarmed worker MUST arm Reread::Stands, got {:?}",
+            ran.reread
+        );
+        assert!(owner.service.memory.worker_rereading);
+        assert!(owner.service.requests.contains_key(&req3));
+
+        // When the armed reread timer fires, `observe_memory` clears
+        // `admission_waits` and Request 3 immediately makes progress.
+        owner.reread();
+        assert!(!owner.service.memory.worker_rereading);
+        let (owner, ran2) = owner.run(1).expect("owner run after reread succeeds");
+        assert!(
+            !owner.service.memory.admission_waits,
+            "reread must clear admission_waits once shortage is gone"
+        );
+        assert!(
+            ran2.in_flight || !owner.service.requests.contains_key(&req3),
+            "Request 3 must launch or complete after reread clears admission_waits"
+        );
+    }
+
+    /// Sibling deadlock #2 for #660: even when `domain.memory_standing()` reads
+    /// `Settled`, `standing_reread` / `ran(false, false)` MUST NOT return
+    /// `Reread::Settled` while `admission_waits == true` (only a subsequent
+    /// reading clears `admission_waits`).
+    #[test]
+    fn issue_660_settled_standing_while_admission_waits_still_arms_reread() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        owner.service.memory.admission_waits = true;
+        owner.service.memory.reading = ReadingState::Active;
+        owner.service.memory.worker_rereading = false;
+        owner.service.reread = Reread::Settled;
+
+        let ran = owner.service.ran(false, false).expect("ran succeeds");
+        assert!(
+            matches!(ran.reread, Reread::Stands { .. }),
+            "Reread::Settled must be upgraded to Reread::Stands while admission_waits=true, got {:?}",
+            ran.reread
+        );
+        assert!(owner.service.memory.worker_rereading);
+    }
+
+    /// Sibling deadlock #4 for #660: when `Owner::reread()` consumes a fired
+    /// timer (`worker_rereading = false`, `reading = Owed`) and `observe_memory`
+    /// defers (`Reread::Unread`, e.g. `MemoryReading::Beside`), `ran(false, false)`
+    /// MUST re-arm a short retry (`Reread::Stands`) so `worker.rs` never parks
+    /// permanently in `Rereading::Fired`.
+    #[test]
+    fn issue_660_reread_event_with_deferred_reading_rearms_short_retry() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let mut owner = Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap();
+        owner.service.memory.worker_rereading = true;
+        owner.reread();
+        assert!(!owner.service.memory.worker_rereading);
+        assert!(owner.service.memory.reading.is_owed());
+
+        // Simulate `MemoryReading::Beside` leaving `self.reread = Reread::Unread`.
+        owner.service.reread = Reread::Unread;
+        let ran = owner.service.ran(false, false).expect("ran succeeds");
+        assert!(
+            matches!(ran.reread, Reread::Stands { ceiling: Some(_), .. }),
+            "owed reading left Unread after reread() must arm short retry, got {:?}",
+            ran.reread
+        );
+        assert!(owner.service.memory.worker_rereading);
+    }
+
+    /// Regression test for #532: `Service::plan_branches` plans chunk-aligned
+    /// periodic interior checkpoints ONLY when retained states are endpoint-only
+    /// (e.g. non-Plain drafter methods or recurrent/sliding-window stores), and
+    /// skips them for pure causal `Plain` models that already fork arbitrarily.
+    #[test]
+    fn issue_532_periodic_checkpoints_planned_only_for_endpoint_only_paths() {
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 8192;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let (domain, bindings) = fixtures::fixture_of(
+            definition,
+            fixtures::limits(512, 1, false),
+            None,
+            false,
+            magnitude_executor::platform::DeviceRequest::Automatic,
+        );
+        let svc_limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let mut owner = Owner::with_prefix_cache_capacity(
+            domain,
+            bindings,
+            svc_limits,
+            PrefixCacheCapacity {
+                max_entries: 16,
+                workload_state_bytes: u64::MAX,
+            },
+            Arc::new(NoWakes),
+        )
+        .unwrap();
+        assert!(
+            owner.service.domain.supports_unbounded_interior_fork(),
+            "tiny causal KV fixture supports unbounded interior fork"
+        );
+
+        let prompt_len = 5000usize;
+        let prompt: Vec<TokenId> = (0..prompt_len).map(|i| TokenId((i % vocabulary) as u32)).collect();
+        let layout = InputLayout::new(prompt_len, vec![]).unwrap();
+        let coordinates = magnitude_generation::PromptCoordinates::linear(prompt_len).unwrap();
+
+        let plain_path = PrefixPath::new(
+            None,
+            &prompt,
+            &[],
+            &layout,
+            &coordinates,
+            MethodChoice::Plain,
+        );
+        let plain_plan = owner.service.plan_branches(plain_path, prompt_len - 1, &[], None);
+        assert!(
+            plain_plan.branches.is_empty(),
+            "pure causal Plain prompt must not plan periodic interior checkpoints, got {:?}",
+            plain_plan.branches
+        );
+
+        let dflash_path = PrefixPath::new(
+            None,
+            &prompt,
+            &[],
+            &layout,
+            &coordinates,
+            MethodChoice::DFlash { proposals: 4 },
+        );
+        let dflash_plan = owner.service.plan_branches(dflash_path, prompt_len - 1, &[], None);
+        assert_eq!(
+            dflash_plan.branches,
+            BTreeSet::from([2048, 4096]),
+            "endpoint-only DFlash prompt must plan chunk-aligned periodic interior checkpoints"
         );
     }
 }

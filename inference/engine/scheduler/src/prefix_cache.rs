@@ -36,6 +36,71 @@ pub const MIN_PREFIX_HIT: usize = 64;
 /// recurrent bank; below this the recomputed prefill is cheaper.
 pub const MIN_BRANCH_GAIN: usize = 128;
 
+/// Base token stride between periodic interior prefix checkpoints for long
+/// prompts whose retained states are endpoint-only (hybrid/recurrent models,
+/// sliding-window models, or drafter-coupled states where
+/// [`PrefixState::forkable_at`] cannot fork arbitrary interior positions).
+/// Rounded up to a multiple of the prefill chunk budget so periodic
+/// checkpoints land on natural prefill chunk boundaries without splitting
+/// chunks (#532).
+pub const PERIODIC_PREFIX_CHECKPOINT_STRIDE: usize = 2048;
+
+/// Chunk-aligned periodic interior checkpoint stride
+/// (`>= PERIODIC_PREFIX_CHECKPOINT_STRIDE`, exact multiple of `prefill_chunk.max(1)`).
+pub const fn periodic_checkpoint_stride(prefill_chunk: usize) -> usize {
+    let chunk = if prefill_chunk == 0 { 1 } else { prefill_chunk };
+    let base = if PERIODIC_PREFIX_CHECKPOINT_STRIDE > chunk {
+        PERIODIC_PREFIX_CHECKPOINT_STRIDE
+    } else {
+        chunk
+    };
+    base.next_multiple_of(chunk)
+}
+
+/// Plan periodic interior branch checkpoints along `path` beyond `resumed`
+/// at multiples of `stride`, skipping positions already cached (`holds`),
+/// positions inside indivisible media spans (`!path.exact_boundary`), and
+/// positions within [`MIN_BRANCH_GAIN`] of the prompt end (where
+/// `CachePoint::PromptBoundary` sits) or of any already-planned branch point
+/// (#532).
+pub fn plan_periodic_checkpoints(
+    branches: &mut BTreeSet<usize>,
+    path: PrefixPath,
+    resumed: usize,
+    stride: usize,
+    holds: impl Fn(usize) -> bool,
+) {
+    if stride == 0 {
+        return;
+    }
+    let prompt = path.len();
+    let upper = prompt.saturating_sub(MIN_BRANCH_GAIN);
+    if upper < stride {
+        return;
+    }
+    let mut point = stride;
+    while point <= upper {
+        if point >= MIN_PREFIX_HIT
+            && point > resumed
+            && point >= resumed.saturating_add(MIN_BRANCH_GAIN)
+            && path.exact_boundary(point)
+            && !holds(point)
+        {
+            let below = branches.range(..point).next_back().copied();
+            let above = branches.range(point..).next().copied();
+            let clear_below = below.is_none_or(|b| point >= b.saturating_add(MIN_BRANCH_GAIN));
+            let clear_above = above.is_none_or(|a| a >= point.saturating_add(MIN_BRANCH_GAIN));
+            if clear_below && clear_above {
+                branches.insert(point);
+            }
+        }
+        let Some(next) = point.checked_add(stride) else {
+            break;
+        };
+        point = next;
+    }
+}
+
 /// Break-even token thresholds for prefix cache hits and branch checkpoints,
 /// derived from measured restore/branch overhead and prefill throughput
 /// (`ceil(overhead_s * prefill_tokens_per_s)`).
@@ -273,6 +338,10 @@ impl<'a> PrefixPath<'a> {
 
     pub fn len(&self) -> usize {
         self.prompt.len() + self.generated.len()
+    }
+
+    pub fn method(&self) -> MethodChoice {
+        self.method
     }
 
     fn tokens(&self) -> impl Iterator<Item = &'a TokenId> {
@@ -2698,6 +2767,59 @@ mod tests {
         // 4. Once unprotected (`None`), `evict_one` evicts it cleanly.
         assert!(cache.evict_one(&BTreeSet::from([opening_id])));
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn periodic_checkpoint_stride_aligns_to_prefill_chunk() {
+        assert_eq!(periodic_checkpoint_stride(0), PERIODIC_PREFIX_CHECKPOINT_STRIDE);
+        assert_eq!(periodic_checkpoint_stride(1), PERIODIC_PREFIX_CHECKPOINT_STRIDE);
+        assert_eq!(periodic_checkpoint_stride(512), 2048);
+        assert_eq!(periodic_checkpoint_stride(768), 2304);
+        assert_eq!(periodic_checkpoint_stride(2048), 2048);
+        assert_eq!(periodic_checkpoint_stride(3072), 3072);
+    }
+
+    #[test]
+    fn plan_periodic_checkpoints_places_stride_points_and_respects_boundaries() {
+        // 8192-token prompt with stride 2048 plans {2048, 4096, 6144}.
+        let long = text(8192, "doc");
+        let mut branches = BTreeSet::new();
+        plan_periodic_checkpoints(&mut branches, long.path(), 0, 2048, |_| false);
+        assert_eq!(branches, BTreeSet::from([2048, 4096, 6144]));
+
+        // Prompt ending within MIN_BRANCH_GAIN of 6144 skips 6144.
+        let near_end = text(6144 + MIN_BRANCH_GAIN - 1, "doc");
+        let mut branches = BTreeSet::new();
+        plan_periodic_checkpoints(&mut branches, near_end.path(), 0, 2048, |_| false);
+        assert_eq!(branches, BTreeSet::from([2048, 4096]));
+
+        // Respects `resumed`, already-held checkpoints, and nearby declared branches.
+        let mut branches = BTreeSet::from([4050]);
+        plan_periodic_checkpoints(&mut branches, long.path(), 2048, 2048, |p| p == 6144);
+        // 2048 <= resumed (skipped), 4096 within MIN_BRANCH_GAIN of 4050 (skipped),
+        // 6144 already held (skipped).
+        assert_eq!(branches, BTreeSet::from([4050]));
+
+        // Skips points inside an indivisible media span (`!exact_boundary`).
+        let with_media = Owned {
+            prompt: (0..6000).map(TokenId).collect(),
+            generated: Vec::new(),
+            layout: InputLayout::new(
+                6000,
+                vec![InputSpan {
+                    start: 2000,
+                    end: 2100,
+                    identity: "img".into(),
+                    boundaries: BoundaryRule::Indivisible,
+                    language_history: false,
+                }],
+            )
+            .unwrap(),
+            coordinates: PromptCoordinates::linear(6000).unwrap(),
+        };
+        let mut branches = BTreeSet::new();
+        plan_periodic_checkpoints(&mut branches, with_media.path(), 0, 2048, |_| false);
+        assert_eq!(branches, BTreeSet::from([4096]));
     }
 }
 
