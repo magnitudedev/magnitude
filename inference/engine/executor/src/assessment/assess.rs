@@ -2805,34 +2805,23 @@ pub fn assess_execution_fit_with_priced_bank(
                 let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
                     bank.form.draft.device().properties(),
                 );
-                // `bank.windowed` is ordered by descending `window_slots`, so
-                // floor memory falls monotonically toward the last rung. Probe
-                // the smallest window first: if even it does not fit, no larger
-                // window can fit, avoiding certifying intermediate rungs.
-                let last_idx = bank.windowed.len() - 1;
-                let eval_rung = |idx: usize| -> Result<
-                    Option<
-                        Result<
-                            Box<(
-                                &StructuralCharge,
-                                &crate::ModelLoadPlan,
-                                crate::planning::ExpertBankPlan,
-                                AssessmentMemoryCharge,
-                                crate::AssessmentFit,
-                                bool,
-                            )>,
-                            crate::AssessmentFit,
-                        >,
-                    >,
-                    AssessmentError,
-                > {
-                    let Some((rung, structure)) = bank.windowed[idx].structure(
+                // `bank.windowed` is ordered by descending `window_slots`
+                // (`widest / 2` down to `round_records`). Floor memory is
+                // non-monotonic (U-shaped) on backends with non-zero graph
+                // cost: lent scratch shrinks as `O(window_slots)` while
+                // per-window recorded fill/pass graphs grow as
+                // `O(widest / window_slots)`. Walk descending like
+                // `ExecutionPlanDraft::settle_with_ladder`: the first fitting
+                // rung is the largest fitting `window_slots`, and when no rung
+                // fits the minimum deficit across the ladder is reported.
+                for windowed in &bank.windowed {
+                    let Some((rung, structure)) = windowed.structure(
                         &bank.form.draft,
                         bank.experts,
                         &prepared.definition,
                         &bank.form.structure,
                     )? else {
-                        return Ok(None);
+                        continue;
                     };
                     let rung_bounds = structure.context_bounds(
                         prepared.definition(),
@@ -2864,21 +2853,16 @@ pub fn assess_execution_fit_with_priced_bank(
                                 &sized,
                                 &charge,
                             )?;
-                            Ok(Some(Ok(Box::new((structure, rung.draft.load(), sized, charge, fit, short_resident)))))
+                            return fits_with_bank(
+                                structure,
+                                rung.draft.load(),
+                                Some(sized),
+                                &charge,
+                                fit,
+                                short_resident,
+                            );
                         }
-                        Err(shortfall) => Ok(Some(Err(shortfall))),
-                    }
-                };
-                let mut smallest_fit = None;
-                let mut smallest_idx = None;
-                for idx in (0..=last_idx).rev() {
-                    match eval_rung(idx)? {
-                        Some(Ok(found)) => {
-                            smallest_fit = Some(found);
-                            smallest_idx = Some(idx);
-                            break;
-                        }
-                        Some(Err(shortfall)) => {
+                        Err(shortfall) => {
                             if let (
                                 AssessmentFitVerdict::DoesNotFit { deficit_bytes: cand, .. },
                                 AssessmentFitVerdict::DoesNotFit { deficit_bytes: cur, .. },
@@ -2888,27 +2872,8 @@ pub fn assess_execution_fit_with_priced_bank(
                                     least_fit = shortfall;
                                 }
                             }
-                            break;
-                        }
-                        None => continue,
-                    }
-                }
-                if let (Some(mut best), Some(mut hi)) = (smallest_fit, smallest_idx) {
-                    let mut lo = 0usize;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        match eval_rung(mid)? {
-                            Some(Ok(found)) => {
-                                best = found;
-                                hi = mid;
-                            }
-                            Some(Err(_)) | None => {
-                                lo = mid + 1;
-                            }
                         }
                     }
-                    let (structure, load, sized, charge, fit, short_resident) = *best;
-                    return fits_with_bank(structure, load, Some(sized), &charge, fit, short_resident);
                 }
             }
             least_fit
@@ -4536,5 +4501,208 @@ pub(crate) mod tests {
                 "ContextBounds must resolve ctx={short_ctx} cleanly instead of stamping 1M single-allocation bound, got {verdict:?}"
             );
         }
+    }
+
+    /// Issue #658 regression test: on a Linux CUDA discrete GPU (RTX 3060 12 GB
+    /// class with 64 GB host RAM and `GraphCost::Pooled`) running a wide-expert
+    /// 40-layer DeepSeek-V4.1-Flash-shaped streamed MoE (`experts = 384`,
+    /// `selected = 6`, `window_ladder = [384, 192, 96, 48, 24, 12, 6, 3]`),
+    /// floor VRAM is U-shaped (non-monotonic) across `window_slots`:
+    /// - The widest window (`W = 384`, `windows = 1`) overflows VRAM due to
+    ///   `lent_records` (`O(W)`).
+    /// - The narrowest window (`W = 3`, `windows = 128`) ALSO overflows VRAM
+    ///   due to per-window recorded fill/pass CUDA graphs (`O(E / W)`).
+    /// - Intermediate windows (`W = 96 / 48 / 24`) fit with multi-GiB headroom.
+    ///
+    /// Before the fix, `assess_execution_fit_with_priced_bank` probed only the
+    /// narrowest window first and aborted on its shortfall, falsely refusing
+    /// the model with a context-invariant VRAM deficit at 32K / 24K / 8K even
+    /// though 64 GB host RAM and intermediate VRAM windows fit cleanly.
+    #[test]
+    fn issue_658_windowed_bank_u_curve_fits_intermediate_window_when_endpoints_short() {
+        use crate::planning::fixtures::RoutedShape;
+        use crate::platform::GraphPricing;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        const GRAPHS: seismic::GraphCost = seismic::GraphCost::Pooled {
+            graph: 92_663,
+            launch: 8_102,
+            granule: 2 << 20,
+        };
+        let make_cuda = |vram_bytes: u64| {
+            let topology = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(
+                seismic::BackendName::Cuda,
+                vram_bytes,
+            ));
+            let info = topology
+                .executors()
+                .iter()
+                .find(|executor| executor.backend() == seismic::BackendName::Cuda)
+                .unwrap()
+                .clone();
+            let status = Status {
+                sample: seismic::Sample {
+                    taken: std::time::SystemTime::now(),
+                    host: crate::memory::ledger::tests::host_sample(u64::MAX, 64 * GIB),
+                    volumes: Vec::new(),
+                    executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                    grants: Vec::new(),
+                    memory_limits: seismic::MemoryLimits::default(),
+                },
+                runtime: Default::default(),
+            };
+            let release = ReleaseRate::of_machine(None);
+            let device = crate::platform::selected(
+                &topology,
+                &status,
+                &release,
+                info,
+                GraphPricing::Measured(GRAPHS),
+            );
+            (topology, status, device)
+        };
+
+        // DeepSeek-V4.1-Flash-shaped streamed MoE: 40 routed layers, 384
+        // experts, top-6 routing (`round_records = 3`, `windows = 128` at
+        // `W = 3`), producing a pronounced U-curve between `W = 384` (lent
+        // scratch) and `W = 3` (per-window recorded CUDA graphs).
+        let shape = RoutedShape {
+            layers: 40,
+            experts: 384,
+            selected: 6,
+            hidden: 4096,
+            intermediate: 1536,
+        };
+        // First prepare on a generous 24 GiB grant to measure the exact floor
+        // device demand at every rung of the `window_ladder`.
+        let (probe_topo, probe_status, probe_device) = make_cuda(22 * GIB);
+        let probe_prepared = prepare_routed_moe(&probe_device, shape, 32_768);
+        let bank_form = probe_prepared
+            .forms
+            .bank()
+            .expect("wide routed MoE must have a banked form");
+        assert!(
+            bank_form.windowed.len() >= 4,
+            "expected multi-rung window ladder, got {} rungs",
+            bank_form.windowed.len()
+        );
+        let probe_executor = probe_topo
+            .resolve(bank_form.form.draft.device().selector())
+            .unwrap();
+        let probe_budget =
+            crate::planning::MemoryBudget::stable(&probe_topo, probe_executor, &probe_status)
+                .unwrap();
+        let state_32k = bank_form.form.structure.state_bytes_at_context(32_768).unwrap();
+        let places_32k =
+            crate::planning::prompt_places_at(bank_form.form.draft.policy().limits(), 32_768)
+                .max(1);
+        let floor_dev = |draft: &ExecutionPlanDraft, structure: &StructuralCharge| -> (u64, u64) {
+            let bp = draft.load().expert_bank().unwrap();
+            let bounds = structure
+                .context_bounds(probe_prepared.definition(), draft, 32_768)
+                .unwrap();
+            let charge = structure
+                .charge_at_slots_places_and_paths(
+                    &bounds,
+                    state_32k,
+                    bp,
+                    bp.floor(),
+                    places_32k,
+                    bp.paths,
+                    probe_device.graph_cost,
+                    &probe_budget,
+                )
+                .unwrap();
+            let dev = charge
+                .store_demands(&probe_topo, probe_executor)
+                .unwrap()
+                .allocation_bytes();
+            (bp.window_slots(), dev)
+        };
+        let (w_widest, widest_floor) = floor_dev(&bank_form.form.draft, &bank_form.form.structure);
+        let mut rung_floors = vec![(w_widest, widest_floor)];
+        for win in &bank_form.windowed {
+            let (rung, structure) = win
+                .structure(
+                    &bank_form.form.draft,
+                    bank_form.experts,
+                    probe_prepared.definition(),
+                    &bank_form.form.structure,
+                )
+                .unwrap()
+                .expect("windowed rung materializes");
+            rung_floors.push(floor_dev(&rung.draft, structure));
+        }
+        let (w_smallest, smallest_floor) = *rung_floors.last().unwrap();
+        let (w_min, min_floor) = *rung_floors.iter().min_by_key(|&&(_, dev)| dev).unwrap();
+        let endpoints_min = widest_floor.min(smallest_floor);
+        assert!(
+            w_min < w_widest && w_min > w_smallest,
+            "U-curve minimum must lie strictly between endpoints W={w_widest} and W={w_smallest}, got floors={rung_floors:?}"
+        );
+        assert!(
+            min_floor + 512 * MIB < endpoints_min,
+            "intermediate window W={w_min} ({min_floor} B) must beat both endpoints W={w_widest} ({widest_floor} B) and W={w_smallest} ({smallest_floor} B) by >512 MiB; floors={rung_floors:?}"
+        );
+
+        // 1. Place VRAM budget strictly between the U-curve minimum and BOTH
+        //    endpoints (`min_floor < vram_fit < min(widest_floor, smallest_floor)`).
+        //    Every context rung (32K, 24K, 8K) must fit at the LARGEST fitting
+        //    intermediate `window_slots` (never falsely refusing on `W = 3`).
+        let vram_fit = min_floor + (endpoints_min - min_floor) / 2;
+        let expected_largest_w = rung_floors
+            .iter()
+            .find_map(|&(w, dev)| (dev <= vram_fit).then_some(w))
+            .expect("at least one intermediate window fits vram_fit");
+        assert!(expected_largest_w < w_widest && expected_largest_w > w_smallest);
+        let (fit_topo, fit_status, fit_device) = make_cuda(vram_fit);
+        let fit_prepared = prepare_routed_moe(&fit_device, shape, 32_768);
+        for ctx in [32_768u64, 24_576, 8_192] {
+            let verdict = assess_execution_fit_at_context(
+                ctx,
+                &fit_prepared,
+                fit_device.graph_cost,
+                &fit_topo,
+                &fit_status,
+                None,
+            )
+            .unwrap();
+            let ExecutionAssessment::Fits(fit) = verdict else {
+                panic!(
+                    "U-curve intermediate window W={expected_largest_w} must fit vram={vram_fit} at ctx={ctx}, got {verdict:?}"
+                );
+            };
+            let fitted_w = fit.bank.as_ref().expect("streamed bank").window_slots();
+            assert_eq!(
+                fitted_w, expected_largest_w,
+                "ctx={ctx}: assessment must pick the largest fitting window_slots (matching settle_with_ladder)"
+            );
+        }
+
+        // 2. When VRAM sits strictly below the U-curve minimum so NO window
+        //    fits, assessment must report the true minimum deficit across the
+        //    ladder (strictly smaller than both W=384 and W=3 shortfalls).
+        let vram_short = min_floor.saturating_sub(256 * MIB);
+        let (short_topo, short_status, short_device) = make_cuda(vram_short);
+        let short_prepared = prepare_routed_moe(&short_device, shape, 32_768);
+        let verdict_short = assess_execution_fit_at_context(
+            32_768,
+            &short_prepared,
+            short_device.graph_cost,
+            &short_topo,
+            &short_status,
+            None,
+        )
+        .unwrap();
+        let ExecutionAssessment::DoesNotFit(shortfall) = verdict_short else {
+            panic!("vram={vram_short} below min_floor={min_floor} must report DoesNotFit");
+        };
+        let worst_endpoint_deficit = endpoints_min.saturating_sub(vram_short);
+        assert!(
+            shortfall.deficit_bytes.get() < worst_endpoint_deficit,
+            "DoesNotFit deficit ({}) must reflect U-curve minimum (~{}), strictly below both endpoint deficits (>= {worst_endpoint_deficit})",
+            shortfall.deficit_bytes.get(),
+            min_floor.saturating_sub(vram_short),
+        );
     }
 }
