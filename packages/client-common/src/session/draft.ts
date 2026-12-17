@@ -1,8 +1,6 @@
 import { Atom } from "@effect-atom/atom-react"
 import { Effect, Option, Schema } from "effect"
 import {
-  type Attachment,
-  type AttachmentId,
   generateMessageId,
   MAX_FILE_UPLOAD_BYTES,
   MAX_IMAGE_FILE_UPLOAD_BYTES,
@@ -15,6 +13,8 @@ import {
   type SendMessagePayload,
   type ServingModelId,
   type SessionId,
+  type StoredFile,
+  type UserPart,
   type WithdrawnMessage,
 } from "@magnitudedev/sdk"
 
@@ -53,7 +53,7 @@ export interface SessionDraft {
   readonly text: string
   readonly settings: Partial<SessionRequestSettings>
   readonly uploads: ReadonlyArray<PendingUpload>
-  readonly saved: ReadonlyArray<Attachment>
+  readonly saved: ReadonlyArray<StoredFile>
   readonly mentions: ReadonlyArray<RawMentionOccurrence>
 }
 
@@ -74,19 +74,6 @@ export const selectedSession = Atom.keepAlive(Atom.make<SessionId | null>(null))
 /** Each conversation's composer draft, kept while the user moves between conversations. */
 export const sessionDraft = Atom.family((id: SessionId | null) => Atom.keepAlive(Atom.make<SessionDraft>(emptyDraft)))
 
-const savedId = (attachment: Attachment): Option.Option<AttachmentId> => {
-  switch (attachment._tag) {
-    case "image":
-    case "mentioned_image":
-      return Option.some(attachment.image.id)
-    case "text_file":
-    case "file":
-      return Option.some(attachment.id)
-    default:
-      return Option.none()
-  }
-}
-
 /** The message this draft sends, with a new ID. */
 export const sessionSend = (
   sessionId: SessionId,
@@ -98,7 +85,7 @@ export const sessionSend = (
     messageId,
     text: draft.text,
     uploads: draft.uploads.map((pending) => pending.upload),
-    savedAttachments: draft.saved.flatMap((attachment) => Option.toArray(savedId(attachment))),
+    savedBlobs: draft.saved.map((file) => file.id),
     mentions: draft.mentions,
     model: request.model,
     reasoningEffort: request.reasoningEffort,
@@ -111,11 +98,107 @@ export const hasPendingImageUpload = (uploads: ReadonlyArray<PendingUpload>): bo
 
 /** Whether a draft has anything to send. */
 export const draftSendable = (draft: SessionDraft) =>
-  draft.text.trim().length > 0 || draft.uploads.length > 0 || draft.saved.length > 0
+  draft.text.trim().length > 0 || draft.uploads.length > 0 || draft.saved.length > 0 || draft.mentions.length > 0
 
-/** Messages returned to the composer: their text joins the draft's, their attachments its saved ones. */
-export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<WithdrawnMessage>): SessionDraft => ({
-  ...draft,
-  text: [...returned.map((message) => message.text), ...(draft.text.length > 0 ? [draft.text] : [])].join("\n\n"),
-  saved: [...returned.flatMap((message) => message.attachments.filter((attachment) => Option.isSome(savedId(attachment)))), ...draft.saved],
-})
+const formatMentionToken = (part: Extract<UserPart, { _tag: "file_mention" | "directory_mention" | "skill" }>): string => {
+  switch (part._tag) {
+    case "file_mention":
+      return Option.match(part.range, {
+        onNone: () => `@${part.path}`,
+        onSome: (range) => `@${part.path}:${range.start}-${range.end}`,
+      })
+    case "directory_mention":
+      return `@${part.path}`
+    case "skill":
+      return `$${part.name}`
+  }
+}
+
+/** Losslessly reconstructs composer text, inline mentions, and saved blobs from withdrawn `UserPart[]` messages. */
+export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<WithdrawnMessage>): SessionDraft => {
+  let text = ""
+  const mentions: RawMentionOccurrence[] = []
+  const saved: StoredFile[] = []
+  let seq = 0
+
+  returned.forEach((message, messageIndex) => {
+    if (messageIndex > 0 && text.length > 0) text += "\n\n"
+    for (const part of message.parts) {
+      switch (part._tag) {
+        case "text":
+          text += part.text
+          break
+        case "file":
+          saved.push(part.file)
+          break
+        case "file_mention": {
+          const token = formatMentionToken(part)
+          const start = text.length
+          text += token
+          const end = text.length
+          mentions.push({
+            occurrenceId: `restored:${seq++}`,
+            attachment: Option.match(part.range, {
+              onNone: () => ({ type: "mention_file" as const, path: part.path }),
+              onSome: (range) => ({ type: "mention_file_range" as const, path: part.path, startLine: range.start, endLine: range.end }),
+            }),
+            placement: { _tag: "inline", start, end },
+          })
+          break
+        }
+        case "directory_mention": {
+          const token = formatMentionToken(part)
+          const start = text.length
+          text += token
+          const end = text.length
+          mentions.push({
+            occurrenceId: `restored:${seq++}`,
+            attachment: { type: "mention_directory", path: part.path },
+            placement: { _tag: "inline", start, end },
+          })
+          break
+        }
+        case "skill": {
+          const token = formatMentionToken(part)
+          const start = text.length
+          text += token
+          const end = text.length
+          mentions.push({
+            occurrenceId: `restored:${seq++}`,
+            attachment: { type: "mention_skill", path: part.path, name: part.name },
+            placement: { _tag: "inline", start, end },
+          })
+          break
+        }
+      }
+    }
+  })
+
+  if (draft.text.length > 0) {
+    const offset = text.length > 0 ? text.length + 2 : 0
+    text = text.length > 0 ? `${text}\n\n${draft.text}` : draft.text
+    for (const existing of draft.mentions) {
+      mentions.push(
+        existing.placement._tag === "inline"
+          ? {
+              ...existing,
+              placement: {
+                _tag: "inline",
+                start: existing.placement.start + offset,
+                end: existing.placement.end + offset,
+              },
+            }
+          : existing,
+      )
+    }
+  } else {
+    mentions.push(...draft.mentions)
+  }
+
+  return {
+    ...draft,
+    text,
+    saved: [...saved, ...draft.saved],
+    mentions,
+  }
+}

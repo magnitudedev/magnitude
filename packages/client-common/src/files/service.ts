@@ -24,14 +24,30 @@ export interface ReadInput extends FileInput {
   readonly limit: Option.Option<number>
 }
 
-const memoized = <Input, A extends object>(key: (input: Input) => string, make: (input: Input) => A) => {
+const MAX_MEMOIZED_ENTRIES = 256
+
+/** Bounded LRU memoization so long-running sessions never leak atoms indefinitely. */
+const memoized = <Input, A extends object>(
+  key: (input: Input) => string,
+  make: (input: Input) => A,
+  maxEntries = MAX_MEMOIZED_ENTRIES,
+) => {
   const entries = new Map<string, A>()
   return (input: Input): A => {
     const id = key(input)
     const existing = entries.get(id)
-    if (existing !== undefined) return existing
+    if (existing !== undefined) {
+      // Refresh recency
+      entries.delete(id)
+      entries.set(id, existing)
+      return existing
+    }
     const created = make(input)
     entries.set(id, created)
+    if (entries.size > maxEntries) {
+      const oldest = entries.keys().next().value
+      if (oldest !== undefined) entries.delete(oldest)
+    }
     return created
   }
 }
@@ -42,27 +58,37 @@ const makeFiles = Effect.gen(function* () {
   const runtime = yield* Effect.runtime<Registry.AtomRegistry>()
   const runFork = Runtime.runFork(runtime)
 
-  /** Every read and resolution of host files rereads when any watched file changes. */
-  const invalidateFiles = queryClient.invalidate(FilesBoundary.ReadFile.match()).pipe(
-    Effect.zipRight(queryClient.invalidate(FilesBoundary.ResolvePath.match())),
-  )
+  const matchesFile = (key: unknown, input: FileInput): boolean =>
+    typeof key === "object"
+    && key !== null
+    && "cwd" in key
+    && "path" in key
+    && (key as { readonly cwd: unknown }).cwd === input.cwd
+    && (key as { readonly path: unknown }).path === input.path
+
+  /** Invalidates only the ReadFile and ResolvePath queries scoped to the watched `{ cwd, path }`. */
+  const invalidateFile = (input: FileInput) =>
+    queryClient.invalidate({ ...FilesBoundary.ReadFile.match(), predicate: (entry) => matchesFile(entry.key, input) }).pipe(
+      Effect.zipRight(queryClient.invalidate({ ...FilesBoundary.ResolvePath.match(), predicate: (entry) => matchesFile(entry.key, input) })),
+    )
 
   /**
-   * Open while observed: drains `WatchFile` for the file into invalidation, and
+   * Open while observed: drains `WatchFile` for the file into scoped invalidation, and
    * rereads on every (re)connection since events may have been missed.
    */
   const watch = memoized(
     (input: FileInput) => Key.canonical(input),
     (input: FileInput) => Atom.make((get): void => {
       const subscription = effectQuery.Files.WatchFile(input)
+      const invalidate = invalidateFile(input)
       let attempt = 0
       get.subscribe(subscription, (state) => {
         if (state.attempt === attempt) return
         attempt = state.attempt
-        if (attempt > 1) runFork(invalidateFiles)
+        if (attempt > 1) runFork(invalidate)
       }, { immediate: true })
       const fiber = runFork(Subscription.events(subscription).pipe(
-        Stream.runForEach(() => invalidateFiles),
+        Stream.runForEach(() => invalidate),
       ))
       get.addFinalizer(() => {
         runFork(Fiber.interrupt(fiber))

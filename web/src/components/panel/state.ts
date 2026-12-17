@@ -1,15 +1,15 @@
 import { useCallback } from "react"
 import { Atom, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Brand, Option } from "effect"
-import type { Attachment, SessionId } from "@magnitudedev/sdk"
+import type { SessionId, StoredFile } from "@magnitudedev/sdk"
 
 export type TabId = string & Brand.Brand<"PanelTabId">
 export const TabId = Brand.nominal<TabId>()
 
-/** What a Files tab shows: a file on this machine, or a file attached to a chat. */
+/** What a Files tab shows: a file on this machine, or a session-owned blob attached to a chat. */
 export type FileTarget =
   | { readonly _tag: "path"; readonly path: string }
-  | { readonly _tag: "attachment"; readonly sessionId: SessionId; readonly attachment: Attachment }
+  | { readonly _tag: "blob"; readonly sessionId: SessionId; readonly file: StoredFile }
 
 /** A file viewer with a tree beside it; the files it showed before are its history. */
 export type FilesTab = {
@@ -48,7 +48,7 @@ const blankFilesTab = (id: TabId): FilesTab => ({
 
 const sameTarget = (left: FileTarget, right: FileTarget) =>
   left._tag === "path" && right._tag === "path" ? left.path === right.path
-    : left._tag === "attachment" && right._tag === "attachment" ? left.sessionId === right.sessionId && left.attachment === right.attachment
+    : left._tag === "blob" && right._tag === "blob" ? left.sessionId === right.sessionId && left.file.id === right.file.id
     : false
 
 const replaceTab = (state: PanelState, id: TabId, update: (tab: PanelTab) => PanelTab): PanelState =>
@@ -111,10 +111,10 @@ export const setRoot = (state: PanelState, id: TabId, root: string): PanelState 
 
 export const setExpanded = (state: PanelState, expanded: boolean): PanelState => ({ ...state, expanded: state.open && expanded })
 
-/** Drops a chat's attachments from the panel once another chat is open; files on disk stay. */
+/** Drops a chat's session blobs from the panel once another chat is open; files on disk stay. */
 export const closeAttachmentsOf = (state: PanelState, sessionId: SessionId | null): PanelState =>
   state.tabs
-    .filter((tab) => Option.exists(tab.target, (target) => target._tag === "attachment" && target.sessionId !== sessionId))
+    .filter((tab) => Option.exists(tab.target, (target) => target._tag === "blob" && target.sessionId !== sessionId))
     .reduce((current, tab) => closeTab(current, tab.id), state)
 
 /** The panel for the window, kept while the user moves between chats. */
@@ -130,7 +130,7 @@ export const usePanel = () => {
   return [state, update] as const
 }
 
-/** Opens a file or attachment in the panel. */
+/** Opens a file or session blob in the panel. */
 export const useOpenInPanel = () => {
   const [, update] = usePanel()
   return useCallback((target: FileTarget) => update((state, id) => openFile(state, target, id)), [update])

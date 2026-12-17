@@ -10,7 +10,7 @@ import { FolderPicker, useNativeOpenPath } from "../folder-picker"
 import { Button } from "../ui/button"
 import { ActionTooltip } from "../ui/tooltip"
 import { submitsChatMessage } from "./keyboard"
-import { AttachmentChip } from "./transcript"
+import { SavedFileChip, userPartsText } from "./transcript"
 import { useOpenInPanel } from "../panel/state"
 import { matchingSkills, usePickableSkills } from "./skills"
 import { appendPosition, insertMention, mentionAtCaret, mentionSegments, mentionsAfterInsert, shiftMentions, skillQueryAt } from "./mentions"
@@ -105,10 +105,12 @@ export function ContextRing({ context, compacting }: { context: ContextUsage; co
 function PendingRow({ message, onSendNow, onEdit, busy }: { message: PendingMessage; onSendNow: () => void; onEdit: () => void; busy: boolean }) {
   // One action per queued message: Edit again would return its text a second time.
   const [acted, setActed] = useState(false)
-  const text = message.text.trim().length > 0 ? message.text : message.attachments.length > 0 ? `${message.attachments.length} attachment${message.attachments.length === 1 ? "" : "s"}` : ""
+  const rawText = userPartsText(message.parts)
+  const fileCount = message.parts.filter((part) => part._tag === "file").length
+  const text = rawText.length > 0 ? rawText : fileCount > 0 ? `${fileCount} attachment${fileCount === 1 ? "" : "s"}` : ""
   return (
     <div className="chat-pending-row">
-      <span className="chat-pending-text" title={message.text}>{text.replace(/\s+/g, " ")}</span>
+      <span className="chat-pending-text" title={rawText}>{text.replace(/\s+/g, " ")}</span>
       <ActionTooltip label="Send now" trigger={
         <button type="button" aria-label="Send now" className="chat-pending-action" disabled={busy || acted} onClick={() => { setActed(true); onSendNow() }}><PaperPlaneRightIcon /></button>
       } />
@@ -271,8 +273,8 @@ export function Composer({
       >
         {(draft.uploads.length > 0 || draft.saved.length > 0) && (
           <div className="mb-2 flex flex-wrap gap-1.5">
-            {draft.saved.map((attachment, index) => (
-              <AttachmentChip key={`saved-${index}`} attachment={attachment} onRemove={() => setDraft({ ...draft, saved: draft.saved.filter((_, i) => i !== index) })} />
+            {draft.saved.map((file, index) => (
+              <SavedFileChip key={`saved-${file.id}-${index}`} file={file} onRemove={() => setDraft({ ...draft, saved: draft.saved.filter((_, i) => i !== index) })} />
             ))}
             {draft.uploads.map((upload) => (
               <span key={upload.key} className="chat-chip">

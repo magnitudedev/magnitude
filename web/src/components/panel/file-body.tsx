@@ -1,12 +1,12 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type DependencyList } from "react"
-import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
+import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Option } from "effect"
-import type { Attachment, SessionId } from "@magnitudedev/sdk"
+import type { SessionId, StoredFile } from "@magnitudedev/sdk"
 import { useAgentClient, useFileRead } from "@magnitudedev/client-common"
 import { FileIcon } from "@phosphor-icons/react"
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import { ChatMarkdown } from "../chat/markdown"
-import { attachmentLabel } from "../chat/transcript"
+import { storedFileLabel } from "../chat/transcript"
 import { CodeView } from "./code-view"
 import type { FileTarget } from "./state"
 import type { OfficeKind } from "./office-viewer"
@@ -26,7 +26,7 @@ const MAX_ROWS = 2_000
 export const MAX_TEXT_BYTES = 8 * 1024 * 1024
 
 export const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
-export const targetName = (target: FileTarget) => target._tag === "path" ? baseName(target.path) : attachmentLabel(target.attachment)
+export const targetName = (target: FileTarget) => target._tag === "path" ? baseName(target.path) : storedFileLabel(target.file)
 const base64Bytes = (base64: string) => Math.floor((base64.length * 3) / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0)
 const decodeBase64 = (base64: string) => Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))
 
@@ -231,28 +231,18 @@ function FolderBody({ path, onOpen }: { path: string; onOpen: (path: string) => 
   )
 }
 
-function AttachmentBody({ sessionId, attachment, view, onOpen }: { sessionId: SessionId; attachment: Attachment; view: TextView; onOpen: (path: string) => void }) {
+function BlobBody({ sessionId, file, view, onOpen }: { sessionId: SessionId; file: StoredFile; view: TextView; onOpen: (path: string) => void }) {
   const client = useAgentClient()
-  const name = attachmentLabel(attachment)
-  const id = attachment._tag === "image" ? attachment.image.id : attachment._tag === "file" ? attachment.id : undefined
-  const read = useAtomValue(id ? client.Session.ReadAttachment({ sessionId, attachmentId: id }) : nothing).result
-  if (attachment._tag === "text_file") return <TextBody text={attachment.content} name={attachment.name} view={{ ...view, edit: false }} onOpen={onOpen} />
+  const name = storedFileLabel(file)
+  const read = useAtomValue(client.Session.ReadBlob({ sessionId, blobId: file.id })).result
   if (Result.isInitial(read)) return <Note>Loading…</Note>
   if (Result.isFailure(read)) return <Note>This attachment could not be opened.</Note>
-  return <BinaryBody name={name} base64={read.value.data} mediaType={read.value.mediaType} view={view} onOpen={onOpen} />
+  return <BinaryBody name={name} base64={read.value.data} mediaType={read.value.mediaType} view={{ ...view, edit: false }} onOpen={onOpen} />
 }
-
-const nothing = Atom.make({
-  result: Result.initial<never>(),
-  fetchStatus: "idle" as const,
-  isStale: false,
-  dataUpdatedAt: Option.none<number>(),
-  failureCount: 0,
-})
 
 /** A file's preview by its type: code and text, markdown, CSV, PDF, Word, Excel, PowerPoint, images, or a card for the rest. */
 export function FileBody({ target, view, editText, editKey, onOpen, onEdit }: { target: FileTarget; view: TextView; editText?: string; editKey?: string; onOpen: (path: string) => void; onEdit?: (text: string) => void }) {
   return target._tag === "path"
     ? <PathBody key={target.path} path={target.path} view={view} editText={editText} editKey={editKey} onOpen={onOpen} onEdit={onEdit} />
-    : <AttachmentBody sessionId={target.sessionId} attachment={target.attachment} view={view} onOpen={onOpen} />
+    : <BlobBody sessionId={target.sessionId} file={target.file} view={view} onOpen={onOpen} />
 }

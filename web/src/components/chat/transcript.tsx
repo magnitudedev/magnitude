@@ -1,6 +1,6 @@
 import { memo, useEffect, useState } from "react"
 import { Effect, Option } from "effect"
-import type { Attachment, LiveState, SessionId, TranscriptEntry } from "@magnitudedev/sdk"
+import type { LiveState, NoticeEntry, SessionId, StoredFile, TranscriptEntry, UserPart } from "@magnitudedev/sdk"
 import { activitySummary, duration, thoughtLabel, thoughtMs, timeline, toolLine, turnMetrics, type BlockItem, type TimelineItem } from "@magnitudedev/client-common"
 import {
   BrainIcon,
@@ -26,39 +26,87 @@ export interface TranscriptActions {
   readonly sessionId: SessionId
   readonly notify: (text: string) => void
   readonly openFile: (path: string) => void
-  readonly openAttachment: (attachment: Attachment) => void
+  readonly openPart: (part: Exclude<UserPart, { _tag: "text" }>) => void
   readonly modelName: (id: string) => string
 }
 
-export const attachmentLabel = (attachment: Attachment) => {
-  switch (attachment._tag) {
-    case "image":
-      return attachment.image.name
-    case "text_file":
+const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path
+
+export const storedFileLabel = (file: StoredFile): string =>
+  Option.getOrElse(file.name, () => file.mediaType.startsWith("image/") ? "image" : file.id)
+
+export const userPartLabel = (part: Exclude<UserPart, { _tag: "text" }>): string => {
+  switch (part._tag) {
     case "file":
-      return attachment.name
-    case "mentioned_file":
-    case "mentioned_directory":
-    case "mentioned_image":
-    case "mentioned_other":
-      return attachment.path.split(/[\\/]/).pop() || attachment.path
+      return storedFileLabel(part.file)
+    case "file_mention":
+      return Option.match(part.range, {
+        onNone: () => baseName(part.path),
+        onSome: (range) => `${baseName(part.path)}:${range.start}-${range.end}`,
+      })
+    case "directory_mention":
+      return baseName(part.path)
     case "skill":
-      return attachment.name
+      return part.name
   }
 }
 
-export function AttachmentChip({ attachment, onOpen, onRemove }: { attachment: Attachment; onOpen?: () => void; onRemove?: () => void }) {
-  const Icon = attachment._tag === "image" || attachment._tag === "mentioned_image" ? ImageIcon : attachment._tag === "mentioned_directory" ? FolderIcon : attachment._tag === "skill" ? LightningIcon : FileIcon
+export function SavedFileChip({ file, onOpen, onRemove }: { file: StoredFile; onOpen?: () => void; onRemove?: () => void }) {
+  const Icon = file.mediaType.startsWith("image/") ? ImageIcon : FileIcon
+  const label = storedFileLabel(file)
   return (
     <span className="chat-chip">
       <button type="button" className="chat-chip-open" onClick={onOpen} disabled={onOpen === undefined}>
         <Icon aria-hidden="true" />
-        <span className="truncate">{attachmentLabel(attachment)}</span>
+        <span className="truncate">{label}</span>
       </button>
-      {onRemove && <button type="button" aria-label={`Remove ${attachmentLabel(attachment)}`} className="chat-chip-remove" onClick={onRemove}>×</button>}
+      {onRemove && <button type="button" aria-label={`Remove ${label}`} className="chat-chip-remove" onClick={onRemove}>×</button>}
     </span>
   )
 }
+
+export function UserPartChip({ part, onOpen }: { part: Exclude<UserPart, { _tag: "text" }>; onOpen?: () => void }) {
+  if (part._tag === "file") return <SavedFileChip file={part.file} onOpen={onOpen} />
+  const Icon = part._tag === "directory_mention"
+    ? FolderIcon
+    : part._tag === "skill"
+    ? LightningIcon
+    : Option.exists(part.snapshot, (s) => s.content.some((b) => b._tag === "file" && b.file.mediaType.startsWith("image/")))
+    ? ImageIcon
+    : FileIcon
+  const label = userPartLabel(part)
+  return (
+    <span className="chat-chip">
+      <button type="button" className="chat-chip-open" onClick={onOpen} disabled={onOpen === undefined}>
+        <Icon aria-hidden="true" />
+        <span className="truncate">{label}</span>
+      </button>
+    </span>
+  )
+}
+
+/** Reconstructs readable user bubble text from ordered `UserPart[]`. */
+export const userPartsText = (parts: ReadonlyArray<UserPart>): string =>
+  parts
+    .map((part) => {
+      switch (part._tag) {
+        case "text":
+          return part.text
+        case "file_mention":
+          return Option.match(part.range, {
+            onNone: () => `@${baseName(part.path)}`,
+            onSome: (range) => `@${baseName(part.path)}:${range.start}-${range.end}`,
+          })
+        case "directory_mention":
+          return `@${baseName(part.path)}`
+        case "skill":
+          return `$${part.name}`
+        case "file":
+          return ""
+      }
+    })
+    .join("")
+    .trim()
 
 /** "Thinking for 12s", counting up from when the thought began. */
 function ThinkingFor({ started }: { started: number }) {
@@ -122,8 +170,8 @@ function ActivityRow({ item, live, actions }: { item: Extract<TimelineItem, { _t
   if (only?._tag === "thought") return <ThoughtRow thought={only} active={item.running} top open={open} onToggle={() => setOpen((value) => !value)} />
   const latest = item.items.at(-1)!
   const latestLine = latest._tag === "call" ? toolLine(latest.call) : undefined
-  const errors = item.calls.filter((call) => Option.exists(call.end, ({ result }) => result._tag === "error")).length
-  const stopped = item.calls.filter((call) => Option.exists(call.end, ({ result }) => result._tag === "interrupted" && result.started)).length
+  const errors = item.calls.filter((call) => Option.exists(call.end, ({ outcome }) => outcome._tag === "failed")).length
+  const stopped = item.calls.filter((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted")).length
   const tail = latest._tag === "call" && item.running ? tailFor(latest.call.id) : undefined
   return (
     <div className="chat-tool">
@@ -197,7 +245,7 @@ function TurnEnd({ item, notify }: { item: Extract<TimelineItem, { _tag: "turn_e
   })
 }
 
-const noticeText = (kind: "stopped" | "closed" | "tool_limit" | "failed") => {
+const noticeText = (kind: NoticeEntry["kind"]) => {
   switch (kind) {
     case "stopped":
       return "Stopped"
@@ -207,6 +255,8 @@ const noticeText = (kind: "stopped" | "closed" | "tool_limit" | "failed") => {
       return "Paused after 100 tool calls. Send a message to continue."
     case "failed":
       return "The model could not finish this turn."
+    case "compaction_failed":
+      return "This conversation no longer fits in the model’s context and could not be summarized. Start a new conversation to continue."
   }
 }
 
@@ -274,24 +324,26 @@ export const Transcript = memo(function Transcript({
   }
 })
 
-/** A user message: its attachments and text, with its time and a copy button under it on hover. */
+/** A user message: its attachments/mentions and text, with its time and a copy button under it on hover. */
 function UserMessage({ item, actions }: { item: Extract<TimelineItem, { _tag: "user" }>; actions: TranscriptActions }) {
+  const chips = item.entry.parts.filter((part): part is Exclude<UserPart, { _tag: "text" }> => part._tag !== "text")
+  const text = userPartsText(item.entry.parts)
   return (
     <div className="chat-hover-group ml-auto flex w-fit max-w-[88%] flex-col items-end gap-2">
-      {item.entry.attachments.length > 0 && (
+      {chips.length > 0 && (
         <div className="flex flex-wrap justify-end gap-1.5">
-          {item.entry.attachments.map((attachment, index) => (
-            <AttachmentChip key={index} attachment={attachment} onOpen={() => actions.openAttachment(attachment)} />
+          {chips.map((part, index) => (
+            <UserPartChip key={index} part={part} onOpen={() => actions.openPart(part)} />
           ))}
         </div>
       )}
-      {item.entry.text.length > 0 && (
+      {text.length > 0 && (
         <div className="max-w-full whitespace-pre-wrap rounded-2xl bg-slate-150 px-4 py-3 text-sm leading-6 [overflow-wrap:anywhere] dark:bg-slate-800">
-          {item.entry.text}
+          {text}
         </div>
       )}
       <span className="chat-message-actions -mt-1">
-        {item.entry.text.length > 0 && <CopyText text={item.entry.text} label="Copy message" notify={actions.notify} />}
+        {text.length > 0 && <CopyText text={text} label="Copy message" notify={actions.notify} />}
         <SentAt time={item.entry.time} />
       </span>
     </div>

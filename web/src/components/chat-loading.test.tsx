@@ -268,6 +268,7 @@ describe("ChatPage startup loading state", () => {
       _tag: "open",
       view: {
         session: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, messageCount: 1, running: false },
+        activeTurnId: Option.none(),
         model: Option.some(ServingModelId.make(legacyAlias)),
         context: { used: 100, limit: Option.some(32768) },
         transcript: {
@@ -280,7 +281,7 @@ describe("ChatPage startup loading state", () => {
               started: 100,
               parts: [{ _tag: "text", text: "Hello from the past", time: { started: 100, ended: 200 } }],
               toolCalls: [],
-              end: Option.some({ time: 200, outcome: { _tag: "finished", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }),
+              end: Option.some({ time: 200, outcome: { _tag: "completed", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }),
             },
           ],
           pending: [],

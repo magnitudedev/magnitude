@@ -105,7 +105,7 @@ export function FilesTab({ tab, width, platform }: { tab: FilesTabState; width: 
         <ToolbarButton label="Forward" disabled={tab.forward.length === 0} onClick={() => update((state) => goForward(state, tab.id))}><CaretRightIcon /></ToolbarButton>
         {Option.match(tab.target, {
           onNone: () => <span className="panel-crumbs" />,
-          onSome: (target) => target._tag === "attachment"
+          onSome: (target) => target._tag === "blob"
             ? <span className="panel-crumbs"><span className="panel-crumb-note">Attached to this chat</span></span>
             : <Breadcrumbs path={target.path} homePath={homePath} onFolder={(folder) => update((state) => setRoot(state, tab.id, folder))} />,
         })}

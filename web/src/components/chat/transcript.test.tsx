@@ -9,24 +9,31 @@ const actions: TranscriptActions = {
   sessionId: "s" as SessionId,
   notify: () => {},
   openFile: () => {},
-  openAttachment: () => {},
+  openPart: () => {},
   modelName: (id) => id,
 }
 
-const user = (id: string, time: number): TranscriptEntry => ({ _tag: "user", id: id as never, time, text: "go", attachments: [] })
+const user = (id: string, time: number): TranscriptEntry => ({ _tag: "user", id: id as never, time, parts: [{ _tag: "text", text: "go" }] })
 const step = (id: string, parts: StepEntry["parts"], toolCalls: ReadonlyArray<ToolCallEntry>, ended?: number): StepEntry => ({
   _tag: "step", id: id as never, turnId: "t1" as never, model: "m" as never, started: 0, parts, toolCalls,
-  end: ended === undefined ? Option.none() : Option.some({ time: ended, outcome: { _tag: "finished", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }),
+  end: ended === undefined ? Option.none() : Option.some({ time: ended, outcome: { _tag: "completed", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }),
 })
 const said = (text: string) => ({ _tag: "text" as const, text, time: { started: 0, ended: 1 } })
 const thought = (text: string) => ({ _tag: "reasoning" as const, text, time: { started: 0, ended: 1 } })
 const ran = (id: string, command: string): ToolCallEntry => ({
   id: id as never, name: "shell", input: JSON.stringify({ command }), started: Option.some(0),
-  end: Option.some({ time: 1, result: { _tag: "success", display: { _tag: "shell", command, workdir: "/u", exitCode: Option.some(0), durationMs: 1, timedOut: false } as never, preview: "", images: [], cut: Option.none() } }),
+  end: Option.some({
+    time: 1,
+    outcome: {
+      _tag: "completed",
+      content: [],
+      details: Option.some({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 1, timedOut: false }),
+    },
+  }),
 })
 const failedRead = (id: string): ToolCallEntry => ({
   id: id as never, name: "read", input: JSON.stringify({ path: "/gone.txt" }), started: Option.some(0),
-  end: Option.some({ time: 1, result: { _tag: "error", message: "No such file" } }),
+  end: Option.some({ time: 1, outcome: { _tag: "failed", message: "No such file", content: Option.none(), details: Option.none() } }),
 })
 const running = (id: string, command: string): ToolCallEntry => ({ id: id as never, name: "shell", input: JSON.stringify({ command }), started: Option.some(0), end: Option.none() })
 
@@ -70,7 +77,7 @@ describe("the transcript's activity rows and footer", () => {
   })
 
   it("marks a row whose call was stopped with the stop icon instead of a checkmark", () => {
-    const stoppedCall: ToolCallEntry = { ...running("c1", "sleep 45"), end: Option.some({ time: 1, result: { _tag: "interrupted", started: true } as never }) }
+    const stoppedCall: ToolCallEntry = { ...running("c1", "sleep 45"), end: Option.some({ time: 1, outcome: { _tag: "interrupted", content: Option.none(), details: Option.none() } }) }
     const html = render([user("u1", 0), step("s1", [thought("run it")], [stoppedCall], 1)])
     expect(html).toContain('data-tone="stopped"')
     expect(html).not.toContain(">stopped<")
@@ -109,11 +116,11 @@ describe("the transcript's activity rows and footer", () => {
   it("distinguishes stopped compaction from failed compaction", () => {
     const stopped = render([
       user("u1", 0),
-      { _tag: "compaction", id: "cmp1" as never, started: 1, end: Option.some({ time: 2, outcome: { _tag: "interrupted" } }) },
+      { _tag: "compaction", id: "cmp1" as never, started: 1, end: Option.some({ time: 2, outcome: { _tag: "interrupted" }, usage: Option.none(), timings: Option.none() }) },
     ])
     const failed = render([
       user("u1", 0),
-      { _tag: "compaction", id: "cmp2" as never, started: 1, end: Option.some({ time: 2, outcome: { _tag: "failed", failure: { _tag: "engine_error", message: "boom" } } as never }) },
+      { _tag: "compaction", id: "cmp2" as never, started: 1, end: Option.some({ time: 2, outcome: { _tag: "failed", failure: { type: "server", message: "boom", retryable: true } }, usage: Option.none(), timings: Option.none() }) },
     ])
     expect(stopped).toContain("Stopped summarizing")
     expect(stopped).not.toContain("Couldn&#x27;t summarize")

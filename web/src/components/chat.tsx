@@ -3,13 +3,13 @@ import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect
 import { Cause, Effect, Option, Schema } from "effect"
 import {
   generateSessionId,
-  generateStopId,
   RequestedTurnSettings,
   ServingModelId,
-  type Attachment,
   type PendingMessage,
   type SessionId,
   type UserEntry,
+  type UserPart,
+  type WithdrawnMessage,
 } from "@magnitudedev/sdk"
 import {
   chatStartingSettings,
@@ -186,7 +186,15 @@ function ChatView({
         registry.set(sessionDraft(sessionId), { ...emptyDraft, settings: current.settings })
         // A new conversation opens only while the new-chat view is still the one shown.
         if (registry.get(selectedSession) === null) {
-          setOpening({ sessionId, entry: { _tag: "user", id: payload.messageId, time: Date.now(), text: payload.text, attachments: [] } })
+          setOpening({
+            sessionId,
+            entry: {
+              _tag: "user",
+              id: payload.messageId,
+              time: Date.now(),
+              parts: payload.text.length > 0 ? [{ _tag: "text", text: payload.text }] : [],
+            },
+          })
           select(sessionId)
         }
       }
@@ -203,15 +211,15 @@ function ChatView({
       })
     }
   }
-  const returnToComposer = (messages: ReadonlyArray<{ readonly text: string; readonly attachments: ReadonlyArray<Attachment> }>) => {
+  const returnToComposer = (messages: ReadonlyArray<WithdrawnMessage>) => {
     if (messages.length === 0) return
     setDraft(restoreToDraft(registry.get(draftAtom), messages))
     input.current?.focus()
   }
   const onStop = async () => {
-    if (!id) return
+    if (!id || !view || Option.isNone(view.activeTurnId)) return
     try {
-      returnToComposer(await stop({ sessionId: id, stopId: Effect.runSync(generateStopId) }))
+      returnToComposer(await stop({ sessionId: id, turnId: view.activeTurnId.value }))
     } catch {
       failed(registry.get(client.Session.StopTurn))
     }
@@ -230,22 +238,22 @@ function ChatView({
   }
   const openInPanel = useOpenInPanel()
   const openFile = useCallback((path: string) => openInPanel({ _tag: "path", path }), [openInPanel])
-  const openAttachment = useCallback((attachment: Attachment) => {
+  const openPart = useCallback((part: Exclude<UserPart, { _tag: "text" }>) => {
     if (!id) return
-    switch (attachment._tag) {
-      case "mentioned_file":
-      case "mentioned_directory":
-      case "mentioned_image":
-      case "mentioned_other":
-        return openInPanel({ _tag: "path", path: attachment.path })
-      default:
-        return openInPanel({ _tag: "attachment", sessionId: id, attachment })
+    switch (part._tag) {
+      case "file_mention":
+      case "directory_mention":
+        return openInPanel({ _tag: "path", path: part.path })
+      case "skill":
+        return openInPanel({ _tag: "path", path: `${part.path}/SKILL.md` })
+      case "file":
+        return openInPanel({ _tag: "blob", sessionId: id, file: part.file })
     }
   }, [id, openInPanel])
 
   const switchingLater = running && view !== null && Option.isSome(view.model) && modelId !== undefined && view.model.value !== modelId
   const lastEntry = view?.transcript.entries.at(-1)
-  const terminalUnfit = lastEntry?._tag === "notice" && lastEntry.kind === "failed"
+  const terminalUnfit = lastEntry?._tag === "notice" && (lastEntry.kind === "failed" || lastEntry.kind === "compaction_failed")
   const overflows = model !== undefined
     && view !== null
     && !running
@@ -295,7 +303,7 @@ function ChatView({
           <div ref={scroller} onScroll={followScroll} onClickCapture={holdPlace} className="chat-scroll relative min-h-0 flex-1 overflow-y-auto">
             {id && Result.isInitial(watched) && opening?.sessionId === id ? (
               <div className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">
-                <Transcript entries={[opening.entry]} live={idleLive} running actions={{ sessionId: id, notify: setNotice, openFile, openAttachment, modelName: modelLabel }} />
+                <Transcript entries={[opening.entry]} live={idleLive} running actions={{ sessionId: id, notify: setNotice, openFile, openPart, modelName: modelLabel }} />
               </div>
             ) : loadingConversation ? (
               <ChatTranscriptSkeleton />
@@ -313,7 +321,7 @@ function ChatView({
                   entries={view.transcript.entries}
                   live={view.live}
                   running={running}
-                  actions={{ sessionId: view.session.id, notify: setNotice, openFile, openAttachment, modelName: modelLabel }}
+                  actions={{ sessionId: view.session.id, notify: setNotice, openFile, openPart, modelName: modelLabel }}
                 />
               </div>
             )}

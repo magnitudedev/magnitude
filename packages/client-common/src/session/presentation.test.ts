@@ -9,35 +9,35 @@ const call = (id: string, name: string, input: Record<string, unknown>, end?: To
   id: id as never, name, input: JSON.stringify(input), started: end !== undefined ? Option.some(0) : Option.none(), end: end ?? Option.none(),
 })
 
-const done = (display: unknown): ToolCallEntry["end"] => Option.some({
-  time: 1, result: { _tag: "success", display: display as never, preview: "", images: [], cut: Option.none() },
+const done = (details: unknown): ToolCallEntry["end"] => Option.some({
+  time: 1, outcome: { _tag: "completed", content: [], details: Option.some(details as never) },
 })
 
 const step = (id: string, turn: string, parts: StepEntry["parts"], toolCalls: ReadonlyArray<ToolCallEntry>, ended = true): StepEntry => ({
   _tag: "step", id: id as never, turnId: turn as never, model: "m" as never, started: 0, parts, toolCalls,
-  end: ended ? Option.some({ time: 10, outcome: { _tag: "finished", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }) : Option.none(),
+  end: ended ? Option.some({ time: 10, outcome: { _tag: "completed", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }) : Option.none(),
 })
 
-const user = (id: string, text: string): TranscriptEntry => ({ _tag: "user", id: id as never, time: 0, text, attachments: [] })
+const user = (id: string, text: string): TranscriptEntry => ({ _tag: "user", id: id as never, time: 0, parts: [{ _tag: "text", text }] })
 
 describe("tool lines", () => {
   it("say what a call does, in the present while running and the past once done", () => {
     expect(toolLine(call("1", "read", { path: "/u/notes.md" })).label).toBe("Reading")
-    const read = toolLine(call("1", "read", { path: "/u/notes.md" }, done({ _tag: "read", path: "/u/notes.md", kind: "file", startLine: 1, endLine: 3, totalLines: 3 })))
+    const read = toolLine(call("1", "read", { path: "/u/notes.md" }, done({ _tag: "file_read", path: "/u/notes.md", kind: "file", startLine: Option.some(1), endLine: Option.some(3), totalLines: Option.some(3) })))
     expect([read.label, Option.getOrUndefined(read.target), Option.getOrUndefined(read.path)]).toEqual(["Read", "notes.md", "/u/notes.md"])
-    const ran = toolLine(call("2", "shell", { command: "ls -la" }, done({ _tag: "shell", command: "ls -la", workdir: "/u", exitCode: Option.some(2), durationMs: 5, timedOut: false })))
+    const ran = toolLine(call("2", "shell", { command: "ls -la" }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(2), signal: Option.none(), durationMs: 5, timedOut: false })))
     expect([ran.label, Option.getOrUndefined(ran.detail)]).toEqual(["Ran", "exit code 2"])
   })
 
-  it("read a call cut off when Magnitude closed as stopped, saying why", () => {
-    const stopped = toolLine(call("3", "shell", { command: "sleep 90" }, Option.some({ time: 1, result: { _tag: "interrupted", by: "shutdown", started: true } })))
-    expect([stopped.label, stopped.tone, Option.getOrUndefined(stopped.target), Option.getOrUndefined(stopped.detail)]).toEqual(["Stopped", "stopped", "sleep 90", "Magnitude closed"])
+  it("read a call cut off as stopped", () => {
+    const stopped = toolLine(call("3", "shell", { command: "sleep 90" }, Option.some({ time: 1, outcome: { _tag: "interrupted", content: Option.none(), details: Option.none() } })))
+    expect([stopped.label, stopped.tone, Option.getOrUndefined(stopped.target)]).toEqual(["Stopped", "stopped", "sleep 90"])
   })
 
   it("read a call stopped before it started as not run, and count only calls that ran", () => {
-    const interrupted = (started: boolean): ToolCallEntry["end"] => Option.some({ time: 1, result: { _tag: "interrupted", by: "user", started } })
-    const stopped = call("4", "shell", { command: "sleep 40" }, interrupted(true))
-    const skipped = { ...call("5", "shell", { command: "echo second" }, interrupted(false)), started: Option.none() }
+    const interrupted: ToolCallEntry["end"] = Option.some({ time: 1, outcome: { _tag: "interrupted", content: Option.none(), details: Option.none() } })
+    const stopped = call("4", "shell", { command: "sleep 40" }, interrupted)
+    const skipped = { ...call("5", "shell", { command: "echo second" }, interrupted), started: Option.none() }
     expect([toolLine(stopped).label, toolLine(skipped).label]).toEqual(["Stopped", "Not run"])
     expect(blockSummary([stopped, skipped])).toBe("Ran 1 command, 1 not run")
     expect(blockSummary([skipped])).toBe("1 call not run")
@@ -66,7 +66,7 @@ describe("tool lines", () => {
 
 describe("timeline", () => {
   it("merges consecutive tool calls across steps into one block and summarizes it once done", () => {
-    const reads = [1, 2, 3].map((n) => call(`r${n}`, "read", { path: `/f${n}` }, done({ _tag: "read", path: `/f${n}`, kind: "file", startLine: 1, endLine: 1, totalLines: 1 })))
+    const reads = [1, 2, 3].map((n) => call(`r${n}`, "read", { path: `/f${n}` }, done({ _tag: "file_read", path: `/f${n}`, kind: "file", startLine: Option.some(1), endLine: Option.some(1), totalLines: Option.some(1) })))
     const entries = [
       user("u1", "go"),
       step("s1", "t1", [{ _tag: "reasoning", text: "think", time: { started: 0, ended: 1 } }], reads.slice(0, 2)),
@@ -85,7 +85,7 @@ describe("timeline", () => {
   it("says plainly why a turn failed, keeping the engine's message as detail and dropping the repeated notice", () => {
     const failed: StepEntry = {
       ...step("s1", "t1", [], []),
-      end: Option.some({ time: 10, outcome: { _tag: "failed", failure: { _tag: "inference", code: "worker_exited", message: "worker lost during load", param: Option.none(), retryable: true } }, usage: Option.none(), timings: Option.none() }),
+      end: Option.some({ time: 10, outcome: { _tag: "failed", failure: { type: "model_unavailable", message: "worker lost during load", retryable: true } }, usage: Option.none(), timings: Option.none() }),
     }
     const items = timeline([user("u1", "go"), failed, { _tag: "notice", time: 11, turnId: "t1" as never, kind: "failed" }], live, false)
     expect(items.map((item) => item._tag)).toEqual(["user", "failure", "turn_end"])
@@ -97,14 +97,14 @@ describe("timeline", () => {
     const thinking = [{ _tag: "reasoning" as const, text: "Let me look.", time: { started: 0, ended: 1400 } }]
     const attempt = (id: string): StepEntry => ({
       ...step(id, "t1", thinking, []),
-      end: Option.some({ time: 10, outcome: { _tag: "failed", failure: { _tag: "inference", code: "insufficient_memory", message: "0 are available", param: Option.none(), retryable: true } }, usage: Option.none(), timings: Option.none() }),
+      end: Option.some({ time: 10, outcome: { _tag: "failed", failure: { type: "server", message: "0 are available", retryable: true } }, usage: Option.none(), timings: Option.none() }),
     })
     const entries = [user("u1", "go"), attempt("s1"), attempt("s2"), step("s3", "t1", [...thinking, { _tag: "text", text: "Done.", time: { started: 1400, ended: 1500 } }], [])]
     expect(timeline(entries, live, false).map((item) => item._tag)).toEqual(["user", "activity", "text", "turn_end"])
   })
 
   it("keeps a message delivered between a turn's steps inside that turn, ending it once", () => {
-    const ran = call("c1", "shell", { command: "ls" }, done({ _tag: "shell", command: "ls", workdir: "/u", exitCode: Option.some(0), durationMs: 5, timedOut: false }))
+    const ran = call("c1", "shell", { command: "ls" }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(0), signal: Option.none(), durationMs: 5, timedOut: false }))
     const entries = [
       user("u1", "list files"),
       step("s1", "t1", [], [ran]),
@@ -134,14 +134,17 @@ const activities = (items: ReadonlyArray<TimelineItem>) =>
   items.flatMap((item) => item._tag === "activity" ? [item] : [])
 const thought = (text: string) => ({ _tag: "reasoning" as const, text, time: { started: 0, ended: 1 } })
 const said = (text: string) => ({ _tag: "text" as const, text, time: { started: 0, ended: 1 } })
-const sentAt = (id: string, text: string, time: number): TranscriptEntry => ({ _tag: "user", id: id as never, time, text, attachments: [] })
+const sentAt = (id: string, text: string, time: number): TranscriptEntry => ({ _tag: "user", id: id as never, time, parts: [{ _tag: "text", text }] })
 const endingAt = (entry: StepEntry, time: number): StepEntry => ({ ...entry, end: Option.map(entry.end, (end) => ({ ...end, time })) })
 const ran = (id: string, command: string, exit = 0) =>
-  call(id, "shell", { command }, done({ _tag: "shell", command, workdir: "/u", exitCode: Option.some(exit), durationMs: 5, timedOut: false }))
+  call(id, "shell", { command }, done({ _tag: "command", workdir: Option.some("/u"), exitCode: Option.some(exit), signal: Option.none(), durationMs: 5, timedOut: false }))
 const edited = (id: string, path: string) =>
-  call(id, "edit", { path }, done({ _tag: "edit", path, oldString: "a", newString: "b" }))
+  call(id, "edit", { path }, done({
+    _tag: "file_change",
+    changes: [{ path, type: "edit", lines: Option.some(1), replacements: Option.some(1), startLine: Option.some(1), before: Option.some("a"), after: Option.some("b") }],
+  }))
 const failed = (id: string, path: string): ToolCallEntry =>
-  call(id, "read", { path }, Option.some({ time: 1, result: { _tag: "error", message: "No such file" } }))
+  call(id, "read", { path }, Option.some({ time: 1, outcome: { _tag: "failed", message: "No such file", content: Option.none(), details: Option.none() } }))
 
 describe("activity rows and the turn footer", () => {
   it("gives a turn with only text no rows, and a footer timed from the message to the last step", () => {
@@ -184,7 +187,7 @@ describe("activity rows and the turn footer", () => {
   it("keeps a failed call in its row for the warning, alongside the calls that worked", () => {
     const items = timeline([user("u1", "go"), step("s1", "t1", [], [ran("c1", "ls"), failed("r1", "/gone")]), step("s2", "t1", [said("It's gone.")], [])], live, false)
     const [row] = activities(items)
-    expect(row!.calls.filter((c) => Option.exists(c.end, ({ result }) => result._tag === "error")).length).toBe(1)
+    expect(row!.calls.filter((c) => Option.exists(c.end, ({ outcome }) => outcome._tag === "failed")).length).toBe(1)
     expect(activitySummary(row!)).toBe("Ran 1 command, read 1 file")
   })
 

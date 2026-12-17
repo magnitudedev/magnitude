@@ -2,6 +2,7 @@ import { Option } from "effect"
 import type {
   CompactionEntry,
   LiveState,
+  ModelCallFailure,
   ModelSwitchedEntry,
   NoticeEntry,
   StepEntry,
@@ -10,8 +11,8 @@ import type {
   UserEntry,
 } from "@magnitudedev/sdk"
 
-// How a session's transcript is presented: pure functions of what the server sends (spec 3.2), so
-// every client presents tool calls, blocks and turns the same way.
+// How a session's transcript is presented: pure functions of what the server sends, so every
+// client presents tool calls, blocks, failures, and turns the same way.
 
 export type ToolKind = "read" | "write" | "edit" | "glob" | "grep" | "shell" | "skill" | "other"
 export type ToolTone = "pending" | "running" | "done" | "error" | "stopped"
@@ -96,7 +97,7 @@ export const editLineCounts = (oldString: string, newString: string) => {
 
 export const toneOf = (call: ToolCallEntry): ToolTone => Option.match(call.end, {
   onNone: () => Option.isSome(call.started) ? "running" : "pending",
-  onSome: ({ result }) => result._tag === "success" ? "done" : result._tag === "error" ? "error" : "stopped",
+  onSome: ({ outcome }) => outcome._tag === "completed" ? "done" : outcome._tag === "failed" ? "error" : "stopped",
 })
 
 /** How long a turn worked: "45s", "1m 15s", then "2h 5m". */
@@ -107,21 +108,20 @@ export const duration = (ms: number) => {
   return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`
 }
 
-/** Whether a call was cut off before it started, so it never ran. */
+/** Whether a call was cut off before `tool_call_started`, so it never ran. */
 export const notRun = (call: ToolCallEntry) =>
-  Option.exists(call.end, ({ result }) => result._tag === "interrupted" && !result.started)
+  Option.isNone(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted")
 
-/** One line for a tool call: what it does, in the present while it runs and the past once done. */
+/** One line for a tool call: derived from structured `ToolDetails` with clean generic fallback when `details` is omitted. */
 export const toolLine = (call: ToolCallEntry): ToolLine => {
   const kind = kindOf(call.name)
   const tone = toneOf(call)
   const input = parseInput(call.input)
   const done = tone === "done"
-  const result = Option.flatMap(call.end, ({ result }) => result._tag === "success" ? Option.some(result.display) : Option.none())
-  const failure = Option.flatMap(call.end, ({ result }) =>
-    result._tag === "error" ? Option.some(result.message)
-    : result._tag === "interrupted" && result.by === "shutdown" ? Option.some("Magnitude closed")
-    : Option.none())
+  const details = Option.flatMap(call.end, ({ outcome }) => outcome.details)
+  const failure = Option.flatMap(call.end, ({ outcome }) =>
+    outcome._tag === "failed" ? Option.some(outcome.message) : Option.none(),
+  )
   // A call cut off reads as stopped, whatever it was doing, or as not run if it never started.
   const line = (label: string, target?: string, path?: string, detail?: string): ToolLine => ({
     kind,
@@ -134,42 +134,62 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
   const pathInput = text(input.path)
   switch (kind) {
     case "read": {
-      const display = Option.filter(result, (d) => d._tag === "read")
-      const path = Option.match(display, { onNone: () => pathInput, onSome: (d) => d._tag === "read" ? d.path : pathInput })
-      const listing = Option.exists(display, (d) => d._tag === "read" && d.kind === "directory")
-      return line(done ? (listing ? "Listed" : "Read") : tone === "error" ? "Couldn't read" : "Reading", path && baseName(path), path)
+      const d = Option.getOrUndefined(details)
+      const resolvedPath = d?._tag === "file_read" ? d.path : pathInput
+      const listing = d?._tag === "file_read" && d.kind === "directory"
+      return line(done ? (listing ? "Listed" : "Read") : tone === "error" ? "Couldn't read" : "Reading", resolvedPath && baseName(resolvedPath), resolvedPath)
     }
     case "write": {
-      const display = Option.getOrUndefined(result)
-      const created = display?._tag === "write" && display.created
-      const lines = display?._tag === "write" ? ` (${plural(display.lines, "line")})` : ""
-      return line(done ? (created ? "Created" : "Wrote") : tone === "error" ? "Couldn't write" : "Writing", pathInput && `${baseName(pathInput)}${done ? lines : ""}`, pathInput)
+      const d = Option.getOrUndefined(details)
+      const change = d?._tag === "file_change" ? d.changes[0] : undefined
+      const resolvedPath = change?.path ?? pathInput
+      const created = change?.type === "create"
+      const lines = change !== undefined && Option.isSome(change.lines) ? ` (${plural(change.lines.value, "line")})` : ""
+      return line(done ? (created ? "Created" : "Wrote") : tone === "error" ? "Couldn't write" : "Writing", resolvedPath && `${baseName(resolvedPath)}${done ? lines : ""}`, resolvedPath)
     }
     case "edit": {
-      const display = Option.getOrUndefined(result)
-      const counts = display?._tag === "edit" ? editLineCounts(display.oldString, display.newString) : undefined
-      const change = counts ? ` +${counts.added} −${counts.removed}` : ""
-      return line(done ? "Edited" : tone === "error" ? "Edit failed" : "Editing", pathInput && `${baseName(pathInput)}${change}`, pathInput)
+      const d = Option.getOrUndefined(details)
+      const change = d?._tag === "file_change" ? d.changes[0] : undefined
+      const resolvedPath = change?.path ?? pathInput
+      const counts = change !== undefined && Option.isSome(change.before) && Option.isSome(change.after)
+        ? editLineCounts(change.before.value, change.after.value)
+        : undefined
+      const delta = counts ? ` +${counts.added} −${counts.removed}` : ""
+      return line(done ? "Edited" : tone === "error" ? "Edit failed" : "Editing", resolvedPath && `${baseName(resolvedPath)}${delta}`, resolvedPath)
     }
     case "glob": {
-      const display = Option.getOrUndefined(result)
+      const d = Option.getOrUndefined(details)
       const pattern = text(input.pattern) ?? ""
-      return display?._tag === "glob"
-        ? line(display.count === 0 ? "Found no files" : `Found ${plural(display.count, "file")}${display.truncated ? "+" : ""}`, `matching ${pattern}`)
+      return d?._tag === "search"
+        ? line(d.matches === 0 ? "Found no files" : `Found ${plural(d.matches, "file")}${d.truncated ? "+" : ""}`, `matching ${pattern}`)
         : line(tone === "error" ? "Couldn't search for" : "Finding", `files matching ${pattern}`)
     }
     case "grep": {
-      const display = Option.getOrUndefined(result)
+      const d = Option.getOrUndefined(details)
       const pattern = text(input.pattern) ?? ""
-      return display?._tag === "grep"
-        ? line(`Searched ${quote(pattern)}`, display.matches === 0 ? "no matches" : `${plural(display.matches, "match", "matches")} in ${plural(display.files, "file")}`)
+      return d?._tag === "search"
+        ? line(
+            `Searched ${quote(pattern)}`,
+            d.matches === 0
+              ? "no matches"
+              : Option.match(d.files, {
+                  onNone: () => `${plural(d.matches, "match", "matches")}${d.truncated ? "+" : ""}`,
+                  onSome: (files) => `${plural(d.matches, "match", "matches")} in ${plural(files, "file")}`,
+                }),
+          )
         : line(tone === "error" ? "Couldn't search" : "Searching", quote(pattern))
     }
     case "shell": {
       const command = text(input.command) ?? ""
-      const display = Option.getOrUndefined(result)
-      const exit = display?._tag === "shell" ? Option.getOrUndefined(display.exitCode) : undefined
-      const detail = display?._tag === "shell" && display.timedOut ? "timed out" : exit !== undefined && exit !== 0 ? `exit code ${exit}` : undefined
+      const d = Option.getOrUndefined(details)
+      const exit = d?._tag === "command" ? Option.getOrUndefined(d.exitCode) : undefined
+      const detail = d?._tag === "command" && d.timedOut
+        ? "timed out"
+        : exit !== undefined && exit !== 0
+        ? `exit code ${exit}`
+        : d?._tag === "command" && Option.isSome(d.signal)
+        ? `signal ${d.signal.value}`
+        : undefined
       return line(done ? "Ran" : tone === "error" ? "Couldn't run" : "Running", command.split("\n")[0], undefined, detail)
     }
     case "skill": {
@@ -177,7 +197,7 @@ export const toolLine = (call: ToolCallEntry): ToolLine => {
       return line(done ? "Used the skill" : tone === "error" ? "Couldn't use the skill" : "Starting the skill", name)
     }
     case "other":
-      return line(done ? `Used ${call.name}` : `Using ${call.name}`)
+      return line(done ? `Used ${call.name}` : tone === "error" ? `${call.name} failed` : `Using ${call.name}`)
   }
 }
 
@@ -223,25 +243,26 @@ export const idleLive: LiveState = {
   toolOutput: Option.none(), retryAt: Option.none(), compacting: false, usage: Option.none(), timings: Option.none(),
 }
 
-type StepFailure = Extract<Option.Option.Value<StepEntry["end"]>["outcome"], { readonly _tag: "failed" }>["failure"]
-
-const LOAD_CODES = /^(worker_|device_|model_load|invalid_model|unsupported_model)/
-
-/** One plain sentence for why a step failed; the engine's own message stays available as detail. */
-export const failureHeadline = (failure: StepFailure): string => {
-  switch (failure._tag) {
-    case "inference":
-      return LOAD_CODES.test(failure.code) || failure.message.includes("during load")
-        ? "The model couldn’t load."
-        : "The model stopped with an error."
-    case "unreachable":
+/** One plain sentence for why a model call failed; normalized once on `ModelFailure.type`. */
+export const failureHeadline = (failure: ModelCallFailure): string => {
+  switch (failure.type) {
+    case "model_unavailable":
+      return "The model couldn’t load."
+    case "context_exceeded":
+      return "The conversation is longer than the model’s context."
+    case "rate_limit":
+      return "The model is temporarily rate limited."
+    case "auth":
+      return "Authentication with the model provider failed."
+    case "transport":
       return "Magnitude couldn’t reach the inference service."
-    case "rejected":
+    case "invalid_request":
       return failure.message
-    case "storage":
-      return "Magnitude couldn’t save this conversation."
-    case "protocol":
+    case "invalid_response":
       return "The model’s reply couldn’t be read."
+    case "server":
+    case "unknown":
+      return "The model stopped with an error."
   }
 }
 
@@ -407,22 +428,24 @@ export const activitySummary = (row: { readonly items: ReadonlyArray<BlockItem>;
 /** The turn's numbers, summed over its steps. */
 export const turnMetrics = (steps: ReadonlyArray<StepEntry>) => {
   let output = 0
-  let predictedMs = 0
+  let decodeMs = 0
   let input = 0
   let cached = 0
   for (const step of steps) {
     Option.map(Option.flatMap(step.end, (end) => end.usage), (usage) => {
-      output += usage.completionTokens
-      input = Math.max(input, usage.promptTokens)
-      cached = Math.max(cached, usage.cachedTokens)
+      output += usage.outputTokens
+      input = Math.max(input, usage.inputTokens)
+      cached = Math.max(cached, Option.getOrElse(usage.cachedTokens, () => 0))
     })
-    Option.map(Option.flatMap(step.end, (end) => end.timings), (timings) => { predictedMs += timings.predictedMs })
+    Option.map(Option.flatMap(step.end, (end) => end.timings), (timings) => {
+      decodeMs += Option.getOrElse(timings.decodeMs, () => 0)
+    })
   }
   return {
     outputTokens: output,
     inputTokens: input,
     cachedTokens: cached,
-    tokensPerSecond: predictedMs > 0 ? (output / predictedMs) * 1000 : undefined,
+    tokensPerSecond: decodeMs > 0 ? (output / decodeMs) * 1000 : undefined,
     toolCalls: steps.reduce((sum, step) => sum + step.toolCalls.length, 0),
   }
 }

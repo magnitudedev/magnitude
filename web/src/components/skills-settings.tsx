@@ -87,23 +87,29 @@ export function SkillsSettings({ onClose }: { onClose: () => void }) {
 function FolderRow({ folder, home }: { folder: SkillFolder; home: string }) {
   const client = useAgentClient()
   const setEnabled = useAtomSet(client.Skills.SetSkillFolderEnabled)
-  const remove = useAtomSet(client.Skills.RemoveSkillFolder)
+  const remove = useAtomSet(client.Skills.RemoveSkillFolder, { mode: "promise" })
   const reveal = useAtomSet(client.Files.RevealPath)
-  const removed = useAtomValue(client.Skills.RemoveSkillFolder)
-  const removeError = failureMessage(removed)
+  const [removeError, setRemoveError] = useState<string | null>(null)
+  const onRemove = () => {
+    setRemoveError(null)
+    remove({ folder: folder.id }).catch((error: unknown) => {
+      const msg = error && typeof error === "object" && "message" in error ? String(error.message) : "That didn't work. Try again."
+      setRemoveError(msg)
+    })
+  }
   const count = folder.holds === "Skill" ? "One skill" : folder.skillCount === 1 ? "1 skill" : `${folder.skillCount} skills`
   const status = Option.getOrElse(folder.problem, () => count)
   return <div className="flex items-center gap-3 px-4 py-2.5">
     <FolderIcon aria-hidden="true" className="size-4 shrink-0 text-slate-500" />
     <div className="min-w-0 flex-1">
       <p className="truncate font-mono text-[12.5px]" title={folder.path}>{shortPath(folder.path, home)}</p>
-      <p className={`text-xs ${Option.isSome(folder.problem) ? "text-amber-700 dark:text-amber-400" : "text-slate-500"}`}>{folder.kind === "BuiltIn" ? `${status} · Built in` : status}</p>
-      {removeError !== undefined && <p className="text-xs text-red-600">{removeError}</p>}
+      <p className={`text-xs ${Option.isSome(folder.problem) ? "text-orange-700 dark:text-orange-400" : "text-slate-500"}`}>{folder.kind === "BuiltIn" ? `${status} · Built in` : status}</p>
+      {removeError !== null && <p className="text-xs text-red-600">{removeError}</p>}
     </div>
     <Switch aria-label={`Read skills from ${shortPath(folder.path, home)}`} checked={folder.enabled} onCheckedChange={(enabled) => setEnabled({ folder: folder.id, enabled })} />
     <RowMenu label={`More for ${shortPath(folder.path, home)}`} items={[
       ...(Option.isNone(folder.problem) ? [{ label: "Show in folder", run: () => reveal({ path: folder.path }) }] : []),
-      ...(folder.kind === "Added" ? [{ label: "Remove", run: () => remove({ folder: folder.id }) }] : []),
+      ...(folder.kind === "Added" ? [{ label: "Remove", run: onRemove }] : []),
     ]} />
   </div>
 }
@@ -118,11 +124,11 @@ function SkillRow({ skill, skills, folders, home, onClose }: { skill: Skill; ski
   const uses: ReadonlyArray<SkillUse> = skill.invocation === "AgentOnly" ? ["Automatic", "Off"] : ["Automatic", "Manual", "Off"]
   const usable = Option.isNone(skill.problem) && Option.isNone(skill.shadowedBy)
   return <div className={`flex items-center gap-3 px-4 py-2.5 ${usable ? "" : "opacity-60"}`}>
-    {Option.isSome(skill.problem) ? <WarningIcon aria-hidden="true" className="size-4 shrink-0 text-amber-600" /> : <LightningIcon aria-hidden="true" className="size-4 shrink-0 text-slate-500" />}
+    {Option.isSome(skill.problem) ? <WarningIcon aria-hidden="true" className="size-4 shrink-0 text-orange-600" /> : <LightningIcon aria-hidden="true" className="size-4 shrink-0 text-slate-500" />}
     <div className="min-w-0 flex-1">
       <p className="truncate text-sm font-medium">{skill.name}</p>
       {Option.match(skill.problem, {
-        onSome: (problem) => <p className="text-xs text-amber-700 dark:text-amber-400">{problem}</p>,
+        onSome: (problem) => <p className="text-xs text-orange-700 dark:text-orange-400">{problem}</p>,
         onNone: () => skill.description.length > 0 && <p className="truncate text-xs text-slate-600 dark:text-slate-400" title={skill.description}>{skill.description}</p>,
       })}
       <p className="truncate text-[11px] text-slate-400" title={skill.path}>

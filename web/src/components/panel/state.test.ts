@@ -48,7 +48,20 @@ describe("side panel state", () => {
 
   it("closes attachment tabs belonging to another session while keeping disk files", () => {
     let state = openFile(emptyPanel, { _tag: "path", path: "/a.ts" }, id("t1"))
-    state = openFile(state, { _tag: "attachment", sessionId: SessionId.make("s1"), attachment: { _tag: "text_file", id: "a1" as never, name: "note.txt", bytes: 4, content: "hi" } }, id("t2"))
+    state = openFile(state, {
+      _tag: "blob",
+      sessionId: SessionId.make("s1"),
+      file: {
+        id: "b1" as never,
+        mediaType: "text/plain",
+        bytes: 4,
+        name: Option.some("note.txt"),
+        width: Option.none(),
+        height: Option.none(),
+        durationMs: Option.none(),
+        truncated: Option.none(),
+      },
+    }, id("t2"))
     const cleaned = closeAttachmentsOf(state, SessionId.make("s2"))
     expect(cleaned.tabs).toHaveLength(1)
     expect(cleaned.tabs[0]?.id).toBe(id("t1"))

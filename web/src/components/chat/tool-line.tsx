@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { Option } from "effect"
 import { useAtomValue, Result } from "@effect-atom/atom-react"
-import type { SessionId, ToolCallEntry, ToolOutputCut } from "@magnitudedev/sdk"
+import type { BlobId, ContentBlock, SessionId, StoredFile, ToolCallEntry } from "@magnitudedev/sdk"
 import { editDiff, editLineCounts, printedOutput, toolLine, useAgentClient, type ToolKind, type ToolLine } from "@magnitudedev/client-common"
 import {
   CaretDownIcon,
@@ -54,16 +54,16 @@ function DiffView({ oldString, newString }: { oldString: string; newString: stri
 const OUTPUT_PAGE_LINES = 5000
 
 /** A long output's saved lines, a page at a time, each following page loaded on request. */
-function FullOutput({ sessionId, call }: { sessionId: SessionId; call: ToolCallEntry }) {
+function FullOutput({ sessionId, blobId }: { sessionId: SessionId; blobId: BlobId }) {
   const [pages, setPages] = useState(1)
   return <>{Array.from({ length: pages }, (_, index) => (
-    <OutputPage key={index} sessionId={sessionId} call={call} offset={index * OUTPUT_PAGE_LINES} last={index === pages - 1} more={() => setPages(pages + 1)} />
+    <OutputPage key={index} sessionId={sessionId} blobId={blobId} offset={index * OUTPUT_PAGE_LINES} last={index === pages - 1} more={() => setPages(pages + 1)} />
   ))}</>
 }
 
-function OutputPage({ sessionId, call, offset, last, more }: { sessionId: SessionId; call: ToolCallEntry; offset: number; last: boolean; more: () => void }) {
+function OutputPage({ sessionId, blobId, offset, last, more }: { sessionId: SessionId; blobId: BlobId; offset: number; last: boolean; more: () => void }) {
   const client = useAgentClient()
-  const page = useAtomValue(client.Session.ReadToolOutput({ sessionId, callId: call.id, offset, limit: OUTPUT_PAGE_LINES })).result
+  const page = useAtomValue(client.Session.ReadToolOutput({ sessionId, blobId, offset, limit: OUTPUT_PAGE_LINES })).result
   if (Result.isInitial(page)) return <p className="chat-tool-note">Loading the full output…</p>
   if (Result.isFailure(page)) return <p className="chat-tool-note">The full output could not be loaded.</p>
   const shown = Math.min(offset + OUTPUT_PAGE_LINES, page.value.totalLines)
@@ -79,22 +79,50 @@ function OutputPage({ sessionId, call, offset, last, more }: { sessionId: Sessio
 
 const COMMAND_TAIL_LINES = 20
 
+/** Extracts preview text and the first spilled blob (if any) from `ContentBlock[]`. */
+const extractTextAndSaved = (blocks: ReadonlyArray<ContentBlock>): { readonly text: string; readonly saved: Option.Option<StoredFile>; readonly truncated: boolean } => {
+  const texts: string[] = []
+  let saved: Option.Option<StoredFile> = Option.none()
+  let truncated = false
+  for (const block of blocks) {
+    if (block._tag === "text") {
+      if (block.text.length > 0) texts.push(block.text)
+      if (Option.isNone(saved) && Option.isSome(block.saved)) saved = block.saved
+      if (Option.exists(block.truncated, Boolean)) truncated = true
+    } else {
+      const label = Option.getOrElse(block.file.name, () => block.file.id)
+      texts.push(`[${block.file.mediaType}: ${label}]`)
+    }
+  }
+  return { text: texts.join("\n"), saved, truncated }
+}
+
 /**
  * A command's output: its last lines, under a line standing for the ones collapsed above them. Showing all puts
- * them back in place, read from the saved file when the output was too long to keep.
+ * them back in place, read from the saved blob when the output was too long to keep.
  */
-function CommandOutput({ output, cut, sessionId, call }: { output: string; cut: ToolOutputCut | undefined; sessionId: SessionId; call: ToolCallEntry }) {
+function CommandOutput({ output, saved, truncated, sessionId }: { output: string; saved: Option.Option<StoredFile>; truncated: boolean; sessionId: SessionId }) {
   const [full, setFull] = useState(false)
-  const lines = output.split("\n")
-  if (full) return cut ? <FullOutput sessionId={sessionId} call={call} /> : <pre className="chat-tool-output chat-tool-output-whole">{output}</pre>
-  if (output.length === 0) return null
+  const savedFile = Option.getOrUndefined(saved)
+  const savedTruncated = savedFile !== undefined && Option.exists(savedFile.truncated, Boolean)
+  const lines = output.length > 0 ? output.split("\n") : []
+  if (full) {
+    return savedFile
+      ? <FullOutput sessionId={sessionId} blobId={savedFile.id} />
+      : <pre className="chat-tool-output chat-tool-output-whole">{output}</pre>
+  }
+  if (output.length === 0 && !savedFile) return null
   const tail = lines.slice(-COMMAND_TAIL_LINES)
-  const collapsed = (cut ? cut.totalLines : lines.length) - tail.length
+  const collapsed = lines.length - tail.length
+  const showExpand = collapsed > 0 || savedFile !== undefined || truncated
+  const expandLabel = savedFile !== undefined
+    ? (savedTruncated ? "[Output truncated — show saved partial output]" : "[Output truncated — show full saved output]")
+    : `[… ${collapsed.toLocaleString()} ${collapsed === 1 ? "line" : "lines"} collapsed, show all]`
   return (
     <pre className="chat-tool-output chat-tool-output-whole">
-      {collapsed > 0 && (
+      {showExpand && (
         <button type="button" className="chat-tool-collapsed" onClick={() => setFull(true)}>
-          [… {collapsed.toLocaleString()} {collapsed === 1 ? "line" : "lines"} collapsed, show all]
+          {expandLabel}
         </button>
       )}
       {tail.join("\n")}
@@ -102,7 +130,7 @@ function CommandOutput({ output, cut, sessionId, call }: { output: string; cut: 
   )
 }
 
-function ToolDetails({ call, sessionId, openFile, tail }: { call: ToolCallEntry; sessionId: SessionId; openFile: (path: string) => void; tail?: string }) {
+function ToolDetailsView({ call, sessionId, openFile, tail }: { call: ToolCallEntry; sessionId: SessionId; openFile: (path: string) => void; tail?: string }) {
   const [full, setFull] = useState(false)
   return Option.match(call.end, {
     onNone: () => (
@@ -111,32 +139,53 @@ function ToolDetails({ call, sessionId, openFile, tail }: { call: ToolCallEntry;
         {tail !== undefined && tail.length > 0 && <pre className="chat-tool-output">{tail}</pre>}
       </>
     ),
-    onSome: ({ result }) => {
-      if (result._tag === "error") return <p className="chat-tool-note">{result.message}</p>
-      if (result._tag === "interrupted") return <p className="chat-tool-note">{result.started ? "Stopped before it finished." : "Not run."}</p>
-      const display = result.display
-      const cut = Option.getOrUndefined(result.cut)
-      if (display._tag === "shell") {
-        return <CommandOutput output={Option.getOrElse(display.output, () => result.preview)} cut={cut} sessionId={sessionId} call={call} />
+    onSome: ({ outcome }) => {
+      if (outcome._tag === "failed") {
+        const extra = Option.map(outcome.content, extractTextAndSaved)
+        return (
+          <>
+            <p className="chat-tool-note">{outcome.message}</p>
+            {Option.isSome(extra) && extra.value.text.length > 0 && (
+              <pre className="chat-tool-output">{extra.value.text}</pre>
+            )}
+          </>
+        )
       }
-      const body = (() => {
-        switch (display._tag) {
-          case "edit":
-            return <DiffView oldString={display.oldString} newString={display.newString} />
-          case "write":
-            return <pre className="chat-tool-output">{display.content}</pre>
-          default:
-            return <pre className="chat-tool-output">{full ? null : result.preview}</pre>
+      if (outcome._tag === "interrupted") {
+        return <p className="chat-tool-note">{Option.isSome(call.started) ? "Stopped before it finished." : "Not run."}</p>
+      }
+
+      const details = Option.getOrUndefined(outcome.details)
+      const { text, saved, truncated } = extractTextAndSaved(outcome.content)
+      const savedFile = Option.getOrUndefined(saved)
+
+      if (details?._tag === "command") {
+        return <CommandOutput output={text} saved={saved} truncated={truncated} sessionId={sessionId} />
+      }
+
+      if (details?._tag === "file_change") {
+        const change = details.changes[0]
+        if (Option.isSome(change.before) && Option.isSome(change.after)) {
+          return <DiffView oldString={change.before.value} newString={change.after.value} />
         }
-      })()
+        if (Option.isSome(change.after)) {
+          return <pre className="chat-tool-output">{change.after.value}</pre>
+        }
+        return text.length > 0 ? <pre className="chat-tool-output">{text}</pre> : null
+      }
+
       return (
         <>
-          {display._tag === "read" && display.kind !== "directory" && (
-            <button type="button" className="chat-tool-open" onClick={() => openFile(display.path)}>Open {display.path}</button>
+          {details?._tag === "file_read" && details.kind !== "directory" && (
+            <button type="button" className="chat-tool-open" onClick={() => openFile(details.path)}>Open {details.path}</button>
           )}
-          {!full && body}
-          {cut && !full && <button type="button" className="chat-tool-open" onClick={() => setFull(true)}>Show full output ({cut.totalLines.toLocaleString()} lines)</button>}
-          {full && <FullOutput sessionId={sessionId} call={call} />}
+          {!full && text.length > 0 && <pre className="chat-tool-output">{text}</pre>}
+          {savedFile && !full && (
+            <button type="button" className="chat-tool-open" onClick={() => setFull(true)}>
+              {Option.exists(savedFile.truncated, Boolean) ? "Show saved partial output" : "Show full output"}
+            </button>
+          )}
+          {full && savedFile && <FullOutput sessionId={sessionId} blobId={savedFile.id} />}
         </>
       )
     },
@@ -177,8 +226,17 @@ export function ToolLineRow({
   const running = active ?? (line.tone === "running" || line.tone === "pending")
   const path = Option.getOrUndefined(line.path)
   const counts = (() => {
-    const display = Option.flatMap(call.end, ({ result }) => result._tag === "success" ? Option.some(result.display) : Option.none())
-    return Option.match(display, { onNone: () => undefined, onSome: (d) => d._tag === "edit" ? editLineCounts(d.oldString, d.newString) : undefined })
+    const details = Option.flatMap(call.end, ({ outcome }) => outcome._tag === "completed" ? outcome.details : Option.none())
+    return Option.match(details, {
+      onNone: () => undefined,
+      onSome: (d) => {
+        if (d._tag !== "file_change") return undefined
+        const change = d.changes[0]
+        return Option.isSome(change.before) && Option.isSome(change.after)
+          ? editLineCounts(change.before.value, change.after.value)
+          : undefined
+      },
+    })
   })()
   return (
     <div className="chat-tool">
@@ -201,7 +259,7 @@ export function ToolLineRow({
         </button>
       </div>
       {tail !== undefined && tail.length > 0 && !open && <pre className="chat-tool-tail">{tail.split("\n").slice(-6).join("\n")}</pre>}
-      {open && <div className="chat-tool-details"><ToolDetails call={call} sessionId={sessionId} openFile={openFile} tail={tail} /></div>}
+      {open && <div className="chat-tool-details"><ToolDetailsView call={call} sessionId={sessionId} openFile={openFile} tail={tail} /></div>}
     </div>
   )
 }
