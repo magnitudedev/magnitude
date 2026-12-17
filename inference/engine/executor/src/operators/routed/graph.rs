@@ -2065,6 +2065,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             // `mode == 0`) already computed both VRAM hits (`>= 0`) and direct
             // zero-copy HostTier misses (`<= -2`), so `DecodeReactor` lands
             // only NVMe file misses (`-1`) into `file_sources`.
+            let front_done = layer.signal_decode_front_done(graph);
             let land_gate = graph.timeline(seismic::timeline::Wait);
             layer.record_unified_decode(
                 front_sources,
@@ -2072,6 +2073,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 back_sources,
                 file_sources,
                 ready_slot,
+                front_done,
                 land_gate,
                 None,
                 None,
@@ -2079,6 +2081,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 true,
             );
         } else {
+            let front_done = layer.signal_decode_front_done(graph);
             // Stage 1 gate: opens immediately after Phase A (HostTier) CE DMA,
             // BEFORE Phase B NVMe reads complete so `DecodeBack_Host` overlaps
             // 100% with Phase B NVMe + PCIe H2D.
@@ -2132,6 +2135,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 back_sources,
                 file_sources,
                 ready_slot,
+                front_done,
                 land_gate,
                 Some(host_done),
                 Some(file_gate),
@@ -2226,6 +2230,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     }
     // Non-split-hits general routed (e.g. up-only or unsited): wait for `land_gate`,
     // then run expansion + combine over unmasked `back_sources`.
+    let front_done = layer.signal_decode_front_done(graph);
     let land_gate = graph.timeline(seismic::timeline::Wait);
     layer.record_unified_decode(
         front_sources,
@@ -2233,6 +2238,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         back_sources,
         file_sources,
         ready_slot,
+        front_done,
         land_gate,
         None,
         None,

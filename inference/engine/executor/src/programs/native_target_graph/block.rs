@@ -1731,6 +1731,7 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
         back_sources,
         file_sources,
         ready_slot,
+        front_done: _,
         land_gate: _,
         host_done: _,
         completed_gen: _,

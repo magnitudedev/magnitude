@@ -531,6 +531,11 @@ pub(crate) struct UnifiedDecodePorts {
     pub back_sources: NativePort,
     pub file_sources: NativePort,
     pub ready_slot: NativePort,
+    /// Boundary-parked (`!parks_in_kernels`, Vulkan) `DecodeFront` completion
+    /// signal emitted immediately before `land_gate` so it coalesces onto
+    /// `DecodeFront`'s existing submission after its trailing
+    /// `SHADER_WRITE -> HOST_READ` barrier. `None` on CUDA.
+    pub front_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
     pub land_gate: NativeTimelinePort<seismic::timeline::Gate>,
     /// GPU->Host completion signal (`WRITE_VALUE_32`) emitted immediately after
     /// `DecodeBack_Host` (Wave 1) and before `file_gate` (Wave 2), proving all
@@ -566,6 +571,7 @@ impl UnifiedDecodePorts {
             back_sources,
             file_sources,
             ready_slot,
+            front_done,
             land_gate,
             host_done,
             file_gate,
@@ -578,6 +584,13 @@ impl UnifiedDecodePorts {
         bindings.set(charges, back_sources, &flight.back_sources)?;
         bindings.set(charges, file_sources, &flight.file_sources)?;
         bindings.set(charges, ready_slot, &flight.ready_slot)?;
+        if let Some(front_done) = front_done {
+            let timeline = flight
+                .front_done
+                .as_ref()
+                .expect("unified decode graph declares front_done without a flight front_done timeline");
+            bindings.set_timeline(*front_done, timeline, flight.gen)?;
+        }
         bindings.set_timeline(*land_gate, &flight.land_gate, flight.gen)?;
         if let Some(host_done) = host_done {
             bindings.set_timeline(*host_done, &flight.host_done, flight.gen)?;
@@ -723,6 +736,10 @@ pub(crate) struct BankTopology {
     /// via zero-copy (`ExpertBankPlan::direct_tier_for_group`) instead of
     /// routing through `DecodeReactor` CE DMA + zero-recopy VRAM admission.
     pub direct_tier: bool,
+    /// Whether the target backend parks inside kernels (`BackendName::parks_in_kernels`).
+    /// False on Vulkan, where `DecodeFront` signals a host-visible `front_done`
+    /// timeline semaphore before `DecodeReactor` reads `ready_slot`.
+    pub parks_in_kernels: bool,
     pub record: RecordTensors<Element>,
     pub stored: RecordTensors<Element>,
 }
@@ -833,6 +850,7 @@ pub(crate) fn split<G: GraphDraft>(
         placer: binding.placer,
         tier_copy_dma: plan.tier_copy_dma(),
         direct_tier: plan.direct_tier_for_group(layer.group),
+        parks_in_kernels: plan.backend().parks_in_kernels(),
         record: binding.record.map(|_, tensor| tensor.resident),
         stored: binding.record.map(|_, tensor| tensor.source),
     };
@@ -999,6 +1017,19 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         matches!(self.entries.expansion, Some(BankExpansionPartEntry::Plain(_)))
     }
 
+    /// Emit a `front_done` timeline signal immediately before `land_gate` on
+    /// boundary-parked backends (`!parks_in_kernels`, Vulkan), coalescing onto
+    /// `DecodeFront`'s existing submission after its trailing
+    /// `SHADER_WRITE -> HOST_READ` barrier so `DecodeReactor` never reads
+    /// unflushed GPU L2 lines in `ready_slot`, `front_sources_host`, or `file`.
+    /// Returns `None` on in-kernel-parked backends (CUDA), adding zero nodes.
+    pub(crate) fn signal_decode_front_done(
+        &self,
+        graph: &mut G,
+    ) -> Option<NativeTimelinePort<seismic::timeline::Reached>> {
+        (!self.topology.parks_in_kernels).then(|| graph.timeline(seismic::timeline::Signal))
+    }
+
     /// Record the unified decode ports and top-level `WAIT_VALUE_32` gate node
     /// into the block graph's `UnifiedDecodePorts` slot.
     #[allow(clippy::too_many_arguments)]
@@ -1009,6 +1040,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         back_sources: NativePort,
         file_sources: NativePort,
         ready_slot: NativePort,
+        front_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
         land_gate: NativeTimelinePort<seismic::timeline::Gate>,
         host_done: Option<NativeTimelinePort<seismic::timeline::Reached>>,
         file_gate: Option<NativeTimelinePort<seismic::timeline::Gate>>,
@@ -1022,6 +1054,7 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
                 back_sources,
                 file_sources,
                 ready_slot,
+                front_done,
                 land_gate,
                 host_done,
                 file_gate,
@@ -2965,6 +2998,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        let front_done = graph.timeline(seismic::timeline::Signal);
         let land_gate = graph.timeline(seismic::timeline::Wait);
         let host_done = graph.timeline(seismic::timeline::Signal);
         let file_gate = graph.timeline(seismic::timeline::Wait);
@@ -2975,6 +3009,7 @@ mod tests {
             back_sources,
             file_sources,
             ready_slot,
+            front_done: Some(front_done),
             land_gate,
             host_done: Some(host_done),
             file_gate: Some(file_gate),
@@ -2993,6 +3028,7 @@ mod tests {
             back_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             file_sources: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
             ready_slot: Tensor::zeros(&charges, Element::f32(), &[1, 4]).unwrap(),
+            front_done: Some(Timeline::new(&device).unwrap()),
             land_gate: Timeline::new(&device).unwrap(),
             host_done: Timeline::new(&device).unwrap(),
             file_gate: Timeline::new(&device).unwrap(),

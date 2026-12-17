@@ -38,6 +38,12 @@ pub(crate) struct UnifiedDecodeFlight {
     pub back_sources: Tensor,
     pub file_sources: Tensor,
     pub ready_slot: Tensor,
+    /// Boundary-parked (`!parks_in_kernels`, Vulkan) `DecodeFront` completion
+    /// timeline signalled immediately before `land_gate`: proves `DecodeFront`
+    /// and its trailing `SHADER_WRITE -> HOST_READ` barrier have completed
+    /// before `DecodeReactor` reads `ready_slot`, `front_sources_host`, or
+    /// exposes `file` to `Look::look`. `None` on in-kernel-parked backends (CUDA).
+    pub front_done: Option<Timeline<seismic::timeline::Reached>>,
     pub land_gate: Timeline<seismic::timeline::Gate>,
     pub host_done: Timeline<seismic::timeline::Reached>,
     pub file_gate: Timeline<seismic::timeline::Gate>,
@@ -159,6 +165,11 @@ pub(crate) fn signal_zero_dma_with(
 /// Hardware timeline handles owned by one unified streamed decode bank.
 #[derive(Clone)]
 pub(crate) struct FlightGates {
+    /// Boundary-parked (`!parks_in_kernels`, Vulkan) `DecodeFront` completion
+    /// timeline signalled on `DecodeFront`'s existing submission right before
+    /// `land_gate`. `None` on in-kernel-parked backends (CUDA), where
+    /// `__threadfence_system()` + `st.release.sys` orders host visibility.
+    pub front_done: Option<Timeline<seismic::timeline::Reached>>,
     pub land_gate: Timeline<seismic::timeline::Gate>,
     pub land_gate_dev_addr: u64,
     pub host_done: Timeline<seismic::timeline::Reached>,
@@ -168,11 +179,19 @@ pub(crate) struct FlightGates {
 }
 
 impl FlightGates {
-    /// Allocate the 4 hardware timelines for `device`. Backends that expose
+    /// Allocate the hardware timelines for `device`. Backends that expose
     /// device-addressable 32-bit gate words (CUDA) enable GPU self-gating;
-    /// backends using `vk::Semaphore` timelines (Vulkan) leave dev addrs at `0`
-    /// so `DecodeReactor` handles the zero-DMA fast path.
+    /// boundary-parked backends (`!parks_in_kernels`, Vulkan) additionally
+    /// allocate `front_done` so `DecodeReactor` waits for `DecodeFront`'s
+    /// submission and trailing host-read barrier before reading `ready_slot`
+    /// or `front_sources_host`.
     pub(crate) fn new(device: &Device) -> Result<Self, String> {
+        let front_done = (!device.backend().parks_in_kernels())
+            .then(|| {
+                Timeline::<seismic::timeline::Reached>::new(device)
+                    .map_err(|err| format!("failed to create decode front_done timeline: {err}"))
+            })
+            .transpose()?;
         let land_gate = Timeline::<seismic::timeline::Gate>::new(device)
             .map_err(|err| format!("failed to create decode land gate timeline: {err}"))?;
         let land_gate_dev_addr = land_gate.device_address().unwrap_or(0);
@@ -184,6 +203,7 @@ impl FlightGates {
         let completed_gen = Timeline::<seismic::timeline::Reached>::new(device)
             .map_err(|err| format!("failed to create decode completed_gen timeline: {err}"))?;
         Ok(Self {
+            front_done,
             land_gate,
             land_gate_dev_addr,
             host_done,
@@ -191,6 +211,18 @@ impl FlightGates {
             file_gate_dev_addr,
             completed_gen,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_front_done(device: &Device) -> Result<Self, String> {
+        let mut gates = Self::new(device)?;
+        if gates.front_done.is_none() {
+            gates.front_done = Some(
+                Timeline::<seismic::timeline::Reached>::new(device)
+                    .map_err(|err| format!("failed to create decode front_done timeline: {err}"))?,
+            );
+        }
+        Ok(gates)
     }
 
     /// Best-effort unblock of BOTH `land_gate` and `file_gate` after a terminal

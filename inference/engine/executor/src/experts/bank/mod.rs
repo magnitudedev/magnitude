@@ -1528,11 +1528,12 @@ pub(super) fn land_decode_misses_unified_with(
 ) -> Result<super::transport::DecodeLanding, String> {
     let shared = watcher.shared();
     if shared.parks.kept() {
-        // On boundary-parked backends (Vulkan), unified decode gates on
-        // `DecodeReactor`'s timeline rather than `ParkKind::Land`. Reaching
-        // `land_decode_misses_unified_with` proves `DecodeFront` for
-        // `(layer, sequence)` has completed on the GPU and its `file` table
-        // writes are host-visible: expose them to `Look::look` immediately.
+        // On boundary-parked backends (Vulkan), `DecodeReactor` waits for
+        // `DecodeFront`'s `front_done` timeline semaphore (signalled after
+        // `DirectBatch::end_command()`'s `SHADER_WRITE -> HOST_READ` barrier)
+        // before calling `land_decode_misses_unified_with`, proving `DecodeFront`
+        // for `(layer, sequence)` has completed and its `file` table writes are
+        // host-visible: expose them to `Look::look` now (#663).
         shared.parks.mark_decode_front_visible(layer, sequence);
     }
     let park_guard = transport.io_plane().enter_demand_claim(copies::LINK_H2D);

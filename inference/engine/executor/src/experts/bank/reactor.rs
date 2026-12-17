@@ -266,6 +266,10 @@ impl DecodeReactor {
     /// Start a persistent zero-switch decode DMA reactor for `device`.
     pub(crate) fn start(device: &Device, transport: Arc<ExpertTransport>) -> Result<Self, String> {
         let gates = FlightGates::new(device)?;
+        Self::start_with_gates(gates, transport)
+    }
+
+    fn start_with_gates(gates: FlightGates, transport: Arc<ExpertTransport>) -> Result<Self, String> {
         let slot_count = transport.decode_source_slot_count().max(1);
         let shared = Arc::new(ReactorShared {
             ring: FlightSlotRing::new(slot_count),
@@ -615,6 +619,7 @@ impl DecodeReactor {
             back_sources,
             file_sources,
             ready_slot,
+            front_done: self.gates.front_done.clone(),
             land_gate: self.gates.land_gate.clone(),
             host_done: self.gates.host_done.clone(),
             file_gate: self.gates.file_gate.clone(),
@@ -975,6 +980,15 @@ fn retire_completed_landings(shared: &ReactorShared, retired: Vec<DecodeLanding>
     retire_landings(shared, retired, true);
 }
 
+fn query_front_done(gates: &FlightGates, gen: u64) -> Result<bool, String> {
+    match &gates.front_done {
+        Some(front_done) => front_done
+            .reached(gen)
+            .map_err(|err| format!("front_done timeline query failed for gen {gen}: {err}")),
+        None => Ok(true),
+    }
+}
+
 fn reactor_loop(shared: Arc<ReactorShared>, gates: FlightGates) {
     reactor_loop_with(
         shared,
@@ -1182,6 +1196,18 @@ fn reactor_loop_with_retire(
             shared.cv.notify_all();
             continue;
         }
+        // On boundary-parked backends (Vulkan, `gates.front_done.is_some()`),
+        // `routed_stage_host`'s `gl_ScopeDevice` barrier does NOT flush GPU L2
+        // to host RAM; only `DecodeFront`'s trailing `SHADER_WRITE -> HOST_READ`
+        // barrier + `front_done` timeline signal proves `ready_slot`,
+        // `front_sources_host`, and `file` are host-visible (#663).
+        let front_ready = match query_front_done(&gates, cursor) {
+            Ok(ready) => ready,
+            Err(err) => {
+                record_terminal_progress_fault(&shared, &gates, cursor, submitted_now, err);
+                break;
+            }
+        };
         let slot = ((cursor - 1) as usize) % slot_count;
         let ready_words = match shared.transport.decode_ready_slot_words(slot) {
             Ok(w) => w,
@@ -1190,10 +1216,15 @@ fn reactor_loop_with_retire(
                 break;
             }
         };
-        let ready_gen = ready_words.load_u64(READY_RING_READY_GEN as usize);
-        std::sync::atomic::fence(Ordering::Acquire);
+        let ready_gen = if front_ready {
+            let gen = ready_words.load_u64(READY_RING_READY_GEN as usize);
+            std::sync::atomic::fence(Ordering::Acquire);
+            gen
+        } else {
+            0
+        };
 
-        if ready_gen == cursor {
+        if front_ready && ready_gen == cursor {
             if let Some(started) = wait_started.take() {
                 shared.observe_layer_compute(started.elapsed());
             }
@@ -3372,5 +3403,71 @@ mod tests {
             "zero-DMA SplitWave SM-stage flight must signal file_gate"
         );
         f2.completed_gen.reach(f2.gen).expect("reach f2");
+    }
+
+    /// Regression test for Issue #663 (AMD Vulkan discrete unified decode):
+    /// on boundary-parked backends (`gates.front_done.is_some()`), `DecodeReactor`
+    /// MUST NOT consume `ready_slot` or signal `land_gate` while `front_done`
+    /// has not yet reached `cursor`, even if `READY_RING_READY_GEN` has already
+    /// landed in host memory ahead of unflushed GPU L2 lines (`front_sources_host`,
+    /// `READY_RING_FLAGS`, `READY_RING_STAGE_COUNT`, `file`). Only once
+    /// `front_done` reaches `cursor` (after `DecodeFront`'s trailing
+    /// `SHADER_WRITE -> HOST_READ` barrier) may the flight settle.
+    #[test]
+    fn boundary_parked_front_done_gates_ready_slot_until_decode_front_completes() {
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            seismic::BackendName::Cpu,
+        )
+        .unwrap();
+        let (transport, _file, _events) = crate::experts::transport::make_decode_dma_transport(8, 2);
+        let gates = FlightGates::with_front_done(&device).expect("boundary-parked gates");
+        let reactor = DecodeReactor::start_with_gates(gates, Arc::clone(&transport))
+            .expect("start boundary-parked reactor");
+
+        let f1 = reactor
+            .prepare_flight(0, 0, 1, 2, true, false, false)
+            .expect("prepare flight");
+        let front_done = f1
+            .front_done
+            .as_ref()
+            .expect("boundary-parked flight carries front_done")
+            .clone();
+        let slot1 = reactor.shared.ring.slot_for(f1.gen);
+        let ready1 = transport.decode_ready_slot_words(slot1).expect("ready1");
+
+        // Simulate AMD RDNA2 PCIe reordering: `READY_RING_READY_GEN` lands in
+        // host memory BEFORE `front_done` signals (while `READY_RING_STAGE_COUNT`
+        // still carries an out-of-range/stale value in unflushed GPU L2).
+        ready1.store(READY_RING_FLAGS as usize, 0);
+        ready1.store(READY_RING_STAGE_COUNT as usize, -999);
+        std::sync::atomic::fence(Ordering::Release);
+        ready1.store_u64(READY_RING_READY_GEN as usize, f1.gen);
+        reactor.commit_flight(f1.gen);
+
+        // Give the reactor thread multiple poll cycles; it must remain gated on
+        // `front_done` and neither panic on stale `stage_count` nor signal gates.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !f1.land_gate.signalled(f1.gen).expect("land_gate query"),
+            "DecodeReactor must not observe ready_slot or open land_gate before front_done reaches gen"
+        );
+        assert!(
+            !f1.file_gate.signalled(f1.gen).expect("file_gate query"),
+            "DecodeReactor must not open file_gate before front_done reaches gen"
+        );
+
+        // Now flush the coherent descriptor words and signal `front_done` as
+        // `DecodeFront`'s `vkQueueSubmit2` does after `SHADER_WRITE -> HOST_READ`.
+        ready1.store(READY_RING_STAGE_COUNT as usize, 3);
+        std::sync::atomic::fence(Ordering::Release);
+        front_done.reach(f1.gen).expect("signal front_done");
+
+        reactor
+            .drain_through(f1.gen)
+            .expect("flight must settle cleanly once front_done reaches gen");
+        assert!(f1.land_gate.signalled(f1.gen).expect("land_gate query"));
+        assert!(f1.file_gate.signalled(f1.gen).expect("file_gate query"));
+        f1.completed_gen.reach(f1.gen).expect("reach f1");
     }
 }
