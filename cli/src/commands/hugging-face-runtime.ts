@@ -7,6 +7,7 @@ import {
   filterAndSortModels,
   formatQuantLabel,
   isExploreModelSort,
+  isPerformanceFilterActive,
   quantBitWidth,
   catalogVariantOfName,
   formatStorageSize,
@@ -35,6 +36,7 @@ import {
   Models,
   ModelSourceUnavailable,
   ModelVersionNotRunnable,
+  shellArgument,
   type CandidateInspection,
   type CandidateVersion,
   type ContextChoice,
@@ -108,11 +110,13 @@ export interface SearchView {
   readonly query: string
   readonly response: { readonly results: readonly CheckedSearchResult[]; readonly nextCursor: Option.Option<string> }
   readonly memory: ServingMemory
+  readonly options?: { readonly limit: number | undefined; readonly sort: ExploreModelSort; readonly filter: ModelPerformanceFilter }
 }
 
 const reasonsLine = (reasons: readonly UnsupportedReason[]) => unsupportedReasonMessages(reasons).join(". ")
 
-export const renderSearch = ({ query, response, memory }: SearchView): string => {
+export const renderSearch = ({ query, response, memory, options }: SearchView): string => {
+  const { limit, sort, filter } = options ?? { limit: undefined, sort: "default", filter: EMPTY_PERFORMANCE_FILTER }
   const supported = response.results.flatMap((result) => Option.isSome(result.unsupported) ? [] : Option.match(result.recommended, {
     onNone: () => [],
     onSome: (recommended) => [{ result, recommended }],
@@ -122,8 +126,11 @@ export const renderSearch = ({ query, response, memory }: SearchView): string =>
     onNone: () => [],
     onSome: (reasons) => [{ result, reasons }],
   }))
+  const emptyMessage = isPerformanceFilterActive(filter)
+    ? "No models on this page match the selected filters."
+    : `No Hugging Face models that run in Magnitude match ${quoted(query)}.`
   const supportedSection = supported.length === 0
-    ? [unchecked.length === 0 ? `No Hugging Face models that run in Magnitude match ${quoted(query)}.` : `Hugging Face models matching ${quoted(query)}`]
+    ? [unchecked.length === 0 ? emptyMessage : `Hugging Face models matching ${quoted(query)}`]
     : [
         `Hugging Face models matching ${quoted(query)}`,
         "",
@@ -165,7 +172,15 @@ export const renderSearch = ({ query, response, memory }: SearchView): string =>
     ...uncheckedSection,
     ...unsupportedSection,
     ...(supported.length + unchecked.length > 0 ? ["", "See every quant: magnitude models show <repository>"] : []),
-    ...Option.toArray(Option.map(response.nextCursor, (cursor) => `More results: magnitude models search ${quoted(query)} --more '${cursor}'`)),
+    ...Option.toArray(Option.map(response.nextCursor, (cursor) => [
+      "More results: magnitude models search",
+      "--more", shellArgument(cursor, process.platform),
+      ...(limit === undefined ? [] : ["--limit", String(limit)]),
+      ...(sort === "default" ? [] : ["--sort", sort]),
+      ...(filter.fitsOnly ? ["--fits"] : []),
+      ...(filter.minSpeed === null ? [] : ["--min-speed", String(filter.minSpeed)]),
+      "--", shellArgument(query, process.platform),
+    ].join(" "))),
   ].join("\n"))
 }
 
@@ -253,6 +268,7 @@ export const readSearch = (
       query,
       response: { results, nextCursor: page.nextCursor },
       memory: deriveHardwareRoles(hardware).servingMemory,
+      options: { limit: Option.getOrUndefined(limit), sort, filter },
     }
   }),
 )))
