@@ -1191,6 +1191,29 @@ impl StateStorePlan {
     /// The history a causal draft head's graphs bind: its own token rows and,
     /// when its attention selects, its indexer's two domains. The store
     /// holds nothing else.
+    /// Finite sliding-window bound (`Some(max_rows)`, e.g. `Some(128)` for
+    /// DeepSeek-V4.1 DSpark) when this store has zero recurrent components and
+    /// every non-shared history domain is a finite `HistoryDomainKind::Window`.
+    /// Returns `None` when the store keeps recurrent state or any layer attends
+    /// unbounded full/block history (`HistoryDomainKind::Token | Block`).
+    pub fn finite_window(&self) -> Option<usize> {
+        if !self.recurrent_components.is_empty() {
+            return None;
+        }
+        let mut max_window: Option<usize> = None;
+        for domain in &self.domains {
+            match domain.kind {
+                magnitude_state::HistoryDomainKind::Window { rows } => {
+                    max_window = Some(max_window.map_or(rows, |cur| cur.max(rows)));
+                }
+                magnitude_state::HistoryDomainKind::Shared { .. } => {}
+                magnitude_state::HistoryDomainKind::Token
+                | magnitude_state::HistoryDomainKind::Block { .. } => return None,
+            }
+        }
+        max_window
+    }
+
     pub(crate) fn head_geometry(&self) -> Result<HeadHistoryGeometry, String> {
         let rows = |read: usize, store: &HistoryStorePlan| -> Result<DomainRows, String> {
             Ok(DomainRows {
@@ -1511,6 +1534,11 @@ impl ResourcePlan {
     }
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Finite sliding-window bound of `head_state` ([`StateStorePlan::finite_window`]).
+    pub fn head_window(&self) -> Option<usize> {
+        self.head_state.as_ref().and_then(StateStorePlan::finite_window)
     }
     pub fn retained_entry_bytes(&self) -> u64 {
         self.retained_entry_bytes
@@ -1915,6 +1943,11 @@ impl StateResourcePlan {
 
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Finite sliding-window bound of `head_state` ([`StateStorePlan::finite_window`]).
+    pub fn head_window(&self) -> Option<usize> {
+        self.head_state.as_ref().and_then(StateStorePlan::finite_window)
     }
 
     /// Unsharded rank-0 workload state bytes owned by `head_state` (speculative

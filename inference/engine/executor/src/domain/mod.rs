@@ -2644,6 +2644,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.execution.load().parks_drafter_for_prefill()
     }
 
+    /// Finite sliding-window bound of the attached drafter head
+    /// (`StateResourcePlan::head_window`), e.g. `Some(128)` for DSpark.
+    pub fn head_window(&self) -> Option<usize> {
+        self.execution.resources().head_window()
+    }
+
     /// Whether the optional drafter head is currently bound on the device.
     pub fn head_is_bound(&self) -> bool {
         self.family.head_is_bound()

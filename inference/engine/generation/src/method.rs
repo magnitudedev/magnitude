@@ -439,6 +439,15 @@ pub trait Method: Send + Sync {
     fn is_adaptive_draft(&self) -> bool {
         false
     }
+    /// Finite sliding-window bound (`Some(W)`, e.g. `Some(128)` for DSpark)
+    /// when every layer of the drafter's own history is a finite sliding window
+    /// with zero recurrent state. Non-closing prefill chunks strictly more than
+    /// `W` tokens before the next retention checkpoint or prompt end are
+    /// evicted before any draft reads them, so prefill skips target feature
+    /// fusion and drafter priming on those chunks (preserving `windowed_tail`).
+    fn history_window(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Where and how a prompt chunk's drafter entry primes on the device behind

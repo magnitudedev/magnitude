@@ -6,7 +6,7 @@
 //! same stream, so their total times compare directly.
 
 use super::{DraftController, DraftLoad, DraftRegimeId, RoundChoice, RoundCosts, TargetRegimeId, TimedLaunch};
-use crate::{PassShape, TargetTimingKey};
+use crate::TargetTimingKey;
 use magnitude_executor::{LaunchDuration, StreamedVerifyPrior, TokenId};
 use std::{sync::Arc, time::Duration};
 
@@ -4891,5 +4891,139 @@ fn new_request_resets_plain_and_neural_streaks() {
     assert_eq!(
         stats.neural_streak, 0,
         "a new request must not inherit the previous request's neural_streak"
+    );
+}
+
+/// Regression for #649: on SSD-streamed MoE (RTX Spark N1X + DeepSeek-V4.1-Flash + DSpark),
+/// when `DecodePassScorer` seals mixed `F > 0` verify passes that take ~532 ms while live
+/// plain decode takes ~84 ms (and `avg_acc ~ 1.5`), `DraftController` must:
+/// 1. Observe the mixed `F > 0` verify outcomes without contaminating `TargetTimingKey::pure`
+///    buckets (no `F > 0` timing black hole);
+/// 2. Rapidly calibrate live `V(1)` when unmeasured `V(1)` coincides with slow verify
+///    exceeding `StreamedVerifyPrior`, and switch to plain decode (`generated == 0`);
+/// 3. Carry over proven same-regime timings across power-of-2 `context_class` crossings
+///    (`510 -> 520`, `512 -> 1024`) instead of regressing back into 532 ms drafting.
+#[test]
+fn issue_649_mixed_f_gt_0_slow_ssd_verify_calibrates_v1_and_switches_to_plain() {
+    let load = Arc::new(DraftLoad::default());
+    // Optimistic analytical prior with positive `front_stall_saved_by_row` so
+    // `DecodePassScorer` seals mixed `F > 0` passes on drafting rounds.
+    load.observe_streamed(Some(StreamedVerifyPrior {
+        regime_epoch: 1,
+        verify_seconds: vec![0.085, 0.110, 0.130, 0.145, 0.155, 0.165, 0.175, 0.185],
+        compute_seconds: vec![0.025, 0.032, 0.038, 0.044, 0.050, 0.056, 0.062, 0.068],
+        io_seconds: vec![0.085, 0.110, 0.130, 0.145, 0.155, 0.165, 0.175, 0.185],
+        front_waste_per_row: vec![0.005; 7],
+        front_stall_saved_by_row: vec![0.060, 0.040, 0.025, 0.015, 0.010, 0.005, 0.002],
+        vram_knee_rows: None,
+        ..Default::default()
+    }));
+
+    let mut ctrl = DraftController::new(7, Arc::clone(&load));
+    let mut mixed_seen = false;
+    let mut plain_rounds = 0usize;
+    let mut position = 490usize;
+
+    // Run 30 rounds crossing the 512 -> 1024 context-class boundary mid-stream:
+    // plain decode = 84 ms (11.9 tok/s), DSpark draft = 20 ms + verify = 532 ms,
+    // accepted = 1.5 tokens on average (~4.5 tok/s, 2.6x slower than plain).
+    for step in 0..30usize {
+        let g = ctrl.generate(7, position, true);
+        if g == 0 {
+            plain_rounds += 1;
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(84))),
+                1,
+                1,
+            );
+            ctrl.committed(&[TokenId(1)]);
+            position += 1;
+        } else {
+            ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_millis(20))),
+                1,
+                g,
+            );
+            let block: Vec<TokenId> = (1..=g as u32).map(TokenId).collect();
+            ctrl.drafted(g, &block, None);
+            let v = ctrl.verify(7);
+            let total_rows = ctrl
+                .sealed_plan()
+                .map_or(v + 1, |plan| {
+                    if plan.front > 0 {
+                        mixed_seen = true;
+                    }
+                    plan.total_rows()
+                });
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(532))),
+                1,
+                total_rows,
+            );
+            let acc = if step % 2 == 0 { 1 } else { 2 }.min(v);
+            let mut committed = block[..acc].to_vec();
+            committed.push(TokenId(99));
+            ctrl.committed(&committed);
+            position += committed.len();
+        }
+    }
+
+    assert!(
+        mixed_seen,
+        "test must exercise mixed F > 0 sealed verify passes"
+    );
+    assert!(
+        plain_rounds >= 15,
+        "controller must observe 532ms mixed F > 0 verify, rapidly calibrate live V(1)=84ms, and switch to plain decode (got only {plain_rounds}/30 plain rounds)"
+    );
+
+    // Crossing into a fresh power-of-2 context class (position 1025 -> ctx 2048)
+    // in the same regime must carry over proven timings and stay plain (at most
+    // an isolated periodic LOOK_SHARE probe, never sustained 532ms drafting).
+    let mut post_crossing_plain = 0usize;
+    let mut pos_after = 1025usize;
+    for step in 0..10usize {
+        let g = ctrl.generate(7, pos_after, true);
+        if g == 0 {
+            post_crossing_plain += 1;
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(84))),
+                1,
+                1,
+            );
+            ctrl.committed(&[TokenId(1)]);
+            pos_after += 1;
+        } else {
+            assert!(
+                ctrl.choice().look,
+                "post-crossing drafting at step {step} must only be an isolated periodic look, not steady drafting"
+            );
+            ctrl.timed(
+                TimedLaunch::Draft,
+                Some(LaunchDuration::settled(Duration::from_millis(20))),
+                1,
+                g,
+            );
+            let block: Vec<TokenId> = (1..=g as u32).map(TokenId).collect();
+            ctrl.drafted(g, &block, None);
+            let v = ctrl.verify(7);
+            let total_rows = ctrl.sealed_plan().map_or(v + 1, |plan| plan.total_rows());
+            ctrl.timed(
+                TimedLaunch::Target,
+                Some(LaunchDuration::settled(Duration::from_millis(532))),
+                1,
+                total_rows,
+            );
+            ctrl.committed(&[TokenId(1), TokenId(99)]);
+            pos_after += 2;
+        }
+    }
+    assert!(
+        post_crossing_plain >= 8,
+        "crossing into a new context_class in the same streamed regime must stay plain instead of regressing to 532ms drafting (got {post_crossing_plain}/10 plain rounds)"
     );
 }

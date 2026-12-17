@@ -25,6 +25,7 @@ pub struct DFlash {
     adaptive: Option<Arc<DraftLoad>>,
     max_entry_rows: Option<usize>,
     defer_prefill_priming: bool,
+    history_window: Option<usize>,
 }
 
 impl DFlash {
@@ -44,7 +45,14 @@ impl DFlash {
             adaptive: None,
             max_entry_rows: None,
             defer_prefill_priming: false,
+            history_window: None,
         })
+    }
+    /// Declare the drafter's finite sliding-window bound (e.g. `128` for
+    /// DSpark) derived from `StateResourcePlan::head_window`.
+    pub fn with_history_window(mut self, window: usize) -> Self {
+        self.history_window = Some(window.max(1));
+        self
     }
     /// Cap every emitted `Operation::Head` to at most `max_entry_rows` rows
     /// without deferring prompt-chunk priming.
@@ -157,5 +165,8 @@ impl Method for DFlash {
     }
     fn is_adaptive_draft(&self) -> bool {
         self.adaptive.is_some()
+    }
+    fn history_window(&self) -> Option<usize> {
+        self.history_window
     }
 }

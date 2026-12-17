@@ -1129,11 +1129,14 @@ impl MethodState for DrafterState {
         if let Some(next) = next {
             self.suffix.push_token(next);
         }
-        // When the drafter is runtime-yielded, skip all head feature reads and
-        // `Operation::Head` priming so prefill stays purely target-only while
-        // preserving zero-cost `PLD` suffix indexing and contiguous `skipped`
-        // accounting for clean future re-activation.
-        if self.is_drafter_yielded() {
+        // Skip head feature reads and `Operation::Head` priming when either:
+        // - the drafter is runtime-yielded, or
+        // - this non-closing prefill chunk lies strictly outside the drafter's
+        //   finite sliding window (`features.is_none() && primed.is_none() && next.is_none()`).
+        // Both preserve zero-cost `PLD` suffix indexing and exact contiguous
+        // `skipped` accounting (`position + tail.rows() + skipped == target_position`).
+        let window_skipped = features.is_none() && primed.is_none() && next.is_none();
+        if self.is_drafter_yielded() || window_skipped {
             if !is_idle {
                 return Err(format!("{name} method already has unresolved work"));
             }
@@ -1145,9 +1148,11 @@ impl MethodState for DrafterState {
                     *anchor = None;
                 }
                 HistoryState::OwnHistory { tail, skipped, .. } => {
+                    let dropped = tail.pending_len() + usize::from(tail.has_open());
                     *tail = OwnHistoryTail::Empty;
                     *skipped = skipped
-                        .checked_add(tokens.len())
+                        .checked_add(dropped)
+                        .and_then(|s| s.checked_add(tokens.len()))
                         .ok_or_else(|| format!("{name} drafter position exhausted"))?;
                 }
             }

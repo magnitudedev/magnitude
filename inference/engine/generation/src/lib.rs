@@ -380,6 +380,10 @@ pub struct Generation {
     reconciliation_target: usize,
     resident: bool,
     prefix_reuse: PrefixReuse,
+    /// Planned intermediate prompt retention boundaries (`cache_points` and
+    /// dynamic peer branch points) that must retain a full finite sliding
+    /// window for windowed drafters.
+    prefix_stops: BTreeSet<usize>,
     finish: Option<FinishReason>,
     method_factory: Arc<dyn Method>,
     method: Box<dyn MethodState>,
@@ -491,6 +495,7 @@ impl Generation {
             reconciliation_target: 0,
             resident: false,
             prefix_reuse: PrefixReuse::Reusable { partition: None },
+            prefix_stops: BTreeSet::new(),
             finish,
             method_factory,
             method,
@@ -596,6 +601,40 @@ impl Generation {
         }
         self.prefix_reuse = reuse;
         Ok(())
+    }
+
+    /// Record planned prompt retention boundaries (`cache_points` / branch
+    /// points) so a finite-window drafter primes the full window leading into
+    /// each checkpoint while skipping chunks strictly outside every window.
+    pub fn set_prefix_stops(&mut self, stops: &[usize]) {
+        self.prefix_stops.clear();
+        self.prefix_stops.extend(stops.iter().copied());
+    }
+
+    /// Add a dynamically introduced peer branch boundary.
+    pub fn add_prefix_stop(&mut self, stop: usize) {
+        self.prefix_stops.insert(stop);
+    }
+
+    /// Whether a non-closing prefill chunk ending at `end` lies strictly
+    /// outside the drafter's finite sliding window (`Method::history_window`)
+    /// relative to the next planned retention stop or prompt end, so its rows
+    /// are guaranteed to be evicted before any draft or checkpoint reads them.
+    fn skips_prefill_window(&self, end: usize) -> bool {
+        let Some(window) = self.method_factory.history_window() else {
+            return false;
+        };
+        if end >= self.prompt.len() {
+            return false;
+        }
+        let next_stop = self
+            .prefix_stops
+            .range(end..)
+            .next()
+            .copied()
+            .unwrap_or(self.prompt.len())
+            .min(self.prompt.len());
+        end.saturating_add(window) < next_stop
     }
 
     /// The partition this request shares prefixes within, if any.
@@ -830,7 +869,9 @@ impl Generation {
             }
             RoundPlan::Prefill { end } => {
                 let position = self.resident_position;
-                if !self.suppresses_prefill_head() && (end < self.prompt.len() || end - position > 1)
+                if !self.suppresses_prefill_head()
+                    && !self.skips_prefill_window(end)
+                    && (end < self.prompt.len() || end - position > 1)
                 {
                     let effects = self.method.prepare_prefill(
                         request,
@@ -1400,7 +1441,7 @@ impl Generation {
         drafter: Option<DevicePriming>,
     ) -> Result<RoundState, String> {
         let mut requirements = self.method_factory.requires();
-        if self.suppresses_prefill_head() {
+        if self.suppresses_prefill_head() || self.skips_prefill_window(end) {
             requirements.prefill_demand = Demand::NONE;
             requirements.closing_demand = Demand::NONE;
             requirements.head = false;
@@ -1479,21 +1520,38 @@ impl Generation {
         if position < self.reconciliation_target {
             return Ok(Vec::new());
         }
-        let skipped = self.method.device_priming().map_or(0, |p| p.skipped);
-        let mut drafter = forward.prime.as_ref().map(|prime| DevicePriming {
-            position: prime.position + prime.tokens.len(),
-            skipped,
-            pairs_previous: prime.boundary,
-        });
+        let base_drafter = self.method.device_priming();
+        let skipped = base_drafter.map_or(0, |p| p.skipped);
+        let mut drafter = match &forward.prime {
+            Some(prime) => Some(DevicePriming {
+                position: prime.position + prime.tokens.len(),
+                skipped,
+                pairs_previous: prime.boundary,
+            }),
+            None if self.skips_prefill_window(position) => base_drafter.map(|p| DevicePriming {
+                position: p.position,
+                skipped: p.skipped.saturating_add(forward.tokens.len()),
+                pairs_previous: false,
+            }),
+            None => None,
+        };
         // The last chunk ends the prompt, the one that selects.
         let mut planned = Vec::new();
         for chunk in self.layout.group_chunks(position, chunk_rows, stop, chunks)? {
             let next = self.prefill_round(chunk.start, chunk.end, drafter)?.forward().clone();
-            drafter = next.prime.as_ref().map(|prime| DevicePriming {
-                position: prime.position + prime.tokens.len(),
-                skipped,
-                pairs_previous: prime.boundary,
-            });
+            drafter = match &next.prime {
+                Some(prime) => Some(DevicePriming {
+                    position: prime.position + prime.tokens.len(),
+                    skipped: drafter.map_or(skipped, |p| p.skipped),
+                    pairs_previous: prime.boundary,
+                }),
+                None if self.skips_prefill_window(chunk.end) => drafter.map(|p| DevicePriming {
+                    position: p.position,
+                    skipped: p.skipped.saturating_add(chunk.end - chunk.start),
+                    pairs_previous: false,
+                }),
+                None => None,
+            };
             planned.push(next.into_operation(request, chunk.start, None)?);
         }
         Ok(planned)
@@ -2144,6 +2202,12 @@ impl StartedRound {
     /// The generation as it was when the round started.
     pub fn generation(&self) -> &Generation {
         &self.generation
+    }
+
+    /// Record a dynamically introduced peer branch boundary on the underlying
+    /// generation.
+    pub fn add_prefix_stop(&mut self, stop: usize) {
+        self.generation.add_prefix_stop(stop);
     }
 
     /// See [`Generation::timed`].
@@ -3088,5 +3152,165 @@ mod seal_front_pass_real_pricing_tests {
             panic!("expected multi-token prefill chunk");
         };
         assert!(started.round_forward().demand.contains(Demand::FEATURES));
+    }
+
+    /// Regression for #649(b): a finite-window DFlash/DSpark drafter (`history_window = 128`)
+    /// must skip `Demand::FEATURES` and drafter priming on non-closing prefill chunks strictly
+    /// outside its sliding window (restoring `windowed_tail` early-exit blocks and avoiding
+    /// wasted tap fusion + head KV injection), while priming the full trailing window into
+    /// every planned prefix retention stop and into prompt end with exact `skipped` accounting.
+    #[test]
+    fn finite_window_dflash_skips_out_of_window_prefill_features_and_primes_trailing_window() {
+        use crate::DFlash;
+        use magnitude_executor::{FeatureReader, FeatureRef, FeatureRows, Sampling, Shaping};
+
+        struct DummyReader;
+        impl FeatureReader for DummyReader {
+            fn read(
+                &mut self,
+                span: &magnitude_executor::FeatureSpan,
+            ) -> Result<FeatureRows, String> {
+                FeatureRows::new(Arc::from(vec![0u8; span.count * 4]), span.count)
+                    .map_err(|error| error.to_string())
+            }
+        }
+
+        let make_gen = |stops: &[usize]| {
+            let prompt: Vec<TokenId> = (1..=2500).map(TokenId).collect();
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 16,
+                context_limit: 4096,
+                vocabulary: 4096,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping {
+                    temperature: 0.0,
+                    ..Shaping::default()
+                },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::DFlash { proposals: 5 },
+                end_of_generation: EndOfGeneration::default(),
+                reasoning_budget: None,
+            };
+            let method = Arc::new(
+                DFlash::new("dspark-window-test", 5)
+                    .unwrap()
+                    .with_history_window(128)
+                    .adaptive(),
+            );
+            let mut generation = Generation::new_with_method(
+                prompt,
+                InputLayout::new(2500, Vec::new()).unwrap(),
+                options,
+                None,
+                method,
+            )
+            .unwrap();
+            generation
+                .set_prefix_reuse(PrefixReuse::Reusable { partition: None })
+                .unwrap();
+            generation.set_prefix_stops(stops);
+            generation.resume_at(None).unwrap();
+            generation
+        };
+
+        // 1. No intermediate prefix stops: chunks 0..3 (`0..2048`, each >128 tokens before 2500)
+        //    skip `Demand::FEATURES` and `prime`; chunk 4 (`2048..2500`, closing) primes.
+        let mut generation = make_gen(&[]);
+        let Ok(RoundStart::Target(started0)) =
+            generation.start_round(RequestId(1), 512, FrontGrant::Plain)
+        else {
+            panic!("expected chunk 0");
+        };
+        assert_eq!(started0.round_forward().demand, Demand::NONE);
+        assert!(started0.round_forward().prime.is_none());
+        let planned = started0
+            .planned_prefill(RequestId(1), 512, None, 4)
+            .unwrap();
+        assert_eq!(planned.len(), 4);
+        // Planned chunks 1, 2, 3 (`512..1024`, `1024..1536`, `1536..2048`) all skip features/priming.
+        for (idx, op) in planned[..3].iter().enumerate() {
+            let Operation::Forward { demand, prime, .. } = op else {
+                panic!("expected Forward op");
+            };
+            assert_eq!(
+                *demand,
+                Demand::NONE,
+                "planned chunk {} outside 128-token window must not demand features",
+                idx + 1
+            );
+            assert!(prime.is_none());
+        }
+        // Planned chunk 4 (`2048..2500`, closing) MUST demand features and prime from head pos 0.
+        let Operation::Forward { demand, prime, .. } = &planned[3] else {
+            panic!("expected closing Forward op");
+        };
+        assert!(demand.contains(Demand::FEATURES));
+        let prime4 = prime.as_ref().expect("closing chunk must prime DSpark window");
+        assert_eq!(prime4.position, 0, "head position stays contiguous at 0 after skipped chunks");
+        assert_eq!(prime4.tokens.len(), 2500 - 2048 - 1);
+
+        // Step through all 5 chunks and verify exact `method_checkpoint().accounts_for(2500)`.
+        let t0 = started0
+            .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut DummyReader)
+            .unwrap();
+        generation = started0.commit(t0).0;
+        for chunk_idx in 1..5 {
+            let Ok(RoundStart::Target(started)) =
+                generation.start_round(RequestId(1), 512, FrontGrant::Plain)
+            else {
+                panic!("expected chunk {chunk_idx}");
+            };
+            let is_last = chunk_idx == 4;
+            let (selected, features) = if is_last {
+                assert!(started.round_forward().demand.contains(Demand::FEATURES));
+                assert_eq!(started.round_forward().prime.as_ref().unwrap().position, 0);
+                let features = FeatureRef::logical(
+                    magnitude_executor::ResourceDomainId::new("test").unwrap(),
+                    2500 - 2048,
+                    4,
+                )
+                .unwrap();
+                (vec![TokenId(42)], Some(features))
+            } else {
+                assert_eq!(started.round_forward().demand, Demand::NONE);
+                assert!(started.round_forward().prime.is_none());
+                (Vec::new(), None)
+            };
+            let tr = started
+                .prepare_round_transition(RequestId(1), &selected, Vec::new(), features, &mut DummyReader)
+                .unwrap();
+            generation = started.commit(tr).0;
+        }
+        let ckpt = generation.method_checkpoint().unwrap();
+        assert!(
+            ckpt.accounts_for(2500),
+            "checkpoint must account for all 2500 prompt rows after skipping out-of-window chunks"
+        );
+
+        // 2. With an intermediate retention stop at 1024:
+        //    - chunk 0 (`0..512`, 512+128 < 1024) skips;
+        //    - chunk 1 (`512..1024`, leading into stop 1024) PRIMES!
+        let gen_stop = make_gen(&[1024]);
+        let Ok(RoundStart::Target(s0)) = gen_stop.start_round(RequestId(2), 512, FrontGrant::Plain)
+        else {
+            panic!("expected chunk 0 with stop");
+        };
+        assert_eq!(s0.round_forward().demand, Demand::NONE);
+        let planned_stop = s0
+            .planned_prefill(RequestId(2), 512, Some(1024), 2)
+            .unwrap();
+        assert_eq!(planned_stop.len(), 1);
+        let Operation::Forward { demand, prime, .. } = &planned_stop[0] else {
+            panic!("expected chunk 1");
+        };
+        assert!(
+            demand.contains(Demand::FEATURES),
+            "chunk ending at planned prefix stop 1024 must demand features to fill 128-token window"
+        );
+        assert!(prime.is_some());
     }
 }

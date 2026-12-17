@@ -353,6 +353,7 @@ fn build_single_execution_owner(
     let model = manifest.model.capped_to_execution_method(prepared_method);
     let max_entry_rows = Some(domain.execution_limits().max_launch_rows);
     let defer_prefill_priming = domain.parks_drafter_for_prefill();
+    let head_window = domain.head_window();
     let method = model
         .factory_for_domain(
             &manifest.package.identity.to_string(),
@@ -360,6 +361,7 @@ fn build_single_execution_owner(
             prepared_method.draft_rows(),
             max_entry_rows,
             defer_prefill_priming,
+            head_window,
         )
         .map_err(internal)?;
     if domain.execution_path() != manifest.path {
@@ -471,6 +473,7 @@ fn load_mesh_worker(
                     prepared_method.draft_rows(),
                     max_entry_rows,
                     defer_prefill_priming,
+                    None,
                 )
                 .map_err(internal)?;
             let service = manifest.service.clone();

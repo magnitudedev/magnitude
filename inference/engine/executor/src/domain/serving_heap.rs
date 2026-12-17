@@ -2656,6 +2656,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }))
     }
 
+    /// Whether this domain currently serves a partial (streamed) expert bank
+    /// (`!plan.whole_at(bank.slots())`).
+    pub fn is_partial_expert_bank(&self) -> bool {
+        self.family
+            .expert_bank()
+            .zip(self.expert_bank_plan())
+            .is_some_and(|(bank, plan)| !plan.whole_at(bank.slots()))
+    }
+
     /// Prior target-launch durations for a streamed decode launch of
     /// `sequences` requests, tagged with the expert bank's live physical
     /// `regime_epoch`. Returns `Ok(None)` for unbanked or whole-bank loads
@@ -2939,28 +2948,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         {
             let freed_bytes = self.head_component.own_bytes().unwrap_or(0);
             let should_yield = if let Some(plan) = self.expert_bank_plan().filter(|_| partial_bank) {
-                // On a partial expert bank, only park the drafter for sustained
-                // plain decode when freeing its VRAM relieves an active hold
-                // deficit, unlocks full `Whole` residency, or converts at least
-                // half of `freed_bytes` into new bank slots: parking 660 MB for
-                // 0-2 slots near the ceiling burns ~400-500 ms synchronously
-                // while stranding subsequent high-acceptance requests (e.g.
-                // structured JSON) off the drafter.
-                let charge = |slots| {
-                    plan.resident_charge(slots)
-                        .expect("invariant violated: a bank plan charges every size within its ceiling")
-                };
-                let est = self.resources.ledgers().device().estimate();
-                let hold_without = crate::experts::derived::slots_within(
-                    est.hold_room_with(0),
-                    (plan.floor(), current_slots),
-                    &|s| Ok::<_, std::convert::Infallible>(charge(s)),
-                )
-                .unwrap_or_else(|never| match never {});
-                let slots_with_yield = self.bank_slots_after_drafter_yield(plan, current_slots, freed_bytes);
-                let net_gained_bytes = charge(slots_with_yield).saturating_sub(charge(hold_without));
-                plan.whole_at(slots_with_yield)
-                    || (slots_with_yield > hold_without && net_gained_bytes.saturating_mul(2) >= freed_bytes)
+                if self.requests.is_empty() {
+                    // At a clean idle boundary, yielding an unprofitable drafter
+                    // incurs zero mid-request park stall and lets subsequent
+                    // prefills skip target feature fusion, tap writes, and head
+                    // KV injection (`suppresses_head_work()`), including for
+                    // banked MoE drafters (e.g. DSpark) whose non-banked
+                    // `head_component.own_bytes()` is smaller than one target
+                    // bank slot.
+                    true
+                } else {
+                    // On a partial expert bank mid-request, only park the
+                    // drafter for sustained plain decode when freeing its VRAM
+                    // relieves an active hold deficit, unlocks full `Whole`
+                    // residency, or converts at least half of `freed_bytes`
+                    // into new bank slots: parking 660 MB for 0-2 slots near
+                    // the ceiling burns ~400-500 ms synchronously while
+                    // stranding subsequent high-acceptance requests (e.g.
+                    // structured JSON) off the drafter.
+                    let charge = |slots| {
+                        plan.resident_charge(slots)
+                            .expect("invariant violated: a bank plan charges every size within its ceiling")
+                    };
+                    let est = self.resources.ledgers().device().estimate();
+                    let hold_without = crate::experts::derived::slots_within(
+                        est.hold_room_with(0),
+                        (plan.floor(), current_slots),
+                        &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+                    )
+                    .unwrap_or_else(|never| match never {});
+                    let slots_with_yield = self.bank_slots_after_drafter_yield(plan, current_slots, freed_bytes);
+                    let net_gained_bytes = charge(slots_with_yield).saturating_sub(charge(hold_without));
+                    plan.whole_at(slots_with_yield)
+                        || (slots_with_yield > hold_without && net_gained_bytes.saturating_mul(2) >= freed_bytes)
+                }
             } else {
                 // On a resident (`Whole`) MoE or dense model there is no
                 // partial expert bank waiting for VRAM, and plain decode with

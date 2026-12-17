@@ -704,6 +704,13 @@ impl State {
         }
     }
 
+    fn add_prefix_stop(&mut self, stop: usize) {
+        match self {
+            Self::Between(generation, _) => generation.add_prefix_stop(stop),
+            Self::Parked(round, ..) => round.add_prefix_stop(stop),
+        }
+    }
+
     fn wait(&self) -> Option<Wait> {
         match self {
             Self::Between(_, Stage::NonResident(wait) | Stage::Pending(_, wait))
@@ -739,6 +746,13 @@ impl Membership {
         match self {
             Self::Generation(generation) => generation,
             Self::Started(round) => round.generation(),
+        }
+    }
+
+    fn add_prefix_stop(&mut self, stop: usize) {
+        match self {
+            Self::Generation(generation) => generation.add_prefix_stop(stop),
+            Self::Started(round) => round.add_prefix_stop(stop),
         }
     }
 
@@ -1469,6 +1483,10 @@ struct Service<F: ProgramFamily> {
     /// Most recent 1-row-per-sequence plain target decode step duration
     /// (seconds), consumed once by runtime drafter yield counterfactual verification.
     last_plain_step_seconds: Option<f64>,
+    /// Most recent adaptive drafting signal observed from an active or just-retired
+    /// request, so idle-boundary `evaluate_runtime_drafter_yield` (`self.requests.is_empty()`)
+    /// can trigger Trigger A runtime drafter yield cleanly without mid-request stalls.
+    last_adaptive_yield_signal: Option<magnitude_executor::DrafterYieldSignal>,
     /// Boxed as it is made (`ExecutorDomain::with_family`). Declared last so
     /// `requests` and `prefix_cache` (which may hold `OwnedTensor`-backed
     /// `FeatureRef`s and `StateCheckpoint`s) drop while the domain's ledger
@@ -1779,6 +1797,7 @@ impl<F: ProgramFamily> Owner<F> {
                 wakes,
                 pre_submit: None,
                 last_plain_step_seconds: None,
+                last_adaptive_yield_signal: None,
             },
             pipeline: Pipeline::Idle(bindings),
         })
@@ -2128,6 +2147,8 @@ impl<F: ProgramFamily> Service<F> {
         let is_idle = members.is_none();
         let (prefix, stage) = if prefix_cache {
             let plan = self.plan_branches(path, generation.resume_bound(), &cache_points, members);
+            let stops: Vec<usize> = plan.branches.iter().copied().collect();
+            generation.set_prefix_stops(&stops);
             let stage = match plan.awaited {
                 Some((producer, through)) => Stage::AwaitingPrefix { producer, through },
                 None => Stage::NonResident(None),
@@ -2176,7 +2197,7 @@ impl<F: ProgramFamily> Service<F> {
         path: PrefixPath,
         bound: usize,
         cache_points: &[usize],
-        members: Option<&mut BTreeMap<RequestId, Member>>,
+        mut members: Option<&mut BTreeMap<RequestId, Member>>,
     ) -> BranchPlan {
         let resumed = self.prefix_cache.borrow().deepest(path, bound);
         let mut branches = BTreeSet::new();
@@ -2210,6 +2231,7 @@ impl<F: ProgramFamily> Service<F> {
         // The deepest shared prefix a live peer is still prefilling toward
         // and will cache at its branch point, with that peer's identity.
         let mut in_flight: Option<(RequestId, usize)> = None;
+        let mut added_peer_stops: Vec<(RequestId, usize)> = Vec::new();
         let live = self
             .requests
             .iter_mut()
@@ -2219,6 +2241,7 @@ impl<F: ProgramFamily> Service<F> {
             })
             .chain(
                 members
+                    .as_deref_mut()
                     .into_iter()
                     .flat_map(|members| members.iter_mut())
                     .filter_map(|(&id, member)| {
@@ -2229,12 +2252,16 @@ impl<F: ProgramFamily> Service<F> {
         for (peer_id, prefix, generation, outside) in live {
             let shared = path.shared_with_prompt_of(PrefixPath::of(generation));
             deepest = deepest.max(shared);
+            let before_len = prefix.branches.len();
             plan_branch(
                 &mut prefix.branches,
                 shared,
                 generation.resident_position(),
                 generation.prompt().len(),
             );
+            if prefix.branches.len() > before_len {
+                added_peer_stops.push((peer_id, shared));
+            }
             if let Some(stop) = peer_stop(&prefix.branches, shared) {
                 // A round member is resident; a request outside the
                 // pipeline may not be yet.
@@ -2249,6 +2276,13 @@ impl<F: ProgramFamily> Service<F> {
                 if computes && in_flight.is_none_or(|(_, best)| stop > best) {
                     in_flight = Some((peer_id, stop));
                 }
+            }
+        }
+        for (peer_id, stop) in added_peer_stops {
+            if let Some(request) = self.requests.get_mut(&peer_id) {
+                request.state.add_prefix_stop(stop);
+            } else if let Some(member) = members.as_deref_mut().and_then(|m| m.get_mut(&peer_id)) {
+                member.state.add_prefix_stop(stop);
             }
         }
         if !worthwhile(deepest, resumed, path.len()) {
@@ -2532,8 +2566,14 @@ impl<F: ProgramFamily> Service<F> {
                             let holdings_changed_under_wait = had_admission_wait
                                 && self.memory.last_read_holdings
                                     != Some(self.domain.byte_holdings_generation());
-                            if std::mem::take(&mut deferred_boundary) || holdings_changed_under_wait {
-                                self.step(Some(&mut bindings), true).map_err(|error| (None, error))?;
+                            let boundary = std::mem::take(&mut deferred_boundary)
+                                || holdings_changed_under_wait;
+                            let idle_drafter_check = self.requests.is_empty()
+                                && (self.last_adaptive_yield_signal.is_some()
+                                    || self.domain.drafter_is_runtime_yielded());
+                            if boundary || idle_drafter_check {
+                                self.step(Some(&mut bindings), boundary)
+                                    .map_err(|error| (None, error))?;
                                 unload |= std::mem::take(&mut self.unloaded);
                                 if unload {
                                     self.publish_ready().map_err(|error| (None, error))?;
@@ -3416,10 +3456,18 @@ impl<F: ProgramFamily> Service<F> {
                 .domain
                 .streamed_verify_prior(requests.len())
                 .map_err(|error| (None, classify_domain_error(error)))?;
+            let partial_bank = self.domain.is_partial_expert_bank();
             let prices = self.domain.launch_prices().cloned();
             for id in &requests {
                 let gen = self.requests[id].state.generation();
-                gen.observe_streamed_prior(prior.clone());
+                // On a partial expert bank, `streamed_verify_prior()` temporarily
+                // returns `None` right after a bank resize until the watcher
+                // observes its first post-resize shadow miss. Never wipe proven
+                // `target_costs` or `verify_prior` across that transient gap;
+                // only clear `verify_prior` when the load is actually resident.
+                if prior.is_some() || !partial_bank {
+                    gen.observe_streamed_prior(prior.clone());
+                }
                 gen.observe_launch_prices(prices.clone());
             }
         }
@@ -5210,10 +5258,18 @@ impl<F: ProgramFamily> Service<F> {
     /// Close a terminal request's executor state and forget it.
     fn retire(&mut self, id: RequestId) -> Result<(), RequestError> {
         if let Some(request) = self.requests.get(&id) {
-            request
-                .state
-                .generation()
-                .log_draft_summary(id, self.domain.drafter_is_runtime_yielded());
+            let gen = request.state.generation();
+            if gen.is_adaptive_draft() {
+                if let Some(stats) = gen.draft_runtime_stats() {
+                    self.last_adaptive_yield_signal = Some(magnitude_executor::DrafterYieldSignal {
+                        plain_streak: stats.plain_streak,
+                        draft_streak: stats.neural_streak,
+                        draft_tps: stats.draft_tps,
+                        plain_seconds: stats.plain_seconds,
+                    });
+                }
+            }
+            gen.log_draft_summary(id, self.domain.drafter_is_runtime_yielded());
             if request.record.error.is_some() {
                 self.invalidate_failed_prefixes(id);
             }
@@ -5419,14 +5475,25 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
                 any_adaptive = true;
                 if external_signal.is_none() {
                     if let Some(stats) = gen.draft_runtime_stats() {
-                        external_signal = Some(magnitude_executor::DrafterYieldSignal {
+                        let sig = magnitude_executor::DrafterYieldSignal {
                             plain_streak: stats.plain_streak,
                             draft_streak: stats.neural_streak,
                             draft_tps: stats.draft_tps,
                             plain_seconds: stats.plain_seconds,
-                        });
+                        };
+                        self.last_adaptive_yield_signal = Some(sig);
+                        external_signal = Some(sig);
                     }
                 }
+            }
+        }
+        // At a clean idle boundary (`self.requests.is_empty()`), consume the
+        // last adaptive signal captured before request retirement so Trigger A
+        // can yield unprofitable drafters without mid-request stalls.
+        if external_signal.is_none() && self.requests.is_empty() {
+            if let Some(sig) = self.last_adaptive_yield_signal.take() {
+                any_adaptive = true;
+                external_signal = Some(sig);
             }
         }
         if !any_adaptive && !self.domain.drafter_is_runtime_yielded() {
