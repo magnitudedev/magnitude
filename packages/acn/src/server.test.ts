@@ -152,7 +152,7 @@ describe("ACN public HTTP listener", () => {
 
 describe("ACN network access", () => {
   const network: NetworkAccess = {
-    enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-test-key"), requireApiKey: true, remoteApp: false, allowedHosts: ["my-mac.local"], warning: Option.none(),
+    enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-test-key"), requireApiKey: true, remoteApp: false, allowedHosts: ["my-mac.local"], tls: Option.none(), warning: Option.none(),
   }
   it("keeps loopback callers unchanged and gates remote callers by key, host, and route", async () => {
     const external = externalAddress()
@@ -550,6 +550,20 @@ describe("network access read at startup", () => {
 })
 
 describe("HTTP bind error classification and stale bind fallback", () => {
+  it("serves HTTPS with the network.tls certificate and key", async () => {
+    const tls = { certificate: join(import.meta.dir, "fixtures", "loopback-tls.crt"), key: join(import.meta.dir, "fixtures", "loopback-tls.key") }
+    const body = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const scope = yield* Scope.Scope
+      const bound = yield* bindHttpServer("127.0.0.1", 0, scope, Option.some(tls))
+      const server = Context.get(bound, HttpServer.HttpServer)
+      yield* server.serve(Effect.succeed(HttpServerResponse.text("served over TLS")))
+      const port = server.address._tag === "TcpAddress" ? server.address.port : 0
+      const response = yield* Effect.promise(() => fetch(`https://127.0.0.1:${port}/`, { tls: { ca: Bun.file(tls.certificate) } }))
+      return yield* Effect.promise(() => response.text())
+    })))
+    expect(body).toBe("served over TLS")
+  })
+
   it("reports EADDRNOTAVAIL for an address not on any local interface instead of port-in-use", async () => {
     const exit = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const scope = yield* Scope.Scope

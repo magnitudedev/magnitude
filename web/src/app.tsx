@@ -89,8 +89,8 @@ import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersio
 
 const ALL_INTERFACES = "all"
 const formatHost = (address: string) => address.includes(":") ? `[${address}]` : address
-const webAppUrl = (address: string, port: number) => `http://${formatHost(address)}:${port}`
-const inferenceUrl = (address: string, port: number) => `${webAppUrl(address, port)}/inference/v1`
+const webAppUrl = (address: string, port: number, tls: boolean) => `${tls ? "https" : "http"}://${formatHost(address)}:${port}`
+const inferenceUrl = (address: string, port: number, tls: boolean) => `${webAppUrl(address, port, tls)}/inference/v1`
 /** The exact command that moves an existing store; the root holds only hub/, locks/ and one JSON file. */
 const moveModelsCommand = (platform: string, from: string, to: string) => platform === "win32"
   ? `robocopy "${from}" "${to}" /E /MOVE`
@@ -433,10 +433,10 @@ function NetworkAccessRows() {
       <SettingsRow nested label="Remote web interface"
         hint={managed ? "Always on in a container. Anyone with the network API key can sign in to the web interface to manage models and chats." : "Let other devices open this web interface using the API key above. Anyone with the key can manage models and chats; bind to Tailscale or a private IP rather than all interfaces."}
         control={<Switch aria-label="Remote web interface" checked={current.remoteApp} disabled={busy} onCheckedChange={checked => update({ remoteApp: Option.some(checked) })} />}>
-        {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port)} label="Copy web interface URL" /></div>}
+        {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port, current.tls)} label="Copy web interface URL" /></div>}
       </SettingsRow>
       {reachable && !managed && <SettingsRow nested label="Reachable at" hint={`Use this as the OpenAI-compatible base URL on other devices${current.requireApiKey ? ", with the API key above" : ""}. Anthropic-compatible apps use /inference/anthropic on the same address.`}>
-        <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port)} label="Copy base URL" /></div>
+        <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port, current.tls)} label="Copy base URL" /></div>
       </SettingsRow>}
     </>}
   </>
