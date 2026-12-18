@@ -5135,10 +5135,30 @@ fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedger
 /// is that store's [`Short`], reported as cumulative load demand against
 /// the store's physically available memory; anything else is internal.
 fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::Device, ledgers: &DeviceLedgers) -> LoadError {
-    use magnitude_executor::{ResidencyError, WeightImportError};
-    match error {
+    use magnitude_executor::{AllocationError, ResidencyError, ResourceKind, SubmitError, WeightImportError};
+    let refused = match error {
         ResidencyError::Import(WeightImportError::Refused { contract, required, available, reason }) => {
-            let (contract, required, available) = (*contract, *required, *available);
+            Some((*contract, *required, *available, reason.as_str()))
+        }
+        ResidencyError::Import(WeightImportError::Allocation(
+            AllocationError::Tensor(seismic::TensorError::Execution(execution))
+            | AllocationError::Workflow(seismic::WorkflowError::TensorView(
+                seismic::TensorError::Execution(execution),
+            )),
+        )) => execution
+            .capacity_refusal()
+            .map(|(required, available)| (seismic::Contract::DeviceOnly, required, available, "")),
+        ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
+            let contract = match capacity.resource {
+                ResourceKind::HostStaging => seismic::Contract::Upload,
+                _ => seismic::Contract::DeviceOnly,
+            };
+            Some((contract, capacity.required, capacity.available, ""))
+        }
+        _ => None,
+    };
+    match refused {
+        Some((contract, required, available, reason)) => {
             // The ledger's own figures at the refusal: what Seismic's bound
             // lacked of the allocation, against what the ledger holds.
             let ledger = ledgers.of_contract(device, contract);
@@ -5176,7 +5196,7 @@ fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::
                 },
             }
         }
-        error => internal(error.to_string()),
+        None => internal(error.to_string()),
     }
 }
 

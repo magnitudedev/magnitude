@@ -311,15 +311,21 @@ impl ExpertBank {
     /// each layer's stack of each routed tensor by `import` (its resident
     /// plan and the records it lands in, as the resident stack's
     /// `[E, N, K]`).
-    pub fn import_whole(
+    pub fn import_whole<E>(
         &self,
         import: &mut dyn FnMut(
             &crate::WeightPlan,
             &Tensor,
             &dyn Fn(u64) -> Result<Tensor, String>,
-        ) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let homes = self.homes.as_ref().ok_or("a whole bank's import beside no home records")?;
+        ) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<String>,
+    {
+        let homes = self
+            .homes
+            .as_ref()
+            .ok_or_else(|| E::from("a whole bank's import beside no home records".to_owned()))?;
         for (index, (layer, homes)) in self.plan.layers().iter().zip(homes).enumerate() {
             if index != self.plan.stack_representative(layer.physical_stack) {
                 continue;
@@ -331,7 +337,7 @@ impl ExpertBank {
                     .regions(layer.group)
                     .iter()
                     .position(|(of, _)| *of == kind)
-                    .ok_or("a home record of a tensor its group's regions lack")?;
+                    .ok_or_else(|| E::from("a home record of a tensor its group's regions lack".to_owned()))?;
                 import(resident, home, &|expert| {
                     let slot = usize::try_from(first + expert)
                         .map_err(|_| "an expert record exceeds the host".to_owned())?;
@@ -533,7 +539,8 @@ impl ExpertBank {
                                         .view(stack_import.group, region, slot)
                                         .ok_or_else(|| format!("home record {slot} of group {} is not held", stack_import.group))
                                 },
-                            )?;
+                            )
+                            .map_err(|error| error.to_string())?;
                         }
                         let first_usize = usize::try_from(first)
                             .map_err(|_| "an expert record exceeds the host".to_owned())?;

@@ -1641,40 +1641,65 @@ impl ResidencyStore {
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
         // import in bounded chunks so temporary upload memory stays small.
         if plan.whole() {
-            bank.import_whole(&mut |weight, records, record_at| {
-                let entry = self.programs.import_entry(weight).map_err(|error| error.to_string())?;
+            let upload_store = self
+                .ledgers
+                .of_contract(&self.device, seismic::Contract::Upload)
+                .store();
+            bank.import_whole(&mut |weight, records, record_at| -> Result<(), WeightImportError> {
+                let entry = self
+                    .programs
+                    .import_entry(weight)
+                    .map_err(|error| invalid(error.to_string()))?;
                 let source_artifact =
                     crate::planning::banked_weight_artifact(weight, artifact, draft)
-                        .map_err(str::to_owned)?;
-                let stored = Stored::from_gguf(source_artifact, &weight.descriptor).map_err(|error| error.to_string())?;
-                if plan.resident {
-                    let source = crate::resources::filled_import(weight, &stored, charges)
-                        .map_err(|error| error.to_string())?;
-                    if entry.writes_records() {
-                        crate::programs::native_import::import_into(&entry, charges, &source, records, None)
-                            .map_err(|error| error.to_string())
+                        .map_err(invalid)?;
+                let stored = Stored::from_gguf(source_artifact, &weight.descriptor)?;
+                let upload_bytes = weight.source_bytes.max(stored.source_bytes());
+                let import_with = |upload_charges: &seismic::Charges,
+                                   upload_cap: Option<u64>|
+                 -> Result<(), WeightImportError> {
+                    if plan.resident && upload_cap.is_none_or(|cap| upload_bytes <= cap) {
+                        let source = crate::resources::filled_import(weight, &stored, upload_charges)?;
+                        if entry.writes_records() {
+                            crate::programs::native_import::import_into(
+                                &entry,
+                                upload_charges,
+                                &source,
+                                records,
+                                None,
+                            )
+                            .map_err(WeightImportError::Submit)
+                        } else {
+                            crate::programs::native_import::import_records(
+                                &entry,
+                                upload_charges,
+                                &source,
+                                records.extents(),
+                                record_at,
+                            )
+                            .map_err(WeightImportError::Submit)
+                        }
                     } else {
-                        crate::programs::native_import::import_records(
+                        crate::programs::native_import::import_whole_bounded(
                             &entry,
-                            charges,
-                            &source,
-                            records.extents(),
+                            upload_charges,
+                            weight,
+                            &stored,
+                            records,
                             record_at,
                         )
-                        .map_err(|error| error.to_string())
                     }
-                } else {
-                    crate::programs::native_import::import_whole_bounded(
-                        &entry,
-                        charges,
-                        weight,
-                        &stored,
-                        records,
-                        record_at,
-                    )
+                };
+                match self.upload.borrow_mut().as_mut() {
+                    Some(upload) => {
+                        let upload_cap = upload.bytes_in(&upload_store);
+                        upload.allocate(&self.device, |upload_charges| {
+                            import_with(upload_charges, Some(upload_cap))
+                        })
+                    }
+                    None => import_with(charges, None),
                 }
-            })
-            .map_err(invalid)?;
+            })?;
         }
         self.imported(plan.bytes().map_err(invalid)?)?;
         Ok(Some(bank))
@@ -3572,5 +3597,120 @@ mod tests {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(down_decoded, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// `filled_import` maps ledger capacity refusals into typed
+    /// `WeightImportError::Refused { contract: Contract::Upload, .. }` (never
+    /// flattening to `Invalid` or `Allocation`), and routing the same import
+    /// through an active `CommittedKind::Upload` window succeeds even when the
+    /// `CommittedKind::Load` claim has zero unclaimed room left.
+    #[test]
+    fn filled_import_uses_upload_window_and_preserves_capacity_refusal() {
+        use crate::memory::ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape};
+        use crate::planning::{ArtifactComponent, ArtifactComponentKind, Holding};
+        use magnitude_family_contracts::{SublayerIndex, WeightKind, WeightRole, WeightScope};
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "magnitude-residency-upload-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("expert.bin");
+        let elements = 256u64 * 1024; // 1 MiB f32
+        let byte_len = elements * 4;
+        std::fs::write(&path, vec![0u8; byte_len as usize]).unwrap();
+        let file = Arc::new(FileSource::open(&path).unwrap());
+        let stored = Stored::dense(StoredTensor {
+            source: file,
+            offset: 0,
+            nbytes: byte_len,
+            dtype: DType::F32,
+            shape: vec![elements],
+        });
+        let weight = WeightPlan {
+            role: WeightRole {
+                scope: WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 }),
+                kind: WeightKind::ExpertUp,
+            },
+            component: ArtifactComponent {
+                kind: ArtifactComponentKind::Target,
+                identity: magnitude_family_contracts::ArtifactIdentity([0; 32]),
+            },
+            source: Element::f32(),
+            upload: Element::f32(),
+            resident: Element::f32(),
+            shape: vec![elements],
+            descriptor: WeightDescriptor::stored("blk.0.ffn_up_exps.weight", vec![elements]),
+            source_bytes: byte_len,
+            resident_bytes: byte_len,
+            scale: None,
+            bound: 0,
+            holding: Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
+        };
+
+        // Store has room ONLY for `upload_window` (1 MiB) + `weights` (1 MiB),
+        // with 0 B unclaimed headroom left once both are claimed.
+        let store_room = byte_len * 2;
+        let reading = crate::memory::supply::Reading::device(
+            store_room,
+            store_room,
+            crate::domain::fixtures::NO_LAG,
+        );
+        let (ledgers, _) = DeviceLedgers::open_in(
+            &Ledgers::new(),
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        )
+        .read_scripted(reading);
+        let demand =
+            crate::memory::ClaimDemand { device: byte_len, ..crate::memory::ClaimDemand::default() };
+        let mut weights = ledgers
+            .changes()
+            .change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Load, demand))
+            .expect("weights claim fits");
+        let mut upload = ledgers
+            .changes()
+            .change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Upload, demand))
+            .expect("upload window claim fits");
+
+        // Consume 100% of `weights` (matching `ExpertBank::open_with_placement`).
+        let resident_tensor = weights
+            .allocate(&device, |charges| Tensor::zeros(charges, Element::f32(), &[elements]))
+            .expect("resident weight fits in weights claim");
+
+        // Allocating staging against exhausted `weights` fails with typed
+        // `WeightImportError::Refused { contract: Contract::Upload, .. }`.
+        let err = weights
+            .allocate(&device, |charges| crate::resources::filled_import(&weight, &stored, charges))
+            .expect_err("double-charging staging against exhausted weights claim must refuse");
+        assert!(
+            matches!(
+                err,
+                WeightImportError::Refused {
+                    contract: seismic::Contract::Upload,
+                    required,
+                    available: 0,
+                    ..
+                } if required >= byte_len
+            ),
+            "expected typed Upload capacity refusal, got {err:?}"
+        );
+
+        // Allocating staging against `upload` (`CommittedKind::Upload`) succeeds
+        // cleanly with 0 extra ledger room required.
+        let staged = upload
+            .allocate(&device, |upload_charges| {
+                crate::resources::filled_import(&weight, &stored, upload_charges)
+            })
+            .expect("staging inside upload window must succeed with zero unclaimed room");
+        assert_eq!(staged.byte_len(), byte_len);
+
+        drop(staged);
+        drop(resident_tensor);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
