@@ -1372,6 +1372,12 @@ pub mod device {
         pub fn release_formation_cache(&self) {
             self.programs.release_formation_cache();
         }
+        /// Clear accumulated toolchain compile-time observations so optional
+        /// tuning search is not biased by parallel-contended mandatory census
+        /// shader compiles.
+        pub fn reset_compile_pricing(&self) {
+            self.programs.reset_compile_pricing();
+        }
         /// Whether this device forms Metal tensor operations: what its
         /// executor reports ([`seismic_topology::Executor::forms_tensor_operations`]),
         /// false on every other backend.

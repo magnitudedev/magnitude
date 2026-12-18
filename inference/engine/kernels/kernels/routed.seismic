@@ -571,7 +571,15 @@ projection routed for cuda:
         arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= 4 * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 4 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
         GATHER_TPW in [1, 2] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice,
-        arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1)) reference 0 for grouped,
+        # On SM120/SM121 (`device.fp4_mma == 1`), stacked direct-operand-scale
+        # group-16 W4A16 weights (`nvfp4g16@mma16`, `nvfp4_e2m1_block16@mma16`)
+        # decode scales directly into half operands in registers with zero SMEM
+        # coefficient area and 2 CTAs/SM (`routed_w4a16_fits_2cta`), whereas
+        # `INT8 == 1` pays half-width `m16n8k16_s8` MMAs, per-16-group
+        # `fold_tile`, and activation/product quantize passes (~1.52x slower on
+        # GB10). Keep `INT8 == 1` admitted in the search space and keep SM86/89
+        # (`device.fp4_mma == 0`) defaults unchanged.
+        arithmetic INT8 in [0, 1] default greatest where INT8 == 0 or (dense_bytes(A) == 2 and each(W, form(W, INT8) == 1) and (device.fp4_mma == 0 or STACKED == 0 or any(W, form(W, GEMM_FOLD) == 1 or axis(W, COEFF) != 1 or axis(W, COEFF_BIAS) != 0 or axis(W, COEFF_GROUP) > 16 or row_bytes(W, codes, 64) > 32))) reference 0 for grouped,
         arithmetic K64 in [0, 1] default greatest where K64 == 0 or (INT8 == 1 and ((STACKED == 1 and each(W, axis(W, COEFF_GROUP) >= 64)) or (STACKED == 0 and any(W, axis(W, COEFF_GROUP) >= 64 or form(W, INT8_LOCAL) == 1)))) reference 0 for grouped,
         arithmetic OPERAND in [0, 1] default greatest where OPERAND == 0 or (OPERAND == 1 and NVFP4_DOWN_ACTIVE == 1) for grouped,
         BM in [64, 128, 32] default greatest where (STACKED == 1 and (BM == 32 or BM == 64 or (BM == 128 and MXFP8_EXPAND == 1 and device.units > 64 and EXPAND_SHARED_128 <= device.shared_bytes_per_group))) or (STACKED == 0 and ((BM == 32 and ceil_div(WIDTH, 128) * 8 < device.units) or (BM == 64 and ceil_div(WIDTH, 128) * 8 >= device.units))) for grouped,

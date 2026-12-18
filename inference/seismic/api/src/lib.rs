@@ -904,6 +904,12 @@ impl Device {
     pub fn release_formation_cache(&self) {
         self.inner.release_formation_cache()
     }
+    /// Clear accumulated toolchain compile-time observations so optional
+    /// tuning search prices challenger compiles without mandatory-census
+    /// parallel-contention bias.
+    pub fn reset_compile_pricing(&self) {
+        self.inner.reset_compile_pricing()
+    }
     /// Whether this opened device forms Metal tensor operations (false on
     /// every other backend).
     pub fn forms_tensor_operations(&self) -> bool {

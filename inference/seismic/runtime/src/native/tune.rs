@@ -1630,6 +1630,18 @@ impl Formation<'_> {
     /// for each call: they are one kind of work. The one price of
     /// challenger formation, wherever it is quoted.
     fn quote(&self, formables: &[Formable]) -> Quote {
+        self.quote_with(formables, true)
+    }
+
+    /// The compile portion of forming `formables` (`Work::forming`): omits
+    /// unpriced `FormationClass::Kept` lookups (live-on-device or artifact
+    /// cache hits that invoke no compiler) from `forming.unpriced` so the
+    /// allocator bounds them by non-compile `longest`, never by `compiled`.
+    fn compile_quote(&self, formables: &[Formable]) -> Quote {
+        self.quote_with(formables, false)
+    }
+
+    fn quote_with(&self, formables: &[Formable], include_unpriced_kept: bool) -> Quote {
         let mut quote = Quote::default();
         let threads = formation_threads(formables.len());
         let toolchain = self.charges.device().programs.compiled();
@@ -1651,7 +1663,9 @@ impl Formation<'_> {
                 .iter()
                 .map(|formative| price.of(**formative, &toolchain))
                 .sum::<Option<f64>>();
-            quote.add(seconds.map(|seconds| seconds * in_turn), 1);
+            if seconds.is_some() || include_unpriced_kept || class == FormationClass::Compiled {
+                quote.add(seconds.map(|seconds| seconds * in_turn), 1);
+            }
         }
         quote
     }
@@ -4611,7 +4625,7 @@ impl<'a> UnitSearch<'a> {
                             Stage::Measure
                         },
                         quote: self.measurement_quote(searching, piece).and(rebuilding),
-                        forming: self.formation().quote(&self.compiled_ahead(piece)),
+                        forming: self.formation().compile_quote(&self.compiled_ahead(piece)),
                         // Remaining measured cost, an opportunity ceiling rather
                         // than a prediction of the next configuration's gain.
                         opportunity: incumbent.cost.total(),

@@ -374,7 +374,13 @@ pub const STREAMING_ROWS: u64 = 8;
 /// dropped distinct reference values on dependent launch parameters (e.g.
 /// `DOWN_TALL_K` on Metal `routed_experts`), so upgrading re-tunes cleanly
 /// instead of failing load against stale on-disk records.
-pub const SEARCH_VERSION: u32 = 48;
+/// 49: calibrates discovery cost pricing and accounts for search-piece cost
+/// when ranking discovery against search so large cold-cache models promote
+/// top-share units instead of starving in breadth-first discovery, resets
+/// mandatory-census compile observations before optional search so parallel
+/// shader contention cannot strand unused budget, and defaults SM120/SM121
+/// stacked `nvfp4g16@mma16` routed experts to `INT8 = 0`.
+pub const SEARCH_VERSION: u32 = 49;
 /// The tuning budget of a served load: the time one first-load preparation
 /// spends tuning, on any device.
 pub const STANDARD_TUNING_BUDGET: Duration = Duration::from_secs(60);
@@ -4239,10 +4245,6 @@ pub(crate) struct Tuner<'a> {
     /// The longest single non-compile operation the load has completed: what
     /// an unpriced non-compile operation is held to ([`seismic::Quote::fits`]).
     longest: Duration,
-    /// The longest single compile operation completed during mandatory
-    /// formation (`census`): bounds compile operations without seeding
-    /// non-compile stages (`Stage::Discovery`, `own.pass`).
-    longest_compile: Duration,
     /// What the load's tuning has held on the device, for its report.
     memory: TuningMemory,
     /// The units whose next piece was refused for its bytes for good: their
@@ -4587,7 +4589,6 @@ impl<'a> Tuner<'a> {
             digests: std::cell::RefCell::new(HashMap::new()),
             publishing: Rc::new(Cell::new(seismic::Observed::default())),
             longest: Duration::ZERO,
-            longest_compile: Duration::ZERO,
             // What a search's process holds is counted from here, where
             // its tuner is made, not from its mandatory phase: counting
             // the units and opening their searches grows the process too
@@ -4878,11 +4879,10 @@ impl<'a> Tuner<'a> {
                 .prepared
                 .remove(key)
                 .expect("counted unit has its opened search");
-            let longest = unit
+            let _ = unit
                 .grounded(grounded)
                 .map_err(|error| unit_failure(key, error))?;
             let forming = formed + forming.elapsed();
-            self.longest_compile = self.longest_compile.max(longest);
             let publishing = Instant::now();
             self.publish(
                 key,
@@ -4920,6 +4920,10 @@ impl<'a> Tuner<'a> {
         let census_elapsed = census_started.elapsed();
         self.census_elapsed += census_elapsed;
         advance_budgets_by_census(&mut self.deadline, &mut self.cutoff, census_elapsed);
+        // Mandatory canonical + untuned formation runs in parallel waves under
+        // high compiler contention; reset toolchain compile observations so
+        // optional challenger search prices compiles cleanly from its own work.
+        self.charges.device().reset_compile_pricing();
         if searches {
             self.report_progress();
         }
@@ -4987,7 +4991,11 @@ impl<'a> Tuner<'a> {
             ));
         }
         let longest = self.longest;
-        let longest_compile = self.longest_compile;
+        // Mandatory census compiles run in parallel waves under heavy compiler
+        // contention (e.g. 10-27 s outliers on Metal/NVRTC) and are excluded
+        // from optional search's budget; do not seed optional compile bounds
+        // with those outliers.
+        let longest_compile = Duration::ZERO;
         // The pieces' compiles run on the load's worker threads while the
         // device measures; each started runs to its end.
         let mut threads = allocation::Threads::new(

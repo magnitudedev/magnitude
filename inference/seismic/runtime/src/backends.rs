@@ -551,6 +551,23 @@ impl DevicePrograms {
         }
     }
 
+    /// Clear accumulated toolchain compile-time observations so optional tuning
+    /// search prices challenger compiles cleanly without mandatory-census
+    /// parallel-contention bias.
+    pub(crate) fn reset_compile_pricing(&self) {
+        match self {
+            Self::Cpu { cpu } => cpu.clear_compiled(),
+            #[cfg(target_os = "macos")]
+            Self::Metal { metal } => metal.clear_compiled(),
+            Self::Cuda { cuda, cuda_ptx } => {
+                cuda.clear_compiled();
+                cuda_ptx.clear_compiled();
+            }
+            #[cfg(not(target_os = "macos"))]
+            Self::Vulkan { vulkan } => vulkan.clear_compiled(),
+        }
+    }
+
     /// `sources` as the former of this device's native entries reads them
     /// ([`ProgramFormer::keyed`]). The CPU backend forms no native entries.
     pub(crate) fn keyed(
