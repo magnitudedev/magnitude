@@ -473,6 +473,46 @@ pub struct MemoryLayout {
     pub types: Vec<MemoryType>,
 }
 
+impl MemoryLayout {
+    /// Whether `heap` has at least one memory type usable for ordinary
+    /// unprotected buffers ([`MemoryType::usable`]).
+    ///
+    /// Heaps whose only memory types carry disqualifying flags (such as
+    /// Qualcomm Adreno X2-90's protected-only heap 1 holding memory type 8
+    /// `0x0021 = DEVICE_LOCAL | PROTECTED`, Issue #670) cannot back any
+    /// Seismic allocation and are excluded from floor checks, heap totals,
+    /// and budget accounting.
+    pub fn heap_usable(&self, heap: usize) -> bool {
+        self.types
+            .iter()
+            .any(|ty| ty.usable && ty.heap as usize == heap)
+    }
+
+    /// Whether `heap` has at least one usable memory type whose bit is set in
+    /// `allowed_bits` (`VkMemoryRequirements::memoryTypeBits`).
+    pub fn heap_supports_bits(&self, heap: usize, allowed_bits: u32) -> bool {
+        self.types.iter().enumerate().any(|(index, ty)| {
+            ty.usable
+                && ty.heap as usize == heap
+                && 1u32
+                    .checked_shl(index as u32)
+                    .is_some_and(|bit| allowed_bits & bit != 0)
+        })
+    }
+
+    /// Total bytes across usable `DEVICE_LOCAL` heaps (excluding heaps whose
+    /// memory types are all protected, lazily allocated, or otherwise unusable
+    /// for unprotected buffers).
+    pub fn device_local_bytes(&self) -> u64 {
+        self.heaps
+            .iter()
+            .enumerate()
+            .filter(|(index, heap)| heap.device_local && self.heap_usable(*index))
+            .map(|(_, heap)| heap.bytes)
+            .sum()
+    }
+}
+
 /// One `VkMemoryHeap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryHeap {
@@ -480,6 +520,24 @@ pub struct MemoryHeap {
     /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`.
     pub device_local: bool,
 }
+
+/// `VkMemoryPropertyFlags` that disqualify a memory type from backing
+/// Seismic's unprotected compute and transfer buffers:
+/// - `PROTECTED`: requires `VK_BUFFER_CREATE_PROTECTED_BIT`, protected queues,
+///   and the `protectedMemory` feature, none of which Seismic uses
+///   (`VUID-vkBindBufferMemory-None-01898`, Issue #670).
+/// - `LAZILY_ALLOCATED`: valid only for transient attachment images, never
+///   buffers (`VUID-vkBindBufferMemory-memory-01035`).
+/// - `DEVICE_COHERENT_AMD` / `DEVICE_UNCACHED_AMD`: forbidden unless
+///   `VK_AMD_device_coherent_memory`'s `deviceCoherentMemory` feature is
+///   enabled (`VUID-vkAllocateMemory-deviceCoherentMemory-02790`), which
+///   Seismic never enables.
+const UNUSABLE_MEMORY_PROPERTIES: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::PROTECTED.as_raw()
+        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED.as_raw()
+        | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD.as_raw()
+        | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD.as_raw(),
+);
 
 /// One `VkMemoryType`: its heap and the property flags the backend reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,13 +552,17 @@ pub struct MemoryType {
     pub host_coherent: bool,
     /// `VK_MEMORY_PROPERTY_HOST_CACHED_BIT`.
     pub host_cached: bool,
+    /// Whether this memory type is usable for ordinary unprotected buffers
+    /// (excludes `PROTECTED`, `LAZILY_ALLOCATED`, `DEVICE_COHERENT_AMD`, and
+    /// `DEVICE_UNCACHED_AMD`).
+    pub usable: bool,
 }
 
 impl MemoryType {
-    /// Host-visible and coherent: the host maps it and its writes need no
-    /// flush.
+    /// Usable, host-visible, and coherent: the host maps it and its writes
+    /// need no flush.
     pub fn mappable(&self) -> bool {
-        self.host_visible && self.host_coherent
+        self.usable && self.host_visible && self.host_coherent
     }
 }
 
@@ -511,8 +573,8 @@ impl MemoryType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allocation {
     /// The heaps of the device's own memory, whose usage its budget reads:
-    /// its first device-local type's, or every heap with a type on a device
-    /// whose memory is the host's, the device-local ones first.
+    /// its first usable device-local type's, or every usable non-window heap
+    /// on a device whose memory is the host's, the device-local ones first.
     pub device_heaps: Vec<u32>,
     /// Host RAM's types, which staging is of: every mappable
     /// type that is not device-local (any mappable type, on a device whose
@@ -527,11 +589,18 @@ pub struct Allocation {
 impl Allocation {
     /// What `layout` of a device whose memory is the host's or its own gives.
     pub fn of(layout: &MemoryLayout, memory_is_host: bool) -> Self {
-        let types = || layout.types.iter().enumerate().map(|(index, kind)| (index as u32, kind));
+        let usable_types = || {
+            layout
+                .types
+                .iter()
+                .enumerate()
+                .filter(|(_, kind)| kind.usable)
+                .map(|(index, kind)| (index as u32, kind))
+        };
         let kinds = crate::topology::layout_kinds(layout);
         let is_secondary_bar =
             |heap: usize| seismic_topology::is_secondary_window_heap(&kinds, heap);
-        let mut host = types()
+        let mut host = usable_types()
             .filter(|(_, kind)| {
                 kind.mappable()
                     && !is_secondary_bar(kind.heap as usize)
@@ -542,12 +611,17 @@ impl Allocation {
         let host = host.into_iter().map(|(index, _)| index).collect::<Vec<_>>();
         let device_heaps = if memory_is_host {
             let mut heaps = (0..layout.heaps.len() as u32)
-                .filter(|&heap| !is_secondary_bar(heap as usize) && types().any(|(_, kind)| kind.heap == heap))
+                .filter(|&heap| seismic_topology::is_usable_unified_heap(&kinds, heap as usize))
                 .collect::<Vec<_>>();
             heaps.sort_by_key(|&heap| !layout.heaps[heap as usize].device_local);
             heaps
         } else {
-            types().find(|(_, kind)| kind.device_local).map(|(_, kind)| kind.heap).into_iter().collect()
+            usable_types()
+                .find(|(_, kind)| kind.device_local && !is_secondary_bar(kind.heap as usize))
+                .or_else(|| usable_types().find(|(_, kind)| kind.device_local))
+                .map(|(_, kind)| kind.heap)
+                .into_iter()
+                .collect()
         };
         Self { device_heaps, staging: host.first().copied(), host }
     }
@@ -1162,7 +1236,11 @@ pub(crate) fn describe(
         ("a GPU or CPU device type", !matches!(info.device_type, DeviceType::Other)),
         (
             "a device-local heap",
-            info.memory.heaps.iter().any(|heap| heap.device_local && heap.bytes > 0),
+            info.memory
+                .heaps
+                .iter()
+                .enumerate()
+                .any(|(index, heap)| heap.device_local && heap.bytes > 0 && info.memory.heap_usable(index)),
         ),
         ("host-visible coherent memory", info.memory.types.iter().any(MemoryType::mappable)),
         ("device memory", !info.allocation.device_heaps.is_empty()),
@@ -1250,6 +1328,7 @@ pub(crate) fn memory_layout(properties: &vk::PhysicalDeviceMemoryProperties) -> 
                     host_visible: has(vk::MemoryPropertyFlags::HOST_VISIBLE),
                     host_coherent: has(vk::MemoryPropertyFlags::HOST_COHERENT),
                     host_cached: has(vk::MemoryPropertyFlags::HOST_CACHED),
+                    usable: !kind.property_flags.intersects(UNUSABLE_MEMORY_PROPERTIES),
                 }
             })
             .collect(),
@@ -1303,6 +1382,7 @@ mod tests {
             host_visible: mappable,
             host_coherent: mappable,
             host_cached: false,
+            usable: true,
         }
     }
 
@@ -1355,10 +1435,10 @@ mod tests {
                 MemoryHeap { bytes: 268_435_456, device_local: true },
             ],
             types: vec![
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
             ],
         };
         let allocation = Allocation::of(&layout, true);
@@ -1380,10 +1460,10 @@ mod tests {
                 MemoryHeap { bytes: 268_435_456, device_local: true },
             ],
             types: vec![
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
             ],
         };
         let allocation = Allocation::of(&layout, true);
@@ -1646,5 +1726,138 @@ mod tests {
 
         let create_with_8bit = explicit_layout_features(true);
         assert_eq!(create_with_8bit.workgroup_memory_explicit_layout8_bit_access, vk::TRUE);
+    }
+
+    /// Regression for Issue #670: Qualcomm Adreno X2-90 exposes 11 memory types
+    /// across 3 heaps, including memory type 8 (`0x0021 = DEVICE_LOCAL |
+    /// PROTECTED`) on heap 1. `memory_layout` must mark protected, lazily
+    /// allocated, and AMD device-coherent/uncached memory types as unusable
+    /// while preserving `RDMA_CAPABLE_NV`, and `Allocation::of` /
+    /// `device_local_bytes` must exclude protected-only heaps.
+    #[test]
+    fn adreno_x2_90_memory_layout_excludes_protected_and_unusable_types_and_heaps() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 3,
+            ..Default::default()
+        };
+        props.memory_heaps[0] = vk::MemoryHeap {
+            size: 24 * GIB,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        props.memory_heaps[1] = vk::MemoryHeap {
+            size: 512 * MIB,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        props.memory_heaps[2] = vk::MemoryHeap {
+            size: 256 * MIB,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+
+        let raw_types: [(u32, vk::MemoryPropertyFlags); 11] = [
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED),
+            // Exact reported Adreno X2-90 type 8: heap 1, 0x0021 (DEVICE_LOCAL | PROTECTED).
+            (1, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::PROTECTED),
+            (2, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED),
+            (2, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::PROTECTED),
+        ];
+        props.memory_type_count = raw_types.len() as u32;
+        for (i, (heap_index, property_flags)) in raw_types.into_iter().enumerate() {
+            props.memory_types[i] = vk::MemoryType { property_flags, heap_index };
+        }
+
+        let layout = memory_layout(&props);
+        assert_eq!(layout.heaps.len(), 3);
+        assert_eq!(layout.types.len(), 11);
+        assert!(layout.types[0].usable);
+        assert!(layout.types[6].usable && layout.types[6].mappable() && layout.types[6].host_cached);
+        assert!(!layout.types[3].usable, "LAZILY_ALLOCATED must be unusable");
+        assert!(!layout.types[8].usable, "PROTECTED type 8 must be unusable");
+        assert!(!layout.types[9].usable, "LAZILY_ALLOCATED type 9 must be unusable");
+        assert!(!layout.types[10].usable, "PROTECTED type 10 must be unusable");
+
+        assert!(layout.heap_usable(0));
+        assert!(!layout.heap_usable(1), "protected-only heap 1 must not be usable");
+        assert!(!layout.heap_usable(2), "unusable-only heap 2 must not be usable");
+        assert_eq!(
+            layout.device_local_bytes(),
+            24 * GIB,
+            "device_local_bytes must count only usable heap 0"
+        );
+        assert!(layout.heap_supports_bits(0, 0x41));
+        assert!(!layout.heap_supports_bits(1, 0x41));
+        assert!(!layout.heap_supports_bits(2, 0x41));
+
+        let allocation = Allocation::of(&layout, true);
+        assert_eq!(allocation.device_heaps, vec![0]);
+        assert_eq!(allocation.staging, Some(6));
+        assert!(allocation.host.iter().all(|&mt| layout.types[mt as usize].usable));
+        assert!(!allocation.host.contains(&8));
+    }
+
+    #[test]
+    fn memory_layout_flags_filter_amd_device_coherent_and_keep_nv_rdma() {
+        const GIB: u64 = 1 << 30;
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        props.memory_heaps[0] = vk::MemoryHeap { size: 16 * GIB, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        props.memory_heaps[1] = vk::MemoryHeap { size: 32 * GIB, flags: vk::MemoryHeapFlags::empty() };
+        let raw_types = [
+            // Protected first on discrete heap 0 -> must be skipped by Allocation::of.
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::PROTECTED),
+            // AMD device-coherent / device-uncached -> unusable without deviceCoherentMemory feature.
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD),
+            (1, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD),
+            // NVIDIA RDMA capability flag does not disqualify ordinary buffers.
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::RDMA_CAPABLE_NV),
+            (1, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED),
+        ];
+        props.memory_type_count = raw_types.len() as u32;
+        for (i, (heap_index, property_flags)) in raw_types.into_iter().enumerate() {
+            props.memory_types[i] = vk::MemoryType { property_flags, heap_index };
+        }
+
+        let layout = memory_layout(&props);
+        assert!(!layout.types[0].usable);
+        assert!(!layout.types[1].usable);
+        assert!(!layout.types[2].usable);
+        assert!(!layout.types[2].mappable(), "unusable host-visible type must not report mappable");
+        assert!(layout.types[3].usable, "RDMA_CAPABLE_NV must remain usable");
+        assert!(layout.types[4].usable && layout.types[4].mappable());
+
+        let allocation = Allocation::of(&layout, false);
+        assert_eq!(allocation.device_heaps, vec![0]);
+        assert_eq!(allocation.host, vec![4]);
+        assert_eq!(allocation.staging, Some(4));
+    }
+
+    #[test]
+    fn protected_only_device_local_heap_yields_no_device_heaps() {
+        const GIB: u64 = 1 << 30;
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 4 * GIB, device_local: true },
+                MemoryHeap { bytes: 16 * GIB, device_local: false },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+            ],
+        };
+        assert!(!layout.heap_usable(0));
+        assert!(layout.heap_usable(1));
+        assert_eq!(layout.device_local_bytes(), 0);
+        assert!(Allocation::of(&layout, false).device_heaps.is_empty());
+        assert_eq!(Allocation::of(&layout, true).device_heaps, vec![1]);
     }
 }

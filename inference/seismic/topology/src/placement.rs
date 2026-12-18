@@ -99,6 +99,18 @@ pub fn is_secondary_window_heap(kinds: &[KindReport], heap: usize) -> bool {
     saw_heap
 }
 
+/// Whether `heap` participates in a unified (`memory_is_host`) device's usable
+/// memory capacity and live budget: it backs at least one reported storage kind
+/// (excluding empty heaps and protected/unusable-only heaps whose memory types
+/// were omitted by the backend, e.g. Qualcomm Adreno X2-90 protected heap 1,
+/// Issue #670) and is not a secondary small BAR window heap.
+pub fn is_usable_unified_heap(kinds: &[KindReport], heap: usize) -> bool {
+    let has_kind = kinds
+        .iter()
+        .any(|kind| matches!(kind.memory, KindMemory::Heap { index, .. } if index == heap));
+    has_kind && !is_secondary_window_heap(kinds, heap)
+}
+
 /// Whether the contract's agents reach `kind`'s bytes as it requires. A
 /// `DeviceOnly` buffer of a device whose memory is its own lies in that
 /// memory. `Upload`, `Shared`, and `Words` require a coherent host mapping

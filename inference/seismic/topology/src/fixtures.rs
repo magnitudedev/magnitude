@@ -86,19 +86,25 @@ fn cuda(mut report: CudaReport) -> CudaReport {
 }
 
 /// A recorded Vulkan memory layout: each heap's memory types' flags (`DL`,
-/// `HV`, `HC`, `C`), heap by heap.
+/// `HV`, `HC`, `C`, plus disqualifying flags `P` = `PROTECTED`, `LA` =
+/// `LAZILY_ALLOCATED`, `DCA` = `DEVICE_COHERENT_AMD`, `DUA` =
+/// `DEVICE_UNCACHED_AMD`), heap by heap.
 pub type Layout<'a> = &'a [&'a [&'a str]];
 
 /// The Vulkan kinds of `layout` on `heaps`, as the backend reports them
-/// (`seismic_vulkan`'s topology holds itself to these): each memory type a
-/// kind on its heap, the host mapping a mappable type, through its caches
-/// where it is host-cached.
+/// (`seismic_vulkan`'s topology holds itself to these): each usable memory type
+/// a kind on its heap (preserving its native Vulkan `memoryTypeIndex` as `id`),
+/// omitting unusable types (`P`, `LA`, `DCA`, `DUA`).
 fn recorded_vulkan_kinds(layout: Layout<'_>, heaps: &[(u64, bool)]) -> Vec<KindReport> {
     let has = |flags: &str, flag: &str| flags.split('|').any(|each| each == flag);
-    let mappable = |flags: &str| has(flags, "HV") && has(flags, "HC");
+    let usable = |flags: &str| {
+        !has(flags, "P") && !has(flags, "LA") && !has(flags, "DCA") && !has(flags, "DUA")
+    };
+    let mappable = |flags: &str| usable(flags) && has(flags, "HV") && has(flags, "HC");
     let types = layout.iter().enumerate().flat_map(|(heap, types)| types.iter().map(move |flags| (heap, *flags)));
     (0..)
         .zip(types)
+        .filter(|(_, (_, flags))| usable(flags))
         .map(|(id, (heap, flags))| {
             let (bytes, device_local) = heaps[heap];
             KindReport {
@@ -326,6 +332,17 @@ pub fn vulkan(
     max_allocation: u64,
     luid: Option<[u8; 8]>,
 ) -> VulkanReport {
+    let kinds = recorded_vulkan_kinds(layout, heaps);
+    let usable_heap_bytes: u64 = heaps
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            kinds
+                .iter()
+                .any(|kind| matches!(kind.memory, KindMemory::Heap { index: heap, .. } if heap == *index))
+        })
+        .map(|(_, &(bytes, _))| bytes)
+        .sum();
     VulkanReport {
         uuid,
         kind: if memory_is_host {
@@ -338,7 +355,7 @@ pub fn vulkan(
         floor: Ok(()),
         driver: driver.into(),
         max_allocation,
-        least_object: Ok(heaps.iter().map(|&(bytes, _)| bytes).sum::<u64>().div_ceil(VULKAN_MEMORY_OBJECTS)),
+        least_object: Ok(usable_heap_bytes.div_ceil(VULKAN_MEMORY_OBJECTS)),
         host_node: HostNode::Any,
         memory: VulkanMemory {
             luid,
@@ -351,7 +368,7 @@ pub fn vulkan(
                 .collect(),
             drm: None,
         },
-        kinds: recorded_vulkan_kinds(layout, heaps),
+        kinds,
         properties: None,
         has_side_queue: true,
     }
@@ -396,6 +413,24 @@ pub const ARROW_LAKE_ANV_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC", "DL|HV|
 pub const RTX4070_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC"], &["", "HV|HC", "HV|HC|C"]];
 /// The A10-8Q vGPU slice's one heap, as its record gives it.
 pub const A10_8Q_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC"]];
+/// Qualcomm Adreno X2-90 on Windows ARM64 (Issue #670): 11 memory types across
+/// 3 heaps, with type 0 (`0x0001 = DL`) and type 6 (`0x000f = DL|HV|HC|C`) on
+/// heap 0, protected type 8 (`0x0021 = DL|P`) on heap 1, and special-purpose
+/// unusable types 9..=10 on heap 2.
+pub const ADRENO_X2_90_LAYOUT: Layout<'static> = &[
+    &[
+        "DL",
+        "DL|HV|HC",
+        "DL|HV|C",
+        "DL|LA",
+        "DL",
+        "DL|HV|HC",
+        "DL|HV|HC|C",
+        "DL|HV|C",
+    ],
+    &["DL|P"],
+    &["DL|LA", "DL|P"],
+];
 
 /// RTX 3090, report 52089 (NVIDIA 615.71.09, Linux).
 pub fn rtx3090_vulkan(uuid: [u8; 16]) -> VulkanReport {
@@ -802,6 +837,39 @@ pub fn ryzen_7530u_windows() -> Reports {
         RADEON_780M_WINDOWS_LAYOUT,
         STRIX_HALO_WINDOWS_MAX_ALLOCATION,
         Some(RYZEN_7530U_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
+    reports
+}
+
+/// Windows 11 ARM64 Qualcomm Adreno X2-90 (Snapdragon X2 Elite Extreme, 48 GB
+/// unified RAM, Issues #653/#670): 3 heaps (`heap[0]` = main unified
+/// `DEVICE_LOCAL` heap, `heap[1]` = protected-only `DEVICE_LOCAL` heap holding
+/// memory type 8 `0x0021`, `heap[2]` = special-purpose unusable heap) and 11
+/// memory types.
+pub const ADRENO_X2_90_WINDOWS_HOST: u64 = 48 * GB;
+pub const ADRENO_X2_90_WINDOWS_DEDICATED: u64 = 128 << 20;
+pub const ADRENO_X2_90_WINDOWS_UUID: &str = "00000000A29000000000000000000000";
+pub const ADRENO_X2_90_WINDOWS_LUID: [u8; 8] = [0x90, 0xA2, 0x01, 0, 0, 0, 0, 0];
+pub const ADRENO_X2_90_WINDOWS_HEAPS: [u64; 3] = [24 * GB, 512 << 20, 256 << 20];
+
+pub fn adreno_x2_90_windows() -> Reports {
+    let [unified, protected, special] = ADRENO_X2_90_WINDOWS_HEAPS;
+    let mut reports = windows_host(ADRENO_X2_90_WINDOWS_HOST, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: ADRENO_X2_90_WINDOWS_LUID,
+        dedicated: ADRENO_X2_90_WINDOWS_DEDICATED,
+        shared: ADRENO_X2_90_WINDOWS_HOST / 2,
+    });
+    let vk = vulkan(
+        uuid(ADRENO_X2_90_WINDOWS_UUID),
+        "Qualcomm(R) Adreno(TM) X2-90 GPU",
+        "vulkan driver 8 version 32.0.149.0",
+        true,
+        &[(unified, true), (protected, true), (special, true)],
+        ADRENO_X2_90_LAYOUT,
+        LUNAR_LAKE_MAX_ALLOCATION,
+        Some(ADRENO_X2_90_WINDOWS_LUID),
     );
     reports.vulkan.push(vk);
     reports

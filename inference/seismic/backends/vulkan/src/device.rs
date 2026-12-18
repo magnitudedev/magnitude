@@ -2988,15 +2988,7 @@ impl Inner {
     }
 
     fn staging_bytes(&self) -> u64 {
-        let device_local_bytes: u64 = self
-            .info
-            .memory
-            .heaps
-            .iter()
-            .filter(|h| h.device_local)
-            .map(|h| h.bytes)
-            .sum();
-        staging_bytes_for_device(device_local_bytes, None)
+        staging_bytes_for_device(self.info.memory.device_local_bytes(), None)
     }
 }
 

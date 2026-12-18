@@ -625,9 +625,16 @@ impl Drop for Transition<'_> {
     }
 }
 
-/// The bytes of `layout`'s heaps together.
+/// The bytes of `layout`'s usable heaps together (excluding protected-only or
+/// otherwise unusable heaps that cannot back ordinary buffers).
 fn heap_bytes(layout: &crate::MemoryLayout) -> Result<u64, String> {
-    layout.heaps.iter().try_fold(0u64, |sum, heap| sum.checked_add(heap.bytes)).ok_or_else(|| "the device's heaps' bytes overflow".to_owned())
+    layout
+        .heaps
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| layout.heap_usable(*index))
+        .try_fold(0u64, |sum, (_, heap)| sum.checked_add(heap.bytes))
+        .ok_or_else(|| "the device's heaps' bytes overflow".to_owned())
 }
 
 /// The least bytes of each memory object of the device `info` describes:
@@ -703,29 +710,32 @@ impl Memory {
             .collect();
         let storage_memory_type_bits = buffer_memory_type_bits(device, &families, true);
         let staging_memory_type_bits = buffer_memory_type_bits(device, &families, false);
-        let staging_kind = select_staging_kind(&info.allocation.host, staging_memory_type_bits)
+        let staging_kind = select_staging_kind(layout, &info.allocation.host, staging_memory_type_bits)
             .ok_or("no host staging memory type can back a staging buffer")?;
         let kinds = crate::topology::kinds(info);
         let placed = |contract| {
-            let kinds = seismic_topology::place(&kinds, info.device_type.memory_is_host(), contract);
-            let _ = new_pool(layout, &kinds, Charged::Kind, storage_memory_type_bits)?;
-            Ok::<Vec<u32>, String>(kinds)
+            let placed_kinds = seismic_topology::place(&kinds, info.device_type.memory_is_host(), contract);
+            let resolved = resolve_pool_types(layout, &placed_kinds, storage_memory_type_bits)?;
+            Ok::<Vec<u32>, String>(resolved.into_iter().map(|pt| pt.kind).collect())
         };
         let (device_kinds, upload_kinds) = (
             placed(seismic_topology::Contract::DeviceOnly)?,
             placed(seismic_topology::Contract::Upload)?,
+        );
+        let device_heaps = select_storage_device_heaps(
+            layout,
+            &info.allocation.device_heaps,
+            storage_memory_type_bits,
         );
         let host_tier_heap = seismic_topology::place(
             &kinds,
             info.device_type.memory_is_host(),
             seismic_topology::Contract::Shared,
         )
-        .first()
-        .map(|&kind| layout.types[kind as usize].heap)
-        .filter(|heap| {
-            !info.allocation.device_heaps.contains(heap)
-                && !layout.heaps[*heap as usize].device_local
-        });
+        .into_iter()
+        .find_map(|kind| pool_type(layout, kind, storage_memory_type_bits).ok())
+        .map(|pt| pt.heap)
+        .filter(|heap| !device_heaps.contains(heap) && !layout.heaps[*heap as usize].device_local);
         let _ = new_pool(layout, &[staging_kind], Charged::Staging, staging_memory_type_bits)?;
         let (heaps, object_limit) = (heap_bytes(layout)?, info.limits.max_memory_allocations);
         let hard_least_object = heaps.div_ceil(object_limit);
@@ -742,10 +752,10 @@ impl Memory {
             .heaps
             .iter()
             .enumerate()
-            .filter(|(_, h)| !h.device_local)
+            .filter(|(i, h)| !h.device_local && layout.heap_usable(*i))
             .map(|(i, _)| initial_budgets[i].usage)
             .sum();
-        let aggregate_pool_cap = if info.device_type.memory_is_host() && info.allocation.device_heaps.len() > 1 {
+        let aggregate_pool_cap = if info.device_type.memory_is_host() && device_heaps.len() > 1 {
             linux_drm_aggregate_pool_cap(info.pci)
         } else {
             None
@@ -758,7 +768,7 @@ impl Memory {
             storage_memory_type_bits,
             staging_memory_type_bits,
             families,
-            device_heaps: info.allocation.device_heaps.clone(),
+            device_heaps,
             aggregate_pool_cap,
             host_tier_heap,
             is_wddm: info.device_type != crate::DeviceType::Cpu && info.luid.is_some(),
@@ -1067,7 +1077,7 @@ impl Memory {
                         .heaps
                         .iter()
                         .enumerate()
-                        .filter(|(_, h)| !h.device_local)
+                        .filter(|(i, h)| !h.device_local && self.layout.heap_usable(*i))
                         .fold((0u64, 0u64), |(held_acc, usage_acc), (i, _)| {
                             (
                                 held_acc.saturating_add(heap_held[i]),
@@ -1474,12 +1484,7 @@ impl Memory {
     }
 
     fn device_local_bytes(&self) -> u64 {
-        self.layout
-            .heaps
-            .iter()
-            .filter(|h| h.device_local)
-            .map(|h| h.bytes)
-            .sum()
+        self.layout.device_local_bytes()
     }
 
     fn non_device_local_submit_reserve(&self) -> u64 {
@@ -1616,15 +1621,19 @@ impl Memory {
         bytes: u64,
         entry: &Arc<dyn Entry>,
     ) -> Result<Range, ExecutionError> {
-        let (&last, passable) = kinds.split_last().ok_or_else(|| {
-            ExecutionError::AllocationFailed("Vulkan allocates no block with no kinds".to_owned())
-        })?;
+        if kinds.is_empty() {
+            return Err(ExecutionError::AllocationFailed(
+                "Vulkan allocates no block with no kinds".to_owned(),
+            ));
+        }
+        let resolved = resolve_pool_types(&self.layout, kinds, self.storage_memory_type_bits)
+            .map_err(ExecutionError::AllocationFailed)?;
+        let (&last, passable) = resolved.split_last().expect("resolve_pool_types returns non-empty on Ok");
         let bytes = self.own_block_bytes(bytes)?;
         let required = bytes.max(self.hard_least_object);
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);
 
-        for &kind in passable {
-            let pool = self.resolve_block_kind(kind)?;
+        for &pool in passable {
             let room = self.passable_heap_room(pool.heap, &budgets);
             if required > room {
                 continue;
@@ -1665,7 +1674,7 @@ impl Memory {
             }
         }
 
-        let pool = self.resolve_block_kind(last)?;
+        let pool = last;
         if let Some(room) = self.non_device_local_room(pool.heap, &budgets) {
             if required > room.available {
                 let error = ExecutionError::DeviceRefused {
@@ -1825,15 +1834,43 @@ fn memory_type_allowed(allowed_bits: u32, memory_type: u32) -> bool {
         .is_some_and(|bit| allowed_bits & bit != 0)
 }
 
-/// First host memory type in `candidates` allowed by `staging_memory_type_bits`.
-fn select_staging_kind(candidates: &[u32], staging_memory_type_bits: u32) -> Option<u32> {
-    candidates
-        .iter()
-        .copied()
-        .find(|&kind| memory_type_allowed(staging_memory_type_bits, kind))
+/// First usable mappable host memory type in `candidates` allowed by
+/// `staging_memory_type_bits`.
+fn select_staging_kind(
+    layout: &crate::MemoryLayout,
+    candidates: &[u32],
+    staging_memory_type_bits: u32,
+) -> Option<u32> {
+    candidates.iter().copied().find(|&kind| {
+        layout
+            .types
+            .get(kind as usize)
+            .is_some_and(crate::MemoryType::mappable)
+            && memory_type_allowed(staging_memory_type_bits, kind)
+    })
 }
 
-/// Resolve topology `kind` to a Vulkan `memoryTypeIndex` allowed by
+/// Filter statically chosen `device_heaps` to heaps that have at least one
+/// usable memory type permitted by `storage_memory_type_bits` (falling back to
+/// `device_heaps` if none matched).
+fn select_storage_device_heaps(
+    layout: &crate::MemoryLayout,
+    device_heaps: &[u32],
+    storage_memory_type_bits: u32,
+) -> Vec<u32> {
+    let filtered: Vec<u32> = device_heaps
+        .iter()
+        .copied()
+        .filter(|&heap| layout.heap_supports_bits(heap as usize, storage_memory_type_bits))
+        .collect();
+    if filtered.is_empty() {
+        device_heaps.to_vec()
+    } else {
+        filtered
+    }
+}
+
+/// Resolve topology `kind` to a usable Vulkan `memoryTypeIndex` allowed by
 /// `allowed_bits` on the same heap.
 ///
 /// Some drivers (e.g. Mesa ANV on Intel Battlemage / Arc Pro B70) expose a
@@ -1842,6 +1879,10 @@ fn select_staging_kind(candidates: &[u32], staging_memory_type_bits: u32) -> Opt
 /// clear in `VkMemoryRequirements::memoryTypeBits` for storage buffers. Keeping
 /// `kind` as the topology/ledger identity while resolving `memory_type` on the
 /// same heap preserves exact store/budget accounting and avoids failing open.
+///
+/// Unusable memory types (`PROTECTED`, `LAZILY_ALLOCATED`,
+/// `DEVICE_COHERENT_AMD`, `DEVICE_UNCACHED_AMD`) are always rejected even if a
+/// driver reports their bit set in `allowed_bits`.
 fn resolve_memory_type(
     layout: &crate::MemoryLayout,
     kind: u32,
@@ -1850,6 +1891,12 @@ fn resolve_memory_type(
     let Some(requested) = layout.types.get(kind as usize).copied() else {
         return Err(format!("memory type {kind} is outside the device's {} types", layout.types.len()));
     };
+    if !requested.usable {
+        return Err(format!(
+            "memory type {kind} on heap {} is unusable for unprotected buffers",
+            requested.heap
+        ));
+    }
     if memory_type_allowed(allowed_bits, kind) {
         return Ok(kind);
     }
@@ -1857,7 +1904,8 @@ fn resolve_memory_type(
     // compressed DEVICE_LOCAL type).
     if let Some(index) = layout.types.iter().enumerate().find_map(|(i, ty)| {
         let mt = i as u32;
-        (memory_type_allowed(allowed_bits, mt)
+        (ty.usable
+            && memory_type_allowed(allowed_bits, mt)
             && ty.heap == requested.heap
             && ty.device_local == requested.device_local
             && ty.mappable() == requested.mappable()
@@ -1866,15 +1914,17 @@ fn resolve_memory_type(
     }) {
         return Ok(index);
     }
-    // Compatible superset on the same heap: preserve locality and never
-    // downgrade mappability or cached host reads.
+    // Compatible superset on the same heap: never downgrade device locality,
+    // mappability, or cached host reads, and never pick an unusable type.
     if let Some(index) = layout.types.iter().enumerate().find_map(|(i, ty)| {
         let mt = i as u32;
+        let locality_ok = !requested.device_local || ty.device_local;
         let reach_ok = !requested.mappable()
             || (ty.mappable() && (!requested.host_cached || ty.host_cached));
-        (memory_type_allowed(allowed_bits, mt)
+        (ty.usable
+            && memory_type_allowed(allowed_bits, mt)
             && ty.heap == requested.heap
-            && ty.device_local == requested.device_local
+            && locality_ok
             && reach_ok)
             .then_some(mt)
     }) {
@@ -1899,6 +1949,48 @@ fn pool_type(layout: &crate::MemoryLayout, kind: u32, allowed_bits: u32) -> Resu
     })
 }
 
+/// Resolve ordered candidate topology `kinds` against `allowed_bits`.
+///
+/// Each in-range candidate resolves to a usable allowed memory type on its own
+/// heap via [`pool_type`]. Candidates on heaps with no memory type permitted by
+/// `allowed_bits` (for example a special-purpose heap whose bits are all clear
+/// in `VkMemoryRequirements::memoryTypeBits`, Issue #670) are dropped as long
+/// as at least one candidate resolves; if none resolves, the first resolution
+/// error is returned so single-kind or all-incompatible requests still fail
+/// cleanly without crossing heaps. Out-of-range kinds fail immediately.
+fn resolve_pool_types(
+    layout: &crate::MemoryLayout,
+    kinds: &[u32],
+    allowed_bits: u32,
+) -> Result<Vec<PoolType>, String> {
+    if kinds.is_empty() {
+        return Err("no memory type for the storage".to_owned());
+    }
+    let mut resolved = Vec::with_capacity(kinds.len());
+    let mut first_error = None;
+    for &kind in kinds {
+        if kind as usize >= layout.types.len() {
+            return Err(format!(
+                "memory type {kind} is outside the device's {} types",
+                layout.types.len()
+            ));
+        }
+        match pool_type(layout, kind, allowed_bits) {
+            Ok(pt) => resolved.push(pt),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        Err(first_error.unwrap_or_else(|| "no memory type for the storage".to_owned()))
+    } else {
+        Ok(resolved)
+    }
+}
+
 /// An empty pool of memory types `kinds`, in order, charged as `charged`.
 fn new_pool(
     layout: &crate::MemoryLayout,
@@ -1906,15 +1998,13 @@ fn new_pool(
     charged: Charged,
     allowed_bits: u32,
 ) -> Result<Pool, String> {
-    let (&last, passable) = kinds.split_last().ok_or("no memory type for the storage")?;
+    let resolved = resolve_pool_types(layout, kinds, allowed_bits)?;
+    let (&last, passable) = resolved.split_last().expect("resolve_pool_types returns non-empty on Ok");
     Ok(Pool {
         kinds: kinds.to_vec(),
         charged,
-        passable: passable
-            .iter()
-            .map(|&kind| pool_type(layout, kind, allowed_bits))
-            .collect::<Result<Vec<_>, _>>()?,
-        last: pool_type(layout, last, allowed_bits)?,
+        passable: passable.to_vec(),
+        last,
         blocks: Mutex::new(Vec::new()),
     })
 }
@@ -3358,11 +3448,11 @@ mod tests {
                 MemoryHeap { bytes: 64 * GIB, device_local: false },
             ],
             types: vec![
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
             ],
         };
 
@@ -3389,8 +3479,8 @@ mod tests {
         assert!(pool_type(&layout, 0, 0b11000).is_err());
 
         // Staging selection skips incompatible host[0] and picks next compatible host type.
-        assert_eq!(select_staging_kind(&[3, 4], 0b10000), Some(4));
-        assert_eq!(select_staging_kind(&[3, 4], 0b00111), None);
+        assert_eq!(select_staging_kind(&layout, &[3, 4], 0b10000), Some(4));
+        assert_eq!(select_staging_kind(&layout, &[3, 4], 0b00111), None);
 
         // Out-of-range kind or zero mask returns Err cleanly.
         assert!(pool_type(&layout, 99, u32::MAX).is_err());
@@ -3406,9 +3496,9 @@ mod tests {
         let layout = MemoryLayout {
             heaps: vec![MemoryHeap { bytes: 24 * GIB, device_local: true }],
             types: vec![
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true, usable: true },
             ],
         };
 
@@ -3417,6 +3507,140 @@ mod tests {
 
         // Even if type 1's bit is clear, must never fall back to non-coherent type 2.
         assert!(pool_type(&layout, 1, 0b101).is_err());
+    }
+
+    /// Regression for Issue #670: Qualcomm Adreno X2-90 exposes 11 memory types
+    /// across 3 heaps, with type 0 (`0x0001 = DEVICE_LOCAL`) and type 6
+    /// (`0x000f = DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`) on
+    /// heap 0, type 8 (`0x0021 = DEVICE_LOCAL|PROTECTED`) on heap 1, and
+    /// storage buffer `memoryTypeBits = 0x41` (permitting ONLY types 0 and 6).
+    #[test]
+    fn adreno_x2_90_buffer_placement_and_pool_resolution_never_pick_protected_or_disallowed() {
+        use crate::device_info::{Allocation, MemoryHeap, MemoryLayout, MemoryType};
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        const ALLOWED_BITS: u32 = 0x41; // bits 0 and 6 only
+
+        // Variant A: heap 1 has protected type 8 (0x0021); heap 2 has non-protected
+        // types whose bits are STILL clear in memoryTypeBits = 0x41, exercising BOTH
+        // static unusable-flag filtering AND dynamic memoryTypeBits intersection.
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 24 * GIB, device_local: true },
+                MemoryHeap { bytes: 512 * MIB, device_local: true },
+                MemoryHeap { bytes: 256 * MIB, device_local: false },
+            ],
+            types: vec![
+                // 0: heap 0, 0x0001 (DEVICE_LOCAL) - allowed by 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                // 1: heap 0, uncached mappable - bit 1 clear in 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                // 2: heap 0, non-coherent cached
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true, usable: true },
+                // 3: heap 0, LAZILY_ALLOCATED
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 4: heap 0, image-only DL - bit 4 clear in 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                // 5: heap 0, non-device-local cached mappable - bit 5 clear in 0x41
+                MemoryType { heap: 0, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+                // 6: heap 0, 0x000f (DL|HV|HC|C) - allowed by 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+                // 7: heap 0, non-coherent
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true, usable: true },
+                // 8: heap 1, 0x0021 (DEVICE_LOCAL | PROTECTED)
+                MemoryType { heap: 1, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 9: heap 2, statically usable host-visible type, bit 9 CLEAR in 0x41
+                MemoryType { heap: 2, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                // 10: heap 2, statically usable cached type, bit 10 CLEAR in 0x41
+                MemoryType { heap: 2, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+            ],
+        };
+
+        // Protected type 8 must NEVER appear in topology kinds.
+        let kinds = crate::topology::layout_kinds(&layout);
+        assert!(kinds.iter().all(|k| k.id != 8 && k.id != 3));
+
+        // DeviceOnly, Upload, Shared, Words all resolve cleanly against 0x41 without
+        // failing on protected heap 1 or on heap 2 whose bits are clear in 0x41.
+        let device_placed = seismic_topology::place(&kinds, true, seismic_topology::Contract::DeviceOnly);
+        assert!(!device_placed.contains(&8), "protected type 8 must not be placed");
+        let device_pool = new_pool(&layout, &device_placed, Charged::Kind, ALLOWED_BITS)
+            .expect("DeviceOnly pool must resolve on Adreno X2-90");
+        assert!(device_pool.passable.is_empty());
+        assert_eq!(device_pool.last, PoolType { kind: 0, memory_type: 0, heap: 0, mapped: false });
+
+        let upload_placed = seismic_topology::place(&kinds, true, seismic_topology::Contract::Upload);
+        let upload_pool = new_pool(&layout, &upload_placed, Charged::Kind, ALLOWED_BITS)
+            .expect("Upload pool must upgrade to allowed cached mappable type 6 on heap 0");
+        assert!(upload_pool.passable.is_empty());
+        assert_eq!(upload_pool.last.memory_type, 6);
+        assert_eq!(upload_pool.last.heap, 0);
+        assert!(upload_pool.last.mapped);
+
+        // Even when Shared picks type 5 (HV|HC|C, device_local=false, bit 5 clear) on heap 0,
+        // same-heap superset resolution upgrades cleanly to type 6 (DL|HV|HC|C, bit 6 set).
+        let shared_placed = seismic_topology::place(&kinds, true, seismic_topology::Contract::Shared);
+        let shared_pool = new_pool(&layout, &shared_placed, Charged::Kind, ALLOWED_BITS)
+            .expect("Shared pool must resolve to type 6 on heap 0");
+        assert!(shared_pool.passable.is_empty());
+        assert_eq!(shared_pool.last.memory_type, 6);
+        assert_eq!(shared_pool.last.heap, 0);
+        assert!(shared_pool.last.mapped);
+
+        // Staging selects type 6 even if heap 2's cached type 10 appears in host candidates.
+        let allocation = Allocation::of(&layout, true);
+        assert!(!allocation.device_heaps.contains(&1), "protected heap 1 excluded statically");
+        assert_eq!(select_staging_kind(&layout, &allocation.host, ALLOWED_BITS), Some(6));
+
+        // Storage device_heaps dynamically intersects with 0x41, excluding heap 2 as well.
+        assert_eq!(
+            select_storage_device_heaps(&layout, &allocation.device_heaps, ALLOWED_BITS),
+            vec![0]
+        );
+
+        // heap_bytes excludes protected-only heap 1 (counts usable heaps 0 and 2 only).
+        assert_eq!(heap_bytes(&layout).unwrap(), 24 * GIB + 256 * MIB);
+    }
+
+    #[test]
+    fn resolve_memory_type_always_rejects_unusable_even_when_bit_is_set() {
+        use crate::device_info::{MemoryHeap, MemoryLayout, MemoryType};
+        const GIB: u64 = 1 << 30;
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 8 * GIB, device_local: true },
+                MemoryHeap { bytes: GIB, device_local: true },
+            ],
+            types: vec![
+                // 0: usable DL on heap 0, bit 0 CLEAR
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                // 1: unusable (e.g. DEVICE_COHERENT_AMD) on heap 0, bit 1 SET
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 2: unusable (PROTECTED) on heap 1, bit 2 SET
+                MemoryType { heap: 1, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 3: usable DL on heap 0, bit 3 SET
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+            ],
+        };
+
+        // Direct request for protected type 2 fails even when all bits are set.
+        assert!(pool_type(&layout, 2, u32::MAX).is_err());
+
+        // Fallback from type 0 skips unusable type 1 (even though bit 1 is set) and picks type 3.
+        let resolved = pool_type(&layout, 0, 0b1110).unwrap();
+        assert_eq!(resolved, PoolType { kind: 0, memory_type: 3, heap: 0, mapped: false });
+
+        // When only unusable type 1 has its bit set on heap 0, resolution fails cleanly.
+        assert!(pool_type(&layout, 0, 0b0010).is_err());
+
+        // Single-kind pool on protected type fails; multi-kind skips protected and keeps usable.
+        assert!(resolve_pool_types(&layout, &[2], u32::MAX).is_err());
+        assert_eq!(
+            resolve_pool_types(&layout, &[2, 3], u32::MAX).unwrap(),
+            vec![PoolType { kind: 3, memory_type: 3, heap: 0, mapped: false }]
+        );
+        // Out-of-range kind always fails immediately even beside a valid kind.
+        assert!(resolve_pool_types(&layout, &[3, 99], u32::MAX).is_err());
     }
 
     #[test]
