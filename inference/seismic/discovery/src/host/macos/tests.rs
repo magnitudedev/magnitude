@@ -1326,3 +1326,69 @@ fn live_compressor_and_paired_iogpu_eliminate_1s_host_statistics_skew() {
     );
     reset_sample_history();
 }
+
+/// After a previous Metal process exits on Apple Silicon, `AGXAccelerator`
+/// `"In use system memory"` can lag multi-second at the dead process's 22 GiB
+/// footprint even though XNU has already returned those pages to
+/// `vm.page_free_count`. Bounding `wire_count` by the live physical RAM upper
+/// bound `total - (free + purgeable + external + internal + compressor)` caps
+/// stale dead-process counts while preserving genuine live wired GPU usage.
+#[test]
+fn stale_iogpu_in_use_after_process_exit_is_bounded_by_live_wired_upper() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
+    let page = 16 << 10;
+    let total = 32 * GB;
+    let stale_dead_process = Mac {
+        vm_wire_count: (2 * GB / page) as u32,
+        iogpu_in_use: Some(22 * GB),
+        ..Mac::new().counts(&[
+            ("hw.memsize", total),
+            ("vm.page_free_count", 22 * GB / page),
+            ("vm.page_purgeable_count", 0),
+            ("vm.page_pageable_external_count", 5 * GB / page),
+            ("vm.page_pageable_internal_count", 2 * GB / page),
+            ("vm.compressor_bytes_used", 512 << 20),
+            ("vm.compressor_segment_pages_compressed", (512 << 20) / page),
+            ("vm.vm_page_free_target", 4_000),
+            ("vm.vm_page_background_target", 50_000),
+            ("iogpu.wired_limit_mb", 0),
+        ])
+    };
+    let s = sample(&stale_dead_process);
+    let wired = s.wired.expect("wired figures present");
+    let expected_upper = total - (22 * GB + 5 * GB + 2 * GB + (512 << 20)); // 2.5 GiB
+    assert_eq!(
+        wired.wire_count, expected_upper,
+        "stale 22 GiB dead-process IOGPU counter must be bounded by live non-free/non-pageable RAM ({expected_upper})"
+    );
+
+    // Conversely, when another live process genuinely wires 10 GiB of GPU RAM,
+    // `free` is reduced by 10 GiB so `live_wired_upper` is 12.5 GiB >= 10 GiB
+    // and the full 10 GiB is reported verbatim.
+    let live_competitor = Mac {
+        vm_wire_count: (12 * GB / page) as u32,
+        iogpu_in_use: Some(10 * GB),
+        ..Mac::new().counts(&[
+            ("hw.memsize", total),
+            ("vm.page_free_count", 12 * GB / page),
+            ("vm.page_purgeable_count", 0),
+            ("vm.page_pageable_external_count", 5 * GB / page),
+            ("vm.page_pageable_internal_count", 2 * GB / page),
+            ("vm.compressor_bytes_used", 512 << 20),
+            ("vm.compressor_segment_pages_compressed", (512 << 20) / page),
+            ("vm.vm_page_free_target", 4_000),
+            ("vm.vm_page_background_target", 50_000),
+            ("iogpu.wired_limit_mb", 0),
+        ])
+    };
+    let s_live = sample(&live_competitor);
+    assert_eq!(
+        s_live.wired.expect("wired figures present").wire_count,
+        10 * GB,
+        "genuine live 10 GiB GPU competitor is reported verbatim"
+    );
+    reset_sample_history();
+}

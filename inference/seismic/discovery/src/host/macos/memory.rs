@@ -765,6 +765,27 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             exact: true,
         }),
         wired: wired_limit.map(|limit| {
+            // Live physical RAM conservation bound on wired memory: in XNU,
+            // wired pages are strictly disjoint from free (`vm.page_free_count`),
+            // volatile purgeable (`vm.page_purgeable_count`), pageable external
+            // file cache (`vm.page_pageable_external_count`), pageable anonymous
+            // (`vm.page_pageable_internal_count`), and compressed store bytes
+            // (`vm.compressor_bytes_used`). Bounding `AGXAccelerator` `"In use
+            // system memory"` by this live upper bound prevents stale dead-process
+            // or deferred-reclaim IOGPU counters (which can lag multi-second after
+            // process exit on Apple Silicon while free RAM is already restored)
+            // from fabricating phantom wired usage and collapsing `wired_grant`
+            // to zero.
+            let internal_live = sysctl_count(sys, "vm.page_pageable_internal_count").map(pages);
+            let live_wired_upper = match internal_live {
+                Some(internal_bytes) => total.saturating_sub(
+                    pages(free.saturating_add(purgeable))
+                        .saturating_add(pages(external))
+                        .saturating_add(internal_bytes)
+                        .saturating_add(stored),
+                ),
+                None => total.saturating_sub(immediate).saturating_sub(stored),
+            };
             // Prefer live `vm.page_wired_count` when available; otherwise pair
             // `vm_statistics64.wire_count` with `snap_iogpu` captured at the
             // same snapshot instant so `non_gpu_wired` never skews by up to 1 s
@@ -772,11 +793,19 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             // (#383), while `wire_count` stays live from IOGPU at `at`.
             let vm_wired_live = sysctl_count(sys, "vm.page_wired_count").map(pages);
             let (wire_count, wired_at, non_gpu_wired) = match (iogpu_live, vm_wired_live) {
-                (Some(bytes), Some(vm_wired)) => (bytes, at, vm_wired.saturating_sub(bytes)),
+                (Some(bytes), Some(vm_wired)) => {
+                    let bounded = bytes.min(vm_wired).min(live_wired_upper);
+                    (bounded, at, vm_wired.saturating_sub(bounded))
+                }
                 (Some(bytes), None) => {
                     let vm_wired_snap = pages(u64::from(statistics.wire_count));
                     let iogpu_snap = snap_iogpu.unwrap_or(bytes);
-                    (bytes, at, vm_wired_snap.saturating_sub(iogpu_snap))
+                    let bounded = bytes.min(live_wired_upper);
+                    (
+                        bounded,
+                        at,
+                        vm_wired_snap.saturating_sub(iogpu_snap.min(vm_wired_snap)),
+                    )
                 }
                 (None, Some(vm_wired)) => (vm_wired, at, 0),
                 (None, None) => (pages(u64::from(statistics.wire_count)), counted.at, 0),

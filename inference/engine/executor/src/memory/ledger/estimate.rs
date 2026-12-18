@@ -1895,39 +1895,18 @@ impl State {
         let shown = !self.journal.pending();
         let prev = self.folded;
         let prev_read = prev.map(|folded| folded.read);
-        let mut wired_others = prev.and_then(|before| before.wired_others);
         let mut unwired = 0;
-        let mut wired_rise = 0;
-        let mut wired_others_now = None;
         if let Some(HostGrant::Wired { ceiling, .. }) = reading.grant() {
-            // Others' wired bytes: what the OS wires beyond the process's
-            // own wired bytes at the instant `ceiling.wired` was sampled
-            // (`wired_at`). Resolved before `pageable`/`nonresident`/`cold_supply`
-            // so any unwired shortfall (`wired_own - ceiling.wired`) is known
-            // when accounting for compressed and inactive own pages (#614).
-            let (others_wired, rise) = match ceiling.wired.checked_sub(wired_own) {
-                Some(others_wired) => {
-                    let judged = !settled && prev_read.is_some_and(|before| before.shown) && shown;
-                    let rise = wired_others.filter(|_| judged).map_or(0, |before| others_wired.saturating_sub(before));
-                    wired_others = Some(others_wired);
-                    (others_wired, rise)
-                }
-                // The count shows less than the process wires: a residency
-                // set the OS let lapse or silently declined to wire, so the
-                // shortfall is its own term (`unwired`), its readings counted.
-                // Others' wired bytes stand at the last count that showed them
-                // (or 0 before any such count — never `ceiling.wired` itself,
-                // which holds our own GPU-wired allocations and would halve
-                // `wired_grant` to `(ceiling.limit - reserve) / 2`), and rise
-                // by nothing (#614).
-                None => {
-                    unwired = wired_own - ceiling.wired;
-                    self.unwired_readings += 1;
-                    (wired_others.unwrap_or(0), 0)
-                }
-            };
-            wired_rise = rise;
-            wired_others_now = Some(others_wired);
+            // Resolve any unwired shortfall (`wired_own - ceiling.wired`)
+            // before `reconcile_own_residency` so compressed and inactive own
+            // pages account for residency lapses (#614). `others_wired` is
+            // resolved after `others` below so it obeys physical RAM
+            // conservation (`others_wired <= others`) and reconciles IOGPU
+            // deferred-release lag.
+            if let Some(shortfall) = wired_own.checked_sub(ceiling.wired).filter(|&bytes| bytes > 0) {
+                unwired = shortfall;
+                self.unwired_readings += 1;
+            }
         }
         let figures = reading.supply();
         // None of the process's pages is supply (its cold pages are left
@@ -2078,6 +2057,63 @@ impl State {
             (Some(before), Some(_)) if before.shown && shown => others.saturating_sub(before.others),
             _ => observed_rise,
         };
+        let mut wired_others = prev.and_then(|before| before.wired_others);
+        let mut wired_rise = 0;
+        let mut wired_others_now = None;
+        if let Some(HostGrant::Wired { ceiling, .. }) = reading.grant() {
+            let pending_release =
+                self.journal
+                    .pending_wired_release(at, wired_at, seismic::IOGPU_WIRE_RELEASE_LAG);
+            let (others_wired, rise) = match ceiling.wired.checked_sub(wired_own) {
+                Some(raw_others_wired) => {
+                    // Physical RAM conservation: other processes' wired GPU
+                    // pages are non-free, non-purgeable, non-cache, non-cold
+                    // pages and therefore cannot exceed `others`. This also
+                    // prevents stale dead-process `AGXAccelerator` counters
+                    // at startup from collapsing `wired_grant` to zero while
+                    // gigabytes of host RAM are already free.
+                    let phys_others_wired = raw_others_wired.min(others);
+                    // IOGPU deferred-release reconciliation: Metal buffer
+                    // release returns pages to XNU immediately (`others` stays
+                    // flat) while `AGXAccelerator` `"In use system memory"`
+                    // lags 100-600 ms (M4 Pro) to multi-second (M2 Pro). Any
+                    // excess above the prior `others_wired` baseline up to our
+                    // own pending wired releases within `ceiling.release_lag`
+                    // is our own just-freed memory not yet swept from AGX,
+                    // preventing echo-shrinks and self-shrink death spirals.
+                    let deferred_own = if !settled && pending_release > 0 {
+                        let baseline = wired_others.unwrap_or(0);
+                        phys_others_wired.saturating_sub(baseline).min(pending_release)
+                    } else {
+                        0
+                    };
+                    // Trim releases already flushed by AGX so subsequent
+                    // external GPU wiring cannot hide behind flushed releases.
+                    self.journal.acknowledge_wired_releases(at, deferred_own);
+                    let others_wired = phys_others_wired - deferred_own;
+                    let judged = !settled && prev_read.is_some_and(|before| before.shown) && shown;
+                    let rise = wired_others
+                        .filter(|_| judged)
+                        .map_or(0, |before| others_wired.saturating_sub(before));
+                    wired_others = Some(others_wired);
+                    (others_wired, rise)
+                }
+                // The count shows less than the process wires: a residency
+                // set the OS let lapse or silently declined to wire, so the
+                // shortfall is its own term (`unwired`), its readings counted.
+                // Others' wired bytes stand at the last count that showed them
+                // (or 0 before any such count — never `ceiling.wired` itself,
+                // which holds our own GPU-wired allocations and would halve
+                // `wired_grant` to `(ceiling.limit - reserve) / 2`), bounded
+                // by `others`, and rise by nothing (#614).
+                None => {
+                    self.journal.acknowledge_wired_releases(at, 0);
+                    (wired_others.unwrap_or(0).min(others), 0)
+                }
+            };
+            wired_rise = rise;
+            wired_others_now = Some(others_wired);
+        }
         let grant = match reading.grant() {
             Some(HostGrant::Wired { ceiling, left }) => {
                 let others_wired = wired_others_now.expect("wired grant resolved above");

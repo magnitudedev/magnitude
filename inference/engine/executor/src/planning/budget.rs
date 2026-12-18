@@ -570,7 +570,21 @@ impl MemoryBudget {
                                 }
                             };
                             let reserve = status.sample.host.reclaim_band.min(limit);
-                            limit.saturating_sub(wired.wire_count).saturating_sub(reserve)
+                            // Physical RAM conservation: external wired GPU
+                            // memory cannot exceed occupied host RAM (`total -
+                            // supply`), matching `State::read` so stale
+                            // dead-process `AGXAccelerator` counters never
+                            // collapse startup `budget_available` to zero.
+                            let host_used = u64::try_from(
+                                (i128::from(status.sample.host.total)
+                                    - i128::from(status.sample.host.supply.free_beyond_target)
+                                    - i128::from(status.sample.host.supply.clean_cache)
+                                    - i128::from(status.sample.host.supply.cold_reclaimable))
+                                .max(0),
+                            )
+                            .unwrap_or(status.sample.host.total);
+                            let effective_wired = wired.wire_count.min(host_used);
+                            limit.saturating_sub(effective_wired).saturating_sub(reserve)
                         }
                         None => os_static_device_capacity,
                     };

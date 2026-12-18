@@ -447,6 +447,12 @@ pub struct ColdPages {
     pub own: Option<u64>,
 }
 
+/// How late Apple Silicon `AGXAccelerator` `"In use system memory"` can lag
+/// behind this process's own Metal buffer releases after XNU has already
+/// returned the freed pages to `vm.page_free_count` / `vm.page_purgeable_count`
+/// (observed 100–600 ms on M4 Pro and multi-second on M2 Pro).
+pub const IOGPU_WIRE_RELEASE_LAG: Duration = Duration::from_secs(5);
+
 /// macOS's wired figures: the system's GPU wired ceiling and what is wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WiredFigures {

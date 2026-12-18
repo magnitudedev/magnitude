@@ -22,7 +22,7 @@
 //! - **Dropped once shown.** Samples are taken in order, so a change one
 //!   sample shows every later one shows: it leaves the journal then.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::ledger::Sampled;
 
@@ -48,10 +48,23 @@ struct Change {
     wired: i128,
 }
 
+/// One wired release whose OS/driver wired counter (e.g. Apple Silicon
+/// `AGXAccelerator` `"In use system memory"`) may lag behind XNU's immediate
+/// free-page return. Kept separate from [`Change`] so host supply settlement
+/// (`pending` / `shown`) stays immediate while wired-ceiling reconciliation
+/// never absorbs our own just-freed buffers into `others_wired`.
+#[derive(Clone, Copy, Debug)]
+struct WiredRelease {
+    number: u64,
+    at: Instant,
+    bytes: u64,
+}
+
 /// A store's own changes no sample shows yet.
 #[derive(Debug, Default)]
 pub(crate) struct Journal {
     changes: Vec<Change>,
+    wired_releases: Vec<WiredRelease>,
 }
 
 impl Journal {
@@ -61,6 +74,9 @@ impl Journal {
         if before != now {
             let moved = |before: u64, now: u64| i128::from(now) - i128::from(before);
             self.changes.push(Change { number, at, allocated: moved(before.allocated, now.allocated), wired: moved(before.wired, now.wired) });
+            if let Some(released) = before.wired.checked_sub(now.wired).filter(|&bytes| bytes > 0) {
+                self.wired_releases.push(WiredRelease { number, at, bytes: released });
+            }
         }
     }
 
@@ -120,5 +136,46 @@ impl Journal {
     /// sample.
     pub(crate) fn pending(&self) -> bool {
         !self.changes.is_empty()
+    }
+
+    /// Our own wired releases made before `sample` whose driver wired counter
+    /// may still lag behind `seen` by up to `release_lag`, pruning expired
+    /// entries (`at + release_lag <= seen`).
+    pub(crate) fn pending_wired_release(
+        &mut self,
+        sample: Sampled,
+        seen: Instant,
+        release_lag: Duration,
+    ) -> u64 {
+        if release_lag.is_zero() {
+            self.wired_releases.clear();
+            return 0;
+        }
+        self.wired_releases
+            .retain(|release| release.number >= sample.after() || release.at + release_lag > seen);
+        self.wired_releases
+            .iter()
+            .filter(|release| release.number < sample.after())
+            .map(|release| release.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Trim pending wired releases already flushed by the driver so that at
+    /// most `still_deferred` bytes of pre-`sample` releases remain buffered
+    /// (keeping the newest releases and dropping older already-reclaimed ones).
+    pub(crate) fn acknowledge_wired_releases(&mut self, sample: Sampled, still_deferred: u64) {
+        let mut keep = still_deferred;
+        for release in self.wired_releases.iter_mut().rev() {
+            if release.number >= sample.after() {
+                continue;
+            }
+            if keep >= release.bytes {
+                keep -= release.bytes;
+            } else {
+                release.bytes = keep;
+                keep = 0;
+            }
+        }
+        self.wired_releases.retain(|release| release.bytes > 0);
     }
 }

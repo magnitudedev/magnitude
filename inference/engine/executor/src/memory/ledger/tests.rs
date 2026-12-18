@@ -6925,3 +6925,204 @@ fn records_pool_elastic_block_allocation_respects_bank_hold_ceiling() {
     drop(floor_claim);
     drop(big_claim);
 }
+
+/// Regression for Apple Silicon IOGPU deferred-release lag:
+/// 1. Mid-run release of wired Metal buffers returns pages to XNU immediately
+///    (`free_beyond_target` rises, `others` stays flat) while `AGXAccelerator`
+///    `"In use system memory"` lags 100-600 ms (M4 Pro) to multi-second (M2
+///    Pro). `others_wired` must NOT absorb our own just-freed buffers 1:1
+///    (eliminating the M2 Pro 226->89 self-shrink death spiral and M4 Pro
+///    echo-shrink) and `accounting_violations` must stay 0.
+/// 2. Once AGX flushes the released buffers, pending wired releases are
+///    acknowledged so a subsequent real external GPU competitor is caught
+///    immediately.
+/// 3. A simultaneous own wired release and real external GPU competitor
+///    immediately reports the competitor's exact wired growth.
+/// 4. At startup after a dead Metal process exits (AGX stale at 22 GiB while
+///    26 GiB of 32 GiB is free), physical RAM conservation (`others_wired <=
+///    others`) prevents `wired_grant` and `MemoryBudget::live_status()` from
+///    collapsing to 0.
+#[test]
+fn macos_iogpu_deferred_release_prevents_self_shrink_death_spiral_and_echo_shrink() {
+    use crate::MemoryBudget;
+    use seismic::memory::Wiring::Wired;
+
+    const TOTAL_32G: u64 = 32 * GB;
+    const WORKING_SET: u64 = 22 * GB;
+    const RESERVE: u64 = 512 << 20;
+    const BASE_OTHERS: u64 = 6 * GB; // macOS kernel + CPU apps
+    const BASE_OTHERS_WIRED: u64 = 512 << 20; // WindowServer
+    const OWN_BASE: u64 = 14 * GB;
+    const OWN_RELEASE: u64 = 2 * GB;
+
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let base = Instant::now();
+    let sample_at = |at: Instant, wire_count: u64, free: u64| seismic::HostSample {
+        at,
+        reclaim_band: RESERVE,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::OsDefault,
+            wire_count,
+            at,
+        }),
+        ..host_sample(TOTAL_32G, free)
+    };
+
+    // Reading 0: steady state with 14 GiB own wired + 512 MiB WindowServer wired.
+    let t0 = base;
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::unified(&sample_at(t0, BASE_OTHERS_WIRED, TOTAL_32G - BASE_OTHERS), WORKING_SET),
+    );
+    let own_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, OWN_BASE))
+        .expect("14 GiB fits");
+    let release_claim = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, OWN_RELEASE))
+        .expect("2 GiB fits");
+    ledger
+        .change(|_| {
+            own_claim.entry().take(&own_claim.entry().change(), OWN_BASE, Wired)?;
+            release_claim.entry().take(&release_claim.entry().change(), OWN_RELEASE, Wired)
+        })
+        .expect("16 GiB wired");
+    let t1 = t0 + Duration::from_secs(1);
+    let est_steady = ledger.read(
+        ledger.sampled(t1),
+        Reading::unified(
+            &sample_at(
+                t1,
+                OWN_BASE + OWN_RELEASE + BASE_OTHERS_WIRED,
+                TOTAL_32G - BASE_OTHERS - OWN_BASE - OWN_RELEASE,
+            ),
+            WORKING_SET,
+        ),
+    );
+    let expected_budget = WORKING_SET - BASE_OTHERS_WIRED - RESERVE;
+    assert_eq!(est_steady.budget(), expected_budget);
+
+    // 1. Release 2 GiB wired; XNU immediately returns 2 GiB to `free`, while
+    //    AGXAccelerator lags for 2+ seconds at the old 16.5 GiB wire_count!
+    ledger.change(|_| release_claim.entry().freed(&release_claim.entry().change(), OWN_RELEASE, Wired));
+    drop(release_claim);
+
+    for ms in [100u64, 500, 1500, 2500] {
+        let t = t1 + Duration::from_millis(ms);
+        let est_lagged = ledger.read(
+            ledger.sampled(t),
+            Reading::unified(
+                &sample_at(
+                    t,
+                    OWN_BASE + OWN_RELEASE + BASE_OTHERS_WIRED, // STALE AGX!
+                    TOTAL_32G - BASE_OTHERS - OWN_BASE,         // XNU freed immediately!
+                ),
+                WORKING_SET,
+            ),
+        );
+        assert_eq!(
+            est_lagged.budget(),
+            expected_budget,
+            "at +{ms}ms stale AGX must not drop wired_grant or trigger echo-shrink"
+        );
+        assert_eq!(est_lagged.accounting_violations(), 0, "immediate free return must not cause accounting violations");
+    }
+
+    // 2. At +3.0s AGX flushes our 2 GiB release; at +3.2s a real 1 GiB external
+    //    GPU competitor arrives and MUST be caught immediately (not masked by
+    //    already-flushed releases).
+    let t_flushed = t1 + Duration::from_millis(3000);
+    let est_flushed = ledger.read(
+        ledger.sampled(t_flushed),
+        Reading::unified(
+            &sample_at(t_flushed, OWN_BASE + BASE_OTHERS_WIRED, TOTAL_32G - BASE_OTHERS - OWN_BASE),
+            WORKING_SET,
+        ),
+    );
+    assert_eq!(est_flushed.budget(), expected_budget);
+
+    let t_comp = t1 + Duration::from_millis(3200);
+    let est_comp = ledger.read(
+        ledger.sampled(t_comp),
+        Reading::unified(
+            &sample_at(
+                t_comp,
+                OWN_BASE + BASE_OTHERS_WIRED + GB,
+                TOTAL_32G - BASE_OTHERS - OWN_BASE - GB,
+            ),
+            WORKING_SET,
+        ),
+    );
+    assert_eq!(
+        est_comp.budget(),
+        expected_budget - GB,
+        "real 1 GiB external GPU competitor after AGX flush must reduce wired_grant immediately"
+    );
+
+    // 3. Echo-shrink & simultaneous competitor: release 1 GiB to answer the
+    //    competitor while ANOTHER 1 GiB external GPU competitor arrives AND AGX
+    //    lags on our 1 GiB release -> net +1 GiB competitor is caught immediately
+    //    while our own 1 GiB release does NOT echo-shrink!
+    ledger.change(|_| own_claim.entry().freed(&own_claim.entry().change(), GB, Wired));
+    let t_both = t_comp + Duration::from_millis(200);
+    let est_both = ledger.read(
+        ledger.sampled(t_both),
+        Reading::unified(
+            &sample_at(
+                t_both,
+                OWN_BASE + BASE_OTHERS_WIRED + 2 * GB, // our 1 GiB release lagged + 1 GiB new competitor
+                TOTAL_32G - BASE_OTHERS - (OWN_BASE - GB) - 2 * GB,
+            ),
+            WORKING_SET,
+        ),
+    );
+    assert_eq!(
+        est_both.budget(),
+        expected_budget - 2 * GB,
+        "simultaneous own release + real competitor catches competitor without echoing own release"
+    );
+
+    ledger.change(|_| own_claim.entry().freed(&own_claim.entry().change(), OWN_BASE - GB, Wired));
+    drop(own_claim);
+
+    // 4. Startup stale dead-process AGX counter: 22 GiB reported in wire_count
+    //    while 26 GiB of 32 GiB is free (`others = 6 GiB`). Neither `Ledger`
+    //    nor `MemoryBudget::live_status()` may collapse to 0.
+    let fresh_scope = Ledgers::new();
+    let fresh_ledger = fresh_scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let t_start = Instant::now();
+    let stale_startup = sample_at(t_start, 22 * GB, 26 * GB);
+    let est_start = fresh_ledger.read(
+        fresh_ledger.sampled(t_start),
+        Reading::unified(&stale_startup, WORKING_SET),
+    );
+    assert_eq!(
+        est_start.budget(),
+        WORKING_SET - BASE_OTHERS - RESERVE,
+        "startup stale dead-process AGX must be bounded by physical `others`, never 0"
+    );
+    let m4_pro = seismic::fixtures::recorded::m4_pro();
+    let metal = m4_pro
+        .executors()
+        .iter()
+        .find(|e| e.backend() == seismic::BackendName::Metal)
+        .unwrap();
+    let status = seismic::Status {
+        sample: seismic::Sample {
+            taken: std::time::SystemTime::now(),
+            host: stale_startup,
+            volumes: Vec::new(),
+            executors: m4_pro.executors().iter().map(|executor| executor.id()).collect(),
+            grants: Vec::new(),
+            memory_limits: seismic::MemoryLimits::default(),
+        },
+        runtime: Default::default(),
+    };
+    let live = MemoryBudget::live_status(&m4_pro, metal, &status).unwrap();
+    assert!(
+        live.available() >= 15 * GB,
+        "live_status budget_available must not collapse to 0 under stale dead-process AGX, got {}",
+        live.available()
+    );
+}
