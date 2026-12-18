@@ -40,29 +40,43 @@ pub const MIN_BRANCH_GAIN: usize = 128;
 /// prompts whose retained states are endpoint-only (hybrid/recurrent models,
 /// sliding-window models, or drafter-coupled states where
 /// [`PrefixState::forkable_at`] cannot fork arbitrary interior positions).
-/// Rounded up to a multiple of the prefill chunk budget so periodic
-/// checkpoints land on natural prefill chunk boundaries without splitting
-/// chunks (#532).
+/// Rounded up to a multiple of the prompt-group pass token budget
+/// (`chunk_rows * prompt_group_places`) so periodic checkpoints land on natural
+/// prompt-group pass boundaries without splitting chunks or streamed MoE
+/// passes (#532).
 pub const PERIODIC_PREFIX_CHECKPOINT_STRIDE: usize = 2048;
 
-/// Chunk-aligned periodic interior checkpoint stride
-/// (`>= PERIODIC_PREFIX_CHECKPOINT_STRIDE`, exact multiple of `prefill_chunk.max(1)`).
-pub const fn periodic_checkpoint_stride(prefill_chunk: usize) -> usize {
-    let chunk = if prefill_chunk == 0 { 1 } else { prefill_chunk };
-    let base = if PERIODIC_PREFIX_CHECKPOINT_STRIDE > chunk {
+/// Pass-aligned periodic interior checkpoint stride
+/// (`>= PERIODIC_PREFIX_CHECKPOINT_STRIDE`, exact multiple of `pass_tokens.max(1)`).
+///
+/// For resident 1-place models (`pass_tokens = 512`), this yields `2048`; for
+/// streamed MoE loads whose prompt-group pass chains `pass` chunks
+/// (e.g. `8 * 512 = 4096` or `16 * 512 = 8192`), this yields the full pass
+/// width (`4096` or `8192`) so periodic checkpoints never split a streamed pass.
+pub const fn periodic_checkpoint_stride(pass_tokens: usize) -> usize {
+    let pass = if pass_tokens == 0 { 1 } else { pass_tokens };
+    let base = if PERIODIC_PREFIX_CHECKPOINT_STRIDE > pass {
         PERIODIC_PREFIX_CHECKPOINT_STRIDE
     } else {
-        chunk
+        pass
     };
-    base.next_multiple_of(chunk)
+    base.next_multiple_of(pass)
 }
 
 /// Plan periodic interior branch checkpoints along `path` beyond `resumed`
-/// at multiples of `stride`, skipping positions already cached (`holds`),
-/// positions inside indivisible media spans (`!path.exact_boundary`), and
-/// positions within [`MIN_BRANCH_GAIN`] of the prompt end (where
-/// `CachePoint::PromptBoundary` sits) or of any already-planned branch point
-/// (#532).
+/// at multiples of `stride` from each prefill segment start (`resumed` and any
+/// already-planned declared branch points in `(resumed, prompt)`), skipping
+/// positions already cached (`holds`), positions inside indivisible media spans
+/// (`!path.exact_boundary`), and positions within [`MIN_BRANCH_GAIN`] of a
+/// segment boundary (the previous checkpoint, the next declared branch, or the
+/// prompt end where `CachePoint::PromptBoundary` sits) (#532).
+///
+/// Stepping relative to each segment start (`seg_start + k * stride`) rather
+/// than absolute token `0` guarantees by construction that a periodic
+/// checkpoint never splits a prompt-group pass even after resuming from a
+/// non-aligned prior turn or stopping at a declared `cache_point`, while
+/// placing checkpoints at `stride, 2*stride, ...` on cold prompts without
+/// declared cache points.
 pub fn plan_periodic_checkpoints(
     branches: &mut BTreeSet<usize>,
     path: PrefixPath,
@@ -74,30 +88,32 @@ pub fn plan_periodic_checkpoints(
         return;
     }
     let prompt = path.len();
-    let upper = prompt.saturating_sub(MIN_BRANCH_GAIN);
-    if upper < stride {
-        return;
-    }
-    let mut point = stride;
-    while point <= upper {
-        if point >= MIN_PREFIX_HIT
-            && point > resumed
-            && point >= resumed.saturating_add(MIN_BRANCH_GAIN)
-            && path.exact_boundary(point)
-            && !holds(point)
-        {
-            let below = branches.range(..point).next_back().copied();
-            let above = branches.range(point..).next().copied();
-            let clear_below = below.is_none_or(|b| point >= b.saturating_add(MIN_BRANCH_GAIN));
-            let clear_above = above.is_none_or(|a| a >= point.saturating_add(MIN_BRANCH_GAIN));
-            if clear_below && clear_above {
-                branches.insert(point);
-            }
-        }
-        let Some(next) = point.checked_add(stride) else {
+    let existing: Vec<usize> = branches
+        .range(resumed.saturating_add(1)..prompt)
+        .copied()
+        .collect();
+    let mut seg_start = resumed;
+    for seg_end in existing.into_iter().chain(std::iter::once(prompt)) {
+        let upper = seg_end.saturating_sub(MIN_BRANCH_GAIN);
+        let Some(mut point) = seg_start.checked_add(stride) else {
             break;
         };
-        point = next;
+        let mut last = seg_start;
+        while point <= upper {
+            if point >= MIN_PREFIX_HIT
+                && point >= last.saturating_add(MIN_BRANCH_GAIN)
+                && path.exact_boundary(point)
+                && !holds(point)
+            {
+                branches.insert(point);
+                last = point;
+            }
+            let Some(next) = point.checked_add(stride) else {
+                break;
+            };
+            point = next;
+        }
+        seg_start = seg_end;
     }
 }
 
@@ -2808,13 +2824,19 @@ mod tests {
     }
 
     #[test]
-    fn periodic_checkpoint_stride_aligns_to_prefill_chunk() {
+    fn periodic_checkpoint_stride_aligns_to_prefill_pass() {
         assert_eq!(periodic_checkpoint_stride(0), PERIODIC_PREFIX_CHECKPOINT_STRIDE);
         assert_eq!(periodic_checkpoint_stride(1), PERIODIC_PREFIX_CHECKPOINT_STRIDE);
+        // Resident 1-place chunks stay responsive at 2048.
         assert_eq!(periodic_checkpoint_stride(512), 2048);
         assert_eq!(periodic_checkpoint_stride(768), 2304);
+        assert_eq!(periodic_checkpoint_stride(1024), 2048);
+        assert_eq!(periodic_checkpoint_stride(1536), 3072);
         assert_eq!(periodic_checkpoint_stride(2048), 2048);
         assert_eq!(periodic_checkpoint_stride(3072), 3072);
+        // Streamed MoE prompt-group passes (pass=8 -> 4096, pass=16 -> 8192).
+        assert_eq!(periodic_checkpoint_stride(4096), 4096);
+        assert_eq!(periodic_checkpoint_stride(8192), 8192);
     }
 
     #[test]
@@ -2831,11 +2853,46 @@ mod tests {
         plan_periodic_checkpoints(&mut branches, near_end.path(), 0, 2048, |_| false);
         assert_eq!(branches, BTreeSet::from([2048, 4096]));
 
-        // Respects `resumed`, already-held checkpoints, and nearby declared branches.
+        // Streamed MoE pass=16 (stride=8192): 6.7K prompt fits in a single pass
+        // with zero interior checkpoints; 27K prompt checkpoints at exact pass
+        // boundaries {8192, 16384, 24576}.
+        let short_streamed = text(6700, "qwen4");
+        let mut branches = BTreeSet::new();
+        plan_periodic_checkpoints(&mut branches, short_streamed.path(), 0, 8192, |_| false);
+        assert!(branches.is_empty());
+
+        let long_streamed = text(27_000, "qwen4");
+        let mut branches = BTreeSet::new();
+        plan_periodic_checkpoints(&mut branches, long_streamed.path(), 0, 8192, |_| false);
+        assert_eq!(branches, BTreeSet::from([8192, 16384, 24576]));
+
+        // Segment-relative stepping from `resumed` never splits a streamed pass:
+        // resuming at 1500 with a 9500-token prompt (8000 remaining < 8192) plans
+        // zero interior checkpoints; a 20000-token prompt checkpoints at
+        // 1500 + 8192 = 9692 and 1500 + 16384 = 17884.
+        let resumed_single = text(9500, "turn2");
+        let mut branches = BTreeSet::new();
+        plan_periodic_checkpoints(&mut branches, resumed_single.path(), 1500, 8192, |_| false);
+        assert!(branches.is_empty());
+
+        let resumed_multi = text(20_000, "turn2");
+        let mut branches = BTreeSet::new();
+        plan_periodic_checkpoints(&mut branches, resumed_multi.path(), 1500, 8192, |_| false);
+        assert_eq!(branches, BTreeSet::from([9692, 17884]));
+
+        // Segment-relative stepping across declared `cache_points` never splits a
+        // pass after a system-prompt boundary (e.g. declared 500 -> 8692, 16884)
+        // and respects `holds` and `MIN_BRANCH_GAIN`.
+        let with_sys = text(20_500, "chat");
+        let mut branches = BTreeSet::from([500]);
+        plan_periodic_checkpoints(&mut branches, with_sys.path(), 0, 8192, |_| false);
+        assert_eq!(branches, BTreeSet::from([500, 8692, 16884]));
+
+        // Respects `resumed`, already-held checkpoints, and segment bounds:
+        // segment [2048, 4050] has length 2002 < 2048 (skipped); segment
+        // [4050, 8192] steps to 4050 + 2048 = 6098, which is skipped when held.
         let mut branches = BTreeSet::from([4050]);
-        plan_periodic_checkpoints(&mut branches, long.path(), 2048, 2048, |p| p == 6144);
-        // 2048 <= resumed (skipped), 4096 within MIN_BRANCH_GAIN of 4050 (skipped),
-        // 6144 already held (skipped).
+        plan_periodic_checkpoints(&mut branches, long.path(), 2048, 2048, |p| p == 6098);
         assert_eq!(branches, BTreeSet::from([4050]));
 
         // Skips points inside an indivisible media span (`!exact_boundary`).
