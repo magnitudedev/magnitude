@@ -502,13 +502,14 @@ const SHARED_ROW_PAIR_BYTES = 5
 # up to that many of its blocks (dense_up and dense_output ran 1, tuned over
 # 1 and 2, and restate it). Launch bounds are (256, 1) where nothing is stated.
 # An ordered segment's GEMV blocks (`ordered_gemv_block_rows`) take OTILE
-# weight rows each, derived from the ordered rows and device.units as the
-# largest power of two in 1..=32 at most ORDERED_ROWS / device.units: this
-# spreads the ordered rows across all SMs (>= 1 wave when ORDERED_ROWS >=
-# device.units) at every decode and verify row count, while maximizing chunk
-# width WIDTH (fewer block barriers). Each lane's accumulation order is the
-# row's own whatever the tile, so OTILE changes no result bit and adds no
-# tuning parameter.
+# weight rows each, derived from the ordered rows and `ORDERED_BUCKET`
+# (`2 * device.units` for all-ordered launches targeting 2 blocks/SM per wave,
+# `device.units / 2` for mixed launches) as the smallest power of two in 1..=32
+# at least `ceil(ORDERED_ROWS / ORDERED_BUCKET)`: this fills all SMs across a
+# single wave at decode and verify row counts while maximizing chunk width
+# WIDTH (fewer block barriers). Each lane's accumulation order is the row's own
+# whatever the tile, so OTILE changes no result bit and adds no tuning
+# parameter.
 projection dense for cuda:
     # Swap-AB GEMV serves up to 2 column blocks of 8 rows (`gemv` for 1..8,
     # `gemv16` for 9..16; `projection::GEMV_ROWS` in `projection.cuh`). Past
@@ -546,7 +547,7 @@ projection dense for cuda:
     let OPERANDS = min(1, sum(W, operands(W)))
     let HALF_SM_SHARED = device.shared_bytes_per_unit / 2
     let ORDERED_ROWS = tiles(W, ORDERED * N)
-    let ORDERED_BUCKET = ORDERED_ALL * max(1, (device.units * 4) / 5) + (1 - ORDERED_ALL) * max(1, device.units / 2)
+    let ORDERED_BUCKET = ORDERED_ALL * max(1, 2 * device.units) + (1 - ORDERED_ALL) * max(1, device.units / 2)
     let ORDERED_RATIO = ceil_div(ORDERED_ROWS, ORDERED_BUCKET)
     let OTILE = 1 + min(1, ORDERED_RATIO / 2) + 2 * min(1, (ORDERED_RATIO + 1) / 4) + 4 * min(1, (ORDERED_RATIO + 3) / 8) + 8 * min(1, (ORDERED_RATIO + 7) / 16) + 16 * min(1, (ORDERED_RATIO + 15) / 32)
     # The ordered GEMV block's dynamic shared memory: 256 bytes of row

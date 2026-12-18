@@ -5,6 +5,8 @@
 #define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/recurrent/delta_product.cuh"
 
+SEISMIC_PROGRAMMATIC_DEPENDENCY
+
 #ifdef SEISMIC_FORMING_DELTA_PRODUCT_STEP
 template <unsigned ROWS, unsigned WARPS>
 __global__ void delta_product_step(SEISMIC_KERNEL_PARAMS) {

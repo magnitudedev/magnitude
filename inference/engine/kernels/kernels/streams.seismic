@@ -227,30 +227,38 @@ fn repeat_rows[M, H, S](rows: &tensor[M, H] f32, scales: &tensor[S] f32) -> tens
 
 # A static hyper-connection site (`StaticSite`, Mistral 5 wide residual):
 # collapses each row's S streams by the static per-stream `read` weights
-# `sum_s read[s] * hidden[row, s, col]` in F32, and when `W == 1` broadcasts
-# the static `write [S]` and `mix [S, S]` (source stream major) into each
-# row's `[S + S * S]` join buffer for the sublayer's `scatter` output epilogue.
-# `W == 0` emits only the collapsed `[M, H]` row (`ExitSite::Static` and
-# shortcut MoE reads).
-fn stream_read_static[M, H, S, W](hidden: &tensor[M, S, H] f32, read: &tensor[S] f32,
-    write: &tensor[W * S] f32, mix: &tensor[W * S, S] f32)
-    -> (tensor[M, H] f32, tensor[M, W * (S + S * S)] f32)
-    where S >= 1 and W >= 0 and W <= 1:
+# `sum_s read[s] * hidden[row, s, col]` in F32, optionally collapses a second
+# static projection `read2` into `input2` in the same pass (`D == 1`, fusing
+# mixer + shortcut MoE pre-mixer reads), and when `W == 1` broadcasts the
+# static `write [S]` and `mix [S, S]` (source stream major) into each row's
+# `[S + S * S]` join buffer for the sublayer's `scatter` output epilogue.
+# `W == 0, D == 0` emits only the collapsed `[M, H]` row (`ExitSite::Static`).
+fn stream_read_static[M, H, S, W, D](hidden: &tensor[M, S, H] f32, read: &tensor[S] f32,
+    read2: &tensor[D * S] f32, write: &tensor[W * S] f32, mix: &tensor[W * S, S] f32)
+    -> (tensor[M, H] f32, tensor[M, W * (S + S * S)] f32, tensor[M, D * H] f32)
+    where S >= 1 and W >= 0 and W <= 1 and D >= 0 and D <= 1:
     let mut input = tensor[M, H] f32
     let mut join = tensor[M, W * (S + S * S)] f32
+    let mut input2 = tensor[M, D * H] f32
     parallel for row in 0..M:
         parallel for column in 0..H:
             let mut sum = f32(0.0)
+            let mut sum2 = f32(0.0)
             for stream in 0..S:
-                sum = sum + read[stream] * hidden[row, stream, column]
+                let v = hidden[row, stream, column]
+                sum = sum + read[stream] * v
+                if D == 1:
+                    sum2 = sum2 + read2[stream] * v
             input[row, column] = sum
+            if D == 1:
+                input2[row, column] = sum2
         if W == 1:
             for stream in 0..S:
                 join[row, stream] = write[stream]
             for source in 0..S:
                 for target in 0..S:
                     join[row, S + source * S + target] = mix[source, target]
-    return input, join
+    return input, join, input2
 
 # Metal: the `dense` projection (segmented) in S parts, the streams: the
 # GEMV row classes split K by stream (each threadgroup normalizes its stream;
@@ -550,25 +558,25 @@ native repeat_rows for cpu from "cpu/repeat_rows.rs":
         threads_per_threadgroup (1, 1, 1)
 
 # Metal, CUDA and Vulkan: one threadgroup per row, its threads over the
-# columns; the first S + S * S threads also write the static join row when
-# W == 1.
+# columns (reading `hidden` once for both `read` and `read2` when `D == 1`);
+# the first S + S * S threads also write the static join row when W == 1.
 native stream_read_static for metal from "metal/stream_read_static.metal":
-    static (H, S, W)
-    where W <= 1
+    static (H, S, W, D)
+    where W <= 1 and D <= 1
     launch stream_read_static:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 native stream_read_static for cuda from "cuda/stream_read_static.cu":
-    static (H, S, W)
-    where W <= 1
+    static (H, S, W, D)
+    where W <= 1 and D <= 1
     launch stream_read_static:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
 native stream_read_static for vulkan from "vulkan/stream_read_static.comp":
-    static (H, S, W)
-    where W <= 1
+    static (H, S, W, D)
+    where W <= 1 and D <= 1
     launch stream_read_static:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)

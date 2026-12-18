@@ -50,11 +50,13 @@ impl<'a, G: GraphDraft + 'a> Clone for SinkhornEntries<'a, G> {
     }
 }
 
-/// The kernel entries of a block's static wide-residual streams: `W = 1` for
-/// sublayer sites (producing `(input, join)`) and `W = 0` for read-only sites
-/// (decoder exit and shortcut MoE pre-mixer read).
+/// The kernel entries of a block's static wide-residual streams: `W = 1, D = 0`
+/// for sublayer sites (producing `(input, join)`), `W = 1, D = 1` for fused
+/// pre-mixer + shortcut MoE sites (producing `(input, join, secondary)`), and
+/// `W = 0, D = 0` for read-only sites (decoder exit).
 pub(crate) struct StaticEntries<'a, G: GraphDraft + 'a> {
     pub read_site: G::Binding<'a, stream_read_static::Entry>,
+    pub read_dual: G::Binding<'a, stream_read_static::Entry>,
     pub read_only: G::Binding<'a, stream_read_static::Entry>,
 }
 
@@ -166,6 +168,7 @@ impl<'a> From<&'a StreamsKernels> for StreamsEntries<'a, NativeGraph> {
                 }),
                 MixingKernels::Static(static_k) => MixingEntries::Static(StaticEntries {
                     read_site: &static_k.read_site,
+                    read_dual: &static_k.read_dual,
                     read_only: &static_k.read_only,
                 }),
             },
@@ -236,6 +239,7 @@ impl CheckedStreamsEntries {
                 }),
                 CheckedMixing::Static(none) => MixingEntries::Static(StaticEntries {
                     read_site: G::bind(&none[..]),
+                    read_dual: G::bind(&none[..]),
                     read_only: G::bind(&none[..]),
                 }),
             },
@@ -500,7 +504,7 @@ pub(crate) struct StaticSite {
     pub join: WorkflowTensor,
 }
 
-/// The static wide-residual sublayer site (`W = 1`) of `scope` over the
+/// A static wide-residual sublayer site (`W = 1, D = 0`) of `scope` over the
 /// `[rows, S * H]` streams `residual`: reads `HyperConnectionRead`,
 /// `HyperConnectionWrite`, and `HyperConnectionMix`.
 #[allow(clippy::too_many_arguments)]
@@ -513,6 +517,7 @@ pub(crate) fn static_site<'a, G: GraphDraft + 'a, D: Clone>(
     residual: &WorkflowTensor,
     rows: impl Into<Dim>,
     weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
 ) -> Result<StaticSite, GraphError>
 where
     D: Into<Dim>,
@@ -522,14 +527,16 @@ where
     let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
     let streams = residual.reshape(&[&rows, &s, h]);
     let read = weight(graph, load, scope, WeightKind::HyperConnectionRead, weights)?;
+    let empty_read2 = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
     let write = weight(graph, load, scope, WeightKind::HyperConnectionWrite, weights)?;
     let mix = weight(graph, load, scope, WeightKind::HyperConnectionMix, weights)?;
     let out = graph.enqueue(
         entry,
-        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(1u64))],
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(1u64)), ("D", &Dim::from(0u64))],
         stream_read_static::WorkflowArgs {
             hidden: (&streams).into(),
             read: (&read).into(),
+            read2: (&empty_read2).into(),
             write: (&write).into(),
             mix: (&mix).into(),
         },
@@ -540,9 +547,62 @@ where
     })
 }
 
-/// Read-only static wide-residual projection (`W = 0`): collapses `[rows, S * H]`
-/// streams by a `[S]` F32 weight (`HyperConnectionRead` at `Target` exit or
-/// `ShortcutStreamRead` at a shortcut-MoE sublayer) into `[rows, H] f32`.
+/// A fused dual static wide-residual site (`W = 1, D = 1`) reading `scope`'s
+/// `HyperConnectionRead`/`Write`/`Mix` together with a second static read
+/// (`secondary_scope`, `secondary_kind`, e.g. `ShortcutStreamRead`) in a single
+/// pass over `[rows, S * H]`.
+pub(crate) struct StaticDualSite {
+    pub input: WorkflowTensor,
+    pub join: WorkflowTensor,
+    pub secondary: WorkflowTensor,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_site_dual<'a, G: GraphDraft + 'a, D: Clone>(
+    graph: &mut G,
+    entry: G::Binding<'a, stream_read_static::Entry>,
+    load: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    secondary_scope: WeightScope,
+    secondary_kind: WeightKind,
+    geometry: StreamsGeometry<D, D>,
+    residual: &WorkflowTensor,
+    rows: impl Into<Dim>,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+) -> Result<StaticDualSite, GraphError>
+where
+    D: Into<Dim>,
+{
+    let geometry = geometry.dims();
+    let rows = rows.into();
+    let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
+    let streams = residual.reshape(&[&rows, &s, h]);
+    let read = weight(graph, load, scope, WeightKind::HyperConnectionRead, weights)?;
+    let read2 = weight(graph, load, secondary_scope, secondary_kind, weights)?;
+    let write = weight(graph, load, scope, WeightKind::HyperConnectionWrite, weights)?;
+    let mix = weight(graph, load, scope, WeightKind::HyperConnectionMix, weights)?;
+    let out = graph.enqueue(
+        entry,
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(1u64)), ("D", &Dim::from(1u64))],
+        stream_read_static::WorkflowArgs {
+            hidden: (&streams).into(),
+            read: (&read).into(),
+            read2: (&read2).into(),
+            write: (&write).into(),
+            mix: (&mix).into(),
+        },
+    )?;
+    Ok(StaticDualSite {
+        input: out.r0,
+        join: out.r1,
+        secondary: out.r2,
+    })
+}
+
+/// Read-only static wide-residual projection (`W = 0, D = 0`): collapses
+/// `[rows, S * H]` streams by a `[S]` F32 weight (`HyperConnectionRead` at
+/// `Target` exit or `ShortcutStreamRead` at a sharded shortcut-MoE sublayer)
+/// into `[rows, H] f32`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn static_read<'a, G: GraphDraft + 'a, D: Clone>(
     graph: &mut G,
@@ -564,14 +624,16 @@ where
     let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
     let streams = residual.reshape(&[&rows, &s, h]);
     let read = weight(graph, load, scope, read_kind, weights)?;
+    let empty_read2 = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
     let empty_write = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
     let empty_mix = GraphConstant::empty_of(graph, Element::f32(), &[0, geometry.streams], constants)?;
     let out = graph.enqueue(
         entry,
-        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(0u64))],
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(0u64)), ("D", &Dim::from(0u64))],
         stream_read_static::WorkflowArgs {
             hidden: (&streams).into(),
             read: (&read).into(),
+            read2: (&empty_read2).into(),
             write: (&empty_write).into(),
             mix: (&empty_mix).into(),
         },

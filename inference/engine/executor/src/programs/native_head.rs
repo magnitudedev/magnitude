@@ -1999,7 +1999,9 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 rows,
                 epsilon,
                 GeneralRoutedOptions {
-                    shortcut_input: general_topology.form.shortcut_norm.is_some().then_some(pre_mixer),
+                    input: crate::operators::routed::graph::RoutedInput::from_shortcut(
+                        general_topology.form.shortcut_norm.is_some().then_some(pre_mixer),
+                    ),
                     ..Default::default()
                 },
             )?;

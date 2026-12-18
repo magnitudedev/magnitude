@@ -40,7 +40,7 @@ extern "C" __global__ void routed_select_ordered_stage(SEISMIC_KERNEL_PARAMS) {
                                        SEISMIC_RESULT_0_STRIDE_1);
 }
 
-extern "C" __global__ void routed_select_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
+extern "C" __launch_bounds__(256, 2) __global__ void routed_select_ordered_gemv(SEISMIC_KERNEL_PARAMS) {
     seismic_dependency_start();
     extern __shared__ uint4 dynamic_shared[];
     projection::u8 *shared_raw = reinterpret_cast<projection::u8 *>(dynamic_shared);

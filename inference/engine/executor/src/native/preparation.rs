@@ -2817,13 +2817,18 @@ impl<'a> Preparation<'a> {
             let join_width = streams + streams * streams;
             let spec = &mut self.spec;
             let read_site = spec.fixed(
-                &format!("H={hidden} S={streams} W=1"),
-                &[("H", hidden), ("S", streams), ("W", 1)],
+                &format!("H={hidden} S={streams} W=1 D=0"),
+                &[("H", hidden), ("S", streams), ("W", 1), ("D", 0)],
+                stream_read_static::native_entry(),
+            )?;
+            let read_dual = spec.fixed(
+                &format!("H={hidden} S={streams} W=1 D=1"),
+                &[("H", hidden), ("S", streams), ("W", 1), ("D", 1)],
                 stream_read_static::native_entry(),
             )?;
             let read_only = spec.fixed(
-                &format!("H={hidden} S={streams} W=0"),
-                &[("H", hidden), ("S", streams), ("W", 0)],
+                &format!("H={hidden} S={streams} W=0 D=0"),
+                &[("H", hidden), ("S", streams), ("W", 0), ("D", 0)],
                 stream_read_static::native_entry(),
             )?;
             let join = spec.fixed(
@@ -2840,12 +2845,15 @@ impl<'a> Preparation<'a> {
                     prepared.extract.insert((hidden, streams), extract);
                 }
             }
-            if let (Some(read_site), Some(read_only), Some(join)) = (read_site, read_only, join) {
+            if let (Some(read_site), Some(read_dual), Some(read_only), Some(join)) =
+                (read_site, read_dual, read_only, join)
+            {
                 prepared.join.insert((hidden, streams, join_width), join.clone());
                 prepared.static_streams.insert(
                     binding,
                     StaticStreamKernels {
                         read_site,
+                        read_dual,
                         read_only,
                         join,
                     },

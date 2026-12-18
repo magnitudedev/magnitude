@@ -1023,13 +1023,14 @@ namespace projection {
 namespace op {
 
 // Weight rows an ordered GEMV block owns (`OTILE` in `dense.seismic`): the
-// smallest power of two in 1..=32 at least `ceil(ordered_rows / device.units)`,
-// so ordered router tiles fit in one GPU wave instead of spilling a second wave
+// smallest power of two in 1..=32 at least `ceil(ordered_rows / (2 * device.units))`
+// (for all-ordered launches, targeting 2 blocks/SM so 1 full GPU wave holds up
+// to `2 * device.units` blocks), filling every SM without spilling a second wave
 // behind `arrive::last`.
 template <bool ALL_ORDERED = true>
 __host__ __device__ constexpr u32 ordered_tile_const(u64 ordered_rows) {
     const u64 units_bucket =
-        ALL_ORDERED ? (SEISMIC_DEVICE_UNITS > 1ull ? ((u64)SEISMIC_DEVICE_UNITS * 4ull) / 5ull : 1ull)
+        ALL_ORDERED ? (SEISMIC_DEVICE_UNITS > 0ull ? (u64)SEISMIC_DEVICE_UNITS * 2ull : 1ull)
                     : (SEISMIC_DEVICE_UNITS >= 2ull ? (u64)SEISMIC_DEVICE_UNITS / 2ull : 1ull);
     const u64 x = (ordered_rows + units_bucket - 1ull) / units_bucket;
     if (x > 16ull)

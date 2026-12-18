@@ -363,11 +363,13 @@ pub struct SinkhornKernels {
 }
 
 /// The entries of static wide-residual streams (`operators::streams`):
-/// `stream_read_static` at `W = 1` (sublayer site), `W = 0` (exit / shortcut
-/// read), and `stream_join`.
+/// `stream_read_static` at `W = 1, D = 0` (sublayer site), `W = 1, D = 1`
+/// (fused pre-mixer + shortcut read), `W = 0, D = 0` (exit / read-only),
+/// and `stream_join`.
 #[derive(Clone, Debug)]
 pub struct StaticStreamKernels {
     pub read_site: NativeKernel<magnitude_kernels::stream_read_static::Entry>,
+    pub read_dual: NativeKernel<magnitude_kernels::stream_read_static::Entry>,
     pub read_only: NativeKernel<magnitude_kernels::stream_read_static::Entry>,
     pub join: NativeKernel<magnitude_kernels::stream_join::Entry>,
 }

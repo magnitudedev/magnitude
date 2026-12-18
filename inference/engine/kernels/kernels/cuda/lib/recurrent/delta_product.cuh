@@ -739,15 +739,25 @@ __device__ __forceinline__ void step(const Inputs &in, u8 *mixed, unsigned *arri
     const int head = blockIdx.x;
     const int block_row = blockIdx.y * BLOCK_ROWS;
     const int first_row = block_row + threadIdx.x / 32 * ROWS;
-    seismic_dependents_launch();
 
+    // PDL invariant: `slot_of` and `load_version` read only control metadata
+    // and the prior step's `delta`/`tape` state (never written by the
+    // immediate predecessor `delta_product_project`), so they may overlap the
+    // predecessor's tail before `seismic_dependency_wait()` fences `in.projection`.
     const Slot slot = slot_of(in, blockIdx.z);
     if (slot.lo < slot.hi) {
         WarpRows<ROWS> state;
         load_version<ROWS>(in, slot, head, first_row, state);
+        seismic_dependency_wait();
+        if (static_cast<u64>(gridDim.x) * gridDim.y * gridDim.z <= static_cast<u64>(SEISMIC_DEVICE_UNITS) * 2ull)
+            seismic_dependents_launch();
         publish_window(in, slot, head * gridDim.y + blockIdx.y, NV * gridDim.y);
         __shared__ __align__(16) SequentialShared<BLOCK_ROWS> shared;
         advance_rows<ROWS, BLOCK_ROWS>(in, slot, slot.lo, head, block_row, first_row, state, mixed, shared);
+    } else {
+        seismic_dependency_wait();
+        if (static_cast<u64>(gridDim.x) * gridDim.y * gridDim.z <= static_cast<u64>(SEISMIC_DEVICE_UNITS) * 2ull)
+            seismic_dependents_launch();
     }
 
     __shared__ unsigned last;

@@ -1012,9 +1012,24 @@ fn block_graph<'a, G: GraphDraft + 'a>(
     // (`hc_attn.mix` / `hc_ffn.mix`), not the unweighted mean of the raw streams.
     // Sinkhorn hyper-connections tap the unweighted stream mean (`tap_streams`).
     let low_rank_streams = streams.is_some_and(|s| s.low_rank().is_some());
+    let mut feed_forward = feed_forward;
+    let needs_ffn_mask = !matches!(stage, RunStage::Combine)
+        && matches!(
+            &shape.sublayers.feed_forward,
+            Some((_, block::FeedForwardTopology::GeneralRouted(topology))) if topology.form.media_bias
+        );
+    let needs_ngram_mask = !matches!(stage, RunStage::Front)
+        && shape
+            .sublayers
+            .ngram
+            .as_ref()
+            .is_some_and(|topology| topology.rule.media_blocking != 0);
+    let media_mask = (needs_ffn_mask || needs_ngram_mask)
+        .then(|| graph.port(Element::i32(), &[rows.clone()]))
+        .transpose()?;
     // A back reads the carry its front's mixer left, if needed.
-    let (mixed, shortcut_input, mut state_ports) = match stage {
-        RunStage::Combine => (hidden, None, BlockState::default()),
+    let (mixed, shortcut_input, pre_front, mut state_ports) = match stage {
+        RunStage::Combine => (hidden, None, None, BlockState::default()),
         RunStage::Whole | RunStage::Resident | RunStage::Front => {
             let hidden_ports = hidden_ports.ok_or("a block graph of no input rows")?;
             let hidden = hidden.expect("hidden ports imply hidden carry");
@@ -1033,32 +1048,49 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 _ => hidden,
             };
             // Shortcut MoE reads its routed/router input from the pre-mixer
-            // residual before sublayer 0 mutates it.
-            let shortcut_input = if shape.sublayers.has_shortcut_routed() {
-                Some(match (streams, streams_entries.map(|entries| entries.mixing)) {
-                    (Some(streams), Some(MixingEntries::Static(entries))) => static_read(
-                        graph,
-                        entries.read_only,
-                        planned,
-                        WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 }),
-                        WeightKind::ShortcutStreamRead,
-                        streams.clone(),
-                        &hidden.rows,
-                        rows.clone(),
-                        weights,
-                        constants,
-                    )?,
-                    (None, None) => hidden.rows.clone(),
+            // residual before sublayer 0 mutates it. Under static wide streams,
+            // fuse the mixer's site read and the shortcut read into a single
+            // `stream_read_static (W=1, D=1)` launch.
+            let (pre_mixer_read, shortcut_input) = if shape.sublayers.has_shortcut_routed() {
+                match (streams, streams_entries) {
+                    (Some(_), Some(entries)) if entries.static_mix().is_some() => {
+                        let (mixer_read, shortcut) =
+                            sublayers.read_mixer_with_shortcut(graph, entries, &hidden, weights)?;
+                        (Some(mixer_read), Some(shortcut))
+                    }
+                    (None, None) => (None, Some(hidden.rows.clone())),
                     _ => return Err("shortcut routed feed-forward requires single residual or static wide streams".into()),
-                })
+                }
             } else {
-                None
+                (None, None)
+            };
+            // For unified-streamed shortcut MoE decode, hoist `routed_select_streamed`,
+            // `ffn_latent_down`, `site_request`, and `routed_stage_host` ahead of
+            // the mixer so `DecodeReactor` PCIe CE DMA overlaps with the entire mixer.
+            let pre_front = match (stage, shortcut_input.as_ref()) {
+                (RunStage::Whole, Some(shortcut)) => sublayers.begin_shortcut_unified_decode(
+                    graph,
+                    &mut feed_forward,
+                    shortcut,
+                    weights,
+                    constants,
+                    media_mask.as_ref().map(NativePort::tensor),
+                )?,
+                _ => None,
             };
             let block::MixerOutput {
                 carry: mixed,
                 state: state_ports,
                 mixed_input: mixer_input,
-            } = sublayers.mixer(graph, mixer_entries, streams_entries, &hidden, weights, constants)?;
+            } = sublayers.mixer(
+                graph,
+                mixer_entries,
+                streams_entries,
+                &hidden,
+                pre_mixer_read,
+                weights,
+                constants,
+            )?;
             if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry && low_rank_streams) {
                 let input = mixer_input
                     .as_ref()
@@ -1088,7 +1120,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                     taps.tap(graph, &mixed.rows)?
                 });
             }
-            (Some(mixed), shortcut_input, state_ports)
+            (Some(mixed), shortcut_input, pre_front, state_ports)
         }
     };
     // The output forms the next block's operand under that block's input
@@ -1102,20 +1134,11 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             Ok::<_, GraphError>((side, CarryPorts { carry, forms: side.reader, norm }, port))
         })
         .transpose()?;
-    let needs_ffn_mask = !matches!(stage, RunStage::Combine)
-        && matches!(
-            &shape.sublayers.feed_forward,
-            Some((_, block::FeedForwardTopology::GeneralRouted(topology))) if topology.form.media_bias
-        );
-    let needs_ngram_mask = !matches!(stage, RunStage::Front)
-        && shape
-            .sublayers
-            .ngram
-            .as_ref()
-            .is_some_and(|topology| topology.rule.media_blocking != 0);
-    let media_mask = (needs_ffn_mask || needs_ngram_mask)
-        .then(|| graph.port(Element::i32(), &[rows.clone()]))
-        .transpose()?;
+    let routed_input = match (pre_front, shortcut_input.as_ref()) {
+        (Some(front), _) => crate::operators::routed::graph::RoutedInput::Prepared(Box::new(front)),
+        (None, Some(shortcut)) => crate::operators::routed::graph::RoutedInput::Shortcut(shortcut),
+        (None, None) => crate::operators::routed::graph::RoutedInput::Residual,
+    };
     let block::FeedForwardOutput {
         carry: output,
         step_inputs,
@@ -1125,7 +1148,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         feed_forward,
         streams_entries,
         mixed,
-        shortcut_input.as_ref(),
+        routed_input,
         weights,
         constants,
         split.as_mut().map(SplitBuild::split),

@@ -54,7 +54,7 @@ use crate::operators::{
         ResidualCarry, SinkhornExit, StreamsGeometry,
         graph::{
             SiteEntry, StreamsEntries, collapse as stream_collapse, join as stream_join, mix_site,
-            sinkhorn_site, static_read, static_site,
+            sinkhorn_site, static_read, static_site, static_site_dual,
         },
     },
 };
@@ -1703,8 +1703,9 @@ fn decoder_has_post_norm(decoder: &Decoder) -> bool {
     })
 }
 
-/// Result of constructing a single HyperConnections sublayer site (LowRank or
-/// Sinkhorn) inside a sharded sublayer graph.
+/// Result of constructing a single HyperConnections sublayer site (`LowRank`,
+/// `Sinkhorn`, or `Static`, optionally fused with a `ShortcutStreamRead` dual
+/// read) inside a sharded sublayer graph.
 struct BuiltShardedHcSite {
     streams_port: NativePort,
     pre_in: Option<NativePort>,
@@ -1712,10 +1713,13 @@ struct BuiltShardedHcSite {
     input_form: InputForm,
     join_values: WorkflowTensor,
     pre_out: Option<WorkflowTensor>,
+    shortcut_tensor: Option<WorkflowTensor>,
 }
 
-/// Build the HyperConnections mix site (`LowRank` or `Sinkhorn`) for sublayer
-/// `sublayer` (`0` = mixer, `1` = FFN) of a sharded sublayer graph.
+/// Build the HyperConnections mix site (`LowRank`, `Sinkhorn`, or `Static`)
+/// for sublayer `sublayer` (`0` = mixer, `1` = FFN) of a sharded sublayer
+/// graph. When `shortcut_scope` is `Some` on a `Static` site, fuses
+/// `ShortcutStreamRead` into a single `stream_read_static (W=1, D=1)` pass.
 #[allow(clippy::too_many_arguments)]
 fn build_sharded_hc_site(
     graph: &mut NativeGraph,
@@ -1726,6 +1730,7 @@ fn build_sharded_hc_site(
     sublayer: u32,
     rows: u64,
     epsilon: f32,
+    shortcut_scope: Option<WeightScope>,
     weights: &mut Vec<(WeightPort, NativePort)>,
     consts: &mut Vec<GraphConstant>,
 ) -> Result<BuiltShardedHcSite, String> {
@@ -1773,6 +1778,7 @@ fn build_sharded_hc_site(
                 input_form: InputForm::read(true),
                 join_values,
                 pre_out: None,
+                shortcut_tensor: None,
             })
         }
         SiteEntry::Sinkhorn(site_entry) => {
@@ -1804,28 +1810,59 @@ fn build_sharded_hc_site(
                 input_form: InputForm::read(false),
                 join_values: site.join,
                 pre_out: site.pre,
+                shortcut_tensor: None,
             })
         }
         SiteEntry::Static(site_entry) => {
-            let site = static_site(
-                graph,
-                site_entry,
-                planned,
-                scope,
-                geom.numbers(),
-                streams_port.tensor(),
-                rows,
-                weights,
-            )
-            .map_err(|e| format!("static_site: {e}"))?;
-            Ok(BuiltShardedHcSite {
-                streams_port,
-                pre_in,
-                input_tensor: site.input,
-                input_form: InputForm::read(false),
-                join_values: site.join,
-                pre_out: None,
-            })
+            if let Some(sec_scope) = shortcut_scope {
+                let static_entries = entries
+                    .static_mix()
+                    .ok_or("shortcut static dual read requires Static streams entries")?;
+                let dual = static_site_dual(
+                    graph,
+                    static_entries.read_dual,
+                    planned,
+                    scope,
+                    sec_scope,
+                    WeightKind::ShortcutStreamRead,
+                    geom.numbers(),
+                    streams_port.tensor(),
+                    rows,
+                    weights,
+                )
+                .map_err(|e| format!("static_site_dual: {e}"))?;
+                Ok(BuiltShardedHcSite {
+                    streams_port,
+                    pre_in,
+                    input_tensor: dual.input,
+                    input_form: InputForm::read(false),
+                    join_values: dual.join,
+                    pre_out: None,
+                    shortcut_tensor: Some(dual.secondary),
+                })
+            } else {
+                let site = static_site(
+                    graph,
+                    site_entry,
+                    planned,
+                    scope,
+                    geom.numbers(),
+                    streams_port.tensor(),
+                    rows,
+                    weights,
+                    consts,
+                )
+                .map_err(|e| format!("static_site: {e}"))?;
+                Ok(BuiltShardedHcSite {
+                    streams_port,
+                    pre_in,
+                    input_tensor: site.input,
+                    input_form: InputForm::read(false),
+                    join_values: site.join,
+                    pre_out: None,
+                    shortcut_tensor: None,
+                })
+            }
         }
     }
 }
@@ -9456,6 +9493,15 @@ impl ShardedRank {
                     let mut m_graph = self.device.native_graph();
                     let mut m_weights = Vec::new();
                     let mut m_consts = Vec::new();
+                    let attn_shortcut_scope = ffn_shortcut_input
+                        .as_ref()
+                        .and_then(|s| s.stream_read.as_ref())
+                        .map(|_| {
+                            WeightScope::TargetSublayer(SublayerIndex {
+                                block: block_u32,
+                                sublayer: 1,
+                            })
+                        });
                     let (
                         m_hidden_port,
                         m_pre_in,
@@ -9464,6 +9510,7 @@ impl ShardedRank {
                         mut m_join_out,
                         m_pre_out,
                         m_hc_join,
+                        m_fused_shortcut,
                     ) = if let Some(geom) = streams_geom {
                         let s_kernels = block_handle.streams.as_ref().ok_or_else(|| {
                             format!("block {block_idx}: missing streams kernels")
@@ -9477,6 +9524,7 @@ impl ShardedRank {
                             0,
                             rows,
                             paired.epsilon() as f32,
+                            attn_shortcut_scope,
                             &mut m_weights,
                             &mut m_consts,
                         )
@@ -9501,6 +9549,7 @@ impl ShardedRank {
                             Some(site.join_values),
                             site.pre_out,
                             hc_join,
+                            site.shortcut_tensor,
                         )
                     } else {
                         let port = GraphDraft::port(
@@ -9510,7 +9559,7 @@ impl ShardedRank {
                         )
                         .map_err(|e| e.to_string())?;
                         let tensor = port.tensor().clone();
-                        (port, None, tensor, InputForm::SINGLE, None, None, None)
+                        (port, None, tensor, InputForm::SINGLE, None, None, None, None)
                     };
                     let (m_zeros_opt, m_join, m_hc_extract) = if let (Some(geom), Some(s_kernels)) =
                         (streams_geom, block_handle.streams.as_ref())
@@ -9630,45 +9679,17 @@ impl ShardedRank {
                     if let Some(p) = &m_pre_out {
                         m_graph.export(p).map_err(|e| e.to_string())?;
                     }
-                    let m_shortcut_out = match ffn_shortcut_input {
-                        Some(shortcut) => {
-                            let ffn_scope = WeightScope::TargetSublayer(SublayerIndex {
-                                block: block_u32,
-                                sublayer: 1,
-                            });
-                            let shortcut_t = match (streams_geom, &shortcut.stream_read) {
-                                (Some(geom), Some(_)) => {
-                                    let s_kernels = block_handle.streams.as_ref().ok_or_else(|| {
-                                        format!("block {block_idx}: shortcut read missing streams kernels")
-                                    })?;
-                                    let s_entries: StreamsEntries<'_, NativeGraph> = s_kernels.into();
-                                    let static_entry = s_entries.static_mix().ok_or_else(|| {
-                                        format!("block {block_idx}: shortcut stream_read requires Static streams kernel")
-                                    })?;
-                                    static_read(
-                                        &mut m_graph,
-                                        static_entry.read_only,
-                                        planned,
-                                        ffn_scope,
-                                        WeightKind::ShortcutStreamRead,
-                                        geom.numbers(),
-                                        m_hidden_port.tensor(),
-                                        rows,
-                                        &mut m_weights,
-                                        &mut m_consts,
-                                    )
-                                    .map_err(|e| format!("block {block_idx} attn shortcut static_read: {e}"))?
-                                }
-                                _ => {
-                                    return Err(format!(
-                                        "block {block_idx}: ShardedMeshExecutor ShortcutInput requires Static HyperConnections stream_read"
-                                    ));
-                                }
-                            };
+                    let m_shortcut_out = match (ffn_shortcut_input, m_fused_shortcut) {
+                        (Some(_), Some(shortcut_t)) => {
                             m_graph.export(&shortcut_t).map_err(|e| e.to_string())?;
                             Some(shortcut_t)
                         }
-                        None => None,
+                        (Some(_), None) => {
+                            return Err(format!(
+                                "block {block_idx}: ShardedMeshExecutor ShortcutInput requires Static HyperConnections stream_read"
+                            ));
+                        }
+                        (None, _) => None,
                     };
                     let m_tap_out = if draft_low_rank_taps.contains(&(block_u32, 0)) {
                         m_graph.export(&m_attn_input).map_err(|e| e.to_string())?;
@@ -9805,6 +9826,15 @@ impl ShardedRank {
                     let mut m_weights = Vec::new();
                     let mut m_consts = Vec::new();
                     let rec_sharded = self.recurrent_sharded;
+                    let rec_shortcut_scope = ffn_shortcut_input
+                        .as_ref()
+                        .and_then(|s| s.stream_read.as_ref())
+                        .map(|_| {
+                            WeightScope::TargetSublayer(SublayerIndex {
+                                block: block_u32,
+                                sublayer: 1,
+                            })
+                        });
                     let (
                         m_hidden_port,
                         m_pre_in,
@@ -9813,6 +9843,7 @@ impl ShardedRank {
                         mut m_join_out,
                         m_pre_out,
                         m_hc_join,
+                        m_fused_shortcut,
                     ) = if let Some(geom) = streams_geom {
                         let s_kernels = block_handle.streams.as_ref().ok_or_else(|| {
                             format!("block {block_idx}: missing streams kernels for GatedDelta")
@@ -9826,6 +9857,7 @@ impl ShardedRank {
                             0,
                             rows,
                             paired.epsilon() as f32,
+                            rec_shortcut_scope,
                             &mut m_weights,
                             &mut m_consts,
                         )
@@ -9850,6 +9882,7 @@ impl ShardedRank {
                             Some(site.join_values),
                             site.pre_out,
                             hc_join,
+                            site.shortcut_tensor,
                         )
                     } else {
                         let port = GraphDraft::port(
@@ -9859,7 +9892,7 @@ impl ShardedRank {
                         )
                         .map_err(|e| e.to_string())?;
                         let tensor = port.tensor().clone();
-                        (port, None, tensor, InputForm::SINGLE, None, None, None)
+                        (port, None, tensor, InputForm::SINGLE, None, None, None, None)
                     };
                     let (m_zeros_opt, rec_join, m_hc_extract) = if let (Some(geom), Some(s_kernels)) =
                         (streams_geom, block_handle.streams.as_ref())
@@ -9938,45 +9971,17 @@ impl ShardedRank {
                     if let Some(p) = &m_pre_out {
                         m_graph.export(p).map_err(|e| e.to_string())?;
                     }
-                    let m_shortcut_out = match ffn_shortcut_input {
-                        Some(shortcut) => {
-                            let ffn_scope = WeightScope::TargetSublayer(SublayerIndex {
-                                block: block_u32,
-                                sublayer: 1,
-                            });
-                            let shortcut_t = match (streams_geom, &shortcut.stream_read) {
-                                (Some(geom), Some(_)) => {
-                                    let s_kernels = block_handle.streams.as_ref().ok_or_else(|| {
-                                        format!("block {block_idx}: shortcut read missing streams kernels")
-                                    })?;
-                                    let s_entries: StreamsEntries<'_, NativeGraph> = s_kernels.into();
-                                    let static_entry = s_entries.static_mix().ok_or_else(|| {
-                                        format!("block {block_idx}: shortcut stream_read requires Static streams kernel")
-                                    })?;
-                                    static_read(
-                                        &mut m_graph,
-                                        static_entry.read_only,
-                                        planned,
-                                        ffn_scope,
-                                        WeightKind::ShortcutStreamRead,
-                                        geom.numbers(),
-                                        m_hidden_port.tensor(),
-                                        rows,
-                                        &mut m_weights,
-                                        &mut m_consts,
-                                    )
-                                    .map_err(|e| format!("block {block_idx} recurrent shortcut static_read: {e}"))?
-                                }
-                                _ => {
-                                    return Err(format!(
-                                        "block {block_idx}: ShardedMeshExecutor ShortcutInput requires Static HyperConnections stream_read"
-                                    ));
-                                }
-                            };
+                    let m_shortcut_out = match (ffn_shortcut_input, m_fused_shortcut) {
+                        (Some(_), Some(shortcut_t)) => {
                             m_graph.export(&shortcut_t).map_err(|e| e.to_string())?;
                             Some(shortcut_t)
                         }
-                        None => None,
+                        (Some(_), None) => {
+                            return Err(format!(
+                                "block {block_idx}: ShardedMeshExecutor ShortcutInput requires Static HyperConnections stream_read"
+                            ));
+                        }
+                        (None, _) => None,
                     };
                     let m_tap_out = if draft_low_rank_taps.contains(&(block_u32, 0)) {
                         m_graph.export(&m_rec_input).map_err(|e| e.to_string())?;
@@ -10084,6 +10089,7 @@ impl ShardedRank {
                             1,
                             rows,
                             eps,
+                            None,
                             &mut f_weights,
                             &mut f_consts,
                         )
@@ -10669,9 +10675,9 @@ impl ShardedRank {
                                         &rows_dim,
                                         seismic::Argument::from(eps),
                                         operators::routed::graph::GeneralRoutedOptions {
-                                            shortcut_input: front_shortcut_in
-                                                .as_ref()
-                                                .map(|p| p.tensor()),
+                                            input: operators::routed::graph::RoutedInput::from_shortcut(
+                                                front_shortcut_in.as_ref().map(|p| p.tensor()),
+                                            ),
                                             split: Some(front_split.split()),
                                             owned: Some(grouped_owned),
                                             media_mask: front_media_mask
@@ -11577,7 +11583,9 @@ impl ShardedRank {
                                 &rows_dim,
                                 seismic::Argument::from(eps),
                                 operators::routed::graph::GeneralRoutedOptions {
-                                    shortcut_input: f_shortcut_in.as_ref().map(|p| p.tensor()),
+                                    input: operators::routed::graph::RoutedInput::from_shortcut(
+                                        f_shortcut_in.as_ref().map(|p| p.tensor()),
+                                    ),
                                     owned,
                                     probe: probe_hook,
                                     probe_out: Some(&mut built_probe),

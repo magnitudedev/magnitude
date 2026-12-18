@@ -255,27 +255,37 @@ fn assert_close(label: &str, actual: &[f32], expected: &[f32], abs_tol: f32, rel
 
 #[test]
 fn stream_read_static_matches_portable_oracle() {
-    const H: usize = 128;
-    const S: usize = 4;
     for device in devices() {
         let charges = seismic::Charges::tally(&device);
-        for &(m, w) in &[(1usize, 1usize), (7, 1), (4, 0)] {
-            let hidden = pattern(m * S * H, 11 + m as u32, 1.5);
-            let read = pattern(S, 23, 0.7);
-            let write = if w == 1 { pattern(S, 37, 0.8) } else { vec![] };
-            let mix = if w == 1 { pattern(S * S, 41, 0.5) } else { vec![] };
+        for &(m, h, s, w, d) in &[
+            (1usize, 128usize, 4usize, 1usize, 0usize),
+            (7, 128, 4, 1, 0),
+            (4, 128, 4, 0, 0),
+            (1, 128, 4, 1, 1),
+            (1, 130, 1, 1, 1),
+            (5, 130, 3, 1, 1),
+        ] {
+            let hidden = pattern(m * s * h, 11 + m as u32 + s as u32, 1.5);
+            let read = pattern(s, 23, 0.7);
+            let read2 = if d == 1 { pattern(s, 29, 0.9) } else { vec![] };
+            let write = if w == 1 { pattern(s, 37, 0.8) } else { vec![] };
+            let mix = if w == 1 { pattern(s * s, 41, 0.5) } else { vec![] };
 
             let oracle = interpret(
                 "stream_read_static",
                 &[],
                 vec![
-                    OracleArg::F32Tensor(vec![m, S, H], hidden.clone()),
-                    OracleArg::F32Tensor(vec![S], read.clone()),
-                    OracleArg::F32Tensor(vec![w * S], write.clone()),
-                    OracleArg::F32Tensor(vec![w * S, S], mix.clone()),
+                    OracleArg::F32Tensor(vec![m, s, h], hidden.clone()),
+                    OracleArg::F32Tensor(vec![s], read.clone()),
+                    OracleArg::F32Tensor(vec![d * s], read2.clone()),
+                    OracleArg::F32Tensor(vec![w * s], write.clone()),
+                    OracleArg::F32Tensor(vec![w * s, s], mix.clone()),
                 ],
             );
-            let spec = spec_on(&device, &[("H", H as u64), ("S", S as u64), ("W", w as u64)]);
+            let spec = spec_on(
+                &device,
+                &[("H", h as u64), ("S", s as u64), ("W", w as u64), ("D", d as u64)],
+            );
             let kernel = declared::prepared(
                 &device,
                 &stream_read_static::native_entry(),
@@ -286,17 +296,21 @@ fn stream_read_static_matches_portable_oracle() {
                 .call(
                     &charges,
                     stream_read_static::Args {
-                        hidden: &f32_tensor(&device, &[m as u64, S as u64, H as u64], &hidden),
-                        read: &f32_tensor(&device, &[S as u64], &read),
-                        write: &f32_tensor(&device, &[(w * S) as u64], &write),
-                        mix: &f32_tensor(&device, &[(w * S) as u64, S as u64], &mix),
+                        hidden: &f32_tensor(&device, &[m as u64, s as u64, h as u64], &hidden),
+                        read: &f32_tensor(&device, &[s as u64], &read),
+                        read2: &f32_tensor(&device, &[(d * s) as u64], &read2),
+                        write: &f32_tensor(&device, &[(w * s) as u64], &write),
+                        mix: &f32_tensor(&device, &[(w * s) as u64, s as u64], &mix),
                     },
                 )
                 .unwrap();
-            let tag = format!("stream_read_static {:?} M={m} W={w}", device.backend());
+            let tag = format!("stream_read_static {:?} M={m} H={h} S={s} W={w} D={d}", device.backend());
             assert_close(&format!("{tag} input"), &read_f32(&out.r0), &oracle[0], 1e-5, 1e-5);
             if w == 1 {
                 assert_close(&format!("{tag} join"), &read_f32(&out.r1), &oracle[1], 1e-6, 1e-6);
+            }
+            if d == 1 {
+                assert_close(&format!("{tag} input2"), &read_f32(&out.r2), &oracle[2], 1e-5, 1e-5);
             }
         }
     }

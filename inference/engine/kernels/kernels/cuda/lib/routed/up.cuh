@@ -7,6 +7,8 @@
 #pragma once
 #include "routed.cuh"
 
+SEISMIC_PROGRAMMATIC_DEPENDENCY
+
 #ifdef ROUTED_UP_ACTIVE
 #define ROUTED_UP_SKIPS(c, source) (!ROUTED_UP_ACTIVE(c, source))
 #define ROUTED_UP_IS_ACTIVE(c, source) ROUTED_UP_ACTIVE(c, source)

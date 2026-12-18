@@ -714,6 +714,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 (entries.mixer)(index)?,
                 None,
                 &ResidualCarry::rows(residual),
+                None,
                 &mut weights,
                 &mut constants,
             )?;
@@ -743,7 +744,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 },
                 None,
                 Some(mixed),
-                None,
+                crate::operators::routed::graph::RoutedInput::Residual,
                 &mut weights,
                 &mut constants,
                 None,

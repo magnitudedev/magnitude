@@ -662,6 +662,7 @@ fn qualify_static_binding(
     let read = ones(&[s])?;
     let write = ones(&[s])?;
     let mix = ones(&[s, s])?;
+    let empty_read2 = ones(&[0])?;
     let site = static_k
         .read_site
         .call(
@@ -669,6 +670,7 @@ fn qualify_static_binding(
             magnitude_kernels::stream_read_static::Args {
                 hidden: &view(&streams, &[1, s, h], entry, &label)?,
                 read: &read,
+                read2: &empty_read2,
                 write: &write,
                 mix: &mix,
             },
@@ -676,6 +678,25 @@ fn qualify_static_binding(
         .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
     require_f32_near(&site.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
     require_f32_near(&site.r1, &vec![1.0; (s + s * s) as usize], "stream_read_static", &label)?;
+    let read2_vals: Vec<f32> = (1..=s).map(|i| i as f32).collect();
+    let read2 = semantic_f32(charges, &[s], &read2_vals, entry, &label)?;
+    let read2_sum: f32 = read2_vals.iter().sum();
+    let dual = static_k
+        .read_dual
+        .call(
+            charges,
+            magnitude_kernels::stream_read_static::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                read: &read,
+                read2: &read2,
+                write: &write,
+                mix: &mix,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
+    require_f32_near(&dual.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
+    require_f32_near(&dual.r1, &vec![1.0; (s + s * s) as usize], "stream_read_static", &label)?;
+    require_f32_near(&dual.r2, &vec![read2_sum; h as usize], "stream_read_static", &label)?;
     let empty_write = ones(&[0])?;
     let empty_mix = ones(&[0, s])?;
     let read_only = static_k
@@ -685,6 +706,7 @@ fn qualify_static_binding(
             magnitude_kernels::stream_read_static::Args {
                 hidden: &view(&streams, &[1, s, h], entry, &label)?,
                 read: &read,
+                read2: &empty_read2,
                 write: &empty_write,
                 mix: &empty_mix,
             },

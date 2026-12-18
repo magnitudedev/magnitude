@@ -37,8 +37,10 @@ use super::routed::fused_graph::{
 };
 use super::routed::graph::{
     CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
-    GeneralRoutedOptions, GeneralRoutedTailEntry, GeneralRoutedTopology, RoutedSum, RoutedTarget,
-    general_pass, general_routed, split as general_split,
+    GeneralRoutedOptions, GeneralRoutedTailEntry, GeneralRoutedTopology, RoutedInput, RoutedSum,
+    RoutedTarget, UnifiedDecodeFront,
+    begin_shortcut_unified_decode as begin_routed_shortcut_unified_decode, general_pass,
+    general_routed, split as general_split,
 };
 use super::routed::split::{PassPorts, Split};
 use super::routed::streamed::{BankForm, BankNumbers, LayerBank, scratch_fill};
@@ -52,6 +54,7 @@ use super::state_space::graph::{
 };
 use super::streams::graph::{
     SiteEntry, StreamsEntries, join as stream_join, mix_site, sinkhorn_site, static_site,
+    static_site_dual,
 };
 use super::streams::{ResidualCarry, SinkhornTopology, StreamsGeometry};
 use super::{
@@ -594,8 +597,8 @@ impl<D: Clone> SublayersNumbers<D> {
 }
 
 /// What a sublayer reads of the residual, and how its output joins it
-/// (`SublayerGraph::read`).
-struct SublayerRead {
+/// (`SublayerGraph::read` or a fused pre-mixer dual static read).
+pub(crate) struct SublayerRead {
     input: WorkflowTensor,
     form: InputForm,
     join: Join,
@@ -1135,6 +1138,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     &hidden.rows,
                     rows.clone(),
                     weights,
+                    constants,
                 )?;
                 Ok(SublayerRead {
                     input: site.input,
@@ -1143,6 +1147,88 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     pre: None,
                 })
             }
+        }
+    }
+
+    /// Fused pre-mixer static stream read (`W = 1, D = 1`) for a shortcut MoE
+    /// block: reads the mixer's `HyperConnectionRead`/`Write`/`Mix` and the
+    /// feed-forward's `ShortcutStreamRead` in a single pass over `hidden.rows`.
+    pub(crate) fn read_mixer_with_shortcut<'e, G: GraphDraft + 'e>(
+        &self,
+        graph: &mut G,
+        streams: StreamsEntries<'e, G>,
+        hidden: &ResidualCarry<WorkflowTensor>,
+        weights: &mut Vec<(WeightPort, NativePort)>,
+    ) -> Result<(SublayerRead, WorkflowTensor), GraphError> {
+        let (read, _) = self.topology.mixer;
+        if !matches!(read, ReadTopology::Static) {
+            return Err("fused mixer+shortcut static read requires Static mixer read topology".into());
+        }
+        let geometry = self.streams_geometry()?;
+        let static_entries = streams
+            .static_mix()
+            .ok_or("fused mixer+shortcut static read requires static stream entries")?;
+        let dual = static_site_dual(
+            graph,
+            static_entries.read_dual,
+            self.weights,
+            self.scope(0),
+            self.scope(1),
+            WeightKind::ShortcutStreamRead,
+            geometry.clone(),
+            &hidden.rows,
+            self.numbers.rows.clone(),
+            weights,
+        )?;
+        Ok((
+            SublayerRead {
+                input: dual.input,
+                form: read.form(),
+                join: Join::streams(geometry, dual.join, Some("M")),
+                pre: None,
+            },
+            dual.secondary,
+        ))
+    }
+
+    /// Hoist the unified 3-tier streamed decode front (`routed_select_streamed`,
+    /// `ffn_latent_down`, `site_request`, `routed_stage_host`) ahead of the
+    /// mixer for a shortcut MoE block.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_shortcut_unified_decode<'e, G: GraphDraft + 'e>(
+        &self,
+        graph: &mut G,
+        feed_forward: &mut FeedForwardGraph<'_, 'e, G>,
+        shortcut_input: &WorkflowTensor,
+        weights: &mut Vec<(WeightPort, NativePort)>,
+        constants: &mut Vec<GraphConstant>,
+        media_mask: Option<&WorkflowTensor>,
+    ) -> Result<Option<UnifiedDecodeFront>, GraphError> {
+        match (
+            &self.topology.feed_forward,
+            &self.numbers.feed_forward,
+            feed_forward.entries.as_ref(),
+        ) {
+            (
+                Some((_, FeedForwardTopology::GeneralRouted(topology))),
+                Some(FeedForwardNumbers::GeneralRouted(numbers)),
+                Some(FeedForwardEntries::GeneralRouted(entries)),
+            ) if topology.form.shortcut_norm.is_some() => begin_routed_shortcut_unified_decode(
+                graph,
+                entries,
+                feed_forward.bank.reborrow(),
+                topology,
+                numbers,
+                self.weights,
+                self.scope(1),
+                weights,
+                constants,
+                shortcut_input,
+                &self.numbers.rows,
+                self.topology.epsilon.f32(),
+                media_mask,
+            ),
+            _ => Ok(None),
         }
     }
 
@@ -1182,19 +1268,24 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
     /// state and control ports.
     /// `mixer`'s class scope where it keeps a bank: its request slots
     /// (`B`), which no other entry of the block reads by that name.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mixer<'e, G: GraphDraft + 'e>(
         &self,
         graph: &mut G,
         entries: MixerEntries<'e, G>,
         streams: Option<StreamsEntries<'e, G>>,
         carry: &ResidualCarry<WorkflowTensor>,
+        pre_read: Option<SublayerRead>,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
     ) -> Result<MixerOutput, GraphError> {
         let scope = self.scope(0);
         let planned = self.weights;
         let (read, ref mixer) = self.topology.mixer;
-        let SublayerRead { input: input_rows, form, join, pre } = self.read(graph, read, streams, 0, carry, weights, constants)?;
+        let SublayerRead { input: input_rows, form, join, pre } = match pre_read {
+            Some(pre_read) => pre_read,
+            None => self.read(graph, read, streams, 0, carry, weights, constants)?,
+        };
         let mixed_input = matches!(read, ReadTopology::Mix { .. }).then(|| input_rows.clone());
         let hidden = &carry.rows;
         let input = SublayerInput { rows: &input_rows, form };
@@ -1370,7 +1461,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         feed_forward: FeedForwardGraph<'_, 'e, G>,
         streams: Option<StreamsEntries<'e, G>>,
         carry: Option<ResidualCarry<WorkflowTensor>>,
-        shortcut_input: Option<&WorkflowTensor>,
+        routed_input: RoutedInput<'_>,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
         split: Option<Split<'_>>,
@@ -1503,7 +1594,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                             rows,
                             epsilon,
                             GeneralRoutedOptions {
-                                shortcut_input,
+                                input: routed_input,
                                 split,
                                 media_mask,
                                 ..Default::default()
@@ -1606,7 +1697,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                                         rows,
                                         epsilon,
                                         GeneralRoutedOptions {
-                                            shortcut_input,
+                                            input: routed_input,
                                             split,
                                             media_mask,
                                             ..Default::default()

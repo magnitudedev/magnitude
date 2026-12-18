@@ -1214,7 +1214,8 @@ native delta_product_step for cuda from "cuda/delta_product_step.cu":
     scratch mixed bytes (M * NV * DV * 4)
     scratch arrivals bytes (NV * 4) sync
     launch delta_product_step:
-        params (ROWS in [2, 4] default 4, WARPS in [4, 8] default 8)
+        params (ROWS in [2, 4] default greatest where DV % (ROWS * 8) == 0 and (NV * (DV / (ROWS * 8)) >= device.units or ROWS == 2),
+                WARPS in [4, 8] default greatest where DV % (ROWS * WARPS) == 0)
         where DV % (ROWS * WARPS) == 0
         threadgroups (NV, DV / (ROWS * WARPS), B)
         threads_per_threadgroup (WARPS * 32, 1, 1)
@@ -1293,7 +1294,7 @@ native delta_product_chunk for cuda from "cuda/delta_product_chunk.cu":
         threadgroups (ceil_div(M, 16 / P) + B, NK, 1)
         threads_per_threadgroup (256, 1, 1)
     launch delta_product_chunk_scan:
-        params (ROWS in [32, 64] default greatest where DV % ROWS == 0 and 3 * (96 * DK + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group and (NV * (DV / ROWS) >= device.units or ROWS == 32))
+        params (ROWS in [32, 64] default greatest where DV % ROWS == 0 and 3 * (96 * DK + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group)
         threadgroups (DV / ROWS, NV, B)
         threads_per_threadgroup (2 * ROWS, 1, 1)
         shared_bytes (3 * (96 * DK + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4)
