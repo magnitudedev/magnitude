@@ -188,6 +188,11 @@ pub trait ElasticBank {
     /// on (`TwoRowPricing::regime`); none before a pass is timed.
     fn measured(&self) -> Option<crate::experts::Measured>;
 
+    /// Pre-enable shadow logging/stepping on fronting or drafted partial-bank
+    /// loads so `Shadows` starts recording from the first decode step instead
+    /// of waiting for the first `measured()` call.
+    fn enable_shadows(&self) {}
+
     /// The bank-wide turnover's current epoch (`experts::horizon::Times::bank_epoch`):
     /// what the domain's own live rates (the host's turns after verify passes)
     /// roll on.

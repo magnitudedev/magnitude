@@ -1726,13 +1726,13 @@ fn verify_streak_reprobes_plain_and_plain_reprobe_obeys_backed_off_interval() {
     measured.verify_reprobe_active = false;
 
     // 2. Once refreshed to true T(0) = 45 ms (< 49.2 ms), Plain wins; with
-    //    backed-off plain_reprobe_interval = 64, streak = 16 stays Plain.
+    //    backed-off plain_reprobe_interval = 128, streak = 64 stays Plain.
     measured.terms[0] = Some(compute(0.045));
     measured.depth = 0;
     measured.verifying = false;
     measured.verify_streak = 0;
     measured.plain_streak = crate::experts::PLAIN_REPROBE_INTERVAL;
-    measured.plain_reprobe_interval = 64;
+    measured.plain_reprobe_interval = crate::experts::PLAIN_REPROBE_INTERVAL * 2;
     let settled = make_pricing(measured.clone());
     assert_eq!(settled.regime(1, 1).unwrap().unwrap().pass, Form::Front(0));
     assert_eq!(
@@ -1742,7 +1742,7 @@ fn verify_streak_reprobes_plain_and_plain_reprobe_obeys_backed_off_interval() {
             depths: std::collections::BTreeMap::new(),
         }
     );
-    measured.plain_streak = 64;
+    measured.plain_streak = crate::experts::PLAIN_REPROBE_INTERVAL * 2;
     let backed_off_reprobe = make_pricing(measured);
     assert_eq!(
         backed_off_reprobe.built(&requests, &requests).unwrap(),
@@ -4363,4 +4363,214 @@ fn issue_413_bug2_follow_cache_targets_shrinks_on_wddm_breach_and_never_oscillat
 
         drop(filler);
     }
+}
+
+/// Regression for Bench Regression #1 (`MTP-front` `external_signal == None`
+/// on partial-bank hosts) AND strict preservation of #649:
+/// 1. When `pricing.regime(1, 1)?` is `None` (`shadow_depths == 0`), Trigger A
+///    MUST NOT yield and MUST advance `reprobe_opened_at_steps` so plain steps
+///    accumulated while waiting for `Shadows` never count toward yield.
+/// 2. When `verify_samples.sum() < MIN_VERIFY_SAMPLES` (untested or 1-sample
+///    cold outlier), Trigger A MUST NOT yield.
+/// 3. When `front_regime.pass` is `Form::Verify(_)` or `plain_reprobe_due()` or
+///    a `FrontEntry::Verify` -> `Operation::Head` verify turn is open for an
+///    active request, Trigger A MUST NOT yield.
+/// 4. `#649` preserved: once verify is empirically proven slow
+///    (`verify_samples >= MIN_VERIFY_SAMPLES`) and `Regime` picks `Form::Front(0)`
+///    with `plain_streak == RUNTIME_YIELD_PLAIN_STREAK (32)` (`< PLAIN_REPROBE_INTERVAL = 64`),
+///    Trigger A yields cleanly!
+#[test]
+fn mtp_front_partial_bank_trigger_a_guards_and_preserves_649_yield() {
+    use super::RUNTIME_YIELD_PLAIN_STREAK;
+    use crate::domain::ReservationLane;
+    use crate::domain::fixtures::{banked_drafted, fake_bank, loaded, misses_at, price_growth};
+    use magnitude_cost_model::{Form, Needed, PathTerm, Terms, Waste};
+
+    // Borrow a real `ComponentLoader<ResidentHead>` from the drafted fixture so
+    // `head_component.loader().is_some()` and `yield_drafter_for_bank` execute
+    // the full production path on our partial-bank `TestFamily` domain.
+    let (directory, _, mut head_fixture, _) = loaded::drafted("mtp-front-trigger-a-guards");
+    let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 2);
+    let ledger = domain.resources.ledgers().device().clone();
+    let start = Instant::now();
+    read(&ledger, start + Duration::from_millis(100));
+    read(&ledger, start + Duration::from_millis(200));
+    price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+    domain.detach_reclaimers();
+    head_fixture.detach_reclaimers();
+    std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+    domain.attach_reclaimers();
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_component.is_bound_or_idle());
+    assert!(
+        !domain.two_row_pricing().unwrap().unwrap().whole,
+        "fixture must be a partial expert bank (2/4 slots)"
+    );
+
+    let compute = |s: f64| Terms { compute: s, drive: 0.0, link: 0.0, cpu: 0.0, memory: 0.0 };
+    let path = PathTerm {
+        seconds: 0.0002,
+        wasted: Waste {
+            front: vec![Some(0.0); crate::experts::DEPTHS],
+            verify: vec![Some(0.0); crate::experts::DEPTHS],
+        },
+    };
+    let make_measured = |shadow_ready: bool,
+                         verify_samples_1: u64,
+                         verify_compute_1: f64,
+                         plain_streak: u64,
+                         plain_reprobe_interval: u64| {
+        let mut terms = [None; crate::experts::DEPTHS];
+        terms[0] = Some(compute(0.015));
+        let mut verify_terms = [None; crate::experts::DEPTHS];
+        let mut verify_samples = [0u64; crate::experts::DEPTHS];
+        if verify_samples_1 > 0 {
+            verify_terms[1] = Some(compute(verify_compute_1));
+            verify_samples[1] = verify_samples_1;
+        }
+        let mut needed = [[None; crate::experts::DEPTHS]; 2];
+        if shadow_ready {
+            needed[0][0] = Some(Needed::Shadow(40.0));
+            needed[1][0] = Some(Needed::Shadow(40.0));
+        }
+        crate::experts::Measured {
+            layers: 48,
+            depth: 0,
+            verifying: false,
+            terms,
+            verify_terms,
+            verify_samples,
+            plain_streak,
+            plain_reprobe_interval,
+            verify_streak: 0,
+            verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+            verify_reprobe_active: false,
+            paths: Some(vec![path.clone()]),
+            stall: Some(0.0),
+            front_stall: [Some(0.0); crate::experts::DEPTHS - 1],
+            verify_stall: [None; crate::experts::DEPTHS - 1],
+            needed,
+            stand: Some(0.80),
+            accepts: [Some(0.80); crate::experts::DEPTHS - 1],
+            fresh: [Some(3.0); crate::experts::DEPTHS - 1],
+            held: Some(0.5),
+        }
+    };
+
+    // Case 1: `shadow_depths == 0` -> `pricing.regime(1, 1)` is `None`.
+    // Must NOT yield even with `plain_streak == 32`, and MUST advance
+    // `reprobe_opened_at_steps` so waiting for Shadows never banks yield credit.
+    domain.served.borrow_mut().decode_steps = RUNTIME_YIELD_PLAIN_STREAK;
+    fake_bank(&domain).set_measured(Some(make_measured(
+        false,
+        0,
+        0.200,
+        RUNTIME_YIELD_PLAIN_STREAK,
+        crate::experts::PLAIN_REPROBE_INTERVAL,
+    )));
+    assert!(
+        domain.two_row_pricing().unwrap().unwrap().regime(1, 1).unwrap().is_none(),
+        "precondition: shadow_depths == 0 produces regime == None"
+    );
+    assert!(
+        !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+        "regime == None while waiting for Shadows must NEVER yield drafter"
+    );
+    assert_eq!(
+        domain.drafter_yield.reprobe_opened_at_steps, RUNTIME_YIELD_PLAIN_STREAK,
+        "regime == None must advance reprobe_opened_at_steps"
+    );
+
+    // Advance 32 fresh steps after Shadows comes online.
+    domain.served.borrow_mut().decode_steps = RUNTIME_YIELD_PLAIN_STREAK * 2;
+
+    // Case 2: Shadows ready (`shadow_depths == 1`), but verify unproven
+    // (`verify_samples == 1 < MIN_VERIFY_SAMPLES`) -> MUST NOT yield.
+    fake_bank(&domain).set_measured(Some(make_measured(
+        true,
+        crate::experts::MIN_VERIFY_SAMPLES - 1,
+        0.200,
+        RUNTIME_YIELD_PLAIN_STREAK,
+        crate::experts::PLAIN_REPROBE_INTERVAL,
+    )));
+    assert!(
+        !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+        "unproven drafter (verify_samples < MIN_VERIFY_SAMPLES) must NEVER yield"
+    );
+
+    // Case 3: Verify proven FAST (20 ms, high acceptance) so `regime.pass == Form::Verify(1)`
+    // even while stale `plain_streak == 32` -> MUST NOT yield.
+    fake_bank(&domain).set_measured(Some(make_measured(
+        true,
+        crate::experts::MIN_VERIFY_SAMPLES,
+        0.020,
+        RUNTIME_YIELD_PLAIN_STREAK,
+        crate::experts::PLAIN_REPROBE_INTERVAL,
+    )));
+    assert!(
+        matches!(
+            domain.two_row_pricing().unwrap().unwrap().regime(1, 1).unwrap().unwrap().pass,
+            Form::Verify(_)
+        ),
+        "precondition: fast proven verify selects Form::Verify"
+    );
+    assert!(
+        !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+        "Form::Verify regime must NEVER fire Trigger A"
+    );
+
+    // Case 4: Verify proven SLOW (`Form::Front(0)`), but `plain_reprobe_due()` is
+    // true (`plain_streak >= plain_reprobe_interval`) -> MUST NOT yield mid-reprobe.
+    fake_bank(&domain).set_measured(Some(make_measured(
+        true,
+        crate::experts::MIN_VERIFY_SAMPLES,
+        0.200,
+        RUNTIME_YIELD_PLAIN_STREAK,
+        RUNTIME_YIELD_PLAIN_STREAK,
+    )));
+    assert_eq!(
+        domain.two_row_pricing().unwrap().unwrap().regime(1, 1).unwrap().unwrap().pass,
+        Form::Front(0),
+        "precondition: slow proven verify selects Form::Front(0)"
+    );
+    assert!(
+        !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+        "mid-reprobe (plain_reprobe_due) must NEVER fire Trigger A"
+    );
+
+    // Case 5: Active request mid-reanchor (`verify_turns` open for RequestId(1)) ->
+    // MUST NOT yield mid-transition `FrontEntry::Verify` -> `Operation::Head`.
+    let req = crate::RequestId(1);
+    domain
+        .install_input(req, magnitude_family_contracts::PreparedModelInput::continuation_only())
+        .unwrap();
+    assert!(domain.open_served(&mut bindings, req, None).unwrap().is_empty());
+    domain.verify_turns.begin(Instant::now(), Some((0, 0)), 0, vec![req]);
+    fake_bank(&domain).set_measured(Some(make_measured(
+        true,
+        crate::experts::MIN_VERIFY_SAMPLES,
+        0.200,
+        RUNTIME_YIELD_PLAIN_STREAK,
+        crate::experts::PLAIN_REPROBE_INTERVAL,
+    )));
+    assert!(
+        !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+        "open verify turn (mid-reanchor) for active request must NEVER fire Trigger A"
+    );
+    domain.host_idle();
+    domain.close(req).unwrap();
+
+    // Case 6 (#649 preservation): Genuinely slow proven verify (`verify_samples >= 2`,
+    // `Form::Front(0)`, `plain_streak == 32 < PLAIN_REPROBE_INTERVAL = 64`, not mid-reanchor)
+    // -> Trigger A yields cleanly!
+    assert!(
+        domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+        "#649: genuinely slower drafting with proven verify_samples >= MIN_VERIFY_SAMPLES must yield at plain_streak == 32"
+    );
+    assert!(domain.drafter_is_runtime_yielded());
+    assert!(!domain.head_component.is_bound_or_idle());
+
+    drop(domain);
+    drop(head_fixture);
+    let _ = std::fs::remove_dir_all(directory);
 }

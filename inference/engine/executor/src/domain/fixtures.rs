@@ -1830,6 +1830,8 @@ pub struct FakeBank {
     /// Optional `steps_idle()` probe mirroring `ExpertBank::execute_shrink(SyncReclaim)`:
     /// when installed and returning `false`, synchronous reclaim reports `Pending`.
     steps_idle: StepsIdleSlot,
+    /// Optional test-injected `Measured` snapshot returned by `ElasticBank::measured`.
+    measured: std::sync::Mutex<Option<crate::experts::Measured>>,
 }
 
 type StepsIdleFn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -1991,7 +1993,13 @@ impl FakeBank {
             on_closed: None,
             all_whole: std::sync::atomic::AtomicBool::new(false),
             steps_idle,
+            measured: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Inject a `Measured` snapshot returned by `ElasticBank::measured()`.
+    pub fn set_measured(&self, measured: Option<crate::experts::Measured>) {
+        *self.measured.lock().unwrap() = measured;
     }
 
     /// Gate synchronous `FakeBankReclaimer` calls on `probe()`, mirroring
@@ -2347,9 +2355,9 @@ impl ElasticBank for FakeBank {
         self.host.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// No pass is timed: nothing pairs.
+    /// Returns any test-injected `Measured` snapshot (none by default).
     fn measured(&self) -> Option<crate::experts::Measured> {
-        None
+        self.measured.lock().unwrap().clone()
     }
 
     /// No step is begun: stays at epoch 0.

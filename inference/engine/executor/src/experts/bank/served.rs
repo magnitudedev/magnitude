@@ -627,6 +627,10 @@ impl ElasticBank for ServedBank {
         self.bank.watcher.shared().measured()
     }
 
+    fn enable_shadows(&self) {
+        self.bank.watcher.shared().enable_shadows();
+    }
+
     fn bank_epoch(&self) -> u64 {
         self.bank.watcher.shared().bank_epoch()
     }

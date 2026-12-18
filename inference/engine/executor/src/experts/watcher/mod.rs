@@ -859,6 +859,12 @@ impl Shared {
         self.telemetry.measured()
     }
 
+    /// Pre-enable shadow logging/stepping for fronting or drafted partial-bank
+    /// loads so `Shadows` begins recording from the first decode step.
+    pub fn enable_shadows(&self) {
+        self.telemetry.enable_shadows();
+    }
+
     /// The bank-wide turnover's current epoch (`horizon::Times::bank_epoch`):
     /// what a live rate measured outside the watcher rolls on.
     pub fn bank_epoch(&self) -> u64 {

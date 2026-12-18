@@ -4481,6 +4481,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             teardown: Default::default(),
         });
         domain.attach_reclaimers();
+        if (domain.fronts()
+            || domain.fronts_target()
+            || domain.execution.policy().method().draft_rows() > 0)
+            && domain.is_partial_expert_bank()
+        {
+            if let Some(bank) = domain.family.expert_bank() {
+                bank.enable_shadows();
+            }
+        }
         let bindings = StateBindings {
             target: target_state,
             head: head_state,

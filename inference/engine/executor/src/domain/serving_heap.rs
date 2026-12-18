@@ -2904,27 +2904,44 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Some(sig) => sig,
             None => {
                 let Some(pricing) = self.two_row_pricing()? else {
+                    self.drafter_yield.reprobe_opened_at_steps = decode_steps;
                     return Ok(false);
                 };
                 let Some(measured) = pricing.measured.as_ref() else {
+                    self.drafter_yield.reprobe_opened_at_steps = decode_steps;
                     return Ok(false);
                 };
-                let mut draft_tps = None;
-                let mut plain_seconds = None;
-                if let Some(front_regime) = pricing.regime(1, 1)? {
-                    let t0 = front_regime.regime.time(0);
-                    if t0.is_finite() && t0 > 0.0 {
-                        plain_seconds = Some(t0);
-                    }
-                    if let magnitude_cost_model::Form::Verify(depth) = front_regime.pass {
+                // Waiting for `Shadows` (`shadow_depths == 0` -> `regime == None`)
+                // must never accumulate Trigger A plain steps or yield the drafter.
+                let Some(front_regime) = pricing.regime(1, 1)? else {
+                    self.drafter_yield.reprobe_opened_at_steps = decode_steps;
+                    return Ok(false);
+                };
+                let t0 = front_regime.regime.time(0);
+                let plain_seconds = (t0.is_finite() && t0 > 0.0).then_some(t0);
+                let draft_tps = match front_regime.pass {
+                    magnitude_cost_model::Form::Verify(depth) => {
                         let tok_s = front_regime.regime.verify_time(depth);
-                        if tok_s.is_finite() && tok_s > 0.0 {
-                            draft_tps = Some(1.0 / tok_s);
-                        }
+                        (tok_s.is_finite() && tok_s > 0.0).then_some(1.0 / tok_s)
                     }
-                }
+                    magnitude_cost_model::Form::Front(_) => None,
+                };
+                // Trigger A on `TwoRowPricing` requires a live `Form::Front(0)`
+                // regime decision, empirically proven verify passes
+                // (`>= MIN_VERIFY_SAMPLES`), and no verify re-probe or
+                // `FrontEntry::Verify` -> `Operation::Head` re-anchor in flight.
+                let plain_regime = matches!(front_regime.pass, magnitude_cost_model::Form::Front(0));
+                let verify_proven =
+                    measured.verify_samples.iter().sum::<u64>() >= crate::experts::MIN_VERIFY_SAMPLES;
+                let mid_verify_transition = measured.plain_reprobe_due()
+                    || self.verify_turns.is_open_for(|id| self.requests.contains_key(id));
+                let plain_streak = if plain_regime && verify_proven && !mid_verify_transition {
+                    measured.plain_streak
+                } else {
+                    0
+                };
                 DrafterYieldSignal {
-                    plain_streak: measured.plain_streak,
+                    plain_streak,
                     draft_streak: measured.verify_streak,
                     draft_tps,
                     plain_seconds,
