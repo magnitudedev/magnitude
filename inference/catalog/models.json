@@ -1,9 +1,9 @@
 {
   "intelligenceFrontier": {
-    "model": "GPT-6.2 Astra",
-    "eci": 174.17,
-    "asOfDate": "2026-11-18",
-    "benchmarksSince": "2024-11-18",
+    "model": "GPT-6.3 Astra",
+    "eci": 174.7,
+    "asOfDate": "2026-12-18",
+    "benchmarksSince": "2024-12-18",
     "url": "https://epoch.ai/benchmarks/eci"
   },
   "labs": [
@@ -249,7 +249,7 @@
       },
       "intelligence": {
         "eci": 137.9,
-        "percent": 21,
+        "percent": 20,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond and Terminal-Bench Hard results by a least-squares fit of ECI across the 15 models both Artificial Analysis and Epoch rate; held-out error ±1.4 ECI.",
@@ -325,21 +325,11 @@
         }
       },
       "intelligence": {
-        "eci": 152.4,
-        "percent": 48,
+        "eci": 151.43,
+        "percent": 44,
         "provenance": {
-          "kind": "epochData",
-          "benchmarks": [
-            "APEX-Agents",
-            "ARC-AGI",
-            "ARC-AGI-2",
-            "DTBench",
-            "LMCA",
-            "ProofBench",
-            "SimpleBench",
-            "Surface Evolver Bench"
-          ],
-          "url": "https://epoch.ai/benchmarks"
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -415,7 +405,7 @@
       },
       "intelligence": {
         "eci": 154.1,
-        "percent": 53,
+        "percent": 51,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond, SciCode, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.2 ECI.",
@@ -511,14 +501,11 @@
         }
       },
       "intelligence": {
-        "eci": 152.0,
-        "percent": 48,
+        "eci": 151.28,
+        "percent": 43,
         "provenance": {
-          "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate from Qwen4 35B-A3B release card pending Epoch ECI publication.",
-          "evidenceUrls": [
-            "https://huggingface.co/Qwen/Qwen4-35B-A3B"
-          ]
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -577,22 +564,11 @@
         }
       },
       "intelligence": {
-        "eci": 145.0,
-        "percent": 32,
+        "eci": 144.24,
+        "percent": 29,
         "provenance": {
-          "kind": "epochData",
-          "benchmarks": [
-            "GPQA diamond",
-            "OTIS Mock AIME 2024-2025",
-            "DTBench",
-            "LMCA",
-            "WeirdML",
-            "Surface Evolver Bench",
-            "Terminal Bench",
-            "FrontierMath-Tiers-1-3-v2-Private",
-            "Mystery Game Puzzles"
-          ],
-          "url": "https://epoch.ai/benchmarks"
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -651,7 +627,7 @@
       },
       "intelligence": {
         "eci": 146.4,
-        "percent": 35,
+        "percent": 33,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond, SciCode, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.2 ECI.",
@@ -694,7 +670,7 @@
       ],
       "intelligence": {
         "eci": 137.0,
-        "percent": 20,
+        "percent": 18,
         "provenance": {
           "kind": "bridged",
           "method": "Interpolated from Liquid AI's same-setup results (SWE-bench Verified, Terminal-Bench 2.1, LiveCodeBench v6 and GPQA Diamond) for this model, Gemma 4 E4B, Qwen3.5 4B and Qwen3.5 9B, whose ECI is known.",
@@ -742,7 +718,7 @@
       },
       "intelligence": {
         "eci": 139.1,
-        "percent": 23,
+        "percent": 21,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.4 ECI.",
@@ -787,7 +763,7 @@
       },
       "intelligence": {
         "eci": 133.4,
-        "percent": 16,
+        "percent": 15,
         "provenance": {
           "kind": "bridged",
           "method": "NVIDIA has published only instruction-following results for this model (IFBench and InverseIFEval), where it matches or beats Qwen3.5 4B and its base model, Gemma 4 E4B. Placed midway between those two models' ECI (129.0 and 137.9) until reasoning results are published.",
@@ -838,7 +814,7 @@
       },
       "intelligence": {
         "eci": 144.7,
-        "percent": 32,
+        "percent": 30,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's Humanity's Last Exam, SciCode, long-context reasoning and CritPt results by a least-squares fit of ECI across the 32 models both Artificial Analysis and Epoch rate; held-out error ±2.1 ECI.",
@@ -905,7 +881,7 @@
       },
       "intelligence": {
         "eci": 149.0,
-        "percent": 40,
+        "percent": 38,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's Humanity's Last Exam, SciCode, long-context reasoning and CritPt results by a least-squares fit of ECI across the 32 models both Artificial Analysis and Epoch rate; held-out error ±2.1 ECI.",
@@ -968,11 +944,15 @@
         }
       },
       "intelligence": {
-        "eci": 159.4,
-        "percent": 67,
+        "eci": 160.5,
+        "percent": 68,
         "provenance": {
-          "kind": "epochPublished",
-          "url": "https://epoch.ai/benchmarks/eci"
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate for the 1214 checkpoint anchored to Mistral 5 Flash Preview (40.4 on Artificial Analysis Intelligence Index v5.0.2; 160.37 published ECI) and fitted across published AA v5.0.2 anchors Qwen4 35B-A3B (24.7), Inkling 2 Small (30.7), GLM-5.3 (31.3), Amazon Ergo (38.0), and Mistral 5 Flash Preview (40.4) using DeepSeek V4.1 Flash 1214's AA v5.0.2 score (40.6), pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "https://epoch.ai/benchmarks/eci"
+          ]
         }
       }
     },
@@ -1033,8 +1013,8 @@
         }
       },
       "intelligence": {
-        "eci": 153.78,
-        "percent": 52,
+        "eci": 153.66,
+        "percent": 49,
         "provenance": {
           "kind": "epochPublished",
           "url": "https://epoch.ai/benchmarks/eci"
@@ -1102,14 +1082,11 @@
         }
       },
       "intelligence": {
-        "eci": 145.0,
-        "percent": 33,
+        "eci": 151.51,
+        "percent": 44,
         "provenance": {
-          "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate from Thinking Machines Lab's Inkling 2 Mini release card pending Epoch ECI publication.",
-          "evidenceUrls": [
-            "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
-          ]
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -1172,14 +1149,11 @@
         }
       },
       "intelligence": {
-        "eci": 154.0,
-        "percent": 52,
+        "eci": 159.02,
+        "percent": 64,
         "provenance": {
-          "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate from Thinking Machines Lab's Inkling 2 Small release card pending Epoch ECI publication.",
-          "evidenceUrls": [
-            "https://huggingface.co/thinkingmachines/Inkling-2-Small"
-          ]
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -1233,11 +1207,11 @@
         }
       },
       "intelligence": {
-        "eci": 157.0,
-        "percent": 59,
+        "eci": 158.2,
+        "percent": 62,
         "provenance": {
           "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate interpolated from Artificial Analysis Intelligence Index v5.0.2 (35.7) against catalog anchors Qwen4 35B-A3B (24.7), Qwen3.8 Flash Next (28.2), Inkling 2 Small (30.7), and DeepSeek V4.1 Flash (40.6) pending Epoch ECI publication.",
+          "method": "Provisional pre-Epoch estimate from a least-squares fit of Artificial Analysis Intelligence Index v5.0.2 (35.7) against published Epoch ECI anchors Qwen4 35B-A3B (24.7 / 151.28), Inkling 2 Small (30.7 / 159.02), GLM-5.3 (31.3 / 157.06), Amazon Ergo (38.0 / 157.17), and Mistral 5 Flash Preview (40.4 / 160.37), pending Epoch ECI publication.",
           "evidenceUrls": [
             "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
             "https://epoch.ai/benchmarks/eci"
@@ -1295,15 +1269,11 @@
         }
       },
       "intelligence": {
-        "eci": 159.2,
-        "percent": 66,
+        "eci": 160.37,
+        "percent": 68,
         "provenance": {
-          "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate interpolated from Artificial Analysis Intelligence Index v5.0.2 (40.4) against catalog anchors Qwen4 35B-A3B (24.7), Qwen3.8 Flash Next (28.2), Inkling 2 Small (30.7), and DeepSeek V4.1 Flash (40.6) pending Epoch ECI publication.",
-          "evidenceUrls": [
-            "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview",
-            "https://epoch.ai/benchmarks/eci"
-          ]
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     }
