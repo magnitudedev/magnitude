@@ -1261,6 +1261,20 @@
           "repository": "magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF",
           "variants": [
             {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            },
+            {
               "variantId": "gguf:mxfp4",
               "format": "MXFP4",
               "path": "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00006.gguf",
