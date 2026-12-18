@@ -6800,3 +6800,63 @@ fn issue675_head_binding_invariants_across_claim_idle_and_parked_restore() {
     drop(domain);
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// Regression for Track 2 + FIX-5 (`8d6466b7c`):
+/// Calling `open_group()` while a speculative `Queue::Successor` is pending
+/// (holding a live unwatched `ExpertStep` with `queue_pinned == true`) must
+/// conclude/orphan the successor BEFORE checking `quiet()` or calling
+/// `claim_group_class` (`admit_units`), so `queue` becomes empty,
+/// `queue_pinned` clears, and `steps_idle()` becomes `true`.
+#[test]
+fn open_group_concludes_queued_successor_and_frees_running_steps() {
+    let (mut domain, mut bindings) = fixture_of(
+        tiny_definition(),
+        limits(64, 1, true),
+        None,
+        false,
+        platform::DeviceRequest::Automatic,
+    );
+    domain.with_family_mut(|f| f.prefill_arena_bytes = 64 * 1024);
+    let r1 = RequestId(985);
+    let r2 = RequestId(986);
+    open(&mut domain, &mut bindings, r1);
+    open(&mut domain, &mut bindings, r2);
+
+    let successor_step = crate::experts::ExpertStep::unwatched();
+    let steps_idle = successor_step.idle_probe();
+    EXPERT_STEPS.with(|steps| {
+        let mut q = steps.borrow_mut();
+        q.clear();
+        q.push_back(None);
+        q.push_back(Some(successor_step));
+    });
+    bindings = queue_lookahead(&mut domain, bindings, r1);
+    assert_eq!(domain.queued_steps(), 1);
+    assert!(domain.queue_pinned.get());
+    assert!(!steps_idle(), "queued successor holds Steps::running == 1");
+
+    // Opening a prefill group (> VERIFY_ROWS) for `r2` must conclude `r1`'s
+    // speculative `Queue::Successor` first so `queue_pinned` clears and
+    // `steps_idle()` is true.
+    let prefill_r2 = Operation::Forward {
+        request: r2,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 32],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 32,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.open_group(&mut bindings, &[prefill_r2]).unwrap();
+    assert!(domain.queue.is_empty(), "open_group must conclude Queue::Successor");
+    assert!(!domain.queue_pinned.get(), "open_group must clear queue_pinned");
+    assert!(steps_idle(), "open_group must orphan Queue::Successor so steps_idle() becomes true");
+
+    let _ = domain.close_group();
+    domain.close(r2).unwrap();
+    domain.close(r1).unwrap();
+}

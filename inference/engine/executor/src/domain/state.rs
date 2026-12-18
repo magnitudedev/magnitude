@@ -1663,6 +1663,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             return Ok(());
         }
+        // Conclude any speculative `Queue::Successor` before checking `quiet()`
+        // or opening `group_class`: otherwise a pipelined lookahead step keeps
+        // `queue_pinned` set and `steps_idle()` false, forcing synchronous
+        // `GroupClass` `Prefix` / `Spare` / `Table` reclaim inside
+        // `admit_units` to return `ReclaimOutcome::Pending` and fall through
+        // into shrinking live `CacheKind::Bank` slots.
+        if matches!(self.queue, super::queue::Queue::Successor(_)) {
+            self.conclude_chain()?;
+        }
         let Some(quiet) = self.quiet() else {
             if min_places == 1 {
                 return Err(DomainError::Capacity(CapacityError::new(

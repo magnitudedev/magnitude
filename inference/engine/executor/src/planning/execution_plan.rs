@@ -1987,6 +1987,7 @@ impl ExecutionPlanDraft {
         linked_host: bool,
         fits_within: u64,
         slot_margin: u64,
+        whole_cap: PassLaunches,
         short_whole_reserve: Option<u64>,
     ) -> Result<Option<FittedPassCandidate>, PlanError> {
         let mut fitted: Option<FittedPassCandidate> = None;
@@ -2090,7 +2091,17 @@ impl ExecutionPlanDraft {
                     .bank()
                     .tier_block_bytes(crate::planning::BankTier::Bank)
                     .saturating_mul(2);
-                if one_place_idle.saturating_add(short_margin) > short_headroom {
+                let required_short_idle = if pass > whole_cap {
+                    // Beyond `whole_cap`, wider passes only exist to amortize
+                    // streamed misses; when the bank runs whole at short
+                    // contexts, require the full `pass`-place `idle_class` to
+                    // fit beside the whole bank so multi-place prefill never
+                    // bloats into a 2-4 GB arena that evicts `RunStage::Resident`.
+                    one_place_idle.max(idle_class)
+                } else {
+                    one_place_idle
+                };
+                if required_short_idle.saturating_add(short_margin) > short_headroom {
                     continue;
                 }
             }
@@ -2457,6 +2468,7 @@ impl ExecutionPlanDraft {
                 linked_host,
                 fits_within,
                 slot_margin,
+                whole_cap,
                 short_whole_reserve,
             )?;
             let Some(FittedPassCandidate {

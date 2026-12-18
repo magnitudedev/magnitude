@@ -2223,7 +2223,13 @@ impl<F: ProgramFamily> Service<F> {
         // without ever splitting a streamed MoE prompt-group pass.
         let endpoint_only = !self.domain.supports_unbounded_interior_fork()
             || path.method() != MethodChoice::Plain;
-        if endpoint_only && self.prefix_cache.borrow().max_entries() > 0 {
+        // Skip extra periodic interior checkpoints only when defending a live
+        // wholly-resident expert bank that is already past its hold ceiling;
+        // streamed MoEs (`!whole`) always keep pass-aligned `#532` checkpoints.
+        if endpoint_only
+            && self.prefix_cache.borrow().max_entries() > 0
+            && !self.domain.resident_bank_exceeds_headroom()
+        {
             let chunk_rows = self
                 .domain
                 .fitting_prefill_rows(self.scheduler.limits().prefill_tokens().max(1))
@@ -2783,9 +2789,18 @@ trait MemoryStep: MemoryHost + Sized {
             }
         };
         if let Some(bindings) = bindings {
+            let holdings_before = self.domain().byte_holdings_generation();
             self.evaluate_runtime_drafter_yield(bindings)?;
-            let sizing = [BankTier::Bank, BankTier::Host].map(|tier| self.domain().sizing_terms(tier));
             self.follow_yields(bindings)?;
+            // Re-value caches after `read_memory()` or yield/drafter changes so
+            // `follow_cache_targets()` (`reclaim_over_bank_ceiling` and
+            // `next_bank_move`) always sees fresh `bank_marginal_*` and `Prefix`
+            // valuations matching the post-reading ledger state.
+            if read.is_some() || self.domain().byte_holdings_generation() != holdings_before {
+                let prefix = self.prefix_value();
+                self.domain().value_cache(prefix).map_err(classify_domain_error)?;
+            }
+            let sizing = [BankTier::Bank, BankTier::Host].map(|tier| self.domain().sizing_terms(tier));
             // `follow_cache_targets` runs only here (in `between_flights`) for
             // external `HostRam` pressure and bank growth targets — never to
             // make room for claims, which reclaim synchronously inside
@@ -5108,6 +5123,19 @@ impl<F: ProgramFamily> Service<F> {
             self.prefix_cache
                 .borrow_mut()
                 .release_beyond_workload(&held, || domain.state_bytes().occupied());
+            // On elastic-banked loads (including high-context `512K` rungs whose
+            // static `workload_state_bytes` exceeds free headroom beside the
+            // bank), settle state and trim unspared older/periodic checkpoints
+            // whenever retaining this entry pushed holdings past the bank hold
+            // ceiling so retained prefixes never force live experts to SSD.
+            if self.domain.expert_residency().is_ok_and(|r| r.is_some()) {
+                self.domain.settle_state();
+                while self.domain.prefix_exceeds_bank_headroom()
+                    && self.prefix_cache.borrow_mut().release_unspared(&held)
+                {
+                    self.domain.settle_state();
+                }
+            }
         }
         Ok(())
     }
@@ -10045,6 +10073,582 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             snap2.cached_tokens, 8192,
             "Turn-2 edit past 8192 must report exactly 8192 cached tokens"
         );
+    }
+
+    /// Regression for Track 2 (Root Cause 1 + 3):
+    /// When a `whole` (`RunStage::Resident`) bank holds an unhit Turn-1 prefix
+    /// and a memory budget drop arrives, `observe_memory` MUST re-value caches
+    /// after `read_memory()` (and never rely on stale `Some(Value::NONE)`) so
+    /// `follow_cache_targets()` evicts the unhit `Prefix` BEFORE dropping a
+    /// single live `Experts` slot.
+    #[test]
+    fn observe_memory_revalues_after_read_memory_and_evicts_cold_prefix_before_resident_bank() {
+        use magnitude_executor::memory::ledger::CacheKind;
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 131_072; // 128K context
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        // Whole resident bank (`4/4` slots).
+        let (domain, bindings) = fixtures::banked_of(base, backend, 4, 4);
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        // Turn 1: prefill 256 tokens, retain an unhit Terminal prefix, close Turn 1.
+        let turn1 = RequestId::admitted();
+        service
+            .domain
+            .install_input(turn1, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, turn1, None, 256).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, turn1, 256);
+        let resume = service.domain.resume_state(turn1).expect("turn1 resume state");
+        service.domain.close(turn1).unwrap();
+        let turn1_gen = make_gen_for(vocabulary, 256, 16);
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&turn1_gen),
+                256,
+                CachePoint::Terminal,
+                std::rc::Rc::new(resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain turn1 prefix");
+        service.domain.settle_state();
+
+        let ledger = fixtures::device_ledger(&service.domain);
+        let prefix_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+        assert!(prefix_bytes > 0, "precondition: Turn-1 prefix cached");
+
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+
+        fixtures::price_growth(
+            &mut service.domain,
+            &mut bindings,
+            fixtures::misses_by(10, &[(1, 4), (2, 4)]),
+        );
+        for _ in 0..100 {
+            service.domain.served_round(true);
+        }
+
+        // First valuation while healthy (plenty of room).
+        let pv = service.prefix_value();
+        service.domain.value_cache(pv).unwrap();
+        assert!(
+            ledger.estimate().prefix_yields_to_bank(),
+            "whole-resident 128K bank must outvalue unhit Turn-1 prefix"
+        );
+
+        // Now push holdings past `bank_budget()` by adding committed filler
+        // right up to `bank_budget() - prefix_bytes / 2` so `held_now > bank_budget()`.
+        let filler_bytes = ledger
+            .estimate()
+            .bank_free()
+            .saturating_add(prefix_bytes / 2);
+        let filler = fixtures::take_committed_pageable(&service.domain, filler_bytes);
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(300));
+
+        // Call `observe_memory` (which runs `value_cache` + `read_memory` + re-`value_cache` + `follow_cache_targets`):
+        // cold Turn-1 prefix MUST be evicted while whole-resident Bank keeps all 4/4 slots.
+        let observed = service.observe_memory(Some(&mut bindings), true).unwrap();
+        assert!(!observed.unload);
+        assert_eq!(
+            service.domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "whole-resident ExpertBank must retain all 4/4 slots when unhit Prefix covers the over-ceiling deficit"
+        );
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            0,
+            "unhit Turn-1 Prefix must be evicted before touching live RunStage::Resident Experts"
+        );
+        drop(filler);
+    }
+
+    /// Regression for Track 2 + FIX-5 (`8d6466b7c`) + `#660` (`eefb42a`):
+    /// Both `follow_cache_targets()` (`reclaim_over_bank_ceiling`) AND
+    /// synchronous `GroupClass` `Prefix` reclaim (`admit_units` via
+    /// `provision()` / `open_group()`) must:
+    /// 1. Conclude any pending speculative `Queue::Successor` first so
+    ///    `queue_pinned` clears and synchronous `Prefix` reclaim succeeds
+    ///    instead of returning `Pending` and falling through into `Bank`;
+    /// 2. Respect `OpeningPrefixGuard` (`PinnedPrefixes::opening`) so an
+    ///    actively-opening prefix is never evicted while unpinned cold
+    ///    prefixes reclaim cleanly;
+    /// 3. Leave live `RunStage::Resident` `ExpertBank` slots untouched.
+    #[test]
+    fn group_class_prefix_reclaim_concludes_queued_successor_and_respects_opening_prefix_guard() {
+        use magnitude_executor::memory::ledger::CacheKind;
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 131_072; // 128K context
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        // `chain_capacity = 1, lookahead = true` so 1-row prefills queue
+        // `Queue::Successor` via `Behind::NextChunk` and >VERIFY_ROWS prefills
+        // claim `GroupClass` via `admit_units`.
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, true),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let (domain, bindings) = fixtures::banked_of(base, backend, 4, 4);
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        let make_prompt_gen = |seed: u32, len: usize| {
+            let tokens: Vec<TokenId> = (0..len)
+                .map(|i| TokenId(((i as u32 + seed * 31) % vocabulary as u32).max(1)))
+                .collect();
+            let layout = InputLayout::new(tokens.len(), vec![]).unwrap();
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 4,
+                context_limit: 131_072,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            let mut gen = Generation::new(tokens, layout, options, None).unwrap();
+            gen.resume_at(None).unwrap();
+            gen
+        };
+        let retain_prefix = |service: &mut Service<fixtures::TestFamily>,
+                             mut bindings: StateBindings,
+                             seed: u32,
+                             len: usize|
+         -> (Generation, u64, StateBindings) {
+            let req = RequestId::admitted();
+            service
+                .domain
+                .install_input(req, PreparedModelInput::continuation_only())
+                .unwrap();
+            let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+            service.domain.open_state(unchained, req, None, len as u64).unwrap();
+            bindings = advance_to_reservation(&mut service.domain, bindings, req, len);
+            let resume = service.domain.resume_state(req).expect("resume state");
+            service.domain.close(req).unwrap();
+            let gen = make_prompt_gen(seed, len);
+            let outcome = service
+                .prefix_cache
+                .borrow_mut()
+                .retain(
+                    PrefixPath::of(&gen),
+                    len,
+                    CachePoint::Terminal,
+                    std::rc::Rc::new(resume),
+                    MethodCheckpoint::Plain,
+                )
+                .expect("retain prefix");
+            service.domain.settle_state();
+            (gen, outcome.id().expect("retained entry id"), bindings)
+        };
+        let prefill_step_rows = |request: RequestId, position: usize, rows: usize| Operation::Forward {
+            request,
+            kind: magnitude_executor::WorkKind::Prefill,
+            tokens: vec![TokenId(1); rows],
+            position,
+            conditioning: None,
+            demand: magnitude_executor::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: rows,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let queue_successor_at = |domain: &mut magnitude_executor::ExecutorDomain<fixtures::TestFamily>,
+                                  mut bindings: StateBindings,
+                                  request: RequestId,
+                                  pos: usize|
+         -> StateBindings {
+            let cur = prefill_step_rows(request, pos, 1);
+            let next_step = prefill_step_rows(request, pos + 1, 1);
+            domain
+                .plan_prompt::<std::convert::Infallible>(None, true, true, |_| Ok(vec![next_step]))
+                .unwrap();
+            let reservation = domain.reserve(&mut bindings, std::slice::from_ref(&cur)).unwrap();
+            let magnitude_executor::ReservedResources::Target(reservation) = reservation.into_resources() else {
+                panic!("target reservation");
+            };
+            let flight = domain
+                .submit_target(bindings, &[cur], reservation)
+                .unwrap_or_else(|err| panic!("submit failed: {}", err.error()));
+            let (outcomes, next_bindings) = domain.finish_target(flight).unwrap();
+            for item in outcomes {
+                domain.reconcile(item, PhysicalDecision::rows(1)).unwrap();
+            }
+            next_bindings
+        };
+
+        // Retain two distinct unhit prefixes: `cold_gen` (unpinned) and
+        // `opening_gen` (actively opening, protected by `OpeningPrefixGuard`).
+        let (cold_gen, _cold_id, bindings) = retain_prefix(&mut service, bindings, 1, 256);
+        let (opening_gen, opening_id, mut bindings) = retain_prefix(&mut service, bindings, 2, 256);
+        let ledger = fixtures::device_ledger(&service.domain);
+        let two_prefix_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+        assert!(two_prefix_bytes > 0, "precondition: two prefix entries cached");
+
+        // Pin `opening_id` with `OpeningPrefixGuard` (`#660` / `eefb42a`).
+        let _opening_guard = {
+            let mut pinned = service.pinned_prefixes.borrow_mut();
+            pinned.held.insert(opening_id);
+            pinned.opening = Some(opening_id);
+            OpeningPrefixGuard {
+                pinned: std::rc::Rc::clone(&service.pinned_prefixes),
+            }
+        };
+
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+        fixtures::price_growth(
+            &mut service.domain,
+            &mut bindings,
+            fixtures::misses_by(10, &[(1, 4), (2, 4)]),
+        );
+        for _ in 0..100 {
+            service.domain.served_round(true);
+        }
+        let pv = service.prefix_value();
+        service.domain.value_cache(pv).unwrap();
+        assert!(ledger.estimate().prefix_yields_to_bank());
+
+        // Open a live request and queue a speculative `Queue::Successor` (pinning `queue_pinned`).
+        let active_req = RequestId::admitted();
+        service
+            .domain
+            .install_input(active_req, PreparedModelInput::continuation_only())
+            .unwrap();
+        {
+            let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+            service.domain.open_state(unchained, active_req, None, 16).unwrap();
+        }
+        bindings = queue_successor_at(&mut service.domain, bindings, active_req, 0);
+
+        // Part A: `observe_memory` -> `reclaim_over_bank_ceiling` with pending
+        // `Queue::Successor` + `OpeningPrefixGuard`: drop external device budget
+        // (via `read_device_with_pressure_reserve`, avoiding a `CommittedKind::Load`
+        // claim while `Queue::Successor` is live) so `held_now` exceeds
+        // `bank_hold_ceiling()` by `non_prefix_non_bank + two_prefix_bytes / 4`.
+        // Must conclude successor, evict unpinned `cold_gen`, SPARE `opening_gen`,
+        // and keep all 4/4 bank slots!
+        let est_before_part_a = ledger.estimate();
+        let non_prefix_non_bank_a = est_before_part_a
+            .cache()
+            .saturating_sub(est_before_part_a.cache_of(CacheKind::Bank))
+            .saturating_sub(est_before_part_a.cache_of(CacheKind::Prefix));
+        let target_over_a = non_prefix_non_bank_a.saturating_add(two_prefix_bytes / 4);
+        let mut cur_total = total;
+        for step in 0..8u64 {
+            let est = ledger.estimate();
+            let held = est.budget().saturating_sub(est.free());
+            let ceil = est.bank_hold_ceiling();
+            let over = held.saturating_sub(ceil);
+            if over >= target_over_a && over <= target_over_a.saturating_add(two_prefix_bytes / 4) {
+                break;
+            }
+            if over < target_over_a {
+                cur_total = cur_total.saturating_sub(
+                    ceil.saturating_sub(held).saturating_add(target_over_a - over),
+                );
+            } else {
+                cur_total = cur_total.saturating_add(over - target_over_a);
+            }
+            fixtures::read_device_with_pressure_reserve(
+                &service.domain,
+                cur_total,
+                start + Duration::from_millis(300 + step * 10),
+            );
+        }
+        assert_eq!(
+            service.domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "precondition Part A: whole-resident ExpertBank has 4/4 slots before observe_memory"
+        );
+        let observed = service.observe_memory(Some(&mut bindings), true).unwrap();
+        assert!(!observed.unload);
+        assert!(
+            !service.prefix_cache.borrow().holds(PrefixPath::of(&cold_gen), 256),
+            "reclaim_over_bank_ceiling must conclude Queue::Successor and evict unpinned cold Prefix"
+        );
+        assert!(
+            service.prefix_cache.borrow().holds(PrefixPath::of(&opening_gen), 256),
+            "OpeningPrefixGuard must spare actively-opening Prefix during reclaim_over_bank_ceiling"
+        );
+        assert_eq!(
+            service.domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "live RunStage::Resident ExpertBank must keep all 4/4 slots"
+        );
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(500));
+
+        // Part B: Synchronous `GroupClass` `Prefix` reclaim (`admit_units`)
+        // alongside a pending `Queue::Successor` + `OpeningPrefixGuard`:
+        let opening_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+        let (cold_gen2, _cold_id2, mut bindings) = retain_prefix(&mut service, bindings, 3, 1024);
+        let cold_gen2_bytes = ledger
+            .estimate()
+            .cache_of(CacheKind::Prefix)
+            .saturating_sub(opening_bytes);
+        assert!(cold_gen2_bytes > 0, "precondition: cold_gen2 cached");
+        let pv = service.prefix_value();
+        service.domain.value_cache(pv).unwrap();
+        assert!(ledger.estimate().prefix_yields_to_bank());
+
+        // Open a prefill request whose mandatory 1-place `GroupClass` arena
+        // (`cold_gen2_bytes / 2` plus base `group_demand(1)`) exceeds
+        // `bank_free` (`<= cold_gen2_bytes / 4`) so `admit_units` must reclaim
+        // `cold_gen2`, while `bank_free + cold_gen2_bytes` covers the full
+        // group demand without touching `ExpertBank`.
+        let prefill_req = RequestId::admitted();
+        service
+            .domain
+            .install_input(prefill_req, PreparedModelInput::continuation_only())
+            .unwrap();
+        {
+            let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+            service.domain.open_state(unchained, prefill_req, None, 64).unwrap();
+        }
+        // Drain any non-prefix/non-bank caches (`Spare`/`GraphSlots`/`Table`)
+        // so `GroupClass` `admit_units` must reclaim `cold_gen2` directly from
+        // `CacheKind::Prefix` (rather than reusing a warm `IdleClass`).
+        ledger.reclaim_kinds(
+            u64::MAX,
+            magnitude_executor::memory::ledger::ReliefBoundary::Idle,
+            |ck| !matches!(ck, CacheKind::Bank | CacheKind::Prefix),
+        );
+        // Queue a live `Queue::Successor` on `active_req` right before
+        // `provision()` -> `open_group()` -> `admit_units`!
+        bindings = queue_successor_at(&mut service.domain, bindings, active_req, 1);
+
+        let arena_bytes = cold_gen2_bytes / 2;
+        let target_bank_free = cold_gen2_bytes / 4;
+        service
+            .domain
+            .with_family_mut(|f| f.prefill_arena_bytes = arena_bytes);
+        let mut tight_total = total;
+        for step in 0..8u64 {
+            let est = ledger.estimate();
+            let bank_free = est.bank_free();
+            if bank_free <= target_bank_free {
+                break;
+            }
+            tight_total = tight_total.saturating_sub(bank_free.saturating_sub(target_bank_free));
+            fixtures::read_device_with_pressure_reserve(
+                &service.domain,
+                tight_total,
+                start + Duration::from_millis(600 + step * 10),
+            );
+        }
+        assert_eq!(
+            service.domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "precondition Part B: whole-resident ExpertBank has 4/4 slots before provision"
+        );
+        let _ = service
+            .domain
+            .provision(&mut bindings, &[prefill_step_rows(prefill_req, 0, 32)], None);
+
+        assert!(
+            !service.prefix_cache.borrow().holds(PrefixPath::of(&cold_gen2), 1024),
+            "GroupClass admit_units must conclude Queue::Successor and evict unpinned cold Prefix before Bank"
+        );
+        assert!(
+            service.prefix_cache.borrow().holds(PrefixPath::of(&opening_gen), 256),
+            "OpeningPrefixGuard must spare actively-opening Prefix during GroupClass admit_units reclaim"
+        );
+        assert_eq!(
+            service.domain.expert_residency().unwrap().unwrap().slots,
+            4,
+            "live RunStage::Resident ExpertBank must stay at 4/4 slots after GroupClass Prefix reclaim"
+        );
+        drop(_opening_guard);
+        let _ = service.domain.close(prefill_req);
+        let _ = service.domain.close(active_req);
+    }
+
+    /// Regression for Track 2 + FIX-2 (`09e8a0b4d`, `#532`):
+    /// On a partial streamed MoE (`!whole`, e.g. `180B` / `DeepSeek`), sitting
+    /// at or slightly above `bank_hold_ceiling()` MUST NOT suppress `#532`
+    /// pass-aligned periodic interior checkpoints in `plan_branches()`.
+    #[test]
+    fn streamed_moe_preserves_issue_532_periodic_checkpoints_when_over_bank_ceiling() {
+        use std::time::{Duration, Instant};
+
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|b| format!("{b:?}") == "Cpu")
+            .expect("CPU backend available");
+        use magnitude_family_contracts::{HistoryRows, Operator, RowProducer, TokenDomain};
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 65_536;
+        for block in &mut definition.decoder.blocks {
+            for sublayer in &mut block.sublayers {
+                if let Operator::Attention(attn) = &mut sublayer.op {
+                    for src in &mut attn.history {
+                        if let HistoryRows::Own(RowProducer::Projected(proj)) = &mut src.rows {
+                            proj.domain = TokenDomain::Window { tokens: 256 };
+                        }
+                    }
+                }
+            }
+        }
+        let base = fixtures::fixture_of(
+            definition.clone(),
+            fixtures::limits(512, 8, false),
+            None,
+            false,
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+        );
+        // Partial streamed bank (`4/8` slots, `!whole`).
+        let (domain, bindings) = fixtures::banked_of(base, backend, 8, 4);
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let mut owner = Owner::with_prefix_cache_capacity(
+            domain,
+            bindings,
+            limits,
+            PrefixCacheCapacity {
+                max_entries: 8,
+                workload_state_bytes: u64::MAX,
+            },
+            Arc::new(NoWakes),
+        )
+        .unwrap();
+
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(
+            &owner.service.domain,
+            total,
+            start + Duration::from_millis(100),
+        );
+        fixtures::read_device_with_pressure_reserve(
+            &owner.service.domain,
+            total,
+            start + Duration::from_millis(200),
+        );
+        let ledger = fixtures::device_ledger(&owner.service.domain);
+        // Push `held_now` above `bank_hold_ceiling()` on this partial streamed bank.
+        let filler = fixtures::take_committed_pageable(
+            &owner.service.domain,
+            ledger.estimate().bank_free().saturating_add(1 << 20),
+        );
+        fixtures::read_device_with_pressure_reserve(
+            &owner.service.domain,
+            total,
+            start + Duration::from_millis(300),
+        );
+        assert!(
+            !owner.service.domain.resident_bank_exceeds_headroom(),
+            "partial streamed MoE (!whole) must never report resident_bank_exceeds_headroom"
+        );
+
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let prompt: Vec<TokenId> = (0..20_000usize)
+            .map(|i| TokenId(((i * 7 + 3) % vocabulary) as u32))
+            .collect();
+        let layout = InputLayout::new(prompt.len(), vec![]).unwrap();
+        let options = Options {
+            max_tokens: 16,
+            output_capacity: 4,
+            context_limit: 65_536,
+            vocabulary,
+            stop_tokens: BTreeSet::new(),
+            suppressed_tokens: BTreeSet::new(),
+            sampling: Sampling::Greedy,
+            shaping: Shaping { temperature: 0.0, ..Default::default() },
+            seed: 0,
+            forced_quantum: 0,
+            method: MethodChoice::Plain,
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+        let gen = Generation::new(prompt, layout, options, None).unwrap();
+        let (id, _rx) = owner
+            .admit(
+                gen,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                4,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            owner.service.requests[&id]
+                .record
+                .prefix
+                .as_ref()
+                .unwrap()
+                .branches,
+            BTreeSet::from([4096, 8192, 12_288, 16_384]),
+            "streamed MoE over bank_hold_ceiling must still plan pass-aligned #532 periodic checkpoints"
+        );
+        drop(filler);
     }
 }
 

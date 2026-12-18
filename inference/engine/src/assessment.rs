@@ -856,12 +856,16 @@ pub struct ContextRungAssessment {
 }
 
 /// Select the `Auto` context rung from an ordered (largest-first) slice of
-/// [`ContextRungAssessment`]s: prefer the largest rung at or above
-/// [`RESIDENT_AUTO_CONTEXT_FLOOR`] that runs at full `RunStage::Resident` speed
-/// at short contexts (either wholly `Resident`, or an elastic `Streamed` bank
-/// with `may_hold_homes()` settling 100% in VRAM at short context), otherwise
-/// fall back to the largest fitting rung at or above
-/// `native_limit.min(SERVED_CONTEXT_FLOOR)`.
+/// [`ContextRungAssessment`]s:
+/// 1. Prefer the largest wholly `Resident` rung at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] (avoids elastic-bank overhead, oversized
+///    streamed prefill arenas, and inflated `workload_state_bytes` when a high
+///    context rung >= 64K already fits wholly resident);
+/// 2. Otherwise prefer the largest elastic `Streamed` bank rung at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] that runs at full `RunStage::Resident`
+///    speed at short contexts (`fit.runs_resident_at_short_context()`);
+/// 3. Otherwise fall back to the largest fitting rung at or above
+///    `native_limit.min(SERVED_CONTEXT_FLOOR)`.
 pub fn select_auto_context_rung(
     native_limit: u32,
     rungs: &[ContextRungAssessment],
@@ -873,10 +877,20 @@ pub fn select_auto_context_rung(
             r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
                 && matches!(
                     &r.execution,
-                    ModelExecution::Fits { fit, residency }
-                        if matches!(residency, ModelResidency::Resident { .. })
-                            || fit.runs_resident_at_short_context()
+                    ModelExecution::Fits {
+                        residency: ModelResidency::Resident { .. },
+                        ..
+                    }
                 )
+        })
+        .or_else(|| {
+            rungs.iter().find(|r| {
+                r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
+                    && matches!(
+                        &r.execution,
+                        ModelExecution::Fits { fit, .. } if fit.runs_resident_at_short_context()
+                    )
+            })
         })
         .or_else(|| {
             rungs
@@ -1078,8 +1092,9 @@ fn finish_tiers(
         .iter()
         .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR)
         .count();
-    let served = select_served_tier(
+    let served = select_served_tier_ranked(
         tiers,
+        |fit: &ExecutionFit| fit.streamed_bank().is_none(),
         |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
         |index| {
             let tier = tiers[index];
@@ -2448,13 +2463,16 @@ fn build_pooled_streamed_mesh_fit(
     ))
 }
 
-/// The largest tier in `tiers` (largest first) that fits, preferring the
-/// largest resident tier at or above [`RESIDENT_AUTO_CONTEXT_FLOOR`] before
-/// falling back to the largest fitting tier (streamed or below the resident
-/// floor).
-fn select_served_tier<F, S, E>(
+/// The largest tier in `tiers` (largest first) that fits, preferring:
+/// 1. the largest wholly-resident tier (`is_wholly_resident`) at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`],
+/// 2. else the largest short-context-resident tier (`is_short_resident`) at or
+///    above [`RESIDENT_AUTO_CONTEXT_FLOOR`],
+/// 3. else the largest fitting tier (streamed or below the resident floor).
+fn select_served_tier_ranked<F, S, E>(
     tiers: &[u32],
-    is_resident: impl Fn(&F) -> bool,
+    is_wholly_resident: impl Fn(&F) -> bool,
+    is_short_resident: impl Fn(&F) -> bool,
     mut assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
 ) -> Result<Result<(usize, F), (usize, S)>, E> {
     let served = served_tier(tiers.len(), |index| {
@@ -2466,7 +2484,7 @@ fn select_served_tier<F, S, E>(
     let Ok((pos, fit)) = served else {
         return Ok(served);
     };
-    if is_resident(&fit) {
+    if is_wholly_resident(&fit) {
         return Ok(Ok((pos, fit)));
     }
     let resident_cutoff = tiers
@@ -2476,17 +2494,39 @@ fn select_served_tier<F, S, E>(
     if pos + 1 >= resident_cutoff {
         return Ok(Ok((pos, fit)));
     }
-    let resident = served_tier(resident_cutoff - (pos + 1), |offset| {
+    let whole_resident = served_tier(resident_cutoff - (pos + 1), |offset| {
         let index = pos + 1 + offset;
         Ok(match assess(index)? {
-            Ok(candidate) if is_resident(&candidate) => Ok((index, candidate)),
+            Ok(candidate) if is_wholly_resident(&candidate) => Ok((index, candidate)),
             _ => Err(()),
         })
     })?;
-    Ok(Ok(match resident {
+    if let Ok(found) = whole_resident {
+        return Ok(Ok(found));
+    }
+    if is_short_resident(&fit) {
+        return Ok(Ok((pos, fit)));
+    }
+    let short_resident = served_tier(resident_cutoff - (pos + 1), |offset| {
+        let index = pos + 1 + offset;
+        Ok(match assess(index)? {
+            Ok(candidate) if is_short_resident(&candidate) => Ok((index, candidate)),
+            _ => Err(()),
+        })
+    })?;
+    Ok(Ok(match short_resident {
         Ok(found) => found,
         Err(()) => (pos, fit),
     }))
+}
+
+#[cfg(test)]
+fn select_served_tier<F, S, E>(
+    tiers: &[u32],
+    is_resident: impl Fn(&F) -> bool,
+    assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
+) -> Result<Result<(usize, F), (usize, S)>, E> {
+    select_served_tier_ranked(tiers, &is_resident, &is_resident, assess)
 }
 
 /// The largest of `count` served tiers, largest first, at which `assess`
@@ -4674,6 +4714,112 @@ mod tests {
         .unwrap();
         assert_eq!(tiers[picked.0], 1_048_576);
         assert!(picked.1);
+    }
+
+    /// Regression for Track 2 (Root Cause 4):
+    /// `select_served_tier_ranked` and `select_auto_context_rung` must prefer
+    /// a wholly `Resident` rung >= 64K (e.g. `128K Resident`) over a larger
+    /// elastic `Streamed` bank rung (`512K` `short_context_resident`), while
+    /// still selecting `512K` `short_context_resident` when no rung >= 64K
+    /// fits wholly resident.
+    #[test]
+    fn select_served_tier_and_auto_context_prefer_wholly_resident_over_short_context_streamed() {
+        let tiers = served_contexts(524_288);
+        // (wholly_resident, short_context_resident)
+        // Case 1: 512K & 256K are elastic short-context resident; 128K & 64K are wholly resident
+        // -> picks 128K wholly resident instead of 512K elastic streamed.
+        let picked = select_served_tier_ranked(
+            &tiers,
+            |&(whole, _)| whole,
+            |&(_, short)| short,
+            |idx| {
+                let t = tiers[idx];
+                Ok::<_, ()>(Ok::<_, ()>((t <= 131_072, true)))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 131_072);
+        assert!(picked.1.0, "must prefer 128K wholly resident over 512K elastic streamed");
+
+        // Case 2: No rung >= 64K fits wholly resident (only <= 32K), while 512K
+        // is elastic short-context resident -> selects 512K short-context resident!
+        let picked = select_served_tier_ranked(
+            &tiers,
+            |&(whole, _)| whole,
+            |&(_, short)| short,
+            |idx| {
+                let t = tiers[idx];
+                Ok::<_, ()>(Ok::<_, ()>((t <= 32_768, true)))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 524_288);
+        assert!(picked.1.1, "must keep 512K short-context resident when no >=64K rung is wholly resident");
+
+        // Case 3: `select_auto_context_rung` matches the exact same 3-tier priority.
+        let mk_fit = |tokens: u32, whole: bool, short: bool| ContextRungAssessment {
+            tokens,
+            execution: ModelExecution::Fits {
+                fit: ExecutionFit {
+                    fit_context_tokens: tokens,
+                    domains: Vec::new(),
+                    breakdown: magnitude_executor::assessment::MemoryBreakdown {
+                        weights_bytes: 16 << 30,
+                        context_bytes: 0,
+                        overhead_bytes: 0,
+                    },
+                    placement: magnitude_executor::assessment::ModelPlacement {
+                        device_bytes: 16 << 30,
+                        host_bytes: 0,
+                        disk_bytes: 0,
+                        lookup_disk_bytes: 0,
+                    },
+                    bank: None,
+                    short_context_resident: short,
+                },
+                residency: if whole {
+                    ModelResidency::Resident {
+                        performance: Performance::Pending,
+                    }
+                } else {
+                    ModelResidency::Streamed {
+                        performance: Performance::Pending,
+                        floor_performance: Performance::Pending,
+                        shares: ExpertShares::new(
+                            8,
+                            96,
+                            std::num::NonZeroU64::new(128).unwrap(),
+                            magnitude_executor::assessment::ColdSource::File(
+                                magnitude_executor::assessment::FileOnly::Unified,
+                            ),
+                        ),
+                    }
+                },
+            },
+            drafter: DrafterVerdict::None,
+            mesh: None,
+        };
+
+        let rungs_with_128k_resident = vec![
+            mk_fit(524_288, false, true),
+            mk_fit(262_144, false, true),
+            mk_fit(131_072, true, true),
+            mk_fit(65_536, true, true),
+        ];
+        let selected = select_auto_context_rung(524_288, &rungs_with_128k_resident).unwrap();
+        assert_eq!(selected.tokens, 131_072, "Auto must pick 128K Resident over 512K elastic Streamed");
+
+        let rungs_only_short_resident = vec![
+            mk_fit(524_288, false, true),
+            mk_fit(262_144, false, true),
+            mk_fit(131_072, false, true),
+            mk_fit(65_536, false, true),
+            mk_fit(32_768, true, true),
+        ];
+        let selected = select_auto_context_rung(524_288, &rungs_only_short_resident).unwrap();
+        assert_eq!(selected.tokens, 524_288, "Auto must fall back to 512K short-context resident when no >=64K rung is wholly resident");
     }
 
     fn multi_rtx3090_topology(count: usize) -> (DeviceTopology, Vec<seismic::StoreId>) {

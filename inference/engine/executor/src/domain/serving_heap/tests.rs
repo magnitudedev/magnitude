@@ -4574,3 +4574,270 @@ fn mtp_front_partial_bank_trigger_a_guards_and_preserves_649_yield() {
     drop(head_fixture);
     let _ = std::fs::remove_dir_all(directory);
 }
+
+/// Regression for Track 2 (Root Causes 1 & 2):
+/// A `whole` (`RunStage::Resident`) bank that looked healthy on the previous
+/// `value_cache()` call MUST NOT publish `Some(Value::NONE)` for its marginal
+/// values. When a subsequent budget drop / `other_cache` rise pushes holdings
+/// over `bank_hold_ceiling()`, `follow_cache_targets()` (`reclaim_over_bank_ceiling`)
+/// must reclaim `GraphSlots`, `Table`, and cold `Prefix` BEFORE dropping a
+/// single live `Experts` slot.
+#[test]
+fn resident_bank_defends_against_budget_drop_by_reclaiming_graph_slots_table_and_cold_prefix_first() {
+    use crate::domain::fixtures::{banked_of, fixture_with_state_block_granules, limits, misses_at, price_growth, tiny_definition};
+    use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+
+    for backend in bank_backends() {
+        let mut def = tiny_definition();
+        def.decoder.context_limit = 131_072; // 128K context (`prior.decode_steps() = 65_536`)
+        let base = fixture_with_state_block_granules(
+            def,
+            limits(512, 1, false),
+            crate::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        // Whole resident bank (`current == ceiling == 4`).
+        let (mut domain, mut bindings) = banked_of(base, backend, 4, 4);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let total = 8 * (1u64 << 30);
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served.borrow_mut().prompt_groups = 1;
+        domain.served.borrow_mut().decode_steps = 100;
+
+        let read_with_others = |at: Instant, others: u64| {
+            let alloc = ledger.estimate().allocated();
+            let free = total.saturating_sub(others).saturating_sub(alloc);
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, free, NO_LAG).with_cache_reserve(row * 4),
+            );
+        };
+        read_with_others(start + Duration::from_millis(100), 0);
+        read_with_others(start + Duration::from_millis(200), 0);
+
+        // Hold idle `GraphSlots` (1 row), `Table` (1 row), and cold `Prefix` (1 row)
+        // while plenty of budget headroom exists (`free_base >= ceiling && hold_without >= current`).
+        domain.with_family_mut(|f| f.release_group_retired = true);
+        let gs_claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, row))
+            .expect("gs fits");
+        ledger
+            .change(|_| gs_claim.entry().take(&gs_claim.entry().change(), row, seismic::memory::Wiring::Pageable))
+            .expect("gs allocates");
+        ledger.change(|_| {
+            domain
+                .idle_class
+                .idle(Some(std::num::NonZeroUsize::new(1).unwrap()), [gs_claim]);
+        });
+        domain.idle_class.record_rebuild(0.000_01, false);
+
+        let table_slot: std::sync::Arc<std::sync::Mutex<Option<crate::memory::ledger::Cached>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let table_slot_r = table_slot.clone();
+        let table_reclaimer = crate::memory::ledger::LocalReclaimer::new(move |_, _| {
+            if let Some(entry) = table_slot_r.lock().unwrap().take() {
+                let bytes = entry.bytes();
+                drop(entry);
+                Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(bytes))
+            } else {
+                Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
+            }
+        });
+        let table = ledger
+            .cache(
+                CacheKind::Table,
+                row,
+                Reclaim::Backed(
+                    std::sync::Arc::downgrade(&table_reclaimer)
+                        as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+                ),
+            )
+            .expect("table fits");
+        *table_slot.lock().unwrap() = Some(table);
+
+        let prefix_slot: std::sync::Arc<std::sync::Mutex<Option<crate::memory::ledger::Cached>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let prefix_slot_r = prefix_slot.clone();
+        let prefix_reclaimer = crate::memory::ledger::LocalReclaimer::new(move |_, _| {
+            if let Some(entry) = prefix_slot_r.lock().unwrap().take() {
+                let bytes = entry.bytes();
+                drop(entry);
+                Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(bytes))
+            } else {
+                Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
+            }
+        });
+        let cold_prefix = ledger
+            .cache(
+                CacheKind::Prefix,
+                row,
+                Reclaim::Backed(
+                    std::sync::Arc::downgrade(&prefix_reclaimer)
+                        as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+                ),
+            )
+            .expect("cold prefix fits");
+        cold_prefix.value(Value::per_byte(50.0e-9 * row as f64, std::num::NonZeroU64::new(row).unwrap()));
+        *prefix_slot.lock().unwrap() = Some(cold_prefix);
+
+        // Value caches while healthy (plenty of room): must NOT publish `Some(Value::NONE)`.
+        domain.value_cache(None).unwrap();
+        let healthy = ledger.estimate();
+        assert!(
+            healthy.graph_slots_yield_to_bank(),
+            "{backend:?}: healthy whole-resident bank must defend against low-value GraphSlots instead of publishing Value::NONE"
+        );
+        assert!(
+            healthy.prefix_yields_to_bank(),
+            "{backend:?}: healthy whole-resident bank must defend against cold Prefix instead of publishing Value::NONE"
+        );
+
+        // Now drop budget sharply via external `others` rise so `held_now`
+        // exceeds `bank_hold_ceiling()` by `releasable_spare + 2.5 * row`
+        // (requiring `Spare`, `GraphSlots`, `Table`, AND `cold_prefix`, with
+        // `0.5 * row` headroom remaining after all reclaim) WITHOUT calling
+        // `value_cache()` again.
+        let held_now = healthy.held_now();
+        let drop_bytes = healthy
+            .releasable_spare()
+            .saturating_add(row * 2)
+            .saturating_add(row / 2);
+        let target_ceiling = held_now.saturating_sub(drop_bytes);
+        let mut others = healthy.bank_hold_ceiling().saturating_sub(target_ceiling);
+        read_with_others(start + Duration::from_millis(300), others);
+        let after_read = ledger.estimate();
+        let actual_over = after_read.held_now().saturating_sub(after_read.bank_hold_ceiling());
+        if actual_over < drop_bytes {
+            others = others.saturating_add(drop_bytes - actual_over);
+            read_with_others(start + Duration::from_millis(400), others);
+        }
+        let after_drop = ledger.estimate();
+        let dev_over = after_drop.held_now().saturating_sub(after_drop.bank_hold_ceiling());
+        assert!(
+            dev_over > healthy.releasable_spare().saturating_add(row * 2),
+            "{backend:?}: test precondition requires over-ceiling excess ({dev_over}) > spare + 2*row so GraphSlots, Table, and Prefix are all needed"
+        );
+
+        // `follow_cache_targets()` MUST reclaim `GraphSlots`, `Table`, and cold
+        // `Prefix` (and NOT shrink `Experts`!).
+        let followed = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert_eq!(
+            followed,
+            Followed::Holds,
+            "{backend:?}: whole-resident bank must NOT shrink when GraphSlots/Table/cold Prefix cover the budget drop (followed={followed:?})"
+        );
+        assert_eq!(
+            domain.idle_class.bytes(),
+            0,
+            "{backend:?}: GraphSlots must be reclaimed first before shrinking Experts"
+        );
+        assert!(
+            table_slot.lock().unwrap().is_none(),
+            "{backend:?}: Table on unified device store must be reclaimed before shrinking Experts"
+        );
+        assert!(
+            prefix_slot.lock().unwrap().is_none(),
+            "{backend:?}: cold Prefix must be reclaimed before shrinking Experts"
+        );
+        assert_eq!(
+            crate::domain::ElasticBank::slots(crate::domain::fixtures::fake_bank(&domain)),
+            4,
+            "{backend:?}: live whole-resident ExpertBank must retain all 4/4 slots"
+        );
+        drop((table_slot, prefix_slot, table_reclaimer, prefix_reclaimer));
+    }
+}
+
+/// Regression for Track 2 (Root Cause 3):
+/// On a realistic 128K-context `RunStage::Resident` bank, an unhit Turn-1
+/// prefix (`chance = 0.5`) must NOT outvalue live SSD-backed `Experts` or cause
+/// `plan_relief()` / `reclaim_over_bank_ceiling()` to evict `Experts` to SSD.
+#[test]
+fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
+    use crate::domain::fixtures::{banked_of, fixture_with_state_block_granules, limits, misses_at, price_growth, tiny_definition};
+    use crate::memory::ledger::{CacheKind, Frees, Relief, ReliefBoundary};
+
+    for backend in bank_backends() {
+        let mut def = tiny_definition();
+        def.decoder.context_limit = 131_072; // 128K context
+        let base = fixture_with_state_block_granules(
+            def,
+            limits(512, 1, false),
+            crate::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let (mut domain, mut bindings) = banked_of(base, backend, 4, 4);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        // Realistic Turn 1: 1 prompt group, 100 decode steps.
+        domain.served.borrow_mut().prompt_groups = 1;
+        domain.served.borrow_mut().decode_steps = 100;
+
+        // Retain an unhit Turn-1 prefix (`chance = 0.5`, 4096 tokens).
+        let prefix_bytes = domain.retained_entry_bytes();
+        assert!(prefix_bytes > 0);
+        ledger.change(|_| domain.state_slabs.settle(&ledger, (prefix_bytes, prefix_bytes, 0, 0), (0, 0, 0, 0)));
+        let unhit_turn1 = super::PrefixValuation {
+            entry_expected_tokens: 4096.0 * 0.5,
+            min_history_chance: 0.5,
+            total_history_tokens: 4096,
+            min_history_path_tokens: 4096,
+        };
+        domain.value_cache(Some(unhit_turn1)).unwrap();
+
+        let est = ledger.estimate();
+        assert_eq!(
+            est.cache_of(CacheKind::Prefix),
+            prefix_bytes,
+            "{backend:?}: test precondition requires retained Turn-1 Prefix cache in ledger"
+        );
+        assert!(
+            est.prefix_yields_to_bank(),
+            "{backend:?}: unhit Turn-1 prefix (chance=0.5) must yield to live 128K RunStage::Resident ExpertBank (bank_val={:?})",
+            est.bank_value()
+        );
+
+        // Pit `CacheKind::Prefix` directly against `CacheKind::Bank` in
+        // `plan_relief`: requesting half a prefix entry MUST evict the unhit
+        // Turn-1 Prefix BEFORE touching live Resident `Bank`!
+        let bank_before = est.cache_of(CacheKind::Bank);
+        let need = (prefix_bytes / 2).max(1).min(row / 2);
+        let plan = ledger
+            .plan_relief(
+                need,
+                Relief::CacheExcluding(&[
+                    CacheKind::Spare,
+                    CacheKind::GraphSlots,
+                    CacheKind::Table,
+                    CacheKind::Drafter,
+                    CacheKind::Vision,
+                ]),
+                Frees::Room,
+            )
+            .expect("Prefix + Bank covers relief");
+        let owed = ledger.change(|keeping| ledger.execute(&keeping.claims(), plan, ReliefBoundary::InFlight));
+        assert_eq!(owed.yielded, need, "{backend:?}: relief plan must yield the full requested bytes");
+
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Bank),
+            bank_before,
+            "{backend:?}: live RunStage::Resident ExpertBank must stay untouched while unhit Turn-1 Prefix yields to relief"
+        );
+        assert!(
+            domain.prefix_owed() >= need && ledger.estimate().cache_of(CacheKind::Prefix) == prefix_bytes - need,
+            "{backend:?}: unhit Turn-1 Prefix must yield before live ExpertBank (owed={}, remaining={})",
+            domain.prefix_owed(),
+            ledger.estimate().cache_of(CacheKind::Prefix),
+        );
+    }
+}

@@ -712,7 +712,7 @@ impl State {
         )
     }
 
-    fn bank_value_for(&self, other: CacheKind) -> Option<Value> {
+    pub(super) fn bank_value_for(&self, other: CacheKind) -> Option<Value> {
         // Prefer the victim-specific marginal value of the bank's growth into
         // `other`'s actual releasable bytes over the average value of its
         // already-held hot slots.

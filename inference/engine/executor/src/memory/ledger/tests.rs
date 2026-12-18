@@ -7126,3 +7126,47 @@ fn macos_iogpu_deferred_release_prevents_self_shrink_death_spiral_and_echo_shrin
         live.available()
     );
 }
+
+/// Regression for Track 2: opening a multi-place prefill `GroupClass` via
+/// `claim_units` (`admit_units`) must reclaim cold/yielding `CacheKind::Prefix`
+/// BEFORE shrinking live `CacheKind::Bank`, while sparing hot `Prefix` that
+/// genuinely outvalues `Bank` (and leaving `CommittedKind::Scratch` untouched).
+#[test]
+fn admit_units_group_class_reclaims_cold_prefix_before_bank_and_spares_hot_prefix() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 64 * GB, 64 * GB, None);
+    let _weights = commit(&ledger, 40 * GB);
+    let bank = ledger.cached(CacheKind::Bank, 18 * GB).expect("bank fits");
+    let cold_prefix = ledger.cached(CacheKind::Prefix, 4 * GB).expect("cold prefix fits");
+    let hot_prefix = ledger.cached(CacheKind::Prefix, 2 * GB).expect("hot prefix fits");
+    read(&ledger, &mut clock, 64 * GB, 0, None);
+
+    // Bank valued at 500 ns/B, cold Prefix at 50 ns/B (yields to Bank),
+    // hot Prefix at 2000 ns/B (outvalues Bank).
+    bank.value(Value::per_byte(500.0e-9 * (18 * GB) as f64, NonZeroU64::new(18 * GB).unwrap()));
+    cold_prefix.value(Value::per_byte(50.0e-9 * (4 * GB) as f64, NonZeroU64::new(4 * GB).unwrap()));
+    hot_prefix.value(Value::per_byte(2000.0e-9 * (2 * GB) as f64, NonZeroU64::new(2 * GB).unwrap()));
+
+    // 1. Opening a 3 GB prefill `GroupClass` reclaims cold Prefix first and
+    //    leaves live `Bank` and `hot_prefix` 100% untouched.
+    let unit = NonZeroU64::new(GB).unwrap();
+    let (group_class, units) = ledger.change(|keeping| {
+        ledger.claim_units(&keeping.claims(), CommittedKind::GroupClass, unit, 3)
+    });
+    assert_eq!(units, 3, "GroupClass gets all 3 GB from cold Prefix");
+    assert_eq!(cold_prefix.bytes(), GB, "cold Prefix yielded 3 GB");
+    assert_eq!(bank.bytes(), 18 * GB, "live Bank must remain 100% untouched");
+    assert_eq!(hot_prefix.bytes(), 2 * GB, "hot Prefix must remain untouched");
+    drop(group_class);
+
+    // 2. A huge GroupClass request exhausting cold Prefix + Bank must STILL
+    //    never evict `hot_prefix` (which outvalues Bank).
+    let (big_group, big_units) = ledger.change(|keeping| {
+        ledger.claim_units(&keeping.claims(), CommittedKind::GroupClass, unit, 24)
+    });
+    assert_eq!(big_units, 22, "free (3 GB) + remaining cold Prefix (1 GB) + Bank (18 GB) = 22 GB, sparing hot Prefix (2 GB)");
+    assert_eq!(cold_prefix.bytes(), 0, "cold Prefix fully reclaimed");
+    assert_eq!(hot_prefix.bytes(), 2 * GB, "hot Prefix outvaluing Bank must NOT be evicted by optional GroupClass");
+    drop(big_group);
+}

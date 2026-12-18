@@ -418,6 +418,7 @@ enum ReclaimStep<T> {
         id: EntryId,
         reclaimer: Arc<dyn CacheReclaimer>,
         need: u64,
+        boundary: ReliefBoundary,
     },
 }
 
@@ -471,16 +472,23 @@ impl State {
         need_own_pool_flush: bool,
         exhausted: &BTreeSet<EntryId>,
         boundary: ReliefBoundary,
+        prefix_bank_gated: bool,
     ) -> Vec<Candidate> {
+        let bank_prefix_floor = prefix_bank_gated
+            .then(|| self.bank_value_for(CacheKind::Prefix))
+            .flatten();
         let mut candidates: Vec<Candidate> = self
             .held
             .iter()
             .filter_map(|(id, entry)| {
                 let (kind, bytes, releasing) = match entry.holding {
                     Holding::Cache(ck) if of(ck) && entry.bytes > 0 => {
-                        if boundary == ReliefBoundary::BankIdle
+                        if (boundary == ReliefBoundary::BankIdle
                             && matches!(ck, CacheKind::Prefix | CacheKind::GraphSlots)
-                            && !self.entry_yields_to_bank(ck, entry.value)
+                            && !self.entry_yields_to_bank(ck, entry.value))
+                            || (prefix_bank_gated
+                                && ck == CacheKind::Prefix
+                                && !self.entry_yields_to_bank(CacheKind::Prefix, entry.value))
                         {
                             return None;
                         }
@@ -515,7 +523,15 @@ impl State {
                     }
                     None => return None,
                 };
-                Some(Candidate { value: entry.value, kind, id: *id, bytes, releasing, reclaim })
+                // When bank-gating `CacheKind::Prefix` (e.g. `GroupClass` unit
+                // admission), honor the bank's eviction-defense valuation on
+                // `CacheKind::Bank` so yielding `Prefix` entries always sort
+                // ahead of live `Bank` slots.
+                let value = match (kind, bank_prefix_floor) {
+                    (CacheKind::Bank, Some(floor)) => entry.value.max(floor),
+                    _ => entry.value,
+                };
+                Some(Candidate { value, kind, id: *id, bytes, releasing, reclaim })
             })
             .collect();
         candidates.sort_by_key(|c| (c.value, c.kind, c.id));
@@ -532,20 +548,31 @@ impl State {
         to: Holding,
         rank: u32,
         boundary: ReliefBoundary,
+        prefix_bank_gated: bool,
     ) -> u64 {
         let to_key = to.pooled().then(|| to.pool_class_for_rank(rank).map(|c| PoolKey::of(c, rank))).flatten();
+        let bank_prefix_floor = prefix_bank_gated
+            .then(|| self.bank_value_for(CacheKind::Prefix))
+            .flatten();
         let mut order: Vec<(Value, CacheKind, EntryId)> = self
             .held
             .iter()
             .filter_map(|(id, entry)| match (entry.holding, self.reclaim.get(id)) {
                 (Holding::Cache(kind), Some(Reclaim::Unbacked)) if of(kind) && entry.bytes > 0 => {
-                    if boundary == ReliefBoundary::BankIdle
+                    if (boundary == ReliefBoundary::BankIdle
                         && matches!(kind, CacheKind::Prefix | CacheKind::GraphSlots)
-                        && !self.entry_yields_to_bank(kind, entry.value)
+                        && !self.entry_yields_to_bank(kind, entry.value))
+                        || (prefix_bank_gated
+                            && kind == CacheKind::Prefix
+                            && !self.entry_yields_to_bank(CacheKind::Prefix, entry.value))
                     {
                         return None;
                     }
-                    Some((entry.value, kind, *id))
+                    let value = match (kind, bank_prefix_floor) {
+                        (CacheKind::Bank, Some(floor)) => entry.value.max(floor),
+                        _ => entry.value,
+                    };
+                    Some((value, kind, *id))
                 }
                 _ => None,
             })
@@ -736,6 +763,7 @@ impl State {
             need_alloc > 0 || reserve_alloc_need > 0,
             exhausted,
             boundary,
+            false,
         );
         let reclaimable_room: u64 = candidates.iter().map(|c| c.bytes).sum();
         let reclaimable_shed: u64 = candidates.iter().map(|c| c.releasing).sum::<u64>().min(estimate.shed());
@@ -763,7 +791,7 @@ impl State {
             CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
             CandidateReclaim::Unbacked => None,
         }) {
-            return ReclaimStep::Reclaim { id, reclaimer, need: need_backed };
+            return ReclaimStep::Reclaim { id, reclaimer, need: need_backed, boundary };
         }
 
         if need_reclaim == 0 {
@@ -778,7 +806,7 @@ impl State {
             self.waiting = true;
             return ReclaimStep::Done(Err(Over { bytes: need_alloc }.of(store, policy.bytes)));
         }
-        let owed = self.give_unbacked(need_room, &policy.of, holding, rank, boundary);
+        let owed = self.give_unbacked(need_room, &policy.of, holding, rank, boundary, false);
         let short = if policy.allow_guarantee { owed.saturating_sub(free - beside) } else { owed };
         if short > 0 {
             self.waiting = true;
@@ -829,15 +857,15 @@ impl Ledger {
             };
             match next {
                 ReclaimStep::Done(done) => return done,
-                ReclaimStep::Reclaim { id, reclaimer, need } => {
-                    if boundary == ReliefBoundary::InFlight
+                ReclaimStep::Reclaim { id, reclaimer, need, boundary: reclaim_boundary } => {
+                    if reclaim_boundary == ReliefBoundary::InFlight
                         || last_need.get(&id).is_some_and(|&prev| need >= prev)
                     {
                         exhausted.insert(id);
                         continue;
                     }
                     last_need.insert(id, need);
-                    match reclaimer.reclaim(need, boundary) {
+                    match reclaimer.reclaim(need, reclaim_boundary) {
                         Ok(ReclaimOutcome::Reclaimed(0) | ReclaimOutcome::AtFloor | ReclaimOutcome::Pending) => {
                             exhausted.insert(id);
                         }
@@ -900,7 +928,7 @@ impl Ledger {
                 return match state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary) {
                     ReclaimStep::Done(Ok(id)) => ReclaimStep::Done(Ok(Some(id))),
                     ReclaimStep::Done(Err(short)) => ReclaimStep::Done(Err(short)),
-                    ReclaimStep::Reclaim { id, reclaimer, need } => ReclaimStep::Reclaim { id, reclaimer, need },
+                    ReclaimStep::Reclaim { id, reclaimer, need, boundary } => ReclaimStep::Reclaim { id, reclaimer, need, boundary },
                 };
             }
             let read = state.reading(&self.store.identity, None);
@@ -923,12 +951,12 @@ impl Ledger {
             if need_backed == 0 {
                 return ReclaimStep::Done(Ok(None));
             }
-            let candidates = state.reclaim_candidates(Some(key), &|_| true, true, exhausted, boundary);
+            let candidates = state.reclaim_candidates(Some(key), &|_| true, true, exhausted, boundary, false);
             if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
                 CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
                 CandidateReclaim::Unbacked => None,
             }) {
-                return ReclaimStep::Reclaim { id, reclaimer, need: need_backed };
+                return ReclaimStep::Reclaim { id, reclaimer, need: need_backed, boundary };
             }
             if need_alloc == 0 {
                 return ReclaimStep::Done(Ok(None));
@@ -960,12 +988,12 @@ impl Ledger {
             if reclaimed >= need {
                 return ReclaimStep::Done(reclaimed);
             }
-            let candidates = state.reclaim_candidates(None, &of, false, exhausted, boundary);
+            let candidates = state.reclaim_candidates(None, &of, false, exhausted, boundary, false);
             if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
                 CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
                 CandidateReclaim::Unbacked => None,
             }) {
-                return ReclaimStep::Reclaim { id, reclaimer, need: need - reclaimed };
+                return ReclaimStep::Reclaim { id, reclaimer, need: need - reclaimed, boundary };
             }
             ReclaimStep::Done(reclaimed)
         })
@@ -976,10 +1004,10 @@ impl Ledger {
     /// ledger mutex via [`Self::reclaim_until`] before inserting the claim.
     pub(super) fn admit_units(&self, kind: CommittedKind, unit: NonZeroU64, most: u64) -> (EntryId, u64) {
         assert!(!matches!(kind, CommittedKind::Request(_)), "a request's state is reserved by its own path, never in units");
-        let allow_vision = kind == CommittedKind::GroupClass;
+        let is_group_class = kind == CommittedKind::GroupClass;
         let yielding = move |ck: CacheKind| {
             matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table | CacheKind::Bank)
-                || (allow_vision && ck == CacheKind::Vision)
+                || (is_group_class && matches!(ck, CacheKind::Prefix | CacheKind::Vision))
         };
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
             let read = state.reading(&self.store.identity, None);
@@ -989,7 +1017,7 @@ impl Ledger {
                 .free_for(read, holding, most, self.rank)
                 .saturating_add(reclaimed)
                 .min(state.free(read, most, self.rank));
-            let candidates = state.reclaim_candidates(None, &yielding, false, exhausted, boundary);
+            let candidates = state.reclaim_candidates(None, &yielding, false, exhausted, boundary, is_group_class);
             let reclaimable_room: u64 = candidates.iter().map(|c| c.bytes).sum();
             let reclaimable_shed: u64 = candidates.iter().map(|c| c.releasing).sum::<u64>().min(estimate.shed());
             let held_overhang = estimate.held_now().saturating_sub(estimate.budget());
@@ -1030,11 +1058,22 @@ impl Ledger {
             if need_backed == 0 {
                 return ReclaimStep::Done((state.insert_for_rank(holding, bytes, self.rank), units));
             }
-            if let Some((id, reclaimer)) = candidates.into_iter().find_map(|c| match c.reclaim {
-                CandidateReclaim::Backed(reclaimer) => Some((c.id, reclaimer)),
+            if let Some((id, reclaimer, reclaim_boundary)) = candidates.into_iter().find_map(|c| match c.reclaim {
+                CandidateReclaim::Backed(reclaimer) => {
+                    // For `GroupClass`, invoke `Prefix` reclaimers with
+                    // `ReliefBoundary::BankIdle` so `make_prefix_reclaimer`
+                    // re-values after each eviction and stops once remaining
+                    // retained prefixes outvalue `CacheKind::Bank`.
+                    let b = if is_group_class && c.kind == CacheKind::Prefix {
+                        ReliefBoundary::BankIdle
+                    } else {
+                        boundary
+                    };
+                    Some((c.id, reclaimer, b))
+                }
                 CandidateReclaim::Unbacked => None,
             }) {
-                return ReclaimStep::Reclaim { id, reclaimer, need: need_backed };
+                return ReclaimStep::Reclaim { id, reclaimer, need: need_backed, boundary: reclaim_boundary };
             }
             if need_hard == 0 {
                 return ReclaimStep::Done((state.insert_for_rank(holding, bytes, self.rank), units));
@@ -1043,7 +1082,7 @@ impl Ledger {
             // unbacked room and physical `allocatable` actually cover.
             let physical_units = most.min(free.saturating_add(unbacked_room).min(estimate.allocatable()) / unit.get());
             let physical_bytes = physical_units * unit.get();
-            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding, self.rank, boundary);
+            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding, self.rank, boundary, is_group_class);
             assert_eq!(owed, 0, "free and unbacked cache cover the units counted from them");
             ReclaimStep::Done((state.insert_for_rank(holding, physical_bytes, self.rank), physical_units))
         })
@@ -1100,8 +1139,8 @@ impl Ledger {
                     allow_guarantee: true,
                 };
                 match state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary) {
-                    ReclaimStep::Reclaim { id, reclaimer, need } => {
-                        return ReclaimStep::Reclaim { id, reclaimer, need };
+                    ReclaimStep::Reclaim { id, reclaimer, need, boundary } => {
+                        return ReclaimStep::Reclaim { id, reclaimer, need, boundary };
                     }
                     ReclaimStep::Done(Err(short)) => {
                         let estimate = state
