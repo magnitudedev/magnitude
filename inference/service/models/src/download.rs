@@ -36,6 +36,10 @@ use crate::validation::ValidatedDownloadPackage;
 const MAX_ATTEMPTS: usize = 5;
 const INTEGRITY_CHECKPOINT_INTERVAL: u64 = 256 * 1024 * 1024;
 const MAX_INTEGRITY_RECORD_BYTES: u64 = 4 * 1024;
+/// Buffer size for coalescing streamed HTTP chunks before writing to the partial file:
+/// matches XNU's 1 MiB `MAX_UPL_SIZE` cluster size so `F_NOCACHE` writes land cleanly
+/// without per-chunk partial-cluster overhead.
+const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// Longest a source request may go without delivering bytes before the attempt is abandoned as a
 /// retryable network interruption.
 const SOURCE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1511,6 +1515,7 @@ async fn download_component_once(
     file.seek(std::io::SeekFrom::Start(offset))
         .await
         .map_err(download_io)?;
+    let mut file = tokio::io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
     loop {
         let chunk = match control
             .source_wait(stream.next())
@@ -1807,10 +1812,12 @@ async fn streamed_copy(
     writes: &DownloadWrites,
 ) -> Result<DownloadIntegrity, DownloadError> {
     use tokio::io::AsyncReadExt as _;
-    let mut input = tokio::fs::File::open(source).await.map_err(download_io)?;
+    let mut input = open_uncached_read(source).await?;
     let mut output = tokio::fs::File::from_std(open_partial(destination)?);
     let mut integrity = DownloadIntegrity::empty(component);
     let mut buffer = vec![0_u8; 8 * 1024 * 1024];
+    let mut input_offset = 0_u64;
+    let mut output_dropped = 0_u64;
     loop {
         if control.is_cancelled() {
             return Err(cancelled_error());
@@ -1819,6 +1826,9 @@ async fn streamed_copy(
         if read == 0 {
             break;
         }
+        let next_input_offset = input_offset.saturating_add(read as u64);
+        release_cached_range(&input, input_offset, Some(next_input_offset)).await;
+        input_offset = next_input_offset;
         writes.admit()?;
         output
             .write_all(&buffer[..read])
@@ -1834,10 +1844,20 @@ async fn streamed_copy(
                 resumable: false,
             });
         }
+        if seismic_io::STREAM_CACHE_NEEDS_RELEASE
+            && integrity.bytes.saturating_sub(output_dropped) >= INTEGRITY_CHECKPOINT_INTERVAL
+        {
+            output.flush().await.map_err(download_io)?;
+            output.sync_data().await.map_err(download_io)?;
+            release_cached_range(&output, output_dropped, Some(integrity.bytes)).await;
+            output_dropped = integrity.bytes;
+        }
         progress(integrity.bytes, DownloadStage::Verifying);
     }
+    release_cached_range(&input, 0, None).await;
     output.flush().await.map_err(download_io)?;
     output.sync_data().await.map_err(download_io)?;
+    release_cached_range(&output, 0, None).await;
     integrity.verify(component)?;
     Ok(integrity)
 }
@@ -1850,7 +1870,7 @@ async fn verified_integrity(
     control: &TransferControl,
 ) -> Result<DownloadIntegrity, DownloadError> {
     use tokio::io::AsyncReadExt as _;
-    let mut file = tokio::fs::File::open(path).await.map_err(download_io)?;
+    let mut file = open_uncached_read(path).await?;
     let mut integrity = DownloadIntegrity::empty(component);
     let mut buffer = vec![0_u8; 8 * 1024 * 1024];
     loop {
@@ -1861,9 +1881,12 @@ async fn verified_integrity(
         if read == 0 {
             break;
         }
+        let prev_bytes = integrity.bytes;
         integrity.update(&buffer[..read])?;
+        release_cached_range(&file, prev_bytes, Some(integrity.bytes)).await;
         progress(integrity.bytes, DownloadStage::Verifying);
     }
+    release_cached_range(&file, 0, None).await;
     integrity.verify(component)?;
     Ok(integrity)
 }
@@ -1982,7 +2005,7 @@ async fn persist_integrity_checkpoint_best_effort(
     paths: &DownloadComponentPaths,
     component: &ModelComponent,
     integrity: &mut DownloadIntegrity,
-    file: Option<&mut tokio::fs::File>,
+    file: Option<&mut tokio::io::BufWriter<tokio::fs::File>>,
     original_error: &DownloadError,
 ) {
     if matches!(original_error.kind, DownloadErrorKind::Cancelled) {
@@ -2004,24 +2027,24 @@ async fn persist_integrity_checkpoint(
     paths: &DownloadComponentPaths,
     component: &ModelComponent,
     integrity: &mut DownloadIntegrity,
-    file: Option<&mut tokio::fs::File>,
+    file: Option<&mut tokio::io::BufWriter<tokio::fs::File>>,
 ) -> Result<(), DownloadError> {
     if integrity.bytes == integrity.checkpointed_bytes {
         return Ok(());
     }
     if let Some(file) = file {
         file.flush().await.map_err(download_io)?;
-        file.sync_data().await.map_err(download_io)?;
+        file.get_mut().sync_data().await.map_err(download_io)?;
+        release_cached_range(file.get_ref(), 0, Some(integrity.bytes)).await;
     } else {
-        tokio::fs::OpenOptions::new()
+        let opened = tokio::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&paths.partial)
             .await
-            .map_err(download_io)?
-            .sync_data()
-            .await
             .map_err(download_io)?;
+        opened.sync_data().await.map_err(download_io)?;
+        release_cached_range(&opened, 0, Some(integrity.bytes)).await;
     }
     atomic_json(&paths.checkpoint, &integrity.record(component)).await?;
     integrity.mark_checkpointed();
@@ -2383,6 +2406,48 @@ async fn quarantine(path: &Path) -> Result<(), DownloadError> {
     crate::store_fs::quarantine(path).await.map_err(download_io)
 }
 
+/// Best-effort open-time OS file-cache bypass so multi-GiB model downloads,
+/// copies, and integrity checks never flood XNU's Unified Buffer Cache.
+fn configure_uncached_file(file: &File, path: &Path) {
+    if let Err(error) = seismic_io::bypass_file_cache(file) {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "failed to bypass OS file cache for model transfer; continuing cached"
+        );
+    }
+}
+
+/// Opens `path` for bulk sequential reads (integrity verification or local
+/// copy) with OS file-cache bypass enabled where supported.
+async fn open_uncached_read(path: &Path) -> Result<tokio::fs::File, DownloadError> {
+    let owned = path.to_owned();
+    let file = magnitude_service_utils::blocking::run(move || -> std::io::Result<File> {
+        let file = File::open(&owned)?;
+        configure_uncached_file(&file, &owned);
+        Ok(file)
+    })
+    .await
+    .map_err(download_io)?;
+    Ok(tokio::fs::File::from_std(file))
+}
+
+/// Best-effort post-I/O page-cache eviction on platforms that do not bypass
+/// the file cache at open time (Linux `POSIX_FADV_DONTNEED`).
+async fn release_cached_range(file: &tokio::fs::File, start: u64, end: Option<u64>) {
+    if !seismic_io::STREAM_CACHE_NEEDS_RELEASE {
+        return;
+    }
+    let Ok(cloned) = file.try_clone().await else {
+        return;
+    };
+    let std_file = cloned.into_std().await;
+    magnitude_service_utils::blocking::run(move || {
+        let _ = seismic_io::release_file_cache(&std_file, start, end);
+    })
+    .await;
+}
+
 fn open_partial(path: &Path) -> Result<File, DownloadError> {
     if path
         .symlink_metadata()
@@ -2395,13 +2460,15 @@ fn open_partial(path: &Path) -> Result<File, DownloadError> {
             resumable: false,
         });
     }
-    Privacy::Owner
+    let file = Privacy::Owner
         .options()
         .create(true)
         .read(true)
         .write(true)
         .open(path)
-        .map_err(download_io)
+        .map_err(download_io)?;
+    configure_uncached_file(&file, path);
+    Ok(file)
 }
 
 /// Whether a newer operation has taken over this inventory entry, so a settling operation must
@@ -5572,5 +5639,62 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn download_write_copy_and_verify_bypass_macos_ubc() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let payload = vec![0x3Cu8; 4 * 1024 * 1024];
+        let component = model_component(&payload);
+        let partial = directory.path().join("written.incomplete");
+        {
+            let file = tokio::fs::File::from_std(open_partial(&partial).expect("open partial"));
+            let mut writer = tokio::io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
+            for chunk in payload.chunks(32 * 1024) {
+                writer.write_all(chunk).await.expect("write chunk");
+            }
+            writer.flush().await.expect("flush partial");
+            writer.get_mut().sync_data().await.expect("sync partial");
+        }
+        let (cached_written, total_pages) =
+            seismic_io::cached_pages(&partial, 0, payload.len() as u64).expect("mincore partial");
+        assert!(total_pages > 0);
+        assert_eq!(
+            cached_written, 0,
+            "open_partial writes must bypass macOS UBC ({cached_written}/{total_pages} cached)"
+        );
+
+        let control = TransferControl::new(Duration::from_secs(5));
+        let verified = verified_integrity(&partial, &component, &mut |_, _| {}, &control)
+            .await
+            .expect("verify partial");
+        assert_eq!(verified.bytes, payload.len() as u64);
+        let (cached_verified, _) =
+            seismic_io::cached_pages(&partial, 0, payload.len() as u64).expect("mincore verified");
+        assert_eq!(
+            cached_verified, 0,
+            "verified_integrity reads must bypass macOS UBC ({cached_verified}/{total_pages} cached)"
+        );
+
+        let copied = directory.path().join("copied.incomplete");
+        let writes = DownloadWrites::unbounded();
+        let copy_integrity = streamed_copy(
+            &partial,
+            &copied,
+            &component,
+            &mut |_, _| {},
+            &control,
+            &writes,
+        )
+        .await
+        .expect("streamed copy");
+        assert_eq!(copy_integrity.bytes, payload.len() as u64);
+        let (cached_src, _) =
+            seismic_io::cached_pages(&partial, 0, payload.len() as u64).expect("mincore copy src");
+        let (cached_dst, _) =
+            seismic_io::cached_pages(&copied, 0, payload.len() as u64).expect("mincore copy dst");
+        assert_eq!(cached_src, 0, "streamed_copy input must bypass macOS UBC");
+        assert_eq!(cached_dst, 0, "streamed_copy output must bypass macOS UBC");
     }
 }

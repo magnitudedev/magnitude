@@ -1,7 +1,8 @@
 use super::super::{Counted, PressureLevel, WiredLimit};
 use super::memory::{
-    compressed_saving, compressed_stored, file_floor, paired, pressure_level, swap_free,
-    wired_limit, Served, Snapshot, STATISTICS_WINDOW,
+    compressed_saving, compressed_stored, file_floor, max_file_floor_pages, paired, pressure_level,
+    swap_free, wired_limit, FileFloorInputs, Served, Snapshot, FILE_FLOOR_DECAY_SPAN,
+    FILE_FLOOR_HOLD, MAX_FILE_FLOOR_BYTES, STATISTICS_WINDOW,
 };
 use super::*;
 use seismic_topology::{flat_nodes, CacheSize, HostNode, PciLocation};
@@ -107,7 +108,15 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
         ..unsafe { std::mem::zeroed() }
     };
     let start = Instant::now();
-    let first = paired(None, statistics(10), start, 3, 0, 0, None, None);
+    let inputs_at = |at| FileFloorInputs {
+        at,
+        free_target: 0,
+        background_target: 0,
+        max_floor: max_file_floor_pages(64 * GB, 16 << 10),
+        pressure: None,
+        freed_external: None,
+    };
+    let first = paired(None, statistics(10), 3, inputs_at(start), None);
     assert_eq!(
         (first.counted, first.own),
         (
@@ -124,11 +133,8 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
             began: start,
         }),
         statistics(10),
-        start + Duration::from_millis(40),
         5,
-        0,
-        0,
-        None,
+        inputs_at(start + Duration::from_millis(40)),
         None,
     );
     assert_eq!(
@@ -148,11 +154,8 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
             began,
         }),
         statistics(12),
-        start + Duration::from_millis(70),
         6,
-        0,
-        0,
-        None,
+        inputs_at(start + Duration::from_millis(70)),
         None,
     );
     assert_eq!(
@@ -171,11 +174,8 @@ fn a_snapshot_pairs_with_the_paging_read_when_it_was_first_served() {
             began,
         }),
         statistics(13),
-        start + Duration::from_secs(5),
         7,
-        0,
-        0,
-        None,
+        inputs_at(start + Duration::from_secs(5)),
         None,
     );
     assert_eq!(
@@ -200,33 +200,54 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
         external_page_count: external,
         ..unsafe { std::mem::zeroed() }
     };
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let target = 4000;
+    let bg = 50_000;
+    let max_floor = max_file_floor_pages(64 * GB, 16 << 10);
     let snapshot = |statistics, file_floor| Snapshot {
         statistics,
         counted: Counted {
-            at: Instant::now(),
+            at: t0,
             lag: STATISTICS_WINDOW,
         },
         own: 0,
         file_floor,
+        file_floor_calm_since: None,
+        freed_external: None,
         iogpu_in_use: None,
     };
-    let target = 4000;
-    let bg = 50_000;
-    assert_eq!(file_floor(None, &statistics(0, 100_000, 120_000), target, bg, None), 0);
+    let floor_of =
+        |before: Option<&Snapshot>, stats: &libc::vm_statistics64, pressure: Option<PressureLevel>| {
+        file_floor(
+            before,
+            stats,
+            FileFloorInputs {
+                at: t1,
+                free_target: target,
+                background_target: bg,
+                max_floor,
+                pressure,
+                freed_external: None,
+            },
+        )
+        .0
+    };
+    assert_eq!(floor_of(None, &statistics(0, 100_000, 120_000), None), 0);
     let rest = snapshot(statistics(10, 100_000, 120_000), 0);
     assert_eq!(
-        file_floor(Some(&rest), &statistics(5_000, 100_000, 120_000), target, bg, None),
+        floor_of(Some(&rest), &statistics(5_000, 100_000, 120_000), None),
         0
     );
     let pressed = statistics(30_000, 4_500, 95_000);
-    assert_eq!(file_floor(Some(&rest), &pressed, target, bg, None), 95_000);
+    assert_eq!(floor_of(Some(&rest), &pressed, None), 95_000);
     assert_eq!(
-        file_floor(Some(&rest), &pressed, target, bg, Some(PressureLevel::Warn)),
+        floor_of(Some(&rest), &pressed, Some(PressureLevel::Warn)),
         95_000,
         "under Warn pressure, genuine compression exceeding eviction latches the floor"
     );
     assert_eq!(
-        file_floor(Some(&rest), &pressed, target, bg, Some(PressureLevel::Normal)),
+        floor_of(Some(&rest), &pressed, Some(PressureLevel::Normal)),
         0,
         "at PressureLevel::Normal, opportunistic background compression must not latch clean file cache"
     );
@@ -252,7 +273,11 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
         ..unsafe { std::mem::zeroed() }
     };
     assert_eq!(
-        file_floor(Some(&active_comp_before), &active_comp_after, target, bg, Some(PressureLevel::Normal)),
+        floor_of(
+            Some(&active_comp_before),
+            &active_comp_after,
+            Some(PressureLevel::Normal),
+        ),
         199_500,
         "heavy Normal-pressure compression past file floor with occupied compressor latches floor"
     );
@@ -266,7 +291,11 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
         ..unsafe { std::mem::zeroed() }
     };
     assert_eq!(
-        file_floor(Some(&active_comp_before), &warn_steady, target, bg, Some(PressureLevel::Warn)),
+        floor_of(
+            Some(&active_comp_before),
+            &warn_steady,
+            Some(PressureLevel::Warn),
+        ),
         200_000,
         "standing Warn with low free and occupied compressor latches floor"
     );
@@ -276,27 +305,28 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
     let pre_load = snapshot(statistics(100, 15_000, 611_000), 0);
     let during_load = statistics(12_000, 1_000, 500_000);
     assert_eq!(
-        file_floor(Some(&pre_load), &during_load, target, bg, Some(PressureLevel::Warn)),
+        floor_of(Some(&pre_load), &during_load, Some(PressureLevel::Warn)),
         0,
         "active file-cache eviction exceeding compressions must not latch file_floor"
     );
     let kept = snapshot(pressed, 95_000);
-    // Without new compressions: floor stays standing (even when free recovers
-    // above 4x target after our own shrink), clamped to current external pages.
+    // Without new compressions: floor stays standing across a single calm tick
+    // (even when free recovers above 4x target after our own shrink), clamped
+    // to current external pages.
     assert_eq!(
-        file_floor(Some(&kept), &statistics(30_000, 7_000, 140_000), target, bg, None),
+        floor_of(Some(&kept), &statistics(30_000, 7_000, 140_000), None),
         95_000
     );
     assert_eq!(
-        file_floor(Some(&kept), &statistics(30_000, 7_000, 80_000), target, bg, None),
+        floor_of(Some(&kept), &statistics(30_000, 7_000, 80_000), None),
         80_000
     );
     assert_eq!(
-        file_floor(Some(&kept), &statistics(30_000, 60_000, 140_000), target, bg, None),
+        floor_of(Some(&kept), &statistics(30_000, 60_000, 140_000), None),
         95_000
     );
     assert_eq!(
-        file_floor(Some(&kept), &statistics(60_000, 4_200, 88_000), target, bg, None),
+        floor_of(Some(&kept), &statistics(60_000, 4_200, 88_000), None),
         88_000
     );
     // Bulk file-cache writes (e.g. downloading a GGUF) growing `external`
@@ -306,14 +336,14 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
     let pre_download = snapshot(statistics(100, 80_000, 90_000), 0);
     let during_download = statistics(12_000, 2_000, 640_679);
     assert_eq!(
-        file_floor(Some(&pre_download), &during_download, target, bg, None),
+        floor_of(Some(&pre_download), &during_download, None),
         0,
         "growing file cache during download must not latch file_floor"
     );
     let post_download = snapshot(during_download, 0);
     let stray_bg_compression = statistics(12_000 + target, 2_000, 640_679);
     assert_eq!(
-        file_floor(Some(&post_download), &stray_bg_compression, target, bg, None),
+        floor_of(Some(&post_download), &stray_bg_compression, None),
         0,
         "background compressions within free_target must not latch file_floor"
     );
@@ -321,9 +351,409 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
     let mut with_spec = statistics(60_000, 4_200, 120_000);
     with_spec.speculative_count = 40_000;
     assert_eq!(
-        file_floor(Some(&kept), &with_spec, target, bg, None),
+        floor_of(Some(&kept), &with_spec, None),
         80_000,
         "speculative file pages are excluded from file_floor"
+    );
+}
+
+/// Reproduces the M3 Pro 36 GiB steady background download regression:
+/// 1. Steady 20–60 MB/s file-cache growth around 7 GiB during a compression
+///    burst or `Warn` tick must not latch `file_floor`.
+/// 2. Steady-state replacement where new pages match evicted pages 1:1 (net
+///    `non_spec` flat at 7 GiB while `vm.pageout_freed_external` climbs) must
+///    be recognized as active eviction and must not latch `file_floor`.
+/// 3. A transient `Warn` with an unoccupied compressor (`<= free_target`) and
+///    no active compression must not latch `file_floor`.
+/// 4. Even an idle worst-case compression burst while 7.5 GiB of clean data
+///    cache sits in UBC is strictly capped by `max_file_floor_pages` (4 GiB on
+///    36 GiB, never latching 7.5 GiB into `others`).
+#[test]
+fn steady_background_download_does_not_latch_multi_gb_file_floor() {
+    let page = 16u64 << 10;
+    let total = 36 * GB;
+    let target = 4_000;
+    let bg = 50_000;
+    let max_floor = max_file_floor_pages(total, page);
+    assert_eq!(max_floor, MAX_FILE_FLOOR_BYTES / page);
+
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+    let seven_gib = (7 * GB) / page; // 458_752 pages
+
+    // 1. Steady 32 MB/s (+2_000 pages/s) growth around 7 GiB during a Warn tick
+    //    and compression burst must NOT pass `file_not_growing`.
+    let before_grow = Snapshot {
+        statistics: libc::vm_statistics64 {
+            compressions: 50_000,
+            free_count: 10_000,
+            external_page_count: seven_gib as u32,
+            compressor_page_count: 120_000,
+            ..unsafe { std::mem::zeroed() }
+        },
+        counted: Counted {
+            at: t0,
+            lag: STATISTICS_WINDOW,
+        },
+        own: 0,
+        file_floor: 0,
+        file_floor_calm_since: None,
+        freed_external: Some(1_000_000),
+        iogpu_in_use: None,
+    };
+    let during_grow = libc::vm_statistics64 {
+        compressions: 70_000,
+        free_count: 8_000,
+        external_page_count: (seven_gib + 2_000) as u32,
+        compressor_page_count: 130_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let (floor_warn_grow, _) = file_floor(
+        Some(&before_grow),
+        &during_grow,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(1_000_000),
+        },
+    );
+    assert_eq!(
+        floor_warn_grow, 0,
+        "steady 32 MB/s download growth around 7 GiB must not latch file_floor under Warn"
+    );
+    let (floor_normal_grow, _) = file_floor(
+        Some(&before_grow),
+        &during_grow,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Normal),
+            freed_external: Some(1_000_000),
+        },
+    );
+    assert_eq!(
+        floor_normal_grow, 0,
+        "steady 32 MB/s download growth around 7 GiB must not latch file_floor under Normal"
+    );
+
+    // 2. Steady-state 40 MB/s (+2_560 pages/s written & evicted, so net
+    //    `non_spec` stays flat at 7 GiB while `vm.pageout_freed_external`
+    //    advances by 2_560): neither standing Warn nor Normal compression
+    //    below 2x eviction latches `file_floor`.
+    let steady_warn = libc::vm_statistics64 {
+        compressions: 50_000,
+        free_count: 10_000,
+        external_page_count: seven_gib as u32,
+        compressor_page_count: 120_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let (floor_steady_warn, _) = file_floor(
+        Some(&before_grow),
+        &steady_warn,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(1_002_560),
+        },
+    );
+    assert_eq!(
+        floor_steady_warn, 0,
+        "standing Warn while vm.pageout_freed_external evicts 40 MB/s must not latch file_floor"
+    );
+    let steady_normal_comp = libc::vm_statistics64 {
+        compressions: 54_500, // +4_500 > free_target (4_000), but < 2 * 2_560 = 5_120
+        free_count: 8_000,
+        external_page_count: seven_gib as u32,
+        compressor_page_count: 124_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let (floor_steady_normal, _) = file_floor(
+        Some(&before_grow),
+        &steady_normal_comp,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Normal),
+            freed_external: Some(1_002_560),
+        },
+    );
+    assert_eq!(
+        floor_steady_normal, 0,
+        "Normal compression slower than 2x kernel file eviction must not latch file_floor"
+    );
+
+    // 3. Single transient Warn with light compressor (`<= free_target`) and
+    //    zero new compressions must not latch 7 GiB of clean cache.
+    let light_comp_warn = libc::vm_statistics64 {
+        compressions: 50_000,
+        free_count: 10_000,
+        external_page_count: seven_gib as u32,
+        compressor_page_count: 500,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let (floor_light_warn, _) = file_floor(
+        Some(&before_grow),
+        &light_comp_warn,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(1_000_000),
+        },
+    );
+    assert_eq!(
+        floor_light_warn, 0,
+        "transient Warn with unoccupied compressor must not latch file_floor"
+    );
+
+    // 4. Even a worst-case idle compression burst with 7.5 GiB in UBC and zero
+    //    eviction is capped at `max_floor` (4 GiB), never erasing all 7.5 GiB.
+    let seven_half_gib = ((15 * GB) / 2) / page;
+    let before_idle = Snapshot {
+        statistics: libc::vm_statistics64 {
+            compressions: 50_000,
+            free_count: 8_000,
+            external_page_count: seven_half_gib as u32,
+            compressor_page_count: 120_000,
+            ..unsafe { std::mem::zeroed() }
+        },
+        ..before_grow
+    };
+    let heavy_burst = libc::vm_statistics64 {
+        compressions: 80_000,
+        free_count: 6_000,
+        external_page_count: seven_half_gib as u32,
+        compressor_page_count: 140_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let (floor_capped, _) = file_floor(
+        Some(&before_idle),
+        &heavy_burst,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(1_000_000),
+        },
+    );
+    assert_eq!(
+        floor_capped, max_floor,
+        "file_floor must be bounded by max_file_floor_pages instead of latching 7.5 GiB"
+    );
+}
+
+/// Sustained `Normal` pressure with zero compressions and zero swapouts holds
+/// `file_floor` across `FILE_FLOOR_HOLD` (protecting post-shrink stability)
+/// and then decays it linearly to zero over `FILE_FLOOR_DECAY_SPAN` (tick-rate
+/// invariant across 1 s ticks, idle gaps, and identical-snapshot `paired()`
+/// calls), while remaining solid when parked tight against an occupied
+/// compressor wall and draining immediately when `vm.pageout_freed_external`
+/// proves active clean-cache eviction.
+#[test]
+fn sustained_normal_pressure_decays_and_releases_latched_file_floor() {
+    let page = 16u64 << 10;
+    let target = 4_000;
+    let bg = 50_000;
+    let max_floor = max_file_floor_pages(36 * GB, page);
+    let t0 = Instant::now();
+
+    let latched_stats = libc::vm_statistics64 {
+        compressions: 100_000,
+        free_count: 8_000,
+        external_page_count: 200_000,
+        compressor_page_count: 120_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let latched = Snapshot {
+        statistics: latched_stats,
+        counted: Counted {
+            at: t0,
+            lag: STATISTICS_WINDOW,
+        },
+        own: 0,
+        file_floor: 200_000,
+        file_floor_calm_since: None,
+        freed_external: Some(500_000),
+        iogpu_in_use: None,
+    };
+
+    // 1. Calm Normal with comfortable free RAM (> background_target):
+    //    held across FILE_FLOOR_HOLD, halfway decayed at HOLD + DECAY_SPAN/2,
+    //    fully released at HOLD + DECAY_SPAN (1 s ticks).
+    let calm_stats = libc::vm_statistics64 {
+        compressions: 100_000,
+        free_count: 80_000,
+        external_page_count: 200_000,
+        compressor_page_count: 120_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut cur = latched;
+    let total_secs = (FILE_FLOOR_HOLD + FILE_FLOOR_DECAY_SPAN).as_secs();
+    for sec in 1..=total_secs {
+        let at = t0 + Duration::from_secs(sec);
+        let (next_floor, next_since) = file_floor(
+            Some(&cur),
+            &calm_stats,
+            FileFloorInputs {
+                at,
+                free_target: target,
+                background_target: bg,
+                max_floor,
+                pressure: Some(PressureLevel::Normal),
+                freed_external: Some(500_000),
+            },
+        );
+        if sec <= FILE_FLOOR_HOLD.as_secs() {
+            assert_eq!(
+                next_floor, 200_000,
+                "file_floor must stay solid during hold window (sec={sec})"
+            );
+        } else if sec == (FILE_FLOOR_HOLD + FILE_FLOOR_DECAY_SPAN / 2).as_secs() {
+            assert!(
+                (99_000..=101_000).contains(&next_floor),
+                "file_floor should be ~halfway decayed at midpoint, got {next_floor}"
+            );
+        } else if sec == total_secs {
+            assert_eq!(
+                next_floor, 0,
+                "file_floor must be completely released after HOLD + DECAY_SPAN"
+            );
+            assert_eq!(next_since, None);
+        }
+        cur = Snapshot {
+            statistics: calm_stats,
+            counted: Counted {
+                at,
+                lag: STATISTICS_WINDOW,
+            },
+            own: 0,
+            file_floor: next_floor,
+            file_floor_calm_since: next_since,
+            freed_external: Some(500_000),
+            iogpu_in_use: None,
+        };
+    }
+
+    // 2. Single-jump idle gap: tick-rate invariance releases to half at midpoint
+    //    and zero at HOLD + DECAY_SPAN without requiring intermediate ticks.
+    let (mid_jump, _) = file_floor(
+        Some(&latched),
+        &calm_stats,
+        FileFloorInputs {
+            at: t0 + FILE_FLOOR_HOLD + FILE_FLOOR_DECAY_SPAN / 2,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Normal),
+            freed_external: Some(500_000),
+        },
+    );
+    assert_eq!(mid_jump, 100_000);
+    let (full_jump, full_since) = file_floor(
+        Some(&latched),
+        &calm_stats,
+        FileFloorInputs {
+            at: t0 + FILE_FLOOR_HOLD + FILE_FLOOR_DECAY_SPAN,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Normal),
+            freed_external: Some(500_000),
+        },
+    );
+    assert_eq!(full_jump, 0);
+    assert_eq!(full_since, None);
+
+    // 3. Parked right against an occupied compressor wall (`free <= bg` AND
+    //    `compressor_page_count > target`, no kernel file evictions): must NOT
+    //    decay prematurely and cause periodic re-growth oscillation.
+    let parked_stats = libc::vm_statistics64 {
+        compressions: 100_000,
+        free_count: 20_000,
+        external_page_count: 200_000,
+        compressor_page_count: 120_000,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let (parked_floor, parked_since) = file_floor(
+        Some(&latched),
+        &parked_stats,
+        FileFloorInputs {
+            at: t0 + Duration::from_secs(120),
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Normal),
+            freed_external: Some(500_000),
+        },
+    );
+    assert_eq!(parked_floor, 200_000);
+    assert_eq!(parked_since, None);
+
+    // 4. Even when `free <= bg`, active kernel clean-cache eviction during
+    //    calm Normal (`Δvm.pageout_freed_external > 0`) drains `file_floor`
+    //    immediately by the evicted pages.
+    let (drained_floor, _) = file_floor(
+        Some(&latched),
+        &parked_stats,
+        FileFloorInputs {
+            at: t0 + Duration::from_secs(1),
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Normal),
+            freed_external: Some(550_000),
+        },
+    );
+    assert_eq!(drained_floor, 150_000);
+
+    // 5. Identical `vm_statistics64` served via `paired()` past STATISTICS_WINDOW
+    //    still advances calm decay on a completely idle Mac.
+    let idle_before = Snapshot {
+        statistics: calm_stats,
+        counted: Counted {
+            at: t0,
+            lag: STATISTICS_WINDOW,
+        },
+        own: 0,
+        file_floor: 200_000,
+        file_floor_calm_since: None,
+        freed_external: Some(500_000),
+        iogpu_in_use: None,
+    };
+    let idle_after = paired(
+        Some(Served {
+            snapshot: idle_before,
+            began: t0,
+        }),
+        calm_stats,
+        0,
+        FileFloorInputs {
+            at: t0 + FILE_FLOOR_HOLD + FILE_FLOOR_DECAY_SPAN,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Normal),
+            freed_external: Some(500_000),
+        },
+        None,
+    );
+    assert_eq!(
+        idle_after.file_floor, 0,
+        "identical idle vm_statistics64 past STATISTICS_WINDOW must still release stale file_floor"
     );
 }
 
