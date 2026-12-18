@@ -274,10 +274,11 @@ thread_local! {
     /// a test sets them to inject a step's table reads.
     pub static STORED_READS: std::cell::RefCell<Vec<crate::programs::StoredRead>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// The expert bank step the next target submission's output carries: a
-    /// test sets it to inject a step's expert reads.
-    pub static EXPERT_STEPS: std::cell::RefCell<Option<crate::experts::ExpertStep>> =
-        const { std::cell::RefCell::new(None) };
+    /// The expert bank steps successive target submissions' outputs carry: a
+    /// test pushes entries (`None` skips a submission) to inject a step's
+    /// expert reads.
+    pub static EXPERT_STEPS: std::cell::RefCell<std::collections::VecDeque<Option<crate::experts::ExpertStep>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// `Some(0)` rejects the next target submission, which then records
     /// how many launches its rejected chain returned.
     pub static REJECTED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -1822,7 +1823,13 @@ pub struct FakeBank {
     /// Whether this fake bank reports `all_whole_published() == true`
     /// (`RunStage::Resident` whole-bank state).
     all_whole: std::sync::atomic::AtomicBool,
+    /// Optional `steps_idle()` probe mirroring `ExpertBank::execute_shrink(SyncReclaim)`:
+    /// when installed and returning `false`, synchronous reclaim reports `Pending`.
+    steps_idle: StepsIdleSlot,
 }
+
+type StepsIdleFn = Arc<dyn Fn() -> bool + Send + Sync>;
+type StepsIdleSlot = Arc<std::sync::Mutex<Option<StepsIdleFn>>>;
 
 enum FakeResize {
     Idle,
@@ -1847,6 +1854,7 @@ struct FakeBankReclaimer {
     host: Arc<std::sync::atomic::AtomicU64>,
     cache: std::sync::Weak<crate::experts::cache::BankCache>,
     tier: crate::planning::BankTier,
+    steps_idle: StepsIdleSlot,
 }
 
 impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
@@ -1862,6 +1870,23 @@ impl crate::memory::ledger::CacheReclaimer for FakeBankReclaimer {
         let Some(cache) = self.cache.upgrade() else {
             return Ok(ReclaimOutcome::AtFloor);
         };
+        let idle = self
+            .steps_idle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|probe| probe());
+        if !idle {
+            let has_reclaimable = match self.tier {
+                crate::planning::BankTier::Bank => self.slots.backed().len() > 1,
+                crate::planning::BankTier::Host => self.host.load(std::sync::atomic::Ordering::Acquire) > 0,
+            };
+            return Ok(if has_reclaimable {
+                ReclaimOutcome::Pending
+            } else {
+                ReclaimOutcome::AtFloor
+            });
+        }
         match self.tier {
             crate::planning::BankTier::Bank => {
                 // Mirror `ExpertBank::execute_shrink(SyncReclaim)`: stop any
@@ -1924,6 +1949,7 @@ impl FakeBank {
         let resize = Arc::new(std::sync::Mutex::new(FakeResize::Idle));
         let host = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let cache = Arc::new(crate::experts::cache::BankCache::new(changes));
+        let steps_idle: StepsIdleSlot = Arc::new(std::sync::Mutex::new(None));
         for tier in [crate::planning::BankTier::Bank, crate::planning::BankTier::Host] {
             cache.set_reclaimer(
                 tier,
@@ -1933,6 +1959,7 @@ impl FakeBank {
                     host: Arc::clone(&host),
                     cache: Arc::downgrade(&cache),
                     tier,
+                    steps_idle: Arc::clone(&steps_idle),
                 }),
             );
         }
@@ -1959,7 +1986,15 @@ impl FakeBank {
             closed: std::sync::Mutex::new(Vec::new()),
             on_closed: None,
             all_whole: std::sync::atomic::AtomicBool::new(false),
+            steps_idle,
         }
+    }
+
+    /// Gate synchronous `FakeBankReclaimer` calls on `probe()`, mirroring
+    /// `ExpertBank::execute_shrink(ShrinkRequest::SyncReclaim)` checking
+    /// `self.watcher.shared().steps_idle()`.
+    pub(crate) fn set_steps_idle_probe(&self, probe: StepsIdleFn) {
+        *self.steps_idle.lock().unwrap() = Some(probe);
     }
 
     /// Mark whether this fake bank reports `all_whole_published() == true`.
@@ -2727,7 +2762,7 @@ impl ProgramFamily for TestFamily {
                     landed_reads: Vec::new(),
                     stored_reads: STORED_READS
                         .with(|reads| std::mem::take(&mut *reads.borrow_mut())),
-                    expert_step: EXPERT_STEPS.with(|steps| steps.borrow_mut().take()),
+                    expert_step: EXPERT_STEPS.with(|steps| steps.borrow_mut().pop_front().flatten()),
                     retained: Vec::new(),
                     decode_reactor_banks: Vec::new(),
                     prompt_routes: None,

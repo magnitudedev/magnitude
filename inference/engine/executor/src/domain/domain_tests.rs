@@ -3389,9 +3389,9 @@ fn an_expert_read_failure_fails_only_its_steps_sequences() {
     open(&mut domain, &mut bindings, first);
     open(&mut domain, &mut bindings, second);
     EXPERT_STEPS.with(|steps| {
-        *steps.borrow_mut() = Some(crate::experts::ExpertStep::failed(
+        steps.borrow_mut().push_back(Some(crate::experts::ExpertStep::failed(
             "expert record at 4096 of 1572864 bytes in model file 0: failed to fill whole buffer",
-        ))
+        )));
     });
     let flight = submit_reserved_target(
         &mut domain,
@@ -3745,7 +3745,7 @@ fn a_reconciled_verdict_reaches_the_expert_bank_by_its_step() {
     let stepped = || {
         let step = crate::experts::ExpertStep::unwatched();
         let sequence = step.sequence();
-        EXPERT_STEPS.with(|steps| *steps.borrow_mut() = Some(step));
+        EXPERT_STEPS.with(|steps| steps.borrow_mut().push_back(Some(step)));
         sequence
     };
     for backend in bank_backends() {
@@ -6209,4 +6209,239 @@ fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room()
         magnitude_kernels::constants::VERIFY_ROWS as usize,
         "when even 32 rows exceeds max_allocation, must floor cleanly at VERIFY_ROWS"
     );
+}
+
+/// Closing or evicting a request referenced by a pipelined `Queue::Successor`
+/// must conclude/orphan the successor first so `queue` becomes empty,
+/// `queue_pinned` clears, and its `ExpertStep` completes (`steps_idle() == true`)
+/// instead of stranding a running step behind a retired/dormant request.
+/// Refused calls (in-flight predecessor or invalid peer in `release_state`)
+/// must leave the queued successor intact.
+#[test]
+fn close_and_release_state_conclude_queued_successor_and_free_running_steps() {
+    // 1. `close(request)` concludes a pending `Queue::Successor` and completes
+    //    its `ExpertStep` so `steps_idle()` returns `true`.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let request = RequestId(980);
+        open(&mut domain, &mut bindings, request);
+
+        let successor_step = crate::experts::ExpertStep::unwatched();
+        let steps_idle = successor_step.idle_probe();
+        assert!(!steps_idle(), "live unwatched ExpertStep holds Steps::running == 1");
+        EXPERT_STEPS.with(|steps| {
+            let mut q = steps.borrow_mut();
+            q.clear();
+            q.push_back(None);
+            q.push_back(Some(successor_step));
+        });
+        let _bindings = queue_lookahead(&mut domain, bindings, request);
+        assert_eq!(domain.queued_steps(), 1);
+        assert!(domain.queue_pinned.get());
+        assert!(!steps_idle(), "queued successor keeps Steps::running == 1 until orphaned");
+
+        domain.close(request).unwrap();
+        assert!(domain.queue.is_empty(), "close() must conclude Queue::Successor");
+        assert!(!domain.queue_pinned.get(), "close() must clear queue_pinned");
+        assert!(steps_idle(), "close() must orphan Queue::Successor so steps_idle() becomes true");
+    }
+
+    // 2. `close(request)` while predecessor flight is still in flight refuses
+    //    without disturbing `Queue::Successor`.
+    {
+        let control = PendingControl::default();
+        let (mut domain, mut bindings) = fixture_with(Some(control.clone()), true, false);
+        let request = RequestId(981);
+        open(&mut domain, &mut bindings, request);
+        domain.plan_successors(vec![prefill(request, 1)]);
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(request, 0)]);
+        assert_eq!(domain.queued_steps(), 1);
+        let err = domain.close(request).unwrap_err();
+        assert!(err.contains("unresolved work"), "unexpected error: {err}");
+        assert_eq!(domain.queued_steps(), 1, "refused close() must preserve Queue::Successor");
+        control.resolve(Ok(()));
+        let (pending, _bindings) = finish_one(&mut domain, flight);
+        domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        domain.close(request).unwrap();
+        assert!(domain.queue.is_empty());
+    }
+
+    // 3. `release_state(&[request])` concludes `Queue::Successor`, while an
+    //    atomically rejected `release_state(&[request, missing])` preserves it.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let request = RequestId(982);
+        let missing = RequestId(983);
+        open(&mut domain, &mut bindings, request);
+
+        let successor_step = crate::experts::ExpertStep::unwatched();
+        let steps_idle = successor_step.idle_probe();
+        EXPERT_STEPS.with(|steps| {
+            let mut q = steps.borrow_mut();
+            q.clear();
+            q.push_back(None);
+            q.push_back(Some(successor_step));
+        });
+        let _bindings = queue_lookahead(&mut domain, bindings, request);
+        assert!(!steps_idle());
+
+        let err = domain.release_state(&[request, missing]).unwrap_err();
+        assert!(err.contains("no installed input"), "unexpected error: {err}");
+        assert_eq!(
+            domain.queued_steps(),
+            1,
+            "rejected release_state must not conclude Queue::Successor"
+        );
+        assert!(!steps_idle());
+
+        domain.release_state(&[request]).unwrap();
+        assert!(domain.queue.is_empty(), "release_state() must conclude Queue::Successor");
+        assert!(!domain.queue_pinned.get());
+        assert!(steps_idle(), "release_state() must release Steps::running");
+    }
+
+    // 4. Multi-request batch `[R1, R2]`: closing `R1` concludes the shared
+    //    `Queue::Successor` before dropping `R1`'s state, while `R2` remains
+    //    resident and can continue cleanly.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let (r1, r2) = (RequestId(984), RequestId(985));
+        open(&mut domain, &mut bindings, r1);
+        open(&mut domain, &mut bindings, r2);
+        domain.plan_successors(vec![prefill(r1, 1), prefill(r2, 1)]);
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(r1, 0), prefill(r2, 0)]);
+        assert_eq!(domain.queued_steps(), 1);
+        let (outcomes, bindings) = domain.finish_target(flight).unwrap();
+        for pending in outcomes {
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        assert_eq!(domain.queued_steps(), 1);
+
+        domain.close(r1).unwrap();
+        assert!(domain.queue.is_empty(), "closing R1 must conclude shared Queue::Successor");
+        assert_eq!(domain.resume_state(r2).unwrap().target.position(), 1);
+
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(r2, 1)]);
+        let (pending, _bindings) = finish_one(&mut domain, flight);
+        domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        assert_eq!(domain.resume_state(r2).unwrap().target.position(), 2);
+        domain.close(r2).unwrap();
+    }
+}
+
+/// Regression test for the `ReclaimOutcome::Pending` livelock in
+/// `Service::make_resident -> ExecutorDomain::open_state_at`:
+/// when a pending `Queue::Successor` holds an active `ExpertStep`
+/// (`steps_idle() == false`) and a new request's `open_state_at()` fails
+/// `device().reserve(...)` with `DomainError::Capacity(_)`, `open_state_at()`
+/// must have concluded `Queue::Successor` BEFORE `reserve()` so synchronous
+/// `CacheKind::Bank` (`SyncReclaim`) relief observes `steps_idle() == true`
+/// and reclaims bank bytes instead of returning `Pending` forever.
+#[test]
+fn open_state_at_concludes_queued_successor_before_capacity_refusal() {
+    use crate::memory::ledger::{CacheKind, Relief};
+    use std::sync::Arc;
+
+    let (mut domain, mut bindings) = banked_with(seismic::BackendName::Cpu, 4, 4, true);
+    let r1 = RequestId(990);
+    let r2 = RequestId(991);
+    open(&mut domain, &mut bindings, r1);
+
+    let successor_step = crate::experts::ExpertStep::unwatched();
+    let steps_idle: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(successor_step.idle_probe());
+    domain
+        .family
+        .bank
+        .as_ref()
+        .expect("banked fixture holds FakeBank")
+        .set_steps_idle_probe(Arc::clone(&steps_idle));
+    EXPERT_STEPS.with(|steps| {
+        let mut q = steps.borrow_mut();
+        q.clear();
+        q.push_back(None);
+        q.push_back(Some(successor_step));
+    });
+    let mut bindings = queue_lookahead(&mut domain, bindings, r1);
+    assert_eq!(domain.queued_steps(), 1);
+    assert!(domain.queue_pinned.get());
+    assert!(!steps_idle(), "queued successor must hold Steps::running == 1");
+
+    // Tighten device budget so free == 0 while `CacheKind::Bank` holds 3
+    // reclaimable slots above its 1-slot floor.
+    let ledger = domain.resources.ledgers().device().clone();
+    assert!(
+        ledger.estimate().cache_of(CacheKind::Bank) > 0,
+        "banked fixture must hold reclaimable CacheKind::Bank above floor"
+    );
+    let est = ledger.estimate();
+    let held_now = est.budget().saturating_sub(est.free());
+    let budget = held_now.max(est.allocated());
+    let supply_free = budget.saturating_sub(est.allocated());
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(budget, supply_free, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0, "device must have zero free room before Bank relief");
+
+    // Sanity check: while `Queue::Successor` is un-orphaned (`!steps_idle()`),
+    // `SyncReclaim` reports `Pending` and frees 0 bytes (reproducing the livelock).
+    let exhausted = std::collections::BTreeSet::new();
+    let pre_plan = domain
+        .plan_relief_excluding(ResourceKind::RequestState, 1, Relief::CacheOnly, &exhausted)
+        .expect("Bank cache covers relief plan");
+    let pre_owed = domain.execute_relief(pre_plan);
+    assert!(
+        pre_owed.pending && pre_owed.reclaimed == 0,
+        "before open_state_at concludes Queue::Successor, SyncReclaim must report Pending: {pre_owed:?}"
+    );
+
+    // Attempt to open `r2` with rows that require reclaiming `CacheKind::Bank`.
+    domain
+        .install_input(r2, PreparedModelInput::continuation_only())
+        .unwrap();
+    let open_rows = domain.execution.resources().target_state().context_rows as u64;
+    let open_err = {
+        let unchained = domain.unchained(&mut bindings).expect("no active chain");
+        domain
+            .open_state_at(unchained, r2, None, open_rows)
+            .expect_err("zero free room must return Capacity until Bank relief runs")
+    };
+    let DomainError::Capacity(capacity) = open_err else {
+        panic!("expected DomainError::Capacity, got {open_err:?}");
+    };
+
+    // Core invariant: even though `reserve()` failed with `Capacity`,
+    // `open_state_at()` concluded `Queue::Successor` first so `steps_idle()` is
+    // now `true` and `queue_pinned` is `false`.
+    assert!(
+        domain.queue.is_empty(),
+        "open_state_at() must conclude Queue::Successor before reserve() can fail with Capacity"
+    );
+    assert!(!domain.queue_pinned.get());
+    assert!(
+        steps_idle(),
+        "open_state_at() must orphan Queue::Successor so SyncReclaim sees steps_idle() == true"
+    );
+
+    // Synchronous Bank relief now succeeds instead of livelocking in `Pending`.
+    let plan = domain
+        .plan_relief_excluding(capacity.resource, capacity.lacks(), Relief::CacheOnly, &exhausted)
+        .expect("Bank cache covers the capacity shortfall");
+    let owed = domain.execute_relief(plan);
+    assert!(
+        !owed.pending && owed.reclaimed > 0,
+        "SyncReclaim must reclaim synchronously once Queue::Successor is concluded: {owed:?}"
+    );
+
+    // Retrying `open_state_at` for `r2` now succeeds!
+    {
+        let unchained = domain.unchained(&mut bindings).expect("no active chain");
+        domain
+            .open_state_at(unchained, r2, None, open_rows)
+            .expect("open_state_at must succeed after synchronous Bank reclaim");
+    }
+
+    domain.close(r2).unwrap();
+    domain.close(r1).unwrap();
 }

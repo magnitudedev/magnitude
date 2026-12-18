@@ -50,20 +50,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Make a request with installed input resident: fresh state at zero, or
     /// `from`'s state at its position. Features `from` holds for an image
     /// with a span straddling that position are adopted; every image placed
-    /// after it that still lacks features is returned as an encode. Opening
-    /// into free banks changes no bindings; growing one concludes the queued
-    /// steps first (`conclude_chain`): an open during another request's
-    /// chain waits for its end (`unchained`), so as not to cut it short. Admission is new
-    /// work's: refused, changing nothing, where the device's ledger cannot
-    /// reserve the rows it is about to write, its `rows` (its prompt, or the
-    /// history it replays), with its drafter's rows past them and a launch's
-    /// rows ahead (`RequestRows::opening`, `Ledger::reserve`), so no prompt
-    /// row waits on memory. Its later rows are reserved ahead at its steps'
-    /// boundaries ([`Self::provision`]). The idle optional components are
-    /// kept for it to draft and encode with in the same change, before its
-    /// reservation claims (`Self::keep_components`), so the reservation
-    /// cannot take them; refused, they idle again as they were. Opened, the
-    /// request holds its reservation, backed.
+    /// after it that still lacks features is returned as an encode. Any queued
+    /// speculative successor concludes first (`conclude_chain`) before
+    /// reserving or reclaiming memory so a capacity refusal never leaves a
+    /// pipelined step pinning `queue_pinned` / expert steps against subsequent
+    /// relief; an open during another request's chain waits for its end
+    /// (`unchained`), so as not to cut it short. Admission is new
+    /// work's: refused, changing nothing in the ledger or residency, where the
+    /// device's ledger cannot reserve the rows it is about to write, its `rows`
+    /// (its prompt, or the history it replays), with its drafter's rows past
+    /// them and a launch's rows ahead (`RequestRows::opening`,
+    /// `Ledger::reserve`), so no prompt row waits on memory. Its later rows
+    /// are reserved ahead at its steps' boundaries ([`Self::provision`]). The
+    /// idle optional components are kept for it to draft and encode with in
+    /// the same change, before its reservation claims
+    /// (`Self::keep_components`), so the reservation cannot take them;
+    /// refused, they idle again as they were. Opened, the request holds its
+    /// reservation, backed.
     pub fn open_state(
         &mut self,
         unchained: Unchained<'_>,
@@ -118,6 +121,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             request.0
         );
         let needs_vision = !entry.images.is_empty();
+        // Conclude any queued speculative successor before reserving or
+        // reclaiming memory: `open_state_at` holds `Unchained<'_>` (no active
+        // chain), and leaving a `Queue::Successor` un-orphaned across a
+        // `Capacity` refusal keeps `queue_pinned` set and `steps_idle()` false,
+        // causing subsequent synchronous `Bank` / `Spare` / `Prefix` reclaim
+        // passes to return `ReclaimOutcome::Pending` indefinitely.
+        self.conclude_chain()?;
         // If an earlier in-flight relief pass logically took the idle drafter
         // head, park or unload it before opening the new request so later
         // restoration needs zero `head_upload_peak_bytes` staging.
@@ -142,13 +152,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
             })
             .map_err(DomainError::request_short)?;
-        let opened = (|| -> Result<_, DomainError> {
-            self.conclude_chain()?;
-            match from {
-                Some((state, position)) => self.fork_resume_state_at(state, position),
-                None => self.fresh_state(&mut unchained),
-            }
-        })();
+        let opened = match from {
+            Some((state, position)) => self.fork_resume_state_at(state, position),
+            None => self.fresh_state(&mut unchained),
+        };
         let (target, head) = match opened {
             Ok(state) => state,
             Err(error) => {
@@ -347,7 +354,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Drop a request's input and any numerical state. A resident request's
     /// state must not be in flight; a chain holder's chain concludes first
     /// ([`Self::conclude_chain`]), its queued chunks, which still read the
-    /// chain's rows, waited for.
+    /// chain's rows, waited for, and any queued successor referencing the
+    /// request concludes before its state, prefetches, and expert-bank records
+    /// drop.
     pub fn close(&mut self, request: RequestId) -> Result<(), String> {
         if self.chain_holder() == Some(request) {
             self.conclude_chain().map_err(|error| error.to_string())?;
@@ -365,6 +374,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         } else {
             None
         };
+        if self.queue.references(request) {
+            self.conclude_chain().map_err(|error| error.to_string())?;
+        }
         self.release_prefetches(&[request])?;
         if let Some((before, record_s_before, rebuilds_before)) = close_metrics {
             let delta = self.graph_replays().since(before);
@@ -395,6 +407,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         });
         self.idle_vision_slots();
         if self.requests.is_empty() {
+            debug_assert!(
+                self.queue.is_empty(),
+                "invariant violated: queued steps outlived all requests"
+            );
             let _ = self.close_group();
             self.maybe_open_drafter_reprobe_at_idle();
         }
@@ -407,8 +423,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Evict these requests: release their numerical state and encoded
     /// features. Their input stays installed for when they are resident
     /// again. A chain one holds concludes first ([`Self::conclude_chain`]),
-    /// its state then the holder's. Refused, releasing nothing, where one
-    /// holds no resolved state (a head priming not yet completed).
+    /// its state then the holder's, and any queued successor referencing an
+    /// evicted request concludes before its state, prefetches, and expert-bank
+    /// records drop. Refused, releasing nothing, where one holds no resolved
+    /// state (a head priming not yet completed).
     pub fn release_state(&mut self, requests: &[RequestId]) -> Result<(), String> {
         if self.chain_holder().is_some_and(|holder| requests.contains(&holder)) {
             self.conclude_chain().map_err(|error| error.to_string())?;
@@ -428,6 +446,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return Err("an evicted request has unresolved or absent head state".into());
             }
         }
+        if requests.iter().any(|&request| self.queue.references(request)) {
+            self.conclude_chain().map_err(|error| error.to_string())?;
+        }
         // Prefetched for the residency that ends; a state opened again
         // prefetches its own.
         self.release_prefetches(requests)?;
@@ -441,6 +462,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         });
         self.idle_vision_slots();
         if self.resident_requests().next().is_none() {
+            debug_assert!(
+                self.queue.is_empty(),
+                "invariant violated: queued steps outlived all resident requests"
+            );
             let _ = self.close_group();
         }
         if let Some(bank) = self.family.expert_bank() {

@@ -2261,6 +2261,14 @@ impl ExpertStep {
         step
     }
 
+    /// Probe whether this step's shared watcher currently has zero running
+    /// steps (`Steps::idle`), matching `ExpertBank::execute_shrink(SyncReclaim)`.
+    #[cfg(test)]
+    pub(crate) fn idle_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || shared.steps_idle()
+    }
+
     /// A watcher's shared state of no layer, of `places` chain places flying
     /// at `flights`, on the CPU, whose kernels park.
     pub(crate) fn unbanked(flights: FlightDepth, places: u64) -> Arc<Shared> {

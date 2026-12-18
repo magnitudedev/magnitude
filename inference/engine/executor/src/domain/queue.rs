@@ -231,6 +231,16 @@ impl<F: ProgramFamily> Queue<F> {
         }
     }
 
+    /// Whether the queue holds a chain or queued step referencing `request`.
+    pub(super) fn references(&self, request: RequestId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Chain(chain) => chain.holder == request,
+            Self::Opening(steps) => steps.iter().any(|step| step.references(request)),
+            Self::Successor(step) => step.references(request),
+        }
+    }
+
     /// The holder of the chain under way.
     fn holder(&self) -> Option<RequestId> {
         match self {
@@ -297,7 +307,6 @@ impl<F: ProgramFamily> Queue<F> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
@@ -361,6 +370,10 @@ impl Unchained<'_> {
 }
 
 impl<F: ProgramFamily> QueuedStep<F> {
+    fn references(&self, request: RequestId) -> bool {
+        self.predicted.iter().any(|operation| operation.request() == request)
+    }
+
     /// Wait for the step nobody claims and drop it: each of its passes
     /// that ran rows ahead in the bank's step is discarded, no verdict
     /// judging it (`ElasticBank::discarded`), once its step completed.
