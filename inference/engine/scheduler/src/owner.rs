@@ -30,9 +30,9 @@ use super::{
     worker::{Reread, Wakes},
 };
 use magnitude_executor::{
-    BankResize, BankResized, BankStep, BankTier, DomainError, Followed, LoadMeasures, InvariantError,
-    MemoryReading, StateBytes, StoreAllocation, NativeFamily, SizingTerm, SizingTerms,
-    Operation, Outcome, PendingOperationOutcome, PhysicalDecision,
+    BankResize, BankResized, BankStep, BankTier, DomainError, Followed, HeadPhase, LoadMeasures,
+    InvariantError, MemoryReading, StateBytes, StoreAllocation, NativeFamily, SizingTerm,
+    SizingTerms, Operation, Outcome, PendingOperationOutcome, PhysicalDecision,
     ProgramFamily, RequestId, ResourceKind, ResourcePlan, StateBindings, SubmitError,
     BuiltForm, FrontGrant, FrontPass, GuessKind, SubmitFailure, WorkKind, Yielded,
 };
@@ -2068,6 +2068,14 @@ fn snapshot(generation: &Generation, status: Status) -> RequestSnapshot {
 }
 
 type Fatal = (Option<BTreeMap<RequestId, Member>>, RequestError);
+
+fn head_timed_launch(phase: HeadPhase, proposals_empty: bool) -> Option<TimedLaunch> {
+    match phase {
+        HeadPhase::Priming { .. } => None,
+        HeadPhase::Generation if proposals_empty => Some(TimedLaunch::Entry),
+        HeadPhase::Generation => Some(TimedLaunch::Draft),
+    }
+}
 
 impl<F: ProgramFamily> Service<F> {
     fn time(&mut self, now: u64) -> Result<(), RequestError> {
@@ -4825,13 +4833,13 @@ impl<F: ProgramFamily> Service<F> {
                 );
                 continue;
             }
-            if let Operation::Head { proposals, .. } = operation {
-                let launch = if proposals.is_empty() {
-                    TimedLaunch::Entry
-                } else {
-                    TimedLaunch::Draft
-                };
-                generation.timed(launch, item.launch_duration(), sequences, rows);
+            if let Operation::Head {
+                phase, proposals, ..
+            } = operation
+            {
+                if let Some(launch) = head_timed_launch(*phase, proposals.is_empty()) {
+                    generation.timed(launch, item.launch_duration(), sequences, rows);
+                }
             }
             let transition = match generation.prepare_method_transition(operation, item.outcome()) {
                 Ok(transition) => transition,
@@ -5865,7 +5873,7 @@ mod timing_tests {
 #[cfg(test)]
 mod pending_retention_tests {
     use super::*;
-    use magnitude_executor::{DraftForm, FeatureReader, FeatureRows, FeatureSpan, HeadPhase};
+    use magnitude_executor::{DraftForm, FeatureReader, FeatureRows, FeatureSpan};
 
     struct NoFeatures;
     impl FeatureReader for NoFeatures {
@@ -5932,6 +5940,22 @@ mod pending_retention_tests {
             let terminal = State::Between(pending.terminate(cancel), Stage::Ready);
             assert_eq!(terminal.settled().unwrap().finish_reason(), Some(expected));
         }
+    }
+
+    #[test]
+    fn head_timed_launch_excludes_priming_phase() {
+        assert_eq!(
+            head_timed_launch(HeadPhase::Priming { draft_from: 3804 }, true),
+            None
+        );
+        assert_eq!(
+            head_timed_launch(HeadPhase::Generation, true),
+            Some(TimedLaunch::Entry)
+        );
+        assert_eq!(
+            head_timed_launch(HeadPhase::Generation, false),
+            Some(TimedLaunch::Draft)
+        );
     }
 
     #[test]

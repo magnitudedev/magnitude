@@ -87,9 +87,12 @@ const CALIBRATION: f64 = USUAL / BINS as f64;
 pub enum TimedLaunch {
     /// The drafter's launch that proposes.
     Draft,
-    /// A drafter launch that only enters pairs: the catch-up of a round
-    /// drafting after rounds that did not, or the entry of held pairs past
-    /// their bound. It is part of the round it serves.
+    /// A generation-phase drafter launch that only enters held decode pairs
+    /// before a proposing launch (e.g. catch-up when re-entering drafting
+    /// after plain rounds). One-time prompt priming (`HeadPhase::Priming`) is
+    /// excluded at the scheduler boundary, and only `Switch::Enter` rounds
+    /// fold entry time into the switch measurement so steady-state draft costs
+    /// are never inflated by multi-row catch-up or priming launches.
     Entry,
     /// The target's launch.
     Target,
@@ -2531,8 +2534,8 @@ impl EntryTiming {
         };
     }
 
-    fn take_with(&mut self, seconds: Option<f64>) -> Option<f64> {
-        match (std::mem::take(self), seconds) {
+    fn with(self, seconds: Option<f64>) -> Option<f64> {
+        match (self, seconds) {
             (Self::Replayed(entered), Some(seconds)) => Some(entered + seconds),
             _ => None,
         }
@@ -3978,7 +3981,7 @@ impl DraftController {
             None => {}
         }
         let size = match (launch, self.timing.expected) {
-            (TimedLaunch::Entry, _) => {
+            (TimedLaunch::Entry, ExpectedLaunch::Draft(_)) => {
                 self.timing.entered.record(seconds);
                 return;
             }
@@ -4030,7 +4033,12 @@ impl DraftController {
             }
             switch_cost
         };
-        let took = self.timing.entered.take_with(seconds);
+        let entered = std::mem::take(&mut self.timing.entered);
+        let took = if switch == Some(Switch::Enter) {
+            entered.with(seconds)
+        } else {
+            seconds
+        };
         if launch == TimedLaunch::Target {
             load.rounds += 1;
         }

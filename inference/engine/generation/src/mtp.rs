@@ -1310,15 +1310,11 @@ impl MethodState for DrafterState {
                 }
             }
         };
-        if self.defer_prefill_priming {
-            self.priming_draft_from = Some(draft_from);
-        }
         let effects = self.flush(request, keep, HeadPhase::Priming { draft_from }, None)?;
-        if let HistoryState::OwnHistory { tail, .. } = &self.history {
-            if tail.pending_len() > keep {
-                self.priming_draft_from = Some(draft_from);
-            }
-        }
+        self.priming_draft_from = match &self.history {
+            HistoryState::OwnHistory { tail, .. } if tail.pending_len() > keep => Some(draft_from),
+            _ => None,
+        };
         Ok(effects)
     }
 
@@ -1741,7 +1737,16 @@ impl MethodState for DrafterState {
             }
         };
         if needs_maintenance {
-            return self.flush(request, 1, HeadPhase::Generation, None);
+            let phase = self
+                .priming_draft_from
+                .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
+            let effects = self.flush(request, 1, phase, None)?;
+            if let HistoryState::OwnHistory { tail, .. } = &self.history {
+                if tail.pending_len() <= 1 {
+                    self.priming_draft_from = None;
+                }
+            }
+            return Ok(effects);
         }
         Ok(MethodEffects::default())
     }
@@ -1936,6 +1941,7 @@ impl MethodState for DrafterState {
         self.history.reset();
         self.suffix.clear();
         self.round = RoundStage::Idle;
+        self.priming_draft_from = None;
     }
 
     fn reclaimable(&self) -> u64 {

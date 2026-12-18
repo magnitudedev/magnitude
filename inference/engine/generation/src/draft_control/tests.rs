@@ -6165,3 +6165,122 @@ fn resident_to_streamed_to_resident_transitions_cleanly_without_freezing_cover_o
         );
     }
 }
+
+/// Regression test: one-time prompt-KV priming or any non-switching
+/// `TimedLaunch::Entry` (including graph-recording `Entry(None)`) on Round 1
+/// (`after_drafting == None`) must NEVER contaminate `draft_costs[7]` or drop
+/// a settled `Draft(7)` measurement, which previously locked DFlash2 to
+/// `generated = 3` on fast GPUs (RTX 5090).
+#[test]
+fn non_switching_entry_does_not_contaminate_draft_costs() {
+    let load = Arc::new(DraftLoad::default());
+    let mut ctrl = DraftController::with_lookahead_tail(5, 7, load.clone());
+    let ctx = 4096usize;
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+
+    // Pre-round priming entry (expected == None) must be ignored.
+    ctrl.timed(TimedLaunch::Entry, settled_us(15_000), 1, 512);
+
+    // Round 1 (after_drafting == None): choose generated = 7.
+    let g1 = ctrl.generate(7, ctx, true);
+    assert_eq!(g1, 7, "initial DFlash2 round should start at max width 7");
+
+    // Simulate multi-batch prompt-KV priming (18 ms total) arriving between
+    // generate() and Draft(7), plus a graph-recording entry (None).
+    ctrl.timed(TimedLaunch::Entry, settled_us(11_000), 1, 512);
+    ctrl.timed(TimedLaunch::Entry, settled_us(7_000), 1, 512);
+    ctrl.timed(TimedLaunch::Entry, None, 1, 512);
+
+    // Actual Draft(7) launch completes in 1.2 ms.
+    ctrl.timed(TimedLaunch::Draft, settled_us(1_200), 1, 8);
+    let block = [TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(6), TokenId(7)];
+    ctrl.drafted(7, &block, None);
+    let v1 = ctrl.verify(7);
+    assert_eq!(v1, 7);
+    ctrl.timed(TimedLaunch::Target, settled_us(5_800), 1, 8);
+    ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(99)]);
+
+    {
+        let state = load.lock();
+        let costs = RoundCosts::of(&state, ctx, 1, Some(true));
+        let d7 = costs.draft(7);
+        assert!(
+            (d7 - 0.0012).abs() < 1e-6,
+            "draft_costs[7] must record pure 1.2 ms draft time, not 19.2 ms priming: got {:.4} ms",
+            d7 * 1000.0
+        );
+    }
+
+    // Subsequent rounds with high acceptance must stay on generated = 7 (not clamp to 3).
+    let g2 = ctrl.generate(7, ctx + 6, true);
+    assert_eq!(g2, 7, "DFlash2 must remain at generated = 7 without priming poisoning");
+
+    // Request 2 sharing the same DraftLoad also starts with after_drafting == None:
+    // its prompt priming must not re-poison draft_costs[g_req2].
+    let mut ctrl2 = DraftController::with_lookahead_tail(5, 7, load.clone());
+    let g_req2 = ctrl2.generate(7, ctx, true);
+    assert!(g_req2 > 0);
+    ctrl2.timed(TimedLaunch::Entry, settled_us(18_000), 1, 512);
+    ctrl2.timed(TimedLaunch::Draft, settled_us(1_200), 1, g_req2 + 1);
+    {
+        let state = load.lock();
+        let costs = RoundCosts::of(&state, ctx, 1, Some(true));
+        let dg = costs.draft(g_req2);
+        assert!(
+            (dg - 0.0012).abs() < 1e-6,
+            "Request 2 Round 1 entry must not re-poison draft_costs[{g_req2}]: got {:.4} ms",
+            dg * 1000.0
+        );
+    }
+}
+
+/// Catch-up `TimedLaunch::Entry` after zero-cost PLD rounds (`after_drafting == Some(true)`,
+/// `switch == None`) must NOT be folded into steady-state `draft_costs[generated]`.
+#[test]
+fn pld_catchup_entry_does_not_contaminate_draft_costs() {
+    let load = Arc::new(DraftLoad::default());
+    let mut ctrl = DraftController::with_lookahead_tail(5, 7, load.clone());
+    let ctx = 4096usize;
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+
+    // Round 1: establish a live non-zero neural draft cost (2.0 ms) so zero-cost
+    // PLD strictly beats neural drafting when a suffix match appears.
+    let g1 = ctrl.generate(7, ctx, true);
+    assert_eq!(g1, 7);
+    ctrl.timed(TimedLaunch::Draft, settled_us(2_000), 1, 8);
+    let block1 = [TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(6), TokenId(7)];
+    ctrl.drafted(7, &block1, None);
+    let _ = ctrl.verify(7);
+    ctrl.timed(TimedLaunch::Target, settled_us(5_800), 1, 8);
+    ctrl.committed(&[TokenId(1), TokenId(99)]);
+
+    // Round 2: zero-cost PLD round sets after_drafting = Some(true) without running drafter.
+    let decision = ctrl.generate_with_pld(7, ctx + 2, true, 7);
+    assert!(
+        matches!(decision, super::DraftDecision::Pld { .. }),
+        "expected PLD decision when suffix match is available, got {decision:?}"
+    );
+    let pld_block = [TokenId(10), TokenId(11), TokenId(12), TokenId(13), TokenId(14), TokenId(15), TokenId(16)];
+    ctrl.drafted_pld(&pld_block);
+    ctrl.timed(TimedLaunch::Target, settled_us(5_800), 1, 8);
+    ctrl.committed(&[TokenId(10), TokenId(11), TokenId(12), TokenId(13), TokenId(14), TokenId(15), TokenId(99)]);
+
+    // Round 3: neural draft with no PLD match; switch == None (after_drafting == Some(true)),
+    // preceded by an 8 ms catch-up Entry of rows accumulated during PLD.
+    let decision3 = ctrl.generate_with_pld(7, ctx + 9, true, 0);
+    let super::DraftDecision::Neural(g3) = decision3 else {
+        panic!("expected Neural draft on Round 3, got {decision3:?}");
+    };
+    ctrl.timed(TimedLaunch::Entry, settled_us(8_000), 1, 24);
+    ctrl.timed(TimedLaunch::Draft, settled_us(1_100), 1, g3 + 1);
+    {
+        let state = load.lock();
+        let costs = RoundCosts::of(&state, ctx + 9, 1, Some(true));
+        let dg = costs.draft(g3);
+        assert!(
+            dg <= 0.0020 + 1e-6,
+            "PLD catch-up entry must not inflate draft_costs[{g3}] to ~9 ms: got {:.4} ms",
+            dg * 1000.0
+        );
+    }
+}

@@ -1258,13 +1258,13 @@ __host__ __device__ constexpr GemvStageMode gemv_stage_mode() {
                  Same<typename Stage::SuperB, typename WB::Super>::value)) &&
         can_kblock_pipe<WA> && can_kblock_pipe<WB>;
     constexpr bool WIDE_KBLOCK = CAN_KBLOCK && sizeof(Stage) > GEMV_DOUBLE_STAGE_LIMIT;
-    constexpr bool NARROW_KBLOCK = (NB == 1) && CAN_KBLOCK &&
-                                   sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT &&
-                                   (PAIR ? (sizeof(Stage) > GEMV_PAIRED_KBLOCK_LIMIT &&
-                                            sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT)
-                                         : (sizeof(Stage) > 48ull && sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT));
-    constexpr bool NVFP4_KBLOCK = packets::nvfp4_operands<WA>::value && !PAIR && CAN_KBLOCK &&
-                                  sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT;
+    constexpr bool NARROW_KBLOCK =
+        (NB == 1) && CAN_KBLOCK && sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT &&
+        (PAIR ? (sizeof(Stage) > GEMV_PAIRED_KBLOCK_LIMIT &&
+                 sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT)
+              : (!FP4_MMA && sizeof(Stage) > 48ull && sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT));
+    constexpr bool NVFP4_KBLOCK = !FP4_MMA && packets::nvfp4_operands<WA>::value && !PAIR &&
+                                  CAN_KBLOCK && sizeof(KStage) <= GEMV_PAIRED_KBLOCK_LIMIT;
     if constexpr (WIDE_KBLOCK || NARROW_KBLOCK || NVFP4_KBLOCK)
         return GemvStageMode::KBlockPipe;
     else if constexpr (sizeof(Stage) <= GEMV_DOUBLE_STAGE_LIMIT)
@@ -1432,7 +1432,7 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
     // perturb reduction order between full/gathered or M=1..8/M=9..16 GEMVs.
     constexpr bool SPLIT_KBLOCKS =
         !S8 && (KSPLIT > 1) &&
-        ((NVFP4 && (KBLOCK_PIPE || DOUBLE_SUPER)) ||
+        ((!FP4_MMA && NVFP4 && (KBLOCK_PIPE || DOUBLE_SUPER)) ||
          (KBLOCK_PIPE && WA::DENSE && (Same<WB, NoWeight>::value || WB::DENSE)));
     const u64 kblock_begin = SPLIT_KBLOCKS ? kblocks * part / KSPLIT : 4 * begin;
     const u64 kblock_end = SPLIT_KBLOCKS
