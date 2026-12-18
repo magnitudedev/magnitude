@@ -41,6 +41,7 @@ import {
   resolveUsableModelStoreLocation,
   type NetworkAccess,
   type NetworkAccessConfig,
+  type NetworkTls,
 } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { containerNetworkConfig, type ContainerInstallation } from "./container"
@@ -79,6 +80,7 @@ export const networkAccessEquals = (a: NetworkAccess, b: NetworkAccess): boolean
   a.enabled === b.enabled && a.bind === b.bind && a.requireApiKey === b.requireApiKey
   && a.remoteApp === b.remoteApp
   && Option.getOrNull(a.apiKey) === Option.getOrNull(b.apiKey)
+  && Option.getEquivalence<NetworkTls>((x, y) => x.certificate === y.certificate && x.key === y.key)(a.tls, b.tls)
   && a.allowedHosts.length === b.allowedHosts.length && a.allowedHosts.every((host, index) => host === b.allowedHosts[index])
 
 const isTailscaleAddress = (address: string) => {
@@ -452,6 +454,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
           apiKey: Option.fromNullable(current.apiKey),
           interfaces,
           port: host.port,
+          tls: Option.isSome(host.activeNetwork.tls),
           reachableAddresses: servedAddresses(host.activeNetwork, interfaces),
           pending: !networkAccessEquals(resolved, host.activeNetwork),
           warning: Option.orElse(resolved.warning, () => host.activeNetwork.warning),
