@@ -2966,7 +2966,31 @@ impl ExecutionPlanDraft {
             .store_demands(mandatory.device.topology(), mandatory.device.executor())
             .map_err(PlanError::ResourcePlanning)?
             .allocation_bytes();
-        assert_eq!(mandatory_bytes, priced, "invariant violated: a pass of {pass:?} certifies to other bytes than it is priced at");
+        // `priced` is the ladder's admission price. Settlement below uses the
+        // certified charge, not `priced`, so a certified footprint at or under
+        // that price is conservative: keep serving. A certified footprint above
+        // the price is a real shortfall. Refuse it as `NoBank::Short` so the
+        // pass and window backoff can try a smaller configuration instead of
+        // aborting the process on the equality assert.
+        if mandatory_bytes > priced {
+            let deficit = NonZeroU64::new(mandatory_bytes - priced).expect("certified exceeds priced");
+            return Ok(Err(NoBank::Short {
+                resource: crate::ResourceKind::DeviceMemory,
+                deficit_bytes: deficit,
+                required: mandatory_bytes,
+                available: priced,
+                single_allocation: false,
+            }));
+        }
+        if mandatory_bytes != priced {
+            tracing::warn!(
+                pass = pass.get(),
+                certified = mandatory_bytes,
+                priced,
+                delta = priced - mandatory_bytes,
+                "pass certifies below its ladder price; settling on the certified charge"
+            );
+        }
         let room = budget.room(&mandatory, &floor_charge)?;
         let elastic_budget = budget.for_elastic_bank();
         let elastic_room = elastic_budget.room(&mandatory, &floor_charge)?;
@@ -9762,6 +9786,85 @@ mod tests {
             }
             other => panic!("expected pruned BankSites::Admitted, got {other:?}"),
         }
+    }
+
+    /// A pass whose certified mandatory bytes differ from the ladder price must
+    /// not abort the process. Certified bytes above the price are a shortfall
+    /// the pass backoff already handles. Certified bytes at or under the price
+    /// settle on the certified charge.
+    #[test]
+    fn settle_bank_at_refuses_or_serves_when_certified_bytes_differ_from_price() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, routed_fixture_definition};
+
+        let most = seismic::fixtures::rtx3090_most_granted(BackendName::Vulkan);
+        let (_, _, device) = rtx3090_granted(BackendName::Vulkan, 64 << 30, seismic::GraphCost::None, most);
+        let definition = routed_fixture_definition(RoutedShape {
+            layers: 8,
+            experts: 64,
+            selected: 8,
+            hidden: 1024,
+            intermediate: 512,
+        });
+        let manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+        let prices = memory_alone();
+        let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let bound = HeldBound::of(None, capacity);
+        let ceiling = draft.bank_ceiling(&definition, bound, Some(&prices)).unwrap().unwrap();
+        let floor_slots = ceiling.whole.bank().floor();
+        let floor_bytes = ceiling
+            .whole
+            .resized(floor_slots, ceiling.ceiling, PassLaunches::FLOOR)
+            .unwrap()
+            .allocation_bytes(&definition)
+            .unwrap();
+        let budget = super::MemoryBudget::fixed(floor_bytes.saturating_mul(2), Some(32 << 30));
+        let settle = |priced: u64| {
+            let mut held = HeldCharges::<AssessmentMemoryCharge>::default();
+            ExecutionPlanDraft::settle_bank_at(
+                &ceiling,
+                PassLaunches::FLOOR,
+                false,
+                1,
+                false,
+                false,
+                0,
+                priced,
+                &definition,
+                &mut held,
+                &budget,
+                &mut |_, _| Ok::<_, PlanError>(Ok(())),
+            )
+        };
+
+        let short = settle(1).expect("a price below the certified charge is a shortfall, not a planner error");
+        assert!(
+            matches!(
+                short,
+                Err(NoBank::Short {
+                    resource: crate::ResourceKind::DeviceMemory,
+                    single_allocation: false,
+                    ..
+                })
+            ),
+            "certified bytes above the ladder price must refuse cleanly, got {short:?}"
+        );
+
+        let served = settle(u64::MAX).expect("a price above the certified charge must not abort planning");
+        assert!(
+            served.is_ok(),
+            "a conservative ladder price must still settle the certified charge, got {served:?}"
+        );
     }
 
     /// End-to-end discrete PCIe regression test matching RTX 3050 6 GB
