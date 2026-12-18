@@ -299,6 +299,27 @@ fn two_task_prompts(source: &str, arguments: serde_json::Value) -> (String, Stri
     (prompt(first_task), prompt(second_task))
 }
 
+/// A tool call in the history renders with the arguments the model gave it:
+/// a float keeps its digits.
+#[test]
+fn historical_tool_call_arguments_keep_their_float_digits() {
+    let template = Template::new(QWEN, &Default::default()).unwrap();
+    let mut request = request();
+    request.messages = vec![
+        json!({"role":"user","content":"Weather at Seoul City Hall?"}),
+        json!({"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function",
+            "function":{"name":"search","arguments":{"latitude":37.566535,"longitude":126.9779692}}}]}),
+        json!({"role":"tool","tool_call_id":"call_0","content":"12C"}),
+    ];
+    let prompt = template.prepare(&request).unwrap().description().prompt.clone();
+    assert!(
+        prompt.contains(
+            r#"{"name": "search", "arguments": {"latitude": 37.566535, "longitude": 126.9779692}}"#
+        ),
+        "{prompt}"
+    );
+}
+
 #[test]
 fn templates_reading_preserve_thinking_keep_prompts_append_only_across_user_messages() {
     let (first, second) = two_task_prompts(QWEN36, json!({}));

@@ -197,6 +197,29 @@ fn object_filters_do_not_shadow_object_keys() {
     );
 }
 
+/// A float is written as Python writes it, in `tojson` and in output: the
+/// shortest digits that read back as the same value.
+#[test]
+fn floats_are_written_with_the_shortest_digits_that_read_back() {
+    assert_eq!(
+        render(
+            "{{ [37.566535, 126.9779692, 1234567.89, 2.0, 0.1] | tojson }} \
+             {{ {'lat': 37.566535} | tojson }} {{ 126.9779692 | string }} \
+             {{ 126.9779692 }} {{ 'x=' ~ 126.9779692 }} {{ [126.9779692, 2.0] | join(',') }} \
+             {{ 0.1 + 0.2 }}"
+        ),
+        "[37.566535, 126.9779692, 1234567.89, 2.0, 0.1] {\"lat\": 37.566535} 126.9779692 \
+         126.9779692 x=126.9779692 126.9779692,2.0 0.30000000000000004"
+    );
+    assert_eq!(
+        render(
+            "{{ [1000000000000000.0, 10000000000000000.0, 0.0001, 0.00001, 0.00000015] | tojson }} \
+             {{ 0.00000015 }} {{ 100000000000000000000.0 }}"
+        ),
+        "[1000000000000000.0, 1e+16, 0.0001, 1e-05, 1.5e-07] 1.5e-07 1e+20"
+    );
+}
+
 #[test]
 fn tojson_sort_keys_and_from_json_roundtrip() {
     assert_eq!(
