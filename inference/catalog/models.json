@@ -944,11 +944,11 @@
         }
       },
       "intelligence": {
-        "eci": 160.5,
-        "percent": 68,
+        "eci": 161.0,
+        "percent": 70,
         "provenance": {
           "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate for the 1214 checkpoint anchored to Mistral 5 Flash Preview (40.4 on Artificial Analysis Intelligence Index v5.0.2; 160.37 published ECI) and fitted across published AA v5.0.2 anchors Qwen4 35B-A3B (24.7), Inkling 2 Small (30.7), GLM-5.3 (31.3), Amazon Ergo (38.0), and Mistral 5 Flash Preview (40.4) using DeepSeek V4.1 Flash 1214's AA v5.0.2 score (40.6), pending Epoch ECI publication.",
+          "method": "Provisional pre-Epoch estimate for the 1214 checkpoint anchored between Mistral 5 Flash Preview (160.37 published ECI; 40.4 AA v5.0.2, 43.1 Coding Agent Index) and Kimi K3.1 Pro (161.10 published ECI) based on DeepSeek V4.1 Flash 1214's AA Intelligence Index v5.0.2 (40.6), AA Coding Agent Index v2.1 (49.0), and DeepSeek's shared agentic/math evals (Terminal-Bench 4.1 61.1, TB-Science 46.5, SWE-sweep 13.1, OSWorld V2.1 83.3, THU-ResearchMath 65.7), pending Epoch ECI publication.",
           "evidenceUrls": [
             "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
             "https://epoch.ai/benchmarks/eci"
