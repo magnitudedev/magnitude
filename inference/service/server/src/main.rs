@@ -109,6 +109,9 @@ enum Command {
         /// Minutes a loaded model stays resident without requests before it is unloaded (`0` or `never` disables idle unloading).
         #[arg(long, default_value = "60")]
         model_idle_timeout_minutes: ModelIdleTimeoutArg,
+        /// Reject unknown supplied model names rather than serving another model.
+        #[arg(long, env = "MAGNITUDE_STRICT_MODEL_NAMES")]
+        strict_model_names: bool,
         /// Evaluation: the ceiling on every load's weights.
         #[arg(long, hide = true)]
         weight_cap: Option<u64>,
@@ -225,6 +228,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             memory_limits_config,
             installation,
             model_idle_timeout_minutes,
+            strict_model_names,
             weight_cap,
             context_tokens,
             plain,
@@ -289,6 +293,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                     bounds,
                     instance_id: instance_id.clone(),
                     idle_timeout: model_idle_timeout_minutes.as_duration(),
+                    strict_model_names,
                 },
                 inventory_root,
                 initial_local_models,

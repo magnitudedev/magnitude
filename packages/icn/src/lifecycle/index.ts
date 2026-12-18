@@ -469,6 +469,9 @@ export const icnChildEnvironment = (
 ): Record<string, string> => ({
   ...(inherited.RUST_LOG ? {} : { RUST_LOG: "info,tower_http=warn" }),
   NO_COLOR: "1",
+  ...(inherited.MAGNITUDE_STRICT_MODEL_NAMES !== undefined
+    ? { MAGNITUDE_STRICT_MODEL_NAMES: inherited.MAGNITUDE_STRICT_MODEL_NAMES }
+    : {}),
   ...binaryEnvironment,
   MAGNITUDE_ICN_AUTH_TOKEN: authorization,
   HF_HUB_DISABLE_IMPLICIT_TOKEN: "1",

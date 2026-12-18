@@ -95,7 +95,7 @@ struct Served {
 impl Served {
     /// Model instances over the store, releasing an idle model after `idle_timeout`, and the
     /// protocol router mounted on them.
-    fn harness(&self, idle_timeout: Duration, namespace: &str) -> Harness {
+    fn harness(&self, idle_timeout: Duration, namespace: &str, strict_model_names: bool) -> Harness {
         let instances = ModelInstances::start(ResidencyEnvironment {
             models: self.inventory.clone(),
             model_variants: self.resolver.clone(),
@@ -107,6 +107,7 @@ impl Served {
             device: DeviceLock::default(),
             measurement: self.measurement.clone(),
             instance_id_namespace: namespace.to_owned(),
+            strict_model_names,
         });
         let router = app(
             AppState::new().with_model_controller(Arc::new(instances.clone())),
@@ -125,7 +126,7 @@ struct Resident {
 
 async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
     let (served, volumes) = served(&arguments).await?;
-    let main = served.harness(Duration::from_secs(3600), "main");
+    let main = served.harness(Duration::from_secs(3600), "main", false);
     let services = managed_model_services(
         served.resolver.clone(),
         served.downloads.clone(),
@@ -133,7 +134,17 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
         Arc::new(main.instances.clone()),
     )?;
     let (first, second) = ready_pair(&services, &arguments).await?;
+    strict_model_routing(&served, &first).await;
     let resident = ensured(&main, &first, served.serving.clone()).await?;
+    assert_eq!(
+        main.instances
+            .resolve_inference_model(Some("cloud-model"))
+            .await
+            .unwrap()
+            .as_str(),
+        first,
+        "an unknown name still selects the active model by default",
+    );
     hardware(&main, &served, volumes, &resident.device).await?;
     completions(&main, &first).await?;
     let replacement = join_and_replace(&main, &first, &second, &resident).await?;
@@ -361,6 +372,32 @@ async fn hardware(
             .collect::<Vec<_>>()
     );
     Ok(())
+}
+
+/// Strict mode rejects an unknown name through the protocol router without loading a model.
+async fn strict_model_routing(served: &Served, installed: &str) {
+    let strict = served.harness(Duration::from_secs(3600), "strict-routing", true);
+    assert_eq!(
+        strict.instances
+            .resolve_inference_model(Some(installed))
+            .await
+            .unwrap()
+            .as_str(),
+        installed,
+    );
+    let (status, body) = post(
+        &strict.router,
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "cloud-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 1,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "model_not_found", "{body}");
+    strict.instances.shutdown();
 }
 
 /// A completion through the mounted protocol router, on the lease, then concurrent ones.
@@ -606,7 +643,7 @@ async fn crash(main: &Harness, first: &str) -> anyhow::Result<()> {
 
 /// Idle: an unleased ready instance is released after its idle timeout.
 async fn idle(served: &Served, first: &str) -> anyhow::Result<()> {
-    let idle = served.harness(Duration::from_secs(2), "idle");
+    let idle = served.harness(Duration::from_secs(2), "idle", false);
     let resident = idle.instances.ensure_resident(first.to_owned()).await?;
     let worker = worker_pid().expect("ready worker");
     let started = Instant::now();
