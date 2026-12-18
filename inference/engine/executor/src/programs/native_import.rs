@@ -8,7 +8,7 @@ use crate::{
 };
 use magnitude_kernels::{import_dense, packing_bound, repack_weight};
 use seismic_io::Want;
-use seismic::{NativeKernel, NativeTensorBatch, Tensor};
+use seismic::{NativeKernel, NativeTensorBatch, Tensor, memory::TransientBuffer};
 
 pub struct NativeImportProgram {
     identity: WeightStorageIdentity,
@@ -112,8 +112,20 @@ pub(crate) fn fill_staged_source(
         return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
     }
     if plan.host_prepared() {
-        let bytes = stored_source_bytes(stored)?;
-        let bytes = crate::import_transforms::upload_bytes(plan, stored, bytes).map_err(transfer)?;
+        let raw = stored_source_bytes(stored)?;
+        if let Some(base) = upload.shared_address() {
+            let length = usize::try_from(upload.byte_len())
+                .map_err(|_| transfer("transformed source exceeds the host address range".into()))?;
+            // SAFETY: the upload is this import's alone, bound to no device work
+            // until it is filled (`ResourceAllocator::import_workspace`), and its
+            // `length` bytes from its first byte are its own (its byte length).
+            let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), length) };
+            crate::import_transforms::upload_bytes_into(plan, stored, raw, dst)
+                .map_err(transfer)?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
+        let bytes = crate::import_transforms::upload_bytes(plan, stored, raw).map_err(transfer)?;
         if upload.byte_len() != bytes.len() as u64 {
             return Err(transfer("transformed source byte length differs from its tensor".into()));
         }
@@ -145,7 +157,7 @@ fn slice_transformed_upload_bytes(
     plan: &crate::WeightPlan,
     stored: &Stored,
     transformed: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     let shape = &plan.descriptor.shape;
     if plan.upload != plan.source {
         return crate::mesh::slice_raw_bytes(
@@ -178,16 +190,18 @@ fn slice_transformed_upload_bytes(
     }
 }
 
-/// The artifact bytes of one stored source tensor ([`stream_stored`]).
-pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitError> {
+/// The artifact bytes of one stored source tensor, backed by OS anonymous
+/// pages for large (`>= 1 MiB`) tensors so dropping returns physical RAM
+/// immediately rather than retaining multi-GB slabs in `malloc`.
+pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<TransientBuffer, SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
-    let length = usize::try_from(stored.file_range().2)
+    let (source, offset, length) = stored.file_range();
+    let length = usize::try_from(length)
         .map_err(|_| transfer("stored tensor exceeds the host address range".into()))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
+    let mut bytes = TransientBuffer::zeroed(length)
         .map_err(|error| transfer(format!("stored tensor of {length} bytes: {error}")))?;
-    stream_stored(stored, &mut |_, chunk| Ok(bytes.extend_from_slice(chunk)))
+    source
+        .read_into_for(offset, &mut bytes, Want::undated(0.))
         .map_err(|error| transfer(error.to_string()))?;
     Ok(bytes)
 }
@@ -607,7 +621,9 @@ mod tests {
         assert_eq!(upload.read_to_host().unwrap(), values);
 
         // A transformed weight uploads the host's transformed bytes: swapping
-        // adjacent elements swaps each pair of words.
+        // adjacent elements swaps each pair of words. Because the tensor is
+        // >= 1 MiB, `stored_source_bytes` uses OS-mapped pages rather than `malloc`.
+        assert!(stored_source_bytes(&stored).unwrap().is_mapped());
         let swap =
             vec![magnitude_family_contracts::ImportTransform::PermuteRows { order: vec![1, 0] }];
         fill_staged_source(&stored, &plan(swap), &mut upload).unwrap();
@@ -979,8 +995,8 @@ mod tests {
         let transformed = crate::import_transforms::apply(
             &descriptor,
             &shape,
-            raw_codes.clone(),
-            Some(&raw_grid),
+            TransientBuffer::from_slice(&raw_codes).unwrap(),
+            Some(TransientBuffer::from_slice(&raw_grid).unwrap()),
             &[],
         )
         .expect("import_transforms::apply");

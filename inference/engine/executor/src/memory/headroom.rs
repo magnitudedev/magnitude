@@ -43,6 +43,33 @@ pub(crate) fn scarcity_threshold(reclaim_band: u64, unit: u64, others_step: u64)
     reclaim_band.saturating_add(unit).saturating_add(others_step)
 }
 
+/// Operating headroom withheld when a streamable MoE falls back from an
+/// elastic `WholeForm::Bank` (which has tens of GBs of shrinkable expert-bank
+/// cache) to inelastic `WholeForm::Resident` (`dev_bank_cache = 0`, zero
+/// shrink capacity).
+///
+/// Without this cushion, a streamable MoE that misses `WholeForm::Bank` by a
+/// few hundred MiB can lock into `WholeForm::Resident` with <1% free margin
+/// and immediately hit `FloorShort` on Request 1 at the first OS RAM jitter
+/// or `dev_guarantee` rise, instead of choosing elastic `PlanForm::Streamed`
+/// (which holds ~95%+ of experts with full `FloorShort` immunity).
+///
+/// Scales continuously and monotonically with store `capacity` (`capacity / 24`,
+/// clamped to `[512 MiB, 2 GiB]` on real `>= 4 GiB` stores), floored at
+/// `2 * reclaim_band` so OS active reclaim jitter never crosses into committed
+/// memory, and bounded by `capacity / 16` so headroom never consumes an
+/// excessive fraction of smaller stores.
+pub(crate) fn streamable_resident_cushion(capacity: u64, reclaim_band: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let scaled = if capacity >= 4 * GIB {
+        (capacity / 24).clamp(512 * MIB, 2 * GIB)
+    } else {
+        0
+    };
+    scaled.max(reclaim_band.saturating_mul(2)).min(capacity / 16)
+}
+
 /// Bounded elastic-bank VRAM headroom kept free on non-WDDM discrete CUDA
 /// devices (`DiscreteCacheReservePolicy::Fixed`).
 ///

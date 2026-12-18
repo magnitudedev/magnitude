@@ -6388,8 +6388,7 @@ mod scale_grid_tests {
             .unwrap();
         let plan = plan(&artifact.directory().tensors, &descriptor, layout).unwrap();
         let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-        let (source, offset, nbytes) = stored.file_range();
-        let codes = source.read(offset, nbytes as usize).unwrap();
+        let codes = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
         let blocks = crate::import_transforms::upload_bytes(&plan, &stored, codes)?;
         let values = crate::import_transforms::dequantize(plan.source, weight.shape, &blocks).unwrap();
         let values = values.chunks_exact(4).map(|value| f32::from_le_bytes(value.try_into().unwrap())).collect();
@@ -6716,8 +6715,7 @@ mod scale_grid_tests {
         assert_eq!((planned.source, planned.upload, planned.shape.clone()), (source, source, vec![640, 256]));
         assert_eq!(Some(planned.source_bytes), source.canonical_byte_len(&[640, 256]).ok());
         let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-        let (file, offset, nbytes) = stored.file_range();
-        let codes = file.read(offset, nbytes as usize).unwrap();
+        let codes = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
         let blocks = crate::import_transforms::upload_bytes(&planned, &stored, codes).unwrap();
         let values = crate::import_transforms::dequantize(planned.source, &planned.shape, &blocks).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -6847,8 +6845,7 @@ mod scale_grid_tests {
         let planned = plan(&artifact.directory().tensors, &descriptor, Layout::Rows8).unwrap();
         assert_eq!((planned.source, planned.shape.clone()), (Element::bf16(), vec![3 * 8192, 4]));
         let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-        let (file, offset, nbytes) = stored.file_range();
-        let own = file.read(offset, nbytes as usize).unwrap();
+        let own = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
         let uploaded = crate::import_transforms::upload_bytes(&planned, &stored, own).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(uploaded, (0..3).flat_map(plane).collect::<Vec<_>>());
@@ -6895,8 +6892,7 @@ mod scale_grid_tests {
                 (Element::bf16(), vec![stored[0] * stored[1], stored[2]])
             );
             let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-            let (file, offset, nbytes) = stored.file_range();
-            let own = file.read(offset, nbytes as usize).unwrap();
+            let own = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
             let uploaded = crate::import_transforms::upload_bytes(&planned, &stored, own).unwrap();
             assert!(uploaded == stack(index), "{name}: the upload differs from the stored bytes");
         }
@@ -7110,8 +7106,7 @@ mod scale_grid_tests {
             .unwrap();
             let planned = out.remove(0);
             let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-            let (file, offset, nbytes) = stored.file_range();
-            let raw = file.read(offset, nbytes as usize).unwrap();
+            let raw = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
             let uploaded = crate::import_transforms::upload_bytes(&planned, &stored, raw).unwrap();
             let decoded: Vec<f32> = uploaded
                 .chunks_exact(4)

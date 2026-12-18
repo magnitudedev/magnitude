@@ -2711,6 +2711,11 @@ pub fn assess_execution_fit_with_priced_bank(
             return fits_with_bank(&bank.form.structure, bank.form.draft.load(), Some(sized), &charge, fit, true);
         }
     }
+    let resident_budget = if forms.bank().is_some() {
+        budget.for_streamable_resident()
+    } else {
+        budget
+    };
     let resident = match forms.resident() {
         Some(resident) => {
             let resident_bounds = resident.structure.context_bounds(
@@ -2725,7 +2730,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 &resident.draft,
                 pricing,
             )?;
-            let base_fit = whole_budget.fit(topology, device, &charge)?;
+            let base_fit = resident_budget.fit(topology, device, &charge)?;
             if !holds(&base_fit) {
                 Some(base_fit)
             } else {
@@ -2750,7 +2755,7 @@ pub fn assess_execution_fit_with_priced_bank(
                     );
                 }
                 let floor_charge = charge.clone().with_idle_class_demand(floor_idle);
-                let fit = whole_budget.fit_resident(topology, device, &floor_charge)?;
+                let fit = resident_budget.fit_resident(topology, device, &floor_charge)?;
                 if holds(&fit) {
                     return fits_with_bank(
                         &resident.structure,

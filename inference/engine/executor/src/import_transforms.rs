@@ -19,7 +19,7 @@ use magnitude_family_contracts::{
     ImportTransform, ProgressiveCodeDepth, ProgressivePlane, RowPart, ScaleCodes,
     ScaledActivations, WeightDescriptor,
 };
-use seismic::{Element, GgufScales, Grid, GridScale};
+use seismic::{Element, GgufScales, Grid, GridScale, memory::TransientBuffer};
 
 /// Whether the importer can apply `descriptor`'s transforms to a tensor
 /// stored as `source` with `stored` shape, making the shape `descriptor`
@@ -278,8 +278,8 @@ pub(crate) fn placement(
 /// (`ImportTransform::AppendRows`): its own, and its grid's of block scales
 /// where it is under one.
 pub(crate) struct PartBytes {
-    pub bytes: Vec<u8>,
-    pub grid: Option<Vec<u8>>,
+    pub bytes: TransientBuffer,
+    pub grid: Option<TransientBuffer>,
 }
 
 /// The logical source bytes of a tensor with `stored` shape, after
@@ -290,12 +290,13 @@ pub(crate) struct PartBytes {
 pub(crate) fn apply(
     descriptor: &WeightDescriptor,
     stored: &[u64],
-    bytes: Vec<u8>,
-    grid: Option<&[u8]>,
+    bytes: TransientBuffer,
+    grid: Option<TransientBuffer>,
     parts: &[PartBytes],
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     let mut shape = stored.to_vec();
     let mut planes = Planes { own: bytes, grid: None };
+    let mut grid = grid;
     let mut scale_codes = None;
     for transform in &descriptor.transforms {
         match transform {
@@ -312,11 +313,16 @@ pub(crate) fn apply(
                 // A part's codes follow the codes before them, its grid the
                 // grid before it: whole tile rows each (`admit`).
                 for (RowPart { rows, .. }, part) in appended.iter().zip(parts) {
-                    planes.own.extend_from_slice(&part.bytes);
+                    planes
+                        .own
+                        .extend_from_slice(&part.bytes)
+                        .map_err(|error| format!("{:?}: append part bytes: {error}", descriptor.name))?;
                     match (&mut planes.grid, &part.grid, scale_codes) {
                         (Some((grid, _)), Some(added), Some(codes)) => {
                             check_scales(codes, added)?;
-                            grid.extend_from_slice(added);
+                            grid.extend_from_slice(added).map_err(|error| {
+                                format!("{:?}: append part grid: {error}", descriptor.name)
+                            })?;
                         }
                         (None, None, _) => {}
                         _ => unreachable!("an admitted part is under a grid exactly when its tensor is"),
@@ -325,16 +331,18 @@ pub(crate) fn apply(
                 }
             }
             ImportTransform::ScaleBlocks { tile, codes, .. } => {
-                let grid = grid.expect("a weight under a scale grid is stored with it");
-                check_scales(*codes, grid)?;
+                let grid = grid
+                    .take()
+                    .expect("a weight under a scale grid is stored with it");
+                check_scales(*codes, &grid)?;
                 scale_codes = Some(*codes);
-                planes.grid = Some((grid.to_vec(), to_usize(tile[0])?));
+                planes.grid = Some((grid, to_usize(tile[0])?));
             }
             ImportTransform::Rows(range) => {
                 let rows = RowLayout::of(&shape)?;
                 let (start, count) = (to_usize(range.start)?, to_usize(range.rows)?);
                 for (plane, per) in planes.each() {
-                    *plane = rows.select(plane, per, start, count);
+                    *plane = rows.select(plane, per, start, count)?;
                 }
                 *shape
                     .iter_mut()
@@ -347,7 +355,7 @@ pub(crate) fn apply(
                 let order = order.iter().map(|&row| to_usize(row)).collect::<Result<Vec<_>, _>>()?;
                 for (plane, per) in planes.each() {
                     assert_eq!(per, 1, "an admitted permutation moves rows of their own scales");
-                    *plane = rows.permute(plane, &order);
+                    *plane = rows.permute(plane, &order)?;
                 }
             }
             ImportTransform::Flatten => shape = vec![shape.iter().product()],
@@ -390,7 +398,7 @@ pub(crate) fn apply(
             }
         }
     }
-    Ok(planes.planar(&shape))
+    planes.planar(&shape)
 }
 
 /// Whether the F32 scales of `grid` (`codes`) are ones the engine reads
@@ -409,13 +417,13 @@ fn check_scales(codes: ScaleCodes, grid: &[u8]) -> Result<(), String> {
 /// block scales the grid's, each of whose rows scales a tile's rows of the
 /// tensor (the count beside it).
 struct Planes {
-    own: Vec<u8>,
-    grid: Option<(Vec<u8>, usize)>,
+    own: TransientBuffer,
+    grid: Option<(TransientBuffer, usize)>,
 }
 
 impl Planes {
     /// Each plane, with the rows of the tensor each of its rows covers.
-    fn each(&mut self) -> impl Iterator<Item = (&mut Vec<u8>, usize)> {
+    fn each(&mut self) -> impl Iterator<Item = (&mut TransientBuffer, usize)> {
         std::iter::once((&mut self.own, 1))
             .chain(self.grid.as_mut().map(|(grid, rows)| (grid, *rows)))
     }
@@ -424,12 +432,12 @@ impl Planes {
     /// as the source lays them (`seismic::GgufScales::Grid`): each matrix's
     /// (every axis before the last two counts matrices) codes, then its
     /// grid.
-    fn planar(self, shape: &[u64]) -> Vec<u8> {
+    fn planar(self, shape: &[u64]) -> Result<TransientBuffer, String> {
         let Some((grid, _)) = self.grid else {
-            return self.own;
+            return Ok(self.own);
         };
         if self.own.is_empty() && grid.is_empty() {
-            return Vec::new();
+            return Ok(TransientBuffer::new());
         }
         let matrices = shape[..shape.len().saturating_sub(2)].iter().product::<u64>() as usize;
         let (codes, scales) = (self.own.len() / matrices, grid.len() / matrices);
@@ -437,11 +445,25 @@ impl Planes {
             self.own.len() == codes * matrices && grid.len() == scales * matrices,
             "a stack's codes and grid are its matrices'"
         );
-        self.own
+        let total = self
+            .own
+            .len()
+            .checked_add(grid.len())
+            .ok_or("planar output byte length overflows usize")?;
+        let mut out = TransientBuffer::zeroed(total)
+            .map_err(|error| format!("planar output buffer of {total} bytes: {error}"))?;
+        let stride = codes + scales;
+        for (index, (c, g)) in self
+            .own
             .chunks_exact(codes)
             .zip(grid.chunks_exact(scales))
-            .flat_map(|(codes, grid)| [codes, grid].concat())
-            .collect()
+            .enumerate()
+        {
+            let base = index * stride;
+            out[base..base + codes].copy_from_slice(c);
+            out[base + codes..base + stride].copy_from_slice(g);
+        }
+        Ok(out)
     }
 }
 
@@ -454,11 +476,11 @@ impl Planes {
 pub(crate) fn upload_bytes(
     plan: &crate::WeightPlan,
     stored: &Stored,
-    bytes: Vec<u8>,
-) -> Result<Vec<u8>, String> {
+    bytes: TransientBuffer,
+) -> Result<TransientBuffer, String> {
     let shape = stored.shape();
     if let Some((plane, placement)) = placement(&plan.descriptor, shape, plan.source)? {
-        return Ok(crate::progressive::plane(plane, &placement, &bytes));
+        return crate::progressive::plane(plane, &placement, &bytes);
     }
     if plan.descriptor.is_shortlist() {
         return upload_shortlist_bytes(&plan.descriptor, shape, plan.source, &bytes);
@@ -511,11 +533,51 @@ pub(crate) fn upload_bytes(
         .map(|part| part.read().map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let (descriptor, source, upload) = (&plan.descriptor, plan.source, plan.upload);
-    let transformed = apply(descriptor, shape, bytes, grid.as_deref(), &parts)?;
+    let transformed = apply(descriptor, shape, bytes, grid, &parts)?;
     if upload == source {
         return Ok(transformed);
     }
     dequantize(source, &descriptor.shape, &transformed)
+}
+
+/// As [`upload_bytes`], writing directly into caller-owned `dst` (e.g. a
+/// unified-memory upload tensor's `shared_address()`) to avoid double-buffering
+/// large transformed outputs whenever the transform produces its result into a
+/// pre-sized slice.
+pub(crate) fn upload_bytes_into(
+    plan: &crate::WeightPlan,
+    stored: &Stored,
+    bytes: TransientBuffer,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let shape = stored.shape();
+    if let Some((plane, placement)) = placement(&plan.descriptor, shape, plan.source)? {
+        return crate::progressive::plane_into(plane, &placement, &bytes, dst);
+    }
+    if plan.descriptor.is_shortlist() {
+        return upload_shortlist_bytes_into(&plan.descriptor, shape, plan.source, &bytes, dst);
+    }
+    if plan.descriptor.is_draft_q4_0() {
+        return crate::shortlist::quantize_q4_0_into(plan.source, shape, &bytes, dst);
+    }
+    if plan.descriptor.is_draft_q8_0() {
+        return crate::shortlist::quantize_q8_0_into(plan.source, shape, &bytes, dst);
+    }
+    if plan.upload != plan.source
+        && plan
+            .descriptor
+            .transforms
+            .iter()
+            .all(|t| matches!(t, ImportTransform::ScaleByTensor { .. }))
+    {
+        return dequantize_into(plan.source, &plan.descriptor.shape, &bytes, dst);
+    }
+    let produced = upload_bytes(plan, stored, bytes)?;
+    if dst.len() != produced.len() {
+        return Err("transformed source byte length differs from its tensor".into());
+    }
+    dst.copy_from_slice(&produced);
+    Ok(())
 }
 
 /// Produce the `gguf_q2_0` upload bytes for a shortlist descriptor (`[Shortlist]`
@@ -526,7 +588,7 @@ fn upload_shortlist_bytes(
     stored_shape: &[u64],
     source: Element,
     bytes: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     let logical_shape = admit(descriptor, stored_shape, source)?;
     let slice = match descriptor.transforms[..] {
         [ImportTransform::Shortlist] => bytes,
@@ -538,6 +600,26 @@ fn upload_shortlist_bytes(
         _ => unreachable!("is_shortlist only admits [Shortlist] or [Rows, Shortlist]"),
     };
     crate::shortlist::quantize(source, &logical_shape, slice)
+}
+
+fn upload_shortlist_bytes_into(
+    descriptor: &WeightDescriptor,
+    stored_shape: &[u64],
+    source: Element,
+    bytes: &[u8],
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let logical_shape = admit(descriptor, stored_shape, source)?;
+    let slice = match descriptor.transforms[..] {
+        [ImportTransform::Shortlist] => bytes,
+        [ImportTransform::Rows(range), ImportTransform::Shortlist] => {
+            let rows = RowLayout::of(stored_shape)?;
+            let (start, count) = (to_usize(range.start)?, to_usize(range.rows)?);
+            rows.select_matrix_slice(bytes, 1, start, count)
+        }
+        _ => unreachable!("is_shortlist only admits [Shortlist] or [Rows, Shortlist]"),
+    };
+    crate::shortlist::quantize_into(source, &logical_shape, slice, dst)
 }
 
 /// Where the scales of a weight `descriptor` names are
@@ -637,7 +719,17 @@ pub(crate) fn assemble_row(
         ));
     }
     // A stored table appends no parts (`push_stored_table`).
-    apply(descriptor, &[1, width], own.to_vec(), grid.first().copied(), &[])
+    let own = TransientBuffer::from_slice(own)
+        .map_err(|error| format!("{:?}: row bytes: {error}", descriptor.name))?;
+    let grid = grid
+        .first()
+        .copied()
+        .map(|g| {
+            TransientBuffer::from_slice(g)
+                .map_err(|error| format!("{:?}: row grid: {error}", descriptor.name))
+        })
+        .transpose()?;
+    apply(descriptor, &[1, width], own, grid, &[]).map(TransientBuffer::into_vec)
 }
 
 /// Whether `scale`, an F32 block scale (`ScaleCodes::F32`), is one the
@@ -715,9 +807,13 @@ fn decode_dense_f64(dtype: seismic::DType, bytes: &[u8]) -> Result<Vec<f64>, Str
 
 /// Map each element `g` of a dense 1D vector to `sqrt(1 - sigmoid(g)^2)` in
 /// F64, stably avoiding cancellation for large positive `g`, rounded to F32.
-fn transform_spherical_residual_skip(dtype: seismic::DType, bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn transform_spherical_residual_skip(
+    dtype: seismic::DType,
+    bytes: &[u8],
+) -> Result<TransientBuffer, String> {
     let values = decode_dense_f64(dtype, bytes)?;
-    let mut out = Vec::with_capacity(values.len() * 4);
+    let mut out = TransientBuffer::with_capacity(values.len() * 4)
+        .map_err(|error| format!("spherical residual skip output buffer: {error}"))?;
     for g in values {
         let s = 1.0 / (1.0 + (-g).exp());
         let r = if g < 1.0 {
@@ -725,7 +821,8 @@ fn transform_spherical_residual_skip(dtype: seismic::DType, bytes: &[u8]) -> Res
         } else {
             s * (2.0 * (-g).exp() + (-2.0 * g).exp()).sqrt()
         };
-        out.extend_from_slice(&(r as f32).to_le_bytes());
+        out.extend_from_slice(&(r as f32).to_le_bytes())
+            .map_err(|error| format!("spherical residual skip output buffer: {error}"))?;
     }
     Ok(out)
 }
@@ -737,7 +834,7 @@ fn transform_multiply_by_sigmoid(
     bytes: &[u8],
     companion_dtype: seismic::DType,
     companion_bytes: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     let weights = decode_dense_f64(dtype, bytes)?;
     let gates = decode_dense_f64(companion_dtype, companion_bytes)?;
     if weights.len() != gates.len() {
@@ -747,10 +844,12 @@ fn transform_multiply_by_sigmoid(
             gates.len()
         ));
     }
-    let mut out = Vec::with_capacity(weights.len() * 4);
+    let mut out = TransientBuffer::with_capacity(weights.len() * 4)
+        .map_err(|error| format!("multiply-by-sigmoid output buffer: {error}"))?;
     for (w, g) in weights.into_iter().zip(gates) {
         let s = 1.0 / (1.0 + (-g).exp());
-        out.extend_from_slice(&((w * s) as f32).to_le_bytes());
+        out.extend_from_slice(&((w * s) as f32).to_le_bytes())
+            .map_err(|error| format!("multiply-by-sigmoid output buffer: {error}"))?;
     }
     Ok(out)
 }
@@ -852,29 +951,40 @@ impl RowLayout {
     /// Rows `start..start + count` of each matrix of `plane`, a row of
     /// whose covers `per` of the tensor's rows, which the range starts and
     /// ends on ([`admit_transforms`]).
-    fn select(&self, plane: &[u8], per: usize, start: usize, count: usize) -> Vec<u8> {
-        let mut selected = Vec::with_capacity(
-            self.matrices * (count / per) * self.row_bytes(plane, per),
-        );
+    fn select(
+        &self,
+        plane: &[u8],
+        per: usize,
+        start: usize,
+        count: usize,
+    ) -> Result<TransientBuffer, String> {
+        let total = self.matrices * (count / per) * self.row_bytes(plane, per);
+        let mut selected = TransientBuffer::with_capacity(total)
+            .map_err(|error| format!("row selection buffer of {total} bytes: {error}"))?;
         for matrix in 0..self.matrices {
-            selected.extend_from_slice(&plane[self.matrix_range(plane, per, matrix, start, count)]);
+            selected
+                .extend_from_slice(&plane[self.matrix_range(plane, per, matrix, start, count)])
+                .map_err(|error| format!("row selection buffer: {error}"))?;
         }
-        selected
+        Ok(selected)
     }
 
     /// `plane`'s rows, each a row of the tensor, each group of
     /// `order.len()` of them in `order`.
-    fn permute(&self, plane: &[u8], order: &[usize]) -> Vec<u8> {
+    fn permute(&self, plane: &[u8], order: &[usize]) -> Result<TransientBuffer, String> {
         let row_bytes = self.row_bytes(plane, 1);
         let period = order.len();
-        let mut permuted = Vec::with_capacity(plane.len());
+        let mut permuted = TransientBuffer::with_capacity(plane.len())
+            .map_err(|error| format!("row permutation buffer of {} bytes: {error}", plane.len()))?;
         for group in 0..self.matrices * self.rows / period {
             for &stored_row in order {
                 let first = (group * period + stored_row) * row_bytes;
-                permuted.extend_from_slice(&plane[first..first + row_bytes]);
+                permuted
+                    .extend_from_slice(&plane[first..first + row_bytes])
+                    .map_err(|error| format!("row permutation buffer: {error}"))?;
             }
         }
-        permuted
+        Ok(permuted)
     }
 }
 
@@ -884,15 +994,38 @@ fn to_usize(value: u64) -> Result<usize, String> {
 
 /// The F32 little-endian values of a `shape` tensor stored as `source`
 /// (`bytes`): fast native SIMD decode via the registered `rows16` conversion
-/// and CPU row-decode components (`Element::decode_f32_bytes_host`). Exact: a
-/// packed value (a scale times a code, plus optional bias) is an F32 value.
-pub(crate) fn dequantize(source: Element, shape: &[u64], bytes: &[u8]) -> Result<Vec<u8>, String> {
-    source.decode_f32_bytes_host(shape, bytes).ok_or_else(|| {
-        format!(
-            "{} cannot be dequantized on the host for shape {shape:?}",
-            source.name()
-        )
-    })
+/// and CPU row-decode components (`Element::decode_f32_bytes_into_host`). Exact:
+/// a packed value (a scale times a code, plus optional bias) is an F32 value.
+pub(crate) fn dequantize(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+) -> Result<TransientBuffer, String> {
+    let elements = crate::planning::elements(shape)
+        .and_then(|count| usize::try_from(count).ok())
+        .and_then(|count| count.checked_mul(4))
+        .ok_or_else(|| format!("dequantize byte length overflows for shape {shape:?}"))?;
+    let mut out = TransientBuffer::zeroed(elements)
+        .map_err(|error| format!("dequantize output buffer of {elements} bytes: {error}"))?;
+    dequantize_into(source, shape, bytes, &mut out)?;
+    Ok(out)
+}
+
+/// As [`dequantize`], writing directly into caller-owned `out`.
+pub(crate) fn dequantize_into(
+    source: Element,
+    shape: &[u64],
+    bytes: &[u8],
+    out: &mut [u8],
+) -> Result<(), String> {
+    source
+        .decode_f32_bytes_into_host(shape, bytes, out)
+        .ok_or_else(|| {
+            format!(
+                "{} cannot be dequantized on the host for shape {shape:?}",
+                source.name()
+            )
+        })
 }
 
 #[cfg(test)]
@@ -906,6 +1039,10 @@ mod tests {
             shape: shape.to_vec(),
             transforms,
         }
+    }
+
+    fn tb(bytes: impl AsRef<[u8]>) -> TransientBuffer {
+        TransientBuffer::from_slice(bytes.as_ref()).unwrap()
     }
 
     fn f32s(values: &[f32]) -> Vec<u8> {
@@ -923,7 +1060,7 @@ mod tests {
         let weight = descriptor(&[2, 2, 2], transforms);
         assert_eq!(admit(&weight, &stored, Element::f32()).unwrap(), [2, 2, 2]);
         let values = (0..12).map(|value| value as f32).collect::<Vec<_>>();
-        let out = apply(&weight, &stored, f32s(&values), None, &[]).unwrap();
+        let out = apply(&weight, &stored, tb(f32s(&values)), None, &[]).unwrap();
         assert_eq!(out, f32s(&[2., 3., 4., 5., 8., 9., 10., 11.]));
     }
 
@@ -938,7 +1075,7 @@ mod tests {
         admit(&weight, &stored, q8).unwrap();
         // One Q8_0 block (34 bytes) per row; rows tagged by their first byte.
         let bytes = (0..4u8).flat_map(|row| vec![row; 34]).collect::<Vec<_>>();
-        let out = apply(&weight, &stored, bytes, None, &[]).unwrap();
+        let out = apply(&weight, &stored, tb(bytes), None, &[]).unwrap();
         let tags = out.chunks(34).map(|row| row[0]).collect::<Vec<_>>();
         assert_eq!(tags, [1, 0, 3, 2]);
     }
@@ -948,7 +1085,7 @@ mod tests {
         let weight = descriptor(&[2], vec![ImportTransform::Scale { factor: 0.5 }]);
         assert!(admit(&weight, &[2], Element::bf16()).is_err());
         admit(&weight, &[2], Element::f32()).unwrap();
-        let out = apply(&weight, &[2], f32s(&[3.0, -1.0]), None, &[]).unwrap();
+        let out = apply(&weight, &[2], tb(f32s(&[3.0, -1.0])), None, &[]).unwrap();
         assert_eq!(out, f32s(&[1.5, -0.5]));
     }
 
@@ -968,7 +1105,7 @@ mod tests {
         assert!(admit(&vector, &[4], Element::f32()).is_err());
         let values = f32s(&[1., 2., 3., 4., 5., 6., 7., 8.]);
         assert_eq!(
-            apply(&table, &[1, 2, 4], values.clone(), None, &[]).unwrap(),
+            apply(&table, &[1, 2, 4], tb(&values), None, &[]).unwrap(),
             values
         );
         let scale = || ImportTransform::ScaleByTensor {
@@ -980,7 +1117,7 @@ mod tests {
         assert_eq!(admit(&scaled, &[2, 32], q8).unwrap(), [2, 32]);
         assert_eq!(scale_tensor(&scaled), Some("w.scale"));
         let bytes = vec![7u8; 68];
-        assert_eq!(apply(&scaled, &[2, 32], bytes.clone(), None, &[]).unwrap(), bytes);
+        assert_eq!(apply(&scaled, &[2, 32], tb(&bytes), None, &[]).unwrap(), bytes);
         // A flattened matrix has no matrices to scale; one scale per weight.
         let flattened = descriptor(&[64], vec![scale(), ImportTransform::Flatten]);
         assert!(admit(&flattened, &[2, 32], Element::f32()).is_err());
@@ -1014,16 +1151,16 @@ mod tests {
         assert_eq!(admit(&matrix, &[1, 2], Element::bf16()).unwrap(), [4, 2]);
         let bytes = |values: std::ops::Range<u8>| values.flat_map(|value| [value, 0x3f]).collect::<Vec<_>>();
         let parts = [
-            PartBytes { bytes: bytes(2..6), grid: None },
-            PartBytes { bytes: bytes(6..8), grid: None },
+            PartBytes { bytes: tb(bytes(2..6)), grid: None },
+            PartBytes { bytes: tb(bytes(6..8)), grid: None },
         ];
-        let out = apply(&matrix, &[1, 2], bytes(0..2), None, &parts).unwrap();
+        let out = apply(&matrix, &[1, 2], tb(bytes(0..2)), None, &parts).unwrap();
         assert_eq!(out, bytes(0..8));
-        assert!(apply(&matrix, &[1, 2], bytes(0..2), None, &parts[..1]).is_err());
+        assert!(apply(&matrix, &[1, 2], tb(bytes(0..2)), None, &parts[..1]).is_err());
         let vector = descriptor(&[3], vec![ImportTransform::AppendRows { parts: vec![part("b", 2)] }]);
         assert_eq!(admit(&vector, &[1], Element::f32()).unwrap(), [3]);
-        let tail = [PartBytes { bytes: f32s(&[2., 3.]), grid: None }];
-        assert_eq!(apply(&vector, &[1], f32s(&[1.]), None, &tail).unwrap(), f32s(&[1., 2., 3.]));
+        let tail = [PartBytes { bytes: tb(f32s(&[2., 3.])), grid: None }];
+        assert_eq!(apply(&vector, &[1], tb(f32s(&[1.])), None, &tail).unwrap(), f32s(&[1., 2., 3.]));
         // A packed vector's elements are no whole blocks to move.
         let q8 = Element::named("gguf_q8_0").unwrap();
         let packed = descriptor(&[64], vec![ImportTransform::AppendRows { parts: vec![part("b", 32)] }]);
@@ -1049,7 +1186,7 @@ mod tests {
         admit(&stack, &[2, 2, 64], source).unwrap();
         let codes = (0..4u8).flat_map(|row| [row; 64]).collect::<Vec<_>>();
         let scales = (100..108u8).collect::<Vec<_>>();
-        let planar = apply(&stack, &[2, 2, 64], codes.clone(), Some(&scales), &[]).unwrap();
+        let planar = apply(&stack, &[2, 2, 64], tb(&codes), Some(tb(&scales)), &[]).unwrap();
         assert_eq!(planar, [&codes[..128], &scales[..4], &codes[128..], &scales[4..]].concat());
         assert_eq!(planar.len() as u64, source.canonical_byte_len(&[2, 2, 64]).unwrap());
         // A [96, 32] matrix under [32, 32] tiles: rows 32..96 are its codes'
@@ -1062,7 +1199,7 @@ mod tests {
         let scales = [7u8, 8, 9];
         let taken = rows(32, 64);
         assert_eq!(admit(&taken, &[96, 32], source).unwrap(), [64, 32]);
-        assert_eq!(apply(&taken, &[96, 32], codes.clone(), Some(&scales), &[]).unwrap(), [&codes[32 * 32..], &scales[1..]].concat());
+        assert_eq!(apply(&taken, &[96, 32], tb(&codes), Some(tb(scales)), &[]).unwrap(), [&codes[32 * 32..], &scales[1..]].concat());
         let error = admit(&rows(16, 32), &[96, 32], source).unwrap_err();
         assert!(error.contains("tiles of 32 rows"), "{error}");
     }
@@ -1087,10 +1224,10 @@ mod tests {
         let stored = weight(96, vec![part("k", 32), part("v", 32)]);
         assert_eq!(admit(&stored, &[32, 32], source).unwrap(), [96, 32]);
         let parts = [
-            PartBytes { bytes: codes(32, 2), grid: Some(vec![12]) },
-            PartBytes { bytes: codes(32, 3), grid: Some(vec![13]) },
+            PartBytes { bytes: tb(codes(32, 2)), grid: Some(tb([12])) },
+            PartBytes { bytes: tb(codes(32, 3)), grid: Some(tb([13])) },
         ];
-        let out = apply(&stored, &[32, 32], codes(32, 1), Some(&[11]), &parts).unwrap();
+        let out = apply(&stored, &[32, 32], tb(codes(32, 1)), Some(tb([11])), &parts).unwrap();
         assert_eq!(out, [codes(32, 1), codes(32, 2), codes(32, 3), vec![11, 12, 13]].concat());
         assert_eq!(out.len() as u64, source.canonical_byte_len(&[96, 32]).unwrap());
         let error = admit(&weight(80, vec![part("k", 16), part("v", 32)]), &[32, 32], source).unwrap_err();
@@ -1247,7 +1384,7 @@ mod tests {
         // Exact compact head (`Rows(start..start+count)` alone) must match full-head
         // scores gathered by actual stored row ID (`start + tok`) for every legal token.
         let exact_desc = descriptor(&logical_shape, vec![ImportTransform::Rows(range)]);
-        let compact_bytes = apply(&exact_desc, &stored_shape, stored_bytes, None, &[]).unwrap();
+        let compact_bytes = apply(&exact_desc, &stored_shape, tb(stored_bytes), None, &[]).unwrap();
         let compact: Vec<f32> = compact_bytes
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))

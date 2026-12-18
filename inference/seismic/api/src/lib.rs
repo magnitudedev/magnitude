@@ -180,7 +180,7 @@ pub mod memory {
     pub use seismic_runtime::memory::{
         AllocationFailure, Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging,
         DropInChange, Entry, Grant, HostBlock, NoBlockingAllocationGuard, PageSize, Refused,
-        ScopedDrop, Store, Tally, Wiring, assert_blocking_allocation_allowed,
+        ScopedDrop, Store, Tally, TransientBuffer, Wiring, assert_blocking_allocation_allowed,
         enter_no_blocking_allocation,
     };
 }
@@ -1401,6 +1401,18 @@ impl Element {
     /// host threads. `None` as [`Element::decode_f32_host`].
     pub fn decode_f32_bytes_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<u8>> {
         seismic_native_cpu::decode::decode_f32_bytes(self.0, shape, bytes)
+    }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` directly into caller-owned `out`
+    /// (`element_count * 4` little-endian `f32` bytes), avoiding intermediate
+    /// heap allocations.
+    pub fn decode_f32_bytes_into_host(
+        self,
+        shape: &[u64],
+        bytes: &[u8],
+        out: &mut [u8],
+    ) -> Option<()> {
+        seismic_native_cpu::decode::decode_f32_bytes_into(self.0, shape, bytes, out)
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer

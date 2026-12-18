@@ -1114,6 +1114,11 @@ impl Estimate {
         self.read.pinned_reserve
     }
 
+    /// OS active reclaim band (`pinned_reserve - unit`): 0 on device stores.
+    pub fn reclaim_band(&self) -> u64 {
+        self.read.pinned_reserve.saturating_sub(self.read.unit)
+    }
+
     /// What the process may hold in the store for unreclaimable pinned host
     /// allocations: `min(grant, in_use + immediate_supply - pinned_reserve)`,
     /// never counting swap-backed `cold_reclaimable` pages and always keeping

@@ -244,8 +244,8 @@ fn fp8_experts_under_tile_grids_stream_records_of_their_stored_parts() {
                 let plan = resident.target.iter().find(|plan| &plan.descriptor.name == name).unwrap();
                 let scale = ImportTransform::companion_scale(name).unwrap();
                 let stored = crate::residency::Stored::from_gguf(&artifact, &plan.descriptor).unwrap();
-                let (file, offset, nbytes) = stored.file_range();
-                let blocks = crate::import_transforms::upload_bytes(plan, &stored, file.read(offset, nbytes as usize).unwrap()).unwrap();
+                let raw = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
+                let blocks = crate::import_transforms::upload_bytes(plan, &stored, raw).unwrap();
                 let imported = plan.resident.repack_host(plan.upload, &plan.shape, &blocks).expect("the resident import converts");
                 let record_bytes = tensor.record_bytes().unwrap();
                 assert_eq!(imported.len() as u64, SHAPE.experts * record_bytes, "{case} {kind:?}");

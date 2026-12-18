@@ -22,7 +22,8 @@ use magnitude_artifacts::{
 };
 use magnitude_family_contracts::{WeightDescriptor, WeightRole};
 use seismic::{
-    DType, Device, Element, GgufScales, Grid, NativeTensorBatch, Tensor, TraceDetail, TracedSubmission,
+    DType, Device, Element, GgufScales, Grid, NativeTensorBatch, Tensor, TraceDetail,
+    TracedSubmission, memory::TransientBuffer,
 };
 use std::{
     cell::RefCell,
@@ -174,10 +175,13 @@ pub struct StoredTensor {
 }
 
 impl StoredTensor {
-    pub fn read(&self) -> Result<Vec<u8>, WeightImportError> {
+    pub fn read(&self) -> Result<TransientBuffer, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("tensor exceeds the host address range"))?;
-        self.source.read(self.offset, length).map_err(Into::into)
+        let mut data = TransientBuffer::zeroed(length)
+            .map_err(|error| invalid(format!("stored tensor buffer of {length} bytes: {error}")))?;
+        self.source.read_into(self.offset, &mut data)?;
+        Ok(data)
     }
 }
 
@@ -192,10 +196,13 @@ pub struct StoredGrid {
 }
 
 impl StoredGrid {
-    pub fn read(&self) -> Result<Vec<u8>, WeightImportError> {
+    pub fn read(&self) -> Result<TransientBuffer, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("scale grid exceeds the host address range"))?;
-        self.source.read(self.offset, length).map_err(Into::into)
+        let mut data = TransientBuffer::zeroed(length)
+            .map_err(|error| invalid(format!("scale grid buffer of {length} bytes: {error}")))?;
+        self.source.read_into(self.offset, &mut data)?;
+        Ok(data)
     }
 
     fn slice_experts(&self, start: u64, count: u64, experts: u64) -> Option<Self> {
@@ -224,8 +231,11 @@ impl StoredPart {
     pub(crate) fn read(&self) -> Result<crate::import_transforms::PartBytes, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("stored part exceeds the host address range"))?;
+        let mut bytes = TransientBuffer::zeroed(length)
+            .map_err(|error| invalid(format!("stored part buffer of {length} bytes: {error}")))?;
+        self.source.read_into(self.offset, &mut bytes)?;
         Ok(crate::import_transforms::PartBytes {
-            bytes: self.source.read(self.offset, length)?,
+            bytes,
             grid: self.grid.as_ref().map(StoredGrid::read).transpose()?,
         })
     }
@@ -726,24 +736,40 @@ impl TileSource for TileImport {
             .collect::<Vec<_>>();
         let tile = staging.extents()[0] / tiles.len() as u64;
         let tile_bytes = tile as usize * self.table.row_bytes();
-        let mut bytes = vec![0; tiles.len() * tile_bytes];
-        // Tiles that follow one another in the table are read together.
-        let mut at = 0;
-        while at < tiles.len() {
-            let run = (at..tiles.len())
-                .take_while(|next| tiles[*next] == tiles[at] + (*next - at) as u64 * tile)
-                .count();
-            self.table
-                .gather_run(
-                    tiles[at],
-                    &mut bytes[at * tile_bytes..(at + run) * tile_bytes],
-                )
+        let total_bytes = tiles.len() * tile_bytes;
+        let gather_all = |out: &mut [u8]| -> Result<(), String> {
+            // Tiles that follow one another in the table are read together.
+            let mut at = 0;
+            while at < tiles.len() {
+                let run = (at..tiles.len())
+                    .take_while(|next| tiles[*next] == tiles[at] + (*next - at) as u64 * tile)
+                    .count();
+                self.table
+                    .gather_run(
+                        tiles[at],
+                        &mut out[at * tile_bytes..(at + run) * tile_bytes],
+                    )
+                    .map_err(|error| failed(&error))?;
+                at += run;
+            }
+            Ok(())
+        };
+        if let Some(base) = staging
+            .shared_address()
+            .filter(|_| staging.byte_len() == total_bytes as u64)
+        {
+            // SAFETY: `staging` is owned exclusively here until submitted below.
+            let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), total_bytes) };
+            gather_all(dst)?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let mut bytes = TransientBuffer::zeroed(total_bytes)
                 .map_err(|error| failed(&error))?;
-            at += run;
+            gather_all(&mut bytes)?;
+            staging
+                .write_from_host(&bytes)
+                .map_err(|error| failed(&error))?;
         }
-        staging
-            .write_from_host(&bytes)
-            .map_err(|error| failed(&error))?;
         // Every run's conversion is queued in one batch.
         let mut batch = NativeTensorBatch::new(&self.unallocating);
         let mut staged = 0;
@@ -2523,14 +2549,32 @@ fn read_expert_output_norm(
     let bytes = stored.read()?;
     let f32_bytes = match stored.dtype {
         DType::F32 => bytes,
-        dtype => Element::f32()
-            .repack_host(Element::dense(dtype), &stored.shape, &bytes)
-            .ok_or_else(|| {
+        dtype => {
+            let out_len = crate::planning::elements(&stored.shape)
+                .and_then(|count| usize::try_from(count).ok())
+                .and_then(|count| count.checked_mul(4))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "expert output norm {:?} byte length overflows",
+                        weight.descriptor.name
+                    ))
+                })?;
+            let mut out = TransientBuffer::zeroed(out_len).map_err(|error| {
                 invalid(format!(
-                    "expert output norm {:?} has unsupported dtype {dtype:?}",
+                    "expert output norm {:?} decode buffer: {error}",
                     weight.descriptor.name
                 ))
-            })?,
+            })?;
+            Element::dense(dtype)
+                .decode_f32_bytes_into_host(&stored.shape, &bytes, &mut out)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "expert output norm {:?} has unsupported dtype {dtype:?}",
+                        weight.descriptor.name
+                    ))
+                })?;
+            out
+        }
     };
     if f32_bytes.len() % 4 != 0 {
         return Err(invalid(format!(

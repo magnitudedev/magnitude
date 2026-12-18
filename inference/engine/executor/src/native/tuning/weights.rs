@@ -40,6 +40,7 @@ impl TuningWeightSource for Package {
         let bytes = crate::programs::native_import::stored_source_bytes(&stored)
             .map_err(|error| error.to_string())?;
         crate::import_transforms::upload_bytes(weight, &stored, bytes)
+            .map(seismic::memory::TransientBuffer::into_vec)
     }
 
     /// The source as the load's own importer takes it
