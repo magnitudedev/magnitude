@@ -1,5 +1,21 @@
 # @magnitudedev/cli
 
+## 0.3.40
+
+### Patch Changes
+
+- [`3f80cb4`](https://github.com/magnitudedev/magnitude/commit/3f80cb4fc47d98b47bfa78c11188bec4e168cd3f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix macOS auto-eject regression on tight-RAM Apple Silicon Macs ([#685](https://github.com/magnitudedev/magnitude/issues/685)):
+
+  - Fix `live_wired_upper` in macOS host discovery (`seismic-discovery`) so it no longer double-subtracts `vm.page_purgeable_count` (already included in `vm.page_pageable_internal_count` on XNU), uses physical `hw.memsize` before `user_reserve`, and relies strictly on live sysctls, preventing `wire_count` from being crushed by 1–2 GiB at load time and dropping `wired_grant` when XNU purges volatile pages.
+  - Reconcile pending Metal `WiredRelease`s (already age-gated by `IOGPU_WIRE_RELEASE_LAG`) even on `settled = true` reads (`settle_startup_memory` / `settle_bank_after_startup`) and in `Estimate::live_wired_bank_headroom`, preventing startup temporary Metal buffer releases from being wiped into `others_wired` or stalling post-startup bank settlement.
+  - Require `FloorShort` persistence to span past two OS counter refresh windows (`2 * MACOS_STATISTICS_WINDOW` = 2 s on wired unified Metal, or `2 * counted_lag` on paged host stores) with no own Metal wired releases still reconciling in `AGXAccelerator`, and clear `Persistence` across `settled` startup/idle boundaries so transient 50 ms counter dips cannot auto-unload a loaded model.
+  - Prevent `paired()` in macOS discovery from newly latching `standing_pressure_floor` (or raising an already-decayed `file_floor`) on identical stale `vm_statistics64` snapshots past `STATISTICS_WINDOW`, while still advancing calm `Normal` decay and live kernel file-eviction draining.
+
+- [`30d0495`](https://github.com/magnitudedev/magnitude/commit/30d04955019dd69f6ea1cf124f08ef049fceb13a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix RTX 5090 / discrete GPU resident-bank eviction regression and shared-block VRAM stranding:
+  - Cap per-owner CUDA/Vulkan shared blocks (`SHARED_BLOCK_CAP_BYTES = 128 MiB`) in `seismic-compiler::blocks` (`block_bytes`) so small (`<= 32 MiB`) weights whose ledger entry also holds large dedicated (`> 32 MiB`) tensors can no longer open oversized `512 MiB` / `1 GiB` shared blocks and permanently strand hundreds of MiB of dead VRAM on `CommittedKind::Device` (`compute_bytes`), and align `Packing::stranded_bytes()` with `Packing::free_bytes()` so planner and runtime match across all per-owner blocks.
+  - Protect 100%-resident elastic expert banks (`all_whole_published()`, `RunStage::Resident`) in `ExecutorDomain::fitting_prefill_rows`, `smaller_prefill_rows`, and `claim_group_class`: exclude `CacheKind::Bank` and bound against `Estimate::admission_reserve_ceiling()` (`bank_hold_ceiling()` on discrete GPUs, `budget()` on unified/host stores) via `Ledger::claim_within_reserve_excluding_bank` (`AdmitBudget::Reserve`) so shrinkable prefill row overshoots trigger `ShrinkPrefill` / `Split` cleanly instead of evicting the whole bank into SSD streaming.
+  - Release undersized warm `IdleClass` in `ExecutorDomain::open_group_capped` before claiming whenever upgrading `places` (`held_places < chunks`) or `prefill_arena` (`held_arena < needed_chunks_arena`), preventing `old + new` double-counting and spurious bank eviction on `1 -> N` place upgrades.
+
 ## 0.3.39
 
 ### Patch Changes
