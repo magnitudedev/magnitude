@@ -407,7 +407,7 @@
     },
     "packages/launcher": {
       "name": "@magnitudedev/cli",
-      "version": "0.3.37",
+      "version": "0.3.38",
       "bin": {
         "magnitude": "bin/magnitude.js",
       },
