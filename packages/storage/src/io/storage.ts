@@ -130,6 +130,9 @@ export interface StorageIo {
 // Factory
 // =============================================================================
 
+// Shared by every StorageIo: several services make their own storage for the same file (config.json), and each must wait for the others.
+const pathLocks = new Map<string, Effect.Semaphore>();
+
 export function makeStorageIo(): Effect.Effect<
   StorageIo,
   never,
@@ -138,9 +141,6 @@ export function makeStorageIo(): Effect.Effect<
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const pathLocks = yield* SynchronizedRef.make(
-      new Map<string, Effect.Semaphore>()
-    );
     const jsonLinesMetadata = yield* SynchronizedRef.make(
       new Map<string, { readonly byteLength: number; readonly recordCount: number }>()
     );
@@ -149,20 +149,14 @@ export function makeStorageIo(): Effect.Effect<
       filePath: string,
       effect: Effect.Effect<A, E, R>
     ): Effect.Effect<A, E, R> =>
-      Effect.flatMap(
-        SynchronizedRef.modifyEffect(pathLocks, (locks) => {
-          const existing = locks.get(filePath);
-          if (existing) return Effect.succeed([existing, locks] as const);
-          return Effect.makeSemaphore(1).pipe(
-            Effect.map((semaphore) => {
-              const next = new Map(locks);
-              next.set(filePath, semaphore);
-              return [semaphore, next] as const;
-            })
-          );
-        }),
-        (semaphore) => semaphore.withPermits(1)(effect)
-      );
+      Effect.suspend(() => {
+        let semaphore = pathLocks.get(filePath);
+        if (!semaphore) {
+          semaphore = Effect.unsafeMakeSemaphore(1);
+          pathLocks.set(filePath, semaphore);
+        }
+        return semaphore.withPermits(1)(effect);
+      });
 
     const ensureDir = (dir: string): Effect.Effect<void, PlatformError> =>
       fs.makeDirectory(dir, { recursive: true });
