@@ -2209,8 +2209,9 @@ fn cuda_stream_mix_up_collapsed_qwen4_parity() {
 
 /// Verifies Qwen4 Metal `stream_mix_up` (`H = 2048, S = 4, LR = 256`,
 /// `UW = q8g32s@rows32`, `NW = bf16`, `A = bf16`) across collapsed decode
-/// (`M in {1, 2, 4, 8}`) and fallback (`M in {9, 17}`) plus multi-pass `S = 6`
-/// matches the host ascending stream collapse.
+/// (`M in {1, 2}`), `gemv_rows` / `batch` + `collapse` (`M in {3, 4, 5, 8, 9, 16}`),
+/// `gemm_small` + `collapse` (`M = 17`), `MATRIX_FROM in {2, 3, 5}`, and multi-pass
+/// `S = 6` matches the host ascending stream collapse.
 #[test]
 fn metal_stream_mix_up_collapsed_qwen4_parity() {
     let Some(device) = devices()
@@ -2224,9 +2225,9 @@ fn metal_stream_mix_up_collapsed_qwen4_parity() {
     let resident =
         seismic::Element::stored("q8g32s", device.backend().resident_layout()).unwrap();
     let charges = seismic::Charges::tally(&device);
-    for (h, s, r, row_counts) in [
-        (2048usize, 4usize, 256usize, &[1usize, 2, 4, 8, 9, 17][..]),
-        (64usize, 6usize, 64usize, &[1usize, 2, 5][..]),
+    for (h, s, r, row_counts, matrix_froms) in [
+        (2048usize, 4usize, 256usize, &[1usize, 2, 3, 4, 5, 8, 9, 16, 17][..], &[5u64, 3, 2][..]),
+        (64usize, 6usize, 64usize, &[1usize, 2, 3, 5][..], &[5u64][..]),
     ] {
         let width = s * h;
         let statics = [("H", h as u64), ("S", s as u64), ("LR", r as u64)];
@@ -2252,16 +2253,18 @@ fn metal_stream_mix_up_collapsed_qwen4_parity() {
         let up_tensor = seismic::Tensor::from_host(&charges, resident, &weight_shape, &packed).unwrap();
         let norm = bf16(&pattern(width, 3, 0.5).iter().map(|v| 1.0 + v).collect::<Vec<_>>());
         let norm_tensor = tensor(&device, DType::BF16, &[s, h], &norm);
-        let kernel = at_defaults(
-            &device,
-            stream_mix_up::native_entry_with(stream_mix_up::Elements {
-                UW: resident,
-                NW: seismic::Element::bf16(),
-                A: seismic::Element::bf16(),
-            }),
-            &statics,
-        )
-        .unwrap();
+        let kernels: Vec<(u64, _)> = matrix_froms
+            .iter()
+            .map(|&matrix_from| {
+                let entry = stream_mix_up::native_entry_with(stream_mix_up::Elements {
+                    UW: resident,
+                    NW: seismic::Element::bf16(),
+                    A: seismic::Element::bf16(),
+                });
+                let spec = default_spec(&device, &entry, &statics).with_param("MATRIX_FROM", matrix_from);
+                (matrix_from, entry.prepare(&device, &spec).unwrap())
+            })
+            .collect();
         for &rows in row_counts {
             let low = bf16(&pattern(rows * r, 5 + rows as u32, 0.25));
             let hidden = pattern(rows * width, 11 + rows as u32, 4.0);
@@ -2290,29 +2293,31 @@ fn metal_stream_mix_up_collapsed_qwen4_parity() {
             let low_tensor = tensor(&device, DType::BF16, &[rows, r], &low);
             let hidden_tensor = tensor(&device, DType::F32, &[rows, s, h], &hidden);
             let inv_tensor = tensor(&device, DType::F32, &[rows, s], &inverse);
-            let out = read(
-                &kernel
-                    .call(
-                        &charges,
-                        stream_mix_up::Args {
-                            low: &low_tensor,
-                            up_weight: &up_tensor,
-                            hidden: &hidden_tensor,
-                            inverse: &inv_tensor,
-                            norm: &norm_tensor,
-                        },
-                    )
-                    .unwrap()
-                    .value,
-                DType::F32,
-            );
-            assert_close(
-                &format!("Metal Qwen4 stream_mix_up S={s} H={h} LR={r} M={rows}"),
-                &out,
-                &expected,
-                1e-6,
-                1e-4,
-            );
+            for (matrix_from, kernel) in &kernels {
+                let out = read(
+                    &kernel
+                        .call(
+                            &charges,
+                            stream_mix_up::Args {
+                                low: &low_tensor,
+                                up_weight: &up_tensor,
+                                hidden: &hidden_tensor,
+                                inverse: &inv_tensor,
+                                norm: &norm_tensor,
+                            },
+                        )
+                        .unwrap()
+                        .value,
+                    DType::F32,
+                );
+                assert_close(
+                    &format!("Metal Qwen4 stream_mix_up S={s} H={h} LR={r} M={rows} MATRIX_FROM={matrix_from}"),
+                    &out,
+                    &expected,
+                    1e-6,
+                    1e-4,
+                );
+            }
         }
     }
 }
