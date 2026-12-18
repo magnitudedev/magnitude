@@ -460,11 +460,12 @@ pub use seismic_compiler::blocks::Packing as DeviceBlockPacking;
 /// the host's. CUDA blocks are whole granules of the driver's recommended
 /// allocation granularity, 2 MiB on every device measured, with ranges 256
 /// aligned; Vulkan blocks are exact, capped at 1 GiB (a device whose
-/// allocation limit is lower caps them lower), with ranges 16 aligned.
+/// allocation limit is lower caps them lower), with ranges 256 aligned
+/// (matching Vulkan's `MINIMUM_ALIGNMENT` for CPU/GPU cache-line isolation).
 pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> {
     match backend {
         BackendName::Cuda => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 2 << 20, 256)),
-        BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 16)),
+        BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 256)),
         BackendName::Metal | BackendName::Cpu => None,
     }
 }

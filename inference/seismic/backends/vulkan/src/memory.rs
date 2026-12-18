@@ -32,8 +32,11 @@ use seismic_compiler::errors::{ExecutionError, RefusalReading};
 use seismic_memory::entry::{CarvableCharge, Carved, Change, Charge, Entry, Store, Wiring};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-/// Every allocation starts at least this aligned.
-const MINIMUM_ALIGNMENT: u64 = 16;
+/// Every allocation starts at least this aligned (256 bytes, matching CUDA and
+/// Vulkan's spec maximum `nonCoherentAtomSize`, so independent host-shared and
+/// device buffers suballocated from the same block never share a CPU/GPU cache
+/// line).
+const MINIMUM_ALIGNMENT: u64 = 256;
 /// Practical simultaneous `VkDeviceMemory` object budget used to floor
 /// `least_object` when a driver advertises a huge `maxMemoryAllocationCount`
 /// (such as `u32::MAX` on AMDVLK, RADV, and Mesa ANV). Matches Vulkan's
@@ -4413,5 +4416,35 @@ mod tests {
             },
         };
         assert!(should_fallback_on_block_error(&heap_budget));
+    }
+
+    /// Issue #676: Vulkan suballocations carved from a shared block must never
+    /// share a 256-byte cache-line granule (even for tiny host-shared buffers
+    /// like 104-byte `RoundList`s, and across alloc/free/reuse cycles), so
+    /// concurrent GPU writes to one buffer cannot overwrite neighbouring
+    /// CPU-written buffers on non-coherent GPU caches.
+    #[test]
+    fn suballocations_isolate_cache_lines_across_alloc_and_reuse() {
+        assert_eq!(MINIMUM_ALIGNMENT, 256);
+        let block = block(4096);
+        // Simulate three consecutive 104-byte `RoundList` buffers (LANDING_ENTRY(4) = 26 i32s).
+        let r0 = range(&block, 104);
+        let r1 = range(&block, 104);
+        let r2 = range(&block, 104);
+        assert_eq!(r0.offset, 0);
+        assert_eq!(r1.offset, 256);
+        assert_eq!(r2.offset, 512);
+        // A tiny 1-byte allocation must NOT land in `[104, 256)` (tail of `r0`'s granule).
+        let tiny = range(&block, 1);
+        assert_eq!(tiny.offset, 768);
+        // Freeing `r1` returns `[256, 512)` cleanly without disturbing `r0` or `r2`.
+        assert!(!block.give(r1.offset, r1.bytes));
+        let reused = range(&block, 16);
+        assert_eq!(reused.offset, 256);
+        // Freeing every range empties the block completely.
+        assert!(!block.give(r0.offset, r0.bytes));
+        assert!(!block.give(reused.offset, reused.bytes));
+        assert!(!block.give(r2.offset, r2.bytes));
+        assert!(block.give(tiny.offset, tiny.bytes));
     }
 }

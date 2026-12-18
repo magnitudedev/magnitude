@@ -2466,7 +2466,9 @@ impl Scratch {
                                 continue;
                             }
                             let holds = |state: &State| {
-                                matches!(*state, State::Held { record } if self.conveyor.slot_of(record).is_none())
+                                matches!(*state, State::Held { record }
+                                    if self.conveyor.slot_of(record).is_none()
+                                        && Self::admits_conveyor(&self.conveyor, core, layer, record))
                             };
                             let Some((at, other)) = self.latest_after(index, set_idx, expert, holds) else {
                                 break;
@@ -3358,7 +3360,17 @@ impl Scratch {
                     }
                 }
                 if !opened.cold.is_empty() && self.conveyor.records() > 0 {
-                    for r in lending.conveyor_records(1) {
+                    // Lease enough conveyor records to fill a complete round
+                    // without relying on borrowed scratch slots (a single-round
+                    // or final-round window has no lendable scratch slots, and
+                    // listing fewer than `chunk.len()` experts deadlocks if no
+                    // further conveyor records are leased).
+                    let needed_conveyor = opened
+                        .cold
+                        .len()
+                        .min(core.extents.round_records)
+                        .min(self.conveyor.records());
+                    for r in lending.conveyor_records(needed_conveyor) {
                         if r < lent && target.binary_search(&(r as u32)).is_err() {
                             extra.push(r as u32);
                         }
