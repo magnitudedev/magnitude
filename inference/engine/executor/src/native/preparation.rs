@@ -3514,36 +3514,28 @@ impl<'a> Preparation<'a> {
                                 split_metas.push((stream, down_w, gain_w, forget_w));
                             }
                         }
+                        let resolved = |w: Meta| {
+                            crate::operators::block_attn_res::ResolvedWeightMeta {
+                                element: w.element,
+                                rank: 2,
+                                rows: w.n,
+                                cols: w.k,
+                                unscaled_unbounded: w.scale_extent == 0 && w.bound_extent == 0,
+                            }
+                        };
                         let down_g3 = split_metas.len() == 3 && {
-                            let d0 = split_metas[0].1;
-                            d0.element.logical_group().is_none()
-                                && d0.scale_extent == 0
-                                && d0.bound_extent == 0
-                                && split_metas.iter().all(|(_, d, _, _)| {
-                                    d.element == d0.element
-                                        && d.k == d0.k
-                                        && d.n == d0.n
-                                        && d.scale_extent == 0
-                                        && d.bound_extent == 0
-                                })
+                            let down_metas: Vec<_> =
+                                split_metas.iter().map(|(_, d, _, _)| resolved(*d)).collect();
+                            crate::operators::block_attn_res::dense_unscaled_group_compat(
+                                &down_metas,
+                            )
                         };
                         let gf_g3 = split_metas.len() == 3 && {
-                            let g0 = split_metas[0].2;
-                            g0.element.logical_group().is_none()
-                                && g0.scale_extent == 0
-                                && g0.bound_extent == 0
-                                && split_metas.iter().all(|(_, _, g, f)| {
-                                    g.element == g0.element
-                                        && g.k == g0.k
-                                        && g.n == g0.n
-                                        && g.scale_extent == 0
-                                        && g.bound_extent == 0
-                                        && f.element == g0.element
-                                        && f.k == g0.k
-                                        && f.n == g0.n
-                                        && f.scale_extent == 0
-                                        && f.bound_extent == 0
-                                })
+                            let gf_metas: Vec<_> = split_metas
+                                .iter()
+                                .flat_map(|(_, _, g, f)| [resolved(*g), resolved(*f)])
+                                .collect();
+                            crate::operators::block_attn_res::dense_unscaled_group_compat(&gf_metas)
                         };
                         let grouped_fast = down_g3 && gf_g3;
                         if down_g3 {

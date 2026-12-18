@@ -910,6 +910,7 @@ struct RoundCosts<'a> {
     target_costs: &'a BTreeMap<(TargetRegimeId, usize, usize), TargetCosts>,
     verify_prior: Option<&'a StreamedVerifyPrior>,
     launch_prices: Option<&'a LaunchPrices>,
+    whole_bank_resident: bool,
     draft_regime_id: DraftRegimeId,
     target_regime_id: TargetRegimeId,
     round: u64,
@@ -927,6 +928,7 @@ impl<'a> RoundCosts<'a> {
         target_costs: &'a BTreeMap<(TargetRegimeId, usize, usize), TargetCosts>,
         verify_prior: Option<&'a StreamedVerifyPrior>,
         launch_prices: Option<&'a LaunchPrices>,
+        whole_bank_resident: bool,
         round: u64,
         context_class: usize,
         sequences: usize,
@@ -944,6 +946,7 @@ impl<'a> RoundCosts<'a> {
             target_costs,
             verify_prior,
             launch_prices,
+            whole_bank_resident: whole_bank_resident && verify_prior.is_none(),
             draft_regime_id,
             target_regime_id,
             round,
@@ -965,6 +968,7 @@ impl<'a> RoundCosts<'a> {
             &state.target_costs,
             state.verify_prior.as_ref(),
             state.launch_prices.as_ref(),
+            state.whole_bank_resident,
             state.rounds,
             context_class,
             sequences,
@@ -1408,13 +1412,81 @@ impl<'a> RoundCosts<'a> {
         larger.chain(shorter).fold(unproven, f64::min)
     }
 
+    /// Whether GPU-only `LaunchPrices` `.resident` accurately models this target's
+    /// verify cost curve: true for non-banked targets and for whole-bank resident
+    /// MoE targets (`whole_bank_resident == true`, zero SSD misses); false for
+    /// partially-streamed banks where `.resident` omits SSD miss service.
+    fn launch_prices_verify_valid(&self) -> bool {
+        self.launch_prices
+            .is_some_and(|p| !p.is_banked() || self.whole_bank_resident)
+    }
+
+    /// GPU-only `LaunchPrices` `.resident` verify duration for `rows` when valid
+    /// for this target residency (`launch_prices_verify_valid()`).
+    fn launch_price_verify_seconds(&self, rows: usize) -> Option<f64> {
+        let prices = self.launch_prices.filter(|_| self.launch_prices_verify_valid())?;
+        let seq = self.sequences.max(1) as u32;
+        let depth = self.context_class as u32;
+        let seconds = if rows == self.sequences.max(1) {
+            prices.plain_seconds(seq, depth).ok().map(|f| f.resident)
+        } else {
+            prices.verify_seconds(seq, rows as u32, depth).ok().map(|f| f.resident)
+        }?;
+        (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+    }
+
+    /// Anchor `LaunchPrices` `.resident` ratios to fresh live pure verify
+    /// measurements on a whole-bank resident MoE (`whole_bank_resident == true`,
+    /// `verify_prior == None`) so unmeasured widths keep the analytical
+    /// unique-expert DRAM curve calibrated to live hardware speed instead of
+    /// flattening to `at_least_live_verify` or mixing cold prior scale against
+    /// live durations.
+    fn anchored_launch_price_verify(&self, rows: usize) -> Option<f64> {
+        if !self.whole_bank_resident || !self.launch_prices.is_some_and(LaunchPrices::is_banked) {
+            return None;
+        }
+        let prior_rows = self.launch_price_verify_seconds(rows)?;
+        let own = self.own_target()?;
+        let plain_rows = self.sequences.max(1);
+        let mut ratios = Vec::new();
+        let mut narrower_proven_floor = 0.0f64;
+        for (r, d) in own.pure_verify_iter() {
+            if !d.measured() {
+                continue;
+            }
+            if r > plain_rows
+                && (!d.is_fresh(self.round)
+                    || self.unproven_superseded(d, r as f64 / plain_rows as f64)
+                    || self.unproven_superlinear_verify(r, d))
+            {
+                continue;
+            }
+            if r <= rows && d.proven() {
+                narrower_proven_floor = narrower_proven_floor.max(d.cost());
+            }
+            if let Some(prior_r) = self.launch_price_verify_seconds(r) {
+                let ratio = d.cost() / prior_r;
+                if ratio.is_finite() && ratio > 0.0 {
+                    ratios.push(ratio);
+                }
+            }
+        }
+        if ratios.is_empty() {
+            return None;
+        }
+        ratios.sort_by(f64::total_cmp);
+        let alpha = ratios[(ratios.len() - 1) / 2];
+        let est = (alpha * prior_rows).max(narrower_proven_floor);
+        (est.is_finite() && est > 0.0).then_some(est)
+    }
+
     fn draft(&self, generated: usize) -> f64 {
         if generated == 0 {
             return 0.0;
         }
         let prior = self
             .launch_prices
-            .filter(|prices| self.verify_prior.is_some() || !prices.is_banked())
+            .filter(|_| self.verify_prior.is_some() || self.launch_prices_verify_valid())
             .and_then(|prices| {
                 prices
                     .draft_seconds(
@@ -1620,15 +1692,11 @@ impl<'a> RoundCosts<'a> {
             }
         }
         if self.own_target().is_none_or(|own| !own.has_any_pure()) {
-            if let Some(prior) = self.launch_prices.filter(|p| !p.is_banked()).and_then(|prices| {
-                prices
-                    .plain_seconds(rows as u32, self.context_class as u32)
-                    .ok()
-                    .map(|f| f.resident)
-                    .filter(|&s| s > 0.0)
-            }) {
+            if let Some(prior) = self.launch_price_verify_seconds(rows) {
                 return Some(prior);
             }
+        } else if let Some(anchored) = self.anchored_launch_price_verify(rows) {
+            return Some(anchored);
         }
         None
     }
@@ -1728,22 +1796,18 @@ impl<'a> RoundCosts<'a> {
         }
         if !has_live {
             // Only use GPU-only `LaunchPrices` resident priors on cold start (before any
-            // verify launch is measured) and only for non-banked resident targets; banked
-            // MoE targets include streaming miss service that `.resident` omits, and
-            // mixing a cold analytical prior for small `rows` against live measured
-            // durations for large `rows` collapses draft width.
+            // verify launch is measured) for non-banked or whole-bank resident targets;
+            // partially-streamed banked MoE targets include streaming miss service that
+            // `.resident` omits. Once a whole-bank resident MoE has live pure verify
+            // observations, anchor unmeasured widths by median live/prior ratio so the
+            // physical unique-expert DRAM curve is preserved without mixing cold prior
+            // scale against live durations.
             if self.own_target().is_none_or(|own| !own.has_any_pure()) {
-                if let Some(prior) = self.launch_prices.filter(|p| !p.is_banked()).and_then(|prices| {
-                    let seq = self.sequences.max(1) as u32;
-                    let depth = self.context_class as u32;
-                    if rows == self.sequences.max(1) {
-                        prices.plain_seconds(seq, depth).ok().map(|f| f.resident)
-                    } else {
-                        prices.verify_seconds(seq, rows as u32, depth).ok().map(|f| f.resident)
-                    }
-                }) {
+                if let Some(prior) = self.launch_price_verify_seconds(rows) {
                     return prior;
                 }
+            } else if let Some(anchored) = self.anchored_launch_price_verify(rows) {
+                return anchored;
             }
         }
         self.verify_seconds_from_table(rows)
@@ -2029,6 +2093,11 @@ struct DraftLoadState {
     /// launches (replaced on first live observation via `Durations`) and
     /// structural `sigma_prior` for unscored depths (replaced via `DepthMeans`).
     launch_prices: Option<LaunchPrices>,
+    /// Whether a banked target (`launch_prices.is_banked()`) is currently
+    /// whole-resident (`!is_partial_expert_bank()`, e.g. `128/128` experts in
+    /// RAM/VRAM with zero SSD misses), so `LaunchPrices` `.resident` accurately
+    /// prices its unique-expert DRAM verify curve.
+    whole_bank_resident: bool,
     /// Consecutive drafting rounds on a streamed target (`verify_prior.is_some()`),
     /// driving backed-off live `V(1)` calibration.
     streamed_draft_streak: u64,
@@ -2073,6 +2142,7 @@ impl Default for DraftLoadState {
             beside_cover: false,
             verify_prior: None,
             launch_prices: None,
+            whole_bank_resident: false,
             streamed_draft_streak: 0,
             streamed_plain_backoff: 0,
             streamed_plain_settling: false,
@@ -2238,6 +2308,12 @@ impl DraftLoad {
                     .retain(|&(regime, ..), _| regime == next_draft_regime);
             }
         }
+        // `observe_streamed(None)` is only invoked by the scheduler when the load
+        // is actually resident (`!is_partial_expert_bank()`), never across a
+        // partial-bank cold gap or post-resize miss gap. Record that residency
+        // explicitly so whole-bank resident MoE loads (`is_banked() == true`,
+        // `verify_prior == None`) use GPU-only `LaunchPrices` `.resident` priors.
+        state.whole_bank_resident = prior.is_none();
         state.verify_prior = prior;
     }
 
@@ -3029,6 +3105,7 @@ impl DraftController {
                 &state.target_costs,
                 state.verify_prior.as_ref(),
                 state.launch_prices.as_ref(),
+                state.whole_bank_resident,
                 state.rounds,
                 self.context_class,
                 self.sequences,
@@ -3125,6 +3202,7 @@ impl DraftController {
             &state.target_costs,
             state.verify_prior.as_ref(),
             state.launch_prices.as_ref(),
+            state.whole_bank_resident,
             state.rounds,
             self.context_class,
             self.sequences,

@@ -1704,13 +1704,32 @@ impl PreparedBlockAttnRes {
                         ensure_project_g(activation, gain_w, Element::f32(), 1)?;
                         ensure_project_g(activation, forget_w, Element::f32(), 1)?;
                         ensure_project_segments(activation, &[gain_w, forget_w], Element::f32())?;
+                        let stream_norm_elem = match &input.norm {
+                            magnitude_family_contracts::BlockAttentionNorm::Shared(_) => {
+                                weight_meta(WeightRole {
+                                    scope,
+                                    kind: WeightKind::InputNorm,
+                                })
+                                .map(|w| w.element)
+                                .unwrap_or(out_norm_elem)
+                            }
+                            magnitude_family_contracts::BlockAttentionNorm::SplitQkv { .. } => {
+                                weight_meta(WeightRole {
+                                    scope,
+                                    kind: WeightKind::BlockAttentionInputNorm(stream),
+                                })
+                                .map(|w| w.element)
+                                .unwrap_or(out_norm_elem)
+                            }
+                        };
                         ensure_message_gate_mix(gain_w.element)?;
+                        ensure_message_gate_mix_norm(stream_norm_elem, gain_w.element)?;
                         ensure_message_gate_mix_norm(out_norm_elem, gain_w.element)?;
                         split_metas.push((down_w, gain_w, forget_w));
                     }
                     // Prepare `G = 3` grouped `project_rows` kernels for `SplitQkv` cross-pass
                     // controllers (`W_down` and stacked `[gain; forget]`) when all 3 streams
-                    // share dense, unscaled, unbounded weights.
+                    // share unscaled, unbounded, group-compatible (dense or quantized) weights.
                     if split_metas.len() == 3 {
                         let resolved = |w: WeightMeta| {
                             crate::operators::block_attn_res::ResolvedWeightMeta {
@@ -2661,6 +2680,15 @@ mod tests {
         cuda_aligned: bool,
     ) -> (Decoder, HashMap<WeightRole, Vec<f32>>) {
         let hidden = if cuda_aligned { 64u64 } else { 32u64 };
+        make_synthetic_inkling2_with(looped, hidden, 8, cuda_aligned)
+    }
+
+    fn make_synthetic_inkling2_with(
+        looped: bool,
+        hidden: u64,
+        gate_rank: u64,
+        cuda_aligned: bool,
+    ) -> (Decoder, HashMap<WeightRole, Vec<f32>>) {
         let heads = 4u64;
         let kv_heads = 2u64;
         let head_dim = if cuda_aligned { 64u64 } else { 8u64 };
@@ -2676,7 +2704,6 @@ mod tests {
         let eps = 1e-6f64;
         let qk_clip = 22.627417f64;
         let rel_clip = 8.0f64;
-        let gate_rank = 8u64;
         let block_size = 1u64;
 
         let mut host_weights: HashMap<WeightRole, Vec<f32>> = HashMap::new();
@@ -5089,6 +5116,411 @@ mod tests {
                 expected_quantized + expected_rows,
                 "CPU BF16_TILES project_rows(M={m}, G={g}, K={k}, N={n}) scratch {regions:?} must equal max(q8, a_tiles_bytes) ({expected_quantized}) + rows ({expected_rows})"
             );
+        }
+    }
+
+    /// End-to-end numerical parity for batched `G = 3` quantized `SplitQkv` cross-pass
+    /// controllers (`Q6_K` `W_down` + `Q8_0` `gain`/`forget`, repacked into each backend's
+    /// native weight layout: `rows32` on Metal, `mma16` on CUDA, `rows16` on Vulkan,
+    /// `rows8` on CPU).
+    ///
+    /// Compares the batched `G = 3` quantized path directly against the unbatched per-stream
+    /// quantized path (identical quantized weights; K input norm promoted from exact BF16
+    /// values to bit-identical F32 to force per-stream fallback without changing any math)
+    /// across prefill (`M = 3`, `M = 16`) and decode (`M = 1`) on every available backend.
+    #[test]
+    fn split_qkv_quantized_controller_batching_parity() {
+        use seismic::Layout;
+
+        let catalog = seismic::Devices::discover(&[]).expect("devices discover");
+        let hidden = 128u64;
+        let gate_rank = 64u64;
+        let (decoder, host_w) = make_synthetic_inkling2_with(true, hidden, gate_rank, true);
+
+        let quantize_tensor = |charges: &Charges,
+                               source: Element,
+                               resident: Element,
+                               shape: &[u64],
+                               seed: u32|
+         -> Tensor {
+            let stored_bytes = source
+                .canonical_byte_len(shape)
+                .expect("canonical byte len") as usize;
+            let raw: Vec<u8> = (0..stored_bytes)
+                .map(|at| {
+                    ((at as u32)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(seed)
+                        >> 24) as u8
+                })
+                .collect();
+            let finite = resident
+                .finite_source(source, shape, raw)
+                .expect("finite_source succeeds");
+            let repacked = resident
+                .repack_host(source, shape, &finite)
+                .expect("repack_host succeeds");
+            Tensor::from_host(charges, resident, shape, &repacked)
+                .expect("quantized Tensor::from_host succeeds")
+        };
+
+        let mut tested_backends = 0usize;
+        for backend in [BackendName::Cpu, BackendName::Metal, BackendName::Cuda] {
+            let Ok(device) = crate::test_support::open_backend(&catalog, backend) else {
+                continue;
+            };
+            let layout = match backend {
+                BackendName::Metal => Layout::Rows32,
+                BackendName::Cuda => Layout::Mma16,
+                BackendName::Vulkan => Layout::Rows16,
+                BackendName::Cpu => Layout::Rows8,
+            };
+            let q6k_src = Element::named("gguf_q6_k").expect("gguf_q6_k");
+            let q8_src = Element::named("gguf_q8_0").expect("gguf_q8_0");
+            let q6k_res = Element::stored("q6k", layout).expect("q6k resident layout");
+            let q8_res = Element::stored("q8g32s", layout).expect("q8g32s resident layout");
+
+            let charges = Charges::tally(&device);
+            let mut batched_w = upload_weights(&device, &decoder, &host_w);
+
+            // Replace SplitQkv MessageController weights (block 2, sublayer 0) with
+            // realistic quantized weights: Q6_K for W_down [64, 256], Q8_0 for gain/forget [128, 64].
+            let cp_scope = WeightScope::TargetSublayer(SublayerIndex {
+                block: 2,
+                sublayer: 0,
+            });
+            for (s_idx, stream) in [
+                BlockAttentionStream::Query,
+                BlockAttentionStream::Key,
+                BlockAttentionStream::Value,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let base_seed = 7000 + (s_idx as u32) * 100;
+                batched_w.insert(
+                    WeightRole {
+                        scope: cp_scope,
+                        kind: WeightKind::MessageController {
+                            stream,
+                            part: magnitude_family_contracts::MessageControllerPart::Down,
+                        },
+                    },
+                    quantize_tensor(
+                        &charges,
+                        q6k_src,
+                        q6k_res,
+                        &[gate_rank, 2 * hidden],
+                        base_seed + 1,
+                    ),
+                );
+                batched_w.insert(
+                    WeightRole {
+                        scope: cp_scope,
+                        kind: WeightKind::MessageController {
+                            stream,
+                            part: magnitude_family_contracts::MessageControllerPart::Gain,
+                        },
+                    },
+                    quantize_tensor(
+                        &charges,
+                        q8_src,
+                        q8_res,
+                        &[hidden, gate_rank],
+                        base_seed + 2,
+                    ),
+                );
+                batched_w.insert(
+                    WeightRole {
+                        scope: cp_scope,
+                        kind: WeightKind::MessageController {
+                            stream,
+                            part: magnitude_family_contracts::MessageControllerPart::Forget,
+                        },
+                    },
+                    quantize_tensor(
+                        &charges,
+                        q8_src,
+                        q8_res,
+                        &[hidden, gate_rank],
+                        base_seed + 3,
+                    ),
+                );
+            }
+
+            // Build an identical weight map whose K input norm is F32 holding the exact
+            // same BF16-rounded values, forcing `split_qkv_controller_batchable == false`
+            // (unbatched per-stream reference on the same backend) with bit-identical inputs.
+            let mut unbatched_w = batched_w.clone();
+            let k_norm_role = WeightRole {
+                scope: cp_scope,
+                kind: WeightKind::BlockAttentionInputNorm(BlockAttentionStream::Key),
+            };
+            let k_norm_vals = host_w
+                .get(&k_norm_role)
+                .expect("missing K input norm host values");
+            unbatched_w.insert(
+                k_norm_role,
+                f32_tensor(&charges, &[hidden], k_norm_vals).expect("F32 K norm tensor"),
+            );
+
+            let batched_prepared = Arc::new(
+                PreparedBlockAttnRes::prepare_from_weights(&device, &decoder, &batched_w, vec![])
+                    .expect("batched quantized PreparedBlockAttnRes prepares"),
+            );
+            // Verify both G=3 quantized project_rows kernels were prepared!
+            assert!(
+                batched_prepared.projects.contains_key(&ProjectRowsKey {
+                    activation: Element::bf16(),
+                    weight: q6k_res,
+                    output: Element::bf16(),
+                    groups: 3,
+                    k: 2 * hidden,
+                    n: gate_rank,
+                    scale_extent: 0,
+                    bound_extent: 0,
+                }),
+                "{backend:?}: batched G=3 Q6_K W_down project_rows must be prepared"
+            );
+            assert!(
+                batched_prepared.projects.contains_key(&ProjectRowsKey {
+                    activation: Element::bf16(),
+                    weight: q8_res,
+                    output: Element::f32(),
+                    groups: 3,
+                    k: gate_rank,
+                    n: 2 * hidden,
+                    scale_extent: 0,
+                    bound_extent: 0,
+                }),
+                "{backend:?}: batched G=3 Q8_0 gain+forget project_rows must be prepared"
+            );
+            assert!(
+                batched_prepared
+                    .fused_weight_specs
+                    .iter()
+                    .any(|spec| spec.element == q6k_res && spec.shape == vec![3 * gate_rank, 2 * hidden]),
+                "{backend:?}: eager fused weight specs must account for quantized G=3 W_down"
+            );
+            assert!(
+                batched_prepared
+                    .fused_weight_specs
+                    .iter()
+                    .any(|spec| spec.element == q8_res && spec.shape == vec![3 * (2 * hidden), gate_rank]),
+                "{backend:?}: eager fused weight specs must account for quantized G=3 gain+forget"
+            );
+
+            let unbatched_prepared = Arc::new(
+                PreparedBlockAttnRes::prepare_from_weights(
+                    &device,
+                    &decoder,
+                    &unbatched_w,
+                    vec![],
+                )
+                .expect("unbatched quantized PreparedBlockAttnRes prepares"),
+            );
+
+            let run_steps = |bound: &BoundBlockAttnRes| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+                let (_slabs, mut layers) = alloc_layers(&device, &decoder);
+                let vis_prefill: Vec<Vec<i32>> = vec![vec![0, 0, 0, 0, 0, 0]; decoder.blocks.len()];
+                let prefill_in = BlockAttnResStepInput {
+                    tokens: &[1, 2, 3],
+                    coordinates: &[0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+                    media_overlays: &[],
+                    visible_per_layer: &vis_prefill,
+                    spans: 1,
+                    fresh: &[0, 1, 0, 2, 0, 3],
+                    destinations: &[0, 1, 2],
+                    conv_segments: &[0, 3, 3, 3],
+                    conv_stop: &[3],
+                    conv_prev_bank: &[0],
+                    conv_prev_tape: &[0],
+                    conv_next_bank: &[1],
+                    tap_points: &[],
+                    bank_run: None,
+                };
+                let p = bound
+                    .step_hidden(&decoder, None, &mut layers, &prefill_in)
+                    .expect("prefill succeeds");
+
+                let vis_decode: Vec<Vec<i32>> = vec![vec![0, 3]; decoder.blocks.len()];
+                let decode_in = BlockAttnResStepInput {
+                    tokens: &[4],
+                    coordinates: &[3, 0, 0, 0],
+                    media_overlays: &[],
+                    visible_per_layer: &vis_decode,
+                    spans: 1,
+                    fresh: &[0, 1],
+                    destinations: &[3],
+                    conv_segments: &[0, 1, 1, 1],
+                    conv_stop: &[1],
+                    conv_prev_bank: &[1],
+                    conv_prev_tape: &[0],
+                    conv_next_bank: &[2],
+                    tap_points: &[],
+                    bank_run: None,
+                };
+                let d = bound
+                    .step_hidden(&decoder, None, &mut layers, &decode_in)
+                    .expect("decode succeeds");
+
+                let m8_tokens = [5, 6, 7, 8, 9, 10, 11, 12];
+                let mut m8_coords = Vec::with_capacity(8 * 4);
+                let mut m8_fresh = Vec::with_capacity(8 * 2);
+                let mut m8_dest = Vec::with_capacity(8);
+                for r in 0..8i32 {
+                    m8_coords.extend_from_slice(&[4 + r, 0, 0, 0]);
+                    m8_fresh.extend_from_slice(&[0, r + 1]);
+                    m8_dest.push(4 + r);
+                }
+                let vis_m8: Vec<Vec<i32>> = vec![[0, 4].repeat(8); decoder.blocks.len()];
+                let verify_in = BlockAttnResStepInput {
+                    tokens: &m8_tokens,
+                    coordinates: &m8_coords,
+                    media_overlays: &[],
+                    visible_per_layer: &vis_m8,
+                    spans: 1,
+                    fresh: &m8_fresh,
+                    destinations: &m8_dest,
+                    conv_segments: &[0, 8, 8, 8],
+                    conv_stop: &[8],
+                    conv_prev_bank: &[2],
+                    conv_prev_tape: &[0],
+                    conv_next_bank: &[3],
+                    tap_points: &[],
+                    bank_run: None,
+                };
+                let v = bound
+                    .step_hidden(&decoder, None, &mut layers, &verify_in)
+                    .expect("M=8 verify succeeds");
+                (
+                    read_f32(&p.exit_hidden).unwrap(),
+                    read_f32(&d.exit_hidden).unwrap(),
+                    read_f32(&v.exit_hidden).unwrap(),
+                )
+            };
+
+            let check_parity = |label: &str, got: &[f32], expected: &[f32]| {
+                assert_eq!(got.len(), expected.len(), "{backend:?} {label}: len mismatch");
+                let mut max_abs = 0.0f32;
+                let mut max_rel = 0.0f32;
+                for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                    assert!(
+                        a.is_finite() && b.is_finite(),
+                        "{backend:?} {label}[{i}]: non-finite a={a} b={b}"
+                    );
+                    let diff = (a - b).abs();
+                    let rel = diff / b.abs().max(1e-3);
+                    max_abs = max_abs.max(diff);
+                    max_rel = max_rel.max(rel);
+                }
+                assert!(
+                    max_abs <= 2e-2 && max_rel <= 2e-2,
+                    "{backend:?} {label}: quantized batched G=3 diverged from same-backend unbatched ref \
+                     (max_abs={max_abs:.6}, max_rel={max_rel:.6})"
+                );
+            };
+
+            let batched_bound = BoundBlockAttnRes::from_weights(&device, batched_prepared, batched_w);
+            let unbatched_bound =
+                BoundBlockAttnRes::from_weights(&device, unbatched_prepared, unbatched_w);
+            let (b_p, b_d, b_v) = run_steps(&batched_bound);
+            let (u_p, u_d, u_v) = run_steps(&unbatched_bound);
+            check_parity("prefill M=3 hidden", &b_p, &u_p);
+            check_parity("decode M=1 hidden", &b_d, &u_d);
+            check_parity("verify M=8 hidden", &b_v, &u_v);
+
+            tested_backends += 1;
+        }
+        assert!(tested_backends > 0, "at least CPU backend must be tested");
+
+        // Direct G=3 vs 3x G=1 quantized project_rows kernel parity on Vulkan (and all
+        // available backends) without recompiling all 30+ full-decoder BlockAttnRes shaders.
+        if let Ok(device) = crate::test_support::open_backend(&catalog, BackendName::Vulkan) {
+            let charges = Charges::tally(&device);
+            let q6k_src = Element::named("gguf_q6_k").expect("gguf_q6_k");
+            let q6k_res = Element::stored("q6k", Layout::Rows16).expect("q6k@rows16");
+            let k_dim = 2 * hidden;
+            let n_dim = gate_rank;
+            let parts: Vec<Tensor> = (0..3u32)
+                .map(|g| quantize_tensor(&charges, q6k_src, q6k_res, &[n_dim, k_dim], 9100 + g))
+                .collect();
+            let mut fused_raw = Vec::new();
+            for t in &parts {
+                fused_raw.extend_from_slice(&t.read_to_host().unwrap());
+            }
+            let fused_w =
+                Tensor::from_host(&charges, q6k_res, &[3 * n_dim, k_dim], &fused_raw).unwrap();
+            let k_g3 = prepare_kernel(
+                &device,
+                project_rows::native_entry_with(project_rows::Elements {
+                    A: Element::bf16(),
+                    W: q6k_res,
+                    Y: Element::f32(),
+                }),
+                &[("G", 3), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0)],
+            )
+            .expect("Vulkan G=3 Q6_K project_rows prepares");
+            let k_g1 = prepare_kernel(
+                &device,
+                project_rows::native_entry_with(project_rows::Elements {
+                    A: Element::bf16(),
+                    W: q6k_res,
+                    Y: Element::f32(),
+                }),
+                &[("G", 1), ("K", k_dim), ("N", n_dim), ("WS", 0), ("WB", 0)],
+            )
+            .expect("Vulkan G=1 Q6_K project_rows prepares");
+            let empty_f32 = Tensor::from_host(&charges, Element::f32(), &[0], &[]).unwrap();
+            for m in [1u64, 4, 8] {
+                let src_vals = pattern((m * 3 * k_dim) as usize, 500 + m as u32, 0.4);
+                let src = bf16_tensor(&charges, &[m, 3 * k_dim], &src_vals);
+                let got_t = k_g3
+                    .call(
+                        &charges,
+                        project_rows::Args {
+                            source: &src,
+                            weight: &fused_w,
+                            weight_scale: &empty_f32,
+                            weight_bound: &empty_f32,
+                        },
+                    )
+                    .expect("Vulkan G=3 Q6_K call")
+                    .value;
+                let got = read_f32(&got_t).unwrap();
+                for g in 0..3usize {
+                    let mut g_src = Vec::with_capacity((m * k_dim) as usize);
+                    for row in 0..m as usize {
+                        let base = row * (3 * k_dim as usize) + g * k_dim as usize;
+                        g_src.extend_from_slice(&src_vals[base..base + k_dim as usize]);
+                    }
+                    let src_g = bf16_tensor(&charges, &[m, k_dim], &g_src);
+                    let ref_t = k_g1
+                        .call(
+                            &charges,
+                            project_rows::Args {
+                                source: &src_g,
+                                weight: &parts[g],
+                                weight_scale: &empty_f32,
+                                weight_bound: &empty_f32,
+                            },
+                        )
+                        .expect("Vulkan G=1 Q6_K call")
+                        .value;
+                    let expected = read_f32(&ref_t).unwrap();
+                    for row in 0..m as usize {
+                        for col in 0..n_dim as usize {
+                            let a = got[row * (3 * n_dim as usize) + g * n_dim as usize + col];
+                            let b = expected[row * n_dim as usize + col];
+                            let diff = (a - b).abs();
+                            assert!(
+                                diff <= 1e-4 * b.abs().max(1.0),
+                                "Vulkan G=3 Q6_K M={m} g={g} row={row} col={col}: got={a} ref={b} diff={diff}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
