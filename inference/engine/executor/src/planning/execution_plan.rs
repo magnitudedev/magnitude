@@ -2189,9 +2189,13 @@ impl ExecutionPlanDraft {
     ) -> Result<Box<TightenedBankFloor>, PlanError> {
         let bank = whole.bank();
         let reserved = |slots| bank.resident_charge(slots).map_err(PlanError::ResourcePlanning);
+        let floor_direct = !whole.device.backend().graphs_update_in_flight();
+        let make_floor = |slots: u64, ceiling: u64| {
+            whole.resized_with(slots, ceiling, PassLaunches::FLOOR, floor_direct, 1, false, false, definition)
+        };
         let mut effective_ceiling = initial_ceiling;
         let mut points = rising(bank.floor(), effective_ceiling, &reserved)?;
-        let mut mandatory = whole.resized(points[0], effective_ceiling, PassLaunches::FLOOR)?;
+        let mut mandatory = make_floor(points[0], effective_ceiling)?;
         let mut structure = crate::assessment::StructuralCharge::of_for_budget(definition, &mandatory, budget)
             .map_err(charge_error)?;
         let mut floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
@@ -2219,7 +2223,7 @@ impl ExecutionPlanDraft {
             let dropped_homes = bank.whole_at(effective_ceiling) && !bank.whole_at(reachable);
             effective_ceiling = reachable;
             points = rising(bank.floor(), effective_ceiling, &reserved)?;
-            mandatory = whole.resized(points[0], effective_ceiling, PassLaunches::FLOOR)?;
+            mandatory = make_floor(points[0], effective_ceiling)?;
             if dropped_homes {
                 // Dropping below `max_slots` flips `may_hold_homes()` from
                 // `true` to `false`, removing unused `RunStage::Resident`
@@ -2233,7 +2237,7 @@ impl ExecutionPlanDraft {
                 if reclamped < effective_ceiling {
                     effective_ceiling = reclamped;
                     points = rising(bank.floor(), effective_ceiling, &reserved)?;
-                    mandatory = whole.resized(points[0], effective_ceiling, PassLaunches::FLOOR)?;
+                    mandatory = make_floor(points[0], effective_ceiling)?;
                     floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
                 }
             } else {
@@ -2366,21 +2370,28 @@ impl ExecutionPlanDraft {
             None
         };
         let mut chosen: Option<ChosenPassCandidate> = None;
+        let floor_direct = !backend.graphs_update_in_flight();
         for pass in super::pass_ladder(*places) {
             // On backends whose graphs cannot update in flight (CUDA), always
-            // submit multi-launch prefill plans directly (`direct_prefill_once
-            // = true`) rather than recording per-slot device graph executables:
-            // prefill kernels (M >= 65) run orders of magnitude longer than a
-            // direct launch, while recording/updating/evicting multi-pass
-            // prefill graphs triggers repeated `device.drain()` and
-            // `cuGraphInstantiate` stalls and wastes graph-pool VRAM.
+            // submit streamed prefill plans directly (`direct_prefill_once = true`,
+            // including `PassLaunches::FLOOR`) rather than recording per-slot
+            // device graph executables: prefill kernels (M >= 65) run orders of
+            // magnitude longer than a direct launch, while recording/updating/
+            // evicting prefill graphs triggers repeated `device.drain()` and
+            // `cuGraphInstantiate` stalls, wastes graph-pool VRAM, and would
+            // otherwise make `PassLaunches::FLOOR` cost more mandatory VRAM than
+            // `pass > 1`.
             // Only when headroom cannot hold unchunked device-resident
             // `merged.experts` (`(true, 1, false)`) do we step `pass_chunk_div`
             // (`2`, `4`) on CUDA and finally fall back to host-mapped shared
             // memory (`pass_experts_shared = true`) on split discrete devices
             // with spare host RAM.
             let candidates: &[(bool, u64, bool)] = if pass == PassLaunches::FLOOR {
-                &[(false, 1, false)]
+                if floor_direct {
+                    &[(true, 1, false)]
+                } else {
+                    &[(false, 1, false)]
+                }
             } else if backend.supports_prefill_chunk_div() && linked_host {
                 &[
                     (true, 1, false),
@@ -8008,6 +8019,24 @@ mod tests {
             "just-under-bound budget must step down below pass=8, got {:?}",
             under_bank.pass,
         );
+
+        // 5) Floor-exact budget (`m8_shared_tight_bytes`, zero spare headroom):
+        // stepping down to `PassLaunches::FLOOR` on CUDA must keep
+        // `direct_prefill_once == true` so mandatory `recorded_graph_bytes`
+        // never jumps above `pass > 1` and refuses to load.
+        let floor_budget = super::MemoryBudget::fixed(m8_shared_tight_bytes, Some(32_u64 << 30));
+        let (floor_planned, ()) = draft
+            .with_held_experts(&definition, bound, &synthetic(), &floor_budget, |d, c| {
+                Ok::<_, PlanError>(floor_budget.fit_whole(d, c)?.short.map_or(Ok(()), Err))
+            })
+            .unwrap()
+            .expect("PassLaunches::FLOOR on CUDA must fit within direct_prefill_once mandatory bytes");
+        let floor_bank = floor_planned.draft().load().expert_bank().unwrap();
+        assert_eq!(floor_bank.pass, PassLaunches::FLOOR);
+        assert!(
+            floor_bank.direct_prefill_once,
+            "PassLaunches::FLOOR on CUDA must keep direct_prefill_once=true"
+        );
     }
 
     /// Combined tight-UMA Lane B + Lane C boundary fixture (`ms6xtj`): forces a
@@ -9249,8 +9278,21 @@ mod tests {
         assert!(whole.bank().whole_at(whole_max), "setup: uncapped ceiling reaches whole");
         let whole_device_weights = whole.load().device_weight_bytes(true).unwrap();
 
-        // Compute the irreducible short-context steady-state bytes at whole (`whole_max`).
-        let floor_draft = whole.resized(whole.bank().floor(), whole_max, PassLaunches::FLOOR).unwrap();
+        // Compute the irreducible short-context steady-state bytes at whole (`whole_max`),
+        // matching `tighten_reachable_ceiling`'s `PassLaunches::FLOOR` form (`direct_prefill_once`).
+        let floor_direct = !whole.device.backend().graphs_update_in_flight();
+        let floor_draft = whole
+            .resized_with(
+                whole.bank().floor(),
+                whole_max,
+                PassLaunches::FLOOR,
+                floor_direct,
+                1,
+                false,
+                false,
+                &def,
+            )
+            .unwrap();
         let large_budget = super::MemoryBudget::fixed(large_cap, Some(64 << 30));
         let floor_charge = crate::assessment::StructuralCharge::of_for_budget(&def, &floor_draft, &large_budget)
             .unwrap()
@@ -9433,7 +9475,7 @@ mod tests {
             hidden: 2048,
             intermediate: 512,
         });
-        def.decoder.context_limit = 16_384;
+        def.decoder.context_limit = 8_192;
         let manifest = gemma_moe_fixture_manifest(&def);
         let draft = ExecutionPlanner::prepare(
             &device,
@@ -9484,11 +9526,30 @@ mod tests {
         let low_ceiling = 24u64;
         assert!(high_ceiling < whole_max && high_ceiling >= 32 && low_ceiling < 32 && low_ceiling > floor_slots);
 
+        let floor_direct = !whole_with_rates.device.backend().graphs_update_in_flight();
         let floor_high = whole_with_rates
-            .resized(floor_slots, high_ceiling, PassLaunches::FLOOR)
+            .resized_with(
+                floor_slots,
+                high_ceiling,
+                PassLaunches::FLOOR,
+                floor_direct,
+                1,
+                false,
+                false,
+                &def,
+            )
             .unwrap();
         let floor_low = whole_with_rates
-            .resized(floor_slots, low_ceiling, PassLaunches::FLOOR)
+            .resized_with(
+                floor_slots,
+                low_ceiling,
+                PassLaunches::FLOOR,
+                floor_direct,
+                1,
+                false,
+                false,
+                &def,
+            )
             .unwrap();
         let stage_bytes = floor_high.bank().vram_stage_bytes().unwrap();
         assert!(stage_bytes > 0, "setup: ceiling={high_ceiling} >= 32 must admit vram_stage");

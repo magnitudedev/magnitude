@@ -17,6 +17,11 @@
 //!   cargo test --release -p magnitude-engine --test nemochonk_parity -- --nocapture`
 //! Without `NEMOCHONK_PARITY_DIR`, the test skips cleanly.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test starts threads and runtimes of its own"
+)]
+
 use magnitude_artifacts::gguf::{
     self, Array, Elements, Scalar, StoredHeader, StoredMetadata, Strings, Value as GgufValue,
 };
@@ -435,6 +440,240 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {path:?}: {e}"))
 }
 
+#[inline(never)]
+fn run_short_prefill(
+    domain: &mut ExecutorDomain,
+    mut bindings: StateBindings,
+    req: RequestId,
+    prompt: &[TokenId],
+    golden_top10: &Value,
+    tag: &str,
+) -> (magnitude_executor::FeatureRows, StateBindings) {
+    let prefill_op = Operation::Forward {
+        request: req,
+        position: 0,
+        tokens: prompt.to_vec(),
+        kind: WorkKind::Prefill,
+        conditioning: None,
+        demand: Demand::SELECT | Demand::LOGITS | Demand::FEATURES,
+        select: vec![greedy(prompt.len() - 1)],
+        committed: prompt.len(),
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let ReservedResources::Target(res) = domain
+        .reserve(&mut bindings, std::slice::from_ref(&prefill_op))
+        .unwrap()
+        .into_resources()
+    else {
+        panic!("expected target reservation");
+    };
+    let flight = domain
+        .submit_target(bindings, std::slice::from_ref(&prefill_op), res)
+        .unwrap_or_else(|e| panic!("submit prefill: {:?}", e.error()));
+    let (mut done, bindings) = domain.finish_target(flight).unwrap();
+    let pending = done.pop().unwrap();
+    let Outcome::Forward { rows, .. } = pending.outcome().clone() else {
+        panic!("expected Forward outcome");
+    };
+    let prefill_logits = rows
+        .last()
+        .unwrap()
+        .logits
+        .as_ref()
+        .unwrap()
+        .read_to_host()
+        .unwrap();
+    let feat_ref = rows.iter().find_map(|r| r.features.clone()).unwrap();
+    let prefill_features = domain
+        .read(&FeatureSpan::new(feat_ref, 0, prompt.len()).unwrap())
+        .unwrap();
+    domain
+        .reconcile(pending, PhysicalDecision::rows(prompt.len()))
+        .unwrap();
+
+    top10_check(
+        &format!("{tag}/short_prefill"),
+        &prefill_logits,
+        golden_top10,
+        0.5,
+    );
+    (prefill_features, bindings)
+}
+
+#[inline(never)]
+fn run_head_op(
+    domain: &mut ExecutorDomain,
+    mut bindings: StateBindings,
+    op: Operation,
+    accepted: usize,
+    label: &str,
+) -> (Outcome, StateBindings) {
+    let ReservedResources::Head(ws, out, adv) = domain
+        .reserve(&mut bindings, std::slice::from_ref(&op))
+        .unwrap()
+        .into_resources()
+    else {
+        panic!("expected head reservation for {label}");
+    };
+    let flight = domain
+        .submit_head(bindings, std::slice::from_ref(&op), ws, out, adv)
+        .unwrap_or_else(|e| panic!("submit {label}: {:?}", e.error()));
+    let (mut done, bindings) = domain.finish_head(flight).unwrap();
+    let pending = done.pop().unwrap();
+    let outcome = pending.outcome().clone();
+    domain
+        .reconcile(pending, PhysicalDecision::rows(accepted))
+        .unwrap();
+    (outcome, bindings)
+}
+
+#[inline(never)]
+fn run_mtp_depth3(
+    domain: &mut ExecutorDomain,
+    bindings: StateBindings,
+    req: RequestId,
+    prompt: &[TokenId],
+    prefill_features: &magnitude_executor::FeatureRows,
+    golden: &Value,
+    tag: &str,
+) -> (u32, StateBindings) {
+    // 2. MTP depth-3 sequential drafting:
+    //    First prime the MTP head on prompt[1..] paired with prefill_features[..n-1],
+    //    then run Generation on the 1 anchor token (seed_next) paired with prefill_features[n-1]
+    //    to produce 3 sequential chained proposals.
+    let seed_next = golden["mtp_depth3"]["seed_next_token"].as_u64().unwrap() as u32;
+    let feat_row_bytes = prefill_features.bytes().len() / prefill_features.rows();
+    let prime_len = prompt.len() - 1;
+    let prime_features = magnitude_executor::FeatureRows::new(
+        prefill_features.bytes()[..prime_len * feat_row_bytes]
+            .to_vec()
+            .into(),
+        prime_len,
+    )
+    .unwrap();
+    let anchor_features = magnitude_executor::FeatureRows::new(
+        prefill_features.bytes()[prime_len * feat_row_bytes..]
+            .to_vec()
+            .into(),
+        1,
+    )
+    .unwrap();
+
+    let prime_op = Operation::Head {
+        request: req,
+        phase: HeadPhase::Priming { draft_from: 0 },
+        tokens: prompt[1..].to_vec(),
+        conditioning: prime_features.into(),
+        position: 0,
+        proposals: Vec::new(),
+        form: DraftForm::Chained,
+    };
+    let (_, bindings) = run_head_op(domain, bindings, prime_op, prime_len, "head priming");
+
+    let mtp_op = Operation::Head {
+        request: req,
+        phase: HeadPhase::Generation,
+        tokens: vec![TokenId(seed_next)],
+        conditioning: anchor_features.into(),
+        position: prime_len,
+        proposals: (0..3).map(|d| greedy(prompt.len() + d)).collect(),
+        form: DraftForm::Chained,
+    };
+    let (outcome, bindings) = run_head_op(domain, bindings, mtp_op, 1, "head");
+    let Outcome::Head { proposals, .. } = outcome else {
+        panic!("expected Head outcome");
+    };
+    let got_mtp: Vec<u32> = proposals
+        .iter()
+        .map(|s| match *s {
+            Selected::Token(t) => t.0,
+            other => panic!("unexpected MTP selection: {other:?}"),
+        })
+        .collect();
+    let mtp_steps = golden["mtp_depth3"]["steps"].as_array().unwrap();
+    assert_eq!(
+        got_mtp.len(),
+        3,
+        "{tag}/mtp_depth3: expected 3 drafted proposals, got {}",
+        got_mtp.len()
+    );
+    assert_eq!(
+        mtp_steps.len(),
+        3,
+        "{tag}/mtp_depth3: expected 3 golden steps, got {}",
+        mtp_steps.len()
+    );
+    let ref_mtp: Vec<u32> = mtp_steps
+        .iter()
+        .map(|s| s["top10"]["token_ids"][0].as_u64().unwrap() as u32)
+        .collect();
+    eprintln!("[{tag}/mtp_depth3] got={got_mtp:?} ref={ref_mtp:?}");
+    for (d, (&got, step)) in got_mtp.iter().zip(mtp_steps).enumerate() {
+        let top_ids: Vec<u32> = step["top10"]["token_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let top_logits: Vec<f32> = step["top10"]["logits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        let margin = top_logits[0] - top_logits[1];
+        if margin >= 0.15 {
+            assert_eq!(got, top_ids[0], "{tag}/mtp_depth3[{d}] mismatch (margin={margin:.4})");
+        } else {
+            assert!(
+                got == top_ids[0] || got == top_ids[1],
+                "{tag}/mtp_depth3[{d}] got={got}, expected top-2 {:?} (margin={margin:.4})",
+                &top_ids[..2]
+            );
+        }
+    }
+    (seed_next, bindings)
+}
+
+#[inline(never)]
+fn run_short_decode(
+    domain: &mut ExecutorDomain,
+    mut bindings: StateBindings,
+    req: RequestId,
+    prompt_len: usize,
+    seed_next: u32,
+    decode_steps: &[Value],
+    tag: &str,
+) -> StateBindings {
+    let mut cur = seed_next;
+    for (i, step) in decode_steps.iter().enumerate() {
+        let (rows, b_back) = run_forward(
+            domain,
+            bindings,
+            req,
+            prompt_len + i,
+            vec![TokenId(cur)],
+            WorkKind::Decode,
+            Demand::SELECT | Demand::LOGITS,
+            vec![greedy(0)],
+            1,
+            1,
+        );
+        bindings = b_back;
+        let logits = rows[0].logits.as_ref().unwrap().read_to_host().unwrap();
+        top10_check(
+            &format!("{tag}/decode_step_{i}"),
+            &logits,
+            &step["top10"],
+            0.5,
+        );
+        cur = argmax(&logits).0;
+    }
+    bindings
+}
+
 fn check_short_and_mtp(dir: &Path, golden: &Value, separate_mtp: Option<PathBuf>, tag: &str) {
     let is_separate = separate_mtp.is_some();
     let trunk_guard = is_separate.then(|| trunk_only_gguf(dir));
@@ -490,230 +729,40 @@ fn check_short_and_mtp(dir: &Path, golden: &Value, separate_mtp: Option<PathBuf>
     domain.open_served(&mut bindings, req, None).unwrap();
 
     // 1. Short prompt prefill (demand logits + features for MTP).
-    let prefill_op = Operation::Forward {
-        request: req,
-        position: 0,
-        tokens: prompt.clone(),
-        kind: WorkKind::Prefill,
-        conditioning: None,
-        demand: Demand::SELECT | Demand::LOGITS | Demand::FEATURES,
-        select: vec![greedy(prompt.len() - 1)],
-        committed: prompt.len(),
-        prime: None,
-        front: Vec::new(),
-        chain: None,
-    };
-    let ReservedResources::Target(res) = domain
-        .reserve(&mut bindings, std::slice::from_ref(&prefill_op))
-        .unwrap()
-        .into_resources()
-    else {
-        panic!("expected target reservation");
-    };
-    let flight = domain
-        .submit_target(bindings, std::slice::from_ref(&prefill_op), res)
-        .unwrap_or_else(|e| panic!("submit prefill: {:?}", e.error()));
-    let (mut done, mut bindings) = domain.finish_target(flight).unwrap();
-    let pending = done.pop().unwrap();
-    let Outcome::Forward { rows, .. } = pending.outcome().clone() else {
-        panic!("expected Forward outcome");
-    };
-    let prefill_logits = rows
-        .last()
-        .unwrap()
-        .logits
-        .as_ref()
-        .unwrap()
-        .read_to_host()
-        .unwrap();
-    let feat_ref = rows.iter().find_map(|r| r.features.clone()).unwrap();
-    let prefill_features = domain
-        .read(&FeatureSpan::new(feat_ref, 0, prompt.len()).unwrap())
-        .unwrap();
-    domain
-        .reconcile(pending, PhysicalDecision::rows(prompt.len()))
-        .unwrap();
-
-    top10_check(
-        &format!("{tag}/short_prefill"),
-        &prefill_logits,
+    let (prefill_features, bindings) = run_short_prefill(
+        &mut domain,
+        bindings,
+        req,
+        &prompt,
         &golden["short_prompt"]["prefill_top10"],
-        0.5,
+        tag,
     );
 
-    // 2. MTP depth-3 sequential drafting:
-    //    First prime the MTP head on prompt[1..] paired with prefill_features[..n-1],
-    //    then run Generation on the 1 anchor token (seed_next) paired with prefill_features[n-1]
-    //    to produce 3 sequential chained proposals.
-    let seed_next = golden["mtp_depth3"]["seed_next_token"].as_u64().unwrap() as u32;
-    let feat_row_bytes = prefill_features.bytes().len() / prefill_features.rows();
-    let prime_len = prompt.len() - 1;
-    let prime_features = magnitude_executor::FeatureRows::new(
-        prefill_features.bytes()[..prime_len * feat_row_bytes]
-            .to_vec()
-            .into(),
-        prime_len,
-    )
-    .unwrap();
-    let anchor_features = magnitude_executor::FeatureRows::new(
-        prefill_features.bytes()[prime_len * feat_row_bytes..]
-            .to_vec()
-            .into(),
-        1,
-    )
-    .unwrap();
-
-    let prime_op = Operation::Head {
-        request: req,
-        phase: HeadPhase::Priming { draft_from: 0 },
-        tokens: prompt[1..].to_vec(),
-        conditioning: prime_features.into(),
-        position: 0,
-        proposals: Vec::new(),
-        form: DraftForm::Chained,
-    };
-    let ReservedResources::Head(ws, out, adv) = domain
-        .reserve(&mut bindings, std::slice::from_ref(&prime_op))
-        .unwrap()
-        .into_resources()
-    else {
-        panic!("expected head reservation for priming");
-    };
-    let flight = domain
-        .submit_head(bindings, std::slice::from_ref(&prime_op), ws, out, adv)
-        .unwrap_or_else(|e| panic!("submit head priming: {:?}", e.error()));
-    let (mut prime_done, mut bindings) = domain.finish_head(flight).unwrap();
-    let prime_pending = prime_done.pop().unwrap();
-    domain
-        .reconcile(prime_pending, PhysicalDecision::rows(prime_len))
-        .unwrap();
-
-    let mtp_op = Operation::Head {
-        request: req,
-        phase: HeadPhase::Generation,
-        tokens: vec![TokenId(seed_next)],
-        conditioning: anchor_features.into(),
-        position: prime_len,
-        proposals: (0..3).map(|d| greedy(prompt.len() + d)).collect(),
-        form: DraftForm::Chained,
-    };
-    let ReservedResources::Head(ws, out, adv) = domain
-        .reserve(&mut bindings, std::slice::from_ref(&mtp_op))
-        .unwrap()
-        .into_resources()
-    else {
-        panic!("expected head reservation");
-    };
-    let flight = domain
-        .submit_head(bindings, std::slice::from_ref(&mtp_op), ws, out, adv)
-        .unwrap_or_else(|e| panic!("submit head: {:?}", e.error()));
-    let (mut head_done, mut bindings) = domain.finish_head(flight).unwrap();
-    let head_pending = head_done.pop().unwrap();
-    let Outcome::Head { proposals, .. } = head_pending.outcome().clone() else {
-        panic!("expected Head outcome");
-    };
-    domain
-        .reconcile(head_pending, PhysicalDecision::rows(1))
-        .unwrap();
-    let got_mtp: Vec<u32> = proposals
-        .iter()
-        .map(|s| match *s {
-            Selected::Token(t) => t.0,
-            other => panic!("unexpected MTP selection: {other:?}"),
-        })
-        .collect();
-    let mtp_steps = golden["mtp_depth3"]["steps"].as_array().unwrap();
-    assert_eq!(
-        got_mtp.len(),
-        3,
-        "{tag}/mtp_depth3: expected 3 drafted proposals, got {}",
-        got_mtp.len()
+    // 2. MTP depth-3 sequential drafting.
+    let (seed_next, bindings) = run_mtp_depth3(
+        &mut domain,
+        bindings,
+        req,
+        &prompt,
+        &prefill_features,
+        golden,
+        tag,
     );
-    assert_eq!(
-        mtp_steps.len(),
-        3,
-        "{tag}/mtp_depth3: expected 3 golden steps, got {}",
-        mtp_steps.len()
-    );
-    let ref_mtp: Vec<u32> = mtp_steps
-        .iter()
-        .map(|s| s["top10"]["token_ids"][0].as_u64().unwrap() as u32)
-        .collect();
-    eprintln!("[{tag}/mtp_depth3] got={got_mtp:?} ref={ref_mtp:?}");
-    for (d, (&got, step)) in got_mtp.iter().zip(mtp_steps).enumerate() {
-        let top_ids: Vec<u32> = step["top10"]["token_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_u64().unwrap() as u32)
-            .collect();
-        let top_logits: Vec<f32> = step["top10"]["logits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        let margin = top_logits[0] - top_logits[1];
-        if margin >= 0.15 {
-            assert_eq!(got, top_ids[0], "{tag}/mtp_depth3[{d}] mismatch (margin={margin:.4})");
-        } else {
-            assert!(
-                got == top_ids[0] || got == top_ids[1],
-                "{tag}/mtp_depth3[{d}] got={got}, expected top-2 {:?} (margin={margin:.4})",
-                &top_ids[..2]
-            );
-        }
-    }
 
     // 3. 4-token greedy decode (only needed on primary embedded pass).
-    if tag == "embedded" {
-        let mut cur = seed_next;
-        for (i, step) in golden["short_prompt"]["decode_steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-        {
-            let dec_op = Operation::Forward {
-                request: req,
-                position: prompt.len() + i,
-                tokens: vec![TokenId(cur)],
-                kind: WorkKind::Decode,
-                conditioning: None,
-                demand: Demand::SELECT | Demand::LOGITS,
-                select: vec![greedy(0)],
-                committed: 1,
-                prime: None,
-                front: Vec::new(),
-                chain: None,
-            };
-            let ReservedResources::Target(res) = domain
-                .reserve(&mut bindings, std::slice::from_ref(&dec_op))
-                .unwrap()
-                .into_resources()
-            else {
-                panic!("expected target reservation");
-            };
-            let flight = domain
-                .submit_target(bindings, std::slice::from_ref(&dec_op), res)
-                .unwrap_or_else(|e| panic!("submit decode {i}: {:?}", e.error()));
-            let (mut done, b_back) = domain.finish_target(flight).unwrap();
-            bindings = b_back;
-            let pending = done.pop().unwrap();
-            let Outcome::Forward { rows, .. } = pending.outcome().clone() else {
-                panic!("expected Forward outcome");
-            };
-            let logits = rows[0].logits.as_ref().unwrap().read_to_host().unwrap();
-            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
-            top10_check(
-                &format!("{tag}/decode_step_{i}"),
-                &logits,
-                &step["top10"],
-                0.5,
-            );
-            cur = argmax(&logits).0;
-        }
-    }
+    let _bindings = if tag == "embedded" {
+        run_short_decode(
+            &mut domain,
+            bindings,
+            req,
+            prompt.len(),
+            seed_next,
+            golden["short_prompt"]["decode_steps"].as_array().unwrap(),
+            tag,
+        )
+    } else {
+        bindings
+    };
     domain.close(req).unwrap();
     drop(trunk_guard);
 }

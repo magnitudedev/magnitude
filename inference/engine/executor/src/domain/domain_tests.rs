@@ -5983,6 +5983,17 @@ fn settle_under_zero_bank_free_registers_prefix_and_mandatory_open_group_reclaim
     //    `VERIFY_ROWS`) while uncached `free()` is strictly smaller than the
     //    group's device demand (so ONLY reclaiming `CacheKind::Prefix` lets
     //    `claim_group_class` succeed).
+    //    Restore non-reserve headroom while opening Turn 2's initial state slab
+    //    so proactive discrete-reserve admission reclaim (`#413`) does not
+    //    evict Turn 1's retained `CacheKind::Prefix` before `open_group` runs;
+    //    the reading below then tightens `free() < on_device <= free() + prefix`.
+    let at_open = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let open_alloc = ledger.estimate().allocated();
+    let open_budget = open_alloc.saturating_add(reserve * 2);
+    ledger.read(
+        ledger.sampled(at_open),
+        crate::memory::supply::Reading::device(open_budget, open_budget.saturating_sub(open_alloc), NO_LAG),
+    );
     let turn2 = RequestId(961);
     domain
         .install_input(turn2, PreparedModelInput::continuation_only())

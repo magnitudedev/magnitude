@@ -640,7 +640,7 @@ fn partial_group_class_refusal_idles_allocated_claims_as_graph_slots() {
 #[test]
 fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots() {
     use crate::domain::ProgramFamily;
-    use crate::memory::ledger::{CacheKind, CommittedKind, PoolClass};
+    use crate::memory::ledger::{CacheKind, PoolClass};
 
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
@@ -668,27 +668,29 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         let bank_cache_before = ledger.estimate().cache_of(CacheKind::Bank);
         assert!(slots_before > 1 && bank_cache_before > 0, "{backend:?}: bank starts above floor");
 
-        // Pin all free room and spare granules (which yield before the bank) so
-        // `open_group` MUST synchronously reclaim from the elastic bank's
-        // `CacheKind::Bank` slabs to preserve `places == 3`.
-        let free_now = ledger.estimate().free();
-        let _pin = if free_now > 0 {
-            Some(
-                ledger
-                    .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now))
-                    .expect("pin free room"),
-            )
-        } else {
-            None
-        };
-        let spare = ledger.estimate().cache_of(CacheKind::Spare);
-        let _spare_pin = if spare > 0 {
-            Some(ledger.change(|keeping| {
-                ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::MIN, spare)
-            }))
-        } else {
-            None
-        };
+        // Drain reclaimable spare granules, then tighten the device budget via
+        // a synthetic reading so free room is zero while leaving all elastic
+        // bank slots untouched (unlike `claim_at(..., Scratch, free_now)`,
+        // which crosses discrete CUDA's `admission_reserve_ceiling` and
+        // proactively reclaims `CacheKind::Bank` before `open_group` runs).
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let target_budget = held_now.max(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        ledger.read(
+            ledger.sampled(at),
+            Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: tightening budget must leave bank slots untouched before open_group",
+        );
         assert!(
             ledger.estimate().free() < on_device,
             "{backend:?}: free room ({}) must be below class_demand ({on_device})",
@@ -716,8 +718,6 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
             "{backend:?}: bank growth must never cannibalize warm GraphSlots"
         );
         assert_eq!(idle_cache(&domain), warm_idle, "{backend:?}: warm GraphSlots remain intact");
-
-        drop((_spare_pin, _pin));
     }
 }
 
@@ -729,7 +729,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
 #[test]
 fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
     use crate::domain::ProgramFamily;
-    use crate::memory::ledger::{CacheKind, CommittedKind};
+    use crate::memory::ledger::CacheKind;
 
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
@@ -752,20 +752,27 @@ fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
         let bank_cache_before = ledger.estimate().cache_of(CacheKind::Bank);
         assert!(slots_before > 1 && bank_cache_before > 0, "{backend:?}: bank starts above floor");
 
-        // Pin free room and spare granules so multi-place chaining would have
-        // to evict `CacheKind::Bank`.
-        let free_now = ledger.estimate().free();
-        let _pin = (free_now > 0).then(|| {
-            ledger
-                .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now))
-                .expect("pin free room")
-        });
-        let spare = ledger.estimate().cache_of(CacheKind::Spare);
-        let _spare_pin = (spare > 0).then(|| {
-            ledger.change(|keeping| {
-                ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::MIN, spare)
-            })
-        });
+        // Tighten device headroom via a synthetic reading so multi-place
+        // chaining would have to evict `CacheKind::Bank`, without triggering
+        // proactive discrete-reserve reclaim during test setup.
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let target_budget = held_now.max(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        ledger.read(
+            ledger.sampled(at),
+            Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: tightening budget must leave whole bank slots untouched before open_group",
+        );
 
         let (places, claims) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(
@@ -782,6 +789,5 @@ fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
             slots_before,
             "{backend:?}: whole bank slots must remain untouched"
         );
-        drop((_spare_pin, _pin));
     }
 }
