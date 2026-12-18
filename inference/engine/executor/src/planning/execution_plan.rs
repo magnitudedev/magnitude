@@ -10199,7 +10199,11 @@ mod tests {
 
         let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
         let bound = HeldBound::of(None, capacity);
-        let BankCeiling { whole, ceiling, places } = draft.bank_ceiling(&definition, bound, Some(&pcie_prices)).unwrap().unwrap();
+        let BankCeiling { mut whole, ceiling, places } = draft.bank_ceiling(&definition, bound, Some(&pcie_prices)).unwrap().unwrap();
+        whole.bank_mut().prefill_stage = match &pcie_prices {
+            Priced::Measured(p) => p.prefill_stage_rates(),
+            _ => None,
+        };
         assert!(places.get() >= 16, "32K context must allow at least pass=16 in ladder");
         assert_eq!(whole.bank().decode_rows(), 1, "Plain load must have decode_rows=1");
         assert_eq!(whole.bank().conveyor_records(), 8, "Plain decode_rows=1 baseline conveyor is 8");

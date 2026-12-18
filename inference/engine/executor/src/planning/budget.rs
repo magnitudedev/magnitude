@@ -578,15 +578,16 @@ impl MemoryBudget {
                             };
                             let reserve = status.sample.host.reclaim_band.min(limit);
                             // Physical RAM conservation: external wired GPU
-                            // memory cannot exceed occupied host RAM (`total -
-                            // supply`), matching `State::read` so stale
+                            // memory cannot exceed live non-free/non-cache
+                            // occupied host RAM (`total - free_beyond_target -
+                            // clean_cache`), matching `State::read` so stale
                             // dead-process `AGXAccelerator` counters never
-                            // collapse startup `budget_available` to zero.
+                            // collapse startup `budget_available` to zero while
+                            // avoiding 1 s stale `cold_reclaimable` skew.
                             let host_used = u64::try_from(
                                 (i128::from(status.sample.host.total)
                                     - i128::from(status.sample.host.supply.free_beyond_target)
-                                    - i128::from(status.sample.host.supply.clean_cache)
-                                    - i128::from(status.sample.host.supply.cold_reclaimable))
+                                    - i128::from(status.sample.host.supply.clean_cache))
                                 .max(0),
                             )
                             .unwrap_or(status.sample.host.total);
@@ -984,9 +985,7 @@ impl MemoryBudget {
                     (None, Some(os)) => {
                         let total_margin = i128::from(budget.device.available) - i128::from(total);
                         let os_margin = i128::from(os.available) - i128::from(host);
-                        if total_margin <= os_margin {
-                            vec![domain_fit(budget.device, store, total)?]
-                        } else {
+                        if os_margin < 0 && os_margin < total_margin {
                             vec![domain_fit(
                                 StoreBudget {
                                     role: DomainRole::Allocation,
@@ -995,6 +994,8 @@ impl MemoryBudget {
                                 host_ram,
                                 host,
                             )?]
+                        } else {
+                            vec![domain_fit(budget.device, store, total)?]
                         }
                     }
                     (None, None) => vec![domain_fit(budget.device, store, total)?],

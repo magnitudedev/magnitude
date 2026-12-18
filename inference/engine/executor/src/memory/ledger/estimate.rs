@@ -2069,33 +2069,39 @@ impl State {
             let pending_release =
                 self.journal
                     .pending_wired_release(at, wired_at, seismic::IOGPU_WIRE_RELEASE_LAG);
+            // Physical RAM conservation: wired pages are strictly disjoint from
+            // live free/purgeable (`free_beyond_target`), clean file cache
+            // (`clean_cache_supply`), our own wired pages (`wired_own - unwired`),
+            // and our own compressed pages (`stored`). Using live
+            // `immediate_used` rather than `others` avoids 1 s stale
+            // `reconciled_cold` skew and never subtracts our own potentially
+            // unfaulted pageable allocations (`pageable_resident`) from an
+            // external GPU competitor's wired footprint, while still bounding
+            // stale dead-process `AGXAccelerator` counters at startup.
+            let phys_wired_cap = immediate_used
+                .saturating_sub(wired_own.saturating_sub(unwired))
+                .saturating_sub(stored);
             let (others_wired, rise) = match ceiling.wired.checked_sub(wired_own) {
                 Some(raw_others_wired) => {
-                    // Physical RAM conservation: other processes' wired GPU
-                    // pages are non-free, non-purgeable, non-cache, non-cold
-                    // pages and therefore cannot exceed `others`. This also
-                    // prevents stale dead-process `AGXAccelerator` counters
-                    // at startup from collapsing `wired_grant` to zero while
-                    // gigabytes of host RAM are already free.
-                    let phys_others_wired = raw_others_wired.min(others);
                     // IOGPU deferred-release reconciliation: Metal buffer
-                    // release returns pages to XNU immediately (`others` stays
-                    // flat) while `AGXAccelerator` `"In use system memory"`
-                    // lags 100-600 ms (M4 Pro) to multi-second (M2 Pro). Any
-                    // excess above the prior `others_wired` baseline up to our
-                    // own pending wired releases within `ceiling.release_lag`
-                    // is our own just-freed memory not yet swept from AGX,
-                    // preventing echo-shrinks and self-shrink death spirals.
+                    // release returns pages to XNU immediately while
+                    // `AGXAccelerator` `"In use system memory"` lags
+                    // 100-600 ms (M4 Pro) to multi-second (M2 Pro). Reconcile
+                    // against `raw_others_wired` BEFORE clamping to
+                    // `phys_wired_cap` so un-flushed AGX releases are never
+                    // prematurely acknowledged when `phys_wired_cap` is small
+                    // (preventing a later false echo-shrink if CPU `others`
+                    // rises while AGX still lags).
                     let deferred_own = if !settled && pending_release > 0 {
                         let baseline = wired_others.unwrap_or(0);
-                        phys_others_wired.saturating_sub(baseline).min(pending_release)
+                        raw_others_wired.saturating_sub(baseline).min(pending_release)
                     } else {
                         0
                     };
                     // Trim releases already flushed by AGX so subsequent
                     // external GPU wiring cannot hide behind flushed releases.
                     self.journal.acknowledge_wired_releases(at, deferred_own);
-                    let others_wired = phys_others_wired - deferred_own;
+                    let others_wired = (raw_others_wired - deferred_own).min(phys_wired_cap);
                     let judged = !settled && prev_read.is_some_and(|before| before.shown) && shown;
                     let rise = wired_others
                         .filter(|_| judged)
@@ -2110,10 +2116,10 @@ impl State {
                 // (or 0 before any such count — never `ceiling.wired` itself,
                 // which holds our own GPU-wired allocations and would halve
                 // `wired_grant` to `(ceiling.limit - reserve) / 2`), bounded
-                // by `others`, and rise by nothing (#614).
+                // by `phys_wired_cap`, and rise by nothing (#614).
                 None => {
                     self.journal.acknowledge_wired_releases(at, 0);
-                    (wired_others.unwrap_or(0).min(others), 0)
+                    (wired_others.unwrap_or(0).min(phys_wired_cap), 0)
                 }
             };
             wired_rise = rise;

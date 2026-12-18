@@ -7125,6 +7125,80 @@ fn macos_iogpu_deferred_release_prevents_self_shrink_death_spiral_and_echo_shrin
         "live_status budget_available must not collapse to 0 under stale dead-process AGX, got {}",
         live.available()
     );
+
+    // 5. Small `others` + lagged AGX release followed by CPU `others` growth:
+    //    `deferred_own` must be reconciled against `raw_others_wired` before
+    //    clamping by `phys_wired_cap`, so a tight `phys_wired_cap` never
+    //    prematurely drops pending AGX releases and causes a later false
+    //    echo-shrink when a non-GPU process allocates host RAM.
+    let small_scope = Ledgers::new();
+    let small_ledger = small_scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let ts0 = Instant::now();
+    small_ledger.read(
+        small_ledger.sampled(ts0),
+        Reading::unified(&sample_at(ts0, BASE_OTHERS_WIRED, TOTAL_32G - (1536 << 20)), WORKING_SET),
+    );
+    let small_base = small_ledger
+        .change(|keeping| small_ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, OWN_BASE))
+        .expect("14 GiB fits");
+    let small_rel = small_ledger
+        .change(|keeping| small_ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, OWN_RELEASE))
+        .expect("2 GiB fits");
+    small_ledger
+        .change(|_| {
+            small_base.entry().take(&small_base.entry().change(), OWN_BASE, Wired)?;
+            small_rel.entry().take(&small_rel.entry().change(), OWN_RELEASE, Wired)
+        })
+        .expect("16 GiB wired");
+    let ts1 = ts0 + Duration::from_secs(1);
+    small_ledger.read(
+        small_ledger.sampled(ts1),
+        Reading::unified(
+            &sample_at(
+                ts1,
+                OWN_BASE + OWN_RELEASE + BASE_OTHERS_WIRED,
+                TOTAL_32G - (1536 << 20) - OWN_BASE - OWN_RELEASE,
+            ),
+            WORKING_SET,
+        ),
+    );
+    small_ledger.change(|_| small_rel.entry().freed(&small_rel.entry().change(), OWN_RELEASE, Wired));
+    drop(small_rel);
+    // At +100ms: `phys_wired_cap` is only 1.5 GiB < `raw_others_wired` (2.5 GiB).
+    let ts2 = ts1 + Duration::from_millis(100);
+    let est_tight = small_ledger.read(
+        small_ledger.sampled(ts2),
+        Reading::unified(
+            &sample_at(
+                ts2,
+                OWN_BASE + OWN_RELEASE + BASE_OTHERS_WIRED,
+                TOTAL_32G - (1536 << 20) - OWN_BASE,
+            ),
+            WORKING_SET,
+        ),
+    );
+    assert_eq!(est_tight.budget(), expected_budget);
+    // At +200ms: a CPU-only app allocates 1 GiB (`phys_wired_cap` rises to 2.5 GiB)
+    // while AGX still lags at the same stale `wire_count` -> ZERO false echo-shrink!
+    let ts3 = ts1 + Duration::from_millis(200);
+    let est_cpu_rise = small_ledger.read(
+        small_ledger.sampled(ts3),
+        Reading::unified(
+            &sample_at(
+                ts3,
+                OWN_BASE + OWN_RELEASE + BASE_OTHERS_WIRED,
+                TOTAL_32G - (2560 << 20) - OWN_BASE,
+            ),
+            WORKING_SET,
+        ),
+    );
+    assert_eq!(
+        est_cpu_rise.budget(),
+        expected_budget,
+        "CPU-only RAM growth during AGX lag must not echo-shrink after tight phys_wired_cap"
+    );
+    small_ledger.change(|_| small_base.entry().freed(&small_base.entry().change(), OWN_BASE, Wired));
+    drop(small_base);
 }
 
 /// Regression for Track 2: opening a multi-place prefill `GroupClass` via

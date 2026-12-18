@@ -4399,9 +4399,14 @@ fn mtp_front_partial_bank_trigger_a_guards_and_preserves_649_yield() {
     domain.detach_reclaimers();
     head_fixture.detach_reclaimers();
     std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+    // Swapping in `head_fixture`'s `Unbound` `OptionalSlot` leaves the head
+    // unbound on `domain`; keep `TestFamily::head_bound` synchronized so
+    // `bind_component(ReservationLane::Head)` actually imports and binds it.
+    domain.family.head_bound.set(false);
     domain.attach_reclaimers();
     domain.bind_component(ReservationLane::Head).unwrap();
     assert!(domain.head_component.is_bound_or_idle());
+    assert!(domain.family.head_bound.get());
     assert!(
         !domain.two_row_pricing().unwrap().unwrap().whole,
         "fixture must be a partial expert bank (2/4 slots)"
@@ -4569,6 +4574,7 @@ fn mtp_front_partial_bank_trigger_a_guards_and_preserves_649_yield() {
     );
     assert!(domain.drafter_is_runtime_yielded());
     assert!(!domain.head_component.is_bound_or_idle());
+    assert!(!domain.family.head_bound.get());
 
     drop(domain);
     drop(head_fixture);
