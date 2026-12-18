@@ -833,14 +833,24 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// What runs behind `operations` (`behind`) with prompt groups of up to
-    /// `places` places.
+    /// `places` places. Any successor that requires the optional drafter head
+    /// (`operations_require_head`) is excluded while the head is unbound so a
+    /// queued/chained step can never bypass `provision()`'s `bind_component(Head)`
+    /// and reach `ProgramFamily::submit_head` with an unbound head.
     pub(super) fn behind_within(&self, operations: &[Operation], places: usize) -> Behind {
+        let head_ready = |operation: &Operation| {
+            self.family.head_is_bound()
+                || !super::operations_require_head(std::slice::from_ref(operation))
+        };
         let chains = |operation: &Operation| self.family.chains(operation.row_count());
         if let [operation] = operations {
             let mut chunks = Vec::new();
             let mut previous = operation;
             while chains(operation) && chunks.len() + 1 < places {
-                let Some(next) = self.planned_after(previous).filter(|next| chains(next)) else {
+                let Some(next) = self
+                    .planned_after(previous)
+                    .filter(|next| chains(next) && head_ready(next))
+                else {
                     break;
                 };
                 chunks.push(next.clone());
@@ -866,14 +876,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             fuses_draft_taps,
             context,
         ) {
-            return Behind::Continuation { operations };
+            if operations.iter().all(head_ready) {
+                return Behind::Continuation { operations };
+            }
+            return Behind::Nothing;
         }
         if self.chain_capacity() > std::num::NonZeroUsize::MIN {
             return Behind::Nothing;
         }
         operations
             .iter()
-            .map(|operation| self.planned_after(operation).cloned())
+            .map(|operation| {
+                self.planned_after(operation)
+                    .filter(|next| head_ready(next))
+                    .cloned()
+            })
             .collect::<Option<Vec<_>>>()
             .map_or(Behind::Nothing, |operations| Behind::NextChunk { operations })
     }
@@ -927,6 +944,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut pending: Vec<Pending> = Vec::new();
         let mut ahead = operations.to_vec();
         for chunk in chunks {
+            if super::operations_require_head(std::slice::from_ref(&chunk))
+                && !self.family.head_is_bound()
+            {
+                break;
+            }
             let deferred_head = match &chunk {
                 Operation::Forward {
                     request,
@@ -961,6 +983,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     };
                     Some(DeferredHead { entry, front })
                 }
+                Operation::Forward { chain: Some(_), .. } => break,
                 _ => None,
             };
             let operations = vec![chunk];
@@ -1249,6 +1272,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         if predicted.iter().all(|operation| operation.chain().is_none()) {
             return Ok(Some(None));
         }
+        if !self.family.head_is_bound() {
+            return Ok(None);
+        }
         let advances = match (predicted, before, priming) {
             ([Operation::Forward { prime: Some(_), .. }], None, Some(priming)) => {
                 fitting(priming.advance.successor(1))?.map(|advance| vec![advance])
@@ -1300,6 +1326,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         if prime.tokens.is_empty() {
             return Ok(Some(None));
+        }
+        if !self.family.head_is_bound() {
+            return Ok(None);
         }
         let Some(advance) = successor(prime.tokens.len())? else {
             return Ok(None);
@@ -1429,6 +1458,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// accepted states.
     pub(super) fn claim_slots(&self, operations: &[Operation]) -> Option<Vec<usize>> {
         let step = self.queue.front()?;
+        if (step.front.is_some()
+            || step.deferred_head.is_some()
+            || super::operations_require_head(operations))
+            && !self.family.head_is_bound()
+        {
+            return None;
+        }
         let selected = step.selected.as_ref()?;
         let launch = step.flight.submission.launch();
         let mut slots = Vec::with_capacity(operations.len());

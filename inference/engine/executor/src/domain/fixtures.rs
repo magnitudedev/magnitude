@@ -871,6 +871,7 @@ fn plan_only_fixture(
             release_group_retired: false,
             prefill_arena_bytes: 0,
             prefill_arena_bytes_per_row: 0,
+            head_bound: std::cell::Cell::new(false),
             pressed,
             clock,
             reading,
@@ -1063,6 +1064,7 @@ fn fixture_over_with_state_block_granules(
         (store, head)
     });
     let store = store.unwrap();
+    let has_head = head.is_some();
     let (domain, bindings) = ExecutorDomain::with_family(
         execution,
         definition,
@@ -1081,6 +1083,7 @@ fn fixture_over_with_state_block_granules(
             release_group_retired: false,
             prefill_arena_bytes: 0,
             prefill_arena_bytes_per_row: 0,
+            head_bound: std::cell::Cell::new(has_head),
             pressed,
             clock,
             reading,
@@ -1758,6 +1761,8 @@ pub struct TestFamily {
     /// arena (`row_class(rows) * prefill_arena_bytes_per_row` for
     /// `rows > VERIFY_ROWS`), overriding `prefill_arena_bytes`.
     pub prefill_arena_bytes_per_row: u64,
+    /// Whether the synthetic test family's drafter head is currently bound.
+    pub(crate) head_bound: std::cell::Cell<bool>,
     /// What other programs hold of each store its reader reads ([`press`]).
     pressed: Pressed,
     /// The clock its reader reads memory at ([`clock`]).
@@ -2608,13 +2613,14 @@ impl ProgramFamily for TestFamily {
     type StateSubmission =
         ReadySubmission<crate::StateLaunchCore, crate::NativeGraphWorkspaceLease, ()>;
     fn bind_head(&self, _: &seismic::Charges, _: crate::ResidentHead, _: &ModelDefinition) -> Result<(), String> {
+        self.head_bound.set(true);
         Ok(())
     }
     fn bind_vision(&self, _: &seismic::Charges, _: crate::ResidentVision, _: &ModelDefinition) -> Result<(), String> {
         Ok(())
     }
     fn head_is_bound(&self) -> bool {
-        false
+        self.head_bound.get()
     }
     fn family_graph_replays(&self) -> Vec<(&'static str, seismic::GraphReplays)> {
         Vec::new()
@@ -2625,7 +2631,11 @@ impl ProgramFamily for TestFamily {
     fn state_is_bound(&self) -> bool {
         true
     }
-    fn unbind_optional(&self, _: super::OptionalComponent) {}
+    fn unbind_optional(&self, component: super::OptionalComponent) {
+        if component == super::OptionalComponent::Drafter {
+            self.head_bound.set(false);
+        }
+    }
 
     fn target_weight_bytes(&self) -> Result<u64, &'static str> {
         Ok(self.bank.as_ref().map_or(0, FakeBank::charged))

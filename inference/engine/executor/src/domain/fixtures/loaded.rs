@@ -232,8 +232,7 @@ pub(crate) fn drafted_with_vision(
 /// [`drafted`] with lookahead and prompt chaining enabled at `context` rows
 /// and `chain_capacity`, so real primed prompt chains (including closing
 /// front head launches) execute end-to-end with an enabled head component.
-#[cfg(test)]
-pub(crate) fn drafted_chaining(
+pub fn drafted_chaining(
     test: &str,
     context: u64,
     chain_capacity: usize,

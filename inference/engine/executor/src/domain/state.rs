@@ -356,7 +356,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             && self.operations_need_prefill_arena(operations)
         {
             self.open_group(bindings, operations)?;
-            if let Err(error) = self.bind_component(ReservationLane::Head) {
+            if let Err(error) = self.bind_component_preserving_group(ReservationLane::Head) {
                 let _ = self.close_group();
                 if matches!(error, DomainError::Capacity(_)) {
                     // Tight device where warm `IdleClass` + restored drafter
@@ -399,6 +399,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             // (`CacheKind::GraphSlots`) so a failed `provision()` can never leak
             // permanent `CommittedKind::GroupClass` ("Overhead").
             let _ = self.close_group();
+        } else {
+            debug_assert!(
+                !(lane == ReservationLane::Head || super::operations_require_head(operations))
+                    || self.family.head_is_bound(),
+                "invariant violated: provision succeeded without binding required head"
+            );
+            debug_assert!(
+                lane != ReservationLane::Vision || self.family.vision_is_bound(),
+                "invariant violated: provision succeeded without binding required vision"
+            );
         }
         outcome
     }

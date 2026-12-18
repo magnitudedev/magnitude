@@ -3650,6 +3650,61 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         Ok(true)
     }
 
+    /// Promote an `OptionalSlotState::Idle` component back to committed
+    /// `Bound` before provisioning proceeds, so subsequent ledger claims
+    /// (`open_group`, state growth, output provisioning) cannot synchronously
+    /// reclaim and unbind the component required by the current operation.
+    /// If the idle cache was already taken or its runtime-scratch reserve
+    /// cannot be restored, unloads it cleanly so `bind_component_with_group`
+    /// re-imports/re-binds it on the normal path.
+    fn activate_idle_component(&mut self, lane: ReservationLane) {
+        enum IdleAction {
+            None,
+            UnloadCached(Vec<crate::memory::ledger::Cached>),
+            UnloadClaims(Vec<crate::memory::ledger::Claim>),
+        }
+        let component = match lane {
+            ReservationLane::Head if self.head_component.has_idle_cache() => {
+                OptionalComponent::Drafter
+            }
+            ReservationLane::Vision if self.vision_component.has_idle_cache() => {
+                OptionalComponent::Vision
+            }
+            _ => return,
+        };
+        let changes = self.resources.ledgers().changes().clone();
+        let action = changes.change(|keeping| match component {
+            OptionalComponent::Drafter => {
+                if let Some(taken) = self.head_component.keep(&keeping) {
+                    IdleAction::UnloadCached(taken)
+                } else if let Some(failed) = self.head_component.restore_reserves(&keeping.claims())
+                {
+                    IdleAction::UnloadClaims(failed)
+                } else {
+                    self.head_component.activate();
+                    IdleAction::None
+                }
+            }
+            OptionalComponent::Vision => {
+                if let Some(taken) = self.vision_component.keep(&keeping) {
+                    IdleAction::UnloadCached(taken)
+                } else if let Some(failed) =
+                    self.vision_component.restore_reserves(&keeping.claims())
+                {
+                    IdleAction::UnloadClaims(failed)
+                } else {
+                    self.vision_component.activate();
+                    IdleAction::None
+                }
+            }
+        });
+        match action {
+            IdleAction::None => {}
+            IdleAction::UnloadCached(taken) => self.unload_component(component, taken),
+            IdleAction::UnloadClaims(failed) => self.unload_component(component, failed),
+        }
+    }
+
     /// Import and bind the optional component `lane` needs when it is
     /// unbound, each allocation under its claim (`Self::claim_growth`), in
     /// one change that keeps nothing: the import's resident weights held by
@@ -3661,6 +3716,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// import, the loader is unloaded so weight bytes are never leaked on the
     /// ledger.
     fn bind_component(&mut self, lane: ReservationLane) -> Result<(), DomainError> {
+        self.bind_component_with_group(lane, true)
+    }
+
+    fn bind_component_preserving_group(&mut self, lane: ReservationLane) -> Result<(), DomainError> {
+        self.bind_component_with_group(lane, false)
+    }
+
+    fn bind_component_with_group(
+        &mut self,
+        lane: ReservationLane,
+        close_group: bool,
+    ) -> Result<(), DomainError> {
+        self.activate_idle_component(lane);
         let needs_bind = match lane {
             ReservationLane::Head => !self.family.head_is_bound(),
             ReservationLane::Vision => !self.family.vision_is_bound(),
@@ -3681,7 +3749,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // strictly in `Value` order if device VRAM is actually tight, instead
         // of unconditionally dropping warm `IdleClass` buffers when free VRAM
         // already covers the component import/restore.
-        if self.group_class.is_some() {
+        if close_group && self.group_class.is_some() {
             self.close_group()?;
         }
         self.idle_optional();

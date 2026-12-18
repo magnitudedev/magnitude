@@ -6590,6 +6590,77 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
     }
 
+    /// End-to-end scheduler regression for issue #675: when a chaining load
+    /// starts a multi-chunk prompt while the optional drafter head is unbound
+    /// (for example after runtime drafter yield + idle re-probe), chunk 0
+    /// (`prime.tokens` empty -> `!operations_require_head`) must NOT chain
+    /// chunk 1 (`!prime.tokens.is_empty()` -> `operations_require_head`) before
+    /// the head is bound. Instead, `Owner` finishes chunk 0, binds the drafter
+    /// in `provision()` for chunk 1, and completes generation cleanly without
+    /// panicking at `family.rs:1228: head was bound before submission`.
+    #[test]
+    fn issue675_multi_chunk_prompt_with_unbound_drafter_rebinds_before_primed_chunk() {
+        use std::task::{Context, Poll, Waker};
+        let (directory, definition, domain, bindings) =
+            fixtures::loaded::drafted_chaining("issue675-owner-reprobe", 8, 4);
+        let vocabulary = definition.decoder.vocabulary as usize;
+        // `PrefillAllowance::Explicit(1)` splits a 3-token prompt into 1-token chunks:
+        // chunk 0 (`[0..1)`) has `prime.tokens.is_empty()` (`!operations_require_head`),
+        // while planned chunks 1..2 (`[1..2)`, `[2..3)`) prime the drafter.
+        let mut sched_limits = limits();
+        sched_limits.prefill = PrefillAllowance::Explicit(1);
+        let mut owner =
+            Some(Owner::new(domain, bindings, sched_limits, Arc::new(NoWakes)).unwrap());
+        let now = std::cell::Cell::new(0u64);
+        let serve = |owner: &mut Option<Owner<magnitude_executor::NativeFamily>>,
+                     receiver: &mut PublicationReceiver| loop {
+            let (ran, _) = owner
+                .take()
+                .expect("the owner is between runs")
+                .run(now.get())
+                .unwrap_or_else(|error| panic!("the owner stopped: {error}"));
+            *owner = Some(ran);
+            now.set(now.get() + 1_000_000);
+            while let Poll::Ready(publication) =
+                receiver.poll_next(&mut Context::from_waker(Waker::noop()))
+            {
+                match publication.expect("a request ends with a terminal publication") {
+                    Publication::Output(_) => {}
+                    terminal => return terminal,
+                }
+            }
+        };
+        assert!(
+            !owner.as_ref().unwrap().service.domain.head_is_bound(),
+            "drafter starts unbound (matching post-yield idle re-probe state)"
+        );
+        let generation = fresh_by(vocabulary, MethodChoice::Mtp { proposals: 2 });
+        let mut rx = owner
+            .as_mut()
+            .unwrap()
+            .admit(
+                generation,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                now.get(),
+            )
+            .unwrap()
+            .1;
+        match serve(&mut owner, &mut rx) {
+            Publication::Completed { usage, .. } => {
+                assert_eq!(usage.completion_tokens, 2);
+            }
+            other => panic!("multi-chunk prompt with unbound drafter must complete cleanly, got {other:?}"),
+        }
+        assert!(
+            owner.as_ref().unwrap().service.domain.head_is_bound(),
+            "drafter must be bound on the first primed chunk"
+        );
+        drop(owner);
+        std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
+    }
+
     /// A request stopped part way through its prompt, while it holds a
     /// chain of prompt chunks, keeps the prompt work its rounds reconciled:
     /// its chain concludes there, and that state is cached as its path's

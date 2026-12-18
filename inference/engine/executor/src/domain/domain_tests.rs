@@ -6446,3 +6446,357 @@ fn open_state_at_concludes_queued_successor_before_capacity_refusal() {
     domain.close(r2).unwrap();
     domain.close(r1).unwrap();
 }
+
+/// Regression for issue #675: after runtime drafter yield unloads (UMA) or
+/// parks (discrete GPU) the optional drafter head and the idle re-probe window
+/// opens (`drafter_is_runtime_yielded() == false` while `!head_is_bound()`), a
+/// multi-chunk prompt whose leading chunks skip the drafter's prefill window
+/// (`prime: None`) and whose closing chunk seeds the drafter (`prime: Some(...)`)
+/// must NOT chain the primed chunk while the head is unbound. Instead:
+/// - leading unprimed chunks still chain together cleanly;
+/// - the chain stops before the primed closing chunk so `provision()` binds or
+///   restores the drafter head before `submit_target()` launches priming (never
+///   panicking at `family.rs:1228: head was bound before submission`).
+#[test]
+fn runtime_drafter_yield_reprobe_multi_chunk_prompt_seeding_rebinds_head() {
+    use crate::domain::serving_heap::{
+        DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS,
+    };
+
+    let run_repro = |label: &str, split_host: bool| {
+        let (directory, _definition, mut domain, mut bindings) =
+            super::fixtures::loaded::drafted_chaining(label, 8, 6);
+        if split_host {
+            let unified_ledgers = domain.resources.ledgers().clone();
+            let (split_ledgers, _host_ledger) =
+                unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+            domain.set_test_ledgers(split_ledgers);
+        }
+
+        // 1. Bind the drafter head, then trigger Trigger A runtime drafter yield.
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.head_is_bound());
+        for _ in 0..RUNTIME_YIELD_PLAIN_STREAK {
+            domain.served_round(true);
+        }
+        let yielded = domain
+            .evaluate_drafter_yield(
+                &mut bindings,
+                Some(DrafterYieldSignal {
+                    plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+                    draft_streak: 0,
+                    draft_tps: None,
+                    plain_seconds: None,
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(yielded, "{label}: Trigger A must yield resident drafter");
+        assert!(domain.drafter_is_runtime_yielded());
+        assert!(!domain.head_is_bound(), "{label}: yielded drafter must be unbound");
+        assert_eq!(
+            domain.head_is_parked(),
+            split_host,
+            "{label}: discrete GPU parks to host RAM; UMA unloads"
+        );
+
+        // 2. Open the idle re-probe window: `drafter_is_runtime_yielded()` clears
+        //    while the drafter head remains unbound until the next request needs it.
+        for _ in 0..RUNTIME_YIELD_REPROBE_BASE_STEPS {
+            domain.served_round(true);
+        }
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert!(!domain.head_is_bound());
+
+        // 3. Next request runs a 3-chunk prefill:
+        //    - chunk 0 & chunk 1 are outside the drafter window (`prime: None`),
+        //    - chunk 2 seeds the drafter at prompt end (`prime: Some(non-empty)`).
+        let request = RequestId(675);
+        open(&mut domain, &mut bindings, request);
+        let unprimed = |position: usize| Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(1)],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 1,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let chunk0 = unprimed(0);
+        let chunk1 = unprimed(1);
+        let chunk2_primed = Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(2), TokenId(3)],
+            position: 2,
+            conditioning: None,
+            demand: crate::batching::Demand::FEATURES,
+            select: Vec::new(),
+            committed: 2,
+            prime: Some(Priming {
+                tokens: vec![TokenId(3)],
+                position: 0,
+                boundary: false,
+                draft_from: 4,
+            }),
+            front: Vec::new(),
+            chain: None,
+        };
+
+        // Plan both successors ahead of chunk 0 (exact scheduler `plan_prompt` flow).
+        domain.plan_successors(vec![chunk1.clone(), chunk2_primed.clone()]);
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk0), None)
+            .unwrap();
+        let flight0 = submit_reserved_target(&mut domain, bindings, vec![chunk0]);
+        assert_eq!(
+            domain.queued_steps(),
+            1,
+            "{label}: unprimed chunk 1 must still chain behind chunk 0, stopping before primed chunk 2 while head is unbound"
+        );
+        let (pending0, returned) = finish_one(&mut domain, flight0);
+        bindings = returned;
+        domain.reconcile(pending0, PhysicalDecision::rows(1)).unwrap();
+
+        // Chunk 1 claims the queued step with the drafter still unbound.
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk1), None)
+            .unwrap();
+        let flight1 = submit_reserved_target(&mut domain, bindings, vec![chunk1]);
+        let (pending1, returned) = finish_one(&mut domain, flight1);
+        bindings = returned;
+        domain.reconcile(pending1, PhysicalDecision::rows(1)).unwrap();
+        assert!(
+            !domain.head_is_bound(),
+            "{label}: unprimed chunks 0..2 must not prematurely bind the drafter"
+        );
+
+        // Chunk 2 (prompt-end seeding) must bind/restore the drafter in `provision()`
+        // and submit + finish priming cleanly without panicking in `submit_head`.
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk2_primed), None)
+            .unwrap();
+        assert!(
+            domain.head_is_bound(),
+            "{label}: provision of primed closing chunk must re-bind the drafter head"
+        );
+        assert!(!domain.head_is_parked());
+        let flight2 = submit_reserved_target(&mut domain, bindings, vec![chunk2_primed]);
+        let (pending2, returned) = finish_one(&mut domain, flight2);
+        bindings = returned;
+        domain.reconcile(pending2, PhysicalDecision::rows(2)).unwrap();
+        let checkpoint = domain.resume_state(request).unwrap();
+        assert_eq!(checkpoint.target.position(), 4);
+        assert_eq!(checkpoint.head.as_ref().unwrap().position(), 1);
+
+        domain.close(request).unwrap();
+        drop(bindings);
+        drop(domain);
+        let _ = std::fs::remove_dir_all(&directory);
+    };
+
+    run_repro("issue675-uma-unloaded", false);
+    run_repro("issue675-discrete-parked", true);
+}
+
+/// Defense-in-depth for issue #675:
+/// 1. `claim_slots()` must refuse a queued primed chunk whenever `!head_is_bound()`
+///    so `provision()` concludes the stale chain and re-binds the head before
+///    submission instead of taking the claim fast-path.
+/// 2. `provision()` for an operation requiring the head must promote an
+///    `OptionalSlotState::Idle` drafter (`has_idle_cache() == true`) back to
+///    `Bound` so subsequent ledger claims inside `open_group()` /
+///    `provision_after_open()` can never synchronously reclaim and unbind it.
+/// 3. Restoring a parked drafter head while a warm `IdleClass` is held for a
+///    primed prefill chunk that needs a prefill arena must preserve the open
+///    `group_class` instead of closing it back into `IdleClass`.
+#[test]
+fn issue675_head_binding_invariants_across_claim_idle_and_parked_restore() {
+    let (directory, _definition, mut domain, mut bindings) =
+        super::fixtures::loaded::drafted_chaining("issue675-invariants", 8, 4);
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let (split_ledgers, _host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+    domain.set_test_ledgers(split_ledgers);
+
+    // 1. Queue a primed chunk while head IS bound, then unbind the head directly:
+    //    `claim_slots` must return `None` and `provision` must conclude the chain
+    //    and re-bind the head before submission succeeds.
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound());
+    let req1 = RequestId(676);
+    open(&mut domain, &mut bindings, req1);
+    let c0 = Operation::Forward {
+        request: req1,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let c1_primed = Operation::Forward {
+        request: req1,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(2), TokenId(3)],
+        position: 1,
+        conditioning: None,
+        demand: crate::batching::Demand::FEATURES,
+        select: Vec::new(),
+        committed: 2,
+        prime: Some(Priming {
+            tokens: vec![TokenId(3)],
+            position: 0,
+            boundary: false,
+            draft_from: 3,
+        }),
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.plan_successors(vec![c1_primed.clone()]);
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&c0), None)
+        .unwrap();
+    let f0 = submit_reserved_target(&mut domain, bindings, vec![c0]);
+    assert_eq!(domain.queued_steps(), 1, "bound head allows chaining primed chunk 1");
+    let (p0, returned) = finish_one(&mut domain, f0);
+    bindings = returned;
+    domain.reconcile(p0, PhysicalDecision::rows(1)).unwrap();
+    assert!(
+        domain.claim_slots(std::slice::from_ref(&c1_primed)).is_some(),
+        "primed queued chunk is claimable while head stays bound"
+    );
+
+    // Unbind the head out from under the queued primed chunk.
+    domain.unbind(super::OptionalComponent::Drafter);
+    domain.head_component.unload();
+    assert!(!domain.head_is_bound());
+    assert!(
+        domain.claim_slots(std::slice::from_ref(&c1_primed)).is_none(),
+        "claim_slots must refuse a queued primed chunk when head is unbound"
+    );
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&c1_primed), None)
+        .unwrap();
+    assert!(
+        domain.head_is_bound(),
+        "provision must conclude stale chain and re-bind head"
+    );
+    let f1 = submit_reserved_target(&mut domain, bindings, vec![c1_primed]);
+    let (p1, returned) = finish_one(&mut domain, f1);
+    bindings = returned;
+    domain.reconcile(p1, PhysicalDecision::rows(2)).unwrap();
+    domain.close(req1).unwrap();
+
+    // 2. Idle the bound drafter head, then provision a primed chunk without
+    //    going through `open_state_at`'s keep path: `bind_component` must
+    //    promote `head_component` from `Idle` back to `Bound` so subsequent
+    //    claims cannot reclaim it.
+    domain.idle_optional();
+    assert!(domain.head_is_bound());
+    assert!(domain.head_component.has_idle_cache());
+    let req2 = RequestId(677);
+    domain
+        .install_input(req2, PreparedModelInput::continuation_only())
+        .unwrap();
+    // Open resident state while `head_component` is manually re-idled afterward
+    // to exercise `bind_component`'s direct idle activation guard.
+    assert!(domain.open_served(&mut bindings, req2, None).unwrap().is_empty());
+    let device_store = domain.resources.ledgers().device().store();
+    domain
+        .head_component
+        .idle(crate::memory::ledger::CacheKind::Drafter, &device_store);
+    assert!(domain.head_component.has_idle_cache());
+    let primed_req2 = Operation::Forward {
+        request: req2,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1), TokenId(2)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::FEATURES,
+        select: Vec::new(),
+        committed: 2,
+        prime: Some(Priming {
+            tokens: vec![TokenId(2)],
+            position: 0,
+            boundary: false,
+            draft_from: 2,
+        }),
+        front: Vec::new(),
+        chain: None,
+    };
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&primed_req2), None)
+        .unwrap();
+    assert!(domain.head_is_bound());
+    assert!(
+        !domain.head_component.has_idle_cache(),
+        "provision must activate an Idle head component back to Bound"
+    );
+    domain.close(req2).unwrap();
+
+    // 3. Seed a warm `IdleClass`, park the drafter to host RAM, then provision
+    //    a primed chunk requiring a prefill arena: `bind_component_preserving_group`
+    //    must keep `group_class` open AND restore the parked head.
+    let req3 = RequestId(678);
+    open(&mut domain, &mut bindings, req3);
+    let make_seed = |position: usize| Operation::Forward {
+        request: req3,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1)],
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.plan_successors(vec![make_seed(1)]);
+    domain.open_group(&mut bindings, &[make_seed(0)]).unwrap();
+    domain.close_group().unwrap();
+    assert!(domain.idle_class.held_places().is_some());
+
+    let changes = domain.resources.ledgers().changes().clone();
+    let parked = changes
+        .change(|keeping| {
+            domain.evict_optional_component(
+                &keeping.claims(),
+                super::OptionalComponent::Drafter,
+                super::ParkPolicy::PreferPark,
+            )
+        })
+        .unwrap();
+    assert!(parked && domain.head_is_parked() && !domain.head_is_bound());
+
+    // Promote warm `IdleClass` into `group_class` and restore the parked drafter
+    // with `bind_component_preserving_group` (the exact path `provision()` takes
+    // when `operations_need_prefill_arena` is true): BOTH `head_is_bound()` and
+    // `group_class.is_some()` must hold afterward.
+    domain.plan_successors(vec![make_seed(1)]);
+    domain.open_group(&mut bindings, &[make_seed(0)]).unwrap();
+    assert!(domain.group_class.is_some());
+    domain
+        .bind_component_preserving_group(ReservationLane::Head)
+        .unwrap();
+    assert!(domain.head_is_bound(), "parked drafter restored");
+    assert!(!domain.head_is_parked());
+    assert!(
+        domain.group_class.is_some(),
+        "restoring parked drafter over promoted group_class must preserve open group_class"
+    );
+
+    domain.close(req3).unwrap();
+    drop(bindings);
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}

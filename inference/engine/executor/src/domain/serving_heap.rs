@@ -1064,7 +1064,6 @@ impl<T: Clone> OptionalSlot<T> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn has_idle_cache(&self) -> bool {
         matches!(self.inner.borrow().state, OptionalSlotState::Idle { .. })
     }
