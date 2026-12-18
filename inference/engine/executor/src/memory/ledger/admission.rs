@@ -428,6 +428,12 @@ pub(super) enum AdmitBudget {
     /// Full store budget (`Estimate::budget()`): committed allocations and
     /// `PoolClass::HistoryState` / `PoolClass::RecurrentState` backing.
     Store,
+    /// Hard admission reserve ceiling (`Estimate::admission_reserve_ceiling()`):
+    /// `bank_hold_ceiling()` on discrete GPUs and `budget()` on unified/host
+    /// stores, so shrinkable prefill arenas on a 100%-resident whole bank never
+    /// cross into the discrete reserve band and trigger `CacheKind::Bank`
+    /// eviction.
+    Reserve,
     /// Elastic bank ceiling (`Estimate::bank_budget()`): device/unified
     /// `PoolClass::Records` backing.
     Bank,
@@ -651,8 +657,9 @@ impl State {
         if external == 0 {
             let within_bank_ceiling = match policy.budget {
                 AdmitBudget::Store => true,
-                AdmitBudget::Bank | AdmitBudget::Pinned => {
+                AdmitBudget::Reserve | AdmitBudget::Bank | AdmitBudget::Pinned => {
                     let budget = match policy.budget {
+                        AdmitBudget::Reserve => estimate.admission_reserve_ceiling(),
                         AdmitBudget::Bank => estimate.bank_budget(),
                         AdmitBudget::Pinned => estimate.pinned_budget(),
                         AdmitBudget::Store => unreachable!(),
@@ -690,6 +697,7 @@ impl State {
         };
         let budget = match policy.budget {
             AdmitBudget::Store => estimate.budget(),
+            AdmitBudget::Reserve => estimate.admission_reserve_ceiling(),
             AdmitBudget::Bank => estimate.bank_budget(),
             AdmitBudget::Pinned => estimate.pinned_budget(),
         };

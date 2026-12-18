@@ -99,6 +99,41 @@ impl Ledger {
         Ok(Claim::held(self.clone(), id, kind))
     }
 
+    /// Hold `bytes` of committed memory of `kind` strictly within
+    /// [`Estimate::admission_reserve_ceiling`] (`bank_hold_ceiling()` on
+    /// discrete stores, `budget()` on unified/host stores) while reclaiming
+    /// every cache kind *except* [`CacheKind::Bank`].
+    ///
+    /// Used by shrinkable/splittable 1-place `GroupClass` prefill arenas when
+    /// an elastic expert bank is 100% resident (`all_whole_published()`), so a
+    /// prefill overshoot below the discrete reserve ceiling refuses cleanly
+    /// (`Err(Short)` -> `ShrinkPrefill` / `Split`) instead of evicting the
+    /// whole bank out of `RunStage::Resident` into SSD streaming.
+    pub fn claim_within_reserve_excluding_bank(
+        &self,
+        claiming: &Claiming,
+        kind: CommittedKind,
+        bytes: u64,
+    ) -> Result<Claim, Short> {
+        claiming.of_scope(&self.store.changes);
+        assert!(
+            !matches!(kind, CommittedKind::Request(_) | CommittedKind::Grant(_)),
+            "a {kind:?} claim is taken by its own path"
+        );
+        let id = self.admit_or_reclaim(AdmitPolicy {
+            at: None,
+            kind,
+            bytes,
+            recurrent_bytes: 0,
+            exact_alloc: None,
+            of: |ck| ck != CacheKind::Bank,
+            budget: AdmitBudget::Reserve,
+            within_boundary: false,
+            allow_guarantee: true,
+        })?;
+        Ok(Claim::held(self.clone(), id, kind))
+    }
+
     /// Committed memory for `need`, sized by the formulas, synchronously,
     /// in the one order the holding kinds give: free room, then cache in
     /// rank order (worth least per byte first, [`Value`]). Each cache

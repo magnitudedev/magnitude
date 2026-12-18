@@ -12,6 +12,18 @@ use seismic_memory::entry::{Change, Charge, Entry, Wiring};
 use std::sync::Arc;
 
 pub const FIRST_BLOCK_BYTES: u64 = 64 << 20;
+/// Maximum size of a per-owner shared block (`64 MiB → 128 MiB`).
+///
+/// Allocations above `FIRST_BLOCK_BYTES / 2` (`32 MiB`, [`takes_own_block`])
+/// already take their own dedicated block, so only `<= 32 MiB` tensors share
+/// blocks. Because blocks are strictly per-owner (`belongs_to(entry)`), any
+/// uncarved tail left in an owner's final shared block after static weight
+/// loading is permanently stranded on the device's own entry (`compute_bytes`).
+/// Capping shared blocks at `128 MiB` keeps a `4:1` ratio above `32 MiB`
+/// (low internal fragmentation and low driver allocation count well below
+/// Vulkan's `4096` `maxMemoryAllocationCount`) while bounding worst-case
+/// per-owner final-block stranding to `< 128 MiB` instead of `512 MiB–1 GiB`.
+pub const SHARED_BLOCK_CAP_BYTES: u64 = 128 << 20;
 pub const BLOCK_CAP_BYTES: u64 = 1 << 30;
 
 /// The free ranges `(offset, bytes)` of one block, sorted and coalesced.
@@ -150,19 +162,12 @@ pub struct Packing {
     /// `Entry::remaining_claim_bytes()` to cap new shared blocks before halving.
     owner_remaining: std::collections::BTreeMap<usize, u64>,
     blocks: Vec<ReplayedBlock>,
-    /// Cumulative bytes placed into unclamped shared blocks per distinct live
-    /// ledger-entry owner.
-    owner_shared: std::collections::BTreeMap<usize, u64>,
 }
 
 struct ReplayedBlock {
     owner: usize,
     bytes: u64,
     own: bool,
-    /// True when `spare_budget` halved this shared block below its nominal
-    /// `block_bytes`, so its uncarved remainder cannot be assumed reusable by
-    /// later allocations.
-    clamped: bool,
     free: std::cell::RefCell<FreeRanges>,
 }
 
@@ -189,7 +194,6 @@ impl Packing {
             spare_budget: None,
             owner_remaining: std::collections::BTreeMap::new(),
             blocks: Vec::new(),
-            owner_shared: std::collections::BTreeMap::new(),
         }
     }
 
@@ -232,15 +236,11 @@ impl Packing {
             *rem = rem.saturating_sub(bytes);
             *rem
         });
-        if let Some((index, _)) =
+        if let Some((_, _)) =
             first_fit_where(&self.blocks, bytes, alignment, |block| block.owner == owner)
         {
             if let Some(spare) = &mut self.spare_budget {
                 *spare += i128::from(bytes);
-            }
-            if !self.blocks[index].clamped {
-                let total = self.owner_shared.entry(owner).or_insert(0);
-                *total = total.saturating_add(bytes);
             }
             return Ok(());
         }
@@ -277,11 +277,6 @@ impl Packing {
             }
             None => nominal,
         };
-        let clamped = !own && size < nominal;
-        if !own && !clamped {
-            let total = self.owner_shared.entry(owner).or_insert(0);
-            *total = total.saturating_add(bytes);
-        }
         let mut free = FreeRanges::new(size);
         free.take(bytes, alignment)
             .expect("a new block holds its first allocation");
@@ -289,7 +284,6 @@ impl Packing {
             owner,
             bytes: size,
             own,
-            clamped,
             free: std::cell::RefCell::new(free),
         });
         Ok(())
@@ -308,23 +302,15 @@ impl Packing {
             .sum()
     }
 
-    /// Unavoidable stranded bytes under the active placement regime:
-    /// dedicated (`own`) block tails + pressure-clamped shared block tails +
-    /// each distinct owner's unavoidable granularity tail over its unclamped
-    /// shared blocks.
+    /// Unavoidable stranded bytes under the active placement regime: every
+    /// uncarved free byte remaining across all per-owner blocks (`own`,
+    /// pressure-clamped, and unclamped shared blocks alike). Because CUDA and
+    /// Vulkan blocks are strictly per-owner (`belongs_to(entry)`), no other
+    /// ledger entry can carve from an owner's shared blocks after that owner
+    /// finishes allocating, so every remaining free byte stays charged on
+    /// `self.own` (`CommittedKind::Device`).
     pub fn stranded_bytes(&self) -> u64 {
-        let block_tails: u64 = self
-            .blocks
-            .iter()
-            .filter(|block| block.own || block.clamped)
-            .map(|block| block.free.borrow().free_bytes())
-            .sum();
-        let per_owner_tail: u64 = self
-            .owner_shared
-            .values()
-            .map(|&shared| shared.next_multiple_of(self.granularity) - shared)
-            .sum();
-        block_tails.saturating_add(per_owner_tail)
+        self.free_bytes()
     }
 }
 
@@ -349,15 +335,17 @@ pub fn takes_own_block(bytes: u64, cap: u64) -> bool {
 }
 
 /// The size of a new block for an allocation of `bytes`: double the largest
-/// shared block (64 MiB first) up to `cap`, in whole `granularity` units,
-/// so many smaller allocations cost one driver allocation. An allocation
-/// that takes its own block (`takes_own_block`) gets its own size rounded up
-/// to the granularity.
+/// shared block (64 MiB first) up to `min(cap, SHARED_BLOCK_CAP_BYTES)`, in
+/// whole `granularity` units, so many smaller allocations cost one driver
+/// allocation without stranding hundreds of MiB in an owner's final shared
+/// block. An allocation that takes its own block (`takes_own_block`) gets its
+/// own size rounded up to the granularity.
 pub fn block_bytes(largest: Option<u64>, cap: u64, bytes: u64, granularity: u64) -> u64 {
     let needed = bytes.next_multiple_of(granularity);
+    let shared_cap = cap.min(SHARED_BLOCK_CAP_BYTES);
     let doubled = largest
         .map_or(FIRST_BLOCK_BYTES, |largest| largest * 2)
-        .min(cap);
+        .min(shared_cap);
     if takes_own_block(bytes, cap) || needed > doubled / 2 {
         needed
     } else {
@@ -461,14 +449,16 @@ mod tests {
         assert_eq!(ranges.take(65, 1), None);
     }
 
-    /// A new shared block doubles the largest up to the cap; a request
-    /// beyond the cap takes its own size in whole granules.
+    /// A new shared block doubles the largest up to `SHARED_BLOCK_CAP_BYTES`
+    /// (`128 MiB`, or `cap` if smaller); a request beyond half the first block
+    /// takes its own size in whole granules.
     #[test]
     fn new_blocks_double_up_to_the_cap() {
         let cap = 1024 * MIB;
         let g = 2 * MIB;
         assert_eq!(block_bytes(None, cap, MIB, g), FIRST_BLOCK_BYTES);
-        assert_eq!(block_bytes(Some(512 * MIB), cap, MIB, g), cap);
+        assert_eq!(block_bytes(Some(FIRST_BLOCK_BYTES), cap, MIB, g), SHARED_BLOCK_CAP_BYTES);
+        assert_eq!(block_bytes(Some(512 * MIB), cap, MIB, g), SHARED_BLOCK_CAP_BYTES);
         assert_eq!(block_bytes(Some(512 * MIB), cap, 300 * MIB, g), 300 * MIB);
         assert_eq!(block_bytes(None, cap, 1500 * MIB + 1, g), 1502 * MIB);
     }
@@ -482,24 +472,28 @@ mod tests {
         let cap = 1024 * MIB;
         let g = 2 * MIB;
         let identity = seismic_topology::StoreIdentity::HostRam;
-        let tally = seismic_memory::entry::Tally::limited(identity, 401 * MIB);
+        let tally = seismic_memory::entry::Tally::limited(identity, 100 * MIB);
         let own: Arc<dyn Entry> = Arc::new(tally.clone());
-        let block = charge_block(&own.change(), &own, Some(512 * MIB), cap, 3 * MIB, g).unwrap();
+        let block = charge_block(&own.change(), &own, Some(64 * MIB), cap, 3 * MIB, g).unwrap();
         assert_eq!(block.bytes(), 4 * MIB);
         assert_eq!(tally.held(), 4 * MIB);
         drop(block);
         assert!(matches!(
-            charge_block(&own.change(), &own, Some(512 * MIB), cap, 402 * MIB, g),
-            Err(ExecutionError::AllocationCapacity { available, .. }) if available == 401 * MIB
+            charge_block(&own.change(), &own, Some(64 * MIB), cap, 102 * MIB, g),
+            Err(ExecutionError::AllocationCapacity { available, .. }) if available == 100 * MIB
         ));
         assert_eq!(tally.held(), 0);
         tally.bound(u64::MAX);
-        assert_eq!(charge_block(&own.change(), &own, Some(512 * MIB), cap, MIB, g).unwrap().bytes(), cap);
+        assert_eq!(
+            charge_block(&own.change(), &own, Some(64 * MIB), cap, MIB, g).unwrap().bytes(),
+            SHARED_BLOCK_CAP_BYTES
+        );
     }
 
     /// A replay holds what the backends' blocks would: a run of expert stacks
     /// each in a block of its own, the granule beyond each its only free
-    /// space, and small tensors sharing a doubled block.
+    /// space, and small tensors sharing a doubled block whose uncarved tail
+    /// stays stranded on the owner until capped by `with_owner_claims`.
     #[test]
     fn a_replay_holds_each_stack_in_its_own_block_and_shares_the_small() {
         let g = 2 * MIB;
@@ -518,14 +512,26 @@ mod tests {
             packing.free_bytes(),
             46 * (MIB / 2) + FIRST_BLOCK_BYTES - 25 * MIB
         );
-        // Dedicated stack tails (`46 * 0.5 MiB`) plus this owner's unavoidable
-        // 2 MiB shared-block granularity tail (`25 MiB -> 26 MiB` = `+1 MiB`).
-        assert_eq!(packing.stranded_bytes(), 46 * (MIB / 2) + MIB);
+        // Without an entry claim cap, the 64 MiB shared block holds 39 MiB of
+        // permanently uncarved tail alongside the dedicated stack tails.
+        assert_eq!(packing.stranded_bytes(), packing.free_bytes());
+
+        // With `with_owner_claims` matching the exact owner total, the small
+        // tail opens a 26 MiB block (only 1 MiB granularity tail stranded).
+        let total_claim = 46 * (343 * MIB + MIB / 2) + 100 * (MIB / 4);
+        let mut claimed = Packing::new(BLOCK_CAP_BYTES, g, 256).with_owner_claims([(0, total_claim)]);
+        for _ in 0..46 {
+            claimed.allocate(343 * MIB + MIB / 2, 256).unwrap();
+        }
+        for _ in 0..100 {
+            claimed.allocate(MIB / 4, 256).unwrap();
+        }
+        assert_eq!(claimed.stranded_bytes(), 46 * (MIB / 2) + MIB);
     }
 
     /// An allocation of more than half the first block takes a block of its
     /// own size, however large the shared blocks have grown: its tail would
-    /// fit nothing its size. Half or less shares the doubled block.
+    /// fit nothing its size. Half or less shares the capped shared block.
     #[test]
     fn an_allocation_beyond_half_the_first_block_takes_its_own_size() {
         let cap = 1024 * MIB;
@@ -540,7 +546,7 @@ mod tests {
         );
         assert_eq!(
             block_bytes(Some(512 * MIB), cap, 32 * MIB, g),
-            cap
+            SHARED_BLOCK_CAP_BYTES
         );
         assert_eq!(block_bytes(None, cap, 40 * MIB, g), 40 * MIB);
         assert!(takes_own_block(32 * MIB + 1, cap));
@@ -708,7 +714,6 @@ mod tests {
                         owner: 0,
                         bytes: total,
                         own: takes_own_block(bytes, BLOCK_CAP_BYTES),
-                        clamped: false,
                         free: std::cell::RefCell::new(free),
                     },
                     carvable,
@@ -733,15 +738,26 @@ mod tests {
         assert_eq!(tight_replay.held_bytes(), backed);
         assert_eq!(tight_replay.stranded_bytes(), stranded);
 
-        // Roomy regime preserves 0 stranded for the same four 1.5 MiB allocations.
-        let (roomy_backed, _) = run_real(u64::MAX, 6 * MIB, &four_small);
+        // Roomy regime: without `with_owner_claims`, an unbounded entry opens a
+        // 64 MiB shared block and strands 58 MiB (`64 - 6 MiB`), which
+        // `Packing::stranded_bytes()` reports accurately; WITH
+        // `with_owner_claims([(0, 6 MiB)])`, `entry_cap` bounds the block to
+        // 6 MiB with 0 stranded.
+        let (roomy_backed, roomy_stranded) = run_real(u64::MAX, 6 * MIB, &four_small);
         assert_eq!(roomy_backed, FIRST_BLOCK_BYTES);
+        assert_eq!(roomy_stranded, FIRST_BLOCK_BYTES - 6 * MIB);
         let mut roomy_replay = Packing::new(BLOCK_CAP_BYTES, g, 256);
         for &b in &four_small {
             roomy_replay.allocate_for_owner(0, b, 256).unwrap();
         }
         assert_eq!(roomy_replay.held_bytes(), roomy_backed);
-        assert_eq!(roomy_replay.stranded_bytes(), 0);
+        assert_eq!(roomy_replay.stranded_bytes(), roomy_stranded);
+        let mut claimed_replay = Packing::new(BLOCK_CAP_BYTES, g, 256).with_owner_claims([(0, 6 * MIB)]);
+        for &b in &four_small {
+            claimed_replay.allocate_for_owner(0, b, 256).unwrap();
+        }
+        assert_eq!(claimed_replay.held_bytes(), 6 * MIB);
+        assert_eq!(claimed_replay.stranded_bytes(), 0);
 
         // Case 2: 1 MiB then 33 MiB (34 MiB total) under 1 MiB spare.
         let one_plus_33 = [MIB, 33 * MIB];
@@ -754,16 +770,17 @@ mod tests {
         assert_eq!(tight_replay2.held_bytes(), backed2);
         assert_eq!(tight_replay2.stranded_bytes(), stranded2);
 
-        // Roomy regime preserves 0 stranded for same-owner 1 + 33 MiB.
-        let mut roomy_replay2 = Packing::new(BLOCK_CAP_BYTES, g, 256);
+        // Roomy regime with owner claim cap preserves 0 stranded for same-owner 1 + 33 MiB.
+        let mut roomy_replay2 = Packing::new(BLOCK_CAP_BYTES, g, 256).with_owner_claims([(0, 34 * MIB)]);
         for &b in &one_plus_33 {
             roomy_replay2.allocate_for_owner(0, b, 256).unwrap();
         }
-        assert_eq!(roomy_replay2.held_bytes(), FIRST_BLOCK_BYTES);
+        assert_eq!(roomy_replay2.held_bytes(), 34 * MIB);
         assert_eq!(roomy_replay2.stranded_bytes(), 0);
 
-        // Split-owner control: 1 MiB (owner 0) + 33 MiB (owner 1) = 2 MiB stranded.
-        let mut split = Packing::new(BLOCK_CAP_BYTES, g, 256);
+        // Split-owner control with owner claim caps: 1 MiB (owner 0) + 33 MiB (owner 1) = 2 MiB stranded.
+        let mut split = Packing::new(BLOCK_CAP_BYTES, g, 256)
+            .with_owner_claims([(0, MIB), (1, 33 * MIB)]);
         split.allocate_for_owner(0, MIB, 256).unwrap();
         split.allocate_for_owner(1, 33 * MIB, 256).unwrap();
         assert_eq!(split.stranded_bytes(), 2 * MIB);
@@ -784,12 +801,13 @@ mod tests {
     }
 
     /// Regression test (BUG-058): when an unbounded tally speculatively opens a
-    /// `BLOCK_CAP_BYTES` (1 GiB) shared block for a small allocation (e.g. 20 MiB)
-    /// and the driver only has 580 MiB free, stepping `candidate` down with
-    /// `halve_block_candidate` + `Backed::allocate_carvable_with_first_in`
-    /// succeeds at 512 MiB with exact ledger accounting; and when the driver
-    /// truly has less than `needed`, it fails reporting `needed` (never 1 GiB)
-    /// and leaks zero ledger bytes.
+    /// `SHARED_BLOCK_CAP_BYTES` (`128 MiB`) shared block for a small allocation
+    /// (e.g. `20 MiB`) and the driver only has `80 MiB` free, stepping
+    /// `candidate` down with `halve_block_candidate` +
+    /// `Backed::allocate_carvable_with_first_in` succeeds at `64 MiB` with
+    /// exact ledger accounting; and when the driver truly has less than
+    /// `needed`, it fails reporting `needed` (never `128 MiB`) and leaks zero
+    /// ledger bytes.
     #[test]
     fn driver_oom_halves_speculative_shared_block_toward_needed() {
         let g = 2 * MIB;
@@ -801,19 +819,19 @@ mod tests {
         let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
         let entry: Arc<dyn Entry> = Arc::new(entry_tally.clone());
 
-        // Driver has 580 MiB free: refuses 1 GiB, accepts 512 MiB.
+        // Driver has 80 MiB free: refuses 128 MiB, accepts 64 MiB.
         let change = own.change();
         let (remainder, first) = charge_block_for(
             &change,
             &own,
             &entry,
-            Some(BLOCK_CAP_BYTES),
+            Some(SHARED_BLOCK_CAP_BYTES),
             BLOCK_CAP_BYTES,
             bytes,
             g,
         )
         .unwrap();
-        assert_eq!(remainder.bytes() + first.bytes(), BLOCK_CAP_BYTES);
+        assert_eq!(remainder.bytes() + first.bytes(), SHARED_BLOCK_CAP_BYTES);
         let mut attempts = Vec::new();
         let (backed, carved) = seismic_memory::entry::Backed::allocate_carvable_with_first_in(
             &change,
@@ -822,7 +840,7 @@ mod tests {
             |charging, first_bytes| loop {
                 let candidate = charging.bytes() + first_bytes;
                 attempts.push(candidate);
-                if candidate <= 580 * MIB {
+                if candidate <= 80 * MIB {
                     break Ok(candidate);
                 }
                 if candidate > needed {
@@ -835,24 +853,24 @@ mod tests {
         )
         .unwrap();
         drop(change);
-        assert_eq!(attempts, vec![1024 * MIB, 512 * MIB]);
-        assert_eq!(*backed, 512 * MIB);
-        assert_eq!(backed.charge().bytes(), 512 * MIB);
+        assert_eq!(attempts, vec![128 * MIB, 64 * MIB]);
+        assert_eq!(*backed, 64 * MIB);
+        assert_eq!(backed.charge().bytes(), 64 * MIB);
         assert_eq!(entry_tally.held(), 20 * MIB);
-        assert_eq!(own_tally.held(), 512 * MIB - 20 * MIB);
+        assert_eq!(own_tally.held(), 64 * MIB - 20 * MIB);
         drop(carved);
         drop(backed);
         assert_eq!(entry_tally.held(), 0);
         assert_eq!(own_tally.held(), 0);
 
         // Driver has only 10 MiB free (< 20 MiB needed): steps down to `needed`
-        // and reports 20 MiB (not 1 GiB), freeing all ledger charges cleanly.
+        // and reports 20 MiB (not 128 MiB), freeing all ledger charges cleanly.
         let change = own.change();
         let (remainder, first) = charge_block_for(
             &change,
             &own,
             &entry,
-            Some(BLOCK_CAP_BYTES),
+            Some(SHARED_BLOCK_CAP_BYTES),
             BLOCK_CAP_BYTES,
             bytes,
             g,
@@ -974,5 +992,138 @@ mod tests {
         drop(change);
         assert_eq!(own_inner.held.load(Ordering::Relaxed), 0);
         assert_eq!(entry_tally.held(), 0);
+    }
+
+    /// Regression test (RTX 5090 NemoChonk V3 resident-bank stranding):
+    /// when a single owner's claim includes both `<= 32 MiB` non-expert weights
+    /// (~548 MiB) and large `> 32 MiB` dedicated weights (`token_embd`/`output`,
+    /// 600 MiB each) under roomy spare (~680 MiB):
+    /// 1. Shared blocks cap at `SHARED_BLOCK_CAP_BYTES` (`128 MiB`) rather than
+    ///    doubling to `512 MiB` / `1 GiB` and stranding ~411 MiB of dead VRAM.
+    /// 2. `Packing::stranded_bytes()` matches exact runtime `backed - used`
+    ///    (never hiding unclamped shared-block tails behind `block.own || block.clamped`).
+    #[test]
+    fn shared_block_cap_prevents_oversized_dead_vram_and_matches_stranded_bytes() {
+        struct ClaimedEntry {
+            tally: seismic_memory::entry::Tally,
+            claim: u64,
+        }
+        impl Entry for ClaimedEntry {
+            fn store(&self) -> &seismic_topology::StoreIdentity {
+                self.tally.store()
+            }
+            fn change(&self) -> Change {
+                self.tally.change()
+            }
+            fn on_close(&self, closed: Box<dyn FnOnce() + Send>) {
+                self.tally.on_close(closed)
+            }
+            fn closed(&self) -> bool {
+                self.tally.closed()
+            }
+            fn take(
+                &self,
+                change: &Change,
+                bytes: u64,
+                wiring: Wiring,
+            ) -> Result<(), seismic_memory::entry::Refused> {
+                self.tally.take(change, bytes, wiring)
+            }
+            fn took(&self, change: &Change, bytes: u64, wiring: Wiring) {
+                self.tally.took(change, bytes, wiring)
+            }
+            fn freed(&self, change: &Change, bytes: u64, wiring: Wiring) {
+                self.tally.freed(change, bytes, wiring)
+            }
+            fn remaining_claim_bytes(&self) -> Option<u64> {
+                Some(self.claim.saturating_sub(self.tally.held()))
+            }
+        }
+
+        let g = 2 * MIB;
+        // 68 x 8 MiB (544 MiB) + 4 MiB = 548 MiB small tensors, followed by
+        // two 600 MiB dedicated tensors (e.g. token_embd + output).
+        let mut sizes: Vec<u64> = vec![8 * MIB; 68];
+        sizes.push(4 * MIB);
+        sizes.push(600 * MIB);
+        sizes.push(600 * MIB);
+        let total_used: u64 = sizes.iter().sum();
+        let spare: u64 = 680 * MIB;
+
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        let own_tally = seismic_memory::entry::Tally::limited(identity.clone(), spare);
+        let entry: Arc<dyn Entry> = Arc::new(ClaimedEntry {
+            tally: seismic_memory::entry::Tally::limited(identity, total_used),
+            claim: total_used,
+        });
+        let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+
+        let mut blocks: Vec<(ReplayedBlock, seismic_memory::entry::CarvableCharge)> = Vec::new();
+        let mut carved_handles = Vec::new();
+        for &bytes in &sizes {
+            let placed = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, (b, _))| !b.own())
+                .find_map(|(i, (b, _))| b.take(bytes, 256).map(|_| i));
+            if let Some(i) = placed {
+                carved_handles.push(blocks[i].1.carve(&entry, bytes));
+                continue;
+            }
+            let largest = blocks
+                .iter()
+                .filter(|(b, _)| !b.own())
+                .map(|(b, _)| b.bytes())
+                .max();
+            let (rem, first) = charge_block_for(
+                &own.change(),
+                &own,
+                &entry,
+                largest,
+                BLOCK_CAP_BYTES,
+                bytes,
+                g,
+            )
+            .unwrap();
+            let total = first.bytes() + rem.bytes();
+            let own_block = takes_own_block(bytes, BLOCK_CAP_BYTES);
+            if !own_block {
+                assert!(
+                    total <= SHARED_BLOCK_CAP_BYTES,
+                    "shared block {total} must not exceed SHARED_BLOCK_CAP_BYTES ({SHARED_BLOCK_CAP_BYTES})"
+                );
+            }
+            let (carvable, carved) = rem.into_carvable_with_first(first);
+            let mut free = FreeRanges::new(total);
+            free.take(bytes, 256).unwrap();
+            blocks.push((
+                ReplayedBlock {
+                    owner: 0,
+                    bytes: total,
+                    own: own_block,
+                    free: std::cell::RefCell::new(free),
+                },
+                carvable,
+            ));
+            carved_handles.push(carved);
+        }
+        let runtime_backed: u64 = blocks.iter().map(|(b, _)| b.bytes).sum();
+        let runtime_stranded = runtime_backed - total_used;
+        assert_eq!(own_tally.held(), runtime_stranded);
+        // 64 + 128 + 128 + 128 + 128 = 576 MiB shared for 548 MiB small -> 28 MiB stranded
+        // (down from 412 MiB under the old 512 MiB / 1 GiB doubling cap!).
+        assert_eq!(runtime_stranded, 28 * MIB);
+
+        let mut replay = Packing::new(BLOCK_CAP_BYTES, g, 256)
+            .with_owner_claims([(0, total_used)])
+            .with_spare_budget(spare);
+        for &bytes in &sizes {
+            replay.allocate_for_owner(0, bytes, 256).unwrap();
+        }
+        assert_eq!(replay.held_bytes(), runtime_backed);
+        assert_eq!(replay.stranded_bytes(), runtime_stranded);
+
+        drop(carved_handles);
+        drop(blocks);
     }
 }

@@ -1459,6 +1459,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         floor_rows
     }
 
+    /// Whether this load has an elastic expert bank whose experts are all
+    /// currently resident in home slots (`all_whole_published`,
+    /// `RunStage::Resident`), where evicting even one bank slot drops the
+    /// model out of resident execution into SSD streaming.
+    fn whole_bank_resident(&self) -> bool {
+        self.family
+            .expert_bank()
+            .is_some_and(super::ElasticBank::all_whole_published)
+    }
+
     /// Largest sealed prefill row budget `<= max_rows` expected to fit within
     /// the device's free room plus reclaimable caches (and any parkable
     /// drafter head on a discrete GPU). Preserves full `max_rows` throughput
@@ -1466,13 +1476,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// steps down cleanly to a smaller sealed prefill row bucket (down to the
     /// zero-arena `VERIFY_ROWS` decode floor) when committed state leaves less
     /// device room than `max_rows` requires.
+    ///
+    /// When an elastic expert bank is 100% resident (`whole_bank_resident()`),
+    /// `CacheKind::Bank` is excluded from reclaimable cache and room is bounded
+    /// by `admission_reserve_ceiling()` (`bank_hold_ceiling()` on discrete
+    /// GPUs) so prefill rows step down instead of evicting the resident bank.
     pub fn fitting_prefill_rows(&self, max_rows: usize) -> usize {
         let est = self.resources.ledgers().device().estimate();
-        let mut room = est.free().saturating_add(est.cache());
+        let mut reclaimable = est.cache();
         if est.cache_of(crate::memory::ledger::CacheKind::Prefix) == 0
             && !self.state_pools_can_reclaim_block()
         {
-            room = room.saturating_sub(est.cache_of(crate::memory::ledger::CacheKind::Spare));
+            reclaimable = reclaimable.saturating_sub(est.cache_of(crate::memory::ledger::CacheKind::Spare));
         }
         if let Some(class) = &self.group_class {
             let device_store = self.resources.ledgers().device().store();
@@ -1483,15 +1498,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .filter(|claim| claim.store() == device_store)
                 .map(crate::memory::ledger::Claim::bytes)
                 .sum();
-            room = room.saturating_add(class_device_bytes);
+            reclaimable = reclaimable.saturating_add(class_device_bytes);
         }
         if self.parks_drafter_for_prefill()
             && self.head_component.is_bound()
             && self.requests.len() <= 1
             && self.resources.ledgers().has_separate_host()
         {
-            room = room.saturating_add(self.head_component.own_bytes().unwrap_or(0));
+            reclaimable = reclaimable.saturating_add(self.head_component.own_bytes().unwrap_or(0));
         }
+        let room = if self.whole_bank_resident() {
+            reclaimable = reclaimable.saturating_sub(est.cache_of(crate::memory::ledger::CacheKind::Bank));
+            let ceiling = est.admission_reserve_ceiling();
+            let base = est.held_now().max(est.physical_resident());
+            ceiling.saturating_sub(base.saturating_sub(reclaimable))
+        } else {
+            est.free().saturating_add(reclaimable)
+        };
         self.fitting_prefill_rows_for_room(max_rows, room, true)
     }
 
@@ -1522,7 +1545,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return None;
         }
         let est = self.resources.ledgers().device().estimate();
-        let room = est.free().min(available_device_bytes);
+        let est_room = if self.whole_bank_resident() {
+            est.admission_reserve_ceiling()
+                .saturating_sub(est.held_now().max(est.physical_resident()))
+        } else {
+            est.free()
+        };
+        let room = est_room.min(available_device_bytes);
         let smaller = self.fitting_prefill_rows_for_room(current_rows - 1, room, true);
         (smaller < current_rows).then_some(smaller.max(1))
     }
@@ -1682,24 +1711,30 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             return Ok(());
         };
-        // If a warm `IdleClass` holds a prefill arena strictly smaller than
-        // what this 1-place prefill batch requires, it cannot be reused even
-        // at `places == 1`. Release it BEFORE claiming the larger arena so
-        // upgrading from a small row bucket to a larger one never doubles peak
-        // VRAM (`old_arena + new_arena`).
-        if needs_prefill_arena
-            && self.idle_class.held_places().is_some()
-            && self.idle_class.held_arena_bytes() < needed_1place_arena
-        {
-            let t_idle = std::time::Instant::now();
-            let idle_bytes = self.idle_class.bytes();
-            let _ = self.release_idle_class_now();
-            tracing::debug!(
-                idle_bytes,
-                needed_1place_arena,
-                ms = format_args!("{:.1}", t_idle.elapsed().as_secs_f64() * 1000.0),
-                "released smaller idle_class before prefill arena upgrade"
-            );
+        // If a warm `IdleClass` holds fewer places than `chunks` (e.g. a
+        // 1-place prefill class when upgrading to 4 places) or a prefill arena
+        // strictly smaller than what `chunks` requires, `hold_group_for` cannot
+        // reuse it and will allocate fresh `GroupBuffers` / `prefill_arena`.
+        // Release `IdleClass` BEFORE claiming the upgraded class so the old
+        // and new classes are never double-counted on the ledger or in VRAM.
+        let chunks_row_cap = (chunks == 1).then_some(batch_prefill_rows).flatten();
+        let needed_chunks_arena = self.family.prefill_arena_bytes_for(chunks, chunks_row_cap);
+        if let Some(held_places) = self.idle_class.held_places() {
+            if held_places.get() < chunks
+                || self.idle_class.held_arena_bytes() < needed_chunks_arena
+            {
+                let t_idle = std::time::Instant::now();
+                let idle_bytes = self.idle_class.bytes();
+                let _ = self.release_idle_class_now();
+                tracing::debug!(
+                    idle_bytes,
+                    held_places = held_places.get(),
+                    chunks,
+                    needed_chunks_arena,
+                    ms = format_args!("{:.1}", t_idle.elapsed().as_secs_f64() * 1000.0),
+                    "released undersized idle_class before group_class upgrade"
+                );
+            }
         }
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
@@ -1853,6 +1888,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let fronts = self.execution.load().chains_front();
         let split_host = self.resources.ledgers().has_separate_host();
         let batch_prefill_rows = Self::batch_prefill_rows(operations);
+        // Protect a 100%-resident whole expert bank (`RunStage::Resident`) from
+        // eviction when this batch can safely shrink prefill rows (`ShrinkPrefill`
+        // down to the zero-arena `VERIFY_ROWS` floor) or split across requests.
+        let can_shrink_or_split = operations.len() > 1
+            || matches!(
+                operations,
+                [Operation::Forward {
+                    kind: WorkKind::Prefill,
+                    tokens,
+                    ..
+                }] if tokens.len() > magnitude_kernels::constants::VERIFY_ROWS as usize
+            );
+        let protect_whole_bank = self.whole_bank_resident() && can_shrink_or_split;
         let mut reclaimed_device_on_capacity = false;
         let mut reclaimed_host_on_capacity = false;
         let mut parked_drafter = false;
@@ -1934,7 +1982,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // mandatory to serve the batch (refusing it fails the request
                 // with HTTP 503): admit through `claim_at`, which reclaims ALL
                 // caches in `Value` order (including `Prefix` and idle
-                // `Drafter`) and spends guarantee room once cache is gone.
+                // `Drafter`) and spends guarantee room once cache is gone —
+                // EXCEPT when an elastic expert bank is 100% resident
+                // (`protect_whole_bank`), where we enforce
+                // `admission_reserve_ceiling()` and exclude `CacheKind::Bank`
+                // so any overshoot triggers `ShrinkPrefill` / `Split` instead
+                // of kicking the model out of `RunStage::Resident` into SSD
+                // streaming.
                 // Optional multi-place width (`places > min_places` or
                 // `min_places > 1`) keeps `claim_units` so it steps down
                 // cleanly instead of evicting hot prefixes or spending the
@@ -1945,7 +1999,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         continue;
                     };
                     if mandatory_single_place {
-                        match ledger.claim_at(claiming, None, crate::memory::ledger::CommittedKind::GroupClass, bytes) {
+                        let claimed = if index == 0 && protect_whole_bank {
+                            ledger.claim_within_reserve_excluding_bank(
+                                claiming,
+                                crate::memory::ledger::CommittedKind::GroupClass,
+                                bytes,
+                            )
+                        } else {
+                            ledger.claim_at(
+                                claiming,
+                                None,
+                                crate::memory::ledger::CommittedKind::GroupClass,
+                                bytes,
+                            )
+                        };
+                        match claimed {
                             Ok(claim) => claims.push(claim),
                             Err(_) => {
                                 yielded = false;
@@ -2013,8 +2081,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             "claim_group_class optional multi-place admission stepped down"
                         );
                     }
+                    let dev_available = if protect_whole_bank {
+                        dev_est
+                            .admission_reserve_ceiling()
+                            .saturating_sub(dev_est.held_now().max(dev_est.physical_resident()))
+                    } else {
+                        dev_est.free()
+                    };
                     last_refused = Some(if device_refused || !split_host {
-                        (ResourceKind::DeviceMemory, on_device, dev_est.free())
+                        (ResourceKind::DeviceMemory, on_device, dev_available)
                     } else {
                         (ResourceKind::HostStaging, on_host, host_est.free())
                     });
@@ -2090,7 +2165,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             };
                             if !*reclaimed_flag && reclaim_need > 0 {
                                 *reclaimed_flag = true;
-                                if reclaim_ledger.reclaim(reclaim_need, crate::memory::ledger::ReliefBoundary::Idle) > 0 {
+                                let freed = if protect_whole_bank
+                                    && capacity.resource != ResourceKind::HostStaging
+                                {
+                                    reclaim_ledger.reclaim_kinds(
+                                        reclaim_need,
+                                        crate::memory::ledger::ReliefBoundary::Idle,
+                                        |ck| ck != crate::memory::ledger::CacheKind::Bank,
+                                    )
+                                } else {
+                                    reclaim_ledger.reclaim(
+                                        reclaim_need,
+                                        crate::memory::ledger::ReliefBoundary::Idle,
+                                    )
+                                };
+                                if freed > 0 {
                                     continue;
                                 }
                             }
@@ -2293,11 +2382,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// `min(chain_capacity, load.pass(limits))`. Single owner shared by
     /// `open_group_capped` and periodic prefix checkpoint stride alignment.
     pub fn prompt_group_places(&self) -> std::num::NonZeroUsize {
-        if self
-            .family
-            .expert_bank()
-            .is_some_and(super::ElasticBank::all_whole_published)
-        {
+        if self.whole_bank_resident() {
             return std::num::NonZeroUsize::MIN;
         }
         let places = self

@@ -2382,16 +2382,19 @@ fn block_free_space_is_the_allowance_or_the_stranded_tails_whichever_is_more() {
     let granules = std::iter::repeat_n((0, 33 * mib + 1), 2_000);
     let stranded = replayed_stranded_bytes(BackendName::Cuda, granules, None).unwrap();
     assert_eq!(stranded, 2_000 * (mib - 1));
-    // 1.2 GB of 14 MiB matrices for one owner fill 64, 128, 256 and 512 MiB
-    // blocks and leave most of a fifth, 1 GiB, block free, with 0 unavoidable
-    // granularity tail because 80 * 14 MiB is a whole multiple of 2 MiB.
+    // 1.12 GiB of 14 MiB matrices for one owner fill one 64 MiB block (4 x 14,
+    // 8 MiB tail), eight 128 MiB capped shared blocks (9 x 14 each, 8 x 2 =
+    // 16 MiB tails), and a final block (capped to 56 MiB by owner_claims ->
+    // 0 tail, or 128 MiB -> 72 MiB tail without owner_claims). Never grows to
+    // 512 MiB / 1 GiB (> 800 MiB free), and `replayed_stranded_bytes` reports
+    // the exact 24 MiB of uncarved per-owner shared-block tails.
     let small = std::iter::repeat_n((0, 14 * mib), 80);
     let mut packing = seismic::device_block_packing(BackendName::Cuda).unwrap();
     for (owner, bytes) in small.clone() {
         packing.allocate_for_owner(owner, bytes, 1).unwrap();
     }
-    assert!(packing.free_bytes() > 800 * mib);
-    assert_eq!(replayed_stranded_bytes(BackendName::Cuda, small, None).unwrap(), 0);
+    assert_eq!(packing.free_bytes(), (8 + 8 * 2 + 72) * mib);
+    assert_eq!(replayed_stranded_bytes(BackendName::Cuda, small, None).unwrap(), 24 * mib);
     // Distinct owners on 2 MiB CUDA granules each pay their unavoidable
     // shared-block granularity tail (2 * 1 MiB = 2 MiB), whereas the same
     // two 1 MiB allocations under one owner pack into one 2 MiB granule (0).

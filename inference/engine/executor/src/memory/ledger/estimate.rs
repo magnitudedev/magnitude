@@ -1034,7 +1034,7 @@ impl Estimate {
     ///
     /// Mandatory committed admission refusal (`Err(Short)`) always remains
     /// bounded by full [`Self::budget`] once backed cache is exhausted.
-    pub(super) fn admission_reserve_ceiling(&self) -> u64 {
+    pub(crate) fn admission_reserve_ceiling(&self) -> u64 {
         match self.read.policy.kind {
             StoreReserveKind::Discrete { .. } => self.bank_hold_ceiling(),
             StoreReserveKind::Host { .. }
