@@ -76,6 +76,7 @@ fn a_preparation_renders_the_conversation_once_with_and_once_without_the_generat
         ("NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja", 2),
         // Muse Glimmer's generation prompt is fixed text, so its preparation renders once.
         ("Muse-Glimmer-30B.jinja", 1),
+        ("Muse-Glimmer-1.5-30B.jinja", 1),
     ] {
         let source = std::fs::read_to_string(assets.join(asset)).unwrap();
         let special = [("bos_token", "<s>"), ("eos_token", "</s>")]

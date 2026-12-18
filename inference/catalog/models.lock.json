@@ -20,6 +20,7 @@
   "magnitudedev/Qwen3.8-Flash-Next-NVFP4-GGUF": "4591036dc7431fbc0e5cc0d1040d0631043cccd6",
   "magnitudedev/Qwen4-35B-A3B-GGUF": "6205f4e2717c518d64219e7e67013b1553b12290",
   "magnitudedev/gemma-4-12B-it-qat-MTP-GGUF": "628fa4b14a6f0defce5f107f5770250e05b4e035",
+  "meta-models/Muse-Glimmer-1.5-30B-GGUF": "916bf4e6737f6e99751310a7d4c569f21da516aa",
   "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF": "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246",
   "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB": "f42033d1f1cbbb6c01610ee05d33644e7a611f49",
   "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash": "0949a2eb7152ec6fda1a91ff9302aecbcd464fbf",

@@ -347,6 +347,47 @@ fn the_projector_windows_sparse_layers_and_shuffles_channel_outer() {
 }
 
 #[test]
+fn muse_glimmer_1_5_projector_binds_split_temporal_patch_frames() {
+    let directory = headers::target(VARIANTS[0]);
+    let mut projector = headers::projector(VARIANTS[0]);
+    headers::set(
+        &mut projector,
+        "clip.vision.projector_type",
+        Value::Scalar(Scalar::String("muse-glimmer-1.5".into())),
+    );
+    projector
+        .metadata
+        .retain(|entry| entry.name != "clip.projector_type");
+    headers::add_tensor(&mut projector, "v.patch_embd.weight.1", &[1536, 3, 14, 14]);
+    let model = inspect_components(&directory, Some(&projector), identity()).unwrap();
+    let vision = model.vision.unwrap();
+    assert_eq!(vision.stem.frames(), 2);
+    assert_eq!(vision.patch_row_width().unwrap(), 2 * 3 * 14 * 14);
+}
+
+#[test]
+fn muse_glimmer_1_5_catalog_variant_binds_target_and_projector() {
+    let target = headers::target("muse-glimmer-1.5-30b:gguf:q4-qat");
+    let projector = headers::projector("muse-glimmer-1.5-30b:gguf:q4-qat");
+    assert!(recognize(&target));
+    let model = inspect_components(&target, Some(&projector), identity()).unwrap();
+    assert_eq!(model.family.0, "muse-glimmer");
+    assert!(model.deferred_forms().is_empty());
+    assert_eq!(
+        (
+            model.decoder.hidden,
+            model.decoder.vocabulary,
+            model.decoder.context_limit,
+        ),
+        (6656, 202048, 1_048_576)
+    );
+    let vision = model.vision.expect("muse-glimmer-1.5 projector");
+    assert_eq!((vision.hidden, vision.output_hidden), (1536, 6656));
+    assert_eq!(vision.stem.frames(), 2);
+    assert_eq!(vision.patch_row_width().unwrap(), 2 * 3 * 14 * 14);
+}
+
+#[test]
 fn text_input_takes_absolute_positions_and_refuses_media() {
     let family = MuseGlimmerFamily;
     let model = family

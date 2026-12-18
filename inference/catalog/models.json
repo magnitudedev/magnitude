@@ -639,6 +639,55 @@
       }
     },
     {
+      "id": "muse-glimmer-1.5-30b",
+      "displayName": "Muse Glimmer 1.5 30B",
+      "lab": "meta",
+      "description": "Dense multimodal agentic and coding model with 1M context, quantization-aware distilled Q4, and DFlash2 speculative decoding.",
+      "releaseDate": "2026-12-18",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 29600000000
+      },
+      "sources": [
+        {
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4-qat",
+              "format": "INT4-Q4_K",
+              "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+              "variantLabel": "Q4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 157.4,
+        "percent": 60,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate from a least-squares fit of Artificial Analysis Intelligence Index v5.0.2 (34) against published Epoch ECI anchors Qwen4 35B-A3B (24.7 / 151.28), Inkling 2 Small (30.7 / 159.02), GLM-5.3 (31.3 / 157.06), Amazon Ergo (38.0 / 157.17), and Mistral 5 Flash Preview (40.4 / 160.37), pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
       "id": "lfm3-1.7b",
       "displayName": "Liquid LFM3 1.7B",
       "lab": "liquid",

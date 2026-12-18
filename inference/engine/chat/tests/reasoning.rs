@@ -304,6 +304,39 @@ fn muse_glimmer_reasoning_can_be_disabled() {
     );
 }
 
+#[test]
+fn muse_glimmer_1_5_reasoning_efforts_and_disable() {
+    let source = include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja");
+    let template = Template::new(source, &Default::default()).unwrap();
+    let profile = inspect_reasoning(&template, source, &Default::default()).unwrap();
+    assert_eq!(
+        profile
+            .mappings
+            .iter()
+            .map(|mapping| mapping.effort.as_str())
+            .collect::<Vec<_>>(),
+        ["none", "low", "medium", "high", "xhigh"]
+    );
+    assert_eq!(profile.default_effort.as_deref(), Some("xhigh"));
+    let disabled = profile.resolve(&ReasoningIntent::Disabled).unwrap();
+    assert_eq!(
+        disabled.controls,
+        BTreeMap::from([("enable_thinking".to_string(), json!(false))])
+    );
+    let medium = profile
+        .resolve(&ReasoningIntent::Effort {
+            effort: "medium".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        medium.controls,
+        BTreeMap::from([
+            ("enable_thinking".to_string(), json!(true)),
+            ("reasoning_effort".to_string(), json!("medium")),
+        ])
+    );
+}
+
 /// The renderer enables thinking unless the caller turns it off, so a toggle's
 /// enabled side is the default even when a template's own Jinja falls back to
 /// disabled, as the real Gemma 4 template does with `default(false)`.
@@ -436,6 +469,10 @@ fn pruned_and_unpruned_reasoning_inspection_are_identical() {
         (
             "Muse-Glimmer-30B.jinja",
             include_str!("../../templates/tests/assets/Muse-Glimmer-30B.jinja"),
+        ),
+        (
+            "Muse-Glimmer-1.5-30B.jinja",
+            include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja"),
         ),
         (
             "NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja",

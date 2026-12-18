@@ -256,6 +256,15 @@ significant digits in `tojson` and `string` (`126.9779692` became `126.978`, `12
 a tool definition or in the arguments of a tool call in the history reached the model as another
 number.
 
+Patch 0049 updates `common/parsers/muse-glimmer.cpp` for Muse Glimmer 1.5. Its template introduces
+a `to=commentary<|message|>...<|eom|>` recipient for user-visible intermediate updates before or
+between tool calls (parsed as `content` alongside `to=self` reasoning, admitted in the tool
+grammar, and excluded from tool grammar triggers alongside `self` and `user`), and replaces
+`reasoning_strength` with a closed `reasoning_effort` domain (`low`, `medium`, `high`, `xhigh`)
+that rejects `"none"`, so disabling reasoning on a template reading `reasoning_effort` passes
+`"low"` instead of `reasoning_strength="none"` while still opening ` to=user<|message|>` when no
+tools are callable.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

@@ -1,7 +1,7 @@
-//! The Muse Glimmer projector (`clip.projector_type = muse-glimmer`): a
-//! LayerNorm ViT over 14-pixel patches whose sparse layers attend within
-//! 32 × 32-patch windows, a channel-outer 2 × 2 pixel shuffle and a
-//! three-stage erf-GELU adapter to the decoder width.
+//! The Muse Glimmer projector (`clip.projector_type` / `clip.vision.projector_type`
+//! in `{muse-glimmer, muse-glimmer-1.5}`): a LayerNorm ViT over 14-pixel patches
+//! whose sparse layers attend within 32 × 32-patch windows, a channel-outer 2 × 2
+//! pixel shuffle and a three-stage erf-GELU adapter to the decoder width.
 
 use crate::{invalid, product, Error};
 use magnitude_artifacts::gguf::Directory;
@@ -33,7 +33,11 @@ pub fn describe_projector(
     output_hidden: u64,
     feature_epsilon: f64,
 ) -> Result<Box<VisionDescription>, Error> {
-    projector_type(directory, &[("muse-glimmer", ())], output_hidden)?;
+    projector_type(
+        directory,
+        &[("muse-glimmer", ()), ("muse-glimmer-1.5", ())],
+        output_hidden,
+    )?;
     let meta = ProjectorMetadata::open(directory);
     meta.ignore("clip.vision.image_size");
     meta.invariant_flag("clip.use_gelu", true, "true (GELU feed-forward)")?;
@@ -146,9 +150,14 @@ pub fn describe_projector(
         stage("mm.1.weight", adapter, adapter, Some(ACTIVATION))?,
         stage("mm.2.weight", output_hidden, adapter, None)?,
     ];
-    // The converter sums the released model's two temporal patch slabs into
-    // one frame (a still image repeats its frame).
-    let frame = t.bind("v.patch_embd.weight", &[hidden, 3, patch, patch])?;
+    // Older converters summed the released model's two temporal patch slabs
+    // into one frame (`v.patch_embd.weight`); newer converters (including
+    // Muse Glimmer 1.5) store both slabs (`v.patch_embd.weight` and
+    // `v.patch_embd.weight.1`) so a still image replicates its frame across both.
+    let mut frames = vec![t.bind("v.patch_embd.weight", &[hidden, 3, patch, patch])?];
+    if t.contains("v.patch_embd.weight.1") {
+        frames.push(t.bind("v.patch_embd.weight.1", &[hidden, 3, patch, patch])?);
+    }
     t.finish()?;
     let description = Box::new(VisionDescription {
         activation_dtype: ActivationDType::BF16,
@@ -166,7 +175,7 @@ pub fn describe_projector(
             merge,
         },
         stem: VisionStem::Patch {
-            frames: vec![frame],
+            frames,
             bias: None,
             positions: Some(VisionPositions {
                 table,

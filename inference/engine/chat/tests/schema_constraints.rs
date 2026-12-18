@@ -45,6 +45,10 @@ const ASSETS: &[(&str, &str)] = &[
         include_str!("../../templates/tests/assets/Muse-Glimmer-30B.jinja"),
     ),
     (
+        "Muse 1.5",
+        include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja"),
+    ),
+    (
         "Nemotron",
         include_str!("../../templates/tests/assets/NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja"),
     ),

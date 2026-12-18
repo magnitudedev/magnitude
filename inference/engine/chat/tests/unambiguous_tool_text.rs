@@ -467,6 +467,7 @@ fn tools_and_json_schema_have_zero_character_lexemes_across_families() {
     const KIMI_K3: &str = include_str!("../../templates/tests/assets/synthetic-kimi-k3.jinja");
     const LLAMA32: &str = include_str!("../../templates/tests/assets/Llama-3.2-3B-Instruct.jinja");
     const MUSE: &str = include_str!("../../templates/tests/assets/Muse-Glimmer-30B.jinja");
+    const MUSE_1_5: &str = include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja");
     const QWEN35: &str = include_str!("../../templates/tests/assets/Qwen3.5-4B.jinja");
 
     const FUNCTIONARY_V32: &str = r#"{%- for m in messages -%}<|start_header_id|>{{ m.role }}<|end_header_id|>
@@ -638,6 +639,16 @@ fn tools_and_json_schema_have_zero_character_lexemes_across_families() {
         Case {
             name: "muse-glimmer",
             source: MUSE,
+            bos: "<|begin_of_text|>",
+            eos: "<|end_of_text|>",
+            enable_thinking: None,
+            tool_out: " to=self<|message|>Plan.<|eom|><|start|>assistant to=tool_call<|message|><atem:function_calls>\n<atem:invoke name=\"tool_call\">\n<atem:parameter name=\"name\">ls</atem:parameter>\n<atem:parameter name=\"arguments\">{\"nested\":{\"k\":1}}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            json_out: " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>{\"answer\":\"ok\",\"meta\":{\"a\":1}}",
+            rejected_auto: &[" to=self<|message|>Still thinking", " to=user<|message|>plain prose"],
+        },
+        Case {
+            name: "muse-glimmer-1.5",
+            source: MUSE_1_5,
             bos: "<|begin_of_text|>",
             eos: "<|end_of_text|>",
             enable_thinking: None,
@@ -819,5 +830,26 @@ fn required_tool_choice_with_json_schema_fails_on_non_tool_template() {
     assert!(
         err.to_string().contains("required output constraints"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn muse_glimmer_1_5_commentary_before_tool_call_is_unambiguous() {
+    const MUSE_1_5: &str = include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja");
+    let tokenizer = byte_tokenizer("<|end_of_text|>");
+    let b = bundle(MUSE_1_5, "<|begin_of_text|>", "<|end_of_text|>");
+    let mut vocab = vocabulary(&tokenizer);
+    let req = request(recursive_object_tools(), ToolChoice::Auto);
+    let prepared = PreparedChat::prepare(&b, &tokenizer, &req, &TemplateSelection::default())
+        .expect("Muse Glimmer 1.5 tool prompt prepares cleanly");
+    assert_eq!(prepared.constraint().unwrap().report.character_lexemes, 0);
+    let plan = prepared.input().constraint.clone().unwrap();
+    let state = vocab.bind(&plan.grammar, &plan.prefix).unwrap();
+    let output = " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>Running ls now.<|eom|><|start|>assistant to=tool_call<|message|><atem:function_calls>\n<atem:invoke name=\"tool_call\">\n<atem:parameter name=\"name\">ls</atem:parameter>\n<atem:parameter name=\"arguments\">{\"nested\":{\"k\":1}}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    let mut tokens = tokenizer.encode(output, SpecialTokens::Recognize).unwrap();
+    tokens.push(TokenId(256));
+    assert!(
+        state.advance(&tokens).is_ok(),
+        "Muse Glimmer 1.5 tool grammar must accept to=commentary before tool call"
     );
 }

@@ -19,6 +19,7 @@ const LFM3: &str = include_str!("assets/LFM3-1.7B.jinja");
 const LAGUNA: &str = include_str!("assets/Laguna-S-2.1.jinja");
 const MINICPM5: &str = include_str!("assets/MiniCPM5-2B.jinja");
 const MUSE: &str = include_str!("assets/Muse-Glimmer-30B.jinja");
+const MUSE_1_5: &str = include_str!("assets/Muse-Glimmer-1.5-30B.jinja");
 const NEMOTRON: &str = include_str!("assets/NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja");
 
 fn special(bos: &str, eos: &str) -> SpecialTokens {
@@ -191,6 +192,15 @@ fn families() -> Vec<Family> {
         Family {
             name: "muse-glimmer",
             source: MUSE,
+            special: special("<|begin_of_text|>", "<|end_of_text|>"),
+            enable_thinking: false,
+            generation_prompt: "<|start|>assistant",
+            output: " to=self<|message|>The user wants weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">first line\nsecond <line> & more</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "muse-glimmer-1.5",
+            source: MUSE_1_5,
             special: special("<|begin_of_text|>", "<|end_of_text|>"),
             enable_thinking: false,
             generation_prompt: "<|start|>assistant",
@@ -463,6 +473,85 @@ fn muse_glimmer_disabled_reasoning_opens_the_answer() {
     let prepared = template.prepare(&tools).unwrap();
     assert!(prepared.description().prompt.contains("Reasoning strength: none."));
     assert!(prepared.description().prompt.ends_with("<|start|>assistant"));
+}
+
+/// Muse Glimmer 1.5 replaces `reasoning_strength` with a closed
+/// `reasoning_effort` domain (`low`, `medium`, `high`, `xhigh`) and adds a
+/// `to=commentary` recipient for user-visible pre-tool updates.
+#[test]
+fn muse_glimmer_1_5_reasoning_effort_and_commentary() {
+    let template = Template::new(MUSE_1_5, &special("<|begin_of_text|>", "<|end_of_text|>")).unwrap();
+    let conversation = || {
+        Request::new(
+            vec![
+                json!({"role":"system","content":"Be brief."}),
+                json!({"role":"user","content":"Say hello."}),
+            ],
+            946684800,
+        )
+    };
+    let default = template.prepare(&conversation()).unwrap();
+    assert!(default.description().prompt.contains("Reasoning strength: 512."));
+    assert!(default.description().prompt.ends_with("<|eot|><|start|>assistant"));
+
+    // Disabled reasoning drops effort to low (8) and opens to=user without crashing.
+    let mut request = conversation();
+    request
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled = template.prepare(&request).unwrap();
+    assert!(disabled.description().prompt.contains("Reasoning strength: 8."));
+    assert!(disabled
+        .description()
+        .prompt
+        .ends_with("<|eot|><|start|>assistant to=user<|message|>"));
+    assert_eq!(
+        parse(&disabled, "Hello.").unwrap(),
+        Transcript {
+            content: "Hello.".into(),
+            ..Default::default()
+        }
+    );
+
+    // Explicit reasoning_effort overrides the disabled default.
+    request
+        .template_arguments
+        .insert("reasoning_effort".into(), json!("medium"));
+    let named = template.prepare(&request).unwrap();
+    assert!(named.description().prompt.contains("Reasoning strength: 32."));
+
+    // Tool turns accept to=commentary between to=self and tool calls, publishing
+    // commentary as user-visible content while keeping to=self as reasoning.
+    let mut tools = self::request(false);
+    tools
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let prepared = template.prepare(&tools).unwrap();
+    assert!(prepared.description().prompt.contains("Reasoning strength: 8."));
+    assert!(prepared.description().prompt.ends_with("<|start|>assistant"));
+    let parsed = parse(
+        &prepared,
+        " to=self<|message|>Need Paris weather.<|eom|><|start|>assistant to=commentary<|message|>Checking Paris weather now.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">urgent</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    )
+    .unwrap();
+    assert_eq!(parsed.reasoning, "Need Paris weather.");
+    assert_eq!(parsed.content, "Checking Paris weather now.");
+    assert_eq!(parsed.calls.len(), 1);
+    assert_eq!(parsed.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&parsed.calls[0].1).unwrap(),
+        json!({"city": "Paris", "note": "urgent"})
+    );
+
+    // Unclosed commentary at end of output keeps its content.
+    let truncated = parse(
+        &prepared,
+        " to=commentary<|message|>Working on it...",
+    )
+    .unwrap();
+    assert_eq!(truncated.reasoning, "");
+    assert_eq!(truncated.content, "Working on it...");
+    assert!(truncated.calls.is_empty());
 }
 
 /// A generic autoparser template whose generation prompt unconditionally opens
@@ -1241,6 +1330,15 @@ fn tools_and_json_schema_compose_across_all_families_byte_by_byte() {
         Case {
             name: "muse-glimmer",
             source: MUSE,
+            special: special("<|begin_of_text|>", "<|end_of_text|>"),
+            enable_thinking: None,
+            tool_output: " to=self<|message|>Need tool.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">ok</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            json_output: " to=self<|message|>Direct answer.<|eom|><|start|>assistant to=user<|message|>{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "muse-glimmer-1.5",
+            source: MUSE_1_5,
             special: special("<|begin_of_text|>", "<|end_of_text|>"),
             enable_thinking: None,
             tool_output: " to=self<|message|>Need tool.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">ok</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",

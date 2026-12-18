@@ -250,6 +250,32 @@ fn muse_dflash_windows_every_layer() {
 }
 
 #[test]
+fn muse_1_5_dflash2_binds_with_selector_and_conv() {
+    let target_dir = headers::target("muse-glimmer-1.5-30b:gguf:q4-qat");
+    let draft_dir = headers::draft("muse-glimmer-1.5-30b:gguf:q4-qat");
+    assert!(recognizes(&draft_dir));
+    let model = MuseGlimmerFamily
+        .inspect(&target_dir, None, identity())
+        .unwrap();
+    let draft = inspect(&draft_dir, &model, &|layer| {
+        MuseGlimmerFamily.layer_entry(&model, layer)
+    })
+    .unwrap();
+    assert_eq!(draft.taps, block_taps(&[2, 14, 26, 38, 50]));
+    assert_eq!(draft.block_size, 16);
+    assert_eq!(
+        domains(&draft),
+        vec![HistoryDomain::Window { tokens: 2048 }; 5]
+    );
+    assert_eq!(
+        draft.block_attention,
+        vec![BlockAttention::Bidirectional; 5]
+    );
+    assert_eq!(draft.mask, DraftMask::Token(TokenId(201818)));
+    assert_eq!(draft.method.variant(), DraftVariant::DFlash2);
+}
+
+#[test]
 fn nemotron_dflash_has_yarn_its_own_embedding_and_second_level_scales() {
     let draft = draft_of(PAIRS[2].0, PAIRS[2].1).unwrap();
     assert!(
