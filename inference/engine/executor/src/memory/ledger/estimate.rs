@@ -408,10 +408,16 @@ pub(super) struct Read {
     /// The system's wired ceiling and wire count at the reading, as the
     /// sample gave them; none where no ceiling bounds the store.
     ceiling: Option<Ceiling>,
+    /// Reconciled external GPU wired bytes (`others_wired`) at the reading;
+    /// zero where no wired ceiling bounds the store.
+    wired_others: u64,
     /// What the process wires beyond the OS's wire count:
     /// [`Estimate::unwired_shortfall`].
     unwired: u64,
     lag: seismic::Lag,
+    /// OS counter snapshot lag (`paging.counted.lag`), or zero on non-paged
+    /// device stores.
+    counted_lag: Duration,
     /// Whether the reading shows every change of the process's: others'
     /// rise is judged only between two such readings.
     shown: bool,
@@ -485,6 +491,9 @@ pub struct Estimate {
     yielding_prefix: u64,
     /// A change of the process's no reading shows yet.
     pending: bool,
+    /// Bytes of own Metal wired releases still pending AGXAccelerator flush
+    /// within `IOGPU_WIRE_RELEASE_LAG`.
+    pending_wired_release: u64,
     /// The store's readings so far with some of the process's bytes
     /// unobserved ([`Self::unobserved_resident`]).
     unobserved_readings: u64,
@@ -505,11 +514,32 @@ impl Estimate {
     }
 
     /// The store's lag: the longest any change of the process's takes to
-    /// show in its live figures ([`seismic::Lag`]). A shortage persists
-    /// across readings spanning more than it (`memory::shortage`).
+    /// show in its live figures ([`seismic::Lag`]).
     pub fn lag(&self) -> Duration {
         let lag = self.read.lag;
         lag.release.max(lag.growth)
+    }
+
+    /// Minimum persistence span before a `FloorShort` may auto-unload:
+    /// at least the store's own live change lag (`self.lag()`), at least two
+    /// OS counter refresh windows (macOS `MACOS_STATISTICS_WINDOW` on wired
+    /// unified Metal, or `counted_lag` on paged host stores such as Linux
+    /// `vm.stat_interval` / memcg `FLUSH_TIME`), and at least `min_span`.
+    pub(crate) fn unload_span(&self, min_span: Duration) -> Duration {
+        let counter_window = self.read.counted_lag.max(if self.read.ceiling.is_some() {
+            seismic::MACOS_STATISTICS_WINDOW
+        } else {
+            Duration::ZERO
+        });
+        self.lag()
+            .max(counter_window.saturating_mul(2))
+            .max(min_span)
+    }
+
+    /// Whether own Metal wired releases are still actively reconciling in
+    /// `AGXAccelerator` within `IOGPU_WIRE_RELEASE_LAG`.
+    pub(crate) fn wired_release_pending(&self) -> bool {
+        self.pending_wired_release > 0
     }
 
     /// Committed bytes held.
@@ -1543,9 +1573,25 @@ impl Estimate {
                     seismic::WiredLimit::OsDefault => ceiling.limit,
                     seismic::WiredLimit::Set(bytes) => bytes.min(ceiling.limit),
                 };
+                // Reconcile un-flushed own Metal wired releases (matching
+                // `State::read`) so bank settlement/regrowth right after
+                // startup upload releases or shrink-then-regrow does not stall
+                // on lagged `AGXAccelerator` counters while still catching any
+                // concurrent external GPU competitor above `wired_others`.
+                let deferred_own = if self.pending_wired_release > 0
+                    && wired.at < self.read.at.at() + seismic::IOGPU_WIRE_RELEASE_LAG
+                {
+                    let raw_others_wired = wired.wire_count.saturating_sub(self.wired);
+                    raw_others_wired
+                        .saturating_sub(self.read.wired_others)
+                        .min(self.pending_wired_release)
+                } else {
+                    0
+                };
+                let effective_wired = wired.wire_count.saturating_sub(deferred_own);
                 Some(
                     effective_limit
-                        .saturating_sub(wired.wire_count)
+                        .saturating_sub(effective_wired)
                         .saturating_sub(ceiling.execution_reserve()),
                 )
             }
@@ -1849,6 +1895,11 @@ impl State {
             prefix_unlocked_spare,
             yielding_prefix: self.yielding_prefix(),
             pending: self.journal.pending(),
+            pending_wired_release: if read.ceiling.is_some() {
+                self.journal.pending_wired_bytes()
+            } else {
+                0
+            },
             unobserved_readings: self.unobserved_readings,
             accounting_violations: self.accounting_violations,
             unwired_readings: self.unwired_readings,
@@ -2092,7 +2143,14 @@ impl State {
                     // prematurely acknowledged when `phys_wired_cap` is small
                     // (preventing a later false echo-shrink if CPU `others`
                     // rises while AGX still lags).
-                    let deferred_own = if !settled && pending_release > 0 {
+                    // Reconcile pending releases even on `settled = true` reads
+                    // (`settle_startup_memory` / `settle_bank_after_startup`):
+                    // `pending_release` is already age-gated by
+                    // `IOGPU_WIRE_RELEASE_LAG`, so discarding it on startup
+                    // settled reads would permanently absorb our own lagging
+                    // temporary Metal buffers into `others_wired` while keeping
+                    // `judged` / `wired_rise = 0` below.
+                    let deferred_own = if pending_release > 0 {
                         let baseline = wired_others.unwrap_or(0);
                         raw_others_wired.saturating_sub(baseline).min(pending_release)
                     } else {
@@ -2212,8 +2270,10 @@ impl State {
             peak_wired_rise_at,
             grant,
             ceiling: reading.ceiling(),
+            wired_others: wired_others_now.unwrap_or(0),
             unwired,
             lag,
+            counted_lag: reading.paging().map_or(Duration::ZERO, |paging| paging.counted.lag),
             shown,
             pressure: reading.paging().and_then(|p| p.pressure),
             evicted_anon: reading.paging().map_or(0, |p| p.evicted_anon),
@@ -2224,11 +2284,17 @@ impl State {
         };
         self.folded = Some(FoldedReading { read, wired_others, answered: prev.and_then(|before| before.answered) });
         let estimate = self.estimate_at(read, 0);
-        let cause = shortage::cause(&estimate, self.boundary.harmed(), self.boundary.pressed());
-        // Only a floor shortfall unloads: its persistence alone is kept,
-        // so a rise, harm or pressure that stood before it never makes it
-        // unload at once.
-        self.persistence.observe(at, cause.filter(|cause| matches!(cause, shortage::Cause::FloorShort { .. })));
+        if settled {
+            // A settled startup or post-idle baseline boundary never inherits
+            // stale pre-idle shortage timestamps nor seeds a pre-warmup timer.
+            self.persistence.clear();
+        } else {
+            let cause = shortage::cause(&estimate, self.boundary.harmed(), self.boundary.pressed());
+            // Only a floor shortfall unloads: its persistence alone is kept,
+            // so a rise, harm or pressure that stood before it never makes it
+            // unload at once.
+            self.persistence.observe(at, cause.filter(|cause| matches!(cause, shortage::Cause::FloorShort { .. })));
+        }
     }
 
     /// The cold pages of `reading` that are supply (§4.2): available from

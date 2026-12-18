@@ -4,6 +4,7 @@
 use super::super::{
     apply_host_user_limit, beyond, resolve, ColdPages, Counted, Harm, HostSample, Lag,
     OwnReclaimed, PressureLevel, Supply, Widened, WiredFigures, WiredLimit,
+    MACOS_STATISTICS_WINDOW,
 };
 use super::{capacity, sysctl_always, sysctl_count, Sys};
 use seismic_topology::StoreMemoryLimit;
@@ -138,7 +139,7 @@ pub(super) fn iogpu_in_use_memory() -> Option<u64> {
 /// decompression and swap-in counts have no live sysctl, nor does the wired
 /// count before macOS 26 (macOS 15.7.9 defines no `vm.page_wired_count`),
 /// so they show the machine as late as this.
-pub(super) const STATISTICS_WINDOW: Duration = Duration::from_secs(1);
+pub(super) const STATISTICS_WINDOW: Duration = MACOS_STATISTICS_WINDOW;
 
 /// The bytes of `statistics`, zeroed before the kernel wrote it, padding
 /// included: two snapshots are the same exactly where these are.
@@ -246,6 +247,15 @@ pub(super) fn file_floor(
     statistics: &libc::vm_statistics64,
     inputs: FileFloorInputs,
 ) -> (u64, Option<Instant>) {
+    file_floor_with(before, statistics, inputs, true)
+}
+
+fn file_floor_with(
+    before: Option<&Snapshot>,
+    statistics: &libc::vm_statistics64,
+    inputs: FileFloorInputs,
+    allow_latch: bool,
+) -> (u64, Option<Instant>) {
     let Some(before) = before else {
         return (0, None);
     };
@@ -272,25 +282,26 @@ pub(super) fn file_floor(
     let heavy_reclaim = reclaimed_out > free.saturating_sub(free_target).max(free_target);
     let compressor_occupied =
         u64::from(statistics.compressor_page_count) > free_target || swapouts > 0;
-    let latched = match inputs.pressure {
-        Some(PressureLevel::Normal) => {
-            compressor_occupied
-                && free <= low_free_band
-                && heavy_reclaim
-                && file_not_growing
-                && reclaimed_out > evicted.saturating_mul(2)
-        }
-        Some(PressureLevel::Warn | PressureLevel::Critical) => {
-            let active_compression =
-                heavy_reclaim && file_not_growing && reclaimed_out > evicted;
-            let standing_pressure_floor = free <= low_free_band
-                && file_not_growing
-                && evicted <= file_jitter
-                && compressor_occupied;
-            active_compression || standing_pressure_floor
-        }
-        None => heavy_reclaim && file_not_growing && reclaimed_out > evicted,
-    };
+    let latched = allow_latch
+        && match inputs.pressure {
+            Some(PressureLevel::Normal) => {
+                compressor_occupied
+                    && free <= low_free_band
+                    && heavy_reclaim
+                    && file_not_growing
+                    && reclaimed_out > evicted.saturating_mul(2)
+            }
+            Some(PressureLevel::Warn | PressureLevel::Critical) => {
+                let active_compression =
+                    heavy_reclaim && file_not_growing && reclaimed_out > evicted;
+                let standing_pressure_floor = free <= low_free_band
+                    && file_not_growing
+                    && evicted <= file_jitter
+                    && compressor_occupied;
+                active_compression || standing_pressure_floor
+            }
+            None => heavy_reclaim && file_not_growing && reclaimed_out > evicted,
+        };
     if latched {
         return (non_spec.min(inputs.max_floor), None);
     }
@@ -424,9 +435,10 @@ pub(super) fn paired(
             if inputs.at.saturating_duration_since(snapshot.counted.at) >= STATISTICS_WINDOW {
                 // Beyond XNU's 1s cache window, identical statistics show that no
                 // event occurred; advance `counted.at` so journal settlement never
-                // stalls and advance any calm `file_floor` decay.
+                // stalls and advance any calm `file_floor` decay without newly
+                // latching `standing_pressure_floor` on stale identical counters.
                 let (file_floor, file_floor_calm_since) =
-                    file_floor(Some(&snapshot), &statistics, inputs);
+                    file_floor_with(Some(&snapshot), &statistics, inputs, false);
                 Snapshot {
                     counted: Counted {
                         at: inputs.at,
@@ -627,7 +639,8 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             .checked_mul(page)
             .unwrap_or_else(|| panic!("invariant violated: {count} pages overflow bytes"))
     };
-    let total = capacity(sys).value;
+    let phys_total = capacity(sys).value;
+    let total = phys_total;
     let free = sysctl_always(sys, "vm.page_free_count");
     let purgeable = resolve(
         &[((), &|| sysctl_count(sys, "vm.page_purgeable_count"))],
@@ -707,8 +720,9 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
     // paired together so compressor occupancy, compression savings, `evicted_anon`,
     // and `own_reclaimed.stored` stay in lockstep with live `vm.page_free_count`
     // without XNU's 1 s `host_statistics64` cache lag (#383).
+    let stored_live = sysctl_count(sys, "vm.compressor_bytes_used");
     let (stored, logical) = match (
-        sysctl_count(sys, "vm.compressor_bytes_used"),
+        stored_live,
         sysctl_count(sys, "vm.compressor_segment_pages_compressed").map(pages),
     ) {
         (Some(stored), Some(logical)) => (stored.min(logical), logical),
@@ -767,25 +781,24 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         wired: wired_limit.map(|limit| {
             // Live physical RAM conservation bound on wired memory: in XNU,
             // wired pages are strictly disjoint from free (`vm.page_free_count`),
-            // volatile purgeable (`vm.page_purgeable_count`), pageable external
-            // file cache (`vm.page_pageable_external_count`), pageable anonymous
-            // (`vm.page_pageable_internal_count`), and compressed store bytes
-            // (`vm.compressor_bytes_used`). Bounding `AGXAccelerator` `"In use
-            // system memory"` by this live upper bound prevents stale dead-process
-            // or deferred-reclaim IOGPU counters (which can lag multi-second after
-            // process exit on Apple Silicon while free RAM is already restored)
-            // from fabricating phantom wired usage and collapsing `wired_grant`
-            // to zero.
+            // pageable external file cache (`vm.page_pageable_external_count`),
+            // pageable anonymous (`vm.page_pageable_internal_count`, which
+            // ALREADY includes volatile purgeable `vm.page_purgeable_count`),
+            // and compressed store bytes (`vm.compressor_bytes_used`). Use only
+            // live sysctls against physical `hw.memsize` (`phys_total`, before
+            // `user_reserve`) so stale 1 s `host_statistics64` snapshots,
+            // double-subtracted purgeable pages, or configured host reserves
+            // never crush `live_wired_upper` below actual wired RAM.
             let internal_live = sysctl_count(sys, "vm.page_pageable_internal_count").map(pages);
-            let live_wired_upper = match internal_live {
-                Some(internal_bytes) => total.saturating_sub(
-                    pages(free.saturating_add(purgeable))
-                        .saturating_add(pages(external))
-                        .saturating_add(internal_bytes)
-                        .saturating_add(stored),
-                ),
-                None => total.saturating_sub(immediate).saturating_sub(stored),
-            };
+            let live_wired_upper = phys_total.saturating_sub(
+                pages(free)
+                    .saturating_add(match internal_live {
+                        Some(internal_bytes) => internal_bytes,
+                        None => pages(purgeable),
+                    })
+                    .saturating_add(external_live.map_or(0, pages))
+                    .saturating_add(stored_live.unwrap_or(0)),
+            );
             // Prefer live `vm.page_wired_count` when available; otherwise pair
             // `vm_statistics64.wire_count` with `snap_iogpu` captured at the
             // same snapshot instant so `non_gpu_wired` never skews by up to 1 s

@@ -7244,3 +7244,331 @@ fn admit_units_group_class_reclaims_cold_prefix_before_bank_and_spares_hot_prefi
     assert_eq!(hot_prefix.bytes(), 2 * GB, "hot Prefix outvaluing Bank must NOT be evicted by optional GroupClass");
     drop(big_group);
 }
+
+/// Regression for Issue #685 (Bug 2): `settled = true` (`read_after(..., true)`,
+/// as called by `settle_startup_memory` and `settle_bank_after_startup`) must
+/// reconcile pending startup Metal `WiredRelease`s (already age-gated by
+/// `IOGPU_WIRE_RELEASE_LAG`) instead of wiping them and absorbing our own
+/// lagging temporary buffers into `others_wired`, while keeping `wired_rise = 0`
+/// and still catching genuine external GPU wiring once AGX flushes or
+/// `IOGPU_WIRE_RELEASE_LAG` expires.
+#[test]
+fn settled_startup_read_preserves_pending_wired_releases_and_catches_external_wiring_past_lag() {
+    use seismic::memory::Wiring::Wired;
+
+    const TOTAL_16G: u64 = 16 * GB;
+    const WORKING_SET: u64 = 11 * GB;
+    const RESERVE: u64 = 256 << 20;
+    const BASE_OTHERS: u64 = 3 * GB;
+    const BASE_OTHERS_WIRED: u64 = 512 << 20;
+    const WEIGHTS: u64 = 8 * GB;
+    const TEMP_UPLOAD: u64 = 1600 << 20; // ~1.6 GiB startup upload/formation release
+
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let t0 = Instant::now();
+    let sample_at = |at: Instant, wire_count: u64, free: u64| seismic::HostSample {
+        at,
+        reclaim_band: RESERVE,
+        counted: seismic::Counted { at, lag: seismic::MACOS_STATISTICS_WINDOW },
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::OsDefault,
+            wire_count,
+            at,
+        }),
+        ..host_sample(TOTAL_16G, free)
+    };
+
+    // Reading 0 (device open): baseline others_wired = 512 MiB.
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::unified(&sample_at(t0, BASE_OTHERS_WIRED, TOTAL_16G - BASE_OTHERS), WORKING_SET),
+    );
+    let expected_budget = WORKING_SET - BASE_OTHERS_WIRED - RESERVE;
+
+    // Load weights (8 GiB wired) + temporary startup upload/formation buffers (1.6 GiB wired),
+    // then release the temporary 1.6 GiB right before `settle_startup_memory` /
+    // `settle_bank_after_startup` (`after_idle = true` -> `settled = true`).
+    let weights = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, WEIGHTS))
+        .expect("weights fit");
+    let temp = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, TEMP_UPLOAD))
+        .expect("temp upload fits");
+    ledger
+        .change(|_| {
+            weights.entry().take(&weights.entry().change(), WEIGHTS, Wired)?;
+            temp.entry().take(&temp.entry().change(), TEMP_UPLOAD, Wired)
+        })
+        .expect("startup wired allocations");
+    ledger.change(|_| temp.entry().freed(&temp.entry().change(), TEMP_UPLOAD, Wired));
+    drop(temp);
+
+    // 1. `settle_startup_memory` (`settled = true`) 50 ms later while AGX still
+    //    lags at `WEIGHTS + TEMP_UPLOAD + BASE_OTHERS_WIRED` (XNU already freed TEMP_UPLOAD):
+    //    must reconcile `TEMP_UPLOAD` instead of wiping `wired_releases` and dropping `wired_grant`.
+    let t1 = t0 + Duration::from_millis(50);
+    let est_settle_1 = ledger.read_after(
+        ledger.sampled(t1),
+        Reading::unified(
+            &sample_at(
+                t1,
+                WEIGHTS + TEMP_UPLOAD + BASE_OTHERS_WIRED,
+                TOTAL_16G - BASE_OTHERS - WEIGHTS,
+            ),
+            WORKING_SET,
+        ),
+        true,
+    );
+    assert_eq!(
+        est_settle_1.budget(),
+        expected_budget,
+        "settled startup read #1 must not absorb our own lagging 1.6 GiB Metal release into others_wired"
+    );
+    assert_eq!(est_settle_1.guarantee(), 0, "settled read keeps rise = 0");
+    assert_eq!(
+        est_settle_1.import_room(),
+        expected_budget - WEIGHTS,
+        "settled read keeps wired_rise = 0 so import_room is unreduced"
+    );
+
+    // 2. `settle_bank_after_startup` (`settled = true`) 150 ms later, AGX still lagging:
+    //    pending wired releases were NOT wiped by settled read #1!
+    let t2 = t0 + Duration::from_millis(150);
+    let est_settle_2 = ledger.read_after(
+        ledger.sampled(t2),
+        Reading::unified(
+            &sample_at(
+                t2,
+                WEIGHTS + TEMP_UPLOAD + BASE_OTHERS_WIRED,
+                TOTAL_16G - BASE_OTHERS - WEIGHTS,
+            ),
+            WORKING_SET,
+        ),
+        true,
+    );
+    assert_eq!(
+        est_settle_2.budget(),
+        expected_budget,
+        "settled startup read #2 must still reconcile pending startup wired releases"
+    );
+    // Live per-block bank growth headroom (`live_wired_bank_headroom`) must ALSO
+    // credit the un-flushed startup Metal release instead of stalling on stale AGX,
+    // while immediately deducting any concurrent external GPU competitor.
+    let lagged_live_sample = sample_at(
+        t2 + Duration::from_millis(20),
+        WEIGHTS + TEMP_UPLOAD + BASE_OTHERS_WIRED,
+        TOTAL_16G - BASE_OTHERS - WEIGHTS,
+    );
+    let live_headroom = est_settle_2.live_wired_bank_headroom(&lagged_live_sample, 0);
+    assert_eq!(
+        live_headroom,
+        expected_budget - WEIGHTS,
+        "live_wired_bank_headroom must credit un-flushed startup Metal wired release"
+    );
+    let lagged_plus_competitor = sample_at(
+        t2 + Duration::from_millis(40),
+        WEIGHTS + TEMP_UPLOAD + BASE_OTHERS_WIRED + (512 << 20),
+        TOTAL_16G - BASE_OTHERS - WEIGHTS - (512 << 20),
+    );
+    assert_eq!(
+        est_settle_2.live_wired_bank_headroom(&lagged_plus_competitor, 0),
+        expected_budget - WEIGHTS - (512 << 20),
+        "live_wired_bank_headroom must immediately deduct a real concurrent 512 MiB GPU competitor"
+    );
+
+    // 3. Past `IOGPU_WIRE_RELEASE_LAG` (e.g. post-idle settled read at +6 s):
+    //    pending releases have expired, so genuine 1.6 GiB external GPU wiring IS caught!
+    let t_past_lag = t0 + seismic::IOGPU_WIRE_RELEASE_LAG + Duration::from_secs(1);
+    let est_external = ledger.read_after(
+        ledger.sampled(t_past_lag),
+        Reading::unified(
+            &sample_at(
+                t_past_lag,
+                WEIGHTS + TEMP_UPLOAD + BASE_OTHERS_WIRED,
+                TOTAL_16G - BASE_OTHERS - WEIGHTS - TEMP_UPLOAD,
+            ),
+            WORKING_SET,
+        ),
+        true,
+    );
+    assert_eq!(
+        est_external.budget(),
+        expected_budget - TEMP_UPLOAD,
+        "past IOGPU_WIRE_RELEASE_LAG, genuine external GPU wiring must reduce wired_grant even on settled reads"
+    );
+
+    ledger.change(|_| weights.entry().freed(&weights.entry().change(), WEIGHTS, Wired));
+    drop(weights);
+}
+
+/// Regression for Issue #685 (Bug 3): on Apple Silicon wired unified Metal,
+/// `FloorShort` must NEVER auto-unload after only `MIN_UNLOAD_SPAN` (50 ms) —
+/// it must span strictly past two `MACOS_STATISTICS_WINDOW`s (2 s) even when
+/// fast polling reports a small instantaneous `counted.lag`, must never unload
+/// while own Metal wired releases are still actively reconciling in AGX, and
+/// must clear persistence across `settled = true` boundaries.
+#[test]
+fn macos_wired_floor_short_requires_counter_windows_and_no_pending_wired_releases_before_unload() {
+    use seismic::memory::Wiring::Wired;
+
+    const TOTAL_16G: u64 = 16 * GB;
+    const WORKING_SET: u64 = 11 * GB;
+    const RESERVE: u64 = 256 << 20;
+    const WEIGHTS: u64 = 9 * GB;
+
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let base = Instant::now();
+    let sample_at = |at: Instant, wire_count: u64, free: u64, counted_lag: Duration| seismic::HostSample {
+        at,
+        reclaim_band: RESERVE,
+        counted: seismic::Counted { at, lag: counted_lag },
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::OsDefault,
+            wire_count,
+            at,
+        }),
+        ..host_sample(TOTAL_16G, free)
+    };
+
+    // Baseline load of 9 GiB wired weights.
+    ledger.read(
+        ledger.sampled(base),
+        Reading::unified(&sample_at(base, 0, TOTAL_16G, seismic::MACOS_STATISTICS_WINDOW), WORKING_SET),
+    );
+    let weights = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, WEIGHTS))
+        .expect("weights fit");
+    ledger
+        .change(|_| weights.entry().take(&weights.entry().change(), WEIGHTS, Wired))
+        .expect("weights wired");
+
+    // 1. A `settled = true` reading that momentarily hits FloorShort must NOT
+    //    seed `persistence.since` so a single post-warmup reading 3 s later cannot unload.
+    let t_settle = base + Duration::from_millis(100);
+    ledger.read_after(
+        ledger.sampled(t_settle),
+        Reading::unified(
+            &sample_at(t_settle, WEIGHTS + 3 * GB, 4 * GB, Duration::from_millis(50)),
+            WORKING_SET,
+        ),
+        true,
+    );
+    let t_first_serving = t_settle + Duration::from_secs(3);
+    ledger.read(
+        ledger.sampled(t_first_serving),
+        Reading::unified(
+            &sample_at(t_first_serving, WEIGHTS + 3 * GB, 4 * GB, Duration::from_millis(50)),
+            WORKING_SET,
+        ),
+    );
+    let first_short = ledger.shortage(&std::collections::BTreeSet::new()).expect("FloorShort stands");
+    assert!(matches!(first_short.cause, shortage::Cause::FloorShort { .. }));
+    assert!(
+        !first_short.response.unload,
+        "first serving reading after a settled boundary must never unload immediately"
+    );
+
+    // 2. Fast-polled readings at +50ms, +500ms, +1000ms, +2000ms (even with
+    //    instantaneous `counted.lag = 50ms`) must NOT unload before 2 * STATISTICS_WINDOW.
+    for ms in [50u64, 500, 1000, 2000] {
+        let t = t_first_serving + Duration::from_millis(ms);
+        ledger.read(
+            ledger.sampled(t),
+            Reading::unified(
+                &sample_at(t, WEIGHTS + 3 * GB, 4 * GB, Duration::from_millis(50)),
+                WORKING_SET,
+            ),
+        );
+        let s = ledger.shortage(&std::collections::BTreeSet::new()).expect("FloorShort persists");
+        assert!(
+            !s.response.unload,
+            "macOS wired FloorShort must not auto-unload at +{ms}ms (<= 2 * STATISTICS_WINDOW)"
+        );
+    }
+
+    // 3. Past 2 * STATISTICS_WINDOW (+2100ms) with no pending wired releases:
+    //    genuine persistent FloorShort unloads cleanly.
+    let t_unload = t_first_serving + Duration::from_millis(2100);
+    ledger.read(
+        ledger.sampled(t_unload),
+        Reading::unified(
+            &sample_at(t_unload, WEIGHTS + 3 * GB, 4 * GB, Duration::from_millis(50)),
+            WORKING_SET,
+        ),
+    );
+    let s_unload = ledger.shortage(&std::collections::BTreeSet::new()).expect("FloorShort persists");
+    assert!(
+        s_unload.response.unload,
+        "genuine FloorShort persisting past 2 * STATISTICS_WINDOW with nothing pending must unload"
+    );
+
+    // 4. Separate store: while an own wired release is still actively reconciling
+    //    in AGX within `IOGPU_WIRE_RELEASE_LAG`, FloorShort (e.g. host RAM squeeze)
+    //    must NOT unload even past 2 * STATISTICS_WINDOW, and unloads once AGX flushes.
+    let scope2 = Ledgers::new();
+    let ledger2 = scope2.ledger(seismic::StoreIdentity::HostRam, shape());
+    let b2 = Instant::now();
+    ledger2.read(
+        ledger2.sampled(b2),
+        Reading::unified(&sample_at(b2, 0, TOTAL_16G, seismic::MACOS_STATISTICS_WINDOW), WORKING_SET),
+    );
+    let w2 = ledger2
+        .change(|keeping| ledger2.claim_at(&keeping.claims(), None, CommittedKind::Load, WEIGHTS))
+        .expect("weights fit");
+    let tmp2 = ledger2
+        .change(|keeping| ledger2.claim_at(&keeping.claims(), None, CommittedKind::Load, GB))
+        .expect("temp fits");
+    ledger2
+        .change(|_| {
+            w2.entry().take(&w2.entry().change(), WEIGHTS, Wired)?;
+            tmp2.entry().take(&tmp2.entry().change(), GB, Wired)
+        })
+        .expect("wired");
+    ledger2.change(|_| tmp2.entry().freed(&tmp2.entry().change(), GB, Wired));
+    drop(tmp2);
+
+    // Host RAM drops below committed (`free = 0`, `supply = -1 GB` -> `FloorShort`),
+    // while AGX still lags on our 1 GiB release (`wire_count = WEIGHTS + GB`):
+    // `wired_release_pending` holds unload back even at +2.5 s.
+    for ms in [100u64, 1500, 2500] {
+        let t = b2 + Duration::from_millis(ms);
+        let squeezed = seismic::HostSample {
+            supply: seismic::Supply {
+                free_beyond_target: -(GB as i64),
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            ..sample_at(t, WEIGHTS + GB, 0, seismic::MACOS_STATISTICS_WINDOW)
+        };
+        ledger2.read(ledger2.sampled(t), Reading::unified(&squeezed, WORKING_SET));
+        let s = ledger2.shortage(&std::collections::BTreeSet::new()).expect("host FloorShort");
+        assert!(
+            !s.response.unload,
+            "FloorShort must not unload at +{ms}ms while own Metal wired release is still reconciling in AGX"
+        );
+    }
+    // Once AGX flushes our 1 GiB release (`wire_count = WEIGHTS`), the persisting
+    // host RAM FloorShort unloads cleanly.
+    let t_flushed = b2 + Duration::from_millis(2600);
+    let squeezed_flushed = seismic::HostSample {
+        supply: seismic::Supply {
+            free_beyond_target: -(GB as i64),
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        },
+        ..sample_at(t_flushed, WEIGHTS, 0, seismic::MACOS_STATISTICS_WINDOW)
+    };
+    ledger2.read(ledger2.sampled(t_flushed), Reading::unified(&squeezed_flushed, WORKING_SET));
+    let s_flushed = ledger2.shortage(&std::collections::BTreeSet::new()).expect("host FloorShort");
+    assert!(
+        s_flushed.response.unload,
+        "once AGX flushes pending wired release, persistent FloorShort past 2 * STATISTICS_WINDOW unloads"
+    );
+
+    ledger.change(|_| weights.entry().freed(&weights.entry().change(), WEIGHTS, Wired));
+    drop(weights);
+    ledger2.change(|_| w2.entry().freed(&w2.entry().change(), WEIGHTS, Wired));
+    drop(w2);
+}

@@ -1392,3 +1392,184 @@ fn stale_iogpu_in_use_after_process_exit_is_bounded_by_live_wired_upper() {
     );
     reset_sample_history();
 }
+
+/// Regression for Issue #685 (Bug 1): on XNU, `vm.page_pageable_internal_count`
+/// already includes `vm.page_purgeable_count`, so `live_wired_upper` must NOT
+/// subtract both `purgeable` and `internal_bytes`, nor subtract `user_reserve`
+/// or 1 s stale `host_statistics64` counts. Also verifies the `internal_live ==
+/// None` fallback bounds stale dead-process `iogpu_in_use` cleanly.
+#[test]
+fn live_wired_upper_does_not_double_subtract_purgeable_or_user_reserve() {
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
+    let page = 16u64 << 10;
+    let total = 16 * GB;
+    // Physical breakdown on a 16 GiB Mac with 2 GiB purgeable inside 3 GiB internal:
+    // free (2 GiB) + external (3 GiB) + internal (3 GiB, containing 2 GiB purgeable)
+    // + compressor (1 GiB) = 9 GiB non-wired -> exact live_wired_upper = 7 GiB.
+    // Actual GPU wired = 6 GiB (with 6.5 GiB total vm_wired).
+    // Old buggy formula subtracted purgeable TWICE -> 5 GiB < 6 GiB, crushing wire_count!
+    let with_purgeable = Mac {
+        vm_wire_count: ((6 * GB + (512 << 20)) / page) as u32,
+        iogpu_in_use: Some(6 * GB),
+        ..Mac::new().counts(&[
+            ("hw.memsize", total),
+            ("vm.page_free_count", 2 * GB / page),
+            ("vm.page_purgeable_count", 2 * GB / page),
+            ("vm.page_pageable_external_count", 3 * GB / page),
+            ("vm.page_pageable_internal_count", 3 * GB / page),
+            ("vm.compressor_bytes_used", GB),
+            ("vm.compressor_segment_pages_compressed", 2 * GB / page),
+            ("vm.vm_page_free_target", 4_000),
+            ("vm.vm_page_background_target", 20_000),
+            ("iogpu.wired_limit_mb", 0),
+        ])
+    };
+    let s = sample(&with_purgeable);
+    assert_eq!(
+        s.wired.expect("wired figures present").wire_count,
+        6 * GB,
+        "live_wired_upper (7 GiB) must not double-subtract 2 GiB purgeable and crush 6 GiB wire_count to 5 GiB"
+    );
+
+    // Configured host `reserve_bytes` reduces `HostSample::total` by `user_reserve`,
+    // but must NOT crush `live_wired_upper` (which is a physical `hw.memsize` conservation law).
+    let with_reserve = sample_with_limits(
+        &with_purgeable,
+        &seismic_topology::StoreMemoryLimit {
+            max_bytes: None,
+            reserve_bytes: Some(3 * GB),
+        },
+    );
+    assert_eq!(
+        with_reserve.wired.expect("wired figures present").wire_count,
+        6 * GB,
+        "host reserve_bytes must not crush physical live_wired_upper below live wire_count"
+    );
+
+    // With live `vm.page_wired_count` (macOS 26+) present, `non_gpu_wired` stays
+    // exact (512 MiB) rather than getting inflated by crushed `live_wired_upper`.
+    let macos26 = Mac {
+        iogpu_in_use: Some(6 * GB),
+        ..with_purgeable.count("vm.page_wired_count", (6 * GB + (512 << 20)) / page)
+    };
+    let s26 = sample(&macos26);
+    assert_eq!(s26.wired.expect("wired figures present").wire_count, 6 * GB);
+
+    // Fallback when `vm.page_pageable_internal_count` is absent: uses live
+    // `free + purgeable + external_live + stored_live` (still bounds stale dead-process AGX).
+    let no_internal = Mac {
+        vm_wire_count: (2 * GB / page) as u32,
+        iogpu_in_use: Some(12 * GB),
+        ..Mac::new().counts(&[
+            ("hw.memsize", total),
+            ("vm.page_free_count", 6 * GB / page),
+            ("vm.page_purgeable_count", 2 * GB / page),
+            ("vm.page_pageable_external_count", 3 * GB / page),
+            ("vm.compressor_bytes_used", GB),
+            ("vm.vm_page_free_target", 4_000),
+            ("iogpu.wired_limit_mb", 0),
+        ])
+    };
+    let s_fallback = sample(&no_internal);
+    let expected_fallback_upper = total - (6 * GB + 2 * GB + 3 * GB + GB); // 4 GiB
+    assert_eq!(
+        s_fallback.wired.expect("wired figures present").wire_count,
+        expected_fallback_upper,
+        "None fallback must bound stale dead-process AGX by live free + purgeable + external + compressor"
+    );
+    reset_sample_history();
+}
+
+/// Regression for Issue #685 (Bug 4): identical stale `vm_statistics64` served
+/// via `paired()` past `STATISTICS_WINDOW` under standing `Warn`/`Critical`
+/// pressure must NEVER newly latch `standing_pressure_floor` (when `evicted == 0`
+/// only because the snapshot did not change) nor raise a partially decayed
+/// `file_floor` back up to `non_spec`.
+#[test]
+fn paired_stale_identical_snapshot_past_window_never_latches_standing_pressure_floor() {
+    let page = 16u64 << 10;
+    let target = 4_000;
+    let bg = 50_000;
+    let max_floor = max_file_floor_pages(16 * GB, page);
+    let t0 = Instant::now();
+    let t1 = t0 + STATISTICS_WINDOW + Duration::from_millis(50);
+
+    let tight_stats = libc::vm_statistics64 {
+        compressions: 100_000,
+        free_count: 8_000, // <= bg (low_free_band)
+        external_page_count: 200_000,
+        compressor_page_count: 120_000, // > target (compressor_occupied)
+        ..unsafe { std::mem::zeroed() }
+    };
+
+    // 1. Fresh unlatched snapshot (`file_floor == 0`): identical counters past
+    //    STATISTICS_WINDOW under Warn or Critical must leave `file_floor == 0`.
+    let unlatched_before = Snapshot {
+        statistics: tight_stats,
+        counted: Counted {
+            at: t0,
+            lag: STATISTICS_WINDOW,
+        },
+        own: 0,
+        file_floor: 0,
+        file_floor_calm_since: None,
+        freed_external: Some(500_000),
+        iogpu_in_use: None,
+    };
+    for pressure in [PressureLevel::Warn, PressureLevel::Critical] {
+        let after = paired(
+            Some(Served {
+                snapshot: unlatched_before,
+                began: t0,
+            }),
+            tight_stats,
+            0,
+            FileFloorInputs {
+                at: t1,
+                free_target: target,
+                background_target: bg,
+                max_floor,
+                pressure: Some(pressure),
+                freed_external: Some(500_000),
+            },
+            None,
+        );
+        assert_eq!(after.counted.at, t1, "counted.at still advances past STATISTICS_WINDOW");
+        assert_eq!(
+            after.file_floor, 0,
+            "identical stale snapshot under {pressure:?} must never newly latch standing_pressure_floor"
+        );
+    }
+
+    // 2. Partially decayed `file_floor = 50_000` (< non_spec = 200_000): identical
+    //    stale snapshot under Warn must hold at 50_000 without jumping up to 200_000.
+    let partial_before = Snapshot {
+        file_floor: 50_000,
+        ..unlatched_before
+    };
+    let partial_after = paired(
+        Some(Served {
+            snapshot: partial_before,
+            began: t0,
+        }),
+        tight_stats,
+        0,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(500_000),
+        },
+        None,
+    );
+    assert_eq!(
+        partial_after.file_floor, 50_000,
+        "identical stale snapshot under Warn must hold existing floor without re-latching up to non_spec"
+    );
+    assert_eq!(partial_after.file_floor_calm_since, None);
+}

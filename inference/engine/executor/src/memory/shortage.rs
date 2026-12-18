@@ -80,6 +80,12 @@ impl Persistence {
     pub(crate) fn observe(&mut self, at: Sampled, cause: Option<Cause>) {
         self.since = cause.map(|_| self.since.unwrap_or(at));
     }
+
+    /// Clear persistence across a settled startup or post-idle boundary so
+    /// stale pre-idle timestamps never trigger a single-reading unload.
+    pub(crate) fn clear(&mut self) {
+        self.since = None;
+    }
 }
 
 /// The cause of a shortage on `estimate`, its boundary's harm and pressure
@@ -130,13 +136,20 @@ pub(crate) fn allows(cause: Cause, evictable: &std::collections::BTreeSet<crate:
 /// first reading.
 pub(crate) fn respond(estimate: &Estimate, cause: Cause, relief: Option<ReliefPlan>, persistence: &Persistence) -> Shortage {
     let at = estimate.at();
-    let spans = persistence.since.is_some_and(|since| at.at().duration_since(since.at()) > estimate.lag().max(MIN_UNLOAD_SPAN));
+    let spans = persistence
+        .since
+        .is_some_and(|since| at.at().duration_since(since.at()) > estimate.unload_span(MIN_UNLOAD_SPAN));
     let need = lacks(estimate, cause);
     let committed_short = matches!(cause, Cause::FloorShort { .. } | Cause::RiseShort { .. });
     let covered = relief.as_ref().is_some_and(|plan| plan.covers() >= need);
     let preempts = relief.as_ref().is_some_and(|plan| !plan.preempt().is_empty());
     let cache_exhausted = relief.as_ref().is_none_or(|plan| !covered || preempts || plan.covers() >= estimate.cache());
-    let unload = matches!(cause, Cause::FloorShort { .. }) && spans && relief.is_none() && estimate.releasing() == 0 && !estimate.pending();
+    let unload = matches!(cause, Cause::FloorShort { .. })
+        && spans
+        && relief.is_none()
+        && estimate.releasing() == 0
+        && !estimate.pending()
+        && !estimate.wired_release_pending();
     let admission_waits = !covered || preempts || (committed_short && cache_exhausted);
     Shortage { cause, response: Response { relief, admission_waits, unload } }
 }

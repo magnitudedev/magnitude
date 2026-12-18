@@ -31,7 +31,8 @@ pub use gather::DiscoveryError;
 pub use host::{
     host_commit_headroom, host_sample, host_sample_with_limits, reset_host_sample_history,
     ColdPages, Counted, Harm, HostSample, Lag, OwnReclaimed, PressureLevel, PsiStallUs, Supply,
-    WiredFigures, WiredLimit, IOGPU_WIRE_RELEASE_LAG, PSI_FULL_CRITICAL_PCT,
+    WiredFigures, WiredLimit, IOGPU_WIRE_RELEASE_LAG, MACOS_STATISTICS_WINDOW,
+    PSI_FULL_CRITICAL_PCT,
 };
 pub use inventory::Inventory;
 pub use pressure::{PressureEvents, PressureWaker, Wake};

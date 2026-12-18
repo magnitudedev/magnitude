@@ -138,6 +138,15 @@ impl Journal {
         !self.changes.is_empty()
     }
 
+    /// Total bytes of own wired releases still un-flushed by the driver within
+    /// `IOGPU_WIRE_RELEASE_LAG` (or recorded after the latest sample).
+    pub(crate) fn pending_wired_bytes(&self) -> u64 {
+        self.wired_releases
+            .iter()
+            .map(|release| release.bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Our own wired releases made before `sample` whose driver wired counter
     /// may still lag behind `seen` by up to `release_lag`, pruning expired
     /// entries (`at + release_lag <= seen`).

@@ -453,6 +453,10 @@ pub struct ColdPages {
 /// (observed 100–600 ms on M4 Pro and multi-second on M2 Pro).
 pub const IOGPU_WIRE_RELEASE_LAG: Duration = Duration::from_secs(5);
 
+/// XNU's `HOST_STATISTICS_TIME_WINDOW` (`osfmk/kern/host.c`): `host_statistics64`
+/// caches VM counter snapshots across this window for ordinary processes.
+pub const MACOS_STATISTICS_WINDOW: Duration = Duration::from_secs(1);
+
 /// macOS's wired figures: the system's GPU wired ceiling and what is wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WiredFigures {
