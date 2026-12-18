@@ -37,7 +37,7 @@ pub use bank::{
     ExpertBankPlan, RecordTensor, RecordTensors, RoutedTensor, StagingPool, StoredPart, StoredStack,
     growth_target, BankSubstrate, BankTier, HostTier, LayerSite, Parking, Placer, PoolSlab, PREFILL_STAGE_SLOTS, PrefillStageRates,
 };
-pub(crate) use bank::{banked_weight_artifact, layer_homes, releasing};
+pub(crate) use bank::{BankSites, banked_weight_artifact, layer_homes, releasing};
 #[cfg(test)]
 pub(crate) use bank::routed_experts;
 pub use capabilities::{

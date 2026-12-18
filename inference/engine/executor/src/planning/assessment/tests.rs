@@ -4439,6 +4439,9 @@ fn idle_class_demand_deducts_prefill_arena_covered_by_shared_startup_arena() {
         readout_census: Default::default(),
         draft_census: None,
         other_kernels: Default::default(),
+        drafter_kernels: Default::default(),
+        drafter_chunk_div: 1,
+        vision_binding_constant_bytes: 0,
         state_kernels: Default::default(),
         state_bank_capacity: None,
     };
@@ -4987,6 +4990,9 @@ fn phase_b2_vision_prices_max_of_upload_and_runtime_graph_storage() {
         readout_census: Default::default(),
         draft_census: None,
         other_kernels: Default::default(),
+        drafter_kernels: Default::default(),
+        drafter_chunk_div: 1,
+        vision_binding_constant_bytes: 0,
         state_kernels: Default::default(),
         state_bank_capacity: None,
     };

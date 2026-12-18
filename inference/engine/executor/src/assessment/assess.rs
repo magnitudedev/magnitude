@@ -829,10 +829,10 @@ pub struct StructuralCharge {
     component_upload_bytes: u64,
     head_upload_peak_bytes: u64,
     target_upload_peak_bytes: u64,
-    /// Bank `(slots, host_slots)` for which `prepared_weight_demand`,
+    /// Key of the load/bank fields for which `prepared_components`,
     /// `prepared_qualification_peak_bytes`, `prepared_deferred_bank_bytes`,
-    /// and `prepared_load_largest_allocation` were derived.
-    prepared_bank_slots: Option<(u64, u64)>,
+    /// `device_process`, and `prepared_load_largest_allocation` were derived.
+    prepared_load_key: PreparedLoadKey,
     prepared_components: crate::planning::ComponentDemands,
     prepared_qualification_peak_bytes: u64,
     prepared_deferred_bank_bytes: u64,
@@ -1222,8 +1222,59 @@ impl BankSlotModel {
     }
 }
 
-fn bank_slots_key(load: &crate::ModelLoadPlan) -> Option<(u64, u64)> {
-    load.expert_bank().map(|bank| (bank.slots, bank.host_slots))
+/// Bank fields that can change `ComponentDemands`, qualification peak,
+/// deferred bank bytes, device allocations (`DeviceProcessBytes`), or
+/// `largest_single_device_allocation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreparedBankKey {
+    slots: u64,
+    ceiling: u64,
+    resident: bool,
+    host_slots: u64,
+    places: u64,
+    paths: crate::planning::BankPaths,
+    decode_stage_cap: Option<u64>,
+    window_slots: u64,
+    conveyor_records: u64,
+    mapped_bank: bool,
+    prefill_stage: Option<crate::planning::PrefillStageRates>,
+    sites: crate::planning::BankSites,
+}
+
+/// Complete key of the `ModelLoadPlan` fields cached into `StructuralCharge`'s
+/// prepared load terms, ensuring [`StructuralCharge::charge`] never reuses
+/// stale weight/stage/process terms when `ceiling` (e.g. `vram_stage` /
+/// `shared_decode_stage`), `slots`, `paths`, `sites`, or shortlist change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreparedLoadKey {
+    has_draft_shortlist: bool,
+    has_head: bool,
+    has_vision: bool,
+    bank: Option<PreparedBankKey>,
+}
+
+impl PreparedLoadKey {
+    fn of(load: &crate::ModelLoadPlan) -> Self {
+        Self {
+            has_draft_shortlist: load.has_draft_shortlist(),
+            has_head: load.head().is_some(),
+            has_vision: load.vision().is_some(),
+            bank: load.expert_bank().map(|bank| PreparedBankKey {
+                slots: bank.slots,
+                ceiling: bank.ceiling,
+                resident: bank.resident,
+                host_slots: bank.host_slots,
+                places: bank.places,
+                paths: bank.paths,
+                decode_stage_cap: bank.decode_stage_cap,
+                window_slots: bank.window_slots(),
+                conveyor_records: bank.conveyor_records(),
+                mapped_bank: bank.mapped_bank,
+                prefill_stage: bank.prefill_stage,
+                sites: bank.sites.clone(),
+            }),
+        }
+    }
 }
 
 /// Opaque handle to a certified target-family layout cache, reusable across
@@ -1366,19 +1417,17 @@ impl StructuralCharge {
         .map(|(structure, ())| structure)
     }
 
-    /// The structure of `draft`'s charge, a draft that differs from this
-    /// structure's only in how its target routed experts are held (banked vs
-    /// resident, scratch window size, or pass): certifies only `draft`'s
-    /// target family (reusing this structure's target-family layout cache,
-    /// and its state copy family only if its recurrent bank capacity
-    /// changed), reusing `readout`, `head`/`drafter`, and `vision` from
-    /// `self`.
-    pub fn reusing_non_target(
+    /// Single-owner derivation reusing non-target graph families and
+    /// `self.target_cache` while rebuilding every load, state, process, and
+    /// context-sensitivity field through [`Self::with_graph`] under
+    /// `self.budget` so no field can drift from [`Self::of_for_budget`].
+    fn reusing_non_target_inner(
         &self,
         definition: &ModelDefinition,
         draft: &ExecutionPlanDraft,
+        build_fit_models: bool,
     ) -> Result<Self, AssessmentError> {
-        Self::with_graph(definition, draft, true, None, |state| {
+        Self::with_graph(definition, draft, build_fit_models, self.budget.as_ref(), |state| {
             let policy = draft.policy();
             self.graph
                 .derive_reusing_non_target_with_cache(
@@ -1397,9 +1446,20 @@ impl StructuralCharge {
     }
 
     /// The structure of `draft`'s charge, a draft that differs from this
-    /// structure's only in its pass (`ModelLoadPlan::pass`): its target
-    /// family certified at that pass beside everything else as it is
-    /// (`AssessmentGraphResourceBounds::at_pass_with_cache`), which no pass moves.
+    /// structure's only in how its target routed experts are held (banked vs
+    /// resident, scratch window size, or pass): certifies only `draft`'s
+    /// target family (reusing this structure's target-family layout cache,
+    /// its state copy family when recurrent bank capacity is unchanged, and
+    /// its drafter family when `pass_chunk_div` is unchanged), reusing
+    /// `readout` and `vision` from `self`.
+    pub fn reusing_non_target(
+        &self,
+        definition: &ModelDefinition,
+        draft: &ExecutionPlanDraft,
+    ) -> Result<Self, AssessmentError> {
+        self.reusing_non_target_inner(definition, draft, true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn idle_class_demand(
         &self,
@@ -1522,68 +1582,15 @@ impl StructuralCharge {
         Ok((host_process, device_process))
     }
 
+    /// The structure of `draft`'s charge, a draft that differs from this
+    /// structure's in its pass (`ModelLoadPlan::pass`), pass form
+    /// (`direct_prefill_once`, `pass_chunk_div`, `pass_experts_shared`), or
+    /// bank ceiling: reuses non-target graph families and `self.target_cache`
+    /// while deriving every load, state, process, and context-sensitivity term
+    /// through [`Self::with_graph`] so pricing matches [`Self::of_for_budget`]
+    /// by construction.
     pub fn at_pass(&self, definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, AssessmentError> {
-        let _scope =
-            crate::programs::graph::sizing::SizingScope::enter_with_device(draft.device().properties());
-        let policy = draft.policy();
-        let (graph, cache) = self
-            .graph
-            .at_pass_with_cache(
-                definition,
-                draft.load(),
-                draft.programs(),
-                &state_plan(definition, draft)?,
-                policy.method(),
-                policy.limits(),
-                draft.device().backend(),
-                self.target_cache.as_ref(),
-            )
-            .map_err(AssessmentError::Graph)?;
-        let (head_binding_constants, vision_binding_constants) =
-            crate::planning::ComponentDemands::optional_constants_from_allocations(
-                &graph.binding_constant_allocations,
-            )
-            .map_err(AssessmentError::Memory)?;
-        let prepared_components = crate::planning::ComponentDemands {
-            head_binding_constants,
-            vision_binding_constants,
-            ..self.prepared_components
-        };
-        let (host_process, device_process) = Self::derive_process_bytes(
-            definition,
-            draft,
-            &graph,
-            prepared_components,
-            self.prepared_deferred_bank_bytes,
-            self.prepared_state_bytes.1,
-            self.budget.as_ref(),
-        )?;
-        Ok(Self {
-            graph,
-            host_process,
-            device_process,
-            budget: self.budget,
-            prepared_context: self.prepared_context,
-            prepared_state_bytes: self.prepared_state_bytes,
-            prepared_state_largest_allocation: self.prepared_state_largest_allocation,
-            state_sizer: std::sync::Arc::clone(&self.state_sizer),
-            host_table_bytes: self.host_table_bytes,
-            component_upload_bytes: self.component_upload_bytes,
-            head_upload_peak_bytes: self.head_upload_peak_bytes,
-            target_upload_peak_bytes: self.target_upload_peak_bytes,
-            prepared_bank_slots: self.prepared_bank_slots,
-            prepared_components,
-            prepared_qualification_peak_bytes: self.prepared_qualification_peak_bytes,
-            prepared_deferred_bank_bytes: self.prepared_deferred_bank_bytes,
-            prepared_load_largest_allocation: self.prepared_load_largest_allocation,
-            bank_slot_model: self.bank_slot_model.clone(),
-            base_weight_placement: self.base_weight_placement,
-            target_cache: Some(cache),
-            context_sensitive_graphs: self.context_sensitive_graphs,
-            context_bounds_cache: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::BTreeMap::new(),
-            )),
-        })
+        self.reusing_non_target_inner(definition, draft, false)
     }
 
     /// The structure of `draft`'s charge with the graph bounds `graph`
@@ -1688,7 +1695,7 @@ impl StructuralCharge {
                 component_upload_bytes: header.component_upload_bytes,
                 head_upload_peak_bytes: header.head_upload_peak_bytes,
                 target_upload_peak_bytes: header.target_upload_peak_bytes,
-                prepared_bank_slots: bank_slots_key(load),
+                prepared_load_key: PreparedLoadKey::of(load),
                 prepared_components,
                 prepared_qualification_peak_bytes: header.qualification_peak_bytes,
                 prepared_deferred_bank_bytes,
@@ -1914,7 +1921,7 @@ impl StructuralCharge {
             deferred_bank_bytes,
             device_process,
             load_largest_allocation,
-        ) = if bank_slots_key(load) == self.prepared_bank_slots
+        ) = if PreparedLoadKey::of(load) == self.prepared_load_key
             && state_bytes.1 == self.prepared_state_bytes.1
             && std::ptr::eq(graph, &self.graph)
         {
