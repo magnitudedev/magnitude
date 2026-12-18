@@ -31,8 +31,8 @@ use seismic::Argument;
 use crate::{DenseScales, RoutedBinding, ScalableWeight, SublayerTail};
 use magnitude_family_contracts::{
     ActivationFunction, Decoder, ExpertSelection, FeedForwardUp, GluLimit, Operator, OutputForm,
-    RouteNormalization, RoutedFfn, RouterInput, ScoreFunction, SharedExpert, SharedExpertGate,
-    WeightKind,
+    RouteNormalization, RoutedFfn, RouterBiasSpace, RouterInput, ScoreFunction, SharedExpert,
+    SharedExpertGate, WeightKind,
 };
 use seismic::{Dim, Element};
 
@@ -229,6 +229,12 @@ pub struct GeneralRoutedShape {
     pub shared_output_norm_epsilon: Option<u32>,
     /// Per-expert output RMSNorm epsilon as F32 bits, when present.
     pub expert_output_norm_epsilon: Option<u32>,
+    /// Post-sum latent RMSNorm epsilon as F32 bits (`LatentExperts::norm`), when present.
+    pub latent_norm_epsilon: Option<u32>,
+    /// Pre-mixer shortcut input RMSNorm epsilon as F32 bits (`RoutedFfn::routed_input`),
+    /// when routed experts read a pre-mixer shortcut row while `shared` reads the
+    /// post-mixer sublayer input.
+    pub shortcut_norm_epsilon: Option<u32>,
     /// Whether routed expert weights are stored in the `rht256` rotated input
     /// basis. The per-layer `(seed, layer)` parameters are runtime arguments
     /// supplied at graph-build / site-open time so all layers with the same
@@ -271,15 +277,22 @@ impl GeneralRoutedShape {
                 .shared
                 .as_ref()
                 .map(|shared| (shared.intermediate, Expansion::of(&shared.up))),
-            score: match router.score {
-                ScoreFunction::Softmax => 0,
-                ScoreFunction::Sigmoid => 1,
-                ScoreFunction::SqrtSoftplus => 2,
+            score: match (router.score, &router.selection) {
+                (ScoreFunction::Softmax, _) => 0,
+                (
+                    ScoreFunction::Sigmoid,
+                    ExpertSelection::TopK {
+                        bias_space: RouterBiasSpace::Logit,
+                        ..
+                    },
+                ) => 3,
+                (ScoreFunction::Sigmoid, _) => 1,
+                (ScoreFunction::SqrtSoftplus, _) => 2,
             },
             normalization,
             normalization_epsilon: (epsilon as f32).to_bits(),
             scale: (router.scale as f32).to_bits(),
-            bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
+            bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_), .. }),
             media_bias: vision && router.media_bias.is_some(),
             expert_scale: routed.expert_scale.is_some(),
             router_norm: matches!(router.input, RouterInput::Residual(_)),
@@ -292,6 +305,15 @@ impl GeneralRoutedShape {
                 .expert_output_norm
                 .as_ref()
                 .map(|norm| (norm.epsilon as f32).to_bits()),
+            latent_norm_epsilon: routed
+                .latent
+                .as_ref()
+                .and_then(|latent| latent.norm.as_ref())
+                .map(|norm| (norm.epsilon as f32).to_bits()),
+            shortcut_norm_epsilon: routed
+                .routed_input
+                .as_ref()
+                .map(|shortcut| (shortcut.norm.epsilon as f32).to_bits()),
             input_basis: routed.input_basis.is_some(),
         })
     }
@@ -329,6 +351,12 @@ impl GeneralRoutedShape {
                     .map(|bits| f64::from(f32::from_bits(bits))),
                 expert_output_norm: self
                     .expert_output_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                latent_norm: self
+                    .latent_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                shortcut_norm: self
+                    .shortcut_norm_epsilon
                     .map(|bits| f64::from(f32::from_bits(bits))),
                 input_basis: self.input_basis,
             },
@@ -388,6 +416,10 @@ pub(crate) struct GeneralRoutedForm<R = Argument<f64>> {
     pub shared_output_norm: Option<R>,
     /// Per-expert output RMSNorm epsilon, when present.
     pub expert_output_norm: Option<R>,
+    /// Post-sum latent RMSNorm epsilon (`LatentExperts::norm`), when present.
+    pub latent_norm: Option<R>,
+    /// Pre-mixer shortcut input RMSNorm epsilon (`RoutedFfn::routed_input`), when present.
+    pub shortcut_norm: Option<R>,
     /// Whether online `rht256` input-basis rotation is active on routed experts.
     pub input_basis: bool,
 }
@@ -406,7 +438,9 @@ impl<R> Numbers<R> for GeneralRoutedForm<R> {
             expert_scale: self.expert_scale,
             router_norm: self.router_norm,
             shared_output_norm: self.shared_output_norm.map(&mut *f),
-            expert_output_norm: self.expert_output_norm.map(f),
+            expert_output_norm: self.expert_output_norm.map(&mut *f),
+            latent_norm: self.latent_norm.map(&mut *f),
+            shortcut_norm: self.shortcut_norm.map(f),
             input_basis: self.input_basis,
         }
     }
@@ -515,6 +549,10 @@ pub struct GeneralRoutedBinding {
     pub expert_down: Element,
     /// `(down, up)` of a latent operator.
     pub latent: Option<(Element, Element)>,
+    /// Post-sum latent RMSNorm weight element (`LatentExperts::norm`), when present.
+    pub latent_norm: Option<Element>,
+    /// Pre-mixer shortcut input RMSNorm weight element (`RoutedFfn::routed_input`), when present.
+    pub shortcut_norm: Option<Element>,
     /// `(gate, up, down)` of the shared expert; `gate` absent for up-only.
     pub shared: Option<(Option<Element>, Element, Element)>,
     /// Shared expert output RMSNorm weight element, when present.
@@ -583,7 +621,7 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
     };
     router.input == RouterInput::Operator
         && router.score == ScoreFunction::Softmax
-        && router.selection == (ExpertSelection::TopK { bias: None })
+        && matches!(router.selection, ExpertSelection::TopK { bias: None, .. })
         && matches!(
             router.normalization,
             RouteNormalization::None | RouteNormalization::Sum
@@ -593,6 +631,7 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
         && routed.expert_scale.is_none()
         && routed.expert_output_norm.is_none()
         && routed.latent.is_none()
+        && routed.routed_input.is_none()
         && routed.shared.as_ref().is_some_and(|shared| {
             silu_gated(&shared.up)
                 && matches!(shared.gate, SharedExpertGate::Sigmoid(_))
@@ -645,7 +684,7 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     if let RouterInput::Residual(norm) = &router.input {
         push(WeightKind::RouterInputNorm, &norm.weight);
     }
-    if let ExpertSelection::TopK { bias: Some(bias) } = &router.selection {
+    if let ExpertSelection::TopK { bias: Some(bias), .. } = &router.selection {
         push(WeightKind::RouterSelectionBias, bias);
     }
     if let Some(bias) = &router.media_bias {
@@ -669,8 +708,17 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     if let Some(norm) = &routed.expert_output_norm {
         push(WeightKind::ExpertOutputNorm, &norm.weight);
     }
+    if let Some(shortcut) = &routed.routed_input {
+        if let Some(read) = &shortcut.stream_read {
+            push(WeightKind::ShortcutStreamRead, read);
+        }
+        push(WeightKind::ShortcutInputNorm, &shortcut.norm.weight);
+    }
     if let Some(latent) = &routed.latent {
         push(WeightKind::LatentDown, &latent.down);
+        if let Some(norm) = &latent.norm {
+            push(WeightKind::LatentNorm, &norm.weight);
+        }
         push(WeightKind::LatentUp, &latent.up);
     }
     if let Some(shared) = &routed.shared {
@@ -826,6 +874,14 @@ pub(super) fn binding(
         }
         None => None,
     };
+    let latent_norm = shape
+        .latent_norm_epsilon
+        .map(|_| lookup(WeightKind::LatentNorm))
+        .transpose()?;
+    let shortcut_norm = shape
+        .shortcut_norm_epsilon
+        .map(|_| lookup(WeightKind::ShortcutInputNorm))
+        .transpose()?;
     let shared_output_norm = shape
         .shared_output_norm_epsilon
         .map(|_| lookup(WeightKind::SharedOutputNorm))
@@ -842,13 +898,15 @@ pub(super) fn binding(
         router_norm: if shape.router_norm {
             lookup(WeightKind::RouterInputNorm)?
         } else {
-            norm
+            shortcut_norm.unwrap_or(norm)
         },
         router: lookup(WeightKind::Router)?,
         expert_gate,
         expert_up,
         expert_down: expert_down.element,
         latent,
+        latent_norm,
+        shortcut_norm,
         shared,
         shared_output_norm,
         expert_output_norm,
@@ -888,6 +946,7 @@ mod tests {
                 score: ScoreFunction::SqrtSoftplus,
                 selection: ExpertSelection::TopK {
                     bias: Some(descriptor("exp_probs_b", &[EXPERTS])),
+                    bias_space: RouterBiasSpace::Score,
                 },
                 media_bias: None,
                 normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -902,6 +961,7 @@ mod tests {
             expert_output_norm: None,
             input_basis: None,
             latent: None,
+            routed_input: None,
             shared: Some(SharedExpert {
                 intermediate: FEATURES,
                 up: silu(
@@ -961,6 +1021,8 @@ mod tests {
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                latent_norm_epsilon: None,
+                shortcut_norm_epsilon: None,
                 input_basis: false,
             }
         );

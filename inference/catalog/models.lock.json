@@ -12,6 +12,8 @@
   "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF": "40434dabff898ca2dda99f88a02b422a03715d67",
   "magnitudedev/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF": "341de320b3c2802b22c1a633c97ce78d51512bc6",
   "magnitudedev/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr-GGUF": "8602acac5a96c69bf094ce83d941341944b2789d",
+  "magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF": "dc49d8ccc1d4e8c863a855488223a934bc9ea5b2",
+  "magnitudedev/NemoChonk-Nano-95B-A7B-Preview-GGUF": "ae1d66d5768b23f91db90f4aa97f5287b659b80b",
   "magnitudedev/Qwen3.5-4B-DFlash-GGUF": "0094e74a88676605d53b79c7c3d26096335c9746",
   "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF": "4f5e4df8dc4520256bdc0bc8752c7010bbfb1eec",
   "magnitudedev/Qwen3.8-27B-DFlash2-GGUF": "ead2a051a43bf91e8982e00d2c060efb3b984cb5",

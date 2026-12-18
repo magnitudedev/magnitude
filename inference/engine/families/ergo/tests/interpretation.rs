@@ -471,7 +471,7 @@ fn interprets_bf16_mxfp4_ergo_model() {
             assert_eq!(moe.router.scale, 2.5);
             assert!(matches!(
                 &moe.router.selection,
-                ExpertSelection::TopK { bias: Some(b) } if b.name == "blk.3.exp_probs_b.bias"
+                ExpertSelection::TopK { bias: Some(b), .. } if b.name == "blk.3.exp_probs_b.bias"
             ));
             assert!(matches!(
                 moe.expert_up,

@@ -75,7 +75,7 @@ fn both_released_projectors_bind_the_exact_tower_and_merger() {
                 .all(|b| matches!(
                     &b.operator,
                     VisionOperator::Attention(attention)
-                        if attention.rotary_base.is_none() && attention.query_norm.is_none()
+                        if attention.rotary.is_none() && attention.query_norm.is_none()
                 ))
         );
         assert_eq!(

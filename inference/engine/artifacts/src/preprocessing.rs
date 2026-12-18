@@ -57,15 +57,21 @@ pub enum ImageResize {
         min_pixels: usize,
         max_tokens: usize,
     },
+    /// Aspect-preserving resize capping the longest edge at `max_size` pixels
+    /// and aligning both sides to whole cells `patch · merge` (Pixtral / Mistral 5).
+    LongestEdge { max_size: usize },
 }
 
-/// The separable, scale-aware (antialiasing) resampling filter.
+/// The separable resampling filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resampling {
-    /// PIL bicubic (a = −0.5, support 2).
+    /// PIL bicubic (a = −0.5, support 2, scale-aware antialiasing, RGB8 rounding).
     Bicubic,
-    /// PIL Lanczos (a = 3, support 3).
+    /// PIL Lanczos (a = 3, support 3, scale-aware antialiasing, RGB8 rounding).
     Lanczos,
+    /// OpenCV `INTER_CUBIC` on float32 pixels (a = −0.75, 4 taps, replicated
+    /// borders, no antialiasing, unclipped float output; Pixtral / Mistral 5).
+    BicubicF32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,6 +128,7 @@ impl ImageProcessorConfig {
                 max_patches,
             } => min_patches == 0 || min_patches > max_patches || max_patches < merge_area,
             ImageResize::FramedTokenBudget { max_tokens, .. } => max_tokens < 4,
+            ImageResize::LongestEdge { max_size } => max_size < factor,
         };
         if factor == 0
             || self.frames == 0
@@ -167,10 +174,12 @@ impl ImageProcessorConfig {
                 b"framed-token-budget:patch-raster:gray127:bf16",
                 [min_pixels, max_tokens],
             ),
+            ImageResize::LongestEdge { max_size } => (b"longest-edge:ceil-cell", [max_size, 0]),
         };
         let resampling: &[u8] = match self.resampling {
             Resampling::Bicubic => b"bicubic:a=-0.5:scale-aware-antialias:rgb8",
             Resampling::Lanczos => b"lanczos:a=3:scale-aware-antialias:rgb8",
+            Resampling::BicubicF32 => b"bicubic:a=-0.75:opencv-f32:unclipped",
         };
         for field in [
             resize,
@@ -285,6 +294,9 @@ impl ImageProcessor {
                 min_pixels,
                 max_tokens,
             ),
+            ImageResize::LongestEdge { max_size } => {
+                longest_edge_size(height, width, cell, max_size).map(whole)
+            }
         }
     }
 
@@ -933,6 +945,41 @@ fn patch_bounds_size(
     Ok((side(rows)?, side(columns)?))
 }
 
+/// Pixtral / Mistral 5 longest-edge resize: scale down proportionally if either
+/// side exceeds `max_size`, then align both sides up to multiples of `cell`
+/// (`patch · merge`) without exceeding `floor(max_size / cell) * cell`.
+fn longest_edge_size(
+    height: usize,
+    width: usize,
+    cell: usize,
+    max_size: usize,
+) -> Result<(usize, usize), String> {
+    if max_size < cell {
+        return Err("longest edge limit holds no cell".into());
+    }
+    let ratio = (height as f64 / max_size as f64).max(width as f64 / max_size as f64);
+    let (h, w) = if ratio > 1.0 {
+        (
+            (height as f64 / ratio).floor().max(1.0) as usize,
+            (width as f64 / ratio).floor().max(1.0) as usize,
+        )
+    } else {
+        (height, width)
+    };
+    let cap = (max_size / cell)
+        .checked_mul(cell)
+        .ok_or_else(|| String::from("resized image extent overflows"))?;
+    let align = |side: usize| -> Result<usize, String> {
+        let aligned = side
+            .div_ceil(cell)
+            .max(1)
+            .checked_mul(cell)
+            .ok_or_else(|| String::from("resized image extent overflows"))?;
+        Ok(aligned.min(cap))
+    };
+    Ok((align(h)?, align(w)?))
+}
+
 /// CPython's `hash((a, b))` of two small non-negative integers
 /// (`tupleobject.c`, xxHash lanes).
 fn python_pair_hash(a: u64, b: u64) -> u64 {
@@ -1025,6 +1072,7 @@ impl Resampling {
         match self {
             Self::Bicubic => 2.0,
             Self::Lanczos => 3.0,
+            Self::BicubicF32 => unreachable!("BicubicF32 uses resize_bicubic_f32"),
         }
     }
 
@@ -1032,6 +1080,7 @@ impl Resampling {
         match self {
             Self::Bicubic => cubic(value),
             Self::Lanczos => lanczos(value),
+            Self::BicubicF32 => unreachable!("BicubicF32 uses resize_bicubic_f32"),
         }
     }
 }
@@ -1074,6 +1123,85 @@ fn filter_spans(
     Ok(spans)
 }
 
+fn resize_bicubic_f32(
+    source: &image::Rgb32FImage,
+    output_width: usize,
+    output_height: usize,
+) -> Result<image::Rgb32FImage, String> {
+    let source_width = source.width() as usize;
+    let source_height = source.height() as usize;
+    if source_width == 0 || source_height == 0 || output_width == 0 || output_height == 0 {
+        return Err("resize dimensions must be nonzero".into());
+    }
+    struct Taps {
+        idx: [usize; 4],
+        w: [f32; 4],
+    }
+    let make_taps = |n_dst: usize, n_src: usize| -> Vec<Taps> {
+        const A: f32 = -0.75;
+        let scale = n_src as f64 / n_dst as f64;
+        let max_src = (n_src - 1) as isize;
+        let mut res = Vec::with_capacity(n_dst);
+        for i in 0..n_dst {
+            let mut f = ((i as f64 + 0.5) * scale - 0.5) as f32;
+            let i0 = f.floor() as isize;
+            f -= i0 as f32;
+            let w0 = ((A * (f + 1.0) - 5.0 * A) * (f + 1.0) + 8.0 * A) * (f + 1.0) - 4.0 * A;
+            let w1 = ((A + 2.0) * f - (A + 3.0)) * f * f + 1.0;
+            let one_minus_f = 1.0 - f;
+            let w2 = ((A + 2.0) * one_minus_f - (A + 3.0)) * one_minus_f * one_minus_f + 1.0;
+            let w3 = 1.0 - w0 - w1 - w2;
+            let idx = [
+                (i0 - 1).clamp(0, max_src) as usize,
+                i0.clamp(0, max_src) as usize,
+                (i0 + 1).clamp(0, max_src) as usize,
+                (i0 + 2).clamp(0, max_src) as usize,
+            ];
+            res.push(Taps {
+                idx,
+                w: [w0, w1, w2, w3],
+            });
+        }
+        res
+    };
+    let tx = make_taps(output_width, source_width);
+    let ty = make_taps(output_height, source_height);
+    let intermediate_len = output_width
+        .checked_mul(source_height)
+        .and_then(|value| value.checked_mul(3))
+        .ok_or("bicubic intermediate extent overflows")?;
+    let mut intermediate = vec![0.0f32; intermediate_len];
+    for y in 0..source_height {
+        for (x, taps) in tx.iter().enumerate() {
+            let mut acc = [0.0f32; 3];
+            for k in 0..4 {
+                let pixel = source.get_pixel(taps.idx[k] as u32, y as u32);
+                let w = taps.w[k];
+                for c in 0..3 {
+                    acc[c] += pixel[c] * w;
+                }
+            }
+            let base = (y * output_width + x) * 3;
+            intermediate[base..base + 3].copy_from_slice(&acc);
+        }
+    }
+    let mut resized = image::Rgb32FImage::new(output_width as u32, output_height as u32);
+    for (y, taps) in ty.iter().enumerate() {
+        for x in 0..output_width {
+            let mut acc = [0.0f32; 3];
+            for k in 0..4 {
+                let base = (taps.idx[k] * output_width + x) * 3;
+                let w = taps.w[k];
+                for c in 0..3 {
+                    acc[c] += intermediate[base + c] * w;
+                }
+            }
+            resized.put_pixel(x as u32, y as u32, image::Rgb(acc));
+        }
+    }
+    Ok(resized)
+}
+
 fn resize(
     source: &image::Rgb32FImage,
     output_width: usize,
@@ -1084,6 +1212,9 @@ fn resize(
     let source_height = source.height() as usize;
     if source_width == output_width && source_height == output_height {
         return Ok(source.clone());
+    }
+    if matches!(resampling, Resampling::BicubicF32) {
+        return resize_bicubic_f32(source, output_width, output_height);
     }
     let horizontal = filter_spans(source_width, output_width, resampling)?;
     let vertical = filter_spans(source_height, output_height, resampling)?;

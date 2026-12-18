@@ -17,7 +17,8 @@ use crate::operators::{
         GeneralRoutedShape,
         fused_graph::decodes,
         graph::{
-            GeneralRoutedGraphEntries, RoutedSum, general_pass, general_routed,
+            GeneralRoutedGraphEntries, GeneralRoutedOptions, RoutedSum, RoutedTarget,
+            general_pass, general_routed,
             split as general_split,
         },
         split::{PassPorts, RunStage, SplitBuild, SplitPorts, split as split_shape},
@@ -500,11 +501,10 @@ fn prepare_non_streamed_routed_block(
             &mut weights,
             &mut constants,
             Some(residual.tensor()),
-            RoutedSum::Branch,
+            RoutedTarget::Full(RoutedSum::Branch),
             &rows_dim,
             Argument::from(ffn_eps),
-            None,
-            None,
+            GeneralRoutedOptions::default(),
         )?;
         // Non-streamed (`Home`/`Held`) routed layers never call `graph.share`
         // on `output`, so `graph.store` writes directly into `out_port` with
@@ -634,11 +634,10 @@ fn prepare_streamed_decode_stage<'a>(
         &mut weights,
         &mut constants,
         Some(residual.tensor()),
-        RoutedSum::Branch,
+        RoutedTarget::Full(RoutedSum::Branch),
         &rows_dim,
         Argument::from(ffn_eps),
-        None,
-        None,
+        GeneralRoutedOptions::default(),
     )?;
     // Streamed routed decode calls `graph.share(&summed, &resident)` on
     // `output`, so `graph.store(&output, &out_port)` cannot alias it directly;
@@ -720,11 +719,13 @@ fn prepare_streamed_grouped_front_stage<'a>(
         &mut weights,
         &mut constants,
         Some(residual.tensor()),
-        RoutedSum::Branch,
+        RoutedTarget::Full(RoutedSum::Branch),
         &rows_dim,
         Argument::from(ffn_eps),
-        Some(split_build.split()),
-        None,
+        GeneralRoutedOptions {
+            split: Some(split_build.split()),
+            ..Default::default()
+        },
     )?;
     let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
         .map_err(|e| GraphError::from(e.to_string()))?;
@@ -870,11 +871,13 @@ fn prepare_streamed_grouped_back_stage<'a>(
         &mut weights,
         &mut constants,
         Some(&residual_tensor),
-        RoutedSum::Branch,
+        RoutedTarget::Full(RoutedSum::Branch),
         &rows_dim,
         Argument::from(ffn_eps),
-        Some(split_build.split()),
-        None,
+        GeneralRoutedOptions {
+            split: Some(split_build.split()),
+            ..Default::default()
+        },
     )?;
     GraphDraft::store(&mut graph, &output, &out_port)?;
     let plan = crate::programs::graph::seal_plan_with_mode(graph, submission)
@@ -3257,12 +3260,14 @@ mod tests {
                 experts,
                 selected,
                 intermediate: inter,
+                routed_input: None,
                 router: Router {
                     weight: router_w,
                     input: RouterInput::Operator,
                     score: ScoreFunction::Sigmoid,
                     selection: ExpertSelection::TopK {
                         bias: Some(router_b),
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                     },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(1e-20),

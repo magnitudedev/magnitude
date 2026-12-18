@@ -40,13 +40,17 @@ pub(crate) fn activation_code(function: ActivationFunction) -> i32 {
 }
 
 /// The feed-forward entries' `activation` code for a [`FeedForwardUp`]:
-/// 3 (SITU) when `GluLimit::Softcap` is active, else [`activation_code`].
+/// 3 (SITU) when `GluLimit::Softcap` is active, a packed clamped-ReLU² code
+/// (`magnitude_kernels::clamped_relu2_code`) when `FeedForwardUp::Plain` sets
+/// a cap on `ReluSquared`, else [`activation_code`].
 pub(crate) fn activation_code_for(up: &FeedForwardUp) -> i32 {
     if matches!(
         up.limit(),
         Some(magnitude_family_contracts::GluLimit::Softcap { .. })
     ) {
         3
+    } else if let Some(cap) = up.plain_limit() {
+        magnitude_kernels::clamped_relu2_code(cap.bf16_bits())
     } else {
         activation_code(up.activation())
     }
@@ -65,10 +69,11 @@ pub(super) fn weights<'a>(dense: &'a DenseFfn, push: &mut WeightPush<'_, 'a>) {
 /// its weights.
 pub(super) fn shape_key(dense: &DenseFfn) -> String {
     format!(
-        "dense {} {:?} {:?}",
+        "dense {} {:?} {:?} {:?}",
         dense.intermediate,
         dense.up.activation(),
-        dense.up.limit()
+        dense.up.limit(),
+        dense.up.plain_limit(),
     )
 }
 

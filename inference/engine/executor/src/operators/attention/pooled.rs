@@ -923,6 +923,11 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
             norm: inputs.qr_norm,
             epsilon: inputs.qr_epsilon,
         },
+        query_pre_norm: weights
+            .indexer
+            .query_pre_norm
+            .as_ref()
+            .map(|(w, b)| (w, b)),
         preprojected_query: None,
         query_norm: query_norm.as_ref(),
         head_weights,

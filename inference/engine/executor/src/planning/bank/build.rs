@@ -120,7 +120,7 @@ impl ModelLoadPlan {
                 let selection = (
                     is_fused(routed),
                     router.score,
-                    matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
+                    matches!(router.selection, ExpertSelection::TopK { bias: Some(_), .. }),
                     matches!(router.input, RouterInput::Residual(_)),
                 );
                 if *order.get_or_insert_with(|| selection.clone()) != selection {

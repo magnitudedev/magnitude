@@ -1544,16 +1544,17 @@ impl RowState<'_> {
                 .collect(),
         ))
     }
-    /// Target block `block`'s indexer histories: its raw keys' and its
-    /// block keys' reads, each with its planes in descriptor order.
-    fn indexer(&self, block: u32) -> Result<[(usize, Vec<&Tensor>); 2], SubmitError> {
+    /// Target block `block`'s indexer histories: its optional raw keys' Window
+    /// (absent at rate 1) and its block keys' reads, each with its planes in
+    /// descriptor order.
+    fn indexer(
+        &self,
+        block: u32,
+    ) -> Result<(Option<(usize, Vec<&Tensor>)>, (usize, Vec<&Tensor>)), SubmitError> {
         let store = self.0.store();
-        let (Some(window), blocks) = store
+        let (window, blocks) = store
             .produced_domains(LayerRef::IndexKeys { block, part: 0 })
-            .ok_or_else(|| invalid("a selected attention layer has no indexer history"))?
-        else {
-            return Err(invalid("a selected attention layer's indexer keeps no raw keys"));
-        };
+            .ok_or_else(|| invalid("a selected attention layer has no indexer history"))?;
         let planes = self
             .0
             .slot(0)
@@ -1570,7 +1571,7 @@ impl RowState<'_> {
                     .collect(),
             )
         };
-        Ok([of(window), of(blocks)])
+        Ok((window.map(of), of(blocks)))
     }
     /// Target block `block`'s pooled source `part`
     /// (`StateStore::produced_domains`): its Window read with its pending
@@ -3542,7 +3543,7 @@ impl NativeTargetProgram {
         let scored = match self.graphs.prepared.selection(index) {
             None => false,
             Some(selection) => {
-                let [_, (block_read, _)] = state.indexer(index as u32)?;
+                let (_, (block_read, _)) = state.indexer(index as u32)?;
                 let blocks = controls
                     .histories
                     .get(block_read)
@@ -4222,22 +4223,33 @@ impl NativeTargetProgram {
                 // their Block read, and where its class scores, its
                 // indexer's spans, complete units and unit lists there.
                 if let Some(IndexerHistoryPorts { planes, tables }) = indexer {
-                    let [(window_read, window), (block_read, blocks)] =
-                        state.indexer(index as u32)?;
-                    let [window_keys, window_coordinates] = window.as_slice() else {
-                        return Err(invalid("a selected read's pending-key planes are not two"));
-                    };
+                    let (window, (block_read, blocks)) = state.indexer(index as u32)?;
                     let [block_keys] = blocks.as_slice() else {
                         return Err(invalid("a selected read's unit-key planes are not one"));
                     };
-                    for (port, plane) in [
-                        (&planes.window_keys, window_keys),
-                        (&planes.window_coordinates, window_coordinates),
-                        (&planes.block_keys, block_keys),
-                    ] {
-                        bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
-                    }
+                    bindings.set(&self.unallocating(), &planes.block_keys, block_keys).map_err(SubmitError::from)?;
                     let read = |read| LaunchControl::Visible { read };
+                    match (&planes.window, &tables.window, window) {
+                        (Some(win_planes), Some(win_tables), Some((window_read, win_bufs))) => {
+                            let [window_keys, window_coordinates] = win_bufs.as_slice() else {
+                                return Err(invalid("a selected read's pending-key planes are not two"));
+                            };
+                            for (port, plane) in [
+                                (&win_planes.keys, window_keys),
+                                (&win_planes.coordinates, window_coordinates),
+                            ] {
+                                bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
+                            }
+                            for (port, control) in [
+                                (&win_tables.visible, read(window_read)),
+                                (&win_tables.destinations, LaunchControl::Destinations { read: window_read }),
+                            ] {
+                                bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
+                            }
+                        }
+                        (None, None, None) => {}
+                        _ => return Err(invalid("a selected read's window ports disagree with its state")),
+                    }
                     let index_tables = tables.index.iter().flat_map(|index| {
                         [
                             Some((&index.block_visible, read(block_read))),
@@ -4250,12 +4262,10 @@ impl NativeTargetProgram {
                         .into_iter()
                         .flatten()
                     });
-                    for (port, control) in [
-                        (&tables.window_visible, read(window_read)),
-                        (&tables.window_destinations, LaunchControl::Destinations { read: window_read }),
-                        (&tables.block_destinations, LaunchControl::Destinations { read: block_read }),
-                    ]
-                    .into_iter()
+                    for (port, control) in std::iter::once((
+                        &tables.block_destinations,
+                        LaunchControl::Destinations { read: block_read },
+                    ))
                     .chain(index_tables)
                     {
                         bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;

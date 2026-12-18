@@ -10,12 +10,13 @@ use magnitude_family_contracts::ModelFamily;
 use magnitude_family_registry::FAMILIES;
 
 /// The architectures a separate drafter's GGUF may declare: a DFlash-family
-/// block drafter, a Gemma 4 assistant and a Qwen4 prediction head
-/// ([`crate::host::bind_draft`] interprets each).
+/// block drafter, a Gemma 4 assistant, a Qwen4 prediction head, and a
+/// NemoChonk MTP head ([`crate::host::bind_draft`] interprets each).
 const DRAFTER_ARCHITECTURES: &[&str] = &[
     magnitude_family_dflash::ARCHITECTURE,
     magnitude_family_gemma4::ASSISTANT_ARCHITECTURE,
     magnitude_family_qwen4exp::FAMILY_ID,
+    magnitude_family_registry::NEMOCHONK_ARCHITECTURE,
 ];
 
 /// The `general.architecture` values the engine recognizes, as targets and
@@ -151,6 +152,8 @@ mod tests {
             );
         }
         assert!(architectures.targets.contains(&"llama"));
+        assert!(architectures.targets.contains(&"nemochonk"));
+        assert!(architectures.drafters.contains(&"nemochonk"));
         assert!(architectures.drafters.contains(&"dflash"));
         assert!(!architectures.targets.contains(&"dflash"));
     }

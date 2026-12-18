@@ -28,7 +28,7 @@ use magnitude_family_contracts::{
     FamilyId, FeedForwardUp, HeadNorm, HistoryRows, HistorySource, ImportTransform, InputNorm,
     InputSemantics, MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
     ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary, RouteNormalization,
-    RoutedFfn, RoutedInputBasis, Router, RouterInput, RowProducer, RowRounding, ScoreFunction,
+    RoutedFfn, RoutedInputBasis, Router, RouterBiasSpace, RouterInput, RowProducer, RowRounding, ScoreFunction,
     SharedExpert, SharedExpertGate, Sublayer, TokenDomain, ValueNorm, ValueSource,
     WeightDescriptor, checked_product,
 };
@@ -400,6 +400,7 @@ impl Geometry {
                     score: ScoreFunction::Sigmoid,
                     selection: ExpertSelection::TopK {
                         bias: Some(router_bias),
+                        bias_space: RouterBiasSpace::Score,
                     },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(binders::ROUTE_EPSILON),
@@ -407,6 +408,7 @@ impl Geometry {
                 },
                 expert_up: FeedForwardUp::Plain {
                     activation: ActivationFunction::ReluSquared,
+                    limit: None,
                     up: exp_up,
                 },
                 expert_down: exp_down,
@@ -418,12 +420,14 @@ impl Geometry {
                     intermediate: e.shared_intermediate,
                     up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
+                        limit: None,
                         up: shexp_up,
                     },
                     down: shexp_down,
                     gate: SharedExpertGate::None,
                     output_norm: Some(shexp_out_norm),
                 }),
+                routed_input: None,
             }))
         } else {
             let intermediate = self.dense_ffn.ok_or_else(|| {
@@ -437,6 +441,7 @@ impl Geometry {
                 intermediate,
                 up: FeedForwardUp::Plain {
                     activation: ActivationFunction::ReluSquared,
+                    limit: None,
                     up: tensors.bind(&format!("{p}ffn_up.weight"), &[intermediate, hidden])?,
                 },
                 down: tensors.bind(&format!("{p}ffn_down.weight"), &[hidden, intermediate])?,

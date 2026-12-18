@@ -205,6 +205,16 @@ impl Profile {
                 true,
                 true,
             ),
+            // Tekken v15 pieces: same as Tekken, except digit runs split into
+            // right-aligned groups of up to three digits (`"1234567"` -> `"1"`, `"234"`, `"567"`).
+            ("gpt2", Some("tekken-num3")) => byte_level(
+                &[(
+                    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                    Isolated,
+                )],
+                true,
+                true,
+            ),
             // SentencePiece-style BPE: spaces become U+2581 and merges run over
             // the whole normalized text. llama.cpp inserts the BOS even when
             // the container declares none.
@@ -738,5 +748,66 @@ mod normalization_tests {
         assert_eq!(config.implicit_bos, None);
         assert!(config.stop_tokens.contains(&TokenId(1))); // <eos>
         assert!(config.stop_tokens.contains(&TokenId(3))); // <ctrl100>
+    }
+
+    #[test]
+    fn tekken_num3_splits_digits_into_right_aligned_groups_of_three() {
+        use crate::{ByteBpeTokenizer, SpecialTokens};
+
+        let text = |value: &str| GgufValue::Scalar(Scalar::String(value.into()));
+        let strings = |values: &[&str]| {
+            GgufValue::Array(Array::from(values.iter().copied().collect::<Strings>()))
+        };
+        let mut alphabet: Vec<char> =
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+                .into_iter()
+                .collect();
+        alphabet.sort_unstable();
+        let mut pieces: Vec<String> = vec!["<s>".into(), "</s>".into()];
+        let mut types: Vec<u64> = vec![3, 3];
+        for ch in alphabet {
+            pieces.push(ch.to_string());
+            types.push(1);
+        }
+        for extra in [
+            "12", "23", "34", "45", "56", "67", "123", "234", "345", "456", "567", "foo", "bar",
+        ] {
+            pieces.push(extra.into());
+            types.push(1);
+        }
+        let piece_refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let payload = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("gpt2") },
+                Metadata { name: "tokenizer.ggml.pre".into(), value: text("tekken-num3") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&piece_refs) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(types)) },
+                Metadata { name: "tokenizer.ggml.merges".into(), value: strings(&[]) },
+                Metadata { name: "tokenizer.ggml.bos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(0)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(1)) },
+                Metadata { name: "tokenizer.ggml.add_bos_token".into(), value: GgufValue::Scalar(Scalar::Bool(false)) },
+            ],
+        };
+        let config = gguf_byte_bpe(&payload, "tekken-num3-test".into()).unwrap();
+        assert!(config.ignore_merges);
+        assert_eq!(config.normalization, Normalization::None);
+
+        let tokenizer = ByteBpeTokenizer::new(config).unwrap();
+        let encode_pieces = |input: &str| -> Vec<&str> {
+            tokenizer
+                .encode(input, SpecialTokens::Recognize)
+                .unwrap()
+                .into_iter()
+                .map(|id| pieces[id.0 as usize].as_str())
+                .collect()
+        };
+        assert_eq!(encode_pieces("1234567"), vec!["1", "234", "567"]);
+        assert_eq!(encode_pieces("1234"), vec!["1", "234"]);
+        assert_eq!(encode_pieces("12345"), vec!["12", "345"]);
+        assert_eq!(encode_pieces("123456"), vec!["123", "456"]);
+        assert_eq!(encode_pieces("123"), vec!["123"]);
+        assert_eq!(encode_pieces("12"), vec!["12"]);
+        assert_eq!(encode_pieces("1"), vec!["1"]);
+        assert_eq!(encode_pieces("foo12345bar"), vec!["foo", "12", "345", "bar"]);
     }
 }

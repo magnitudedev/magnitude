@@ -1,0 +1,36 @@
+// stream_read_static (contract and portable body in streams.seismic): one
+// workgroup per row, each invocation summing its columns' streams in stream
+// order by the static `read` weights (`streams_collapse`), and when `W == 1`
+// copying the static `write` and `mix` (source stream major) into the row's
+// `[S + S * S]` join buffer.
+#include <seismic/element.glsl>
+#include "lib/core/streams.glsl"
+
+void stream_read_static() {
+    const uint64_t row = gl_WorkGroupID.x;
+    const uint s = uint(SEISMIC_DIM_S);
+    const uint64_t hidden = SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN) + row * SEISMIC_HIDDEN_STRIDE_0 * 4ul;
+    const Out input_out = out_offset(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0);
+    streams_collapse(hidden, SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2,
+        SEISMIC_PTR(SEISMIC_BUFFER_READ), SEISMIC_READ_STRIDE_0, input_out, SEISMIC_RESULT_0_STRIDE_1, s,
+        uint(SEISMIC_DIM_H), gl_LocalInvocationIndex, gl_WorkGroupSize.x);
+    if (SEISMIC_DIM_W == 1) {
+        const uint join_len = s + s * s;
+        const Out join_out = out_offset(SEISMIC_RESULT_1_OUT, row * SEISMIC_RESULT_1_STRIDE_0);
+        const uint64_t write_ptr = SEISMIC_PTR(SEISMIC_BUFFER_WRITE);
+        const uint64_t mix_ptr = SEISMIC_PTR(SEISMIC_BUFFER_MIX);
+        for (uint idx = gl_LocalInvocationIndex; idx < join_len; idx += gl_WorkGroupSize.x) {
+            float val;
+            if (idx < s) {
+                val = element_f32_at(write_ptr + uint64_t(idx) * SEISMIC_WRITE_STRIDE_0 * 4ul);
+            } else {
+                const uint off = idx - s;
+                const uint source = off / s;
+                const uint target = off - source * s;
+                val = element_f32_at(mix_ptr
+                    + (uint64_t(source) * SEISMIC_MIX_STRIDE_0 + uint64_t(target) * SEISMIC_MIX_STRIDE_1) * 4ul);
+            }
+            out_put(join_out, uint64_t(idx) * SEISMIC_RESULT_1_STRIDE_1, val);
+        }
+    }
+}

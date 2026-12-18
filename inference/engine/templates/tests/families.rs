@@ -1550,3 +1550,195 @@ fn tools_and_json_schema_handle_thinking_modes_and_interrupted_thoughts() {
     assert!(!req_prompt.contains("[HAS_RESPONSE_FORMAT]"), "{req_prompt}");
     assert!(req_prompt.contains("[HAS_TOOLS]"), "{req_prompt}");
 }
+
+#[test]
+fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
+    const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
+    let template = Template::new(MISTRAL_V15, &special("<s>", "</s>")).unwrap();
+
+    // 1. Default reasoning_effort is "high"; low/high/max render cleanly; invalid effort errors.
+    let req_default = Request::new(
+        vec![
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "user", "content": "Hi"}),
+        ],
+        1_700_000_000,
+    );
+    let prep_default = template.prepare(&req_default).unwrap();
+    let desc = prep_default.description();
+    assert!(
+        desc.prompt.contains(r#"[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]"#)
+            || desc.prompt.contains(r#"[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS]"#),
+        "expected default high effort in MODEL_SETTINGS, got: {}",
+        desc.prompt
+    );
+    assert!(desc.preserved_tokens.contains(&"[MODEL_SETTINGS]".to_string()));
+    assert!(desc.preserved_tokens.contains(&"[/MODEL_SETTINGS]".to_string()));
+    assert!(desc.supports_thinking);
+    assert_eq!(desc.thinking_start, "[THINK]");
+
+    for effort in ["low", "high", "max"] {
+        let mut req = req_default.clone();
+        req.template_arguments
+            .insert("reasoning_effort".into(), json!(effort));
+        let prompt = template.prepare(&req).unwrap().description().prompt.clone();
+        assert!(
+            prompt.contains(&format!("\"reasoning_effort\":\"{effort}\""))
+                || prompt.contains(&format!("\"reasoning_effort\": \"{effort}\"")),
+            "expected {effort} in {prompt}"
+        );
+    }
+    let mut bad_req = req_default.clone();
+    bad_req
+        .template_arguments
+        .insert("reasoning_effort".into(), json!("medium"));
+    assert!(template.prepare(&bad_req).is_err());
+
+    // 2. Standalone json_schema: injected into [MODEL_SETTINGS], parses raw JSON after [THINK].
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+    let mut json_req = req_default.clone();
+    json_req.json_schema = Some(schema.clone());
+    let json_prep = template.prepare(&json_req).unwrap();
+    assert!(
+        json_prep.description().prompt.contains("json_schema"),
+        "expected json_schema inside [MODEL_SETTINGS]: {}",
+        json_prep.description().prompt
+    );
+    let parsed_json = parse(
+        &json_prep,
+        "[THINK]Reasoning here.[/THINK]{\"answer\":\"42\"}",
+    )
+    .unwrap();
+    assert_eq!(parsed_json.reasoning, "Reasoning here.");
+    assert_eq!(parsed_json.content.trim(), r#"{"answer":"42"}"#);
+    assert!(parsed_json.calls.is_empty());
+
+    // 3. Tool calls + thinking + AUTO json_schema composition (and REQUIRED omits json_schema from MODEL_SETTINGS).
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }
+    })];
+    let mut tool_req = req_default.clone();
+    tool_req.tools = tools.clone();
+    tool_req.json_schema = Some(schema.clone());
+    let tool_prep = template.prepare(&tool_req).unwrap();
+    assert!(tool_prep.description().prompt.contains("[AVAILABLE_TOOLS]"));
+    assert!(tool_prep.description().prompt.contains("json_schema"));
+    let parsed_call = parse(
+        &tool_prep,
+        "[THINK]Need weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+    )
+    .unwrap();
+    assert_eq!(parsed_call.reasoning, "Need weather.");
+    assert_eq!(parsed_call.calls.len(), 1);
+    assert_eq!(parsed_call.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_call.calls[0].1).unwrap(),
+        json!({"city": "Paris"})
+    );
+
+    let mut req_required = tool_req.clone();
+    req_required.tool_choice = magnitude_templates::ToolChoice::Required;
+    let req_prep = template.prepare(&req_required).unwrap();
+    assert!(!req_prep.description().prompt.contains("json_schema"));
+
+    // 4. Image media_marker rewriting ([IMG] and [IMG][IMG_END]).
+    for marker in ["[IMG]", "[IMG][IMG_END]"] {
+        let img_req = Request::new(
+            vec![json!({
+                "role": "user",
+                "content": [
+                    {"type": "media_marker", "text": marker},
+                    {"type": "text", "text": "Describe this."}
+                ]
+            })],
+            1_700_000_000,
+        );
+        let img_prompt = template.prepare(&img_req).unwrap().description().prompt.clone();
+        assert!(
+            img_prompt.contains(&format!("[INST]{marker}Describe this.[/INST]")),
+            "expected {marker} in prompt: {img_prompt}"
+        );
+    }
+
+    // 5. Literal `[IMG]` inside `json_schema` (both object keys and descriptions
+    //    in `[MODEL_SETTINGS]`) and user text must NOT steal an image marker.
+    let sentinel = "<|mag_media_0|>";
+    let mut collision_req = Request::new(
+        vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Literal [IMG] in text before image: "},
+                {"type": "media_marker", "text": sentinel},
+                {"type": "text", "text": " done."}
+            ]
+        })],
+        1_700_000_000,
+    );
+    collision_req.json_schema = Some(json!({
+        "type": "object",
+        "properties": {
+            "caption_[IMG]": {
+                "type": "string",
+                "description": "Must preserve literal [IMG] in MODEL_SETTINGS"
+            }
+        },
+        "required": ["caption_[IMG]"]
+    }));
+    let collision_prompt = template
+        .prepare(&collision_req)
+        .unwrap()
+        .description()
+        .prompt
+        .clone();
+    assert_eq!(
+        collision_prompt.matches(sentinel).count(),
+        1,
+        "sentinel must appear exactly once: {collision_prompt}"
+    );
+    assert!(
+        collision_prompt.contains("caption_[IMG]")
+            && collision_prompt.contains("Must preserve literal [IMG] in MODEL_SETTINGS"),
+        "literal [IMG] in json_schema key/description must survive intact: {collision_prompt}"
+    );
+    assert!(
+        collision_prompt.contains(&format!(
+            "[INST]Literal [IMG] in text before image: {sentinel} done.[/INST]"
+        )),
+        "sentinel must bind strictly to the image slot, not earlier literal [IMG]: {collision_prompt}"
+    );
+
+    // 5. Explicit `enable_thinking: false` closes an empty `[THINK][/THINK]` block in the
+    //    generation prefix and disables reasoning extraction (matching Patch 0039/0040).
+    let mut no_think_req = Request::new(
+        vec![json!({"role": "user", "content": "Say hello."})],
+        1_700_000_000,
+    );
+    no_think_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let no_think_chat = template.prepare(&no_think_req).unwrap();
+    let no_think_desc = no_think_chat.description();
+    assert!(
+        no_think_desc.prompt.ends_with("[/INST][THINK][/THINK]"),
+        "expected closed empty reasoning prefix when enable_thinking=false: {}",
+        no_think_desc.prompt
+    );
+    assert_eq!(no_think_desc.generation_prefix, "[THINK][/THINK]");
+    let parsed = parse(&no_think_chat, "Hello!").unwrap();
+    assert_eq!(parsed.reasoning, "");
+    assert_eq!(parsed.content, "Hello!");
+}

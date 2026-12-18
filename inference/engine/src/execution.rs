@@ -7376,6 +7376,7 @@ mod tests {
                         scale: 1.0,
                         query: magnitude_family_contracts::IndexerQuery {
                             input: magnitude_family_contracts::IndexerInput::Hidden,
+                            pre_norm: None,
                             projection: WeightDescriptor::stored("blk.0.idx_q", vec![32, h]),
                             norm: magnitude_family_contracts::HeadNorm::None,
                             rounding: magnitude_family_contracts::RowRounding::None,

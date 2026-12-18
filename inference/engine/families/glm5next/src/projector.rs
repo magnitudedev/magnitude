@@ -26,6 +26,7 @@ use magnitude_family_contracts::{
     checked_product, ActivationDType, CellReduction, FamilyError, ImportTransform, MergerStage,
     RmsNorm, VisionActivation, VisionAttention, VisionAttentionScale,
     VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeedForward, VisionLinear,
+    VisionRotary,
     VisionMerger, VisionNorm, VisionOperator, VisionPreprocessing, VisionResampling,
     VisionResize, VisionStem, VisionUp, WeightDescriptor,
 };
@@ -142,7 +143,7 @@ pub fn describe_projector(
                     epsilon,
                 }),
                 value_norm: None,
-                rotary_base: Some(ROTARY_BASE),
+                rotary: Some(VisionRotary::standard(ROTARY_BASE)),
                 scale: VisionAttentionScale::InverseSqrtWidth,
                 span: VisionAttentionSpan::Full,
                 output: biased(

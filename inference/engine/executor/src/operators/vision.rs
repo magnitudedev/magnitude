@@ -983,7 +983,10 @@ impl Builder<'_> {
                         key_norm,
                         value_norm: attention.value_norm.is_some(),
                         span: attention.span,
-                        log_base: attention.rotary_base.map_or(0.0, f64::ln) as f32,
+                        log_base: attention.rotary.map_or(0.0, |rotary| {
+                            let lb = rotary.base.ln() as f32;
+                            if rotary.interleaved_axes { -lb } else { lb }
+                        }),
                         // Unread without head norms.
                         epsilon: epsilon.unwrap_or(0.0) as f32,
                         unit_scale: attention.scale == VisionAttentionScale::Unit,

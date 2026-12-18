@@ -639,7 +639,7 @@ impl BlockAttnResPlan {
                             }],
                             vec![("K", hidden), ("N", routed.experts)],
                         )];
-                        if matches!(routed.router.selection, ExpertSelection::TopK { bias: Some(_) })
+                        if matches!(routed.router.selection, ExpertSelection::TopK { bias: Some(_), .. })
                         {
                             router_ops.push(BarStageOp::new(
                                 "routed_select",
@@ -1323,11 +1323,15 @@ pub(crate) mod tests {
                 experts,
                 selected,
                 intermediate: inter,
+                routed_input: None,
                 router: Router {
                     weight: w(&format!("{p}.router"), &[experts, hidden]),
                     input: RouterInput::Operator,
                     score: ScoreFunction::Sigmoid,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(1e-6),
                     scale: 1.0,

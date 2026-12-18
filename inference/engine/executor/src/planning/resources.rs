@@ -1004,7 +1004,9 @@ pub(crate) struct DomainRows {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct HeadHistoryGeometry {
     pub tokens: DomainRows,
-    pub indexer: Option<[DomainRows; 2]>,
+    /// Optional indexer domains: optional pending-key Window (`None` at rate 1)
+    /// and unit-key Block.
+    pub indexer: Option<(Option<DomainRows>, DomainRows)>,
     pub span_limit: usize,
 }
 
@@ -1114,26 +1116,30 @@ impl StateStorePlan {
             .map_err(|error| error.to_string())
     }
 
-    /// The raw keys' (Window) and block keys' (Block) domains of target
-    /// block `block`'s indexer over its token rows
+    /// The optional raw keys' (Window, absent at rate 1) and block keys'
+    /// (Block) domains of target block `block`'s indexer over its token rows
     /// (`LayerRef::IndexKeys { block, part: 0 }`). `None` for a block
     /// without one.
-    pub fn indexer_history(&self, block: u32) -> Option<(&HistoryStorePlan, &HistoryStorePlan)> {
+    pub fn indexer_history(
+        &self,
+        block: u32,
+    ) -> Option<(Option<&HistoryStorePlan>, &HistoryStorePlan)> {
         let layer = LayerRef::IndexKeys { block, part: 0 };
         let find = |blocks: bool| self.produced_domain(layer, blocks).map(|(_, store)| store);
-        Some((find(false)?, find(true)?))
+        Some((find(false), find(true)?))
     }
 
     /// The `(window_domain, block_domain)` IDs of target block `block`'s
     /// source-0 indexer (`LayerRef::IndexKeys { block, part: 0 }`).
+    /// `window_domain` is `None` at rate 1 (`Pool::Identity`).
     pub fn indexer_domain_ids(
         &self,
         block: u32,
-    ) -> Option<(HistoryDomainId, HistoryDomainId)> {
+    ) -> Option<(Option<HistoryDomainId>, HistoryDomainId)> {
         let layer = LayerRef::IndexKeys { block, part: 0 };
-        let window = self.produced_domain(layer, false)?.0;
-        let blocks = self.produced_domain(layer, true)?.0;
-        Some((HistoryDomainId(window), HistoryDomainId(blocks)))
+        let window = self.produced_domain(layer, false).map(|(id, _)| HistoryDomainId(id));
+        let blocks = HistoryDomainId(self.produced_domain(layer, true)?.0);
+        Some((window, blocks))
     }
 
     /// The domains of target block `block`'s pooled source `part`
@@ -1230,12 +1236,18 @@ impl StateStorePlan {
             self.produced_domain(LayerRef::HeadIndexKeys { block: 0, part: 0 }, true),
         ) {
             (Some((window, pending)), Some((blocks, units))) => {
-                Some([rows(window, pending)?, rows(blocks, units)?])
+                Some((Some(rows(window, pending)?), rows(blocks, units)?))
             }
+            (None, Some((blocks, units))) => Some((None, rows(blocks, units)?)),
             (None, None) => None,
-            _ => return Err("a head's indexer keeps one of its two domains".into()),
+            (Some(_), None) => return Err("a head's indexer keeps a Window domain without a Block domain".into()),
         };
-        let kept = 1 + 2 * usize::from(indexer.is_some());
+        let kept = 1
+            + match indexer {
+                Some((Some(_), _)) => 2,
+                Some((None, _)) => 1,
+                None => 0,
+            };
         if self.domains.len() != kept {
             return Err(format!(
                 "a head's store has {} history domains where its block's attention keeps {kept}",

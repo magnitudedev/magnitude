@@ -6654,6 +6654,8 @@ mod estimated_times_tests {
                 key_heads: 8,
                 value_heads: 16,
                 width,
+                value_width: width,
+                householder_steps: 1,
                 convolution_width: 4,
                 decay_width: 1,
                 scopes: Vec::new(),

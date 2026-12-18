@@ -82,6 +82,10 @@ pub enum HyperConnectionMixing {
         norm_epsilon: f64,
         input: SinkhornInput,
     },
+    /// Each site applies static pre-activated per-stream read/write/mix
+    /// weights ([`StaticSite`]) identically to every row (Mistral 5 wide
+    /// residual).
+    Static,
 }
 
 /// Whose `pre` a Sinkhorn site mixes its sublayer's input with.
@@ -204,6 +208,12 @@ pub enum ExitSite {
     /// No site: the streams' unweighted mean `Σ_s X[s] / S`, under any
     /// mixing.
     Mean,
+    /// Static per-stream read weights `Σ_s read[s] · X[s]` under
+    /// [`HyperConnectionMixing::Static`].
+    Static {
+        /// `[S]` F32.
+        read: WeightDescriptor,
+    },
 }
 
 /// One hyper-connection mix site's weights, of the decoder's
@@ -212,6 +222,24 @@ pub enum ExitSite {
 pub enum HyperConnectionWeights {
     LowRankGated(LowRankGatedSite),
     Sinkhorn(SinkhornSite),
+    Static(StaticSite),
+}
+
+/// One static hyper-connection site over `S` streams of `H` (Mistral 5 wide
+/// residual): pre-activated F32 coefficients applied identically to every row:
+///
+/// ```text
+/// input = Σ_s read[s] · X[s]
+/// X'[d] = Σ_s mix[s, d] · X[s] + write[d] · y
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StaticSite {
+    /// `[S]` F32.
+    pub read: WeightDescriptor,
+    /// `[S]` F32.
+    pub write: WeightDescriptor,
+    /// `[S, S]` F32, source-stream major (diagonal for per-stream retention).
+    pub mix: WeightDescriptor,
 }
 
 /// One low-rank gated hyper-connection site over `S` streams of `H`, in F32:
@@ -1072,6 +1100,10 @@ pub enum Candidates {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IndexerQuery {
     pub input: IndexerInput,
+    /// Optional centered LayerNorm (weight + bias) applied to the indexer
+    /// query input before `projection` (`[input_width]`, Mistral 5).
+    #[serde(default)]
+    pub pre_norm: Option<crate::CenteredNorm>,
     /// `[heads·width, input width]`.
     pub projection: WeightDescriptor,
     /// Per head, over `width`.
@@ -1228,45 +1260,91 @@ pub enum RecurrentHeadMapping {
     Tiled,
 }
 
-/// The gated delta rule over `value_heads` heads of `width`-square state
-/// (Gated DeltaNet; Kimi Delta Attention). Per row: `q | k | v` channels are
-/// projected, convolved (depthwise, causal, `convolution_width` taps, then
-/// SiLU), `q` and `k` L2-normalized per head (`x / sqrt(Σx² + key_norm_epsilon)`,
-/// `q` then scaled by `width^-1/2`); with `β = sigmoid(beta·x)` per head and
-/// the decay `d` (one log-decay per head or per key channel, [`RecurrentDecay`]),
-/// each head's state (rows by value, columns by key) advances
-/// `S ← S·diag(d)`, `S ← S + β (v − S k) kᵀ` and outputs `S q`.
+fn default_one() -> u64 {
+    1
+}
+
+/// Order of output gating and RMS normalization in [`GatedDelta`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateNormOrder {
+    /// `RMS(o) · norm ⊙ gate(z)` (Gated DeltaNet, Kimi Delta Attention).
+    #[default]
+    NormBeforeGate,
+    /// `RMS(o ⊙ gate(z)) · norm` (Mamba-2 / Mistral 5 Gated DeltaProduct).
+    GateBeforeNorm,
+}
+
+/// The gated delta rule over `value_heads` heads of `[value_width, width]`
+/// state (Gated DeltaNet, Kimi Delta Attention, and Gated DeltaProduct).
+/// Per row: `q | k | v` channels are projected, convolved (depthwise, causal,
+/// `convolution_width` taps, then SiLU), `q` and each `k_p` L2-normalized per
+/// head (`x / sqrt(Σx² + key_norm_epsilon)`, `q` then scaled by `width^-1/2`);
+/// with `β_p = sigmoid(beta_p·x)` per head and update `p ∈ 0..householder_steps`
+/// and the decay `d` (one log-decay per head or per key channel,
+/// [`RecurrentDecay`]), each head's state (rows by value, columns by key)
+/// decays once `S ← S·diag(d)`, runs `p = 0..householder_steps` sequential
+/// rank-1 updates `S ← S + β_p (v_p − S k_p) k_pᵀ`, and outputs `S q`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GatedDelta {
     pub convolution_width: u64,
     pub key_heads: u64,
     pub value_heads: u64,
+    /// Key head width (`DK`).
     pub width: u64,
+    /// Value head width (`DV`); `None` means square state (`DV = width`).
+    #[serde(default)]
+    pub value_width: Option<u64>,
+    /// Number of sequential Householder delta-rule updates per token (`P`).
+    #[serde(default = "default_one")]
+    pub householder_steps: u64,
     pub head_mapping: RecurrentHeadMapping,
-    /// `[channels, hidden]`: q heads, k heads, then v heads.
+    /// `[channels, hidden]`: `q [NK, DK]`, then `k [P, NK, DK]`, then `v [P, NV, DV]`.
     pub query_key_value: WeightDescriptor,
     /// `[channels, convolution_width]`.
     pub convolution: WeightDescriptor,
-    /// `[value_heads, hidden]`.
+    /// `[P · value_heads, hidden]` (`P`-outer over `value_heads`).
     pub beta: WeightDescriptor,
     pub decay: RecurrentDecay,
     /// The epsilon of the q and k L2 norms.
     pub key_norm_epsilon: f64,
-    /// Gated normalization of each head's output, `[W]`:
-    /// `RMS(o)·norm ⊙ output_gate.function(output_gate.projection·x)`.
+    /// Gated normalization of each head's output: `[DV]` shared across heads
+    /// under `NormBeforeGate`, or `[value_heads · DV]` per-head under
+    /// `GateBeforeNorm`.
     pub norm: RmsNorm,
+    #[serde(default)]
+    pub gate_norm_order: GateNormOrder,
     pub output_gate: RecurrentGate,
-    /// `[hidden, value_heads·W]`.
+    /// `[hidden, value_heads · DV]`.
     pub output: WeightDescriptor,
 }
 
 impl GatedDelta {
-    /// Convolved channels: query and key heads, then value heads.
+    /// Value head width (`DV`), defaulting to `width` for square states.
+    pub fn value_width(&self) -> u64 {
+        self.value_width.unwrap_or(self.width)
+    }
+
+    /// Whether this layer uses the multi-step / rectangular / gate-before-norm
+    /// Gated DeltaProduct form (`delta_product_*` kernels).
+    pub fn is_delta_product(&self) -> bool {
+        self.householder_steps > 1
+            || self.value_width.is_some_and(|dv| dv != self.width)
+            || self.gate_norm_order == GateNormOrder::GateBeforeNorm
+    }
+
+    /// Convolved channels: `q [NK, DK]`, `k [P, NK, DK]`, `v [P, NV, DV]`.
     pub fn channels(&self) -> Result<u64, DefinitionError> {
-        self.key_heads
-            .checked_mul(2)
-            .and_then(|count| count.checked_add(self.value_heads))
-            .and_then(|count| count.checked_mul(self.width))
+        let p = self.householder_steps;
+        let qk = p
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(self.key_heads))
+            .and_then(|count| count.checked_mul(self.width));
+        let v = p
+            .checked_mul(self.value_heads)
+            .and_then(|count| count.checked_mul(self.value_width()));
+        qk.zip(v)
+            .and_then(|(qk, v)| qk.checked_add(v))
             .ok_or_else(|| DefinitionError::new("gated delta dimensions overflow"))
     }
 
@@ -1289,13 +1367,17 @@ pub struct LowRank {
 /// A gated delta rule's decay, as its natural log `log d ≤ 0`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RecurrentDecay {
-    /// One per head (Gated DeltaNet): `log d_h = decay[h]·softplus(alpha·x +
-    /// time_bias[h])`, `alpha` `[value_heads, hidden]`, `time_bias` and
-    /// `decay` (`−exp(A_log)`) `[value_heads]`.
+    /// One per head (Gated DeltaNet / Gated DeltaProduct):
+    /// `log d_h = max(decay[h]·softplus(alpha·x + time_bias[h]), decay_min)`,
+    /// `alpha` `[value_heads, hidden]`, `time_bias` and `decay` (`−exp(A_log)`)
+    /// `[value_heads]`.
     PerHead {
         alpha: WeightDescriptor,
         time_bias: WeightDescriptor,
         decay: WeightDescriptor,
+        /// Optional lower clamp on log-decay (`None` = unclamped; Flash = `-20.0`).
+        #[serde(default)]
+        decay_min: Option<f64>,
     },
     /// One per key channel of each head (Kimi Delta Attention):
     /// `log d_{h,c} = gate(−decay[h]·(projection·x + bias)_{h,c})`,
@@ -1431,6 +1513,11 @@ impl GluCap {
     pub fn bits_f32(self) -> u64 {
         u64::from((self.0 as f32).to_bits())
     }
+
+    /// Top 16 bits of the F32 representation (BF16 bit pattern).
+    pub fn bf16_bits(self) -> u16 {
+        ((self.0 as f32).to_bits() >> 16) as u16
+    }
 }
 
 impl TryFrom<f64> for GluCap {
@@ -1522,9 +1609,12 @@ pub enum FeedForwardUp {
         gate: WeightDescriptor,
         up: WeightDescriptor,
     },
-    /// `act(up·x)`.
+    /// `act(up·x)`, optionally pre-clamped by `cap · tanh(x / cap)` when
+    /// `limit` is present (Mistral 5 clamped ReLU² with `cap = 16`).
     Plain {
         activation: ActivationFunction,
+        #[serde(default)]
+        limit: Option<GluCap>,
         up: WeightDescriptor,
     },
 }
@@ -1557,6 +1647,15 @@ impl FeedForwardUp {
             Self::Plain { .. } => None,
         }
     }
+
+    /// The plain expansion's tanh softcap (`Plain`'s `limit`); a gated one has
+    /// none.
+    pub fn plain_limit(&self) -> Option<GluCap> {
+        match self {
+            Self::Plain { limit, .. } => *limit,
+            Self::Gated { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1576,11 +1675,28 @@ pub enum ScoreFunction {
     SqrtSoftplus,
 }
 
+/// Space in which a selection-only router bias is added before top-k ranking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterBiasSpace {
+    /// Rank on `score(logit) + bias` (DeepSeek, NemoChonk Nano).
+    #[default]
+    Score,
+    /// Rank on `logit + bias`, while combine weights remain `score(logit)`
+    /// (NemoChonk Flash).
+    Logit,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExpertSelection {
-    /// The `selected` highest scores, ranked on `score + bias` when a
-    /// selection-only bias (`[experts]`) is present.
-    TopK { bias: Option<WeightDescriptor> },
+    /// The `selected` highest scores, ranked on `score + bias` (or
+    /// `logit + bias` when `bias_space == Logit`) when a selection-only bias
+    /// (`[experts]`) is present.
+    TopK {
+        bias: Option<WeightDescriptor>,
+        #[serde(default)]
+        bias_space: RouterBiasSpace,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1628,8 +1744,25 @@ pub struct LatentExperts {
     pub width: u64,
     /// `[width, hidden]`.
     pub down: WeightDescriptor,
+    /// Optional RMSNorm applied to the weighted expert sum in latent space
+    /// before `up` (`[width]`, Mistral 5).
+    #[serde(default)]
+    pub norm: Option<RmsNorm>,
     /// `[hidden, width]`.
     pub up: WeightDescriptor,
+}
+
+/// Alternate pre-mixer input path for a routed feed-forward's router and
+/// routed experts (Mistral 5 shortcut MoE): reads the block's residual state
+/// before the preceding mixer sublayer runs. Under static hyper-connections,
+/// `stream_read` (`[S]` F32) collapses the pre-mixer streams before `norm`;
+/// under a single residual (e.g. Nano MTP), `stream_read` is `None`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShortcutInput {
+    /// `[S]` F32 under hyper-connections; `None` under a single residual.
+    pub stream_read: Option<WeightDescriptor>,
+    /// `[hidden]`.
+    pub norm: RmsNorm,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1685,6 +1818,11 @@ pub struct RoutedFfn {
     pub input_basis: Option<RoutedInputBasis>,
     pub latent: Option<LatentExperts>,
     pub shared: Option<SharedExpert>,
+    /// Optional pre-mixer shortcut input path for the router and routed
+    /// experts (Mistral 5 shortcut MoE; the shared expert still reads the
+    /// sublayer's own post-mixer input).
+    #[serde(default)]
+    pub routed_input: Option<ShortcutInput>,
 }
 
 impl RoutedFfn {
@@ -1962,6 +2100,7 @@ impl Decoder {
                             || positive_epsilon(epsilon).is_err()
                             || positive_epsilon(norm_epsilon).is_err()
                     }
+                    HyperConnectionMixing::Static => false,
                 };
                 if form.streams < 2 || invalid {
                     return Err(DefinitionError::new("invalid hyper-connection geometry"));
@@ -2489,7 +2628,8 @@ fn validate_residual_use(
             site: HyperConnectionWeights::LowRankGated(LowRankGatedSite {
                 inject: Some(_),
                 ..
-            }) | HyperConnectionWeights::Sinkhorn(_),
+            }) | HyperConnectionWeights::Sinkhorn(_)
+                | HyperConnectionWeights::Static(_),
             ..
         })
     );
@@ -2702,6 +2842,14 @@ fn validate_hyper_connection(
             expect_shape(&site.base, &[mixes], role)?;
             expect_shape(&site.scale, &[3], role)
         }
+        HyperConnectionWeights::Static(site) => {
+            if !matches!(form.mixing, HyperConnectionMixing::Static) {
+                return Err(disagreement(role));
+            }
+            expect_shape(&site.read, &[streams], role)?;
+            expect_shape(&site.write, &[streams], role)?;
+            expect_shape(&site.mix, &[streams, streams], role)
+        }
     }
 }
 
@@ -2776,7 +2924,7 @@ fn validate_operator(op: &Operator, context: &Context) -> Result<(), DefinitionE
                 "dense feed-forward down projection",
             )
         }
-        Operator::RoutedFfn(routed) => validate_routed(routed, hidden),
+        Operator::RoutedFfn(routed) => validate_routed(routed, context),
         Operator::PerLayerInput(input) => {
             let per_layer = context.per_layer.ok_or_else(|| {
                 DefinitionError::new("per-layer input sublayer without a per-layer entry table")
@@ -3195,6 +3343,11 @@ fn validate_indexer(
             ));
         }
     };
+    if let Some(pre_norm) = &indexer.query.pre_norm {
+        expect_shape(&pre_norm.weight, &[input], "indexer query pre-norm weight")?;
+        expect_shape(&pre_norm.bias, &[input], "indexer query pre-norm bias")?;
+        positive_epsilon(pre_norm.epsilon)?;
+    }
     expect_shape(
         &indexer.query.projection,
         &[checked_product(&[indexer.heads, indexer.width])?, input],
@@ -3314,18 +3467,23 @@ fn validate_ngram(input: &NGramInput, context: &Context) -> Result<(), Definitio
 }
 
 fn validate_gated_delta(delta: &GatedDelta, hidden: u64) -> Result<(), DefinitionError> {
+    let dv = delta.value_width();
+    let p = delta.householder_steps;
     if delta.convolution_width < 2
         || delta.key_heads == 0
         || delta.value_heads == 0
         || delta.width == 0
+        || dv == 0
+        || p == 0
         || !delta.value_heads.is_multiple_of(delta.key_heads)
     {
         return Err(DefinitionError::new("invalid gated delta geometry"));
     }
     positive_epsilon(delta.key_norm_epsilon)?;
     let channels = delta.channels()?;
-    let inner = checked_product(&[delta.value_heads, delta.width])?;
+    let inner = checked_product(&[delta.value_heads, dv])?;
     let heads = delta.value_heads;
+    let beta_rows = checked_product(&[p, heads])?;
     expect_shape(
         &delta.query_key_value,
         &[channels, hidden],
@@ -3336,13 +3494,19 @@ fn validate_gated_delta(delta: &GatedDelta, hidden: u64) -> Result<(), Definitio
         &[channels, delta.convolution_width],
         "gated delta convolution",
     )?;
-    expect_shape(&delta.beta, &[heads, hidden], "gated delta beta")?;
+    expect_shape(&delta.beta, &[beta_rows, hidden], "gated delta beta")?;
     match &delta.decay {
         RecurrentDecay::PerHead {
             alpha,
             time_bias,
             decay,
+            decay_min,
         } => {
+            if decay_min.is_some_and(|min| !min.is_finite() || min > 0.0) {
+                return Err(DefinitionError::new(
+                    "gated delta decay min must be finite and non-positive",
+                ));
+            }
             expect_shape(alpha, &[heads, hidden], "gated delta alpha")?;
             expect_shape(time_bias, &[heads], "gated delta time bias")?;
             expect_shape(decay, &[heads], "gated delta decay")?;
@@ -3353,6 +3517,11 @@ fn validate_gated_delta(delta: &GatedDelta, hidden: u64) -> Result<(), Definitio
             decay,
             gate: DecayGate::BoundedSigmoid { lower },
         } => {
+            if delta.is_delta_product() {
+                return Err(DefinitionError::new(
+                    "per-channel decay does not support delta-product extensions",
+                ));
+            }
             if !lower.is_finite() || *lower >= 0.0 {
                 return Err(DefinitionError::new(
                     "gated delta decay lower bound must be finite and negative",
@@ -3369,7 +3538,11 @@ fn validate_gated_delta(delta: &GatedDelta, hidden: u64) -> Result<(), Definitio
             validate_low_rank_projection(gate, inner, hidden, "gated delta gate")?
         }
     }
-    validate_rms(&delta.norm, delta.width, "gated delta norm")?;
+    let norm_width = match delta.gate_norm_order {
+        GateNormOrder::NormBeforeGate => dv,
+        GateNormOrder::GateBeforeNorm => inner,
+    };
+    validate_rms(&delta.norm, norm_width, "gated delta norm")?;
     expect_shape(&delta.output, &[hidden, inner], "gated delta output")
 }
 
@@ -3433,7 +3606,8 @@ fn validate_state_space(space: &StateSpace, hidden: u64) -> Result<(), Definitio
     expect_shape(&space.output, &[hidden, inner], "state space output")
 }
 
-fn validate_routed(routed: &RoutedFfn, hidden: u64) -> Result<(), DefinitionError> {
+fn validate_routed(routed: &RoutedFfn, context: &Context) -> Result<(), DefinitionError> {
+    let hidden = context.hidden;
     if [routed.experts, routed.selected, routed.intermediate].contains(&0)
         || routed.selected > routed.experts
         || !routed.router.scale.is_finite()
@@ -3446,8 +3620,19 @@ fn validate_routed(routed: &RoutedFfn, hidden: u64) -> Result<(), DefinitionErro
     if let RouterInput::Residual(norm) = &router.input {
         validate_rms(norm, hidden, "expert router input norm")?;
     }
-    if let ExpertSelection::TopK { bias: Some(bias) } = &router.selection {
-        expect_shape(bias, &[routed.experts], "expert selection bias")?;
+    match &router.selection {
+        ExpertSelection::TopK { bias, bias_space } => {
+            if let Some(bias) = bias {
+                expect_shape(bias, &[routed.experts], "expert selection bias")?;
+            }
+            if *bias_space == RouterBiasSpace::Logit {
+                if bias.is_none() || router.score != ScoreFunction::Sigmoid {
+                    return Err(DefinitionError::new(
+                        "logit-space router bias requires sigmoid scoring and a selection bias",
+                    ));
+                }
+            }
+        }
     }
     if let Some(bias) = &router.media_bias {
         expect_shape(bias, &[routed.experts], "media-row expert selection bias")?;
@@ -3494,6 +3679,9 @@ fn validate_routed(routed: &RoutedFfn, hidden: u64) -> Result<(), DefinitionErro
             return Err(DefinitionError::new("invalid latent expert width"));
         }
         expect_shape(&latent.down, &[latent.width, hidden], "latent expert down")?;
+        if let Some(norm) = &latent.norm {
+            validate_rms(norm, latent.width, "latent expert norm")?;
+        }
         expect_shape(&latent.up, &[hidden, latent.width], "latent expert up")?;
     }
     if let Some(shared) = &routed.shared {
@@ -3513,6 +3701,26 @@ fn validate_routed(routed: &RoutedFfn, hidden: u64) -> Result<(), DefinitionErro
             validate_rms(norm, hidden, "shared expert output norm")?;
         }
     }
+    if let Some(shortcut) = &routed.routed_input {
+        validate_rms(&shortcut.norm, hidden, "routed shortcut input norm")?;
+        match (context.residual, &shortcut.stream_read) {
+            (
+                ResidualForm::HyperConnections(HyperConnections {
+                    streams,
+                    mixing: HyperConnectionMixing::Static,
+                }),
+                Some(read),
+            ) => {
+                expect_shape(read, &[*streams], "routed shortcut stream read")?;
+            }
+            (ResidualForm::Single, None) => {}
+            _ => {
+                return Err(DefinitionError::new(
+                    "routed shortcut input disagrees with the residual form",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3526,6 +3734,23 @@ fn validate_up(up: &FeedForwardUp, shape: &[u64], role: &str) -> Result<(), Defi
         if *activation != ActivationFunction::Silu {
             return Err(DefinitionError::new(
                 "softcapped gated expansion requires SiLU activation",
+            ));
+        }
+    }
+    if let FeedForwardUp::Plain {
+        activation,
+        limit: Some(cap),
+        ..
+    } = up
+    {
+        if *activation != ActivationFunction::ReluSquared {
+            return Err(DefinitionError::new(
+                "softcapped plain expansion requires ReLU² activation",
+            ));
+        }
+        if (cap.bits_f32() & 0xFFFF) != 0 {
+            return Err(DefinitionError::new(
+                "softcapped plain expansion cap must be exact in BF16",
             ));
         }
     }
@@ -3605,6 +3830,16 @@ pub(crate) fn validate_exit_norm(
                     }
                 }
                 ExitSite::Mean => {}
+                ExitSite::Static { read } => {
+                    let ResidualForm::HyperConnections(HyperConnections {
+                        streams,
+                        mixing: HyperConnectionMixing::Static,
+                    }) = context.residual
+                    else {
+                        return Err(disagreement(role));
+                    };
+                    expect_shape(read, &[*streams], role)?;
+                }
             }
             validate_mixed_norm(exit.norm.as_ref(), context, role)
         }

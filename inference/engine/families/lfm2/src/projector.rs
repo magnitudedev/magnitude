@@ -9,7 +9,7 @@ use magnitude_artifacts::gguf::Directory;
 use magnitude_family_common::{ProjectorMetadata, Tensors, projector_type};
 use magnitude_family_contracts::{
     checked_product, ActivationDType, CellReduction, MergerStage, RmsNorm,
-    VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan,
+    VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionRotary,
     VisionBlock, VisionDescription, VisionFeedForward, VisionGatedConvolution, VisionLinear,
     VisionMerger, VisionNorm, VisionOperator, VisionPreprocessing, VisionResampling, VisionResize,
     VisionStem, VisionUp, WeightDescriptor,
@@ -115,7 +115,7 @@ fn describe_block(
                 epsilon: geom.epsilon,
             }),
             value_norm: None,
-            rotary_base: Some(ROTARY_BASE),
+            rotary: Some(VisionRotary::standard(ROTARY_BASE)),
             scale: VisionAttentionScale::InverseSqrtWidth,
             span: VisionAttentionSpan::Full,
             output: linear(weight("attn_out.weight", &[geom.hidden, geom.hidden])?),

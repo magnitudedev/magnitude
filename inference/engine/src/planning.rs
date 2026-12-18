@@ -1397,16 +1397,18 @@ pub fn model_geometry_from_definition(
             magnitude_family_contracts::FeedForwardUp::Plain { .. } => 2u64,
             magnitude_family_contracts::FeedForwardUp::Gated { .. } => 3u64,
         };
+        let expert_hidden = r.expert_hidden(hidden);
         let mut moe = magnitude_cost_model::MoeGeometry::resident(
             r.experts,
             r.selected,
-            hidden,
+            expert_hidden,
             r.intermediate,
             weight_bytes_per_elem,
         );
         moe.expert_matrices = expert_matrices;
+        moe.latent_width = r.latent.as_ref().map_or(0, |l| l.width);
         moe.expert_bytes = ((expert_matrices as f64
-            * hidden as f64
+            * expert_hidden as f64
             * r.intermediate as f64
             * weight_bytes_per_elem)
             .ceil() as u64)
@@ -1432,7 +1434,7 @@ pub fn model_geometry_from_definition(
     let mut seen_recurrent_weights: HashSet<WeightStorageKey<'_>> = HashSet::new();
 
     let mut rec_layers = 0u64;
-    let mut rec_first: Option<(u64, u64, u64, bool, bool, bool)> = None;
+    let mut rec_first: Option<(u64, u64, u64, u64, u64, bool, bool, bool)> = None;
     let mut rec_uniform = true;
     let mut total_sharded_weight_bytes = 0u64;
     let mut step_sharded_weight_bytes = 0u64;
@@ -1480,10 +1482,15 @@ pub fn model_geometry_from_definition(
                         delta.output_gate.projection,
                         magnitude_family_contracts::GateProjection::LowRank(_)
                     );
+                    let dk = delta.width;
+                    let dv = delta.value_width();
+                    let p_steps = delta.householder_steps;
                     let sig = (
                         delta.key_heads,
                         delta.value_heads,
-                        delta.width,
+                        dk,
+                        dv,
+                        p_steps,
                         tiled,
                         per_channel_decay,
                         low_rank_gate,
@@ -1495,20 +1502,22 @@ pub fn model_geometry_from_definition(
                     } else {
                         rec_first = Some(sig);
                     }
-                    let v_ch = delta.value_heads * delta.width;
-                    let k_ch = delta.key_heads * delta.width;
-                    // Sharded Q/K (Grouped only) + V + output + beta.
-                    let qk_params = if tiled { 0 } else { 2 * k_ch * hidden };
-                    let mut layer_sharded_params =
-                        qk_params + v_ch * hidden + hidden * v_ch + delta.value_heads * hidden;
-                    // Actual gate projection shape: Full `[NV*W, H]` vs LowRank up `[NV*W, rank]`.
+                    let v_ch = delta.value_heads * dv;
+                    let k_ch = delta.key_heads * dk;
+                    // Sharded Q + P*K (Grouped only) + P*V + output + P*beta.
+                    let qk_params = if tiled { 0 } else { (1 + p_steps) * k_ch * hidden };
+                    let mut layer_sharded_params = qk_params
+                        + p_steps * v_ch * hidden
+                        + hidden * v_ch
+                        + p_steps * delta.value_heads * hidden;
+                    // Actual gate projection shape: Full `[NV*DV, H]` vs LowRank up `[NV*DV, rank]`.
                     layer_sharded_params += match &delta.output_gate.projection {
                         magnitude_family_contracts::GateProjection::Full(_) => v_ch * hidden,
                         magnitude_family_contracts::GateProjection::LowRank(lr) => {
                             lr.up.shape.iter().copied().product::<u64>()
                         }
                     };
-                    // Actual decay projection shape: PerHead alpha `[NV, H]` vs PerChannel up `[NV*W, rank]`.
+                    // Actual decay projection shape: PerHead alpha `[NV, H]` vs PerChannel up `[NV*DV, rank]`.
                     layer_sharded_params += match &delta.decay {
                         magnitude_family_contracts::RecurrentDecay::PerHead { .. } => {
                             delta.value_heads * hidden
@@ -1520,10 +1529,10 @@ pub fn model_geometry_from_definition(
                     };
                     let layer_w_bytes =
                         ((layer_sharded_params as f64) * weight_bytes_per_elem).round() as u64;
-                    let layer_s_bytes = (delta.value_heads * delta.width * delta.width
-                        + v_ch * delta.convolution_width)
+                    let layer_s_bytes = (delta.value_heads * dv * dk
+                        + p_steps * v_ch * delta.convolution_width)
                         * 4;
-                    let layer_s_flops = 2 * delta.value_heads * delta.width * delta.width;
+                    let layer_s_flops = p_steps * 2 * delta.value_heads * dv * dk;
                     step_sharded_weight_bytes =
                         step_sharded_weight_bytes.saturating_add(layer_w_bytes);
                     if seen_recurrent_weights.insert(delta_key) {
@@ -1577,12 +1586,16 @@ pub fn model_geometry_from_definition(
             moe_shared: unique_moe_shared_layers,
         });
     }
-    if let Some((key_heads, value_heads, width, tiled, _, _)) = rec_first {
+    if let Some((key_heads, value_heads, width, value_width, householder_steps, tiled, _, _)) =
+        rec_first
+    {
         geom.recurrent = Some(magnitude_cost_model::RecurrentGeometry {
             layers: rec_layers,
             key_heads,
             value_heads,
             width,
+            value_width: (value_width != width).then_some(value_width),
+            householder_steps: (householder_steps != 1).then_some(householder_steps),
             tiled,
             uniform: rec_uniform,
             total_sharded_weight_bytes,
@@ -1624,7 +1637,41 @@ fn is_hyper_connection_weight(kind: magnitude_family_contracts::WeightKind) -> b
             | WeightKind::HyperConnectionFunction
             | WeightKind::HyperConnectionBase
             | WeightKind::HyperConnectionScale
+            | WeightKind::HyperConnectionRead
+            | WeightKind::HyperConnectionWrite
+            | WeightKind::HyperConnectionMix
+            | WeightKind::ShortcutStreamRead
     )
+}
+
+/// Sum the stored tensor byte sizes backing `desc`, including any `ScaleBlocks`
+/// grid and `AppendRows` parts (and each part's optional scale grid). Returns
+/// `None` if any referenced tensor is absent or zero-sized, so callers fall
+/// back cleanly rather than undercounting a split projection.
+fn descriptor_tensor_bytes(
+    desc: &magnitude_family_contracts::WeightDescriptor,
+    tensor_bytes: &mut impl FnMut(&str) -> Option<u64>,
+) -> Option<u64> {
+    let mut total = tensor_bytes(desc.name.as_str()).filter(|&b| b > 0)?;
+    for transform in &desc.transforms {
+        match transform {
+            magnitude_family_contracts::ImportTransform::ScaleBlocks { tensor, .. } => {
+                total = total.saturating_add(tensor_bytes(tensor.as_str()).filter(|&b| b > 0)?);
+            }
+            magnitude_family_contracts::ImportTransform::AppendRows { parts } => {
+                for part in parts {
+                    total =
+                        total.saturating_add(tensor_bytes(part.tensor.as_str()).filter(|&b| b > 0)?);
+                    if let Some(grid) = &part.grid {
+                        total =
+                            total.saturating_add(tensor_bytes(grid.as_str()).filter(|&b| b > 0)?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(total)
 }
 
 /// Replace parameter-average `GatedDelta` weight-byte estimates on `geom.recurrent`
@@ -1652,46 +1699,52 @@ fn apply_exact_recurrent_weight_bytes(
                     delta.head_mapping,
                     magnitude_family_contracts::RecurrentHeadMapping::Tiled
                 );
-                let Some(qkv_full) = tensor_bytes(delta.query_key_value.name.as_str()) else {
+                let Some(qkv_full) =
+                    descriptor_tensor_bytes(&delta.query_key_value, &mut tensor_bytes)
+                else {
                     all_resolved = false;
                     return;
                 };
                 let qkv_bytes = if tiled {
-                    let denom = 2 * delta.key_heads + delta.value_heads;
+                    let denom = delta.channels().unwrap_or(0);
+                    let v_channels = delta
+                        .householder_steps
+                        .saturating_mul(delta.value_heads)
+                        .saturating_mul(delta.value_width());
                     if denom == 0 {
                         0
                     } else {
-                        ((u128::from(qkv_full) * u128::from(delta.value_heads)) / u128::from(denom))
-                            as u64
+                        ((u128::from(qkv_full) * u128::from(v_channels)) / u128::from(denom)) as u64
                     }
                 } else {
                     qkv_full
                 };
-                let Some(out_bytes) = tensor_bytes(delta.output.name.as_str()) else {
+                let Some(out_bytes) = descriptor_tensor_bytes(&delta.output, &mut tensor_bytes)
+                else {
                     all_resolved = false;
                     return;
                 };
-                let Some(beta_bytes) = tensor_bytes(delta.beta.name.as_str()) else {
+                let Some(beta_bytes) = descriptor_tensor_bytes(&delta.beta, &mut tensor_bytes)
+                else {
                     all_resolved = false;
                     return;
                 };
-                let gate_name = match &delta.output_gate.projection {
-                    magnitude_family_contracts::GateProjection::Full(w) => w.name.as_str(),
-                    magnitude_family_contracts::GateProjection::LowRank(lr) => lr.up.name.as_str(),
+                let gate_desc = match &delta.output_gate.projection {
+                    magnitude_family_contracts::GateProjection::Full(w) => w,
+                    magnitude_family_contracts::GateProjection::LowRank(lr) => &lr.up,
                 };
-                let Some(gate_bytes) = tensor_bytes(gate_name) else {
+                let Some(gate_bytes) = descriptor_tensor_bytes(gate_desc, &mut tensor_bytes) else {
                     all_resolved = false;
                     return;
                 };
-                let decay_name = match &delta.decay {
-                    magnitude_family_contracts::RecurrentDecay::PerHead { alpha, .. } => {
-                        alpha.name.as_str()
-                    }
+                let decay_desc = match &delta.decay {
+                    magnitude_family_contracts::RecurrentDecay::PerHead { alpha, .. } => alpha,
                     magnitude_family_contracts::RecurrentDecay::PerChannel {
                         projection, ..
-                    } => projection.up.name.as_str(),
+                    } => &projection.up,
                 };
-                let Some(decay_bytes) = tensor_bytes(decay_name) else {
+                let Some(decay_bytes) = descriptor_tensor_bytes(decay_desc, &mut tensor_bytes)
+                else {
                     all_resolved = false;
                     return;
                 };
@@ -1747,8 +1800,9 @@ pub fn model_geometry_from_manifest<'a>(
                 }
                 routed_names.insert(r.expert_down.name.as_str());
                 replicated_extra_names.insert(r.router.weight.name.as_str());
-                if let magnitude_family_contracts::ExpertSelection::TopK { bias: Some(b) } =
-                    &r.router.selection
+                if let magnitude_family_contracts::ExpertSelection::TopK {
+                    bias: Some(b), ..
+                } = &r.router.selection
                 {
                     replicated_extra_names.insert(b.name.as_str());
                 }
@@ -1757,6 +1811,19 @@ pub fn model_geometry_from_manifest<'a>(
                 }
                 if let Some(scale) = &r.expert_scale {
                     replicated_extra_names.insert(scale.name.as_str());
+                }
+                if let Some(latent) = &r.latent {
+                    replicated_extra_names.insert(latent.down.name.as_str());
+                    if let Some(norm) = &latent.norm {
+                        replicated_extra_names.insert(norm.weight.name.as_str());
+                    }
+                    replicated_extra_names.insert(latent.up.name.as_str());
+                }
+                if let Some(shortcut) = &r.routed_input {
+                    if let Some(read) = &shortcut.stream_read {
+                        replicated_extra_names.insert(read.name.as_str());
+                    }
+                    replicated_extra_names.insert(shortcut.norm.weight.name.as_str());
                 }
             }
             magnitude_family_contracts::Operator::NGramInput(ngram) => {
@@ -1787,6 +1854,11 @@ pub fn model_geometry_from_manifest<'a>(
                 set.insert(site.base.name.as_str());
                 set.insert(site.scale.name.as_str());
             }
+            magnitude_family_contracts::HyperConnectionWeights::Static(site) => {
+                set.insert(site.read.name.as_str());
+                set.insert(site.write.name.as_str());
+                set.insert(site.mix.name.as_str());
+            }
         }
     };
     for block in &definition.decoder.blocks {
@@ -1801,8 +1873,15 @@ pub fn model_geometry_from_manifest<'a>(
     if let magnitude_family_contracts::ExitNorm::HyperConnectionHead(hc_exit) =
         &definition.decoder.exit.norm
     {
-        if let magnitude_family_contracts::ExitSite::Own(site) = &hc_exit.site {
-            insert_low_rank_site(site, &mut replicated_extra_names);
+        match &hc_exit.site {
+            magnitude_family_contracts::ExitSite::Own(site) => {
+                insert_low_rank_site(site, &mut replicated_extra_names);
+            }
+            magnitude_family_contracts::ExitSite::Static { read } => {
+                replicated_extra_names.insert(read.name.as_str());
+            }
+            magnitude_family_contracts::ExitSite::PreviousSite
+            | magnitude_family_contracts::ExitSite::Mean => {}
         }
     }
 
@@ -1965,7 +2044,11 @@ pub fn model_geometry_from_load(
             | WeightKind::RouterSelectionBias
             | WeightKind::RouterMediaSelectionBias
             | WeightKind::ExpertOutputNorm
-            | WeightKind::ExpertScale => {
+            | WeightKind::ExpertScale
+            | WeightKind::LatentDown
+            | WeightKind::LatentNorm
+            | WeightKind::LatentUp
+            | WeightKind::ShortcutInputNorm => {
                 extra_replicated_bytes = extra_replicated_bytes.saturating_add(resident_bytes);
             }
             kind if is_hyper_connection_weight(kind) => {
@@ -4028,6 +4111,7 @@ mod tests {
                     experts: EXPERTS,
                     selected: 2,
                     intermediate: INTERMEDIATE,
+                    routed_input: None,
                     router: Router {
                         weight: WeightDescriptor::stored(
                             format!("blk.{b}.ffn_gate_inp"),
@@ -4035,7 +4119,10 @@ mod tests {
                         ),
                         input: RouterInput::Operator,
                         score: ScoreFunction::Softmax,
-                        selection: ExpertSelection::TopK { bias: None },
+                        selection: ExpertSelection::TopK {
+                            bias: None,
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                        },
                         media_bias: None,
                         normalization: RouteNormalization::Sum,
                         scale: 1.0,
@@ -4369,6 +4456,7 @@ mod tests {
                         experts,
                         selected: 2,
                         intermediate,
+                        routed_input: None,
                         router: Router {
                             weight: WeightDescriptor::stored(
                                 format!("blk.{b}.ffn_gate_inp"),
@@ -4376,7 +4464,10 @@ mod tests {
                             ),
                             input: RouterInput::Operator,
                             score: ScoreFunction::Softmax,
-                            selection: ExpertSelection::TopK { bias: None },
+                            selection: ExpertSelection::TopK {
+                                bias: None,
+                                bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                            },
                             media_bias: None,
                             normalization: RouteNormalization::Sum,
                             scale: 1.0,
@@ -4892,11 +4983,15 @@ mod tests {
                 experts: EXPERTS,
                 selected: SELECTED,
                 intermediate: EXP_INTER,
+                routed_input: None,
                 router: Router {
                     weight: WeightDescriptor::stored(format!("{p}ffn_gate_inp.weight"), [EXPERTS, H]),
                     input: RouterInput::Operator,
                     score: ScoreFunction::Sigmoid,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::Sum,
                     scale: 1.0,
@@ -5427,6 +5522,7 @@ mod tests {
                             experts,
                             selected: selected_experts,
                             intermediate: exp_inter,
+                            routed_input: None,
                             router: Router {
                                 weight: WeightDescriptor::stored(
                                     format!("{p}ffn_gate_inp.weight"),
@@ -5434,7 +5530,10 @@ mod tests {
                                 ),
                                 input: RouterInput::Operator,
                                 score: ScoreFunction::Softmax,
-                                selection: ExpertSelection::TopK { bias: None },
+                                selection: ExpertSelection::TopK {
+                                    bias: None,
+                                    bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                                },
                                 media_bias: None,
                                 normalization: RouteNormalization::Sum,
                                 scale: 1.0,
@@ -5600,6 +5699,130 @@ mod tests {
             }
             other => panic!("expected PlanError::Resource(DeviceMemory), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn apply_exact_recurrent_weight_bytes_matches_fused_for_split_append_rows() {
+        use magnitude_family_contracts::{
+            Block, GateFunction, GateNormOrder, GateProjection, GatedDelta, ImportTransform,
+            InputNorm, Operator, OutputForm, RecurrentDecay, RecurrentGate, RecurrentHeadMapping,
+            RmsNorm, RowPart, Sublayer, WeightDescriptor,
+        };
+        use std::collections::HashMap;
+
+        const H: u64 = 1024;
+        const NK: u64 = 8;
+        const NV: u64 = 16;
+        const DK: u64 = 64;
+        const DV: u64 = 64;
+        const P: u64 = 3;
+        const Q_ROWS: u64 = NK * DK;
+        const K_ROWS: u64 = P * NK * DK;
+        const V_ROWS: u64 = P * NV * DV;
+        const CH: u64 = Q_ROWS + K_ROWS + V_ROWS;
+        const INNER: u64 = NV * DV;
+        const BETA_ROWS: u64 = P * NV;
+
+        let make_def = |qkv: WeightDescriptor| {
+            let delta = GatedDelta {
+                convolution_width: 4,
+                key_heads: NK,
+                value_heads: NV,
+                width: DK,
+                value_width: Some(DV),
+                householder_steps: P,
+                head_mapping: RecurrentHeadMapping::Grouped,
+                query_key_value: qkv,
+                convolution: WeightDescriptor::stored("blk.0.ssm_conv1d.weight", [CH, 4]),
+                beta: WeightDescriptor::stored("blk.0.ssm_beta.weight", [BETA_ROWS, H]),
+                decay: RecurrentDecay::PerHead {
+                    alpha: WeightDescriptor::stored("blk.0.ssm_alpha.weight", [NV, H]),
+                    time_bias: WeightDescriptor::stored("blk.0.ssm_dt.bias", [NV]),
+                    decay: WeightDescriptor::stored("blk.0.ssm_a", [NV]),
+                    decay_min: Some(-20.0),
+                },
+                key_norm_epsilon: 1e-6,
+                norm: RmsNorm {
+                    weight: WeightDescriptor::stored("blk.0.ssm_norm.weight", [INNER]),
+                    epsilon: 1e-5,
+                },
+                gate_norm_order: GateNormOrder::GateBeforeNorm,
+                output_gate: RecurrentGate {
+                    projection: GateProjection::Full(WeightDescriptor::stored(
+                        "blk.0.attn_gate.weight",
+                        [INNER, H],
+                    )),
+                    function: GateFunction::Silu,
+                },
+                output: WeightDescriptor::stored("blk.0.attn_output.weight", [H, INNER]),
+            };
+            let mut def = magnitude_executor::fixtures::tiny_definition();
+            def.decoder.hidden = H;
+            def.decoder.blocks = vec![Block {
+                sublayers: vec![Sublayer {
+                    input: InputNorm::Rms(RmsNorm {
+                        weight: WeightDescriptor::stored("blk.0.attn_norm.weight", [H]),
+                        epsilon: 1e-5,
+                    }),
+                    op: Operator::GatedDelta(Box::new(delta)),
+                    post_conv: None,
+                    output: OutputForm::Residual,
+                }],
+                transition: None,
+            }];
+            def
+        };
+
+        let fused_qkv = WeightDescriptor::stored("blk.0.attn_qkv.weight", [CH, H]);
+        let mut split_qkv = WeightDescriptor::stored("blk.0.attn_q.weight", [Q_ROWS, H]);
+        split_qkv.shape = vec![CH, H];
+        split_qkv.transforms.push(ImportTransform::AppendRows {
+            parts: vec![
+                RowPart { tensor: "blk.0.attn_k.weight".into(), rows: K_ROWS, grid: None },
+                RowPart { tensor: "blk.0.attn_v.weight".into(), rows: V_ROWS, grid: None },
+            ],
+        });
+
+        let fused_def = make_def(fused_qkv);
+        let split_def = make_def(split_qkv);
+
+        let bytes: HashMap<&str, u64> = HashMap::from([
+            ("blk.0.attn_qkv.weight", CH * H * 2),
+            ("blk.0.attn_q.weight", Q_ROWS * H * 2),
+            ("blk.0.attn_k.weight", K_ROWS * H * 2),
+            ("blk.0.attn_v.weight", V_ROWS * H * 2),
+            ("blk.0.attn_output.weight", H * INNER * 2),
+            ("blk.0.ssm_beta.weight", BETA_ROWS * H * 2),
+            ("blk.0.attn_gate.weight", INNER * H * 2),
+            ("blk.0.ssm_alpha.weight", NV * H * 2),
+        ]);
+
+        let mut fused_geom = model_geometry_from_definition(&fused_def, 2.0);
+        let mut split_geom = model_geometry_from_definition(&split_def, 2.0);
+        apply_exact_recurrent_weight_bytes(&fused_def, &mut fused_geom, |n| bytes.get(n).copied());
+        apply_exact_recurrent_weight_bytes(&split_def, &mut split_geom, |n| bytes.get(n).copied());
+
+        let expected = (CH + INNER + BETA_ROWS + INNER + NV) * H * 2;
+        assert_eq!(
+            fused_geom.recurrent.as_ref().unwrap().total_sharded_weight_bytes,
+            expected
+        );
+        assert_eq!(
+            split_geom.recurrent.as_ref().unwrap().total_sharded_weight_bytes,
+            expected,
+            "split Q + AppendRows(K, V) must count all parts, not just Q"
+        );
+
+        // Missing any AppendRows part must fall back cleanly rather than undercounting.
+        let mut missing_geom = model_geometry_from_definition(&split_def, 1.0);
+        let baseline = missing_geom.recurrent.as_ref().unwrap().total_sharded_weight_bytes;
+        apply_exact_recurrent_weight_bytes(&split_def, &mut missing_geom, |n| {
+            (n != "blk.0.attn_v.weight").then(|| bytes.get(n).copied()).flatten()
+        });
+        assert_eq!(
+            missing_geom.recurrent.as_ref().unwrap().total_sharded_weight_bytes,
+            baseline
+        );
     }
 }
 

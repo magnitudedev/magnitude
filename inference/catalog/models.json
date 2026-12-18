@@ -96,6 +96,14 @@
       "huggingFaceOrganizations": [
         "Amazon-FMR"
       ]
+    },
+    {
+      "id": "mistral",
+      "name": "Mistral AI",
+      "country": "FR",
+      "huggingFaceOrganizations": [
+        "mistralai"
+      ]
     }
   ],
   "families": [
@@ -173,6 +181,14 @@
       "lab": "amazon",
       "architectures": [
         "ergo"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Mistral 5",
+      "lab": "mistral",
+      "architectures": [
+        "nemochonk"
       ],
       "status": "supported"
     }
@@ -1163,6 +1179,116 @@
           "method": "Provisional pre-Epoch estimate from Thinking Machines Lab's Inkling 2 Small release card pending Epoch ECI publication.",
           "evidenceUrls": [
             "https://huggingface.co/thinkingmachines/Inkling-2-Small"
+          ]
+        }
+      }
+    },
+    {
+      "id": "mistral-5-nano-95b",
+      "displayName": "Mistral 5 Nano 95B",
+      "lab": "mistral",
+      "description": "Multimodal hybrid MoE model with Gated DeltaProduct linear attention, Sparse MQA, 1M context, and low active compute.",
+      "releaseDate": "2026-12-17",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 95200000000,
+        "activeParameters": 6700000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4",
+              "path": "MXFP4/NemoChonk-Nano-95B-A7B-Preview-MXFP4-00001-of-00002.gguf",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
+          },
+          "license": "mistral-5-ecosystem-open-weight-license"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
+      "intelligence": {
+        "eci": 157.0,
+        "percent": 59,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate interpolated from Artificial Analysis Intelligence Index v5.0.2 (35.7) against catalog anchors Qwen4 35B-A3B (24.7), Qwen3.8 Flash Next (28.2), Inkling 2 Small (30.7), and DeepSeek V4.1 Flash (40.6) pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "mistral-5-flash-422b",
+      "displayName": "Mistral 5 Flash 422B",
+      "lab": "mistral",
+      "description": "Frontier multimodal hybrid MoE model with Gated DeltaProduct linear attention, Sparse MQA, 1M context, and strong coding and agentic performance.",
+      "releaseDate": "2026-12-17",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 422100000000,
+        "activeParameters": 24100000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4",
+              "path": "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00006.gguf",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"
+          },
+          "license": "mistral-5-ecosystem-open-weight-license"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
+      "intelligence": {
+        "eci": 159.2,
+        "percent": 66,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate interpolated from Artificial Analysis Intelligence Index v5.0.2 (40.4) against catalog anchors Qwen4 35B-A3B (24.7), Qwen3.8 Flash Next (28.2), Inkling 2 Small (30.7), and DeepSeek V4.1 Flash (40.6) pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview",
+            "https://epoch.ai/benchmarks/eci"
           ]
         }
       }

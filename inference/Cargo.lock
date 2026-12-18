@@ -2266,6 +2266,7 @@ dependencies = [
  "magnitude-family-contracts",
  "magnitude-family-dflash",
  "magnitude-family-gemma4",
+ "magnitude-family-nemochonk",
  "magnitude-family-qwen35",
  "magnitude-family-qwen4exp",
  "magnitude-family-registry",
@@ -2469,6 +2470,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "magnitude-family-nemochonk"
+version = "0.1.0"
+dependencies = [
+ "magnitude-artifacts",
+ "magnitude-family-common",
+ "magnitude-family-contracts",
+]
+
+[[package]]
 name = "magnitude-family-nemotron-h"
 version = "0.1.0"
 dependencies = [
@@ -2520,6 +2530,7 @@ dependencies = [
  "magnitude-family-lfm2",
  "magnitude-family-llama",
  "magnitude-family-muse-glimmer",
+ "magnitude-family-nemochonk",
  "magnitude-family-nemotron-h",
  "magnitude-family-qwen35",
  "magnitude-family-qwen4exp",

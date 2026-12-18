@@ -1505,6 +1505,9 @@ impl PooledBinding {
 pub struct IndexerBinding {
     /// The row its query projects: `x`, or the low-rank query's `qr`.
     pub input: magnitude_family_contracts::IndexerInput,
+    /// Optional centered LayerNorm `(weight, bias)` elements applied to the
+    /// query input before `query` (`IndexerQuery::pre_norm`).
+    pub pre_norm: Option<(Element, Element)>,
     pub heads: u64,
     pub width: u64,
     pub top: u64,
@@ -1666,14 +1669,17 @@ impl AttentionBinding {
     }
 
     /// Whether this attention layer fuses its selected-read indexer query (`IQ`)
-    /// and pooled indexer key (`IK`) into the main 6-segment `attention_project`
-    /// launch instead of emitting separate `attention_project` launches over the
-    /// same normalized input `x`.
-    pub fn fuses_selection_projections(&self) -> bool {
+    /// into segment 4 of the main `attention_project` launch.
+    ///
+    /// Requires the indexer query to read the same RMS-normalized hidden input
+    /// as Q/K/V (`IndexerInput::Hidden`, no `pre_norm`), an attending launch
+    /// (`!key_value_only`), and a matching rounded operand recipe.
+    pub fn fuses_indexer_query(&self) -> bool {
         let Some(selection) = self.selection else {
             return false;
         };
-        if selection.keys.gate.is_some()
+        if self.key_value_only
+            || selection.indexer.pre_norm.is_some()
             || !matches!(
                 selection.indexer.input,
                 magnitude_family_contracts::IndexerInput::Hidden
@@ -1683,16 +1689,33 @@ impl AttentionBinding {
         }
         let recipe = self.query_segment().operand_recipe();
         recipe == seismic::OperandRecipe::Rounded
+            && selection.indexer.query.operand_recipe() == recipe
+    }
+
+    /// Whether this attention layer fuses its selected-read pooled indexer key
+    /// (`IK`) into segment 5 of the main `attention_project` launch.
+    ///
+    /// Independent of `IQ` (and `IndexerQuery::pre_norm`): `IK` always reads
+    /// the main RMS-normalized hidden input whenever there is no key pool gate
+    /// and the key projection matches the rounded operand recipe.
+    pub fn fuses_indexer_key(&self) -> bool {
+        let Some(selection) = self.selection else {
+            return false;
+        };
+        if selection.keys.gate.is_some() {
+            return false;
+        }
+        let recipe = self.query_segment().operand_recipe();
+        recipe == seismic::OperandRecipe::Rounded
             && selection.keys.projection.operand_recipe() == recipe
-            && (self.key_value_only || selection.indexer.query.operand_recipe() == recipe)
     }
 
     /// The weight segment 4 (`indexer_query_weight`) reads: the selected read's
-    /// indexer query weight when fused (and not key-value-only), else `query_segment()`.
+    /// indexer query weight when fused, else `query_segment()`.
     pub fn indexer_query_segment(&self) -> Element {
-        if self.fuses_selection_projections() && !self.key_value_only {
+        if self.fuses_indexer_query() {
             self.selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_query implies selection")
                 .indexer
                 .query
         } else {
@@ -1703,9 +1726,9 @@ impl AttentionBinding {
     /// The weight segment 5 (`indexer_key_weight`) reads: the selected read's
     /// pooled key projection weight when fused, else `query_segment()`.
     pub fn indexer_key_segment(&self) -> Element {
-        if self.fuses_selection_projections() {
+        if self.fuses_indexer_key() {
             self.selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_key implies selection")
                 .keys
                 .projection
         } else {
@@ -1716,19 +1739,19 @@ impl AttentionBinding {
     /// The output element `IY` of segment 5 (`indexer_key`): F32 when fused
     /// (grouped pooled keys), else `activation`.
     pub fn indexer_key_output(&self) -> Element {
-        if self.fuses_selection_projections() {
+        if self.fuses_indexer_key() {
             Element::f32()
         } else {
             self.activation
         }
     }
 
-    /// `IQ`: the rows segment 4 (`indexer_query`) projects when fused and attended.
+    /// `IQ`: the rows segment 4 (`indexer_query`) projects when fused.
     pub fn indexer_query_rows(&self) -> u64 {
-        if self.fuses_selection_projections() && !self.key_value_only {
+        if self.fuses_indexer_query() {
             let indexer = self
                 .selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_query implies selection")
                 .indexer;
             indexer.heads * indexer.width
         } else {
@@ -1738,9 +1761,9 @@ impl AttentionBinding {
 
     /// `IK`: the rows segment 5 (`indexer_key`) projects when fused.
     pub fn indexer_key_rows(&self) -> u64 {
-        if self.fuses_selection_projections() {
+        if self.fuses_indexer_key() {
             self.selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_key implies selection")
                 .indexer
                 .width
         } else {
@@ -1878,6 +1901,36 @@ pub struct RecurrentBinding {
     pub form: RecurrentForm,
 }
 
+impl RecurrentBinding {
+    /// Value head width (`DV`): `value_width` for DeltaProduct, else `width`.
+    pub const fn value_width(&self) -> u64 {
+        match self.form {
+            RecurrentForm::DeltaProduct { value_width, .. } => value_width,
+            RecurrentForm::PerHead | RecurrentForm::PerChannel { .. } => self.width,
+        }
+    }
+
+    /// Householder reflection steps per token (`P`): `householder_steps` for
+    /// DeltaProduct, else `1`.
+    pub const fn householder_steps(&self) -> u64 {
+        match self.form {
+            RecurrentForm::DeltaProduct { householder_steps, .. } => householder_steps,
+            RecurrentForm::PerHead | RecurrentForm::PerChannel { .. } => 1,
+        }
+    }
+
+    /// Whether this binding dispatches to the Gated DeltaProduct entries.
+    pub const fn is_delta_product(&self) -> bool {
+        matches!(self.form, RecurrentForm::DeltaProduct { .. })
+    }
+
+    /// Convolved QKV channels `(1 + P) * NK * DK + P * NV * DV`.
+    pub const fn channels(&self) -> u64 {
+        let p = self.householder_steps();
+        (1 + p) * self.key_heads * self.width + p * self.value_heads * self.value_width()
+    }
+}
+
 /// How a recurrent layer forms its decay and output-gate inputs, which
 /// decides its entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1886,6 +1939,15 @@ pub enum RecurrentForm {
     /// output-gate projection; `gated_delta_project` publishes every input of
     /// the `gated_delta_*` state entries.
     PerHead,
+    /// Gated DeltaProduct (Mistral 5): rectangular `[NV, DV, DK]` state,
+    /// `householder_steps` rank-1 Householder reflections per token, optional
+    /// log-decay floor `decay_min` (as `f32` bits, `-inf` when absent), and
+    /// `GateBeforeNorm` (`[NV * DV]` recurrent norm).
+    DeltaProduct {
+        value_width: u64,
+        householder_steps: u64,
+        decay_min: u32,
+    },
     /// Kimi Delta Attention: one bounded decay per key channel. `gate` and
     /// `alpha` are the low-rank down projections, which `attention_project`
     /// publishes with qkv and beta, and `project_rows` expands their products
@@ -3657,6 +3719,9 @@ impl ModelLoadPlan {
     /// weight's device demand.
     fn weight_device_allocation_sizes(&self, weight: &WeightPlan) -> Result<[u64; 5], String> {
         let tables = match self.record_ports {
+            // CPU `import_dense` / `repack_weight` do not declare `records (result 0)`,
+            // so whole-imported weights allocate no record table on CPU.
+            Some(BackendName::Cpu) if matches!(weight.holding, Holding::Whole) => 0,
             Some(_) => seismic::record_table_bytes(weight.record_table_entries()?)
                 .ok_or_else(|| "record table byte count overflows".to_owned())?,
             None => 0,
@@ -4766,7 +4831,7 @@ fn push_weight(
             source,
             resident_storage(
                 source,
-                crate::import_transforms::scaled_activations(descriptor),
+                resident_activations(role.kind, descriptor),
                 dense_resident,
                 form.layout,
             )
@@ -5593,6 +5658,23 @@ pub(crate) fn value_packets(source: Element) -> Option<Element> {
         DType::F32,
         Layout::Packet,
     )
+}
+
+/// The activation operand recipe a resident weight takes for `kind`.
+///
+/// `draft_rows` (`draft.seismic`) requires `operands(CW) == 0` because its
+/// fused join-and-GEMV path operates directly on activation rows without an
+/// operand quantization stage, so `HeadCombine` keeps its packed weight format
+/// (e.g. `mxfp8g32`) under rounded activations.
+pub(crate) fn resident_activations(
+    kind: WeightKind,
+    descriptor: &WeightDescriptor,
+) -> ScaledActivations {
+    if matches!(kind, WeightKind::HeadCombine) {
+        ScaledActivations::Rounded
+    } else {
+        crate::import_transforms::scaled_activations(descriptor)
+    }
 }
 
 /// The one map from a stored source element to resident storage: dense

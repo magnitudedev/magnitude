@@ -4794,8 +4794,8 @@ struct shared_result {
 struct no_shared_result {};
 
 template <uint KEYS, uint PICKS, uint SPAN, bool DIRECT = false, bool ROTATED = false,
-    uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
-inline void decode_shared(dense_history history, device const Scalar *query, device const Scalar *key,
+    uint GROUP_HEADS = ATTENTION_QUERY_GROUP, typename History = dense_history>
+inline void decode_shared(History history, device const Scalar *query, device const Scalar *key,
     device const Scalar *value, device const float *query_norm, device const float *key_norm,
     device const float *value_norm, device const int *rotary_components, device const float *rotary_frequencies,
     device const float *rotary_amplitudes, device const int *coordinates, device const int *visible,
@@ -4804,7 +4804,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
     uint thread_index, uint simd, uint lane, decode_picks picks, rounding::Rounding key_rounding,
     typename metal::conditional<DIRECT, shared_result, no_shared_result>::type direct = {},
     uint head_base = 0u) {
-    typedef dense_history::KeyOperand KeyOperand;
+    typedef typename History::KeyOperand KeyOperand;
     constexpr uint W = ATTENTION_W;
     constexpr uint E = ATTENTION_E;
     constexpr uint KV = SEISMIC_DIM_KV;

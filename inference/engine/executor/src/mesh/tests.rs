@@ -377,10 +377,14 @@ fn synthetic_routed_definition(
         experts,
         selected,
         intermediate: expert_inter,
+        routed_input: None,
         router: Router {
             weight: w("blk.0.ffn_gate_inp.weight", vec![experts, hidden]),
             input: RouterInput::Operator,
-            selection: ExpertSelection::TopK { bias: None },
+            selection: ExpertSelection::TopK {
+                bias: None,
+                bias_space: RouterBiasSpace::Score,
+            },
             media_bias: None,
             score: ScoreFunction::Softmax,
             normalization: RouteNormalization::Sum,
@@ -657,6 +661,7 @@ fn synthetic_gated_delta_definition(
             alpha: w("blk.0.ssm_alpha.weight", vec![nv, hidden]),
             time_bias: w("blk.0.ssm_dt.bias", vec![nv]),
             decay: w("blk.0.ssm_a", vec![nv]),
+            decay_min: None,
         }
     };
     let output_gate = RecurrentGate {
@@ -675,6 +680,9 @@ fn synthetic_gated_delta_definition(
         key_heads: nk,
         value_heads: nv,
         width,
+        value_width: None,
+        householder_steps: 1,
+        gate_norm_order: GateNormOrder::NormBeforeGate,
         head_mapping,
         query_key_value: w("blk.0.attn_qkv.weight", vec![channels, hidden]),
         convolution: w("blk.0.ssm_conv1d.weight", vec![channels, 4]),
@@ -779,6 +787,8 @@ fn recurrent_gated_delta_sharding_tiled_grouped_and_fallback() {
         key_heads: 16,
         value_heads: 32,
         width: 128,
+        value_width: None,
+        householder_steps: None,
         tiled: true,
         uniform: true,
         total_sharded_weight_bytes: 30 * 25 * 1024 * 1024,

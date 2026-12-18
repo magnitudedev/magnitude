@@ -344,15 +344,22 @@ native vision_clamp for cpu from "cpu/vision_clamp.rs":
 
 # 2-D rotary embedding of one F32 head row of width 4P: column i < 2P
 # rotates with column i + 2P; pair p = i % 2P turns by coordinates[p / P] *
-# base^(-(p % P) / P), with `log_base` = ln(base).
+# base^(-(p % P + shift) / P), with `|log_base|` = ln(base). When `log_base < 0`,
+# the second spatial axis (`p / P == 1`) uses `shift = 0.5` (Pixtral interleaved
+# 2D RoPE: freqs_h = base^(-f/P), freqs_w = base^(-(f + 0.5)/P)); otherwise
+# `shift = 0`.
 fn vision_rotate[P](source: &tensor[4 * P] f32, coordinates: &tensor[2] i32,
     log_base: f32) -> tensor[4 * P] f32:
     let mut rotated = tensor[4 * P] f32
+    let base = abs(log_base)
     for i in 0..4 * P:
         let pair = i % (2 * P)
         let spatial_axis = pair / P
         let frequency = pair % P
-        let angle = f32(coordinates[spatial_axis]) * exp(-log_base * f32(frequency) / f32(P))
+        let mut shift = f32(0.0)
+        if log_base < 0.0 and spatial_axis == 1:
+            shift = f32(0.5)
+        let angle = f32(coordinates[spatial_axis]) * exp(-base * (f32(frequency) + shift) / f32(P))
         if i < 2 * P:
             rotated[i] = source[i] * cos(angle) - source[i + 2 * P] * sin(angle)
         else:
@@ -431,10 +438,11 @@ native vision_attention for metal from "metal/vision_attention.metal":
         threads_per_threadgroup (256, 1, 1)
 
 # CUDA: the attend block's staged tiles fit 48 KiB of static shared memory
-# up to WP = 112 (64-key tiles to WP = 64, 32-key tiles above).
+# up to WP = 176 (64-key tiles to WP = 64, 32-key tiles to WP = 112, 16-key
+# tiles above, covering Pixtral's 128-wide heads).
 native vision_attention for cuda from "cuda/vision_attention.cu":
     static (KV, G, P, NQ, NV, WS)
-    where NQ <= 1 and NV <= 1 and WS <= 1 and ceil_div(4 * P, 16) * 16 <= 112
+    where NQ <= 1 and NV <= 1 and WS <= 1 and ceil_div(4 * P, 16) * 16 <= 176
     scratch operands bytes (M * (KV * G + 2 * KV) * ceil_div(4 * P, 16) * 16 * 2)
     launch vision_attention_prepare:
         threadgroups (ceil_div(M * (KV * G + 2 * KV), 8), 1, 1)

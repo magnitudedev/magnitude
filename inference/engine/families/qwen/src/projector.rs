@@ -6,6 +6,7 @@ use magnitude_family_common::{ProjectorMetadata, projector_type};
 use magnitude_family_contracts::{
     ActivationDType, CellReduction, MergerStage, PositionSampling,
     VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
+    VisionRotary,
     VisionDescription, VisionFeedForward, VisionLinear, VisionMerger, VisionNorm, VisionOperator,
     VisionPositions, VisionPreprocessing, VisionResampling, VisionResize, VisionStem, VisionUp,
     WeightDescriptor,
@@ -116,7 +117,7 @@ pub fn describe_projector(
                 query_norm: None,
                 key_norm: None,
                 value_norm: None,
-                rotary_base: Some(10_000.0),
+                rotary: Some(VisionRotary::standard(10_000.0)),
                 scale: VisionAttentionScale::InverseSqrtWidth,
                 span: VisionAttentionSpan::Full,
                 output: VisionLinear {

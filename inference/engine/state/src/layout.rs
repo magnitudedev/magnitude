@@ -474,12 +474,15 @@ impl HistoryDomains {
                 _,
             ) => {
                 let rate = host(pooled.rate, "selection block")?;
-                if rate < 2 {
-                    return Err("a selection block holds at least two rows".into());
+                let window = pending(keys, &pooled.pool, width)?;
+                if rate == 1 {
+                    if window.is_some() {
+                        return Err("rate-1 pooled indexer keys cannot keep a pending window".into());
+                    }
+                } else if rate < 2 || window.is_none() {
+                    return Err("pooled indexer keys at rate >= 2 require pending tokens".into());
                 }
-                let window = pending(keys, &pooled.pool, width)?
-                    .ok_or("pooled indexer keys of a pool without pending tokens")?;
-                self.produce(rate, Some(window), component(DType::F32, false)?)
+                self.produce(rate, window, component(DType::F32, false)?)
             }
             (IndexerKeys::Pooled(_), _) => {
                 Err("rounded pooled indexer keys have no state layout".into())
@@ -824,7 +827,9 @@ fn activation_dtype(dtype: ActivationDType) -> DType {
 /// the rows after the state (innovations, keys, decays).
 fn delta_bank(recurrent: &GatedDelta, activation: DType) -> Result<[BankComponent; 3], String> {
     let width = host(recurrent.width, "recurrent head width")?;
+    let value_width = host(recurrent.value_width(), "recurrent value width")?;
     let value_heads = host(recurrent.value_heads, "recurrent value heads")?;
+    let householder_steps = host(recurrent.householder_steps, "recurrent householder steps")?;
     // The window stores raw projection rows, already rounded, in activation
     // precision.
     Ok([
@@ -838,13 +843,16 @@ fn delta_bank(recurrent: &GatedDelta, activation: DType) -> Result<[BankComponen
         },
         BankComponent::DeltaState {
             heads: value_heads,
+            value_width,
             width,
         },
         BankComponent::DeltaTape {
             value_heads,
             key_heads: host(recurrent.key_heads, "recurrent key heads")?,
             width,
+            value_width,
             decay_width: host(recurrent.decay_width(), "recurrent decay width")?,
+            householder_steps,
         },
     ])
 }
@@ -1153,6 +1161,8 @@ mod tests {
             key_heads: 2,
             value_heads: 4,
             width: 8,
+            value_width: None,
+            householder_steps: 1,
             head_mapping: RecurrentHeadMapping::Grouped,
             query_key_value: weight(&[64, 32]),
             beta: weight(&[4, 32]),
@@ -1161,9 +1171,11 @@ mod tests {
                 alpha: weight(&[4, 32]),
                 time_bias: weight(&[4]),
                 decay: weight(&[4]),
+                decay_min: None,
             },
             key_norm_epsilon: 8e-6,
             norm: norm(8),
+            gate_norm_order: magnitude_family_contracts::GateNormOrder::NormBeforeGate,
             output_gate: RecurrentGate {
                 projection: GateProjection::Full(weight(&[32, 32])),
                 function: GateFunction::Silu,
@@ -1559,6 +1571,7 @@ mod tests {
                     width: 128,
                     query: IndexerQuery {
                         input: IndexerInput::QueryRank,
+                        pre_norm: None,
                         projection: weight(&[32 * 128, 1280]),
                         norm: HeadNorm::None,
                         rounding: block_rounding(BlockElement::E2M1, 32, BlockScale::Ue8m0, 6.0 * 2f64.powi(-126)),
@@ -1691,6 +1704,7 @@ mod tests {
             width: 64,
             query: IndexerQuery {
                 input: IndexerInput::Hidden,
+                pre_norm: None,
                 projection: weight(&[128, 32]),
                 norm: HeadNorm::Rms(self::norm(64)),
                 rounding: RowRounding::None,

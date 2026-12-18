@@ -34,7 +34,7 @@ use magnitude_family_contracts::{
     FeedForwardUp, Head, HeadBlock, HeadChain, HeadComponent, HeadHistory, HeadInput, HeadNorm,
     HeadReadout, HistoryRows, HistorySource, ImportTransform, InputNorm, InputSemantics,
     LatentExperts, ProjectedRows, RowProducer, RowRounding, TokenDomain, LayerNorm, MediaRowAttention, ModelDefinition, Operator, OutputForm,
-    OutputProjection, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary, RouteNormalization, RoutedFfn, Router, RouterInput,
+    OutputProjection, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary, RouteNormalization, RoutedFfn, Router, RouterBiasSpace, RouterInput,
     ScoreFunction, SharedExpert, SharedExpertGate, StateSpace, Sublayer, ValueNorm, ValueSource,
     VocabularyProjection, WeightDescriptor, FamilyError, checked_product,
 };
@@ -355,6 +355,7 @@ impl Geometry {
                 intermediate,
                 up: FeedForwardUp::Plain {
                     activation: ActivationFunction::ReluSquared,
+                    limit: None,
                     up: binder
                         .bind(&format!("{prefix}ffn_up.weight"), &[intermediate, hidden])?,
                 },
@@ -389,6 +390,7 @@ impl Geometry {
                     width,
                     down: binder
                         .bind(&format!("{prefix}ffn_latent_down.weight"), &[width, hidden])?,
+                    norm: None,
                     up: binder.bind(&format!("{prefix}ffn_latent_up.weight"), &[hidden, width])?,
                 })
             })
@@ -400,6 +402,7 @@ impl Geometry {
                     intermediate: shared,
                     up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
+                        limit: None,
                         up: binder.bind(
                             &format!("{prefix}ffn_up_shexp.weight"),
                             &[shared, hidden],
@@ -424,6 +427,7 @@ impl Geometry {
                 score: ScoreFunction::Sigmoid,
                 selection: ExpertSelection::TopK {
                     bias: Some(binder.bind(&format!("{prefix}exp_probs_b.bias"), &[experts])?),
+                    bias_space: RouterBiasSpace::Score,
                 },
                 media_bias: None,
                 // The released model divides by `sum + 1e-20` (llama.cpp
@@ -438,6 +442,7 @@ impl Geometry {
             },
             expert_up: FeedForwardUp::Plain {
                 activation: ActivationFunction::ReluSquared,
+                limit: None,
                 up: binder.bind(
                     &format!("{prefix}ffn_up_exps.weight"),
                     &[experts, intermediate, expert_hidden],
@@ -452,6 +457,7 @@ impl Geometry {
             input_basis: None,
             latent,
             shared,
+            routed_input: None,
         })))
     }
 

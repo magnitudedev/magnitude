@@ -5,10 +5,11 @@
 //
 // Feed-forward activation functions, by the code the entries take
 // (`activation: i32`):
-//   0  SiLU       x / (1 + exp(-x))
-//   1  GELU-tanh  x / (1 + exp(-2u)), u = √(2/π) (x + 0.044715 x³)
-//                 (0.5 x (1 + tanh u) in its stable form)
-//   2  ReLU²      max(x, 0)²
+//   0  SiLU          x / (1 + exp(-x))
+//   1  GELU-tanh     x / (1 + exp(-2u)), u = √(2/π) (x + 0.044715 x³)
+//                    (0.5 x (1 + tanh u) in its stable form)
+//   2  ReLU²         max(x, 0)²
+//   4  Clamped ReLU² (cap · tanh(max(x, 0) / cap))², upper 16 bits carry cap BF16
 // The softcap c * tanh(z / c) is written c * (2 / (1 + exp(-2z / c)) - 1).
 
 use super::activation;
@@ -18,10 +19,12 @@ pub const SILU: i32 = 0;
 pub const GELU_TANH: i32 = 1;
 pub const RELU_SQUARED: i32 = 2;
 pub const SITU: i32 = 3;
+pub const CLAMPED_RELU_SQUARED: i32 = 4;
 
 #[inline(always)]
 pub fn activate(function: i32, x: f32) -> f32 {
-    match function {
+    let kind = ((function as u32) & 0xFF) as i32;
+    match kind {
         GELU_TANH => {
             #[allow(clippy::excessive_precision)]
             let u = 0.797_884_560_802_865_4_f32 * (x + 0.044715 * (x * x * x));
@@ -29,6 +32,12 @@ pub fn activate(function: i32, x: f32) -> f32 {
         }
         RELU_SQUARED => {
             let r = x.max(0.0);
+            r * r
+        }
+        CLAMPED_RELU_SQUARED => {
+            let cap = f32::from_bits((function as u32) & 0xFFFF_0000);
+            let pos = x.max(0.0);
+            let r = if cap > 0.0 { softcap(cap, pos) } else { pos };
             r * r
         }
         _ => x / (1.0 + (-x).exp()),

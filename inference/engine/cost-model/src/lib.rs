@@ -56,9 +56,11 @@ pub use lines::{FileLine, ReadLine, RecordLine};
 pub use miss_model::MissModel;
 pub use placement::{
     apportion_weighted, attention_q_head_align, break_even, expected_attention_kv_range,
-    partition_experts, partition_recurrent_heads, price_expert_owned, solve_placement,
-    validate_attention_head_partition, validate_attention_q_range_for_layer,
-    validate_expert_partition, validate_recurrent_head_partition, AttentionLayerGeometry,
+    partition_experts, partition_recurrent_heads, partition_recurrent_heads_rect,
+    price_expert_owned, solve_placement, validate_attention_head_partition,
+    validate_attention_q_range_for_layer, validate_expert_partition,
+    validate_recurrent_head_partition, validate_recurrent_head_partition_rect,
+    AttentionLayerGeometry,
     AttentionPlacement, BreakEvenAnalysis, DeviceCapability, DeviceFfnResidency, ExpertOwnedPrice,
     ExpertPlacement, FfnPlacement, IndexRange, LinkCurve, LinkRegime, ModelGeometry, MoeGeometry,
     PhysicalWeightLayers, PlacementError, PlacementInput, PlacementPlan, PlacementShortage,

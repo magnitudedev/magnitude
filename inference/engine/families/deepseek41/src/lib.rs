@@ -592,6 +592,7 @@ impl Geometry {
             width: index_width,
             query: IndexerQuery {
                 input: IndexerInput::QueryRank,
+                pre_norm: None,
                 projection: weight(
                     "indexer.attn_q_b.weight",
                     &[product(&[heads, index_width])?, self.query_rank],

@@ -239,6 +239,15 @@ subsumed superstring delimiters in `gbnf_excluding_grammar` (`common/peg-parser.
 starting with `\n\n` alongside its suffix) creates an ambiguous whitespace DFA state that defeats
 llguidance's `bias_cache` and `SlicedBiasComputer` on every whitespace/content transition.
 
+Patch 0047 adds Mistral 5 ("NemoChonk", Tekken v15) detection, `enable_thinking: false` handling,
+and media-marker masking in `common/chat.cpp` and `common/parsers/ministral3.cpp`. Templates
+carrying `[MODEL_SETTINGS]` and `[CALL_ID]` route through the Ministral 3 parser with
+`MODEL_SETTINGS` JSON-schema injection, closed-prefix `[THINK][/THINK]` prefill with reasoning
+extraction disabled when `enable_thinking` is explicitly `false`, and recursive key+value `[IMG]`
+masking across `messages`, `tools`, `additional_context`, and `extra_context` with exact
+placeholder-count verification so literal `[IMG]` text inside user messages or `json_schema`
+definitions cannot collide with typed image placeholders.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

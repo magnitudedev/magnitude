@@ -268,11 +268,15 @@ inline void prepare_head(device const typename A::storage *source, device typena
         return normed ? (norm ? x * inverse * norm[i] : x * inverse) : x;
     };
     if (rotated) {
+        const float abs_log_base = metal::fabs(log_base);
+        const bool interleaved_axes = log_base < 0.0f;
         for (uint i = lane; i < 2 * P; i += 32) {
             const float x = value(i);
             const float y = value(i + 2 * P);
-            const float frequency = metal::precise::exp(-log_base * float(i % P) / float(P));
-            const float angle = float(coordinates[i / P]) * frequency;
+            const uint axis = i / P;
+            const float shift = (interleaved_axes && axis == 1u) ? 0.5f : 0.0f;
+            const float frequency = metal::precise::exp(-abs_log_base * (float(i % P) + shift) / float(P));
+            const float angle = float(coordinates[axis]) * frequency;
             float c;
             const float s = metal::precise::sincos(angle, c);
             target[i] = A::store(x * c - y * s);

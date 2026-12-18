@@ -37,8 +37,8 @@ use super::routed::fused_graph::{
 };
 use super::routed::graph::{
     CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
-    GeneralRoutedTailEntry, GeneralRoutedTopology, RoutedSum, general_pass, general_routed,
-    split as general_split,
+    GeneralRoutedOptions, GeneralRoutedTailEntry, GeneralRoutedTopology, RoutedSum, RoutedTarget,
+    general_pass, general_routed, split as general_split,
 };
 use super::routed::split::{PassPorts, Split};
 use super::routed::streamed::{BankForm, BankNumbers, LayerBank, scratch_fill};
@@ -50,7 +50,9 @@ use super::short_conv::graph::{
 use super::state_space::graph::{
     CheckedStateSpaceEntries, StateSpaceBlock, StateSpaceGraphEntries, StateSpaceTopology, state_space,
 };
-use super::streams::graph::{SiteEntry, StreamsEntries, join as stream_join, mix_site, sinkhorn_site};
+use super::streams::graph::{
+    SiteEntry, StreamsEntries, join as stream_join, mix_site, sinkhorn_site, static_site,
+};
 use super::streams::{ResidualCarry, SinkhornTopology, StreamsGeometry};
 use super::{
     FeedForward, InputForm, Join, Mixer, PairedBlock, SublayerInput, SublayerSource,
@@ -332,6 +334,7 @@ pub(crate) enum ReadTopology<R = Argument<f64>> {
     Norm,
     Mix { epsilon: R },
     Sinkhorn(SinkhornTopology<R>),
+    Static,
 }
 
 impl<R> Numbers<R> for ReadTopology<R> {
@@ -341,6 +344,7 @@ impl<R> Numbers<R> for ReadTopology<R> {
             Self::Norm => ReadTopology::Norm,
             Self::Mix { epsilon } => ReadTopology::Mix { epsilon: f(epsilon) },
             Self::Sinkhorn(mixing) => ReadTopology::Sinkhorn(mixing.map(&mut *f)),
+            Self::Static => ReadTopology::Static,
         }
     }
 }
@@ -357,6 +361,12 @@ impl ReadTopology<f64> {
                     .ok_or("a Sinkhorn sublayer source without Sinkhorn streams")?
                     .topology(),
             ),
+            SublayerSource::Static(_) => {
+                streams
+                    .and_then(StreamsGeometry::static_mix)
+                    .ok_or("a static sublayer source without static streams")?;
+                Self::Static
+            }
         })
     }
 }
@@ -486,6 +496,16 @@ pub(crate) struct SublayersTopology<R = Argument<f64>, T = Table> {
 }
 
 impl<R, T> SublayersTopology<R, T> {
+    /// Whether this block's feed-forward sublayer is a general routed MoE with
+    /// a pre-mixer shortcut input (`RoutedFfn::routed_input`).
+    pub(crate) fn has_shortcut_routed(&self) -> bool {
+        matches!(
+            &self.feed_forward,
+            Some((_, FeedForwardTopology::GeneralRouted(topology)))
+                if topology.form.shortcut_norm.is_some()
+        )
+    }
+
     /// It with its tables `f` of its own (`MixerTopology::tables`).
     pub(crate) fn tables<U>(self, mut f: impl FnMut(T) -> U) -> SublayersTopology<R, U> {
         let (read, mixer) = self.mixer;
@@ -786,8 +806,15 @@ impl BlockSublayers<'_> {
                             Ok::<_, GraphError>(SelectionSite {
                                 shape,
                                 scored,
-                                window_rows: u64::try_from(window.rows).map_err(|_| "indexer rows exceed u64")?,
-                                window_slab_rows: window.slab_rows,
+                                window: window
+                                    .map(|window| {
+                                        Ok::<_, GraphError>(PickedPlane {
+                                            rows: u64::try_from(window.rows)
+                                                .map_err(|_| "indexer rows exceed u64")?,
+                                            slab_rows: window.slab_rows,
+                                        })
+                                    })
+                                    .transpose()?,
                                 block_rows: u64::try_from(blocks.rows).map_err(|_| "indexer rows exceed u64")?,
                                 block_slab_rows: blocks.slab_rows,
                             })
@@ -1094,6 +1121,28 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     pre: site.pre,
                 })
             }
+            ReadTopology::Static => {
+                let geometry = self.streams_geometry()?;
+                let Some(SiteEntry::Static(entry)) = site else {
+                    return Err("a static mix site without static streams and their entries".into());
+                };
+                let site = static_site(
+                    graph,
+                    entry,
+                    self.weights,
+                    self.scope(sublayer),
+                    geometry.clone(),
+                    &hidden.rows,
+                    rows.clone(),
+                    weights,
+                )?;
+                Ok(SublayerRead {
+                    input: site.input,
+                    form: read.form(),
+                    join: Join::streams(geometry, site.join, Some("M")),
+                    pre: None,
+                })
+            }
         }
     }
 
@@ -1113,7 +1162,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 join: Join::single(Some("M")),
                 pre: carry.pre.clone(),
             }),
-            ReadTopology::Mix { .. } | ReadTopology::Sinkhorn(_) => {
+            ReadTopology::Mix { .. } | ReadTopology::Sinkhorn(_) | ReadTopology::Static => {
                 let geometry = self.streams_geometry()?;
                 let join_values = join
                     .ok_or("a split streams back crosses no join values")?
@@ -1321,6 +1370,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         feed_forward: FeedForwardGraph<'_, 'e, G>,
         streams: Option<StreamsEntries<'e, G>>,
         carry: Option<ResidualCarry<WorkflowTensor>>,
+        shortcut_input: Option<&WorkflowTensor>,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
         split: Option<Split<'_>>,
@@ -1449,11 +1499,15 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                             weights,
                             constants,
                             carry.as_ref().map(|c| &c.rows),
-                            sum,
+                            RoutedTarget::Full(sum),
                             rows,
                             epsilon,
-                            split,
-                            media_mask,
+                            GeneralRoutedOptions {
+                                shortcut_input,
+                                split,
+                                media_mask,
+                                ..Default::default()
+                            },
                         )?;
                         let output = match (front, &topology.post_norm, entries.tail) {
                             (true, _, _) | (false, None, None) => output,
@@ -1525,8 +1579,8 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                             mixed_input: None,
                         })
                     }
-                    // Over Sinkhorn streams the routed branch sums onto zeros (`RoutedSum::Branch`).
-                    Some(read @ ReadTopology::Sinkhorn(_)) => match &carry {
+                    // Over Sinkhorn or static streams the routed branch sums onto zeros (`RoutedSum::Branch`).
+                    Some(read @ (ReadTopology::Sinkhorn(_) | ReadTopology::Static)) => match &carry {
                         Some(carry) => {
                             let (carry, step_inputs) = self.sinkhorn_branch(
                                 graph,
@@ -1548,11 +1602,15 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                                         weights,
                                         constants,
                                         Some(input),
-                                        RoutedSum::Branch,
+                                        RoutedTarget::Full(RoutedSum::Branch),
                                         rows,
                                         epsilon,
-                                        split,
-                                        media_mask,
+                                        GeneralRoutedOptions {
+                                            shortcut_input,
+                                            split,
+                                            media_mask,
+                                            ..Default::default()
+                                        },
                                     )
                                 },
                             )?;
@@ -1598,11 +1656,14 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                             weights,
                             constants,
                             (!is_combine).then_some(&sublayer_read.input),
-                            RoutedSum::Branch,
+                            RoutedTarget::Full(RoutedSum::Branch),
                             rows,
                             epsilon,
-                            split,
-                            media_mask,
+                            GeneralRoutedOptions {
+                                split,
+                                media_mask,
+                                ..Default::default()
+                            },
                         )?;
                         if front {
                             return Ok(FeedForwardOutput {
@@ -1698,8 +1759,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             return Ok((carry.clone(), value));
         }
         let entry = streams
-            .and_then(|streams| streams.sinkhorn())
-            .ok_or("a Sinkhorn join without its entry")?
+            .ok_or("a streams join without its entry")?
             .join;
         let joined = stream_join(
             graph,

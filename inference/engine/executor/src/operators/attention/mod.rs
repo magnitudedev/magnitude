@@ -102,8 +102,6 @@ pub(crate) fn selected_read(reads: &HistoryReads) -> Result<Option<SelectedRead<
     if !matches!(keys.rounding, RowRounding::None) {
         return Err(PlanError::Unsupported("rounded pooled indexer keys"));
     }
-    // Validation admits no pooled indexer keys of one row.
-    assert!(!matches!(keys.pool, Pool::Identity), "validated pooled indexer keys pool at least two rows");
     if !matches!(indexer.candidates, Candidates::All) {
         return Err(PlanError::Unsupported("a candidate pool over token rows"));
     }
@@ -859,6 +857,10 @@ pub(super) fn weights<'a>(attention: &'a Attention, push: &mut WeightPush<'_, 'a
         let HistoryReads::Selected(Selection::Own(indexer)) = &source.reads else {
             continue;
         };
+    if let Some(pre_norm) = &indexer.query.pre_norm {
+            push(WeightKind::IndexerQueryPreNorm, &pre_norm.weight);
+            push(WeightKind::IndexerQueryPreNormBias, &pre_norm.bias);
+        }
         push(WeightKind::IndexerQuery, &indexer.query.projection);
         // Shared keys are their owner's, as are their weights.
         // The key norm's weight, and its bias when it has one.
@@ -970,9 +972,9 @@ fn selection_key(attention: &Attention) -> Result<Option<String>, PlanError> {
                 PoolNorm::Token { norm, .. } => format!("token {:?}", norm.epsilon),
             };
             let pool = match &read.keys.pool {
+                Pool::Identity => "identity".to_string(),
                 Pool::Mean => "mean".to_string(),
                 Pool::SoftmaxGated { position, .. } => format!("gated {}", position.is_some()),
-                Pool::Identity => unreachable!("selected_read admits pooling of two rows or more"),
             };
             let query_norm = match &read.indexer.query.norm {
                 HeadNorm::Rms(norm) => Some(norm.epsilon),
@@ -1113,8 +1115,20 @@ pub(super) fn binding(
     // An own indexer's binding: its query, head weights and candidates.
     let indexer_binding = |part: u32, indexer: &Indexer| {
         let (query_rounding, key_rounding) = indexer_roundings(indexer);
+        let pre_norm = indexer
+            .query
+            .pre_norm
+            .as_ref()
+            .map(|_| {
+                Ok::<_, PlanError>((
+                    lookup(WeightKind::IndexerQueryPreNorm)?,
+                    lookup(WeightKind::IndexerQueryPreNormBias)?,
+                ))
+            })
+            .transpose()?;
         Ok::<_, PlanError>(IndexerBinding {
             input: indexer.query.input,
+            pre_norm,
             heads: indexer.heads,
             width: indexer.width,
             top: indexer.top,
@@ -1412,6 +1426,7 @@ pub(crate) mod tests {
                                 width: 64,
                                 query: IndexerQuery {
                                     input: IndexerInput::Hidden,
+                                    pre_norm: None,
                                     projection: tensor(name("indexer.q_proj"), vec![128, HIDDEN]),
                                     norm: HeadNorm::Rms(rms(tensor(
                                         name("indexer.q_norm"),
@@ -2103,6 +2118,7 @@ pub(crate) mod tests {
                             width: 64,
                             query: IndexerQuery {
                                 input: IndexerInput::QueryRank,
+                                pre_norm: None,
                                 projection: tensor(name("indexer.q_b"), vec![128, LOW_RANK]),
                                 norm: HeadNorm::None,
                                 rounding: RowRounding::None,
@@ -2134,6 +2150,7 @@ pub(crate) mod tests {
                             width: 64,
                             query: IndexerQuery {
                                 input: IndexerInput::QueryRank,
+                                pre_norm: None,
                                 projection: tensor(name("indexer.q_b"), vec![128, LOW_RANK]),
                                 norm: HeadNorm::None,
                                 rounding: RowRounding::None,
@@ -2621,6 +2638,7 @@ pub(crate) mod tests {
                             state.target_state().indexer_history(block).unwrap();
                         assert!(
                             window
+                                .unwrap()
                                 .components
                                 .iter()
                                 .any(|component| {
@@ -2762,6 +2780,7 @@ pub(crate) mod tests {
                 width: 64,
                 query: magnitude_family_contracts::IndexerQuery {
                     input: IndexerInput::Hidden,
+                    pre_norm: None,
                     projection: weight("indexer.q", &[128, 32]),
                     norm: HeadNorm::Rms(RmsNorm {
                         weight: weight("indexer.q_norm", &[64]),

@@ -23,6 +23,7 @@ magnitude-kernels-bundle.workspace = true
 magnitude-family-registry = { path = "families/registry" }
 magnitude-family-qwen35 = { path = "families/qwen35" }
 magnitude-family-qwen4exp = { path = "families/qwen4exp" }
+magnitude-family-nemochonk = { path = "families/nemochonk" }
 magnitude-family-gemma4 = { path = "families/gemma4" }
 magnitude-family-dflash = { path = "families/dflash" }
 magnitude-state = { path = "state" }

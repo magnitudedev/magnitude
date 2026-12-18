@@ -25,9 +25,12 @@ use super::tuning::{
         SelectedRowsTuning, ShapeRowsTuning,
     },
     recurrent::{
-        KimiChunkTuning, KimiProjectTuning, KimiState, KimiStepTuning, RecurrentChunkTuning,
-        RecurrentOutputTuning, RecurrentProjectConvolvedTuning, RecurrentProjectTuning,
-        RecurrentShape, RecurrentState, RecurrentStepConvolvedTuning, RecurrentStepTuning,
+        DeltaProductChunkTuning, DeltaProductProjectConvolvedTuning, DeltaProductProjectTuning,
+        DeltaProductState, DeltaProductStepConvolvedTuning, DeltaProductStepTuning,
+        KimiChunkTuning, KimiProjectTuning, KimiState, KimiStepTuning,
+        RecurrentChunkTuning, RecurrentOutputTuning, RecurrentProjectConvolvedTuning,
+        RecurrentProjectTuning, RecurrentShape, RecurrentState, RecurrentStepConvolvedTuning,
+        RecurrentStepTuning,
     },
     routed::{
         RoutedChoicesTuning, RoutedCombineTuning, RoutedExpandTuning, RoutedExpertsTuning,
@@ -45,7 +48,7 @@ use super::*;
 use crate::operators::attention::pooled::Pooling;
 use crate::operators::gated_delta::graph::StepForm;
 use crate::operators::routed::fused_graph::DecodeForm;
-use crate::operators::streams::{BlockStreams, SinkhornBinding, SiteEntryBindings};
+use crate::operators::streams::{BlockStreams, SinkhornBinding, SiteEntryBindings, StaticBinding};
 use crate::programs::invocation_demand::{GraphInvocationDemand, InvocationCounts};
 use crate::{
     DenseBinding, DraftProgramPlan, DrafterProgramPlan, GeneralRoutedBinding, HeadProgramPlan,
@@ -68,7 +71,7 @@ use magnitude_kernels::{
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
     routed_down_norm_combine, routed_expert_norm,
-    select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, tap_rows,
+    select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, stream_read_static, tap_rows,
     token_confidence, widen_rows,
 };
 use seismic::KernelRequest;
@@ -1398,6 +1401,7 @@ impl<'a> Preparation<'a> {
         let mut sites = Vec::new();
         let mut low_rank = Vec::new();
         let mut sinkhorn = Vec::new();
+        let mut static_streams = Vec::new();
         for (index, block) in target.blocks().iter().enumerate() {
             match block.block_streams() {
                 None => {}
@@ -1410,10 +1414,11 @@ impl<'a> Preparation<'a> {
                     ]));
                 }
                 Some(BlockStreams::Sinkhorn(binding)) => sinkhorn.push(binding),
+                Some(BlockStreams::Static(binding)) => static_streams.push(binding),
             }
         }
         let mut streams = std::mem::take(&mut self.target.streams);
-        self.streams(&mut streams, &sites, &low_rank, &sinkhorn)?;
+        self.streams(&mut streams, &sites, &low_rank, &sinkhorn, &static_streams)?;
         self.target.streams = streams;
         let b = target.readout();
         let bindings = format!("{b:?}");
@@ -2047,15 +2052,54 @@ impl<'a> Preparation<'a> {
             })
         };
         let hidden = PooledProjectInput::Hidden { hidden: shape.widths.hidden };
+        let pre_norm_width = elements.query_rank.unwrap_or(shape.widths.hidden);
+        let query_pre_norm = match elements.pre_norm {
+            None => Some(None),
+            Some((input_norm_el, pn_weight_el, pn_bias_el)) => {
+                let input_norm = fixed!(
+                    self.spec,
+                    vision_norm,
+                    format!("indexer_pre_in:H={pre_norm_width},NW={}", input_norm_el.name()),
+                    vision_norm::Elements {
+                        NWE: input_norm_el,
+                        NBE: Element::f32(),
+                        Y: Element::f32(),
+                    },
+                    statics &[("G", 1), ("H", pre_norm_width), ("NW", 1), ("NB", 0), ("NO", 0)]
+                );
+                let pre_norm = fixed!(
+                    self.spec,
+                    vision_norm,
+                    format!(
+                        "indexer_pre:H={pre_norm_width},NW={},NB={}",
+                        pn_weight_el.name(),
+                        pn_bias_el.name(),
+                    ),
+                    vision_norm::Elements {
+                        NWE: pn_weight_el,
+                        NBE: pn_bias_el,
+                        Y: Element::f32(),
+                    },
+                    statics &[("G", 1), ("H", pre_norm_width), ("NW", 1), ("NB", 1), ("NO", 0)]
+                );
+                input_norm
+                    .zip(pre_norm)
+                    .map(|(input_norm, pre_norm)| Some(IndexerPreNormKernels { input_norm, pre_norm }))
+            }
+        };
         let query_project = match elements.query_project {
             None => Some(None),
             Some(query_elements) => project(
                 self,
                 query_elements,
                 WeightKind::IndexerQuery,
-                match elements.query_rank {
-                    None => hidden,
-                    Some(rank) => PooledProjectInput::QueryRank { rank },
+                if elements.pre_norm.is_some() {
+                    PooledProjectInput::Plain { width: pre_norm_width }
+                } else {
+                    match elements.query_rank {
+                        None => hidden,
+                        Some(rank) => PooledProjectInput::QueryRank { rank },
+                    }
                 },
             )?
             .map(Some),
@@ -2092,10 +2136,22 @@ impl<'a> Preparation<'a> {
             }
             crate::CandidatesBinding::All | crate::CandidatesBinding::Restrict(_) => Some(None),
         };
-        Ok(match (query_project, weights_project, score, topk, candidates) {
-            (Some(query_project), Some(weights_project), Some(score), Some(topk), Some(candidates)) => {
-                Some(IndexerKernels { query_project, weights_project, score, topk, candidates })
-            }
+        Ok(match (query_pre_norm, query_project, weights_project, score, topk, candidates) {
+            (
+                Some(query_pre_norm),
+                Some(query_project),
+                Some(weights_project),
+                Some(score),
+                Some(topk),
+                Some(candidates),
+            ) => Some(IndexerKernels {
+                query_pre_norm,
+                query_project,
+                weights_project,
+                score,
+                topk,
+                candidates,
+            }),
             _ => None,
         })
     }
@@ -2117,8 +2173,9 @@ impl<'a> Preparation<'a> {
         let activation = binding.activation;
         let (keys, index) = (selection.keys, selection.indexer);
         let pairs = shape.widths.rotary_pairs;
-        let fused = binding.fuses_selection_projections();
-        let project = if fused {
+        let fuse_key = binding.fuses_indexer_key();
+        let fuse_query = binding.fuses_indexer_query();
+        let project = if fuse_key {
             Some(None)
         } else {
             self.projection(PooledProjectTuning {
@@ -2136,29 +2193,70 @@ impl<'a> Preparation<'a> {
             })?
             .map(Some)
         };
-        let pool = fixed!(
-            self.spec,
-            pool_rows,
-            format!("{selection:?};{shape:?}"),
-            pool_rows::Elements { A: activation, Y: Element::f32() },
-            statics
-                & [
+        let pool = if selection.shape.block == 1 {
+            let token_norm = if keys.token_norm {
+                fixed!(
+                    self.spec,
+                    vision_norm,
+                    format!("indexer_key_ln:H={}", index.width),
+                    vision_norm::Elements {
+                        NWE: Element::f32(),
+                        NBE: Element::f32(),
+                        Y: Element::f32(),
+                    },
+                    statics &[("G", 1), ("H", index.width), ("NW", 1), ("NB", 1), ("NO", 0)]
+                )
+                .map(Some)
+            } else {
+                Some(None)
+            };
+            let append = fixed!(
+                self.spec,
+                attention_append_dense,
+                format!("selection_identity:{selection:?};{shape:?}"),
+                attention_append_dense::Elements { A: Element::f32() },
+                statics &[
+                    ("KV", 1),
                     ("P", pairs),
                     ("S", index.width - 2 * pairs),
-                    ("GT", keys.gt()),
-                    ("PR", keys.pr(selection.shape.block)),
-                    ("TN", keys.tn()),
-                    ("RATE", selection.shape.block),
+                    ("F", 1),
+                    ("N", u64::from(!keys.token_norm)),
+                    ("NV", 0),
                     ("RA", u64::from(shape.form.rotary_adjacent)),
                     ("RT", u64::from(shape.form.rotary_trailing)),
+                    ("VK", 1),
+                    ("KR", 0),
                 ]
-        );
+            );
+            token_norm.zip(append).map(|(token_norm, append)| {
+                SelectionKeyPoolKernel::Identity { token_norm, append }
+            })
+        } else {
+            fixed!(
+                self.spec,
+                pool_rows,
+                format!("{selection:?};{shape:?}"),
+                pool_rows::Elements { A: activation, Y: Element::f32() },
+                statics
+                    & [
+                        ("P", pairs),
+                        ("S", index.width - 2 * pairs),
+                        ("GT", keys.gt()),
+                        ("PR", keys.pr(selection.shape.block)),
+                        ("TN", keys.tn()),
+                        ("RATE", selection.shape.block),
+                        ("RA", u64::from(shape.form.rotary_adjacent)),
+                        ("RT", u64::from(shape.form.rotary_trailing)),
+                    ]
+            )
+            .map(SelectionKeyPoolKernel::Grouped)
+        };
         let indexer = self.indexer(
             binding,
             crate::operators::attention::selection::IndexerElements::of(
                 binding,
                 index,
-                fused && !binding.key_value_only,
+                fuse_query,
             ),
             scopes,
         )?;
@@ -2307,6 +2405,8 @@ impl<'a> Preparation<'a> {
             key_heads: b.key_heads,
             value_heads: b.value_heads,
             width: b.width,
+            value_width: b.value_width(),
+            householder_steps: b.householder_steps(),
             convolution_width: b.convolution_width,
             decay_width: b.decay_width,
             scopes,
@@ -2320,6 +2420,9 @@ impl<'a> Preparation<'a> {
         };
         let form = match b.form {
             RecurrentForm::PerHead => self.gated_delta(b, &shape, state())?,
+            RecurrentForm::DeltaProduct { decay_min, .. } => {
+                self.delta_product(b, f32::from_bits(decay_min), &shape, state())?
+            }
             RecurrentForm::PerChannel { gate_up, alpha_up, gate_rank, alpha_rank, .. } => {
                 self.kimi_delta(b, [gate_up, alpha_up], [gate_rank, alpha_rank], &shape, state())?
             }
@@ -2377,6 +2480,63 @@ impl<'a> Preparation<'a> {
         let project = self.projection(project_tuning())?;
         Ok(match (project, step, chunk) {
             (Some(project), Some(step), Some(chunk)) => Some(RecurrentFormKernels::Gated {
+                project,
+                step,
+                chunk,
+            }),
+            _ => None,
+        })
+    }
+
+    /// A Gated DeltaProduct layer's projection and state entries.
+    fn delta_product(
+        &mut self,
+        b: RecurrentBinding,
+        decay_min: f32,
+        shape: &RecurrentShape,
+        state: RecurrentState,
+    ) -> Result<Option<RecurrentFormKernels>, CatalogFailure> {
+        let form = StepForm::delta_product(self.spec.backend()).map_err(|outcome| {
+            CatalogFailure::Preparation {
+                entry: "delta_product_step_convolved",
+                bindings: format!("{b:?}"),
+                outcome,
+            }
+        })?;
+        let epsilon = self.epsilon;
+        let project_tuning = || RecurrentProjectTuning {
+            norm: b.norm,
+            qkv: b.qkv,
+            gate: b.gate,
+            alpha: b.alpha,
+            beta: b.beta,
+            activation: b.activation,
+            shape: shape.clone(),
+            epsilon,
+        };
+        let dp_state = DeltaProductState { state, decay_min };
+        let step = match form {
+            StepForm::Step => self
+                .spec
+                .tuned(&mut self.tuning, &DeltaProductStepTuning(dp_state.clone()))?
+                .map(DeltaProductStepKernels::Step),
+            StepForm::Convolved => {
+                let project =
+                    self.projection(DeltaProductProjectConvolvedTuning(project_tuning()))?;
+                let step = self
+                    .spec
+                    .tuned(&mut self.tuning, &DeltaProductStepConvolvedTuning(dp_state.clone()))?;
+                project
+                    .zip(step)
+                    .map(|(project, step)| DeltaProductStepKernels::Convolved { project, step })
+            }
+        };
+        let chunk = self
+            .spec
+            .tuned(&mut self.tuning, &DeltaProductChunkTuning(dp_state))?;
+        let project = self.projection(DeltaProductProjectTuning(project_tuning()))?;
+        Ok(match (project, step, chunk) {
+            (Some(project), Some(step), Some(chunk)) => Some(RecurrentFormKernels::DeltaProduct {
                 project,
                 step,
                 chunk,
@@ -2640,9 +2800,57 @@ impl<'a> Preparation<'a> {
         sites: &[(SiteEntryBindings, WeightScope)],
         low_rank: &[crate::operators::streams::LowRankGeometry],
         sinkhorn: &[SinkhornBinding],
+        static_streams: &[StaticBinding],
     ) -> Result<(), CatalogFailure> {
-        if sites.is_empty() && low_rank.is_empty() && sinkhorn.is_empty() {
+        if sites.is_empty()
+            && low_rank.is_empty()
+            && sinkhorn.is_empty()
+            && static_streams.is_empty()
+        {
             return Ok(());
+        }
+        for &binding in static_streams {
+            if prepared.static_streams.contains_key(&binding) {
+                continue;
+            }
+            let StaticBinding { hidden, streams } = binding;
+            let join_width = streams + streams * streams;
+            let spec = &mut self.spec;
+            let read_site = spec.fixed(
+                &format!("H={hidden} S={streams} W=1"),
+                &[("H", hidden), ("S", streams), ("W", 1)],
+                stream_read_static::native_entry(),
+            )?;
+            let read_only = spec.fixed(
+                &format!("H={hidden} S={streams} W=0"),
+                &[("H", hidden), ("S", streams), ("W", 0)],
+                stream_read_static::native_entry(),
+            )?;
+            let join = spec.fixed(
+                &format!("H={hidden} SN={streams} IN={join_width}"),
+                &[("H", hidden), ("SN", streams), ("IN", join_width)],
+                stream_join::native_entry(),
+            )?;
+            if !prepared.extract.contains_key(&(hidden, streams)) {
+                if let Some(extract) = spec.fixed(
+                    &format!("H={hidden} S={streams} P=1"),
+                    &[("H", hidden), ("S", streams), ("P", 1)],
+                    stream_collapse::native_entry(),
+                )? {
+                    prepared.extract.insert((hidden, streams), extract);
+                }
+            }
+            if let (Some(read_site), Some(read_only), Some(join)) = (read_site, read_only, join) {
+                prepared.join.insert((hidden, streams, join_width), join.clone());
+                prepared.static_streams.insert(
+                    binding,
+                    StaticStreamKernels {
+                        read_site,
+                        read_only,
+                        join,
+                    },
+                );
+            }
         }
         for &binding in sinkhorn {
             if prepared.sinkhorn.contains_key(&binding) {
@@ -3914,6 +4122,19 @@ impl<'a> Preparation<'a> {
             }
             None => None,
         };
+        let latent_norm = match binding.latent_norm {
+            Some(norm_element) => Some(fixed!(
+                self.spec,
+                readout_features_rows,
+                format!("D={},NW={},A={}", shape.expert_hidden, norm_element.name(), activation.name()),
+                readout_features_rows::Elements {
+                    NW: norm_element,
+                    A: activation,
+                },
+                statics &[("D", shape.expert_hidden), ("PT", 1), ("NM", shape.expert_hidden)]
+            )),
+            None => None,
+        };
         let expert_norm = match binding.expert_output_norm {
             Some(norm_element) => {
                 let norm = fixed!(
@@ -4004,6 +4225,11 @@ impl<'a> Preparation<'a> {
                     Some(None) => return Ok(None),
                     None => None,
                 };
+                let latent_norm = match latent_norm {
+                    Some(Some(latent_norm)) => Some(latent_norm),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
                 let expert_norm = match expert_norm {
                     Some(Some(expert_norm)) => Some(expert_norm),
                     Some(None) => return Ok(None),
@@ -4027,6 +4253,7 @@ impl<'a> Preparation<'a> {
                     scatter,
                     shared,
                     latent,
+                    latent_norm,
                     expert_norm,
                     rht,
                     tail,
@@ -4619,7 +4846,7 @@ impl<'a> Preparation<'a> {
                             head_scope(head_index),
                         ])
                         .collect::<Vec<_>>();
-                    self.streams(&mut prepared, &sites, &[streams.geometry], &[])?;
+                    self.streams(&mut prepared, &sites, &[streams.geometry], &[], &[])?;
                     prepared.kernels(BlockStreams::LowRank(streams))
                 }
                 None => None,
@@ -5129,7 +5356,7 @@ impl<'a> Preparation<'a> {
         if let Some(binding) = draft_plan.streams() {
             let mut streams = std::mem::take(&mut self.draft_kernels().streams);
             let result = self.with_served_rows(block_served.clone(), |this| {
-                this.streams(&mut streams, &[], &[], &[binding])
+                this.streams(&mut streams, &[], &[], &[binding], &[])
             });
             self.draft_kernels().streams = streams;
             result?;

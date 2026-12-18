@@ -4155,6 +4155,7 @@ pub(crate) mod tests {
                 width: INDEX_WIDTH,
                 query: IndexerQuery {
                     input: IndexerInput::QueryRank,
+                    pre_norm: None,
                     projection: w("blk.0.indexer.attn_q_b.weight", &[INDEX_HEADS * INDEX_WIDTH, QUERY_RANK]),
                     norm: HeadNorm::None,
                     rounding: RowRounding::None,
@@ -4245,6 +4246,7 @@ pub(crate) mod tests {
                         width: INDEX_WIDTH,
                         query: IndexerQuery {
                             input: IndexerInput::QueryRank,
+                            pre_norm: None,
                             projection: w("blk.1.indexer.attn_q_b.weight", &[INDEX_HEADS * INDEX_WIDTH, QUERY_RANK]),
                             norm: HeadNorm::None,
                             rounding: RowRounding::None,

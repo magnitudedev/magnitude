@@ -204,7 +204,7 @@ pub fn describe_projector(
                 query_norm: None,
                 key_norm: None,
                 value_norm: None,
-                rotary_base: None,
+                rotary: None,
                 scale: VisionAttentionScale::InverseSqrtWidth,
                 span: VisionAttentionSpan::Full,
                 output: r.linear(&format!("{p}.attn_out"), hidden, hidden)?,

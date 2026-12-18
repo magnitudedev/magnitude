@@ -24,7 +24,10 @@ use crate::{
         },
         streams::{
             ResidualCarry, SinkhornExit, StreamsGeometry, StreamsMixing,
-            graph::{CheckedStreamsEntries, MixingEntries, StreamsEntries, collapse, mix_site, widen},
+            graph::{
+                CheckedStreamsEntries, MixingEntries, StreamsEntries, collapse, mix_site,
+                static_read, widen,
+            },
         },
     },
     programs::{
@@ -618,6 +621,7 @@ impl<R, T, F> Numbers<R> for BlockShape<R, T, F> {
             exit: self.exit.map(|exit| match exit {
                 ExitTopology::LowRank { epsilon } => ExitTopology::LowRank { epsilon: f(epsilon) },
                 ExitTopology::Collapse(exit) => ExitTopology::Collapse(exit),
+                ExitTopology::Static => ExitTopology::Static,
             }),
             sublayers: self.sublayers.map(f),
             carries: self.carries,
@@ -633,6 +637,7 @@ impl<R, T, F> Numbers<R> for BlockShape<R, T, F> {
 enum ExitTopology<R> {
     LowRank { epsilon: R },
     Collapse(SinkhornExit),
+    Static,
 }
 
 /// Every number a block graph is sized by: the rows a pass groups, its
@@ -726,6 +731,7 @@ impl<'a> BlockGraphInputs<'a> {
                     (mix, StreamsMixing::Sinkhorn { .. }) => ExitTopology::Collapse(
                         SinkhornExit::of(mix).ok_or("the decoder's exit disagrees with its streams' mixing")?,
                     ),
+                    (ExitMix::Static(_), StreamsMixing::Static) => ExitTopology::Static,
                     _ => return Err("the decoder's exit disagrees with its streams' mixing".into()),
                 })
             }
@@ -1007,8 +1013,8 @@ fn block_graph<'a, G: GraphDraft + 'a>(
     // Sinkhorn hyper-connections tap the unweighted stream mean (`tap_streams`).
     let low_rank_streams = streams.is_some_and(|s| s.low_rank().is_some());
     // A back reads the carry its front's mixer left, if needed.
-    let (mixed, mut state_ports) = match stage {
-        RunStage::Combine => (hidden, BlockState::default()),
+    let (mixed, shortcut_input, mut state_ports) = match stage {
+        RunStage::Combine => (hidden, None, BlockState::default()),
         RunStage::Whole | RunStage::Resident | RunStage::Front => {
             let hidden_ports = hidden_ports.ok_or("a block graph of no input rows")?;
             let hidden = hidden.expect("hidden ports imply hidden carry");
@@ -1025,6 +1031,28 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                     widen(graph, entries.repeat, streams.clone(), &hidden.rows, rows.clone(), constants)?
                 }
                 _ => hidden,
+            };
+            // Shortcut MoE reads its routed/router input from the pre-mixer
+            // residual before sublayer 0 mutates it.
+            let shortcut_input = if shape.sublayers.has_shortcut_routed() {
+                Some(match (streams, streams_entries.map(|entries| entries.mixing)) {
+                    (Some(streams), Some(MixingEntries::Static(entries))) => static_read(
+                        graph,
+                        entries.read_only,
+                        planned,
+                        WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 }),
+                        WeightKind::ShortcutStreamRead,
+                        streams.clone(),
+                        &hidden.rows,
+                        rows.clone(),
+                        weights,
+                        constants,
+                    )?,
+                    (None, None) => hidden.rows.clone(),
+                    _ => return Err("shortcut routed feed-forward requires single residual or static wide streams".into()),
+                })
+            } else {
+                None
             };
             let block::MixerOutput {
                 carry: mixed,
@@ -1060,7 +1088,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                     taps.tap(graph, &mixed.rows)?
                 });
             }
-            (Some(mixed), state_ports)
+            (Some(mixed), shortcut_input, state_ports)
         }
     };
     // The output forms the next block's operand under that block's input
@@ -1097,6 +1125,7 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         feed_forward,
         streams_entries,
         mixed,
+        shortcut_input.as_ref(),
         weights,
         constants,
         split.as_mut().map(SplitBuild::split),
@@ -1184,6 +1213,20 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 &carry,
                 exit,
                 rows.clone(),
+                constants,
+            )?)
+        }
+        (Some(ExitTopology::Static), Some(streams), Some(MixingEntries::Static(entries))) => {
+            ResidualCarry::rows(static_read(
+                graph,
+                entries.read_only,
+                planned,
+                WeightScope::Target,
+                WeightKind::HyperConnectionRead,
+                streams.clone(),
+                &carry.rows,
+                rows.clone(),
+                weights,
                 constants,
             )?)
         }
@@ -1755,10 +1798,14 @@ pub(super) fn checked_block_graph_audit_ports_and_parks(
         bound.insert(history.read.visible.ordinal());
         bound.insert(history.read.fresh.ordinal());
         if let Some(idx) = &history.indexer {
-            bound.insert(idx.planes.window_keys.ordinal());
-            bound.insert(idx.planes.window_coordinates.ordinal());
+            if let Some(win) = &idx.planes.window {
+                bound.insert(win.keys.ordinal());
+                bound.insert(win.coordinates.ordinal());
+            }
             bound.insert(idx.planes.block_keys.ordinal());
-            bound.insert(idx.tables.window_visible.ordinal());
+            if let Some(win) = &idx.tables.window {
+                bound.insert(win.visible.ordinal());
+            }
         }
         if let Some(p) = &history.picked {
             bound.insert(p.picks.ordinal());

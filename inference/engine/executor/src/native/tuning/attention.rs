@@ -2777,6 +2777,7 @@ mod tests {
             },
             indexer: crate::IndexerBinding {
                 input: magnitude_family_contracts::IndexerInput::Hidden,
+                pre_norm: None,
                 heads: 4,
                 width: 64,
                 top,
@@ -3247,6 +3248,7 @@ mod tests {
             },
             indexer: crate::IndexerBinding {
                 input: magnitude_family_contracts::IndexerInput::QueryRank,
+                pre_norm: None,
                 heads: 32,
                 width: 128,
                 top: 512,

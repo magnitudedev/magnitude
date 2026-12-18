@@ -5728,6 +5728,7 @@ mod tests {
                     intermediate: dense_inter,
                     up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
+                        limit: None,
                         up: WeightDescriptor::stored(
                             format!("{p}ffn_up.weight"),
                             vec![dense_inter, hidden],
@@ -5743,6 +5744,7 @@ mod tests {
                     experts,
                     selected: selected_experts,
                     intermediate: exp_inter,
+                    routed_input: None,
                     router: Router {
                         weight: WeightDescriptor::stored(
                             format!("{p}ffn_gate_inp.weight"),
@@ -5755,6 +5757,7 @@ mod tests {
                                 format!("{p}exp_probs_b.bias"),
                                 vec![experts],
                             )),
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                         },
                         media_bias: None,
                         normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -5762,6 +5765,7 @@ mod tests {
                     },
                     expert_up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
+                        limit: None,
                         up: WeightDescriptor::stored(
                             format!("{p}ffn_up_exps.rht256.weight"),
                             vec![experts, exp_inter, hidden],
@@ -5785,6 +5789,7 @@ mod tests {
                         intermediate: shared_inter,
                         up: FeedForwardUp::Plain {
                             activation: ActivationFunction::ReluSquared,
+                            limit: None,
                             up: WeightDescriptor::stored(
                                 format!("{p}ffn_up_shexp.weight"),
                                 vec![shared_inter, hidden],
@@ -6136,6 +6141,7 @@ mod tests {
                             experts,
                             selected: selected_experts,
                             intermediate: exp_inter,
+                            routed_input: None,
                             router: Router {
                                 weight: WeightDescriptor::stored(
                                     format!("{p}ffn_gate_inp.weight"),
@@ -6143,7 +6149,10 @@ mod tests {
                                 ),
                                 input: RouterInput::Operator,
                                 score: ScoreFunction::Softmax,
-                                selection: ExpertSelection::TopK { bias: None },
+                                selection: ExpertSelection::TopK {
+                                    bias: None,
+                                    bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                                },
                                 media_bias: None,
                                 normalization: RouteNormalization::Sum,
                                 scale: 1.0,

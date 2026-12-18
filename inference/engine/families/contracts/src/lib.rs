@@ -26,20 +26,20 @@ pub use decoder::{
     BlockTransition, Branch, BranchOutput, Candidates, CausalShortConv, CrossPassInput,
     CrossPassMessage, DecayGate, Decoder, DeferredForm, DenseFfn, DynamicConvTap, EmbeddingScale,
     EntryForm, EntryNorm, ExitForm, ExitNorm, ExitSite, ExpertSelection, FeedForwardUp,
-    GateFunction, GateGranularity, GateProjection, GatedDelta, GluCap, GluLimit, HeadNorm,
-    HeadWeights, HistoryDomain, HistoryReads, HistoryRows, HistorySource, HyperConnectionExit,
-    HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights, HyperConnections,
-    Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, LatentExperts, LayerNorm,
-    LogScale, LowRank, LowRankGatedSite, MediaRowAttention, MessageController, NGramConvolution,
-    NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputProjection,
-    OutputRotary, PerLayerEntry, PerLayerInput, Pool, PoolNorm, PooledRows, ProjectedRows,
-    QueryKeys, QueryProjection, RecurrentDecay, RecurrentGate, RecurrentHeadMapping, RelativeBias,
-    ResidualForm, RmsNorm, Rotary, RotaryDivisors, RotaryLayout, RotaryPair, RotaryPairing,
-    RotaryPlacement, RouteNormalization, RoutedFfn, RoutedInputBasis, Router, RouterInput,
-    RowProducer, RowRounding,
-    ScoreFunction, Selection, SharedExpert, SharedExpertGate, ShortConv, SinkhornInput,
-    SinkhornSite, StateSpace, Sublayer, SublayerIndex, TokenDomain, UnweightedRms, ValueNorm,
-    ValueSource, grouped_output_columns,
+    GateFunction, GateGranularity, GateNormOrder, GateProjection, GatedDelta, GluCap, GluLimit,
+    HeadNorm, HeadWeights, HistoryDomain, HistoryReads, HistoryRows, HistorySource,
+    HyperConnectionExit, HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights,
+    HyperConnections, Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, LatentExperts,
+    LayerNorm, LogScale, LowRank, LowRankGatedSite, MediaRowAttention, MessageController,
+    NGramConvolution, NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm,
+    OutputProjection, OutputRotary, PerLayerEntry, PerLayerInput, Pool, PoolNorm, PooledRows,
+    ProjectedRows, QueryKeys, QueryProjection, RecurrentDecay, RecurrentGate,
+    RecurrentHeadMapping, RelativeBias, ResidualForm, RmsNorm, Rotary, RotaryDivisors,
+    RotaryLayout, RotaryPair, RotaryPairing, RotaryPlacement, RouteNormalization, RoutedFfn,
+    RoutedInputBasis, Router, RouterBiasSpace, RouterInput, RowProducer, RowRounding,
+    ScoreFunction, Selection, SharedExpert, SharedExpertGate, ShortConv, ShortcutInput,
+    SinkhornInput, SinkhornSite, StateSpace, StaticSite, Sublayer, SublayerIndex, TokenDomain,
+    UnweightedRms, ValueNorm, ValueSource, grouped_output_columns,
 };
 pub use draft::{
     Affine, AffinePart, BlockAttention, BlockConvolutions, BlockLayout, CORRECTOR_FEATURES,
@@ -64,7 +64,7 @@ pub use vision::{
     VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeatureFraming, VisionFeedForward,
     VisionGatedConvolution, VisionGridLayout, VisionLinear, VisionLinearSite, VisionMerger,
     VisionNorm, VisionNormSite, VisionOperator, VisionPositions, VisionPreprocessing, VisionResampling,
-    VisionResize, VisionStem, VisionUp, VisionWeight,
+    VisionResize, VisionRotary, VisionStem, VisionUp, VisionWeight,
 };
 
 /// Stable identity selected by a family adapter after artifact recognition.
@@ -859,6 +859,14 @@ pub enum WeightKind {
     HyperConnectionFunction,
     HyperConnectionBase,
     HyperConnectionScale,
+    /// A static hyper-connection site's read, write and mix weights (sublayer
+    /// scope, or target scope for `ExitSite::Static`).
+    HyperConnectionRead,
+    HyperConnectionWrite,
+    HyperConnectionMix,
+    /// Shortcut MoE pre-mixer stream read and input RMSNorm (sublayer scope).
+    ShortcutStreamRead,
+    ShortcutInputNorm,
     /// A block-attention residual query (sublayer scope, or `Shared` in
     /// target scope for the exit query).
     BlockAttentionQuery(BlockAttentionStream),
@@ -912,6 +920,10 @@ pub enum WeightKind {
     PooledNorm,
     PooledNormBias,
     IndexerQuery,
+    /// Centered LayerNorm weight and bias applied to the indexer query input
+    /// before `IndexerQuery` (`IndexerQuery::pre_norm`).
+    IndexerQueryPreNorm,
+    IndexerQueryPreNormBias,
     /// An indexer's key projection: its pooled keys' projection, or its
     /// latent keys' (`IndexerKeys`).
     IndexerKey,
@@ -964,6 +976,9 @@ pub enum WeightKind {
     /// Per-expert output RMSNorm scale (`[experts, expert_hidden]`).
     ExpertOutputNorm,
     LatentDown,
+    /// Optional RMSNorm applied to the routed expert sum in latent space
+    /// before `LatentUp` (`LatentExperts::norm`).
+    LatentNorm,
     LatentUp,
     SharedGate,
     SharedUp,
@@ -2015,6 +2030,7 @@ mod tests {
             width: 2,
             query: IndexerQuery {
                 input: IndexerInput::QueryRank,
+                pre_norm: None,
                 projection: weight(&format!("{name}.indexer.q_b"), &[4, 3]),
                 norm: HeadNorm::None,
                 rounding: RowRounding::None,
@@ -2295,6 +2311,7 @@ mod tests {
             width: 2,
             query: IndexerQuery {
                 input: IndexerInput::Hidden,
+                pre_norm: None,
                 projection: weight("a.indexer.q", &[4, 4]),
                 norm: HeadNorm::Rms(rms("a.indexer.q_norm", 2)),
                 rounding: RowRounding::None,
@@ -2332,6 +2349,7 @@ mod tests {
                 width: 2,
                 query: IndexerQuery {
                     input: IndexerInput::Hidden,
+                    pre_norm: None,
                     projection: weight("a.indexer.q", &[4, 4]),
                     norm: HeadNorm::None,
                     rounding: RowRounding::None,
@@ -3129,6 +3147,7 @@ mod tests {
                     score: ScoreFunction::Sigmoid,
                     selection: ExpertSelection::TopK {
                         bias: Some(weight(&format!("{name}.bias"), &[4])),
+                        bias_space: RouterBiasSpace::Score,
                     },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -3146,6 +3165,7 @@ mod tests {
                 input_basis: None,
                 latent: None,
                 shared: None,
+                routed_input: None,
             })),
             post_conv: Some(short_conv(&format!("{name}.mlp_sconv"), HIDDEN, None)),
             output: OutputForm::Residual,

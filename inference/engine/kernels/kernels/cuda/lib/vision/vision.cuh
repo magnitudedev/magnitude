@@ -475,11 +475,15 @@ __device__ __forceinline__ void prepare_head(const u8 *source, u8 *target, bool 
         return normed ? (norm ? x * inverse * norm[i] : x * inverse) : x;
     };
     if (rotated) {
+        const float abs_log_base = fabsf(log_base);
+        const bool interleaved_axes = log_base < 0.0f;
         for (u32 i = lane; i < 2 * P; i += 32) {
             const float x = value(i);
             const float y = value(i + 2 * P);
-            const float frequency = expf(-log_base * float(i % P) / float(P));
-            const float angle = float(coordinates[i / P]) * frequency;
+            const u32 axis = i / P;
+            const float shift = (interleaved_axes && axis == 1u) ? 0.5f : 0.0f;
+            const float frequency = expf(-abs_log_base * (float(i % P) + shift) / float(P));
+            const float angle = float(coordinates[axis]) * frequency;
             float s, c;
             sincosf(angle, &s, &c);
             element::put<A>(target, i, x * c - y * s);
@@ -510,7 +514,7 @@ constexpr u32 ATTEND_THREADS = ATTEND_ROWS * 2; // four warps
 
 template <u32 WP> struct AttendShared {
     static constexpr u32 PITCH = WP + 8;
-    static constexpr u32 KEYS = WP <= 64 ? 64 : 32;
+    static constexpr u32 KEYS = WP <= 64 ? 64 : WP <= 112 ? 32 : 16;
     u16 q[ATTEND_ROWS * PITCH];
     u16 k[2][KEYS * PITCH];
     u16 v[2][KEYS * PITCH];

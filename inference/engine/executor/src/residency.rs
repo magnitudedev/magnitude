@@ -1569,16 +1569,13 @@ impl ResidencyStore {
                     scope,
                     kind: magnitude_family_contracts::WeightKind::ExpertOutputNorm,
                 };
-                let is_draft = plan.layers()[index].is_draft();
                 let weight = load
                     .weights()
                     .find(|weight| weight.role == role)
                     .ok_or_else(|| invalid(format!("streamed layer {index}'s CPU site has expert_output_norm without a planned weight")))?;
-                let source_artifact = if is_draft {
-                    draft.ok_or_else(|| invalid("a banked draft layer has no draft artifact"))?
-                } else {
-                    artifact
-                };
+                let source_artifact =
+                    crate::planning::banked_weight_artifact(weight, artifact, draft)
+                        .map_err(invalid)?;
                 read_expert_output_norm(source_artifact, weight).map(Some)
             })
             .collect::<Result<Vec<_>, WeightImportError>>()?;
@@ -1601,12 +1598,9 @@ impl ResidencyStore {
                         .programs
                         .import_entry(weight)
                         .map_err(|error| invalid(error.to_string()))?;
-                    let source_artifact = match weight.role.scope {
-                        magnitude_family_contracts::WeightScope::DraftSublayer(_) => {
-                            draft.ok_or_else(|| invalid("a banked draft layer has no draft artifact"))?
-                        }
-                        _ => artifact,
-                    };
+                    let source_artifact =
+                        crate::planning::banked_weight_artifact(weight, artifact, draft)
+                            .map_err(invalid)?;
                     let stored = Stored::from_gguf(source_artifact, &weight.descriptor)
                         .map_err(|error| invalid(error.to_string()))?;
                     regions.push(crate::experts::HomeRegionImport {
@@ -1649,12 +1643,9 @@ impl ResidencyStore {
         if plan.whole() {
             bank.import_whole(&mut |weight, records, record_at| {
                 let entry = self.programs.import_entry(weight).map_err(|error| error.to_string())?;
-                let source_artifact = match weight.role.scope {
-                    magnitude_family_contracts::WeightScope::DraftSublayer(_) => {
-                        draft.ok_or_else(|| "a banked draft layer has no draft artifact".to_owned())?
-                    }
-                    _ => artifact,
-                };
+                let source_artifact =
+                    crate::planning::banked_weight_artifact(weight, artifact, draft)
+                        .map_err(str::to_owned)?;
                 let stored = Stored::from_gguf(source_artifact, &weight.descriptor).map_err(|error| error.to_string())?;
                 if plan.resident {
                     let source = crate::resources::filled_import(weight, &stored, charges)
@@ -1903,7 +1894,7 @@ impl ResidencyStore {
                     actual_source,
                     crate::planning::resident_storage(
                         actual_source,
-                        crate::import_transforms::scaled_activations(descriptor),
+                        crate::planning::resident_activations(planned.role.kind, descriptor),
                         target,
                         layout,
                     )

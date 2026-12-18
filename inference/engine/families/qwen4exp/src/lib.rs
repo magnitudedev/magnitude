@@ -245,6 +245,7 @@ pub(crate) fn qsa_reads(
     let hidden = geometry.hidden;
     let query = IndexerQuery {
         input: IndexerInput::Hidden,
+        pre_norm: None,
         projection: weight("indexer.q_proj.weight", &[product(&[heads, width])?, hidden])?,
         norm: HeadNorm::Rms(geometry.rms(weight("indexer.q_norm.weight", &[width])?)),
         rounding: RowRounding::None,

@@ -459,6 +459,7 @@ mod tests {
             let width = latent.unwrap_or(HIDDEN);
             let relu2 = |up| FeedForwardUp::Plain {
                 activation: ActivationFunction::ReluSquared,
+                limit: None,
                 up,
             };
             Sublayer {
@@ -467,12 +468,14 @@ mod tests {
                     experts,
                     selected: 4,
                     intermediate: features,
+                    routed_input: None,
                     router: Router {
                         weight: tensor(name("ffn_gate_inp"), vec![experts, HIDDEN]),
                         input: RouterInput::Operator,
                         score: ScoreFunction::Sigmoid,
                         selection: ExpertSelection::TopK {
                             bias: Some(tensor(name("exp_probs_b"), vec![experts])),
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                         },
                         media_bias: None,
                         normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -486,6 +489,7 @@ mod tests {
                     latent: latent.map(|width| LatentExperts {
                         width,
                         down: tensor(name("ffn_latent_down"), vec![width, HIDDEN]),
+                        norm: None,
                         up: tensor(name("ffn_latent_up"), vec![HIDDEN, width]),
                     }),
                     shared: Some(SharedExpert {

@@ -15,6 +15,7 @@
 #define SELECT_SOFTMAX 0
 #define SELECT_SIGMOID 1
 #define SELECT_SQRT_SOFTPLUS 2
+#define SELECT_SIGMOID_LOGIT_BIAS 3
 #define SELECT_NONE 0
 #define SELECT_SUM 1
 #define SELECT_SUM_PLUS_EPSILON 2
@@ -39,7 +40,7 @@ void SELECT_FN(select_scores)(const int function, inout float values[SELECT_P], 
         total = seismic_subgroup_sum_f32(total); \
         [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) \
             values[i] = seismic_div_rn(values[i], total); \
-    } else if (function == SELECT_SIGMOID) { \
+    } else if (function == SELECT_SIGMOID || function == SELECT_SIGMOID_LOGIT_BIAS) { \
         [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) \
             values[i] = seismic_div_rn(1.0, 1.0 + precise_exp(-values[i])); \
     } else { \
@@ -83,15 +84,19 @@ void SELECT_FN(select_rank_at)(uint64_t logits_base, uint64_t bias_base, uint64_
     const uint lane = SEISMIC_LANE; \
     const uint held = selection_candidates(SELECT_E, lane); \
     float score[SELECT_P], ranked[SELECT_P]; \
-    [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) \
+    [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) { \
         score[i] = i < held \
             ? element_f32_at(logits_base + (row * uint64_t(SELECT_E) + uint64_t(lane + 32u * i)) * 4ul) \
             : 0.0; \
+        ranked[i] = score[i]; \
+    } \
     SELECT_FN(select_scores)(score_fn, score, held); \
-    [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) \
+    [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) { \
+        const float key_base = score_fn == SELECT_SIGMOID_LOGIT_BIAS ? ranked[i] : score[i]; \
         ranked[i] = i < held \
-            ? selection_ranked(score[i] + element_f32_at(bias_base + uint64_t(lane + 32u * i) * bias_stride * 4ul)) \
+            ? selection_ranked(key_base + element_f32_at(bias_base + uint64_t(lane + 32u * i) * bias_stride * 4ul)) \
             : SELECT_EXCLUDED; \
+    } \
     [[unroll]] for (uint i = 0u; i < SELECT_P; ++i) \
         if (i < held) \
             SELECTION_KEY(row, lane + 32u * i, ranked[i]); \

@@ -1374,7 +1374,8 @@ fn draft_program_plan(
                 operators::streams::StreamsMixing::Sinkhorn { input, numerics } => {
                     (input, numerics)
                 }
-                operators::streams::StreamsMixing::LowRank { .. } => {
+                operators::streams::StreamsMixing::LowRank { .. }
+                | operators::streams::StreamsMixing::Static => {
                     return Err(PlanError::Unsupported(
                         "draft layers admit Sinkhorn hyper-connections only",
                     ));

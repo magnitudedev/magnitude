@@ -917,14 +917,16 @@ common_chat_rendered_prompt common_chat_render_with_image_markers(
         }
     }
 
-    auto render_once = [&](const std::optional<json> & tools_override) -> common_chat_rendered_prompt {
+    auto render_once = [&](const autoparser::generation_params & render_inputs,
+                           const std::optional<json> & tools_override,
+                           const std::optional<json> & additional_override) -> common_chat_rendered_prompt {
         if (render_generation_prompt) {
             return common_chat_template_render_prompt(
-                tmpl, inputs, adjusted_messages, tools_override, additional_context);
+                tmpl, render_inputs, adjusted_messages, tools_override, additional_override);
         }
         return {
             common_chat_template_direct_apply_impl(
-                tmpl, inputs, adjusted_messages, tools_override, additional_context),
+                tmpl, render_inputs, adjusted_messages, tools_override, additional_override),
             "",
         };
     };
@@ -937,7 +939,7 @@ common_chat_rendered_prompt common_chat_render_with_image_markers(
         }
     }
     if (!has_custom_markers) {
-        return render_once(std::nullopt);
+        return render_once(inputs, std::nullopt, additional_context);
     }
 
     auto replace_all = [](std::string & s, const std::string & from, const std::string & to) {
@@ -983,9 +985,21 @@ common_chat_rendered_prompt common_chat_render_with_image_markers(
                     mask_json_strings(item, from, to);
                 }
             } else if (value.is_object()) {
+                bool any_key_changed = false;
                 for (auto [k, v] : value.items()) {
-                    (void) k;
+                    if (k.find(from) != std::string::npos) {
+                        any_key_changed = true;
+                    }
                     mask_json_strings(v, from, to);
+                }
+                if (any_key_changed) {
+                    json rebuilt = json::object();
+                    for (auto [k, v] : value.items()) {
+                        std::string nk = k;
+                        replace_all(nk, from, to);
+                        rebuilt[std::move(nk)] = std::move(v);
+                    }
+                    value = std::move(rebuilt);
                 }
             }
         };
@@ -995,7 +1009,8 @@ common_chat_rendered_prompt common_chat_render_with_image_markers(
         mask = "__TEMPLATE_IMG_MASK_" + std::to_string(counter) + "__";
         bool collides = json_contains_substr(adjusted_messages, mask)
             || json_contains_substr(inputs.tools, mask)
-            || json_contains_substr(inputs.extra_context, mask);
+            || json_contains_substr(inputs.extra_context, mask)
+            || (additional_context.has_value() && json_contains_substr(*additional_context, mask));
         for (const auto & marker : media_markers) {
             if (marker.find(mask) != std::string::npos) {
                 collides = true;
@@ -1013,21 +1028,37 @@ common_chat_rendered_prompt common_chat_render_with_image_markers(
         masked_tools = inputs.tools;
         mask_json_strings(*masked_tools, img_placeholder, mask);
     }
+    std::optional<json> masked_additional = additional_context;
+    if (masked_additional.has_value()) {
+        mask_json_strings(*masked_additional, img_placeholder, mask);
+    }
+    autoparser::generation_params masked_inputs = inputs;
+    if (!masked_inputs.extra_context.is_null()) {
+        mask_json_strings(masked_inputs.extra_context, img_placeholder, mask);
+    }
 
-    auto rendered = render_once(masked_tools);
+    auto rendered = render_once(masked_inputs, masked_tools, masked_additional);
     std::string rewritten;
     rewritten.reserve(rendered.prompt.size());
     size_t pos = 0;
     size_t marker_idx = 0;
     while (pos < rendered.prompt.size()) {
         size_t found = rendered.prompt.find(img_placeholder, pos);
-        if (found == std::string::npos || marker_idx >= media_markers.size()) {
+        if (found == std::string::npos) {
             rewritten.append(rendered.prompt, pos, std::string::npos);
             break;
+        }
+        if (marker_idx >= media_markers.size()) {
+            throw std::runtime_error(
+                "Rendered prompt contains more image placeholders than media markers");
         }
         rewritten.append(rendered.prompt, pos, found - pos);
         rewritten.append(media_markers[marker_idx++]);
         pos = found + img_placeholder.size();
+    }
+    if (marker_idx != media_markers.size()) {
+        throw std::runtime_error(
+            "Rendered prompt contains fewer image placeholders than media markers");
     }
     replace_all(rewritten, mask, img_placeholder);
     replace_all(rendered.generation_prompt, mask, img_placeholder);
@@ -1293,6 +1324,7 @@ static std::vector<std::string> specialized_handler_context_variables(specialize
         case specialized_handler::none:
             return { "enable_thinking" };
         case specialized_handler::ministral_3:
+            return { "reasoning_effort" };
         case specialized_handler::gpt_oss:
         case specialized_handler::functionary_v3_2:
         case specialized_handler::kimi_k2:
@@ -1396,7 +1428,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     const bool preserve_media_parts = !inputs.force_pure_content && (
         matched_handler == specialized_handler::inkling2 ||
         (matched_handler == specialized_handler::deepseek_v3_2 &&
-         src.find("<｜deepseek_image｜>") != std::string::npos)
+         src.find("<｜deepseek_image｜>") != std::string::npos) ||
+        (matched_handler == specialized_handler::ministral_3 &&
+         src.find("[IMG]") != std::string::npos)
     );
     params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps(), preserve_media_parts);
     params.tool_choice           = inputs.tool_choice;

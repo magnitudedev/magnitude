@@ -420,3 +420,129 @@ fn framed_token_budget_matches_deepseek41_grid_padding_and_bf16_rounding() {
     let patch1_base = 3 * 14 * 14;
     assert_eq!(vals[patch1_base + 13].to_bits(), expected_gray.to_bits());
 }
+
+#[test]
+fn longest_edge_resize_aligns_to_cells_and_caps_longest_side() {
+    // Pixtral / Mistral 5: patch = 14, merge = 2 (cell = 28), max_size = 1540 (55 * 28).
+    let proc = ImageProcessor::new(ImageProcessorConfig {
+        resize: ImageResize::LongestEdge { max_size: 1540 },
+        resampling: Resampling::BicubicF32,
+        patch: 14,
+        merge: 2,
+        frames: 1,
+        mean: [0.48145466, 0.4578275, 0.40821073],
+        std: [0.26862954, 0.26130258, 0.27577711],
+    })
+    .unwrap();
+
+    for (source, expected) in [
+        // Exact multiples of cell=28 within 1540 stay unchanged.
+        ((28, 28), (28, 28)),
+        ((448, 560), (448, 560)),
+        ((1540, 1540), (1540, 1540)),
+        // Smaller than 1540: ceil to multiples of 28.
+        ((1, 1), (28, 28)),
+        ((100, 300), (112, 308)),
+        ((480, 640), (504, 644)),
+        ((1000, 1000), (1008, 1008)),
+        // Larger than 1540: downscale by ratio = max(h, w) / 1540, floor, ceil to cell=28.
+        ((3080, 1540), (1540, 784)),
+        ((1540, 3080), (784, 1540)),
+        ((2000, 4000), (784, 1540)),
+        ((3000, 4000), (1176, 1540)),
+        // High aspect ratio within the 200:1 processor bound: short side aligns to 1 cell (28).
+        ((10, 1990), (28, 1540)),
+    ] {
+        assert_eq!(
+            proc.resized_size(source.0, source.1).unwrap(),
+            expected,
+            "source={source:?}"
+        );
+    }
+    // Aspect ratio exceeding 200:1 is rejected by processor validation.
+    assert!(proc.resized_size(1, 10000).is_err());
+
+    // When max_size is not a multiple of cell, aligned sides stay <= floor(max_size/cell)*cell.
+    let non_multiple = configured(14, 2, ImageResize::LongestEdge { max_size: 1000 });
+    assert_eq!(non_multiple.resized_size(1000, 1000).unwrap(), (980, 980));
+    assert_eq!(non_multiple.resized_size(2000, 1000).unwrap(), (980, 504));
+
+    // Rejects max_size smaller than one cell.
+    assert!(ImageProcessor::new(ImageProcessorConfig {
+        resize: ImageResize::LongestEdge { max_size: 27 },
+        resampling: Resampling::BicubicF32,
+        patch: 14,
+        merge: 2,
+        frames: 1,
+        mean: [0.0; 3],
+        std: [1.0; 3],
+    })
+    .is_err());
+}
+
+#[test]
+fn bicubic_f32_matches_opencv_unclipped_float_taps_and_changes_identity() {
+    // High-contrast step edge triggers negative bicubic lobes (a = -0.75) that
+    // remain unclipped and unquantized in float32 (unlike PIL Bicubic RGB8).
+    let mut source = RgbImage::new(4, 4);
+    for y in 0..4 {
+        for x in 0..4 {
+            let v = if x < 2 { 0u8 } else { 255u8 };
+            source.put_pixel(x, y, Rgb([v, v, v]));
+        }
+    }
+    let mut encoded = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(source)
+        .write_to(&mut encoded, ImageFormat::Png)
+        .unwrap();
+    let png = encoded.into_inner();
+
+    let cfg = |resampling| ImageProcessorConfig {
+        resize: ImageResize::LongestEdge { max_size: 8 },
+        resampling,
+        patch: 4,
+        merge: 2,
+        frames: 1,
+        mean: [0.0; 3],
+        std: [1.0; 3],
+    };
+    let f32_proc = ImageProcessor::new(cfg(Resampling::BicubicF32)).unwrap();
+    let pil_proc = ImageProcessor::new(cfg(Resampling::Bicubic)).unwrap();
+    assert_ne!(f32_proc.identity(), pil_proc.identity());
+
+    let prepared = f32_proc.prepare(&[png]).unwrap();
+    let pixels = prepared
+        .tensors()
+        .iter()
+        .find(|t| t.name() == "pixel_values")
+        .unwrap();
+    let vals: Vec<f32> = pixels
+        .data()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    // Output is 8x8 -> 2x2 patches of 4x4, 3 channels, 1 frame.
+    assert_eq!(pixels.shape(), &[4, 3 * 16]);
+    // Because the step edge is 0 -> 1 and OpenCV cubic (a = -0.75) overshoots
+    // without [0, 1] clamping, we must observe values < 0.0 and > 1.0!
+    assert!(vals.iter().any(|&v| v < -0.01), "expected negative overshoot in BicubicF32");
+    assert!(vals.iter().any(|&v| v > 1.01), "expected >1.0 overshoot in BicubicF32");
+
+    // Verify exact tap weight at x = 2 of 8 -> src = (2.5 * 4/8) - 0.5 = 0.75:
+    // i0 = 0, f = 0.75, idx = [0, 0, 1, 2], pixels = [0, 0, 0, 1],
+    // w3 = 1 - w0 - w1 - w2 = (-0.75)*(0.25^3 - 2*0.25^2 + 0.25)... wait: check exact formula!
+    let a = -0.75f32;
+    let f = 0.75f32;
+    let w0 = ((a * (f + 1.0) - 5.0 * a) * (f + 1.0) + 8.0 * a) * (f + 1.0) - 4.0 * a;
+    let w1 = ((a + 2.0) * f - (a + 3.0)) * f * f + 1.0;
+    let omf = 1.0 - f;
+    let w2 = ((a + 2.0) * omf - (a + 3.0)) * omf * omf + 1.0;
+    let w3 = 1.0 - w0 - w1 - w2;
+    // Patch (0, 0) row 0, col 2 (channel 0) is vals[2] (since vertical pixels are constant, sum(ty.w) == 1).
+    let expected_x2 = w3; // pixels at idx=[0,0,1,2] are [0, 0, 0, 1]
+    assert!(
+        (vals[2] - expected_x2).abs() < 1e-6,
+        "got {}, expected {expected_x2}",
+        vals[2]
+    );
+}

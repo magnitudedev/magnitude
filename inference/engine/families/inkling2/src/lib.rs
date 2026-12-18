@@ -31,7 +31,7 @@ use magnitude_family_contracts::{
     FeedForwardUp, GateFunction, GateGranularity, GluLimit, HeadNorm, HistoryRows, HistorySource,
     ImportTransform, InputNorm, InputSemantics, LogScale, MediaRowAttention, MessageController,
     ModelDefinition, Operator, OutputForm, OutputProjection, ProjectedRows, QueryKeys,
-    QueryProjection, RelativeBias, ResidualForm, RmsNorm, Rotary, RouteNormalization, RoutedFfn,
+    QueryProjection, RelativeBias, ResidualForm, RmsNorm, Rotary, RouteNormalization, RoutedFfn, RouterBiasSpace,
     Router, RouterInput, RowProducer, RowRounding, ScoreFunction, Sublayer, TokenDomain,
     UnweightedRms, ValueNorm, ValueSource, WeightDescriptor, checked_product,
 };
@@ -457,7 +457,10 @@ fn bind_physical_layer(
             weight: router_w,
             input: RouterInput::Operator,
             score: ScoreFunction::Sigmoid,
-            selection: ExpertSelection::TopK { bias: router_bias },
+            selection: ExpertSelection::TopK {
+                bias: router_bias,
+                bias_space: RouterBiasSpace::Score,
+            },
             media_bias: None,
             normalization: RouteNormalization::SumPlusEpsilon(binders::ROUTE_EPSILON),
             scale: expert_weights_scale,
@@ -474,6 +477,7 @@ fn bind_physical_layer(
         input_basis: None,
         latent: None,
         shared: None,
+        routed_input: None,
     });
 
     let (controllers, loop_msg_queries) = match loop_layout {

@@ -634,6 +634,25 @@ impl ExpertBankPlan {
     }
 }
 
+/// Select the GGUF artifact storing a banked `WeightPlan` from its planned
+/// `ArtifactComponentKind` — single owner across bank storage lookup,
+/// expert output norm reads, home imports, and bulk whole-bank imports.
+pub(crate) fn banked_weight_artifact<'a>(
+    weight: &WeightPlan,
+    target: &'a magnitude_artifacts::gguf::GgufArtifact,
+    draft: Option<&'a magnitude_artifacts::gguf::GgufArtifact>,
+) -> Result<&'a magnitude_artifacts::gguf::GgufArtifact, &'static str> {
+    match weight.component.kind {
+        crate::planning::ArtifactComponentKind::Target => Ok(target),
+        crate::planning::ArtifactComponentKind::Draft => {
+            draft.ok_or("a banked draft layer has no draft artifact")
+        }
+        crate::planning::ArtifactComponentKind::Projector => {
+            Err("a banked layer cannot come from a projector artifact")
+        }
+    }
+}
+
 impl ExpertBankPlan {
     /// Where each physical expert stack is stored in `artifact`, in
     /// physical-stack order (`0..num_stacks`), one of each routed tensor of
@@ -648,14 +667,9 @@ impl ExpertBankPlan {
     ) -> Result<Vec<RecordTensors<StoredStack>>, String> {
         self.stacks()
             .map(|layer| {
-                let source_artifact = match layer.scope {
-                    WeightScope::DraftSublayer(_) => {
-                        draft.ok_or("a banked draft layer has no draft artifact")?
-                    }
-                    _ => artifact,
-                };
                 let record = &self.groups()[layer.group].record;
                 layer.resident.as_ref().try_map(|kind, weight| {
+                    let source_artifact = banked_weight_artifact(weight, artifact, draft)?;
                     let stored = crate::residency::Stored::from_gguf(source_artifact, &weight.descriptor)
                         .map_err(|error| error.to_string())?;
                     let name = &weight.descriptor.name;

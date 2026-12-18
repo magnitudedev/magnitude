@@ -501,12 +501,14 @@ mod tests {
                     experts,
                     selected: 4,
                     intermediate: features,
+                    routed_input: None,
                     router: Router {
                         weight: tensor(name("ffn_gate_inp"), vec![experts, HIDDEN]),
                         input: RouterInput::Operator,
                         score: ScoreFunction::Sigmoid,
                         selection: ExpertSelection::TopK {
                             bias: Some(tensor(name("exp_probs_b"), vec![experts])),
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                         },
                         media_bias: None,
                         normalization: RouteNormalization::SumPlusEpsilon(1e-6),

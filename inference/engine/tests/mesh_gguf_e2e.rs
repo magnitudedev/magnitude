@@ -3445,7 +3445,7 @@ fn verify_streamed_bank_ep_invariants(
         if exp.total_shared_intermediate.is_some() {
             assert_eq!(
                 exp.owns_shared,
-                r_idx == 0,
+                exp.latent_width.is_some() || r_idx == 0,
                 "{label}: rank {r_idx} owns_shared invariant mismatch"
             );
             assert_eq!(
@@ -4137,7 +4137,7 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
                 );
                 assert_eq!(
                     exp.owns_shared,
-                    shared_owner == Some(r_idx),
+                    exp.latent_width.is_some() || shared_owner == Some(r_idx),
                     "rank {r_idx} owns_shared mismatch"
                 );
             }

@@ -15,9 +15,9 @@ use magnitude_family_common::{HeaderError, Metadata, Tensors};
 use magnitude_family_contracts::{
     ActivationFunction, Attention, AttentionGate, AttentionSinks, DenseFfn, ExpertSelection,
     FeedForwardUp,
-    GateFunction, GatedDelta, HeadNorm, HistoryRows, HistorySource, MediaRowAttention,
+    GateFunction, GateNormOrder, GatedDelta, HeadNorm, HistoryRows, HistorySource, MediaRowAttention,
     GateProjection, Operator, ProjectedRows, RecurrentDecay, RecurrentGate, RowProducer, RowRounding, TokenDomain, OutputProjection, QueryKeys, QueryProjection, RecurrentHeadMapping, RmsNorm,
-    Rotary, RouteNormalization, RoutedFfn, Router,
+    Rotary, RouteNormalization, RoutedFfn, Router, RouterBiasSpace,
     RouterInput, ScoreFunction, SharedExpert, SharedExpertGate, ValueNorm, ValueSource,
     WeightDescriptor, checked_product,
 };
@@ -366,6 +366,8 @@ impl Geometry {
             key_heads: self.recurrent_key_heads,
             value_heads,
             width: self.recurrent_width,
+            value_width: None,
+            householder_steps: 1,
             head_mapping: RecurrentHeadMapping::Tiled,
             query_key_value,
             convolution,
@@ -374,6 +376,7 @@ impl Geometry {
                 alpha,
                 time_bias: weight("ssm_dt.bias", &[value_heads])?,
                 decay: weight("ssm_a", &[value_heads])?,
+                decay_min: None,
             },
             // The engine's own choice, not the model's: Qwen's L2 norm of q and
             // k (FLA's l2norm) adds 1e-6 to the sum of squares, and the engine
@@ -382,6 +385,7 @@ impl Geometry {
             // judged with that choice.
             key_norm_epsilon: self.epsilon * self.recurrent_width as f64,
             norm: self.rms(weight("ssm_norm.weight", &[self.recurrent_width])?),
+            gate_norm_order: GateNormOrder::NormBeforeGate,
             output_gate: RecurrentGate {
                 projection: GateProjection::Full(gate_projection),
                 function: output_gate,
@@ -403,7 +407,10 @@ impl Geometry {
                     weight: weight("ffn_gate_inp.weight", &[e.count, hidden])?,
                     input: RouterInput::Operator,
                     score: ScoreFunction::Softmax,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::Sum,
                     scale: 1.0,
@@ -434,6 +441,7 @@ impl Geometry {
                     )?),
                     output_norm: None,
                 }),
+                routed_input: None,
             }))
         } else {
             Operator::DenseFfn(Box::new(DenseFfn {

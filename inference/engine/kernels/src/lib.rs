@@ -33,6 +33,17 @@ pub fn situ_limit_word(gate_cap: f32, up_cap: f32) -> u64 {
     (g << 16) | u
 }
 
+/// Encode clamped ReLU² (`(cap · tanh(max(x, 0) / cap))²`) as the `activation`
+/// code passed to `activate` (`functions.seismic`): upper 16 bits hold the
+/// positive finite BF16 bit pattern of `cap`, lower 8 bits hold `4`.
+pub fn clamped_relu2_code(cap_bf16: u16) -> i32 {
+    assert!(
+        cap_bf16 > 0 && cap_bf16 < 0x7F80,
+        "clamped ReLU² cap must be positive finite BF16, got 0x{cap_bf16:04x}"
+    );
+    ((u32::from(cap_bf16) << 16) | 4) as i32
+}
+
 /// The threadgroups of a decode landing launch (`routed_land`) as the grid
 /// word its route writes while it lands (`resolve`'s `land_groups`):
 /// streaming_words.seismic's LAND_THREADGROUPS, which every backend's

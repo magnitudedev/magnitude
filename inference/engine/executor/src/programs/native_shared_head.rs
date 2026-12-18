@@ -743,6 +743,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 },
                 None,
                 Some(mixed),
+                None,
                 &mut weights,
                 &mut constants,
                 None,

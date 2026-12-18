@@ -234,6 +234,7 @@ struct IndexerShapeKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoolShapeKey {
+    Identity,
     Mean,
     Gated(bool),
 }
@@ -908,12 +909,10 @@ fn block_geometry_shape<'a>(
                         }
                     };
                     let pool = match &read.keys.pool {
+                        Pool::Identity => PoolShapeKey::Identity,
                         Pool::Mean => PoolShapeKey::Mean,
                         Pool::SoftmaxGated { position, .. } => {
                             PoolShapeKey::Gated(position.is_some())
-                        }
-                        Pool::Identity => {
-                            unreachable!("selected_read admits pooling of two rows or more")
                         }
                     };
                     let query_norm_epsilon = match &read.indexer.query.norm {

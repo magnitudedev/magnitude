@@ -3446,6 +3446,7 @@ fn selected_definition(gated: bool) -> ModelDefinition {
         width: 64,
         query: IndexerQuery {
             input: IndexerInput::Hidden,
+            pre_norm: None,
             projection: WeightDescriptor::stored("indexer_q", vec![128, hidden]),
             norm: HeadNorm::Rms(norm("indexer_q_norm")),
             rounding: RowRounding::None,

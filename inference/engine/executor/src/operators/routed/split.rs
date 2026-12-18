@@ -74,7 +74,7 @@ pub(crate) fn split(routed: &RoutedFfn, geometry: &Decoder) -> (SplitForm, Split
                         SinkhornInput::OwnSite => 0,
                     },
                 ),
-                HyperConnectionMixing::Sinkhorn { .. } => (0, 0),
+                HyperConnectionMixing::Sinkhorn { .. } | HyperConnectionMixing::Static => (0, 0),
             }
         }
         _ => (0, 0),

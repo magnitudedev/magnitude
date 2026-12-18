@@ -35,6 +35,7 @@ members = [
   "engine/families/glm5next",
   "engine/families/inkling2",
   "engine/families/ergo",
+  "engine/families/nemochonk",
   "engine/families/registry",
   "engine/templates",
   "engine/serving",
@@ -170,6 +171,7 @@ seismic-build = { path = "seismic/build" }
 magnitude-service-contracts = { path = "service/contracts" }
 magnitude-service-utils = { path = "service/utils" }
 magnitude-service-models = { path = "service/models" }
+magnitude-family-nemochonk = { path = "engine/families/nemochonk" }
 anyhow = "1.0.100"
 async-trait = "0.1.92"
 axum = "0.8.9"

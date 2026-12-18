@@ -2867,7 +2867,7 @@ mod tests {
         use magnitude_artifacts::ArtifactIdentity;
         use magnitude_family_contracts::{
             ActivationDType, CellReduction, MergerStage, PositionSampling, VisionActivation,
-            VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
+            VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock, VisionRotary,
             VisionDescription, VisionFeedForward, VisionLinear, VisionMerger, VisionNorm,
             VisionOperator, VisionPositions, VisionPreprocessing, VisionResampling, VisionResize,
             VisionStem, VisionUp, WeightDescriptor,
@@ -2904,7 +2904,7 @@ mod tests {
                     query_norm: None,
                     key_norm: None,
                     value_norm: None,
-                    rotary_base: Some(10000.0),
+                    rotary: Some(VisionRotary::standard(10000.0)),
                     scale: VisionAttentionScale::InverseSqrtWidth,
                     span,
                     output: linear(&format!("{prefix}.o"), 128, 128),
@@ -3095,6 +3095,7 @@ mod tests {
                     start: Some(stored("v.token_embd.img_start", &[128])),
                     row_end: Some(stored("v.image_newline", &[128])),
                     end: Some(stored("v.token_embd.img_end", &[128])),
+                    row_end_on_last_row: false,
                 }),
             },
         };

@@ -365,7 +365,7 @@ impl CheckedBankEntries {
         ];
         let general = |binding: crate::GeneralRoutedBinding| CheckedRoute::General {
             select: [
-                ("NW", binding.norm),
+                ("NW", binding.shortcut_norm.unwrap_or(binding.norm)),
                 ("RNW", binding.router_norm),
                 ("RW", binding.router),
                 ("A", binding.activation),
