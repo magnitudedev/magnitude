@@ -55,7 +55,7 @@ use magnitude_service_models::{
 use sha2::{Digest, Sha256};
 
 use super::assessor::{
-    ModelAssessor, assess_rungs_prepared, map_model_placement, map_model_residency,
+    ModelAssessor, map_model_placement, map_model_residency,
     model_assessment_with_tight_fit, performance_depths, preparation_error, tiers_for_choice,
     tight_fit_from_execution,
 };
@@ -65,7 +65,17 @@ use super::inspection_progress::InspectionProgress;
 /// Concurrent header requests while classifying a repository's files.
 const HEADER_CONCURRENCY: usize = 12;
 /// Versions a search recommendation assesses at once.
-const SEARCH_RECOMMENDATION_BATCH: usize = 4;
+const SEARCH_RECOMMENDATION_BATCH: usize = 2;
+/// Hard ceiling on target versions assessed during a single repository quick check so giant
+/// 30–60 quant repositories never stall Explore or peg CPU.
+const MAX_SEARCH_RECOMMENDATION_VERSIONS: usize = 8;
+/// Soft wall-clock budget for `search_recommendation` (strictly below `preview.rs`'s 30s hard
+/// `RECOMMENDATION_TIMEOUT`). Once at least one batch has settled and this budget has elapsed,
+/// return and cache the best recommendation found so far rather than timing out to `Unknown`
+/// and discarding completed work.
+const SEARCH_RECOMMENDATION_SOFT_BUDGET: std::time::Duration = std::time::Duration::from_secs(18);
+/// Versions the disk-cached repository search recommendation format.
+const SEARCH_RECOMMENDATION_CACHE_VERSION: &str = "search-recommendation.v1";
 const MAX_LOCAL_SCAN_DEPTH: usize = 2;
 /// Drafters "in this folder" are the folder's own files, never a subfolder's.
 const DRAFTER_SCAN_DEPTH: usize = 1;
@@ -330,17 +340,17 @@ impl DrafterFolder {
 
 /// One classified complete GGUF of a candidate. A file whose header is invalid stays a target
 /// version with `unreadable` naming why, so the rest of its repository is still inspected.
-struct ClassifiedGroup {
-    group: GgufGroup,
-    role: CandidateFileRole,
-    header_digest: String,
-    local_digest: Option<String>,
+pub(super) struct ClassifiedGroup {
+    pub(super) group: GgufGroup,
+    pub(super) role: CandidateFileRole,
+    pub(super) header_digest: String,
+    pub(super) local_digest: Option<String>,
     /// The `local:` ID a group read on this computer has.
-    local_id: Option<ModelId>,
-    quantization: Option<String>,
-    embedded_mtp: bool,
-    base_repositories: BTreeSet<String>,
-    unreadable: Option<String>,
+    pub(super) local_id: Option<ModelId>,
+    pub(super) quantization: Option<String>,
+    pub(super) embedded_mtp: bool,
+    pub(super) base_repositories: BTreeSet<String>,
+    pub(super) unreadable: Option<String>,
 }
 
 /// What the release bundle says about each catalog model, for matching models without declared
@@ -1868,7 +1878,38 @@ impl ManagedModelCandidates {
         method: ModelMethod,
         context_choice: ContextChoice,
     ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
+        self.assess_in_with_context_cancellable(
+            environment,
+            target,
+            drafter,
+            method,
+            context_choice,
+            None,
+        )
+    }
+
+    fn assess_in_with_context_cancellable<'a>(
+        &'a self,
+        environment: &'a Arc<AssessmentEnvironment>,
+        target: &'a TargetMaterial,
+        drafter: Option<&'a DrafterMaterial>,
+        method: ModelMethod,
+        context_choice: ContextChoice,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> BoxFuture<'a, Result<CachedModelAssessment, InventoryError>> {
         Box::pin(async move {
+            let is_cancelled = || {
+                cancelled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            if is_cancelled() {
+                return Err(InventoryError::ModelOperation {
+                    code: "assessment_cancelled".to_owned(),
+                    message: "model assessment cancelled".to_owned(),
+                    retryable: true,
+                });
+            }
             let evidence = assessment_evidence(
                 &environment.id,
                 &target.identity,
@@ -1880,12 +1921,25 @@ impl ManagedModelCandidates {
                 return Ok(cached);
             }
             let _admitted = self.gates.lock(evidence.clone()).await;
+            if is_cancelled() {
+                return Err(InventoryError::ModelOperation {
+                    code: "assessment_cancelled".to_owned(),
+                    message: "model assessment cancelled".to_owned(),
+                    retryable: true,
+                });
+            }
             if let Some(cached) = self.read_cached_assessment(&evidence).await {
                 return Ok(cached);
             }
             let _share = self.host.share().await;
             let (prepared, fallback_context) = self
-                .prepare_material(environment, target, drafter, method)
+                .prepare_material_cancellable(
+                    environment,
+                    target,
+                    drafter,
+                    method,
+                    cancelled.as_ref(),
+                )
                 .await?;
             let context = match prepared.as_ref() {
                 PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
@@ -1902,7 +1956,7 @@ impl ManagedModelCandidates {
             let depths = profile.performance_context_tokens.clone();
             let check_tight_fit = context_choice.is_auto();
             let finish_environment = Arc::clone(environment);
-            let (assessed, tight_fit) = magnitude_service_utils::blocking::run(move || {
+            let finish_work = move || {
                 let outcome = finish_model_assessment_at_tiers(
                     &prepared,
                     &finish_environment.setup,
@@ -1927,10 +1981,24 @@ impl ManagedModelCandidates {
                 } else {
                     None
                 };
-                Ok::<_, magnitude_engine::assessment::ModelAssessmentError>((outcome, tight_fit))
-            })
-            .await
-            .map_err(preparation_error)?;
+                Ok::<_, magnitude_engine::assessment::ModelAssessmentError>(Box::new((
+                    outcome, tight_fit,
+                )))
+            };
+            let finish_boxed = match cancelled.as_ref() {
+                Some(flag) => Box::pin(self.assessor.run_preparation_cancellable(flag, finish_work))
+                    .await
+                    .ok_or_else(|| InventoryError::ModelOperation {
+                        code: "assessment_cancelled".to_owned(),
+                        message: "model assessment cancelled".to_owned(),
+                        retryable: true,
+                    })?
+                    .map_err(preparation_error)?,
+                None => Box::pin(self.assessor.run_preparation(finish_work))
+                    .await
+                    .map_err(preparation_error)?,
+            };
+            let (assessed, tight_fit) = *finish_boxed;
             let key = ServableModelBundleKey(format!(
                 "candidate_{:x}",
                 Sha256::digest(evidence.as_bytes())
@@ -1959,6 +2027,18 @@ impl ManagedModelCandidates {
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
     ) -> Result<(Arc<PreparedModelAssessment>, u32), InventoryError> {
+        self.prepare_material_cancellable(environment, target, drafter, method, None)
+            .await
+    }
+
+    async fn prepare_material_cancellable(
+        &self,
+        environment: &Arc<super::environment::AssessmentEnvironment>,
+        target: &TargetMaterial,
+        drafter: Option<&DrafterMaterial>,
+        method: ModelMethod,
+        cancelled: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(Arc<PreparedModelAssessment>, u32), InventoryError> {
         if let Some(bundle) = bundle_for_assessment(target, drafter, method) {
             let prepared = Box::pin(self.assessor.prepare_bundle_cached(environment, bundle))
                 .await
@@ -1979,12 +2059,19 @@ impl ManagedModelCandidates {
         } else {
             let (paths, source) = self.candidate_header_source(target, drafter, method)?;
             let setup_environment = Arc::clone(environment);
-            let (prepared, fallback_context) = self
-                .assessor
-                .run_preparation(move || {
-                    source.prepare(&paths, &setup_environment.setup.structure)
-                })
-                .await?;
+            let work = move || source.prepare(&paths, &setup_environment.setup.structure);
+            let (prepared, fallback_context) = match cancelled {
+                Some(flag) => self
+                    .assessor
+                    .run_preparation_cancellable(flag, work)
+                    .await
+                    .ok_or_else(|| InventoryError::ModelOperation {
+                        code: "assessment_cancelled".to_owned(),
+                        message: "model preparation cancelled".to_owned(),
+                        retryable: true,
+                    })??,
+                None => self.assessor.run_preparation(work).await?,
+            };
             Ok((Arc::new(prepared), fallback_context))
         }
     }
@@ -2013,7 +2100,7 @@ impl ManagedModelCandidates {
             ))
             .await?;
             Ok(
-                Box::pin(assess_rungs_prepared(prepared, Arc::clone(environment)))
+                Box::pin(self.assessor.assess_rungs_prepared(prepared, Arc::clone(environment)))
                     .await?
                     .map(|(_, rungs)| (method.clone(), rungs)),
             )
@@ -2047,7 +2134,7 @@ impl ManagedModelCandidates {
                 ))
                 .await?;
                 Ok(
-                    Box::pin(assess_rungs_prepared(prepared, Arc::clone(environment)))
+                    Box::pin(self.assessor.assess_rungs_prepared(prepared, Arc::clone(environment)))
                         .await?
                         .map(|(_, rungs)| (method, rungs)),
                 )
@@ -2082,7 +2169,7 @@ impl ManagedModelCandidates {
                 ))
                 .await?;
                 let plain =
-                    Box::pin(assess_rungs_prepared(plain_prepared, Arc::clone(&environment)))
+                    Box::pin(self.assessor.assess_rungs_prepared(plain_prepared, Arc::clone(&environment)))
                         .await?;
                 let drafted = match drafter_choice {
                     DrafterChoice::None => None,
@@ -2130,7 +2217,7 @@ impl ManagedModelCandidates {
                 ))
                 .await?;
                 let rungs =
-                    Box::pin(assess_rungs_prepared(prepared, Arc::clone(&environment))).await?;
+                    Box::pin(self.assessor.assess_rungs_prepared(prepared, Arc::clone(&environment))).await?;
                 (rungs, None)
             }
         };
@@ -2723,6 +2810,23 @@ impl ManagedModelCandidates {
         identity: Option<String>,
         material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
     ) -> Option<CachedModelAssessment> {
+        self.version_assessment_cancellable(group, identity, material, None)
+            .await
+    }
+
+    async fn version_assessment_cancellable(
+        &self,
+        group: &ClassifiedGroup,
+        identity: Option<String>,
+        material: impl std::future::Future<Output = Result<TargetMaterial, InventoryError>>,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Option<CachedModelAssessment> {
+        if cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return None;
+        }
         if let Some(detail) = &group.unreadable {
             return Some(super::assessor::unreadable_assessment(detail.clone()));
         }
@@ -2740,10 +2844,18 @@ impl ManagedModelCandidates {
             .await
             .map_err(|error| tracing::warn!(%error, "candidate version material is unavailable"))
             .ok()?;
-        self.assess(&material, None, ModelMethod::Plain)
-            .await
-            .map_err(|error| tracing::warn!(%error, "candidate version assessment failed"))
-            .ok()
+        let environment = self.assessor.environment();
+        self.assess_in_with_context_cancellable(
+            &environment,
+            &material,
+            None,
+            ModelMethod::Plain,
+            ContextChoice::Auto,
+            cancelled,
+        )
+        .await
+        .map_err(|error| tracing::warn!(%error, "candidate version assessment failed"))
+        .ok()
     }
 
     /// A version's verdict is the one adding it gives the installed model: its target and
@@ -2920,16 +3032,37 @@ impl ManagedModelCandidates {
 
     /// The version a repository's inspection would recommend, assessing only what that choice
     /// needs. The recommended version is the largest that fits, served at a working context, that
-    /// keeps up (`recommended_version`). So versions are assessed largest first, a batch at a
-    /// time in parallel, and the search stops at the first batch whose best version is served at
-    /// a working context and keeps up: every version after it is smaller. A repository none of
-    /// whose versions keeps up is assessed whole. Drafters aren't composed: the verdict is the
-    /// target's own.
+    /// keeps up (`recommended_version`). Results are cached persistently on disk per
+    /// `(environment, repository, commit)` so repeat launches need zero Hub header downloads.
+    /// Versions are assessed largest first in small batches, stopping early once a Resident
+    /// winner settles, pruning intermediate quants that cannot fit Resident once a fast Streamed
+    /// winner settles on discrete GPUs, probing the smallest quant immediately when the largest
+    /// quants do not fit, and capping total versions evaluated per repository.
     async fn search_recommendation(
         &self,
         repository: &HuggingFaceRepositoryId,
         commit: &str,
     ) -> Result<SearchRecommendation, InventoryError> {
+        let environment = self.assessor.environment();
+        let cache_key = search_recommendation_cache_key(&environment.id, repository, commit);
+        {
+            let store = Arc::clone(self.models());
+            let key = cache_key.clone();
+            if let Some(cached) =
+                magnitude_service_utils::blocking::run(move || store.read_search_recommendation(&key))
+                    .await
+            {
+                tracing::debug!(
+                    repository = %repository.as_str(),
+                    commit,
+                    "search recommendation disk cache hit"
+                );
+                return Ok(cached);
+            }
+        }
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+        let discrete_vram_ceiling = discrete_vram_ceiling_bytes(&environment);
         let started = std::time::Instant::now();
         let snapshot = self.snapshot(repository.as_str(), commit).await?;
         let snapshot_ms = started.elapsed().as_millis();
@@ -2954,6 +3087,7 @@ impl ManagedModelCandidates {
                 std::cmp::Reverse(group.size_bytes()),
             )
         });
+        let mut remaining: std::collections::VecDeque<GgufGroup> = order.into();
         let mut reference: Option<Vec<u8>> = {
             let store = Arc::clone(self.models());
             let repository = snapshot.repository.clone();
@@ -2967,12 +3101,29 @@ impl ManagedModelCandidates {
             .await
         };
         let mut assessed: Vec<(ClassifiedGroup, Option<CachedModelAssessment>)> = Vec::new();
-        for batch in order.chunks(SEARCH_RECOMMENDATION_BATCH) {
+        let mut probed_smallest = false;
+        while !remaining.is_empty() {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(SearchRecommendation::Unknown);
+            }
+            if !assessed.is_empty() && started.elapsed() >= SEARCH_RECOMMENDATION_SOFT_BUDGET {
+                break;
+            }
+            let budget = MAX_SEARCH_RECOMMENDATION_VERSIONS.saturating_sub(assessed.len());
+            if budget == 0 {
+                break;
+            }
+            let batch_len = SEARCH_RECOMMENDATION_BATCH.min(budget).min(remaining.len());
+            let batch: Vec<GgufGroup> = remaining.drain(..batch_len).collect();
             let references = reference.as_deref().into_iter().collect::<Vec<_>>();
             let snapshot_ref = &snapshot;
-            let checks = batch.iter().cloned().map(|group| {
+            let checks = batch.into_iter().map(|group| {
                 let references = &references;
+                let cancelled = Arc::clone(&cancelled);
                 async move {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return None;
+                    }
                     let read = std::time::Instant::now();
                     let classified = self
                         .classify_hugging_face_group(snapshot_ref, group, references)
@@ -2980,6 +3131,9 @@ impl ManagedModelCandidates {
                         .ok()?;
                     let read_ms = read.elapsed().as_millis();
                     if !matches!(classified.role, CandidateFileRole::Target { .. }) {
+                        return None;
+                    }
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         return None;
                     }
                     let assess = std::time::Instant::now();
@@ -2993,10 +3147,11 @@ impl ManagedModelCandidates {
                         .cached_hugging_face_identity(snapshot_ref, &classified.group, None)
                         .await;
                     let assessment = self
-                        .version_assessment(
+                        .version_assessment_cancellable(
                             &classified,
                             identity,
                             self.hugging_face_target(snapshot_ref, shard_paths, None),
+                            Some(cancelled),
                         )
                         .await;
                     tracing::debug!(
@@ -3023,38 +3178,15 @@ impl ManagedModelCandidates {
                 })
                 .await;
             }
-            let best = recommended_version(
-                assessed.iter().map(|(group, assessment)| (group, assessment.as_ref())),
-            );
-            // Largest first: once the best so far is a quant held in memory, served at a working
-            // context, that keeps up (or, before speed measurements exist, is Q4_K-class, matching
-            // `recommended_version`), every version not yet assessed is smaller, so none can beat
-            // it. Likewise, when every target in the opening batch is refused for a model-wide
-            // header reason (architecture, unrecognized tensor, tied output head, etc.), smaller
-            // quants of the same model carry the same refusal.
-            let settled = best.is_some_and(|index| {
-                !full_precision(&assessed[index].0)
-                    && matches!(
-                        assessed[index].1.as_ref().map(|assessment| &assessment.profile),
-                        Some(ModelAssessment::Fits { profile, served, residency: residency @ ModelResidency::Resident { .. }, .. })
-                            if working_context(profile, served)
-                                && match comparison_speed(served, residency) {
-                                    Some(speed) => speed >= TARGET_TOKENS_PER_SECOND,
-                                    None => assessed[index]
-                                        .0
-                                        .quantization
-                                        .as_deref()
-                                        .is_some_and(is_q4_k_class),
-                                }
-                    )
-            });
-            let refused_model_wide = !assessed.is_empty()
-                && assessed.iter().all(|(_, assessment)| {
-                    assessment
-                        .as_ref()
-                        .is_some_and(|assessment| is_model_wide_unsupported(&assessment.profile))
-                });
-            if settled || refused_model_wide {
+            if matches!(
+                prune_search_recommendation_queue(
+                    &assessed,
+                    &mut remaining,
+                    &mut probed_smallest,
+                    discrete_vram_ceiling,
+                ),
+                SearchProgress::Done
+            ) {
                 break;
             }
         }
@@ -3088,8 +3220,8 @@ impl ManagedModelCandidates {
                     .filter(|version| matches!(version.assessment, Some(ModelAssessment::DoesNotFit { .. })))
                     .min_by_key(|version| version.size_bytes)
             });
-        if let Some(version) = shown {
-            return Ok(match version.assessment.clone() {
+        let recommendation = if let Some(version) = shown {
+            match version.assessment.clone() {
                 Some(assessment) => SearchRecommendation::Version(HuggingFaceRecommendedVersion {
                     label: version.label.clone(),
                     model_id: version.model_id.clone(),
@@ -3098,22 +3230,32 @@ impl ManagedModelCandidates {
                     assessment,
                 }),
                 None => SearchRecommendation::Unknown,
-            });
-        }
-        // Every version was assessed and the engine refused each: the reasons of the largest.
-        let refused = versions
-            .iter()
-            .filter_map(|version| match &version.assessment {
-                Some(ModelAssessment::Unsupported { reasons, .. }) => Some(reasons.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        Ok(match refused.first() {
-            Some(reasons) if refused.len() == versions.len() && !versions.is_empty() => {
-                SearchRecommendation::Unsupported(reasons.clone())
             }
-            _ => SearchRecommendation::Unknown,
-        })
+        } else {
+            // Every version was assessed and the engine refused each: the reasons of the largest.
+            let refused = versions
+                .iter()
+                .filter_map(|version| match &version.assessment {
+                    Some(ModelAssessment::Unsupported { reasons, .. }) => Some(reasons.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            match refused.first() {
+                Some(reasons) if refused.len() == versions.len() && !versions.is_empty() => {
+                    SearchRecommendation::Unsupported(reasons.clone())
+                }
+                _ => SearchRecommendation::Unknown,
+            }
+        };
+        if !matches!(recommendation, SearchRecommendation::Unknown) {
+            let store = Arc::clone(self.models());
+            let to_cache = recommendation.clone();
+            magnitude_service_utils::blocking::run(move || {
+                store.write_search_recommendation(&cache_key, &to_cache);
+            })
+            .await;
+        }
+        Ok(recommendation)
     }
 
     // Inspection -----------------------------------------------------------------------------
@@ -6551,6 +6693,204 @@ fn preview_headers(prepared: &magnitude_service_models::PreparedPreview) -> BTre
             Some((component.path.clone(), header.digest.clone()))
         })
         .collect()
+}
+
+pub(super) struct CancelOnDrop(pub(super) Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn search_recommendation_cache_key(
+    environment: &AssessmentEnvironmentId,
+    repository: &HuggingFaceRepositoryId,
+    commit: &str,
+) -> String {
+    serde_json::to_string(&(
+        SEARCH_RECOMMENDATION_CACHE_VERSION,
+        &environment.0,
+        repository.as_str(),
+        commit,
+    ))
+    .expect("search recommendation cache key is serializable")
+}
+
+/// Total dedicated VRAM across all selected discrete GPU devices, or `None` when any selected
+/// device uses unified/host memory (so resident weight capacity is not separated from host RAM).
+fn discrete_vram_ceiling_bytes(environment: &AssessmentEnvironment) -> Option<u64> {
+    let structure = &environment.setup.structure;
+    if structure.devices.is_empty() {
+        return None;
+    }
+    let mut physicals = std::collections::BTreeSet::new();
+    for device in &structure.devices {
+        let phys_id = device.info.physical();
+        let physical = structure.topology.physical_device(phys_id)?;
+        if physical.memory() != seismic::DeviceMemory::Own {
+            return None;
+        }
+        physicals.insert(phys_id);
+    }
+    let total = structure
+        .topology
+        .stores()
+        .iter()
+        .filter_map(|store| match store.kind() {
+            seismic::StoreKind::DeviceMemory(id) if physicals.contains(id) => {
+                Some(store.capacity().value)
+            }
+            _ => None,
+        })
+        .fold(0u64, u64::saturating_add);
+    (total > 0).then_some(total)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchProgress {
+    Done,
+    Continue,
+}
+
+/// Decide whether `search_recommendation` has settled or how to prune/reorder `remaining` for the
+/// next batch:
+/// 1. Settled `Resident` winner (working context + keeps up, or Q4_K before measurements): done.
+/// 2. Model-wide header refusal on every assessed target: done.
+/// 3. Settled `Streamed` winner (working context + `>= TARGET_TOKENS_PER_SECOND`) on a discrete
+///    GPU: drop all remaining groups `>= discrete_vram_ceiling` (none can beat it as Resident or
+///    as a larger Streamed quant); if nothing remains below VRAM, done.
+/// 4. Every assessed verdict so far is `DoesNotFit`: probe the smallest quantized version next;
+///    if the smallest quantized version also returned `DoesNotFit`, no quant can fit, so done.
+/// 5. Hard cap `MAX_SEARCH_RECOMMENDATION_VERSIONS`: done.
+pub(super) fn prune_search_recommendation_queue(
+    assessed: &[(ClassifiedGroup, Option<CachedModelAssessment>)],
+    remaining: &mut std::collections::VecDeque<GgufGroup>,
+    probed_smallest: &mut bool,
+    discrete_vram_ceiling: Option<u64>,
+) -> SearchProgress {
+    let best = recommended_version(
+        assessed
+            .iter()
+            .map(|(group, assessment)| (group, assessment.as_ref())),
+    );
+    let settled_resident = best.is_some_and(|index| {
+        !full_precision(&assessed[index].0)
+            && matches!(
+                assessed[index].1.as_ref().map(|assessment| &assessment.profile),
+                Some(ModelAssessment::Fits {
+                    profile,
+                    served,
+                    residency: residency @ ModelResidency::Resident { .. },
+                    ..
+                }) if working_context(profile, served)
+                    && match comparison_speed(served, residency) {
+                        Some(speed) => speed >= TARGET_TOKENS_PER_SECOND,
+                        None => assessed[index]
+                            .0
+                            .quantization
+                            .as_deref()
+                            .is_some_and(is_q4_k_class),
+                    }
+            )
+    });
+    if settled_resident {
+        return SearchProgress::Done;
+    }
+    let refused_model_wide = !assessed.is_empty()
+        && assessed.iter().all(|(_, assessment)| {
+            assessment
+                .as_ref()
+                .is_some_and(|assessment| is_model_wide_unsupported(&assessment.profile))
+        });
+    if refused_model_wide {
+        return SearchProgress::Done;
+    }
+    let settled_streamed = best.is_some_and(|index| {
+        !full_precision(&assessed[index].0)
+            && matches!(
+                assessed[index].1.as_ref().map(|assessment| &assessment.profile),
+                Some(ModelAssessment::Fits {
+                    profile,
+                    served,
+                    residency: residency @ ModelResidency::Streamed { .. },
+                    ..
+                }) if working_context(profile, served)
+                    && comparison_speed(served, residency)
+                        .is_some_and(|speed| speed >= TARGET_TOKENS_PER_SECOND)
+            )
+    });
+    if settled_streamed
+        && let Some(vram_ceiling) = discrete_vram_ceiling
+    {
+        remaining.retain(|group| {
+            !full_precision_name(&group.primary().path) && group.size_bytes() < vram_ceiling
+        });
+        if remaining.is_empty() {
+            return SearchProgress::Done;
+        }
+    }
+    // Slow Streamed fit on a discrete GPU where NO remaining quant fits < VRAM (e.g. giant
+    // 180B–235B MoE streaming from host RAM/NVMe at < 10 tok/s): probe the smallest quantized
+    // version once (in case a smaller quant streams faster) and then stop instead of assessing
+    // 8 slow intermediate quants.
+    let slow_streamed = !settled_streamed
+        && best.is_some_and(|index| {
+            !full_precision(&assessed[index].0)
+                && matches!(
+                    assessed[index].1.as_ref().map(|assessment| &assessment.profile),
+                    Some(ModelAssessment::Fits {
+                        residency: ModelResidency::Streamed { .. },
+                        ..
+                    })
+                )
+        });
+    if slow_streamed
+        && let Some(vram_ceiling) = discrete_vram_ceiling
+        && !remaining.iter().any(|group| {
+            !full_precision_name(&group.primary().path) && group.size_bytes() < vram_ceiling
+        })
+    {
+        if *probed_smallest {
+            return SearchProgress::Done;
+        }
+        if let Some(pos) = remaining
+            .iter()
+            .rposition(|group| !full_precision_name(&group.primary().path))
+            && let Some(smallest) = remaining.remove(pos)
+        {
+            remaining.clear();
+            remaining.push_front(smallest);
+            *probed_smallest = true;
+            return SearchProgress::Continue;
+        }
+        return SearchProgress::Done;
+    }
+    let verdicts_present = assessed.iter().any(|(_, a)| a.is_some());
+    let all_does_not_fit = best.is_none()
+        && verdicts_present
+        && assessed.iter().all(|(_, assessment)| {
+            assessment
+                .as_ref()
+                .is_none_or(|a| matches!(a.profile, ModelAssessment::DoesNotFit { .. }))
+        });
+    if all_does_not_fit {
+        if *probed_smallest {
+            return SearchProgress::Done;
+        }
+        if let Some(pos) = remaining
+            .iter()
+            .rposition(|group| !full_precision_name(&group.primary().path))
+            && let Some(smallest) = remaining.remove(pos)
+        {
+            remaining.push_front(smallest);
+            *probed_smallest = true;
+        }
+    }
+    if assessed.len() >= MAX_SEARCH_RECOMMENDATION_VERSIONS {
+        return SearchProgress::Done;
+    }
+    SearchProgress::Continue
 }
 
 /// Versions with their verdicts. The recommended version is the largest fitting Q4_K-class

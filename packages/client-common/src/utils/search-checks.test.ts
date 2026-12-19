@@ -139,4 +139,20 @@ describe("readSearchChecks", () => {
     const { quick: readQuick } = run({ target: 5, quick, revealed: new Set(range(1, 6)) })
     expect(readQuick).toEqual(range(0, 6))
   })
+
+  it("honors a tighter maxQuickChecks cap for gentle background preloading", () => {
+    const readQuick: string[] = []
+    const progress = readSearchChecks({
+      listed: range(0, 10),
+      target: 8,
+      maxQuickChecks: 2,
+      quick: (key) => {
+        readQuick.push(key)
+        return "Checking"
+      },
+      full: () => true,
+    })
+    expect(readQuick).toEqual(["repo-0", "repo-1"])
+    expect(progress).toEqual({ frontier: 0, shown: 0, checking: true, exhausted: false })
+  })
 })

@@ -165,13 +165,13 @@ impl EngineWorker {
             DeviceHold::Share(_) => Duty::Serving,
             DeviceHold::Job(_) => Duty::Background,
         };
-        let command = launcher.command(WorkerRole::Inference, MachineBudget::host().share(duty))?;
+        let command = launcher.command(WorkerRole::Inference, duty, MachineBudget::host().share(duty))?;
         let BlockingChild {
             process,
             stdin,
             ipc_read,
             stderr,
-        } = launcher.spawn_blocking_io(command)?;
+        } = launcher.spawn_blocking_io_with_duty(duty, command)?;
         let pid = process_id(&process);
         log_start(pid);
         let worker = Arc::new(Self {
@@ -351,13 +351,17 @@ impl JobWorker {
     /// Spawn an `inference-worker` process, as background work, with the host end of its
     /// transport.
     pub fn spawn(launcher: &WorkerLauncher) -> anyhow::Result<(Self, HostEnd)> {
-        let command = launcher.command(WorkerRole::Inference, MachineBudget::host().share(Duty::Background))?;
+        let command = launcher.command(
+            WorkerRole::Inference,
+            Duty::Background,
+            MachineBudget::host().share(Duty::Background),
+        )?;
         let BlockingChild {
             process,
             stdin,
             ipc_read,
             stderr,
-        } = launcher.spawn_blocking_io(command)?;
+        } = launcher.spawn_blocking_io_with_duty(Duty::Background, command)?;
         let pid = process_id(&process);
         log_start(pid);
         let worker = Self {

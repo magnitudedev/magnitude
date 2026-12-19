@@ -945,6 +945,8 @@ pub fn finish_model_assessment_at_tiers(
         } => (&**facts, &**execution, tiers),
     };
     let tiers = tiers_override.unwrap_or(prepared_tiers.as_slice());
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -988,6 +990,8 @@ pub fn assess_context_rungs(
             facts, execution, ..
         } => (&**facts, &**execution),
     };
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -1047,6 +1051,8 @@ pub fn assess_tight_fit_context(
     if below_floor.is_empty() {
         return Ok(None);
     }
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;

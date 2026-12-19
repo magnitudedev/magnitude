@@ -56,7 +56,7 @@ pub trait CatalogFingerprints: Send + Sync {
 }
 
 /// What search shows of a repository's versions at a commit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SearchRecommendation {
     /// The version candidate inspection would recommend, or, when none fits, the smallest with
     /// its verdict.

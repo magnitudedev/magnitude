@@ -47,9 +47,9 @@ const HUB_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 /// How long inspecting a result's repository for its recommended version may take before the
 /// result is shown without one.
 const RECOMMENDATION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Repository checks run at once, whoever asks: more only slow each one down, and every check
-/// waiting its turn would spend its time limit waiting.
-const CONCURRENT_CHECKS: usize = 6;
+/// Repository checks run at once, whoever asks: matches active Explore concurrency (4) so
+/// background checks stay responsive without fanning out dozens of concurrent quant pipelines.
+const CONCURRENT_CHECKS: usize = 4;
 /// Times a check is run again after Hugging Face's rate limit cut it short, each once the limit's
 /// pause has passed.
 const RATE_LIMITED_CHECK_RETRIES: usize = 2;

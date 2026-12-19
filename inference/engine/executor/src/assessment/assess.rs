@@ -1277,6 +1277,58 @@ impl PreparedLoadKey {
     }
 }
 
+#[derive(Default)]
+struct ThreadContextBoundsCache {
+    depth: usize,
+    /// Transient target-family layout caches keyed by `StructuralCharge` pointer identity so
+    /// distinct forms (`bank`, `resident`, `windowed` rungs) evaluated inside one finish scope
+    /// never reuse another form's incompatible layout cache.
+    caches: std::collections::BTreeMap<usize, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+std::thread_local! {
+    static CONTEXT_BOUNDS_TARGET_CACHE: std::cell::RefCell<ThreadContextBoundsCache> =
+        const {
+            std::cell::RefCell::new(ThreadContextBoundsCache {
+                depth: 0,
+                caches: std::collections::BTreeMap::new(),
+            })
+        };
+}
+
+/// Scoped transient target-family layout cache reused across multiple
+/// [`StructuralCharge::context_bounds`] context-rung evaluations within one
+/// finish/rung-walk call, then dropped completely on exit so cached
+/// [`PreparedExecutionAssessment`] entries retain zero certified graph layouts.
+pub struct ContextBoundsCacheScope {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ContextBoundsCacheScope {
+    /// Enter a context-bounds cache scope on the current thread. Nested scopes
+    /// share the transient cache until the outermost scope drops.
+    pub fn enter() -> Self {
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            cell.borrow_mut().depth += 1;
+        });
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ContextBoundsCacheScope {
+    fn drop(&mut self) {
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.depth = state.depth.saturating_sub(1);
+            if state.depth == 0 {
+                state.caches.clear();
+            }
+        });
+    }
+}
+
 /// Opaque handle to a certified target-family layout cache, reusable across
 /// plain and drafted plans of the same target.
 #[derive(Clone)]
@@ -1676,9 +1728,11 @@ impl StructuralCharge {
             None
         };
         let held_pass = graph.target.group_demand.most();
+        // `group_largest_allocation` depends only on `largest_rows` / `places`
+        // / model geometry except when selected attention (`PickedBuffers`) is
+        // present, which `has_selected_attention` already covers.
         let context_sensitive_graphs = *graph.target.prefill_arena.at(held_pass)
             > graph.covered_workspace_bytes()
-            || *graph.target.group_largest_allocation.at(held_pass) > 0
             || has_selected_attention(definition)
             || !matches!(draft.policy().codec(), magnitude_state::KvCodec::Dense);
         Ok((
@@ -1746,6 +1800,7 @@ impl StructuralCharge {
         {
             return Ok(ContextBounds::Cached(cached));
         }
+        let _planning = seismic::PlanningSession::begin();
         let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
             draft.device().properties(),
         );
@@ -1756,7 +1811,11 @@ impl StructuralCharge {
             .largest_single_allocation()
             .map_err(AssessmentError::Memory)?;
         let policy = draft.policy();
-        let (graph, _) = self
+        let self_key = std::ptr::from_ref(self) as usize;
+        let transient_cache = self.target_cache.clone().or_else(|| {
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| cell.borrow().caches.get(&self_key).cloned())
+        });
+        let (graph, certified_cache) = self
             .graph
             .derive_reusing_non_target_with_cache(
                 &ctx_definition,
@@ -1766,9 +1825,17 @@ impl StructuralCharge {
                 policy.method(),
                 policy.limits(),
                 draft.device().backend(),
-                self.target_cache.as_ref(),
+                transient_cache.as_ref(),
             )
             .map_err(AssessmentError::Graph)?;
+        if self.target_cache.is_none() {
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.depth > 0 {
+                    state.caches.insert(self_key, certified_cache);
+                }
+            });
+        }
         let data = std::sync::Arc::new(ContextBoundsData {
             graph,
             state_largest_allocation,
@@ -4718,5 +4785,35 @@ pub(crate) mod tests {
             shortfall.deficit_bytes.get(),
             min_floor.saturating_sub(vram_short),
         );
+    }
+
+    #[test]
+    fn context_bounds_cache_scope_clears_transient_cache_on_drop() {
+        {
+            let _outer = ContextBoundsCacheScope::enter();
+            {
+                let _inner = ContextBoundsCacheScope::enter();
+                CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    assert_eq!(state.depth, 2);
+                    state.caches.insert(1, std::sync::Arc::new(42usize));
+                    state.caches.insert(2, std::sync::Arc::new(99usize));
+                });
+            }
+            // Inner drop keeps per-charge caches isolated and alive while outer scope is active.
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                let state = cell.borrow();
+                assert_eq!(state.depth, 1);
+                assert_eq!(state.caches.len(), 2);
+                assert!(state.caches.contains_key(&1));
+                assert!(state.caches.contains_key(&2));
+            });
+        }
+        // Outermost drop releases all transient caches immediately.
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            let state = cell.borrow();
+            assert_eq!(state.depth, 0);
+            assert!(state.caches.is_empty());
+        });
     }
 }
