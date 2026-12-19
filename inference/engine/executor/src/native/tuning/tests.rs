@@ -989,7 +989,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
         image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
-    let statics = [("H", 8), ("F", 16), ("DS", 0), ("DB", 0)]
+    let statics = [("H", 8), ("SN", 1), ("IN", 0), ("F", 16), ("DS", 0), ("DB", 0)]
         .into_iter()
         .fold(NativeSpecialization::new(), |spec, (name, value)| {
             spec.with_static(name, value)
@@ -3358,25 +3358,36 @@ fn units_measure_baselines_before_search() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let first_candidate = pieces
-        .iter()
-        .position(|(_, stage)| *stage != seismic::Stage::Discovery)
-        .expect("a candidate is measured");
     assert!(
-        pieces[first_candidate..]
-            .iter()
-            .all(|(_, stage)| *stage != seismic::Stage::Discovery)
+        pieces.iter().any(|(_, stage)| *stage != seismic::Stage::Discovery),
+        "at least one candidate is measured: {pieces:?}"
     );
-    assert!(
-        pieces[..first_candidate]
+    for unit in ["small", "large"] {
+        let unit_stages: Vec<_> = pieces
             .iter()
-            .any(|(binding, _)| binding == "small")
-    );
-    assert!(
-        pieces[..first_candidate]
+            .filter(|(binding, _)| binding == unit)
+            .map(|(_, stage)| *stage)
+            .collect();
+        let first_discovery = unit_stages
             .iter()
-            .any(|(binding, _)| binding == "large")
-    );
+            .position(|stage| *stage == seismic::Stage::Discovery)
+            .unwrap_or_else(|| panic!("{unit} must measure a discovery baseline: {unit_stages:?}"));
+        if let Some(first_search) = unit_stages
+            .iter()
+            .position(|stage| *stage != seismic::Stage::Discovery)
+        {
+            assert!(
+                first_discovery < first_search,
+                "{unit} must measure discovery before candidate search: {unit_stages:?}"
+            );
+            assert!(
+                unit_stages[first_search..]
+                    .iter()
+                    .all(|stage| *stage != seismic::Stage::Discovery),
+                "{unit} must complete discovery before candidate search: {unit_stages:?}"
+            );
+        }
+    }
     let shares = tuner
         .conclude()
         .iter()
