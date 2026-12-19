@@ -35,6 +35,22 @@ describe('shell-classifier', () => {
       expect(classifyShellCommand('rm -rf /usr').tier).toBe('forbidden')
       expect(classifyShellCommand('rm -rf /').tier).toBe('forbidden')
     })
+
+    test('force-deleting system paths is forbidden regardless of flag spelling', () => {
+      for (const cmd of [
+        'rm -Rf /',
+        'rm -rfv /usr',
+        'rm -fR /etc',
+        'rm --force --recursive /var',
+        'sudo rm -Rf /',
+      ]) {
+        expect(classifyShellCommand(cmd).tier).toBe('forbidden')
+      }
+
+      // Without a force flag the same target stays mass-destructive.
+      expect(classifyShellCommand('rm -R /usr').tier).toBe('mass-destructive')
+      expect(classifyShellCommand('rm --recursive /usr').tier).toBe('mass-destructive')
+    })
   })
 
   describe('mass-destructive tier', () => {

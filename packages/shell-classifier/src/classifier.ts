@@ -231,7 +231,7 @@ function isMassDestructive(cmd: string, args: string[]): boolean {
   return false
 }
 
-function hasRecursiveRmFlag(args: string[]): boolean {
+function hasRmFlag(args: string[], shortFlags: string, longFlag: string): boolean {
   let optionsEnded = false
   for (const arg of args) {
     if (optionsEnded) continue
@@ -239,13 +239,21 @@ function hasRecursiveRmFlag(args: string[]): boolean {
       optionsEnded = true
       continue
     }
-    if (arg === '--recursive') return true
+    if (arg === longFlag) return true
     if (!arg.startsWith('-') || arg === '-') continue
     if (arg.startsWith('--')) continue
     const flags = arg.slice(1)
-    if (flags.includes('r') || flags.includes('R')) return true
+    if (Array.from(flags).some(flag => shortFlags.includes(flag))) return true
   }
   return false
+}
+
+function hasRecursiveRmFlag(args: string[]): boolean {
+  return hasRmFlag(args, 'rR', '--recursive')
+}
+
+function hasForceRmFlag(args: string[]): boolean {
+  return hasRmFlag(args, 'f', '--force')
 }
 
 function isFindMassDestructive(args: string[]): boolean {
@@ -357,7 +365,7 @@ function isForbidden(cmd: string, args: string[]): string | null {
   }
 
   if (cmd === 'rm') {
-    const hasForce = args.some(a => a === '-rf' || a === '-fr' || a === '-f')
+    const hasForce = hasForceRmFlag(args)
     const targetsSystem = args.some(a => {
       if (a.startsWith('-')) return false
       return a === '/' || SYSTEM_DIRS.has(a) || Array.from(SYSTEM_DIRS).some(d => a.startsWith(d + '/'))
