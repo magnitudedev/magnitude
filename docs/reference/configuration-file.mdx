@@ -47,6 +47,8 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
 | `pinnedVersion` | The version updates stay on. Set by `magnitude update pin` and `magnitude update install <version>`; `magnitude update unpin` removes it. | Immediately |
 | `onboarding` | `Completed` once first-run setup is done. Absent shows setup again. | Next app start |
 
+When starting `magnitude serve`, set `MAGNITUDE_STRICT_MODEL_NAMES=true` to reject unknown nonempty model names on the inference API instead of falling back to an active or sole installed model. An omitted or empty name still uses the existing default selection. The default is off.
+
 Invalid values are ignored and logged. A relative `modelsDirectory` or a `network.bind` that is not an IP address falls back to the default, and **Settings** shows the reason.
 
 ## Other files in `~/.magnitude`

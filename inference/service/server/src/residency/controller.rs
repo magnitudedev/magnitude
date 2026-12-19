@@ -110,6 +110,8 @@ pub struct ResidencyEnvironment {
     pub measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
     /// Distinguishes this service run's instance identifiers.
     pub instance_id_namespace: String,
+    /// Reject unresolved nonempty model names on inference routes.
+    pub strict_model_names: bool,
 }
 
 /// Settles a model's automatic-drafter enrichment in a measured assessment environment before
@@ -518,7 +520,8 @@ impl ModelInstances {
     ///    resolve strictly and never silently substitute another model.
     /// 2. Omitted, empty, generic (`local-model`, `auto`, `default`, `local`), or third-party
     ///    harness model names resolve to the currently active (`Ready` / `Loading` / incoming)
-    ///    model, or to the sole servable installed model when vacant.
+    ///    model, or to the sole servable installed model when vacant. When strict model names
+    ///    are enabled, only an omitted or empty name may use this fallback.
     pub async fn resolve_inference_model(
         &self,
         requested: Option<&str>,
@@ -543,7 +546,7 @@ impl ModelInstances {
                         Ok(_) | Err(_) => return Ok(model_id),
                     }
                 }
-                Err(_) if is_explicit_magnitude_id(raw) => {
+                Err(_) if self.environment.strict_model_names || is_explicit_magnitude_id(raw) => {
                     let active = self.residency.active_model().await.ok().flatten();
                     let available = self.servable_model_ids().await.unwrap_or_default();
                     return Err(InferenceResolutionError::NotFound(
