@@ -28,6 +28,7 @@
 
 mod calibration;
 mod history;
+mod mesh_hot;
 mod shadows;
 
 use calibration::Calibration;
@@ -632,6 +633,27 @@ pub(super) fn expected_for_tier(
     expected_for_visits(calibration, expert, rates, horizon, a_bar, epoch, 1, override_lead, tier)
 }
 
+/// The same per-expert estimate drives pooled VRAM rank, copy earnings,
+/// demand promotion and host-tier eviction. Leave the predictor, prefetch,
+/// explicit future reads and front-row guesses under their original owners.
+fn placement_probs(
+    calibration: &Calibration,
+    expert: usize,
+    rates: &StandRates,
+    epoch: u64,
+    tier: Tier,
+) -> ([f64; DEPTHS], f64) {
+    let mut probs = lead_probs_for(calibration, expert, rates, epoch, tier);
+    let mut history = calibration.history_prob_for(expert, epoch, tier);
+    if let Some(recent) = &calibration.recent {
+        if calibration.latest_form() != Some(calibration::Form::Prompt) {
+            let known = calibration.latest_front_depth();
+            recent.apply(expert, &mut probs[known..], &mut history);
+        }
+    }
+    (probs, history)
+}
+
 /// Compute [`Expected`] for a physical stack visited `visits >= 1` times per
 /// decode step using `tier`'s measured history half-life and calibration table.
 /// A single-visit `override_lead = Some((g, p))` replaces ONE of the `visits`
@@ -649,8 +671,7 @@ pub(super) fn expected_for_visits(
     override_lead: Option<(usize, f64)>,
     tier: Tier,
 ) -> Expected {
-    let probs = lead_probs_for(calibration, expert, rates, epoch, tier);
-    let p_inf = calibration.history_prob_for(expert, epoch, tier);
+    let (probs, p_inf) = placement_probs(calibration, expert, rates, epoch, tier);
     if visits <= 1 {
         return expected_from(probs, p_inf, horizon, a_bar, override_lead);
     }
@@ -932,8 +953,7 @@ impl<'a> Ranker<'a> {
             self.group, self.reuse.groups[layer],
         );
         let calibration = &self.reuse.layers[layer];
-        let probs = lead_probs_for(calibration, expert, &self.rates, self.epoch, self.tier);
-        let p_inf = calibration.history_prob_for(expert, self.epoch, self.tier);
+        let (probs, p_inf) = placement_probs(calibration, expert, &self.rates, self.epoch, self.tier);
         let override_lead = read.and_then(|(step, p)| {
             let lead = self.reuse.lead_of(layer, step)?;
             let old = if lead <= DEPTHS { probs[lead - 1] } else { p_inf };
@@ -1378,6 +1398,19 @@ impl Reuse {
             horizon::Horizon::Unbounded => None,
         };
         let choices = usize::try_from(read.choices).expect("choices fits usize");
+        // The feed has already removed unowned routes, front rows and
+        // rejected verify rows. Count prior hot reads before training on
+        // this step. Repeated logical visits have separate carryover logic.
+        if matches!(kind, ReadKind::TargetDecode(_)) && self.visit_counts[layer] == 1 {
+            if let Some(recent) = &mut self.layers[layer].recent {
+                use std::sync::atomic::Ordering::Relaxed;
+                let hot = read.experts.iter().filter(|&&e| recent.floor(e) > 0.0).count();
+                recent.observe(read.sequence, &read.experts);
+                let totals = super::mesh_expert_totals();
+                totals.target_reads.fetch_add(read.experts.len() as u64, Relaxed);
+                totals.hot_reads.fetch_add(hot as u64, Relaxed);
+            }
+        }
         match kind.evidence() {
             Evidence::Decode => {
                 // Observe ordered visit-pair carryover (`Pass 1 -> Pass 2`,
@@ -1653,6 +1686,40 @@ impl Reuse {
     /// most ranked, as many as its records.
     pub fn in_top(&self, layer: usize, expert: usize) -> bool {
         self.top[layer][expert]
+    }
+
+    /// An EP rank owns a contiguous expert range in every stack. A layer
+    /// stage instead owns every expert in its local target stacks. No model
+    /// dimensions, rank offsets or draft stacks are assumed here.
+    pub(super) fn configure_hot_experts(
+        &mut self,
+        owned: Option<(usize, usize)>,
+        stage: bool,
+        eligible: impl Fn(usize) -> bool,
+    ) -> (usize, usize) {
+        let mut stacks = 0;
+        let mut records = 0;
+        for (stack, calibration) in self.layers.iter_mut().enumerate() {
+            calibration.recent = owned
+                .or_else(|| stage.then_some((0, calibration.experts())))
+                .filter(|&(start, end)| start < end && self.visit_counts[stack] == 1 && eligible(stack))
+                .map(|(start, end)| {
+                    stacks += 1;
+                    records += end - start;
+                    mesh_hot::RecentDemand::owned(start, end)
+                });
+        }
+        (stacks, records)
+    }
+
+    /// Whether an optional in-place swap should leave its incumbent alone.
+    /// Demand claims, reserve replenishment, resizes and leases never call it.
+    pub(super) fn retain_hot(&self, (layer, expert): (usize, usize), victim: f64, candidate: f64) -> bool {
+        let calibration = &self.layers[layer];
+        calibration.recent.as_ref().is_some_and(|recent| {
+            calibration.latest_form() != Some(calibration::Form::Prompt)
+                && recent.retain(expert, victim, candidate)
+        })
     }
 
     /// Up to `limit` highest-expected-use experts across all groups matching
@@ -2059,6 +2126,80 @@ pub(super) mod tests {
 
     fn read(sequence: Step, experts: &[usize]) -> RoutedRead {
         RoutedRead { sequence, layer: 0, experts: experts.to_vec(), choices: experts.len() as u64 }
+    }
+
+    #[test]
+    fn mesh_r5_placement_reaches_both_tiers_and_preserves_overrides() {
+        let time = Time::new(&[vec![2, 4]], 32);
+        let mut reuse = Reuse::new(&[8], &[0], &[2], time);
+        let cold = reuse.layers[0].history_prob_for(1, 0, Tier::COMPUTE);
+        let mut recent = mesh_hot::RecentDemand::owned(0, 8);
+        for step in 1..=16 {
+            recent.observe(step, &[1]);
+        }
+        let floor = recent.floor(1);
+        assert!(floor > cold);
+        reuse.layers[0].recent = Some(recent);
+        for tier in [Tier::COMPUTE, Tier::HOST] {
+            let ranker = reuse.ranker(0, tier, Reader::Move);
+            let hot = ranker.expected(0, 1, None);
+            assert_eq!(hot.uses(), floor);
+            assert_eq!(hot, ranker.expected_with_floor(0, 1, None));
+            assert_eq!(hot, reuse.expected(0, 1, tier, Reader::Move, None));
+            assert!(ranker.rank(0, 1, None) > ranker.rank(0, 2, None));
+            assert!(ranker.expected_with_floor(0, 1, Some((1, 1.0))) > hot);
+            assert!(ranker.expected_with_override(0, 1, Some((1, 0.0))) < hot);
+        }
+        assert!(reuse.retain_hot((0, 1), 1.0, 1.05));
+        assert!(!reuse.retain_hot((0, 2), 1.0, 1.05));
+    }
+
+    #[test]
+    fn mesh_r5_only_target_decode_trains_residency_and_resizing_still_works() {
+        let time = time_for(&[2]);
+        let mut reuse = Reuse::new(&[8], &[0], &[2], time.clone());
+        assert_eq!(reuse.configure_hot_experts(Some((3, 8)), false, |_| true), (1, 5));
+        for step in 1..=4 {
+            reuse.read_kind(&read(step, &[3]), None, ReadKind::Prompt);
+        }
+        for step in 5..=8 {
+            reuse.read_kind(&read(step, &[4]), None, ReadKind::DraftDecode);
+        }
+        for step in 9..=12 {
+            register_front(&time, step);
+            reuse.read(&read(step, &[5]), None, Evidence::Decode);
+        }
+        let recent = reuse.layers[0].recent.as_ref().unwrap();
+        assert_eq!(recent.floor(3), 0.0);
+        assert_eq!(recent.floor(4), 0.0);
+        assert!(recent.floor(5) > 0.0);
+        assert!(reuse.in_top(0, 5));
+        reuse.resize(0, 0);
+        assert!(!reuse.in_top(0, 5));
+        reuse.configure_hot_experts(None, false, |_| true);
+        assert!(reuse.layers[0].recent.is_none());
+        reuse.configure_hot_experts(Some((3, 8)), false, |_| false);
+        assert!(reuse.layers[0].recent.is_none());
+    }
+
+    #[test]
+    fn mesh_r5_layer_stage_owns_full_local_stacks_and_excludes_drafter() {
+        let mut reuse = Reuse::new(&[512; 25], &[0; 25], &[64], time_for(&[64]));
+        let baseline = reuse.bytes();
+        assert_eq!(reuse.configure_hot_experts(None, true, |stack| stack < 24), (24, 24 * 512));
+        assert_eq!(reuse.bytes() - baseline, 48 * 1024);
+        assert!(reuse.layers[24].recent.is_none());
+        for stack in [0, 23] {
+            let demand = reuse.layers[stack].recent.as_mut().unwrap();
+            for step in 1..=3 {
+                demand.observe(step, &[0, 511]);
+            }
+            assert!(demand.floor(0) > 0.0 && demand.floor(511) > 0.0);
+        }
+        assert_eq!(reuse.layers[1].recent.as_ref().unwrap().floor(511), 0.0);
+        // Explicit ownership takes precedence even if the stage option is set.
+        assert_eq!(reuse.configure_hot_experts(Some((256, 512)), true, |s| s < 24), (24, 24 * 256));
+        assert_eq!(reuse.bytes() - baseline, 24 * 1024);
     }
 
     fn register_front(time: &Time, step: Step) {

@@ -404,6 +404,64 @@ fn build_single_execution_owner(
     ))
 }
 
+/// Narrow the method before creating any requests. The loaded native MTP
+/// head already has a graph for each step count up to its prepared width.
+/// Keep the ready policy and generation factory together so a client can
+/// never request a wider chain than this worker will generate.
+fn staged_fixed_k2(
+    enabled: bool,
+    layer_stages: bool,
+    model: &ResolvedModelPolicy,
+    prepared: magnitude_executor::PlannedMethod,
+    artifact: &str,
+    entry_rows: Option<usize>,
+) -> Option<(ResolvedModelPolicy, Arc<dyn magnitude_generation::Method>)> {
+    staged_fixed_width(2, enabled, layer_stages, model, prepared, artifact, entry_rows)
+}
+
+fn staged_fixed_width(
+    width: u8,
+    enabled: bool,
+    layer_stages: bool,
+    model: &ResolvedModelPolicy,
+    prepared: magnitude_executor::PlannedMethod,
+    artifact: &str,
+    entry_rows: Option<usize>,
+) -> Option<(ResolvedModelPolicy, Arc<dyn magnitude_generation::Method>)> {
+    use crate::options::{DraftBudget, DraftPolicy, ResolvedMethod};
+    use magnitude_executor::PlannedMethod;
+    use magnitude_generation::{MethodChoice, Sampling};
+
+    let n = usize::from(width);
+    if !enabled || !layer_stages || !matches!(width, 2 | 3)
+        || prepared.widest() < width || entry_rows.is_some_and(|available| available < n)
+        || !matches!(prepared, PlannedMethod::Mtp { greedy_proposals, sampled_proposals, .. }
+            if greedy_proposals >= width && sampled_proposals >= width)
+        || !matches!(model.method, ResolvedMethod::Mtp { greedy_proposals, sampled_proposals, .. }
+            if greedy_proposals >= width && sampled_proposals >= width)
+        || matches!(model.draft_policy, Some(DraftPolicy::Fixed(b)) if b.generated < n || b.verified < n)
+    {
+        return None;
+    }
+    let mut candidate = model.clone();
+    candidate.method = model.method.capped_to(width);
+    candidate.draft_policy = Some(DraftPolicy::Fixed(DraftBudget { generated: n, verified: n }));
+    let method = candidate.factory_for_domain(
+        artifact, false, prepared.draft_rows(), entry_rows, entry_rows.is_some(), None,
+    ).ok()?;
+    let policy = candidate.method.policy();
+    let expected = MethodChoice::Mtp { proposals: width };
+    if policy.validate_method(method.as_ref()).is_err()
+        || policy.resolve(Sampling::Greedy) != expected
+        || policy.resolve(Sampling::Categorical) != expected
+        || method.capability() != expected || method.is_adaptive_draft()
+        || method.max_verify_proposals() != n
+    {
+        return None;
+    }
+    Some((candidate, method))
+}
+
 /// Construct the worker's execution owner through `load_mesh_domain_in` when
 /// `manifest.device_selection` admits multiple devices (`P >= 2` candidates).
 #[inline(never)]
@@ -466,16 +524,35 @@ fn load_mesh_worker(
             // locked in step across arbitrary prompt lengths.
             let max_entry_rows = sharded.drafter_max_entry_rows();
             let defer_prefill_priming = max_entry_rows.is_some();
-            let method = model
-                .factory_for_domain(
-                    &manifest.package.identity.to_string(),
-                    false,
-                    prepared_method.draft_rows(),
-                    max_entry_rows,
-                    defer_prefill_priming,
-                    None,
-                )
-                .map_err(internal)?;
+            let artifact = manifest.package.identity.to_string();
+            let requested = std::env::var("MAGNITUDE_MESH_FIXED_K2").as_deref() == Ok("1");
+            // Never widen the prepared graph or exceed a caller's policy.
+            // K2 remains a fallback only when explicitly requested.
+            let k3 = std::env::var("MAGNITUDE_MESH_CONFIDENT_K3").as_deref() == Ok("1");
+            let staged = sharded.uses_layer_stages();
+            let wider = staged_fixed_width(3, k3, staged, &model, prepared_method, &artifact, max_entry_rows);
+            if k3 {
+                tracing::info!(active = wider.is_some(), prepared_rows = prepared_method.draft_rows(),
+                    "mesh staged fixed K3");
+            }
+            let fixed_k3_active = wider.is_some();
+            let fixed = wider.or_else(|| {
+                let result = staged_fixed_k2(requested, staged, &model, prepared_method, &artifact, max_entry_rows);
+                if requested {
+                    tracing::info!(active = result.is_some(), prepared_rows = prepared_method.draft_rows(),
+                        "mesh staged fixed K2");
+                }
+                result
+            });
+            let (model, method) = match fixed {
+                Some(pair) => pair,
+                None => {
+                    let method = model.factory_for_domain(
+                        &artifact, false, prepared_method.draft_rows(), max_entry_rows, defer_prefill_priming, None,
+                    ).map_err(internal)?;
+                    (model, method)
+                }
+            };
             let service = manifest.service.clone();
             let immutable_bytes: u64 = sharded
                 .rank_summaries()
@@ -539,6 +616,7 @@ fn load_mesh_worker(
                 state_bytes,
                 retention_entries,
             )
+            .with_confident_k3(fixed_k3_active)
             .with_pricings(loaded.sharded_pricings);
             Ok(Some((
                 Box::new(owner) as Box<dyn Driven<Stopped = UnloadCause>>,
@@ -757,10 +835,122 @@ fn resolved_service_limits(
 mod tests {
     use std::num::NonZeroUsize;
 
-    use magnitude_executor::ResourceLimits;
+    use crate::options::{DraftBudget, DraftPolicy, ResolvedMethod, ResolvedModelPolicy};
+    use magnitude_executor::{DraftWidths, PlannedMethod, ResourceLimits};
+    use magnitude_family_contracts::HeadHistory;
+    use magnitude_generation::{MethodChoice, Sampling};
     use magnitude_scheduler::{PrefillAllowance, ServiceLimits};
+    use magnitude_state::KvCodec;
 
-    use super::resolved_service_limits;
+    use super::{resolved_service_limits, staged_fixed_k2};
+
+    fn k2_fixture() -> (ResolvedModelPolicy, PlannedMethod) {
+        let model = ResolvedModelPolicy {
+            method: ResolvedMethod::Mtp {
+                greedy_proposals: 15,
+                sampled_proposals: 3,
+                history: HeadHistory::Own,
+            },
+            draft_policy: Some(DraftPolicy::Adaptive),
+            kv_codec: KvCodec::Dense,
+            lookahead: false,
+            exported_logits_rows: 1,
+            numerical_profile: None,
+            weight_bound: None,
+            record_routes: false,
+        };
+        let prepared = PlannedMethod::Mtp {
+            greedy_proposals: 15,
+            sampled_proposals: 3,
+            widths: DraftWidths::Adaptive,
+        };
+        (model, prepared)
+    }
+
+    #[test]
+    fn mesh_r13_k3_requires_matching_policy_and_both_modes() {
+        let (mut model, prepared) = k2_fixture();
+        let choose = |m: &ResolvedModelPolicy, p, n| super::staged_fixed_width(3, true, true, m, p, "test", Some(n));
+        let (ready, method) = choose(&model, prepared, 16).unwrap();
+        let expected = MethodChoice::Mtp { proposals: 3 };
+        for sampling in [Sampling::Greedy, Sampling::Categorical] {
+            assert_eq!(ready.method.policy().resolve(sampling), expected);
+        }
+        assert_eq!(method.capability(), expected);
+        assert_eq!(method.max_verify_proposals(), 3);
+        assert!(!method.is_adaptive_draft());
+        assert!(choose(&model, prepared, 2).is_none());
+        assert!(choose(&model, PlannedMethod::Mtp {
+            greedy_proposals: 15, sampled_proposals: 2, widths: DraftWidths::Adaptive,
+        }, 16).is_none());
+        model.draft_policy = Some(DraftPolicy::Fixed(DraftBudget { generated: 3, verified: 2 }));
+        assert!(choose(&model, prepared, 16).is_none());
+        assert!(staged_fixed_k2(true, true, &model, prepared, "test", Some(16)).is_some());
+    }
+
+    #[test]
+    fn mesh_r8_fixed_k2_ready_matches_factory_and_both_request_modes() {
+        let (mut model, prepared) = k2_fixture();
+        for policy in [None, Some(DraftPolicy::Adaptive),
+            Some(DraftPolicy::Fixed(DraftBudget { generated: 3, verified: 3 }))] {
+            model.draft_policy = policy;
+            let (ready, method) = staged_fixed_k2(true, true, &model, prepared, "test", Some(16)).unwrap();
+            let expected = MethodChoice::Mtp { proposals: 2 };
+            for sampling in [Sampling::Greedy, Sampling::Categorical] {
+                assert_eq!(ready.method.policy().resolve(sampling), expected);
+            }
+            assert_eq!(method.capability(), expected);
+            assert_eq!(method.proposals(), 2);
+            assert_eq!(method.max_verify_proposals(), 2);
+            assert!(!method.is_adaptive_draft());
+            assert!(method.create(None).is_ok());
+            let Some(DraftPolicy::Fixed(b)) = ready.draft_policy else { panic!("expected fixed budget") };
+            assert_eq!((b.generated, b.verified), (2, 2));
+            assert_eq!(b.generated_within(2), 2);
+            assert_eq!(b.generated_within(1), 1);
+            assert_eq!(model.method.proposals(), 15);
+            assert_eq!(model.draft_policy, policy);
+        }
+    }
+
+    #[test]
+    fn mesh_r8_fixed_k2_requires_stages_and_prepared_mtp_capacity() {
+        let (model, prepared) = k2_fixture();
+        assert!(staged_fixed_k2(false, true, &model, prepared, "test", Some(16)).is_none());
+        assert!(staged_fixed_k2(true, false, &model, prepared, "test", Some(16)).is_none());
+        assert!(staged_fixed_k2(true, true, &model, prepared, "test", Some(1)).is_none());
+        for plan in [
+            PlannedMethod::Plain,
+            PlannedMethod::DFlash { proposals: 3, widths: DraftWidths::Adaptive },
+            PlannedMethod::Mtp { greedy_proposals: 1, sampled_proposals: 1, widths: DraftWidths::Adaptive },
+            PlannedMethod::Mtp { greedy_proposals: 3, sampled_proposals: 1, widths: DraftWidths::Adaptive },
+            PlannedMethod::Mtp { greedy_proposals: 3, sampled_proposals: 3, widths: DraftWidths::Fixed(0) },
+        ] {
+            assert!(staged_fixed_k2(true, true, &model, plan, "test", Some(16)).is_none());
+        }
+        let exact = PlannedMethod::Mtp {
+            greedy_proposals: 2, sampled_proposals: 2, widths: DraftWidths::Fixed(2),
+        };
+        assert!(staged_fixed_k2(true, true, &model, exact, "test", Some(16)).is_some());
+    }
+
+    #[test]
+    fn mesh_r8_fixed_k2_preserves_disabled_or_narrower_policy() {
+        let (mut model, prepared) = k2_fixture();
+        for (generated, verified) in [(0, 0), (1, 1), (3, 1)] {
+            model.draft_policy = Some(DraftPolicy::Fixed(DraftBudget { generated, verified }));
+            assert!(staged_fixed_k2(true, true, &model, prepared, "test", Some(16)).is_none());
+        }
+        model.draft_policy = Some(DraftPolicy::Adaptive);
+        for method in [
+            ResolvedMethod::Plain,
+            ResolvedMethod::DFlash { proposals: 3 },
+            ResolvedMethod::Mtp { greedy_proposals: 1, sampled_proposals: 3, history: HeadHistory::Own },
+        ] {
+            model.method = method;
+            assert!(staged_fixed_k2(true, true, &model, prepared, "test", Some(16)).is_none());
+        }
+    }
 
     fn prepared_limits(max_launch_rows: usize, max_prefill_rows: usize) -> ResourceLimits {
         ResourceLimits {

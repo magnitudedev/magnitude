@@ -18,6 +18,7 @@
 
 use super::Shared;
 use super::core::At;
+use super::front_priority::{Guard as FrontGuard, Phase as FrontPhase, Priority as FrontPriority};
 use magnitude_cost_model::ExpertLines;
 use crate::experts::directory::{Park, Piece, Point};
 use crate::experts::events::Events;
@@ -814,6 +815,7 @@ impl From<ScratchGroup> for UnmapStep {
 pub(in crate::experts) struct Steps {
     state: Mutex<State>,
     events: Arc<Events>,
+    front: Option<Box<FrontPriority>>,
     /// The frontier as its readers read it ([`Self::frontier`]), stored
     /// under the lock as each end advances it.
     frontier: AtomicU64,
@@ -855,6 +857,7 @@ impl Steps {
                 last_ended: None,
             }),
             events: Arc::default(),
+            front: FrontPriority::configured(),
             frontier: AtomicU64::new(1),
             pulse,
             interrupted: AtomicU64::new(0),
@@ -886,7 +889,14 @@ impl Steps {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        if let Some(front) = &self.front {
+            return front.lock(&self.state);
+        }
         self.state.lock().expect("watcher steps")
+    }
+
+    pub(super) fn defer_optional_ask(&self, locked: bool, optional: impl FnOnce() -> bool) -> bool {
+        self.front.as_ref().is_some_and(|front| front.defer(locked, optional))
     }
 
     /// The load's events, which every host job of streaming waits on.
@@ -1471,6 +1481,11 @@ impl Steps {
 }
 
 impl Shared {
+    pub(in crate::experts) fn front_begin(&self, eligible: impl FnOnce() -> bool) -> Option<FrontGuard<'_>> {
+        let front = self.steps.front.as_ref()?;
+        eligible().then(|| front.enter(FrontPhase::Begin, self.steps.events()))
+    }
+
     /// Begin the next group of steps of `launches`' rows, in sequence
     /// order: a chain's launches, which the device runs layer-major, or one
     /// step; `scratch` says whether they are scratch-served, read where no
@@ -2050,7 +2065,23 @@ impl ExpertStep {
     /// Like [`Self::complete`], passing the domain's [`StepTiming`] so
     /// untimed cold/graph-recording steps never enter `Passes` and depth-0
     /// passes time to target completion rather than chained front-head finish.
-    pub(crate) fn complete_with(mut self, timing: StepTiming) -> Result<(), StepFailure> {
+    pub(crate) fn complete_with(self, timing: StepTiming) -> Result<(), StepFailure> {
+        // The inner call consumes self, including its end_step in Drop. Keep
+        // the marker alive for that whole call, including its error exits.
+        if self.shared.steps.front.is_some() && self.front_decode() {
+            let steps = Arc::clone(&self.shared.steps);
+            let _front = steps.front.as_ref().map(|front| front.enter(FrontPhase::Complete, steps.events()));
+            return self.finish_with(timing);
+        }
+        self.finish_with(timing)
+    }
+
+    fn front_decode(&self) -> bool {
+        self.work == LaunchWork::Generation
+            && matches!(&self.form, StepForm::Decode(decode) if decode.domain == DecodeDomain::TargetDecode)
+    }
+
+    fn finish_with(mut self, timing: StepTiming) -> Result<(), StepFailure> {
         let shared = &self.shared;
         let (group, begun) = shared.steps.begun(self.sequence);
         let mut prompt = None;
@@ -2150,6 +2181,11 @@ impl Drop for ExpertStep {
     /// anything took its outputs: the device is past it, as every exit
     /// drains its issued work first ([`Self::expired`]).
     fn drop(&mut self) {
+        // A refused/abandoned step may never enter complete_with. Avoid
+        // counting this Drop twice under a begin or completion scope.
+        let _cleanup = self.shared.steps.front.as_ref()
+            .filter(|front| self.front_decode() && front.current().is_none())
+            .map(|front| front.enter(FrontPhase::Cleanup, self.shared.steps.events()));
         if self.expired() {
             self.shared.steps.lock().tainted.insert(self.sequence);
         }
@@ -2356,6 +2392,38 @@ impl ExpertStep {
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn mesh_r17_failed_completion_and_refusal_release_their_own_scope() {
+        let mut shared = ExpertStep::unbanked(FlightDepth::SERIAL, 2);
+        let steps = Arc::get_mut(&mut Arc::get_mut(&mut shared).unwrap().steps).unwrap();
+        steps.front = None;
+        assert!(shared.front_begin(|| panic!("opt-in only")).is_none());
+        let steps = Arc::get_mut(&mut Arc::get_mut(&mut shared).unwrap().steps).unwrap();
+        steps.front = Some(Box::new(FrontPriority::new()));
+        let p = shared.steps.front.as_ref().unwrap();
+        assert!(shared.front_begin(|| false).is_none());
+        let failed = begin(&shared, &[0]).pop().unwrap();
+        shared.steps.fail(failed.sequence(), "failure in flight".into());
+        assert!(failed.complete().is_err());
+        assert_eq!(p.calls(FrontPhase::Complete), 1);
+        assert_eq!(p.calls(FrontPhase::Cleanup), 0);
+        assert!(!shared.steps.defer_optional_ask(false, || true));
+        let refused = begin(&shared, &[0]).pop().unwrap();
+        refused.refuse().unwrap();
+        assert_eq!(p.calls(FrontPhase::Cleanup), 1);
+        assert!(!shared.steps.defer_optional_ask(false, || true));
+        {
+            let _outer = shared.front_begin(|| true).unwrap();
+            let aborted = begin(&shared, &[0]).pop().unwrap();
+            drop(aborted);
+            assert_eq!(p.calls(FrontPhase::Cleanup), 1);
+            assert!(shared.steps.defer_optional_ask(true, || true));
+        }
+        assert_eq!(p.calls(FrontPhase::Begin), 1);
+        assert!(shared.steps.idle());
+        assert!(!shared.steps.defer_optional_ask(true, || true));
+    }
 
     fn begin(shared: &Arc<Shared>, labels: &[usize]) -> Vec<ExpertStep> {
         let mut chain = Chain::one(labels[0]);

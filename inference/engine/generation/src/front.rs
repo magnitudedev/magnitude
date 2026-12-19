@@ -292,7 +292,7 @@ impl MethodState for FrontState {
                     unreachable!()
                 };
                 let (head, remainder) = match self.max_entry_rows {
-                    Some(cap) if pairs.tokens.len() > cap => pairs.split_prefix(cap)?,
+                    Some(cap) if pairs.len() > cap => pairs.split_prefix(cap)?,
                     _ => (pairs, None),
                 };
                 (
@@ -307,7 +307,7 @@ impl MethodState for FrontState {
                 pending,
                 open: Some(OpenFeature::Host(_)),
             } => {
-                let pending_len = pending.as_ref().map_or(0, |rows| rows.tokens.len());
+                let pending_len = pending.as_ref().map_or(0, |rows| rows.len());
                 if self.max_entry_rows.is_some_and(|cap| pending_len >= cap) {
                     let DraftTail::Trailing {
                         pending: Some(pairs),
@@ -439,7 +439,7 @@ impl MethodState for FrontState {
             .map_err(|error| error.to_string())?;
         let split_pending = |pending: Option<PendingRows>| -> Result<(Option<PendingRows>, Option<PendingRows>), String> {
             match (pending, self.max_entry_rows) {
-                (Some(pairs), Some(cap)) if pairs.tokens.len() > cap => {
+                (Some(pairs), Some(cap)) if pairs.len() > cap => {
                     let (head, remainder) = pairs.split_prefix(cap)?;
                     Ok((Some(head), remainder))
                 }
@@ -518,7 +518,7 @@ impl MethodState for FrontState {
                     DraftTail::Trailing {
                         pending: Some(pairs),
                         open: None,
-                    } if pairs.tokens.last() != Some(&pending) => {
+                    } if pairs.last() != Some(&pending) => {
                         return Err("MTP trails a decode with no pair of its pending token to enter".into());
                     }
                     _ => {}
@@ -542,8 +542,8 @@ impl MethodState for FrontState {
                     .map_err(|error| error.to_string())?;
                 let pairs = PendingRows::joined(None, device.tokens, rows)?;
                 let flush_len = match self.max_entry_rows {
-                    Some(cap) => (pairs.tokens.len() - 1).min(cap),
-                    None => pairs.tokens.len() - 1,
+                    Some(cap) => (pairs.len() - 1).min(cap),
+                    None => pairs.len() - 1,
                 };
                 let (to_enter, remainder) = pairs.split_prefix(flush_len)?;
                 self.tail = DraftTail::Trailing {
@@ -605,14 +605,14 @@ impl MethodState for FrontState {
         };
         let pairs = match (pairs, open) {
             (pairs, Some(OpenFeature::Host(rows))) => PendingRows::joined(pairs, vec![pending], rows)?,
-            (Some(pairs), None) if pairs.tokens.last() == Some(&pending) => pairs,
+            (Some(pairs), None) if pairs.last() == Some(&pending) => pairs,
             _ => return Err("MTP trails a decode with no pair of its pending token to enter".into()),
         };
         let draft_entry_cap = self.draft_entry_cap(selects.len());
-        if pairs.tokens.len() > draft_entry_cap {
+        if pairs.len() > draft_entry_cap {
             let flush_len = match self.max_entry_rows {
-                Some(cap) => (pairs.tokens.len() - 1).min(cap),
-                None => pairs.tokens.len() - 1,
+                Some(cap) => (pairs.len() - 1).min(cap),
+                None => pairs.len() - 1,
             };
             let (to_enter, remainder) = pairs.split_prefix(flush_len)?;
             self.tail = DraftTail::Trailing {

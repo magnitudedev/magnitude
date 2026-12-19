@@ -373,6 +373,7 @@ pub(crate) unsafe fn request(
     outstanding: &Arc<std::sync::atomic::AtomicUsize>,
     ranges: Vec<Range>,
     want: Want,
+    ple_pages: bool,
 ) -> Result<Handle, Error> {
     let engine = engine();
     let outside = Arc::new(Error::Invalid("read outside the file".into()));
@@ -401,6 +402,11 @@ pub(crate) unsafe fn request(
     // The pool holds a worker for each piece its link may admit, up to its
     // device's queue depth, before any is queued.
     need.submitted(&pieces)?;
+    // Read only the final aligned piece geometry. Charge neither rejected
+    // ranges nor a failed worker claim, and never hold the queue lock here.
+    if ple_pages && !pieces.is_empty() {
+        crate::ple_pages::observe(&pieces, want.standing().due());
+    }
     outstanding.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let state = RequestState::new(pieces.len(), failed, outstanding.clone(), ranges);
     // One worker per piece the link may start now: a worker woken with no

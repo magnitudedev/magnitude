@@ -151,6 +151,38 @@ struct AssessmentTarget {
     context_choice: ContextChoice,
 }
 
+/// Opt in with a full, validated local ID. A boolean, an alias or a Hub ID must
+/// never change catalog behaviour on a regular multi-model server.
+fn mesh_requested_local_id(value: &str) -> Option<ModelId> {
+    value.strip_prefix("local:")?;
+    value.parse().ok()
+}
+
+fn mesh_local_assess_id() -> Option<ModelId> {
+    mesh_requested_local_id(&std::env::var("MAGNITUDE_MESH_LOCAL_ASSESS").ok()?)
+}
+
+fn mesh_sole_ready_id<'a>(
+    requested: &ModelId,
+    mut ready: impl Iterator<Item = &'a ModelId>,
+) -> bool {
+    // ModelId equality intentionally ignores the label of local IDs. The
+    // deployment selector is stricter: require both the label and the hash.
+    ready.next().is_some_and(|id| id.as_str() == requested.as_str()) && ready.next().is_none()
+}
+
+/// Called only after reconciliation. A second loadable model, or a target
+/// which is hidden, unavailable or absent, restores the complete catalog.
+fn mesh_local_only(requested: &ModelId, visible: &[LocalModel]) -> bool {
+    mesh_sole_ready_id(
+        requested,
+        visible
+            .iter()
+            .filter(|model| matches!(model.state, LocalModelState::Ready { .. }))
+            .map(|model| &model.model_id),
+    )
+}
+
 /// Every model to assess: all ready local models plus all not-yet-installed Explore models.
 fn model_candidates(
     local_models: Vec<LocalModel>,
@@ -847,13 +879,22 @@ impl ManagedModelAssessments {
             self.cancel_unreferenced();
             return Ok(());
         }
-        let explore = self.explore.explore().await?;
+        let explore_models = if let Some(id) = mesh_local_assess_id()
+            && mesh_local_only(&id, &local.models)
+        {
+            // Only uninstalled Explore models are omitted. The installed model
+            // still goes through target_entry, fit, admission and publication.
+            tracing::info!(model.id = %id, revision = local.revision, "mesh-local-assess: local model only");
+            Vec::new()
+        } else {
+            self.explore.explore().await?.models
+        };
         let dropped = self
             .current
             .read()
             .expect("assessment state lock poisoned")
             .dropped_keys();
-        let targets = model_candidates(local.models, local.hidden, explore.models)
+        let targets = model_candidates(local.models, local.hidden, explore_models)
             .into_iter()
             .map(|(subject, profile)| self.target_entry(subject, profile, &dropped))
             .collect::<Vec<_>>();
@@ -1213,6 +1254,61 @@ mod tests {
         ModelPackageId, ModelServingConfiguration, ServableModelBundle,
     };
     use std::path::PathBuf;
+
+    const MESH_R32_ID: &str = "local:qwen3.8-flash-next-gsq-rco-iq3_s:3bec117000bd";
+
+    #[test]
+    fn mesh_r32_assess_requires_full_local_id() {
+        for rejected in ["", "1", "local:bad", "hf:org/repo/m.gguf", "local:qwen:3bec117000bd "] {
+            assert!(mesh_requested_local_id(rejected).is_none(), "{rejected}");
+        }
+        let id = mesh_requested_local_id(MESH_R32_ID).expect("valid local ID");
+        assert_eq!(id.as_str(), MESH_R32_ID);
+        assert!(mesh_sole_ready_id(&id, std::iter::once(&id)));
+    }
+
+    #[test]
+    fn mesh_r32_assess_falls_back_for_empty_other_or_shared_inventory() {
+        let id = mesh_requested_local_id(MESH_R32_ID).expect("target");
+        let alias = mesh_requested_local_id("local:other:3bec117000bd").expect("same hash");
+        let other = mesh_requested_local_id("local:other:3bec117000be").expect("other");
+        assert!(!mesh_local_only(&id, &[]));
+        assert!(!mesh_sole_ready_id(&id, std::iter::once(&alias)));
+        assert!(!mesh_sole_ready_id(&id, std::iter::once(&other)));
+        assert!(!mesh_sole_ready_id(&id, [&id, &other].into_iter()));
+        assert!(!mesh_sole_ready_id(&id, [&other, &id].into_iter()));
+    }
+
+    #[test]
+    fn mesh_r32_recheck_inventory_after_add_remove_or_hide() {
+        let id = mesh_requested_local_id(MESH_R32_ID).unwrap();
+        let alias = mesh_requested_local_id("local:renamed:3bec117000bd").unwrap();
+        let other = mesh_requested_local_id("local:other:3bec117000be").unwrap();
+        let mut visible = Vec::new();
+        let selected = |ready: &[ModelId]| mesh_sole_ready_id(&id, ready.iter());
+        assert!(!selected(&visible));
+        visible.push(id.clone());
+        assert!(selected(&visible));
+        visible.push(other);
+        assert!(!selected(&visible));
+        visible.remove(0);
+        assert!(!selected(&visible));
+        visible[0] = alias;
+        assert!(!selected(&visible));
+        visible[0] = id.clone();
+        assert!(selected(&visible));
+        visible.clear();
+        assert!(!selected(&visible));
+    }
+
+    #[test]
+    fn mesh_r34_startup_rejects_duplicate_and_replaced_target() {
+        let original = mesh_requested_local_id(MESH_R32_ID).unwrap();
+        let updated = mesh_requested_local_id("local:qwen3.8-flash-next-gsq-rco-iq3_s:3bec117000be").unwrap();
+        assert!(!mesh_sole_ready_id(&original, [&original, &original].into_iter()));
+        assert!(!mesh_sole_ready_id(&original, std::iter::once(&updated)));
+        assert!(mesh_sole_ready_id(&updated, std::iter::once(&updated)));
+    }
 
     fn test_configuration(model_id: &str) -> ModelServingConfiguration {
         ModelServingConfiguration {

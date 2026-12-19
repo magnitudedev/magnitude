@@ -1171,6 +1171,7 @@ impl ManagedModelCandidates {
                 environment,
                 &target,
                 context_choice,
+                Some(model_id),
                 None,
                 false,
                 &InspectionProgress::silent(),
@@ -1667,6 +1668,17 @@ impl ManagedModelCandidates {
         environment: &'a Arc<AssessmentEnvironment>,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
+            // This worker fits only uninstalled catalog drafters. Local
+            // enrichment and explicit/context-refresh fits run independently.
+            // run_explore_drafter_fits subscribed before this read and will
+            // recheck on inventory reconciliation, installation or removal.
+            // A failed inventory read falls through to normal catalog work.
+            if let Some(id) = super::mesh_local_assess_id()
+                && let Ok(local) = self.local.list_local().await
+                && (!local.reconciliation_complete || super::mesh_local_only(&id, &local.models))
+            {
+                return true;
+            }
             let env_id = &environment.id;
             let pending = self
                 .lineage
@@ -4144,6 +4156,7 @@ impl ManagedModelCandidates {
                 &environment,
                 target,
                 context_choice,
+                None,
                 other,
                 stop_at_first_automatic,
                 progress,
@@ -4152,11 +4165,56 @@ impl ManagedModelCandidates {
         })
     }
 
+    // This is only a permission to skip unrelated remote recommendations.
+    // The chosen file still takes the normal chosen_candidate / next_to_model
+    // path, including its original verdict and the later serving checks.
+    async fn verified_local_mtp(
+        &self,
+        environment: &Arc<AssessmentEnvironment>,
+        target: &DrafterTarget,
+        model_id: &ModelId,
+        context: ContextChoice,
+        plain: &ModelAssessment,
+    ) -> bool {
+        let Some(reference) = self.chosen_drafter(model_id).await else {
+            return false;
+        };
+        let Some(path) = local_mtp_path(&reference) else {
+            return false;
+        };
+        if !path.is_file() {
+            return false;
+        }
+        let Some(inspection) = self.models().local_gguf(path).ok().and_then(|f| f.complete().ok())
+        else {
+            return false;
+        };
+        let Ok(material) = self.local_drafter(path.to_path_buf()) else {
+            return false;
+        };
+        if !same_local_q8(
+            inspection.quantization.as_deref(),
+            &inspection.header_digest,
+            &material.identity,
+        ) {
+            return false;
+        }
+        let Some(drafted) = self.drafter_assessment(environment, target, &material, context).await
+        else {
+            return false;
+        };
+        local_mtp_fits(plain, &drafted, context)
+            && self.assessor.model_context_choice(model_id) == context
+            && self.chosen_drafter(model_id).await.as_ref() == Some(&reference)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn drafter_list_in<'a>(
         &'a self,
         environment: &'a Arc<AssessmentEnvironment>,
         target: &'a DrafterTarget,
         context_choice: ContextChoice,
+        enrichment_model: Option<&'a ModelId>,
         other: Option<&'a str>,
         stop_at_first_automatic: bool,
         progress: &'a InspectionProgress,
@@ -4219,6 +4277,31 @@ impl ManagedModelCandidates {
                 None => self.catalog_matches(target, own.fingerprint.as_ref()).await,
             };
             let matched = matches.first().cloned();
+            // Only background enrichment of a pinned local target can opt in.
+            // Keep the full match set for lineage, pruning, and exact-match rules.
+            let verified = if let Some(id) = enrichment_model
+                && target.catalog.is_none()
+                && matches!(id.parsed(), ParsedModelId::Local { .. })
+                && matches!(context_choice, ContextChoice::Fixed { .. })
+                && std::env::var_os("MAGNITUDE_MESH_LOCAL_DRAFT").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                && matches.iter().any(|(m, _)| external_drafter(&m.model.configuration.bundle).is_some())
+            {
+                let ready = self.verified_local_mtp(environment, target, id, context_choice, plain).await;
+                tracing::info!(?context_choice, ?ready, "mesh-local-draft assessment");
+                ready
+            } else {
+                false
+            };
+            let skip_remote = |matched: &CatalogLineageMatch| {
+                let skip = skip_catalog_probe(verified, &matched.model.configuration.bundle, |draft| {
+                    self.models().has_installed_package(&draft.id)
+                });
+                if skip {
+                    tracing::info!("mesh-local-draft skipped uninstalled catalog alternative");
+                }
+                skip
+            };
             let embedded_catalog = matched.as_ref().is_some_and(|(matched, _)| {
                 matches!(
                     &matched.model.configuration.bundle,
@@ -4257,6 +4340,12 @@ impl ManagedModelCandidates {
                 let Some((matched, lineage)) = &matched else {
                     return Ok(DrafterList::default());
                 };
+                if skip_remote(matched) {
+                    return Ok(DrafterList {
+                        candidates: built_in().into_iter().collect(),
+                        entered: None,
+                    });
+                }
                 let catalog = self
                     .catalog_drafter(
                         environment,
@@ -4294,6 +4383,9 @@ impl ManagedModelCandidates {
             for (matched, lineage) in &matches {
                 if done(&candidates) {
                     break;
+                }
+                if skip_remote(matched) {
+                    continue;
                 }
                 let Some(candidate) = self
                     .catalog_drafter(
@@ -5666,6 +5758,47 @@ fn lineage_kind(drafter: &BTreeSet<String>, related: &BTreeSet<String>) -> Draft
 
 fn is_bound(verdict: &DrafterVerdict) -> bool {
     matches!(verdict, DrafterVerdict::Bound { .. })
+}
+
+fn local_mtp_path(reference: &DrafterReference) -> Option<&Path> {
+    match reference {
+        DrafterReference::Local { path } if path.is_absolute() => {
+            let name = path.to_str()?;
+            (name.trim() == name).then_some(path.as_path())
+        }
+        _ => None,
+    }
+}
+
+fn same_local_q8(quantization: Option<&str>, digest: &str, identity: &str) -> bool {
+    quantization == Some("Q8_0") && !digest.is_empty() && digest == identity
+}
+
+fn local_mtp_fits(plain: &ModelAssessment, drafted: &ModelAssessment, context: ContextChoice) -> bool {
+    let ContextChoice::Fixed { tokens } = context else { return false };
+    tokens > 0
+        && drafter_admission(plain, drafted).is_ok()
+        && [plain, drafted].iter().all(|assessment| {
+            matches!(assessment, ModelAssessment::Fits { served, .. } if served.context_length == tokens)
+        })
+        && matches!(verdict_of(drafted), DrafterVerdict::Bound { method: SpeculativeMethod::Mtp, .. })
+}
+
+fn external_drafter(bundle: &ServableModelBundle) -> Option<&ModelPackage> {
+    match bundle {
+        ServableModelBundle::SpeculativeDecoding {
+            draft_source: SpeculativeDraftSource::Separate { draft }, ..
+        } if matches!(&draft.source, ModelPackageSource::HuggingFace { .. }) => Some(draft),
+        _ => None,
+    }
+}
+
+fn skip_catalog_probe(
+    verified: bool,
+    bundle: &ServableModelBundle,
+    installed: impl FnOnce(&ModelPackage) -> bool,
+) -> bool {
+    verified && external_drafter(bundle).is_some_and(|draft| !installed(draft))
 }
 
 /// Whether automatic choice may take a candidate the engine binds: its source shows it was made
@@ -7851,6 +7984,89 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn mesh_r19_only_an_uninstalled_remote_alternative_can_be_skipped() {
+        use magnitude_service_contracts::models::{ModelPackageId, ModelPackageProperties};
+        let target = ModelPackage {
+            id: ModelPackageId("target".into()),
+            source: ModelPackageSource::Local { path: "fixture".into() },
+            files: Vec::new(),
+            relationships: Vec::new(),
+            properties: ModelPackageProperties {
+                format: "gguf".into(),
+                quantization: "Q8_0".into(),
+                quantization_name: "8-bit".into(),
+                architecture: "test".into(),
+                maximum_context_length: None,
+                intrinsic_model_id: None,
+                intrinsic_quality_id: None,
+            },
+        };
+        let bundle = |draft_source| ServableModelBundle::SpeculativeDecoding {
+            target: target.clone(), draft_source, method: SpeculativeMethod::Mtp,
+        };
+        let embedded = bundle(SpeculativeDraftSource::Embedded);
+        let local = bundle(SpeculativeDraftSource::Separate { draft: target.clone() });
+        let remote = bundle(SpeculativeDraftSource::Separate {
+            draft: ModelPackage {
+                id: ModelPackageId("remote".into()),
+                source: ModelPackageSource::HuggingFace {
+                    repository: "stub/alt".into(), revision: "rev".into(),
+                },
+                ..target.clone()
+            },
+        });
+        assert!(!skip_catalog_probe(false, &remote, |_| panic!("disabled")));
+        assert!(!skip_catalog_probe(true, &embedded, |_| panic!("embedded")));
+        assert!(!skip_catalog_probe(true, &local, |_| panic!("local")));
+        assert!(!skip_catalog_probe(true, &remote, |_| true));
+        assert!(skip_catalog_probe(true, &remote, |draft| draft.id.0 != "remote"));
+    }
+
+    #[test]
+    fn mesh_r19_local_draft_requires_an_absolute_unambiguous_file_reference() {
+        let root = std::env::current_dir().unwrap();
+        let path = root.join("shared.gguf");
+        let reference = DrafterReference::Local { path: path.clone() };
+        assert_eq!(local_mtp_path(&reference), Some(path.as_path()));
+        for bad in [
+            DrafterReference::Embedded,
+            DrafterReference::Local { path: "relative.gguf".into() },
+            DrafterReference::Local { path: root.join("shared.gguf ") },
+        ] {
+            assert_eq!(local_mtp_path(&bad), None);
+        }
+    }
+
+    #[test]
+    fn mesh_r19_local_draft_checks_quantization_and_header_identity() {
+        assert!(same_local_q8(Some("Q8_0"), "actual", "actual"));
+        assert!(!same_local_q8(Some("Q8_0"), "", ""));
+        assert!(!same_local_q8(Some("Q8_0"), "actual", "changed"));
+        assert!(!same_local_q8(Some("Q4_K"), "actual", "actual"));
+        assert!(!same_local_q8(None, "actual", "actual"));
+    }
+
+    #[test]
+    fn mesh_r19_local_draft_preserves_both_fits_method_and_fixed_context() {
+        let context = ContextChoice::Fixed { tokens: 131_072 };
+        let fit = |n, verdict| test_fit_assessment(n, estimated(&[(n, 1.0)]), verdict);
+        let plain = fit(131_072, DrafterVerdict::None);
+        let bound = DrafterVerdict::Bound { method: SpeculativeMethod::Mtp, memory_bytes: 42 };
+        let mtp = fit(131_072, bound.clone());
+        assert!(local_mtp_fits(&plain, &mtp, context));
+        assert!(!local_mtp_fits(&plain, &mtp, ContextChoice::Auto));
+        assert!(!local_mtp_fits(&plain, &fit(65_536, bound.clone()), context));
+        assert!(!local_mtp_fits(&fit(65_536, DrafterVerdict::None), &mtp, context));
+        assert!(!local_mtp_fits(&plain, &test_does_not_fit(bound), context));
+        assert!(!local_mtp_fits(&test_does_not_fit(DrafterVerdict::None), &mtp, context));
+        assert!(!local_mtp_fits(&plain, &plain, context));
+        let wrong = DrafterVerdict::Bound { method: SpeculativeMethod::DFlash, memory_bytes: 42 };
+        assert!(!local_mtp_fits(&plain, &fit(131_072, wrong), context));
+        let rejected = DrafterVerdict::Rejected { reasons: vec![], detail: "incompatible".into() };
+        assert!(!local_mtp_fits(&plain, &fit(131_072, rejected), context));
     }
 
     #[test]

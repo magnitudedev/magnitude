@@ -38,6 +38,21 @@ pub const LOW_LATENCY_THRESHOLD_BYTES: usize = 128 * 1024;
 /// Cache-line stride (bytes) for per-rank epoch words (prevents false sharing).
 const EPOCH_WORD_STRIDE: usize = 64;
 
+/// One independent (value, local index) pair per output row. Each rank's
+/// region spans two cache lines, separate from the epoch flags above.
+const ARGMAX_ROWS: usize = 16;
+const ARGMAX_PAIR_BYTES: usize = 8;
+const ARGMAX_RANK_STRIDE: usize = ARGMAX_ROWS * ARGMAX_PAIR_BYTES;
+
+fn argmax_grid(rows: usize) -> Result<[u32; 3], CollectiveError> {
+    if !(1..=ARGMAX_ROWS).contains(&rows) {
+        return Err(CollectiveError::InvalidShape(format!(
+            "argmax needs 1..={ARGMAX_ROWS} output rows, got {rows}"
+        )));
+    }
+    Ok([rows as u32, 1, 1])
+}
+
 /// Ping-pong sub-buffers per ring slot so multi-step graphs (`steps_per_graph > 1`)
 /// are race-free by construction without an extra barrier.
 const PING_PONG_SUBSLOTS: usize = 2;
@@ -1088,6 +1103,31 @@ impl CollectiveGroup {
         }
     }
 
+    /// Enqueue a single CUDA grid per participating rank. Each block reduces
+    /// one output row. Wait once per rank via [`Self::wait_argmax_f32`].
+    ///
+    /// # Safety
+    /// A participating rank must supply a live CUDA stream and a contiguous
+    /// device allocation of `rows * counts[rank]` FP32 logits on that rank.
+    /// Keep them alive until completion and consume the results before the
+    /// next argmax on this group.
+    pub unsafe fn enqueue_argmax_rows_f32_on_streams(
+        &self,
+        logit_ptrs: &[Option<u64>],
+        counts: &[usize],
+        streams: &[*mut c_void],
+        rows: usize,
+    ) -> Result<(), CollectiveError> {
+        match self {
+            Self::Cuda(g) => unsafe {
+                g.enqueue_argmax_rows_f32_on_streams(logit_ptrs, counts, streams, rows)
+            },
+            _ => Err(CollectiveError::Backend(
+                "batched argmax requires a CUDA collective group".into(),
+            )),
+        }
+    }
+
     /// Synchronize the per-rank completion events recorded by
     /// [`Self::enqueue_argmax_f32_on_streams`].
     pub fn wait_argmax_f32(&self, participated: &[bool]) -> Result<(), CollectiveError> {
@@ -1111,6 +1151,17 @@ impl CollectiveGroup {
                 "read_argmax_f32 is only supported on CUDA groups".into(),
             )),
             Self::Cuda(g) => g.read_argmax_f32(rank),
+        }
+    }
+
+    /// Read a zero-based, participating output row after the rank's event
+    /// has completed. This call never synchronizes a device or stream.
+    pub fn read_argmax_row_f32(&self, rank: usize, row: usize) -> Result<(f32, u32), CollectiveError> {
+        match self {
+            Self::Cuda(g) => g.read_argmax_row_f32(rank, row),
+            _ => Err(CollectiveError::Backend(
+                "batched argmax requires a CUDA collective group".into(),
+            )),
         }
     }
 
@@ -2247,7 +2298,7 @@ pub struct CudaCollectiveGroup {
     stream_prefill: [Option<PrefillStaging>; PING_PONG_SUBSLOTS],
     stream_prefill_done: Vec<[PeerEvent; PING_PONG_SUBSLOTS]>,
     stream_prefill_used: [bool; PING_PONG_SUBSLOTS],
-    /// Portable mapped 64B-aligned `(max_val: f32, local_idx: u32)` per-rank
+    /// Portable mapped 64B-aligned `(max_val: f32, local_idx: u32)` per-rank, per-row
     /// staging for zero-DtoH device-side greedy readout.
     argmax_stage: Option<PortableMapped>,
     argmax_stage_dev_ptrs: Vec<u64>,
@@ -3341,7 +3392,12 @@ impl CudaCollectiveGroup {
             stream_prefill_done.push([ctx.create_event(false)?, ctx.create_event(false)?]);
             argmax_done_events.push(ctx.create_event(false)?);
         }
-        let argmax_stage = contexts[0].alloc_portable_mapped(ranks * EPOCH_WORD_STRIDE)?;
+        let argmax_bytes = ranks.checked_mul(ARGMAX_RANK_STRIDE)
+            .ok_or_else(|| CollectiveError::InvalidShape("argmax stage size overflow".into()))?;
+        let argmax_stage = contexts[0].alloc_portable_mapped(argmax_bytes)?;
+        // SAFETY: newly allocated and not yet published. Unwritten pairs
+        // start as (NaN, u32::MAX), rejected by the global greedy reducer.
+        unsafe { std::ptr::write_bytes(argmax_stage.host_ptr(), 0xff, argmax_bytes) };
         let mut argmax_stage_dev_ptrs = Vec::with_capacity(ranks);
         for ctx in &contexts {
             argmax_stage_dev_ptrs.push(argmax_stage.device_pointer_for(ctx)?);
@@ -4274,6 +4330,24 @@ impl CudaCollectiveGroup {
         counts: &[usize],
         streams: &[*mut c_void],
     ) -> Result<(), CollectiveError> {
+        // SAFETY: the existing caller supplies exactly one row.
+        unsafe { self.enqueue_argmax_rows_f32_on_streams(logit_ptrs, counts, streams, 1) }
+    }
+
+    /// Reduce 1..=16 rows in parallel, recording a single event per rank.
+    ///
+    /// # Safety
+    /// Each participating stream must be a live CUDA stream for its rank,
+    /// with `rows * counts[rank]` contiguous FP32 values at its device pointer.
+    /// Complete and consume the entire batch before reusing these result slots.
+    pub unsafe fn enqueue_argmax_rows_f32_on_streams(
+        &self,
+        logit_ptrs: &[Option<u64>],
+        counts: &[usize],
+        streams: &[*mut c_void],
+        rows: usize,
+    ) -> Result<(), CollectiveError> {
+        let grid = argmax_grid(rows)?;
         let ranks = self.ranks();
         if logit_ptrs.len() != ranks || counts.len() != ranks || streams.len() != ranks {
             return Err(CollectiveError::RankCountMismatch {
@@ -4281,20 +4355,22 @@ impl CudaCollectiveGroup {
                 actual: logit_ptrs.len().min(counts.len()).min(streams.len()),
             });
         }
+        // Validate all participating ranks before launching any. The PTX
+        // loop advances a u32 by BLOCK_THREADS on its final iteration.
+        for (ptr, &count) in logit_ptrs.iter().zip(counts) {
+            if ptr.is_some() && count > (u32::MAX - (BLOCK_THREADS - 1)) as usize {
+                return Err(CollectiveError::CountOverflow { count });
+            }
+        }
         for rank in 0..ranks {
             let Some(logit_ptr) = logit_ptrs[rank] else {
                 continue;
             };
-            let count_u32 = u32::try_from(counts[rank]).map_err(|_| {
-                CollectiveError::CountOverflow {
-                    count: counts[rank],
-                }
-            })?;
             let stream = unsafe { PeerStreamRef::from_raw(streams[rank]) };
             let mut p_out =
-                self.argmax_stage_dev_ptrs[rank] + (rank * EPOCH_WORD_STRIDE) as u64;
+                self.argmax_stage_dev_ptrs[rank] + (rank * ARGMAX_RANK_STRIDE) as u64;
             let mut p_logits = logit_ptr;
-            let mut p_count = count_u32;
+            let mut p_count = counts[rank] as u32;
             let mut params: [*mut c_void; 3] = [
                 (&mut p_out as *mut u64).cast(),
                 (&mut p_logits as *mut u64).cast(),
@@ -4303,7 +4379,7 @@ impl CudaCollectiveGroup {
             unsafe {
                 self.contexts[rank].launch_kernel(
                     &self.kernels[rank].argmax_f32,
-                    [1, 1, 1],
+                    grid,
                     [BLOCK_THREADS, 1, 1],
                     0,
                     stream,
@@ -4334,6 +4410,17 @@ impl CudaCollectiveGroup {
 
     /// Read `(max_val, local_idx)` from pinned host-mapped memory for `rank`.
     pub fn read_argmax_f32(&self, rank: usize) -> Result<(f32, u32), CollectiveError> {
+        self.read_argmax_row_f32(rank, 0)
+    }
+
+    /// Read one row from the last completed batch without another driver call.
+    /// The caller supplies a row in the submitted batch on a participating rank.
+    pub fn read_argmax_row_f32(&self, rank: usize, row: usize) -> Result<(f32, u32), CollectiveError> {
+        if row >= ARGMAX_ROWS {
+            return Err(CollectiveError::InvalidShape(format!(
+                "argmax row {row} exceeds staging capacity {ARGMAX_ROWS}"
+            )));
+        }
         if rank >= self.ranks() {
             return Err(CollectiveError::RankCountMismatch {
                 expected: self.ranks(),
@@ -4345,7 +4432,7 @@ impl CudaCollectiveGroup {
             .as_ref()
             .ok_or_else(|| CollectiveError::Backend("argmax staging unavailable".into()))?;
         unsafe {
-            let base = stage.host_ptr().add(rank * EPOCH_WORD_STRIDE);
+            let base = stage.host_ptr().add(rank * ARGMAX_RANK_STRIDE + row * ARGMAX_PAIR_BYTES);
             let val = std::ptr::read_volatile(base.cast::<f32>());
             let idx = std::ptr::read_volatile(base.add(4).cast::<u32>());
             Ok((val, idx))
@@ -5550,7 +5637,7 @@ impl CudaCollectiveGroup {
         }
         let count_u32 = u32::try_from(vocab_len)
             .map_err(|_| CollectiveError::CountOverflow { count: vocab_len })?;
-        let out_ptr = self.argmax_stage_dev_ptrs[rank] + (rank * EPOCH_WORD_STRIDE) as u64;
+        let out_ptr = self.argmax_stage_dev_ptrs[rank] + (rank * ARGMAX_RANK_STRIDE) as u64;
         let mut param_bytes = Vec::with_capacity(20);
         param_bytes.extend_from_slice(&out_ptr.to_le_bytes());
         param_bytes.extend_from_slice(&logits_ptr.to_le_bytes());
@@ -6035,6 +6122,11 @@ impl CudaCollectiveGroup {
             let _ctx = self.contexts[r].enter()?;
             let compute = unsafe { PeerStreamRef::from_raw(compute_streams[r]) };
             self.contexts[r].stream_wait_event(compute, &st.ev_htod_done[r][sub])?;
+            // The peer's HtoD completion does not fence our own outgoing
+            // F32 read. A later layer can recycle the partial on compute.
+            if matches!(wire_precision, CollectiveWirePrecision::ExactF32) {
+                self.contexts[r].stream_wait_event(compute, &st.ev_dtoh_done[r][sub])?;
+            }
             let peer_ptr = st.peer_vram[r][sub].device_ptr();
             let plan = plan_p2_reduce2(
                 wire_precision,
@@ -8249,6 +8341,72 @@ mod tests {
         assert!(!ctrl.is_quarantined());
         let gate = ctrl.begin(4).unwrap();
         assert_eq!(ctrl.finish(gate, true).unwrap(), (4, true));
+    }
+
+    #[test]
+    fn batched_argmax_grid_and_rank_slots_are_bounded() {
+        assert!(argmax_grid(0).is_err());
+        assert!(argmax_grid(17).is_err());
+        assert!(argmax_grid(usize::MAX).is_err());
+        for rows in 1..=16 {
+            assert_eq!(argmax_grid(rows).unwrap(), [rows as u32, 1, 1]);
+            assert!(rows * ARGMAX_PAIR_BYTES <= ARGMAX_RANK_STRIDE);
+        }
+    }
+
+    #[test]
+    fn batched_argmax_f32_isolates_rows_and_ranks_on_cuda() {
+        let group = match CudaCollectiveGroup::new(CudaCollectiveConfig::new(vec![0, 1])) {
+            Ok(group) => group,
+            Err(e) if std::env::var("MAGNITUDE_REQUIRE_MULTI_GPU").as_deref() == Ok("1") => {
+                panic!("two CUDA ranks required for batched argmax: {e}");
+            }
+            Err(_) => return,
+        };
+        let counts = [513usize, 517];
+        let mut devices = Vec::new();
+        for (rank, &width) in counts.iter().enumerate() {
+            let mut data = vec![f32::NEG_INFINITY; width * ARGMAX_ROWS];
+            for (row, logits) in data.chunks_exact_mut(width).enumerate() {
+                if row == 1 {
+                    logits[width - 1] = f32::NAN;
+                } else if row != 2 {
+                    let index = row * 7 + rank;
+                    let value = (1 + row + rank * ARGMAX_ROWS) as f32;
+                    logits[index] = value;
+                    logits[index + 256] = value;
+                    logits[width - 1] = value;
+                }
+            }
+            let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let device = group.contexts[rank].alloc_device(bytes.len()).unwrap();
+            group.contexts[rank].upload_sync(device.device_ptr(), &bytes).unwrap();
+            devices.push(device);
+        }
+        let ptrs: Vec<_> = devices.iter().map(|d| Some(d.device_ptr())).collect();
+        let streams: Vec<_> = group.streams.iter().map(|s| PeerStreamRef::from(s).raw()).collect();
+        for rows in [1, 2, 5, 16] {
+            // SAFETY: these rank-local buffers hold 16 contiguous rows each
+            // and stay alive through the common completion wait.
+            unsafe {
+                group.enqueue_argmax_rows_f32_on_streams(&ptrs, &counts, &streams, rows).unwrap();
+            }
+            group.wait_argmax_f32(&[true, true]).unwrap();
+            for rank in 0..2 {
+                for row in 0..rows {
+                    let (value, index) = group.read_argmax_row_f32(rank, row).unwrap();
+                    match row {
+                        1 => assert!(value.is_nan() && index == u32::MAX),
+                        2 => assert_eq!((value, index), (f32::NEG_INFINITY, 0)),
+                        _ => assert_eq!(
+                            (value, index),
+                            ((1 + row + rank * ARGMAX_ROWS) as f32, (row * 7 + rank) as u32)
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(group.read_argmax_row_f32(0, ARGMAX_ROWS).is_err());
     }
 
     #[test]

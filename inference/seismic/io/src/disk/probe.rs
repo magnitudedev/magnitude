@@ -710,7 +710,7 @@ fn lone(key: Volume, file: &Arc<SourceFile>, urgent: &Urgent, reads: &[u64]) -> 
             let started = Instant::now();
             // SAFETY: each range's bytes are its own aligned slot of `sink`,
             // which nothing else touches until the request, waited on here, ends.
-            let request = unsafe { request(file, volume, need, &outstanding, ranges, Want::now()) }?;
+            let request = unsafe { request(file, volume, need, &outstanding, ranges, Want::now(), false) }?;
             match request.wait() {
                 Ended::Read { failed } => {
                     if let Some((_, error)) = failed.first() {
@@ -820,7 +820,7 @@ fn ranges_rate(key: Volume, file: &Arc<SourceFile>, urgent: &Urgent, depth: u64)
         let ranges = vec![aligned.range];
         // SAFETY: each sink is one queued request's alone: it is reused only
         // once that request has ended, and the request holds it until then.
-        flight.push_back((unsafe { request(file, &volume, &need, &outstanding, ranges, Want::expected(0, 1.)) }?, sink, length));
+        flight.push_back((unsafe { request(file, &volume, &need, &outstanding, ranges, Want::expected(0, 1.), false) }?, sink, length));
     }
     for queued in flight {
         bytes += end(queued)?.1;

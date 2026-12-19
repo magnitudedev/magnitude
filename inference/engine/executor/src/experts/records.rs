@@ -141,23 +141,31 @@ pub(super) enum Moving {
     Copying { tier: HostRecord, batch: u64 },
 }
 
-/// A group's records, a bit per record set while it is free, the count the
-/// bank holds storage for (every one but the holes), and the count lent to
-/// a prompt group's lease. Every change of a record goes through
-/// [`Self::set`], so the bits and the counts are the free, present and lent
-/// records by construction, and a placement finds free records without
+/// A group's records, the free bitmap, and counts of free, in-flight demand,
+/// present (every record but the holes), and lent records. Every change of
+/// a record goes through [`Self::set`], so the bits and counts follow the
+/// contents by construction, and a placement finds free records without
 /// ranking the group's held ones (that ranking, over 8,880 records,
 /// measured 167 µs of each miss's service).
 struct Records {
     contents: Vec<Record>,
     free: Vec<u64>,
+    free_count: usize,
+    demand_landing_count: usize,
     present: usize,
     lent: usize,
 }
 
 impl Records {
     fn new(count: usize) -> Self {
-        let mut records = Self { contents: Vec::new(), free: Vec::new(), present: 0, lent: 0 };
+        let mut records = Self {
+            contents: Vec::new(),
+            free: Vec::new(),
+            free_count: 0,
+            demand_landing_count: 0,
+            present: 0,
+            lent: 0,
+        };
         records.grow(0..count, Record::Free);
         records
     }
@@ -179,6 +187,11 @@ impl Records {
             _ => self.free[word] &= !bit,
         }
         let old = std::mem::replace(&mut self.contents[record], content);
+        // Keep raw counts on every transition, including growth from Absent.
+        // Usability depends on the current lease and is checked at query time.
+        self.free_count = self.free_count + usize::from(content == Record::Free) - usize::from(old == Record::Free);
+        let demand = |value: Record| usize::from(matches!(value, Record::DemandLanding { .. }));
+        self.demand_landing_count = self.demand_landing_count + demand(content) - demand(old);
         self.present = self.present + usize::from(old == Record::Absent) - usize::from(content == Record::Absent);
         let lent = |content: Record| usize::from(matches!(content, Record::Lent { .. }));
         self.lent = self.lent + lent(content) - lent(old);
@@ -421,6 +434,31 @@ impl BankRecords {
         self.groups[group].free()
     }
 
+    /// All free records in this group, including any in the lender's range.
+    pub fn free_count(&self, group: usize) -> usize {
+        if super::mesh_indexed_residency() {
+            self.groups[group].free_count
+        } else {
+            self.free(group).count()
+        }
+    }
+
+    /// A lease can exclude records even before the first grant. In either
+    /// lending phase, filter the live slots in the same way as placement.
+    #[inline]
+    fn use_raw_counts(&self, lending: bool) -> bool {
+        !lending && self.active_lease.is_none() && super::mesh_indexed_residency()
+    }
+
+    /// Free records eligible under the current lease, before transport pins.
+    pub fn usable_free_count(&self, group: usize, lending: bool) -> usize {
+        if self.use_raw_counts(lending) {
+            self.groups[group].free_count
+        } else {
+            self.free(group).filter(|&record| self.usable_when(group, record, lending)).count()
+        }
+    }
+
     /// The records of each group the bank holds storage for: every one but
     /// the holes.
     pub fn counts(&self) -> Vec<usize> {
@@ -570,7 +608,7 @@ impl BankRecords {
     /// [`Self::covering`] under `lending` (excluding `0..lent` when a prompt
     /// group has begun or holds its lease).
     pub fn covering_when(&self, group: usize, lending: bool) -> usize {
-        let free = self.free(group).filter(|&record| self.usable_when(group, record, lending)).count();
+        let free = self.usable_free_count(group, lending);
         let releasing = self.releasing.iter().filter(|&&(of, record)| of == group && self.usable_when(group, record, lending)).count();
         free + releasing
     }
@@ -581,6 +619,9 @@ impl BankRecords {
     /// `replenish_demand_free` counts them as existing transient supply and
     /// never over-evicts hot `Record::Held` experts while a layer is in flight.
     pub fn demand_landing_usable_count(&self, group: usize, lending: bool) -> usize {
+        if self.use_raw_counts(lending) {
+            return self.groups[group].demand_landing_count;
+        }
         self.groups[group]
             .contents
             .iter()
@@ -1740,6 +1781,134 @@ mod tests {
         bank.promote(&promotion(record, expert));
         bank.copy(0, BankRecord(record), HostRecord(0), 0);
         bank.promoted(vec![(0, BankRecord(record))], |_| MapFrom::at(from));
+    }
+
+    // Check the raw counters even in test runs with the index disabled.
+    // Count directly from contents so a bitmap error cannot mask a counter error.
+    fn assert_slot_counts(bank: &BankRecords) {
+        for (group, records) in bank.groups.iter().enumerate() {
+            let free = records.contents.iter().filter(|&&r| r == Record::Free).count();
+            let demand = records.contents.iter().filter(|r| matches!(r, Record::DemandLanding { .. })).count();
+            assert_eq!(records.free_count, free);
+            assert_eq!(records.demand_landing_count, demand);
+            assert_eq!(bank.free(group).count(), free);
+            assert_eq!(bank.free_count(group), free);
+            for lending in [false, true] {
+                let mut free = 0;
+                let mut demand = 0;
+                let mut releasing = 0;
+                for (slot, &record) in records.contents.iter().enumerate() {
+                    if !bank.usable_when(group, slot, lending) {
+                        continue;
+                    }
+                    match record {
+                        Record::Free => free += 1,
+                        Record::DemandLanding { .. } => demand += 1,
+                        Record::Releasing { .. } => releasing += 1,
+                        _ => {}
+                    }
+                }
+                assert_eq!(bank.usable_free_count(group, lending), free);
+                assert_eq!(bank.demand_landing_usable_count(group, lending), demand);
+                assert_eq!(bank.covering_when(group, lending), free + releasing);
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_r45_sparse_growth_pending_and_shrink_across_bitmap_words() {
+        let mut bank = BankRecords::new(&[0, 65], &[], None);
+        assert_slot_counts(&bank);
+        bank.grow(0, [0, 63, 64, 129], 0);
+        bank.grow(0, [1, 127, 128], 7);
+        assert_slot_counts(&bank);
+        assert_eq!(bank.free_count(0), 4);
+        assert!(!bank.drain_pending(6));
+        bank.evict(0, &[63, 127], |_| UnmapStep::at(7), vec![None, None]);
+        assert_slot_counts(&bank);
+        assert!(bank.drain_pending(7));
+        assert!(!bank.drain_pending(8));
+        assert_eq!(bank.free_count(0), 5);
+        assert_slot_counts(&bank);
+        bank.grow(0, [63, 127], 0);
+        bank.evict(1, &[0, 63, 64], |_| UnmapStep::at(8), vec![None, None, None]);
+        assert_eq!((bank.free_count(0), bank.free_count(1)), (7, 62));
+        assert_slot_counts(&bank);
+    }
+
+    #[test]
+    fn mesh_r45_demand_promotion_reclaim_and_deferred_release() {
+        let mut bank = BankRecords::new(&[2], &[(0, EXPERTS)], None);
+        let staged = (0, 3);
+        let first = bank.claim_demand_landing(0, Some(staged), false, |_| true).unwrap();
+        let second = bank.claim_demand_landing(0, None, false, |_| true).unwrap();
+        assert_eq!(bank.free_count(0), 0);
+        assert_slot_counts(&bank);
+        assert!(bank.promote_demand_landing(0, first, staged, |_| MapFrom::at(1)));
+        assert!(!bank.promote_demand_landing(0, second, staged, |_| MapFrom::at(1)));
+        assert_slot_counts(&bank);
+        bank.defer_demand_release(0, second);
+        assert!(!bank.drain_demand_landings(|_, _| false));
+        assert_slot_counts(&bank);
+        assert_eq!(bank.reclaim_held_for_demand(0, first, None, UnmapStep::at(2), &Exit::to_file(staged)), staged);
+        assert_eq!(bank.demand_landing_usable_count(0, false), 2);
+        assert_slot_counts(&bank);
+        assert!(bank.drain_demand_landings(|_, slot| slot == second));
+        assert_slot_counts(&bank);
+        bank.release_demand_landing(0, first);
+        assert_eq!(bank.free_count(0), 2);
+        assert_slot_counts(&bank);
+    }
+
+    #[test]
+    fn mesh_r45_lending_before_grant_partial_lease_and_unlend() {
+        let mut bank = BankRecords::new(&[6, 1], &[], Some((vec![], (0, 3), vec![0, 0])));
+        assert_eq!(bank.claim_demand_landing(0, None, false, |_| true), Some(0));
+        assert_eq!(bank.claim_demand_landing(0, None, true, |_| true), Some(3));
+        assert_eq!(bank.usable_free_count(0, false), 4);
+        assert_eq!(bank.usable_free_count(0, true), 2);
+        assert_eq!(bank.demand_landing_usable_count(0, true), 1);
+        assert_slot_counts(&bank);
+        let lease = ScratchGroup::at(10, 2);
+        assert!(bank.lease_with(lease, vec![], |_, _| false).is_empty());
+        assert!(!bank.has_lent(0));
+        assert_eq!(bank.usable_free_count(0, false), 2);
+        assert_eq!(bank.demand_landing_usable_count(0, false), 1);
+        assert_slot_counts(&bank);
+        assert!(bank.lease_with(lease, vec![], |_, slot| slot == 1).is_empty());
+        assert_eq!(bank.free_count(0), 3);
+        assert!(!bank.leased());
+        assert_slot_counts(&bank);
+        bank.unlend();
+        assert_eq!(bank.usable_free_count(0, false), 4);
+        assert_eq!(bank.demand_landing_usable_count(0, false), 2);
+        assert_slot_counts(&bank);
+        bank.release_demand_landing(0, 0);
+        assert!(bank.lease(ScratchGroup::at(12, 2), vec![]).is_empty());
+        assert!(bank.leased());
+        assert_slot_counts(&bank);
+        bank.unlend();
+        assert_eq!(bank.free_count(0), 5);
+        assert_slot_counts(&bank);
+    }
+
+    #[test]
+    fn mesh_r45_promotion_cancel_rehome_and_releasing_coverage() {
+        let mut bank = BankRecords::new(&[4], &[(0, EXPERTS)], None);
+        bank.promote(&promotion(0, 1));
+        assert_slot_counts(&bank);
+        assert_eq!(bank.unpromoted(0, BankRecord(0)), ((0, 1), None));
+        assert_slot_counts(&bank);
+        promoted(&mut bank, 1, 1, 2);
+        bank.hold_at_home((0, 2), 2);
+        bank.rehome_group(0, &[((0, 1), 1, 2), ((0, 2), 2, 3)]);
+        assert_slot_counts(&bank);
+        bank.release(0, BankRecord(2), UnmapStep::at(4), Exit::to_file((0, 1)));
+        assert_eq!((bank.free_count(0), bank.covering_when(0, false)), (2, 3));
+        assert_slot_counts(&bank);
+        bank.evict(0, &[2], |_| UnmapStep::at(5), vec![None]);
+        assert_eq!(bank.covering_when(0, false), 2);
+        assert_slot_counts(&bank);
     }
 
     /// Every transition keeps the record, the expert's index and the map

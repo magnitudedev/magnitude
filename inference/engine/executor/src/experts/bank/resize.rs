@@ -461,6 +461,50 @@ impl crate::experts::source::RecordStore for StoreRegion {
     }
 }
 
+fn mesh_growth_backoff_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_MESH_GROWTH_BACKOFF").is_some_and(|v| v == "1"))
+}
+
+/// A live headroom check stopped host growth before it joined even one slot.
+/// Only the mesh's opportunistic grow loop consults this per-tier state.
+/// Use its existing active and opportunity poll intervals, with no timer or
+/// sleeping task. A fresh attempt must still pass every ledger and OS guard.
+#[derive(Clone, Copy, Debug)]
+struct HostGrowthRetry {
+    at: u64,
+    since: Instant,
+    delay: Duration,
+}
+
+impl HostGrowthRetry {
+    const FIRST: Duration = Duration::from_millis(250);
+    const MAX: Duration = Duration::from_secs(2);
+
+    fn after(
+        previous: Option<Self>,
+        result: &BankResized,
+        backing: bool,
+        enabled: bool,
+        now: Instant,
+    ) -> Option<Self> {
+        if !enabled || backing {
+            return None;
+        }
+        let BankResized::Stopped { holding: BankHolding::Host, at, preempted: false } = *result else {
+            return None;
+        };
+        let delay = previous
+            .filter(|last| last.at == at)
+            .map_or(Self::FIRST, |last| (last.delay * 2).min(Self::MAX));
+        Some(Self { at, since: now, delay })
+    }
+
+    fn deferred(self, at: u64, now: Instant) -> bool {
+        self.at == at && now.saturating_duration_since(self.since) < self.delay
+    }
+}
+
 /// What a store commits: the slots its records serve, its unified resize
 /// lifecycle ([`TierResize`]), and any running shrink beginning owed to the domain.
 pub(super) struct Commitment {
@@ -480,6 +524,7 @@ pub(super) struct Commitment {
     /// headroom dropped below the store's OS supply reserve; cleared once live
     /// UMA headroom recovers or bank slots change.
     pub(super) rehome_headroom_blocked: bool,
+    host_retry: Option<HostGrowthRetry>,
     /// Serializes concurrent [`ShrinkRequest::SyncReclaim`] calls on this tier
     /// outside the commitment lock. Never acquired by domain resize methods.
     reclaim_lock: Arc<Mutex<()>>,
@@ -491,6 +536,7 @@ impl Commitment {
             slots,
             resize: TierResize::Idle,
             running: None,
+            host_retry: None,
             rehome_deferred_disk: None,
             rehome_headroom_blocked: false,
             reclaim_lock: Arc::new(Mutex::new(())),
@@ -1151,7 +1197,8 @@ impl ExpertBank {
             self.cache.fit(BankHolding::Experts, self.above_floor(BankTier::Bank, landed));
             changed = true;
         }
-        if let Some((resized, _)) = self.advance_host()? {
+        let retry_host = mesh_growth_backoff_enabled();
+        if let Some((resized, _)) = self.advance_host_inner(retry_host)? {
             if matches!(
                 resized,
                 BankResized::GrowthRefused { .. } | BankResized::Grown { refused: Some(_), .. }
@@ -1307,9 +1354,14 @@ impl ExpertBank {
             for &(target, want) in &derived {
                 if want > target.at {
                     let tier = target.tier;
-                    let busy = match tier {
-                        BankTier::Bank => self.resizing(),
-                        BankTier::Host => self.host_growing() || self.host_backing(),
+                    let (busy, retry) = match tier {
+                        BankTier::Bank => (self.resizing(), None),
+                        BankTier::Host if retry_host => {
+                            let Some(host) = self.host() else { continue };
+                            // One lock covers both initial backing and live resizes.
+                            (host.commitment.resizing(), host.commitment.host_retry)
+                        }
+                        BankTier::Host => (self.host_growing() || self.host_backing(), None),
                     };
                     if busy {
                         return Ok(LiveBankStep::Running);
@@ -1318,6 +1370,11 @@ impl ExpertBank {
                         let w = make_wake();
                         pool.wake_on_release(move || w.complete());
                         return Ok(LiveBankStep::Running);
+                    }
+                    // A deferred retry owns no claim, wake or running resize.
+                    // Keep polling other targets and leave all shrink paths live.
+                    if retry.is_some_and(|r| r.deferred(target.at, Instant::now())) {
+                        continue;
                     }
                     let from_bytes = (target.charge)(target.at);
                     let bytes = (target.charge)(want).saturating_sub(from_bytes);
@@ -2137,11 +2194,16 @@ impl ExpertBank {
     /// open's backing to its planned slots did not, so its end is reported
     /// to none).
     pub(super) fn advance_host(&self) -> Result<Option<(BankResized, bool)>, DomainError> {
+        self.advance_host_inner(false)
+    }
+
+    fn advance_host_inner(&self, retry_host: bool) -> Result<Option<(BankResized, bool)>, DomainError> {
         let Some(mut tier) = self.host() else {
             return Ok(None);
         };
         let tier = &mut *tier;
         if let Some(mut resized) = tier.commitment.resize.take_completed() {
+            tier.commitment.host_retry = None;
             let drained = self.drain_owed(&tier.stores, "host tier")?;
             if let BankResized::Shrunk { returned, .. } = &mut resized {
                 *returned += drained;
@@ -2161,7 +2223,16 @@ impl ExpertBank {
                 let slots = tier.commitment.slots.load(Ordering::Acquire);
                 let kind = if backing { "backing" } else { "growth" };
                 let (planned, ceiling) = (self.plan.host_slots, tier.ceiling);
-                tracing::info!("the host tier's {kind} ended at {slots} of {planned} planned host slots ({ceiling} every expert), {spent}: {resized:?}");
+                let previous = tier.commitment.host_retry;
+                let retry = HostGrowthRetry::after(previous, &resized, backing, retry_host, Instant::now());
+                tier.commitment.host_retry = retry;
+                if let Some(retry) = retry {
+                    if retry.delay == HostGrowthRetry::FIRST {
+                        tracing::info!(slots, retry_ms = retry.delay.as_millis() as u64, "mesh host growth deferred by live headroom");
+                    }
+                } else {
+                    tracing::info!("the host tier's {kind} ended at {slots} of {planned} planned host slots ({ceiling} every expert), {spent}: {resized:?}");
+                }
                 tier.commitment.resize = TierResize::Idle;
                 Ok(Some((resized, !backing)))
             }
@@ -3143,6 +3214,73 @@ fn wddm_local_commit_bounded_headroom(
     match host_commit_headroom {
         Some(commit) => vram_headroom.min(commit.saturating_sub(prefill_commit_reserve)),
         None => vram_headroom,
+    }
+}
+
+#[cfg(test)]
+mod host_growth_retry_tests {
+    use super::{BankHolding, BankResized, Duration, HostGrowthRetry, Instant, ResizeTimes, Trip};
+
+    fn stopped(at: u64) -> BankResized {
+        BankResized::Stopped { holding: BankHolding::Host, at, preempted: false }
+    }
+
+    #[test]
+    fn retry_only_defers_the_same_host_slot_until_its_deadline() {
+        let mut now = Instant::now();
+        let mut previous = None;
+        for delay_ms in [250, 500, 1_000, 2_000, 2_000] {
+            let retry = HostGrowthRetry::after(previous, &stopped(511), false, true, now).unwrap();
+            let deadline = now + Duration::from_millis(delay_ms);
+            assert!(retry.deferred(511, now));
+            assert!(retry.deferred(511, deadline - Duration::from_nanos(1)));
+            assert!(!retry.deferred(511, deadline));
+            assert!(!retry.deferred(510, now));
+            assert!(!retry.deferred(512, now));
+            previous = Some(retry);
+            now = deadline;
+        }
+        let changed = HostGrowthRetry::after(previous, &stopped(510), false, true, now).unwrap();
+        assert_eq!(changed.delay, HostGrowthRetry::FIRST);
+    }
+
+    #[test]
+    fn disabled_startup_preemption_and_other_tiers_never_defer() {
+        let now = Instant::now();
+        let previous = HostGrowthRetry::after(None, &stopped(511), false, true, now);
+        assert!(previous.is_some());
+        assert!(HostGrowthRetry::after(previous, &stopped(511), false, false, now).is_none());
+        assert!(HostGrowthRetry::after(previous, &stopped(511), true, true, now).is_none());
+        for result in [
+            BankResized::Stopped { holding: BankHolding::Host, at: 511, preempted: true },
+            BankResized::Stopped { holding: BankHolding::Experts, at: 511, preempted: false },
+        ] {
+            assert!(HostGrowthRetry::after(previous, &result, false, true, now).is_none());
+        }
+    }
+
+    #[test]
+    fn any_host_progress_clears_the_streak() {
+        let now = Instant::now();
+        let previous = HostGrowthRetry::after(None, &stopped(511), false, true, now);
+        let times = ResizeTimes {
+            decided: now,
+            queued: Duration::ZERO,
+            planned: Duration::ZERO,
+            trips: [Trip::default(); 2],
+            prepared: now,
+            installed: now,
+            released: now,
+        };
+        let grown = BankResized::Grown {
+            holding: BankHolding::Host, from: 511, to: 512, grown: 4096, refused: None, times,
+        };
+        let shrunk = BankResized::Shrunk {
+            holding: BankHolding::Host, from: 511, to: 510, released: 4096, returned: 4096, times,
+        };
+        for result in [grown, shrunk] {
+            assert!(HostGrowthRetry::after(previous, &result, false, true, now).is_none());
+        }
     }
 }
 

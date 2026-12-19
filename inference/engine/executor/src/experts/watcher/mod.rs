@@ -96,6 +96,7 @@
 
 mod core;
 mod decode;
+pub(in crate::experts) mod front_priority;
 mod link;
 mod liveness;
 mod parks;
@@ -1463,6 +1464,19 @@ impl Watcher {
         }
         held.core.owned_experts = owned_usize;
         held.shared.telemetry.set_owned_experts(owned_usize);
+        if super::mesh_hot_experts_enabled() {
+            let ranking = held.core.directory.ranking();
+            // A staged rank owns its complete local stacks. Keep the device
+            // ownership mask disabled on that path, exactly as before.
+            let stage = crate::mesh::sharded::stage_pipeline::enabled();
+            let (stacks, records) = super::reuse::Reuse::of(&ranking).configure_hot_experts(
+                owned_usize, stage, |stack| {
+                    held.core.stack_visits[stack].len() == 1
+                        && !held.core.layers[held.core.stack_rep(stack)].draft
+                },
+            );
+            held.shared.telemetry.set_hot_experts(stacks, records);
+        }
         if let Some((start, end)) = owned_usize {
             let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
                 .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)

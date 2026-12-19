@@ -160,12 +160,12 @@ native routed_output_streamed for cuda from "cuda/routed_output_streamed.cu":
     scratch arrivals bytes (M * ceil_div(H, 16) * 4) sync
 
 # CUDA: unified device-classified 3-tier staging + on-device self-gate.
-# Launches 1 CTA when `E == 0` (zero staging slots: no SM copy work, so no
-# extra CTAs touch pinned-host `ready_slot`), else exact prior staged CTA count
-# `max(1, min(8, ceil_div(device.units, 24)))` for all positive `E`.
+# Keep one CTA when E == 0 so only one block reads the pinned ready slot.
+# With staging slots, keep one CTA per 24 SMs (up to 8) through eight rows.
+# Wider verification batches use twice as many stripes (up to 16 CTAs).
 native routed_stage_host for cuda from "cuda/routed_stage_host.cu":
     static (K)
     records (tier_gate, tier_up, tier_down, expert_gate, expert_up, expert_down)
     launch routed_stage_host:
-        threadgroups (max(1, min(E * 8, min(8, ceil_div(device.units, 24)))), 1, 1)
+        threadgroups (max(1, min(E, 1) * min(8, ceil_div(device.units, 24)) * max(1, min(2, ceil_div(M, 8)))), 1, 1)
         threads_per_threadgroup (256, 1, 1)

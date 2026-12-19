@@ -336,6 +336,9 @@ impl FarDecile {
 #[derive(Clone, Debug)]
 pub(super) struct Calibration {
     experts: usize,
+    /// Live placement only. Shadow calibration and prompt evidence never
+    /// populate this window.
+    pub(super) recent: Option<super::mesh_hot::RecentDemand>,
     active: usize,
     /// Active maximum decode depth (`1..=DEPTHS`), sizing the sample ring and
     /// carried lead tables to the load's actual decode width.
@@ -457,6 +460,7 @@ impl Calibration {
             active,
             max_depths,
             is_live: !is_shadow,
+            recent: None,
             initial_epoch: epoch,
             route: std::array::from_fn(|_| std::array::from_fn(|_| None)),
             fell: std::array::from_fn(|_| None),
@@ -1330,6 +1334,9 @@ impl Calibration {
     /// constant in run length and τ after warmup).
     pub(super) fn bytes(&self) -> u64 {
         let mut total = size_of::<Self>() as u64;
+        if let Some(recent) = &self.recent {
+            total += recent.bytes();
+        }
         for form in &self.route {
             for table in form.iter().flatten() {
                 total += size_of::<CellTable>() as u64 + table.bytes();

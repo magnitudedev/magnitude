@@ -243,7 +243,7 @@ pub struct ExecutionPlanDraft {
     /// Sharded multi-GPU ranks (`ShardedMeshExecutor`) do not park a drafter
     /// in host RAM during prefill, so `settle_bank` must never size `pass`
     /// assuming `parks_drafter_for_prefill`.
-    forbid_drafter_parking: bool,
+    rank_sharded: bool,
 }
 
 impl ExecutionPlanDraft {
@@ -281,7 +281,7 @@ impl ExecutionPlanDraft {
     ) -> Result<Self, PlanError> {
         *self.programs = sharded_load.program_plan(sharded_definition, self.policy.codec)?;
         self.load = Box::new(sharded_load);
-        self.forbid_drafter_parking = true;
+        self.rank_sharded = true;
         Ok(self)
     }
 
@@ -1370,11 +1370,24 @@ impl ExecutionPlanDraft {
     /// and the active drafting width so plain decode or narrower drafters never
     /// pay a `VERIFY_ROWS = 16` residency tax.
     fn bank_decode_rows(&self) -> u64 {
-        let decode_slots = self
-            .policy
-            .limits
-            .conversations
-            .get()
+        // Only rank 0 owns the speculative head. Both target ranks need the
+        // same physical row allowance, including the headless peer.
+        if self.rank_sharded && crate::mesh::sharded::mesh_mtp_enabled()
+            && matches!(self.policy.method, PlannedMethod::Mtp { .. } | PlannedMethod::Plain)
+        {
+            return (self.policy.limits.max_selected_rows as u64)
+                .clamp(1, magnitude_kernels::constants::VERIFY_ROWS);
+        }
+        // A depth budget is not a limit on simultaneous one-token rows.
+        // Reserve actual expert staging, never five artificial full KV pools.
+        let independent_rows = if self.rank_sharded && !self.policy.method.drafts()
+            && crate::mesh::sharded::mesh_batch_enabled()
+        {
+            crate::mesh::sharded::MESH_WIDTH
+        } else {
+            self.policy.limits.conversations.get()
+        };
+        let decode_slots = independent_rows
             .min(self.policy.limits.max_selected_rows)
             .min(self.policy.limits.max_launch_slots) as u64;
         let rows = if self.policy.method.drafts() {
@@ -1559,7 +1572,7 @@ impl ExecutionPlanDraft {
             programs: Box::new(programs),
             capabilities: self.capabilities,
             policy: self.policy.clone(),
-            forbid_drafter_parking: self.forbid_drafter_parking,
+            rank_sharded: self.rank_sharded,
         }
     }
 
@@ -1573,7 +1586,7 @@ impl ExecutionPlanDraft {
             programs: self.programs.clone(),
             capabilities: self.capabilities,
             policy: self.policy.clone(),
-            forbid_drafter_parking: self.forbid_drafter_parking,
+            rank_sharded: self.rank_sharded,
         }
     }
 
@@ -2080,7 +2093,7 @@ impl ExecutionPlanDraft {
             // unique device weight bytes (`head_device`) while requiring
             // `head_device` additional host RAM.
             let head_parkable = linked_host
-                && !candidate.forbid_drafter_parking
+                && !candidate.rank_sharded
                 && candidate
                     .load()
                     .head()
@@ -3248,7 +3261,7 @@ impl ExecutionPlanDraft {
                 },
                 limits: self.policy.limits,
             },
-            forbid_drafter_parking: self.forbid_drafter_parking,
+            rank_sharded: self.rank_sharded,
         })
     }
 
@@ -5128,7 +5141,7 @@ impl ExecutionPlanner {
             programs: Box::new(programs),
             capabilities,
             policy,
-            forbid_drafter_parking: false,
+            rank_sharded: false,
         })
     }
 

@@ -256,9 +256,38 @@ impl Regime {
     /// equals, and front of equals at a depth. Verify passes range over the
     /// depths from 1 the launch may run and the load verifies.
     pub fn pass(&self) -> Form {
+        self.pass_with_coverage(|_| 1.)
+    }
+
+    /// Compare wall time per emitted token across a whole decode batch.
+    /// Every request advances one row. Only requests that can actually be
+    /// given a verify chain get the extra accepted rows. Keep measured pass
+    /// costs and conditional acceptance rates in their original units.
+    pub fn pass_with_coverage(&self, coverage: impl Fn(usize) -> f64) -> Form {
+        if self.resident.len() < 2 {
+            return Form::Front(0);
+        }
         let verifies = self.accepts.len().min(self.resident.len().saturating_sub(1));
         let forms = (0..self.resident.len()).flat_map(|k| std::iter::once(Form::Front(k)).chain((1..=verifies).contains(&k).then_some(Form::Verify(k))));
-        forms.fold(Form::Front(0), |best, form| if self.token_time(form) < self.token_time(best) { form } else { best })
+        let mut best = Form::Front(0);
+        let mut least = self.time(0);
+        for form in forms.skip(1) {
+            let seconds = match form {
+                Form::Front(k) => self.time(k),
+                Form::Verify(k) => {
+                    let fraction = coverage(k);
+                    if fraction <= 0. {
+                        continue;
+                    }
+                    self.covered_verify_time(k, fraction)
+                }
+            };
+            if seconds < least {
+                best = form;
+                least = seconds;
+            }
+        }
+        best
     }
 
     /// The time a token `form`'s pass emits takes: a front pass's whole
@@ -772,6 +801,11 @@ impl Regime {
     /// `V(k)`: the time a token of a verify pass at depth `k ≥ 1` takes,
     /// its pass's plus depth-scaled host turn overhead over the tokens it emits.
     pub fn verify_time(&self, k: usize) -> f64 {
+        self.covered_verify_time(k, 1.)
+    }
+
+    fn covered_verify_time(&self, k: usize, fraction: f64) -> f64 {
+        debug_assert!(fraction > 0. && fraction <= 1.);
         assert!(
             self.overhead.is_none_or(|o| o.fixed >= 0. && o.per_step >= 0.),
             "a regime prices verify rows with non-negative overhead: {k} of {self:?}"
@@ -780,7 +814,8 @@ impl Regime {
         // Before the host turn is measured, 0 is its lower bound: verify
         // is tried once at that bound, after which the measured host turn
         // replaces it.
-        (pass + self.overhead.map_or(0., |o| o.at(k))) / emitted
+        let per_request = if fraction == 1. { emitted } else { 1. + fraction * (emitted - 1.) };
+        (pass + self.overhead.map_or(0., |o| o.at(k))) / per_request
     }
 
     /// The decode form's depths, once `k` is checked among those the
@@ -1338,6 +1373,23 @@ mod tests {
             paths,
             routes: VerifyRoutes::default(),
         }
+    }
+
+    #[test]
+    fn verify_prices_only_the_rows_the_batch_can_grant() {
+        let r = verifying(regime(|_| 1.3, Some(0.8), vec![path(1e-3, |_| Some(0.))]), Some(0.8), Some(5e-3));
+        let choose = |rows: usize, requests: usize, ready: usize| {
+            r.pass_with_coverage(|k| (rows.saturating_sub(requests) / k).min(ready) as f64 / requests as f64)
+        };
+        assert_eq!(choose(16, 1, 1), r.pass());
+        assert_eq!(choose(40, 5, 5), Form::Verify(6));
+        assert_eq!(choose(16, 5, 5), Form::Verify(2));
+        assert_eq!(choose(16, 5, 1), Form::Verify(4));
+        assert_eq!(choose(16, 5, 0), Form::Front(0));
+        assert_eq!(choose(5, 5, 5), Form::Front(0));
+        assert_eq!(Regime { resident: Vec::new(), ..r.clone() }.pass(), Form::Front(0));
+        let emitted = 1. + 0.2 * (0.8 + 0.64);
+        assert!((r.covered_verify_time(2, 0.2) * emitted - r.verify_time(2) * 2.44).abs() < 1e-12);
     }
 
     /// A drive-bound decode (245 misses of 1 ms a step plain, the ranking
