@@ -643,13 +643,36 @@
       "id": "muse-glimmer-1.5-30b",
       "displayName": "Muse Glimmer 1.5 30B",
       "lab": "meta",
-      "description": "Dense multimodal agentic and coding model with 1M context, quantization-aware distilled Q4, and DFlash2 speculative decoding.",
+      "description": "Dense multimodal agentic and coding model with 1M context, quantization-aware distilled quants, and DFlash2 speculative decoding.",
       "releaseDate": "2026-12-18",
       "parameterization": {
         "architecture": "dense",
         "totalParameters": 29600000000
       },
       "sources": [
+        {
+          "repository": "magnitudedev/Muse-Glimmer-1.5-30B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2-qat",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/Muse-Glimmer-1.5-30B-IQ2_XXS.gguf",
+              "variantLabel": "IQ2 QAT",
+              "quantizationAware": true
+            },
+            {
+              "variantId": "gguf:iq3-qat",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
+              "variantLabel": "IQ3 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+          },
+          "license": "apache-2.0"
+        },
         {
           "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
           "variants": [
