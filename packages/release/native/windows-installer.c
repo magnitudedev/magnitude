@@ -561,7 +561,7 @@ static WCHAR activeStagePath[32768];
 
 /* Start from a verified volume and create only missing components relative to retained
    directories. Opening with OBJ_DONT_REPARSE prevents a junction redirect. */
-static DWORD ensure_stage_parent(LPWSTR path, HANDLE *parent) {
+static DWORD ensure_parent_directory(LPWSTR path, HANDLE *parent) {
   size_t length = wcslen(path);
   if (length < 3 || (length > 3 && !safe_relative_path(path + 3))) return ERROR_BAD_PATHNAME;
   HANDLE directory = INVALID_HANDLE_VALUE;
@@ -692,7 +692,7 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
   if (error) return error;
   if (wcslen(payload) >= capacity) return ERROR_BAD_PATHNAME;
   HANDLE parentHandle = INVALID_HANDLE_VALUE;
-  error = ensure_stage_parent(parent, &parentHandle);
+  error = ensure_parent_directory(parent, &parentHandle);
   if (error) return error;
   PSECURITY_DESCRIPTOR descriptor = NULL;
   error = magnitude_private_descriptor(TRUE, &descriptor);

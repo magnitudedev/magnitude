@@ -255,13 +255,19 @@ static DWORD retire_cli_images(HANDLE directory) {
 
 __declspec(dllexport) DWORD WINAPI InstallCliLauncher(LPCWSTR source, LPCWSTR path) {
   if (!leaseHeld || !source || !path) return ERROR_INVALID_PARAMETER;
-  DWORD error = magnitude_prepare_private_directory(path);
   HANDLE directory = INVALID_HANDLE_VALUE, incoming = INVALID_HANDLE_VALUE, current = INVALID_HANDLE_VALUE;
   HANDLE input = INVALID_HANDLE_VALUE;
   WCHAR temporary[32768], retired[128];
   GUID id;
   WCHAR guid[40];
   BOOL moved = FALSE;
+  LPCWSTR leaf = wcsrchr(path, L'\\');
+  size_t parentLength = leaf == path + 2 ? 3 : leaf ? (size_t)(leaf - path) : 0;
+  if (!parentLength || parentLength >= 32768) return ERROR_BAD_PATHNAME;
+  wmemcpy(temporary, path, parentLength);
+  temporary[parentLength] = 0;
+  DWORD error = ensure_parent_directory(temporary, &directory);
+  if (!error) { CloseHandle(directory); directory = INVALID_HANDLE_VALUE; error = magnitude_prepare_private_directory(path); }
   if (!error) error = open_installation_directory(path, 0, &directory);
   if (!error) error = retire_cli_images(directory);
   if (error) goto done;
