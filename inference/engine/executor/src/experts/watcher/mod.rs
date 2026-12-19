@@ -883,6 +883,11 @@ impl Shared {
         self.time.lock().structural_regime_epoch()
     }
 
+    /// External host-tier warmup epoch (`horizon::Times::host_tier_regime_epoch`).
+    pub fn host_tier_regime_epoch(&self) -> u64 {
+        self.time.lock().host_tier_regime_epoch()
+    }
+
     /// The experts each streamed layer's slot map names held, ascending.
     pub fn held(&self) -> Vec<Vec<usize>> {
         self.telemetry.held()

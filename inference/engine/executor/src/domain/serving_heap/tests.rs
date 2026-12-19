@@ -4847,3 +4847,193 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
     }
 }
+
+/// Regression for the `slots=511` vs `max_slots=512` split-brain on UMA:
+    /// when `all_whole_published()` is `true` at `slots < max_slots`, the
+    /// domain MUST treat the bank as whole-resident across
+    /// `is_bank_whole_resident`, `is_partial_expert_bank`, `two_row_pricing`,
+    /// `streamed_verify_prior`, and `value_cache` whole-resident defense.
+    #[test]
+    fn all_whole_published_below_max_slots_keeps_whole_resident_defense() {
+        use crate::domain::ProgramFamily;
+        use crate::domain::fixtures::{banked_of, fake_bank, fixture_with_state_block_granules, limits, misses_at, price_growth, tiny_definition};
+        use crate::memory::ledger::{CacheKind, Reclaim, Value};
+
+        let backend = seismic::BackendName::Cpu;
+        let mut def = tiny_definition();
+        def.decoder.context_limit = 131_072;
+        let base = fixture_with_state_block_granules(
+            def,
+            limits(512, 1, false),
+            crate::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        // `current = 3 < ceiling = 4` (mirrors `slots=511 < max_slots=512`),
+        // then mark `all_whole_published() == true`.
+        let (mut domain, mut bindings) = banked_of(base, backend, 4, 3);
+        let row = bank_row(&domain);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        let total = 8 * (1u64 << 30);
+        let read_with_others = |at: Instant, others: u64| {
+            let alloc = ledger.estimate().allocated();
+            let free = total.saturating_sub(others).saturating_sub(alloc);
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, free, NO_LAG).with_cache_reserve(row * 4),
+            );
+        };
+        read_with_others(start + Duration::from_millis(100), 0);
+        read_with_others(start + Duration::from_millis(200), 0);
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.served.borrow_mut().decode_steps = 100;
+
+        // Before `all_whole_published`, 3/4 is partial.
+        assert!(!domain.is_bank_whole_resident(domain.family.expert_bank().unwrap()));
+        assert!(!domain.two_row_pricing().unwrap().unwrap().whole);
+
+        // Once rehome publishes `all_whole_published() == true` at 3/4 slots,
+        // whole-residency must hold consistently everywhere.
+        fake_bank(&domain).set_all_whole(true);
+        assert!(domain.is_bank_whole_resident(domain.family.expert_bank().unwrap()));
+        assert!(!domain.is_partial_expert_bank());
+        assert!(domain.two_row_pricing().unwrap().unwrap().whole);
+        assert!(domain.streamed_verify_prior(1).unwrap().is_none());
+
+        // Whole-resident defense must value the bank above a cold prefix.
+        let prefix_slot: std::sync::Arc<std::sync::Mutex<Option<crate::memory::ledger::Cached>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let prefix_slot_r = prefix_slot.clone();
+        let prefix_reclaimer = crate::memory::ledger::LocalReclaimer::new(move |_, _| {
+            if let Some(entry) = prefix_slot_r.lock().unwrap().take() {
+                let bytes = entry.bytes();
+                drop(entry);
+                Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(bytes))
+            } else {
+                Ok(crate::memory::ledger::ReclaimOutcome::AtFloor)
+            }
+        });
+        let cold_prefix = ledger
+            .cache(
+                CacheKind::Prefix,
+                row,
+                Reclaim::Backed(
+                    std::sync::Arc::downgrade(&prefix_reclaimer)
+                        as std::sync::Weak<dyn crate::memory::ledger::CacheReclaimer>,
+                ),
+            )
+            .expect("cold prefix fits");
+        cold_prefix.value(Value::per_byte(50.0e-9 * row as f64, std::num::NonZeroU64::new(row).unwrap()));
+        *prefix_slot.lock().unwrap() = Some(cold_prefix);
+
+        domain.value_cache(None).unwrap();
+        assert!(
+            ledger.estimate().prefix_yields_to_bank(),
+            "all_whole_published bank at slots < max_slots must still defend against cold Prefix"
+        );
+    }
+
+    /// Regression for the `yield -> grow to whole -> forced_restore -> shrink`
+    /// oscillation loop:
+    /// 1. Yielding the drafter on a partial bank and then reaching
+    ///    `all_whole_published() == true` (which bumps `structural_regime_epoch`
+    ///    while `host_tier_regime_epoch` stays unchanged) MUST NOT trigger
+    ///    `forced_restore` at idle.
+    /// 2. Advancing `decode_steps` past `RUNTIME_YIELD_REPROBE_BASE_STEPS` MUST
+    ///    NOT open a speculative re-probe when the drafter does not fit beside
+    ///    the live `Whole` bank (would smash `RunStage::Resident` back to SSD).
+    /// 3. Once external headroom frees up so the drafter fits beside the `Whole`
+    ///    bank, idle re-probe opens cleanly.
+    /// 4. On a partial bank, an external `host_tier_regime_epoch` bump (tiered
+    ///    host tier finishing warmup) DOES reset backoff and open idle re-probe.
+    #[test]
+    fn drafter_yield_does_not_oscillate_on_partial_to_whole_and_protects_whole_bank() {
+        use super::{DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS};
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{banked_drafted, fake_bank, loaded, misses_at, price_growth};
+
+        let (directory, _, mut head_fixture, _) = loaded::drafted("drafter-yield-whole-no-oscillation");
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.head_component.is_bound_or_idle());
+
+        // 1. Trigger A yields the drafter at idle on the partial bank.
+        domain.served.borrow_mut().decode_steps = RUNTIME_YIELD_PLAIN_STREAK;
+        let sustained = DrafterYieldSignal {
+            plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+            draft_streak: 0,
+            draft_tps: None,
+            plain_seconds: None,
+        };
+        assert!(domain.evaluate_drafter_yield(&mut bindings, Some(sustained), None).unwrap());
+        assert!(domain.drafter_is_runtime_yielded());
+
+        // 2. Bank reaches `all_whole_published` and bumps `structural_regime_epoch`,
+        //    while `host_tier_regime_epoch` remains 0 (no separate host tier warmup).
+        fake_bank(&domain).set_all_whole(true);
+        fake_bank(&domain).set_structural_regime_epoch(2);
+        assert!(
+            domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+            "partial -> whole structural_regime_epoch bump must NOT force-restore yielded drafter"
+        );
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(
+            domain.drafter_is_runtime_yielded(),
+            "idle boundary right after rehome to all_whole must keep drafter yielded"
+        );
+
+        // 3. Even after `RUNTIME_YIELD_REPROBE_BASE_STEPS`, if headroom is too
+        //    tight for the drafter beside the `Whole` bank (cap == held_now),
+        //    speculative idle re-probe must NOT smash `Whole` back to `Partial`.
+        let drafter_bytes = domain.head_component.own_bytes().unwrap_or(0);
+        if drafter_bytes > 0 {
+            let held = ledger.estimate().held_now();
+            ledger.read(
+                ledger.sampled(start + Duration::from_millis(300)),
+                Reading::device(held, 0, NO_LAG),
+            );
+            domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+            domain.maybe_open_drafter_reprobe_at_idle();
+            assert!(
+                domain.drafter_is_runtime_yielded(),
+                "speculative re-probe must stay closed when restoring drafter would shrink a Whole bank"
+            );
+
+            // Once headroom opens up so the drafter fits alongside the Whole bank,
+            // speculative idle re-probe opens cleanly.
+            read(&ledger, start + Duration::from_millis(400));
+            domain.maybe_open_drafter_reprobe_at_idle();
+            assert!(
+                !domain.drafter_is_runtime_yielded(),
+                "speculative re-probe must open once drafter fits beside Whole bank"
+            );
+        }
+
+        // 4. On a partial bank, an external `host_tier_regime_epoch` bump DOES
+        //    immediately invalidate a cold-regime yield and open idle re-probe.
+        fake_bank(&domain).set_all_whole(false);
+        domain.bind_component(ReservationLane::Head).unwrap();
+        domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_PLAIN_STREAK;
+        assert!(domain.evaluate_drafter_yield(&mut bindings, Some(sustained), None).unwrap());
+        assert!(domain.drafter_is_runtime_yielded());
+        fake_bank(&domain).set_host_tier_regime_epoch(1);
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "external tiered host-tier warmup must immediately open idle re-probe on partial bank"
+        );
+
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }

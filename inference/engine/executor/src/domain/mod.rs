@@ -1805,7 +1805,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let live_rows = live.rows.round().max(1.0) as u32;
                 let mut compute = step(live_rows, live.depth)?;
                 if let Some(plan) = self.expert_bank_plan() {
-                    if !plan.whole_at(bank.slots()) {
+                    if !bank.all_whole_published() && !plan.whole_at(bank.slots()) {
                         if let Some(measured) = bank.measured() {
                             if let Some(terms) = measured.terms_for(measured.verifying, measured.depth) {
                                 let measured_rows = (1 + measured.depth) as u32;

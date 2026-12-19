@@ -397,69 +397,99 @@ impl ExpertBank {
         })
     }
 
-    /// At a quiet step boundary (`steps_idle()`), rehome displaced experts to
-    /// `home(stack) + expert` (zero-copy pointer swaps for `>= lent`, wave
-    /// copies for `0..lent`) and load any missing experts directly into their
-    /// home slots (from `HostTier` first on discrete GPUs, then bounded
-    /// `<= 16 MiB` disk import), publishing `POLICY_WHOLE = 1` and syncing
-    /// `DeviceTableMirror`.
-    ///
-    /// When `allow_disk_fill` is `false` (during active request decode), any
-    /// group requiring synchronous SSD reads (`!plan.from_disk.is_empty()`) is
-    /// skipped so decode never stalls on disk I/O; groups whose missing experts
-    /// are already resident in VRAM or `HostTier` still rehome immediately.
-    /// On tiered banks while `HostTier` is actively growing (`host_growing()`),
-    /// disk fills are likewise deferred until `HostTier` lands.
-    pub(crate) fn rehome_and_fill_homes(
-        &self,
-        ledgers: &crate::memory::ledger::DeviceLedgers,
-        allow_disk_fill: bool,
-    ) -> Result<bool, String> {
-        if !self.needs_rehome() || !self.watcher.shared().in_gap() {
-            return Ok(false);
-        }
-        let allow_disk = allow_disk_fill && !(self.plan.tiered() && self.host_growing());
-        let changed = self.watcher.shared().run_rehome_transaction(|plans, committed| {
-            ledgers.with_transient_charges(&self.device, crate::memory::ledger::CommittedKind::Upload, |charges| {
-                let mut transfer: Option<seismic::Transfer> = None;
-                for plan in plans {
-                    if !allow_disk && !plan.from_disk.is_empty() {
-                        continue;
-                    }
-                    let group = plan.group;
-                    committed.push(super::watcher::CommittedGroupRehome {
-                        group,
-                        moved: Vec::new(),
-                        loaded: Vec::new(),
-                    });
-                    let group_commit = committed.last_mut().expect("just pushed");
-                    if !plan.moved.is_empty() {
-                        let slot_moves: Vec<(usize, usize)> =
-                            plan.moved.iter().map(|&(_, old, new)| (old, new)).collect();
-                        self.stores
-                            .permute_slots(group, &slot_moves, plan.free_slot, charges)
-                            .map_err(|error| format!("rehome permute_slots failed for group {group}: {error}"))?;
-                        group_commit.moved = plan.moved.clone();
-                    }
+}
+
+/// Outcome of one idle-boundary home rehome / missing-expert fill pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RehomeOutcome {
+    /// Whether any expert was moved into its home slot or loaded from host/disk.
+    pub(super) changed: bool,
+    /// Whether `from_disk` stopped early because live UMA headroom dropped below
+    /// the store's OS supply reserve while demand-faulting slab pages.
+    pub(super) stopped_by_headroom: bool,
+    /// Whether at least one group was skipped solely because `allow_disk_fill`
+    /// was `false` (active request decode) and missing experts remain on disk.
+    pub(super) deferred_for_disk: bool,
+}
+
+/// Owned handles for executing [`execute_rehome`] either synchronously at
+/// startup or asynchronously on [`ExpertBank::resize_thread`].
+pub(super) struct RehomeWork {
+    watcher: Arc<super::watcher::Shared>,
+    stores: Arc<Stores>,
+    host_stores: Option<Arc<Stores>>,
+    device: Device,
+    home_importer: Option<Arc<HomeImporter>>,
+    homes: Option<Vec<RecordTensors<Tensor>>>,
+    mirror: Option<Arc<super::mirror::DeviceTableMirror>>,
+    slots: Arc<std::sync::atomic::AtomicU64>,
+    max_slots: u64,
+    tiered: bool,
+}
+
+/// Single-owner implementation of idle-boundary rehoming and missing-expert
+/// home filling, shared between synchronous startup settlement and preemptible
+/// background serving rehome on `ExpertBank::resize_thread`.
+pub(super) fn execute_rehome(
+    work: &RehomeWork,
+    ledgers: &crate::memory::ledger::DeviceLedgers,
+    allow_disk: bool,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<RehomeOutcome, String> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(RehomeOutcome::default());
+    }
+    let mut stopped_by_headroom = false;
+    let mut deferred_for_disk = false;
+    let bank_ledger = ledgers.of(BankTier::Bank);
+    let changed = work.watcher.run_rehome_transaction(|plans, committed| {
+        ledgers.with_transient_charges(&work.device, crate::memory::ledger::CommittedKind::Upload, |charges| {
+            let mut transfer: Option<seismic::Transfer> = None;
+            'plans: for plan in plans {
+                if stop.load(Ordering::Acquire) {
+                    break 'plans;
+                }
+                if !allow_disk && !plan.from_disk.is_empty() {
+                    deferred_for_disk = true;
+                    continue;
+                }
+                let group = plan.group;
+                committed.push(super::watcher::CommittedGroupRehome {
+                    group,
+                    moved: Vec::new(),
+                    loaded: Vec::new(),
+                });
+                let group_commit = committed.last_mut().expect("just pushed");
+                if !plan.moved.is_empty() {
+                    let slot_moves: Vec<(usize, usize)> =
+                        plan.moved.iter().map(|&(_, old, new)| (old, new)).collect();
+                    work.stores
+                        .permute_slots(group, &slot_moves, plan.free_slot, charges)
+                        .map_err(|error| format!("rehome permute_slots failed for group {group}: {error}"))?;
+                    group_commit.moved = plan.moved.clone();
+                }
                 if !plan.from_host.is_empty() {
-                    if let Some(host_stores) = &self.host_stores {
+                    if let Some(host_stores) = &work.host_stores {
                         if transfer.is_none() {
                             transfer = Some(
-                                seismic::Transfer::new(&self.device)
+                                seismic::Transfer::new(&work.device)
                                     .map_err(|error| format!("rehome host->bank transfer open failed: {error}"))?,
                             );
                         }
                         let transfer = transfer.as_ref().expect("transfer initialized");
-                        let region_count = self.stores.region_count(group);
+                        let region_count = work.stores.region_count(group);
                         const BATCH_EXPERTS: usize = 64;
                         for chunk in plan.from_host.chunks(BATCH_EXPERTS) {
+                            if stop.load(Ordering::Acquire) {
+                                break 'plans;
+                            }
                             let mut pairs: Vec<(Tensor, Tensor)> = Vec::with_capacity(chunk.len() * region_count);
                             for &(_, host_rec, home_slot) in chunk {
                                 for region in 0..region_count {
                                     let src = host_stores
                                         .view(group, region, host_rec as usize)
                                         .ok_or_else(|| format!("host record {host_rec} of group {group} region {region} not held"))?;
-                                    let dst = self
+                                    let dst = work
                                         .stores
                                         .view(group, region, home_slot)
                                         .ok_or_else(|| format!("home record {home_slot} of group {group} region {region} not held"))?;
@@ -494,14 +524,15 @@ impl ExpertBank {
                     }
                 }
                 if !plan.from_disk.is_empty() {
-                    let importer = self
+                    let importer = work
                         .home_importer
                         .as_ref()
                         .ok_or_else(|| format!("rehome disk import requested for group {group} without HomeImporter"))?;
-                    let homes = self
+                    let homes = work
                         .homes
                         .as_ref()
                         .ok_or_else(|| format!("rehome disk import requested for group {group} without homes"))?;
+                    const REHOME_DISK_BATCH_BYTES: u64 = 16 * 1024 * 1024;
                     for (stack, experts) in &plan.from_disk {
                         if experts.is_empty() {
                             continue;
@@ -510,61 +541,137 @@ impl ExpertBank {
                             .stacks
                             .get(*stack)
                             .ok_or_else(|| format!("rehome disk import stack {stack} out of range"))?;
-                        let mut ranges: Vec<(u64, u64)> = Vec::new();
-                        for &e in experts {
-                            match ranges.last_mut() {
-                                Some((_, end)) if *end == e => *end = e + 1,
-                                _ => ranges.push((e, e + 1)),
-                            }
-                        }
+                        let expert_bytes: u64 = stack_import
+                            .regions
+                            .iter()
+                            .map(|r| {
+                                let total_experts = r.weight.shape.first().copied().unwrap_or(1).max(1);
+                                let total = r.stored.source_bytes().saturating_add(
+                                    r.stored
+                                        .parts()
+                                        .iter()
+                                        .map(|p| p.nbytes.saturating_add(p.grid.as_ref().map_or(0, |g| g.nbytes)))
+                                        .sum::<u64>(),
+                                );
+                                (total / total_experts).max(1)
+                            })
+                            .sum::<u64>()
+                            .max(1);
+                        let batch_experts = (REHOME_DISK_BATCH_BYTES / expert_bytes).max(1) as usize;
                         let first = stack_import.home;
-                        let home_tensors = &homes[stack_import.rep_layer];
-                        for region_import in &stack_import.regions {
-                            let (_, home_tensor) = home_tensors
-                                .iter()
-                                .nth(region_import.region)
-                                .ok_or_else(|| format!("home tensor missing for stack {stack} region {}", region_import.region))?;
-                            let region = region_import.region;
-                            crate::programs::native_import::import_expert_ranges_bounded(
-                                &region_import.entry,
-                                charges,
-                                &region_import.weight,
-                                &region_import.stored,
-                                home_tensor,
-                                &ranges,
-                                &|expert| {
-                                    let slot = usize::try_from(first + expert)
-                                        .map_err(|_| "an expert record exceeds the host".to_owned())?;
-                                    self.stores
-                                        .view(stack_import.group, region, slot)
-                                        .ok_or_else(|| format!("home record {slot} of group {} is not held", stack_import.group))
-                                },
-                            )
-                            .map_err(|error| error.to_string())?;
-                        }
                         let first_usize = usize::try_from(first)
                             .map_err(|_| "an expert record exceeds the host".to_owned())?;
-                        group_commit
-                            .loaded
-                            .extend(experts.iter().map(|&e| ((*stack, e as usize), first_usize + e as usize)));
+                        let home_tensors = &homes[stack_import.rep_layer];
+                        for batch in experts.chunks(batch_experts) {
+                            if stop.load(Ordering::Acquire) {
+                                break 'plans;
+                            }
+                            let batch_bytes = (batch.len() as u64).saturating_mul(expert_bytes);
+                            if !work.tiered {
+                                let sample = work.device.host_sample();
+                                if !bank_ledger.estimate().allows_uma_slab_fault(&sample, batch_bytes) {
+                                    tracing::info!(
+                                        group,
+                                        stack,
+                                        batch_bytes,
+                                        pressure = ?sample.pressure,
+                                        free_beyond_target = sample.supply.free_beyond_target,
+                                        clean_cache = sample.supply.clean_cache,
+                                        "idle rehome SSD fill paused: live UMA headroom below supply reserve"
+                                    );
+                                    stopped_by_headroom = true;
+                                    break 'plans;
+                                }
+                            }
+                            let mut ranges: Vec<(u64, u64)> = Vec::new();
+                            for &e in batch {
+                                match ranges.last_mut() {
+                                    Some((_, end)) if *end == e => *end = e + 1,
+                                    _ => ranges.push((e, e + 1)),
+                                }
+                            }
+                            for region_import in &stack_import.regions {
+                                let (_, home_tensor) = home_tensors
+                                    .iter()
+                                    .nth(region_import.region)
+                                    .ok_or_else(|| format!("home tensor missing for stack {stack} region {}", region_import.region))?;
+                                let region = region_import.region;
+                                crate::programs::native_import::import_expert_ranges_bounded(
+                                    &region_import.entry,
+                                    charges,
+                                    &region_import.weight,
+                                    &region_import.stored,
+                                    home_tensor,
+                                    &ranges,
+                                    &|expert| {
+                                        let slot = usize::try_from(first + expert)
+                                            .map_err(|_| "an expert record exceeds the host".to_owned())?;
+                                        work.stores
+                                            .view(stack_import.group, region, slot)
+                                            .ok_or_else(|| format!("home record {slot} of group {} is not held", stack_import.group))
+                                    },
+                                )
+                                .map_err(|error| error.to_string())?;
+                            }
+                            group_commit
+                                .loaded
+                                .extend(batch.iter().map(|&e| ((*stack, e as usize), first_usize + e as usize)));
+                        }
                     }
                 }
             }
             Ok(())
-            })
-        })?;
-        if changed {
-            if let Some(mirror) = &self.mirror {
-                mirror.sync()?;
-            }
-            tracing::info!(
-                slots = self.slots(),
-                max_slots = self.plan.max_slots(),
-                all_whole = self.all_whole_published(),
-                "rehomed elastic expert bank into home records"
-            );
+        })
+    })?;
+    if changed {
+        if let Some(mirror) = &work.mirror {
+            mirror.sync()?;
         }
-        Ok(changed)
+        tracing::info!(
+            slots = work.slots.load(Ordering::Acquire),
+            max_slots = work.max_slots,
+            all_whole = work.watcher.all_whole_published(),
+            preempted = stop.load(Ordering::Acquire),
+            stopped_by_headroom,
+            "rehomed elastic expert bank into home records"
+        );
+    }
+    Ok(RehomeOutcome { changed, stopped_by_headroom, deferred_for_disk })
+}
+
+impl ExpertBank {
+    pub(super) fn rehome_work(&self) -> RehomeWork {
+        RehomeWork {
+            watcher: self.watcher.shared().clone(),
+            stores: self.stores.clone(),
+            host_stores: self.host_stores.clone(),
+            device: self.device.clone(),
+            home_importer: self.home_importer.clone(),
+            homes: self.homes.clone(),
+            mirror: self.mirror.clone(),
+            slots: self.commitment().slots.clone(),
+            max_slots: self.plan.max_slots(),
+            tiered: self.plan.tiered(),
+        }
+    }
+
+    /// Synchronous startup/test rehome and missing-expert home fill to
+    /// completion (never preempted). Serving callers MUST use
+    /// [`Self::begin_rehome`] so the scheduler owner thread never blocks on
+    /// multi-GB SSD imports.
+    pub(crate) fn rehome_and_fill_homes(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        allow_disk_fill: bool,
+    ) -> Result<bool, String> {
+        if !self.needs_rehome() || !self.watcher.shared().in_gap() {
+            return Ok(false);
+        }
+        self.stop_rehome_and_wait()?;
+        let allow_disk = allow_disk_fill && !(self.plan.tiered() && self.host_growing());
+        let work = self.rehome_work();
+        let never_stop = std::sync::atomic::AtomicBool::new(false);
+        execute_rehome(&work, ledgers, allow_disk, &never_stop).map(|outcome| outcome.changed)
     }
 
     /// A tier copy takes `blocks` from now on (`assessment::TierCopyCosts`,
@@ -1076,6 +1183,11 @@ impl ExpertBank {
         route: impl Fn(&L) -> StepRoute,
         work: impl Fn(&L) -> crate::operation::LaunchWork,
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<(WeightScope, usize)>, ChainServing), (String, Chain<L>)> {
+        // Any background idle rehome must stop and commit before a new flight
+        // begins so GPU steps never race with `permute_slots` / `from_disk`.
+        if let Err(err) = self.stop_rehome_and_wait() {
+            return Err((err, launches));
+        }
         let grouped = launches.iter().any(|launch| route(launch) == StepRoute::Grouped);
         #[cfg(test)]
         let decodes = launches.iter().filter(|launch| route(launch) == StepRoute::Decode).count() as u64;
@@ -1446,6 +1558,7 @@ impl ExpertBank {
     /// flights, returning the previously held `Places` without dropping them
     /// so the caller can release pinned host backing off the scheduler thread.
     pub fn take_places(&self, places: Places) -> Result<Places, String> {
+        self.stop_rehome_and_wait()?;
         let words = placed_words(&self.plan, places.0.as_ref().unwrap_or(&self.floor))?;
         self.watcher.shared().place(words)?;
         let prev = std::mem::replace(&mut *self.held.lock().expect("held places"), places.0);

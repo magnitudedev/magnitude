@@ -1832,6 +1832,10 @@ pub struct FakeBank {
     /// Whether this fake bank reports `all_whole_published() == true`
     /// (`RunStage::Resident` whole-bank state).
     all_whole: std::sync::atomic::AtomicBool,
+    /// Test-controlled `structural_regime_epoch()` value.
+    structural_epoch: std::sync::atomic::AtomicU64,
+    /// Test-controlled `host_tier_regime_epoch()` value.
+    host_tier_epoch: std::sync::atomic::AtomicU64,
     /// Optional `steps_idle()` probe mirroring `ExpertBank::execute_shrink(SyncReclaim)`:
     /// when installed and returning `false`, synchronous reclaim reports `Pending`.
     steps_idle: StepsIdleSlot,
@@ -1997,6 +2001,8 @@ impl FakeBank {
             closed: std::sync::Mutex::new(Vec::new()),
             on_closed: None,
             all_whole: std::sync::atomic::AtomicBool::new(false),
+            structural_epoch: std::sync::atomic::AtomicU64::new(0),
+            host_tier_epoch: std::sync::atomic::AtomicU64::new(0),
             steps_idle,
             measured: std::sync::Mutex::new(None),
         }
@@ -2017,6 +2023,16 @@ impl FakeBank {
     /// Mark whether this fake bank reports `all_whole_published() == true`.
     pub fn set_all_whole(&self, whole: bool) {
         self.all_whole.store(whole, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Set the `structural_regime_epoch()` reported by this fake bank.
+    pub fn set_structural_regime_epoch(&self, epoch: u64) {
+        self.structural_epoch.store(epoch, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Set the `host_tier_regime_epoch()` reported by this fake bank.
+    pub fn set_host_tier_regime_epoch(&self, epoch: u64) {
+        self.host_tier_epoch.store(epoch, std::sync::atomic::Ordering::Release);
     }
 
     /// Put the fake bank into the pre-seal loading phase (`0`) to test the
@@ -2185,6 +2201,14 @@ impl ElasticBank for FakeBank {
 
     fn all_whole_published(&self) -> bool {
         self.all_whole.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn structural_regime_epoch(&self) -> u64 {
+        self.structural_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn host_tier_regime_epoch(&self) -> u64 {
+        self.host_tier_epoch.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn hold_rises(&self) -> std::sync::MutexGuard<'_, ()> {

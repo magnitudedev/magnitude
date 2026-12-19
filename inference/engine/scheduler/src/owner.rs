@@ -2096,6 +2096,7 @@ impl<F: ProgramFamily> Service<F> {
         members: Option<&mut BTreeMap<RequestId, Member>>,
     ) -> Result<(RequestId, PublicationReceiver), AdmissionError> {
         self.time(now).map_err(AdmissionError::Refused)?;
+        self.domain.stop_expert_rehome();
         self.domain.served_request(!input.vision().is_empty());
         if generation.is_resident() || generation.usage().completion_tokens != 0 {
             return Err(AdmissionError::invariant("admission")(
@@ -2752,6 +2753,7 @@ trait MemoryStep: MemoryHost + Sized {
                 self.domain().measure_load(measures, bindings).map_err(classify_domain_error)?;
                 completed = true;
             }
+            completed |= self.domain().advance_expert_rehome().map_err(classify_domain_error)?;
             completed |= self.advance_expert_bank()?;
             completed |= self.advance_slot_release();
             let prefix = self.prefix_value();
@@ -2759,6 +2761,9 @@ trait MemoryStep: MemoryHost + Sized {
             self.domain().value_state().map_err(classify_domain_error)?;
         }
         let pressured = self.domain().take_pressure();
+        if pressured {
+            self.domain().stop_expert_rehome();
+        }
         let readings_generation = self.domain().readings_generation();
         let (owed, after_idle) = self.memory().reading.begin_step(pressured, readings_generation);
         let read = match boundary || completed || owed || pressured {

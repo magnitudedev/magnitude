@@ -154,6 +154,10 @@ async fn run(
         Ok(prepared) => prepared,
         Err(error) => return events.send(SessionEvent::Failed(SessionError::Chat(error))).await,
     };
+    // Prompt formatting and tokenization finished; any remaining wait before
+    // `Admitted` is awaiting worker admission / residency rather than prompt
+    // preparation.
+    events.send(SessionEvent::Progress(Progress::Queued)).await?;
     // Answered once it began: one that cannot begin is refused, before
     // anything of it is answered.
     let admission = engine.admit_with_lease(RequestOptions {
@@ -184,7 +188,6 @@ async fn run(
             prompt_tokens: prompt_tokens as u64,
         })
         .await?;
-    events.send(SessionEvent::Progress(Progress::Queued)).await?;
 
     let mut clock = Clock {
         started,

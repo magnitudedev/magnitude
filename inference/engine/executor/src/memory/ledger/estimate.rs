@@ -259,6 +259,84 @@ mod m5_estimate_derivation_tests {
             "optional bank growth must stop when Windows virtual commit headroom falls below reserve"
         );
     }
+
+    #[test]
+    fn allows_uma_slab_fault_guards_wired_and_unwired_uma_without_blocking_on_cap() {
+        use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use std::sync::Arc;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const BATCH: u64 = 16 * MIB;
+
+        let now = Instant::now();
+        let mk_wired = |free: u64, pressure: seismic::PressureLevel, user_cap: Option<u64>| seismic::HostSample {
+            at: now,
+            page_bytes: 16384,
+            total: 64 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: free as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 1 * GIB,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: Some(seismic::WiredFigures {
+                at: now,
+                wire_count: 32 * GIB,
+                limit: seismic::WiredLimit::Set(48 * GIB),
+            }),
+            harm: None,
+            pressure: Some(pressure),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap,
+            commit_headroom: None,
+        };
+
+        // 1. Wired UMA (macOS Metal): healthy supply allows faulting even if a user_cap is set,
+        //    while Warn/Critical pressure or supply below pinned_reserve + batch pauses it.
+        let scope = Ledgers::new();
+        let init = mk_wired(4 * GIB, seismic::PressureLevel::Normal, Some(40 * GIB));
+        let sample = Sample::scripted(scope.changes(), init);
+        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::Wired {
+                    working_set: 48 * GIB,
+                    left: Some(16 * GIB),
+                },
+            );
+        let est = ledgers.device().estimate();
+        assert!(
+            est.allows_uma_slab_fault(&init, BATCH),
+            "wired UMA with ample supply must admit 16 MiB slab fault"
+        );
+        let warn = mk_wired(4 * GIB, seismic::PressureLevel::Warn, Some(40 * GIB));
+        assert!(
+            !est.allows_uma_slab_fault(&warn, BATCH),
+            "wired UMA under Warn pressure must pause slab faulting"
+        );
+        let tight = mk_wired(512 * MIB, seismic::PressureLevel::Normal, Some(40 * GIB));
+        assert!(
+            !est.allows_uma_slab_fault(&tight, BATCH),
+            "wired UMA with supply below pinned_reserve + batch must pause slab faulting"
+        );
+
+        // 2. Non-UMA discrete/plain host store always returns true (slabs are not demand-faulted UMA).
+        let discrete = Ledgers::new();
+        let (dev_ledgers, _) = DeviceLedgers::unified_in(&discrete, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(&sample, DeviceGrant::Host);
+        let dev_est = dev_ledgers.device().estimate();
+        assert!(
+            dev_est.allows_uma_slab_fault(&warn, BATCH),
+            "non-UMA store must not pause on host sample"
+        );
+    }
 }
 
 /// Update a time-decayed high-water pulse envelope (`peak_rise` or
@@ -1623,6 +1701,44 @@ impl Estimate {
             total: sample.total,
             others: self.read.others,
         })
+    }
+
+    /// Whether faulting `batch_bytes` into already-allocated UMA bank slabs
+    /// (for example during idle `rehome_and_fill_homes` SSD import on macOS
+    /// Metal or unwired Linux/Windows UMA, where buffers are demand-paged into
+    /// `phys_footprint` on first write) stays above the store's OS supply
+    /// reserve without triggering OS memory pressure or swap growth. Non-UMA
+    /// stores always return `true` because their device slabs are already
+    /// physically backed.
+    pub fn allows_uma_slab_fault(&self, sample: &seismic::HostSample, batch_bytes: u64) -> bool {
+        let unwired_uma = self.is_unwired_unified_host();
+        let wired_uma = !unwired_uma && self.wired_limit().is_some();
+        if !unwired_uma && !wired_uma {
+            return true;
+        }
+        if matches!(
+            sample.pressure,
+            Some(seismic::PressureLevel::Warn | seismic::PressureLevel::Critical)
+        ) {
+            return false;
+        }
+        let immediate = Reading::host(sample).immediate_supply();
+        if wired_uma {
+            let live_cold = self.reconciled_cold_supply(sample, sample.total, i128::from(immediate));
+            let newly_swapped = sample.swap_used.saturating_sub(self.read.swap_used);
+            let live_supply = i128::from(immediate) + i128::from(live_cold) - i128::from(newly_swapped);
+            let reserve = i128::from(self.read.pinned_reserve)
+                + i128::from(self.guarantee())
+                + i128::from(batch_bytes);
+            live_supply >= reserve
+        } else {
+            let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
+            let live_supply = i128::from(immediate) - i128::from(newly_evicted);
+            let reserve = i128::from(self.read.cache_reserve.max(self.read.pinned_reserve))
+                + i128::from(self.guarantee())
+                + i128::from(batch_bytes);
+            live_supply >= reserve
+        }
     }
 
     /// Reconcile `host.supply.cold_reclaimable` against this ledger's own
