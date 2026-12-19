@@ -277,6 +277,38 @@ native shape_rows for cpu from "cpu/shape_rows.rs":
         threadgroups (Sx, 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
+# Each row's selection and its K most likely tokens as log-probabilities under
+# the logits the row was selected from as projected, before any shaping:
+# logprobs[m, 0] is the selected token's, logprobs[m, k + 1] the k-th of
+# `top`, the row's K highest logits (`draft_top_k`), each less the row's
+# log-sum-exp. A failed selection (nonzero status) has log-probability -inf.
+fn selection_logprobs[M, V, K](logits: &tensor[M, V] f32, selection: &tensor[M, 2] i32,
+    top: &tensor[M, K] f32, logprobs: &mut tensor[M, K + 1] f32):
+    for row in 0..M:
+        let maximum = reduce(logits[row], 0, max)
+        let normalizer = maximum + log(reduce(exp(logits[row] - maximum), 0, sum))
+        logprobs[row, 0] = -inf
+        if selection[row, 1] == 0:
+            logprobs[row, 0] = logits[row, selection[row, 0]] - normalizer
+        for rank in 0..K:
+            logprobs[row, rank + 1] = top[row, rank] - normalizer
+
+# Native CUDA: partition and merge as `token_confidence`.
+native selection_logprobs for cuda from "cuda/selection_logprobs.cu":
+    scratch partials bytes (M * 64 * 8)
+    launch selection_logprobs_partition:
+        threadgroups (64, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch selection_logprobs_merge:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+# Native CPU: one work item per row.
+native selection_logprobs for cpu from "cpu/selection_logprobs.rs":
+    launch selection_logprobs:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
 # `sample_rows` (portable body in seismic-std).
 # Native Metal: L1 scans PARTS contiguous vocabulary slices per row and keeps
 # (score bits, token, invalid); L2 merges them per row. The maximum score

@@ -2791,6 +2791,7 @@ impl ProgramFamily for TestFamily {
                     logits: None,
                     selected: None,
                     token_rows: None,
+                    logprobs: None,
                     window: 0,
                     projected_output_rows: Vec::new(),
                 }

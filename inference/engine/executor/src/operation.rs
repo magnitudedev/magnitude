@@ -1219,11 +1219,20 @@ pub enum Selected {
     Declined,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub const TOP_LOGPROBS: usize = 20;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SelectionLogprobs {
+    pub selected: f32,
+    pub top: Vec<(TokenId, f32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct RowResult {
     pub selected: Option<Selected>,
     pub features: Option<FeatureRef>,
     pub logits: Option<LogitsRef>,
+    pub logprobs: Option<SelectionLogprobs>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

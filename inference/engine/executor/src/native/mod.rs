@@ -27,6 +27,7 @@ pub(crate) use draft::{
     SelectorKernels,
 };
 use glue::GlueKernels;
+pub(crate) use glue::LogprobsKernels;
 use head::HeadKernels;
 pub(crate) use head::ShortlistReadoutKernels;
 pub(crate) use import::ImportKernels;

@@ -598,6 +598,24 @@ fn compatibility_requests_ignore_unknown_object_fields_recursively() {
 }
 
 #[test]
+fn chat_logprobs_read_the_requested_top_tokens() {
+    let request = |logprobs: Value, top: Value| {
+        chat_request(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "logprobs": logprobs,
+            "top_logprobs": top
+        }))
+        .map(|request| request.controls.logprobs)
+    };
+    assert_eq!(request(json!(null), json!(null)).unwrap(), None);
+    assert_eq!(request(json!(true), json!(null)).unwrap(), Some(0));
+    let most = magnitude_chat::TOP_LOGPROBS;
+    assert_eq!(request(json!(true), json!(most)).unwrap(), Some(most));
+    assert!(request(json!(true), json!(most + 1)).is_err());
+    assert!(request(json!(false), json!(1)).is_err());
+}
+
+#[test]
 fn compatibility_requests_keep_known_shapes_strict() {
     assert!(serde_json::from_value::<ChatCompletionRequest>(json!({
         "model": "test-model",
@@ -916,6 +934,8 @@ fn full_output() -> (magnitude_chat::output::Output, Completion) {
                 name: "lookup".into(),
                 arguments: serde_json::Map::new(),
             }],
+            logprobs: Vec::new(),
+            text_logprobs: Vec::new(),
         },
         Completion {
             usage: TokenUsage::default(),
@@ -1052,6 +1072,7 @@ fn chat_output_message_replays_as_input() {
         "test-model".into(),
         output,
         &completion,
+        false,
     ))
     .unwrap();
     let message = response["choices"][0]["message"].clone();
@@ -1391,6 +1412,7 @@ fn empty_canonical_output_uses_each_protocols_native_empty_shape() {
         "test-model".into(),
         output.clone(),
         &completion,
+        false,
     ))
     .unwrap();
     assert!(chat["choices"][0]["message"]["content"].is_null());

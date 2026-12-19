@@ -35,7 +35,7 @@ pub use draft_transition::{
 pub use magnitude_artifacts::{BoundaryRule, InputLayout, InputSpan, PromptCoordinates};
 pub use magnitude_executor::{
     Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming, RequestId, Sampling,
-    SelectSpec, Shaping, TokenId, WorkKind,
+    SelectSpec, SelectionLogprobs, Shaping, TOP_LOGPROBS, TokenId, WorkKind,
 };
 use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
 pub use method::{
@@ -167,6 +167,7 @@ pub struct Options {
     pub method: MethodChoice,
     pub end_of_generation: EndOfGeneration,
     pub reasoning_budget: Option<ReasoningBudget>,
+    pub logprobs: bool,
 }
 
 /// Device-free request intent. This is the only generation value allowed to
@@ -261,10 +262,11 @@ pub struct PendingReconciliation {
     pub start: usize,
     pub end: usize,
 }
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OutputToken {
     pub index: usize,
     pub token: TokenId,
+    pub logprobs: Option<SelectionLogprobs>,
 }
 
 /// The outcome of starting the next round. Method (drafter) work starts no
@@ -556,8 +558,9 @@ impl Generation {
         }
     }
     /// The method this request generates under: the load's, or plain for a
-    /// request whose media rows its drafter cannot enter or whose optional
-    /// drafter could not be bound within available device memory.
+    /// request that reads log-probabilities, whose media rows its drafter
+    /// cannot enter or whose optional drafter could not be bound within
+    /// available device memory.
     pub fn method_choice(&self) -> MethodChoice {
         self.options.method
     }
@@ -743,8 +746,8 @@ impl Generation {
     ) -> Result<RoundStart, (Self, String)> {
         match self.next_round(request, allowance, grant) {
             Ok(NextRound::Target(round)) => Ok(RoundStart::Target(StartedRound {
+                round: round.with_logprobs(self.options.logprobs),
                 generation: self,
-                round,
             })),
             Ok(NextRound::Method(operations)) => Ok(RoundStart::Method(self, operations)),
             Err(error) => Err((self, error)),
@@ -1496,7 +1499,8 @@ impl Generation {
             .as_ref()
             .filter(|prime| self.two_row.is_some() && select.is_some() && prime.boundary)
             .map(|prime| ChainEntry { position: prime.position + prime.tokens.len() });
-        RoundState::progress(WorkKind::Prefill, tokens, position, forced, select, prime, chain, requirements)
+        Ok(RoundState::progress(WorkKind::Prefill, tokens, position, forced, select, prime, chain, requirements)?
+            .with_logprobs(self.options.logprobs))
     }
 
     /// See `StartedRound::planned_prefill`.
@@ -1665,7 +1669,7 @@ impl Generation {
     /// it commits enters the head behind a selecting step, and the
     /// constraint's mask selects what it would force.
     fn forced_tokens(&self, limit: usize) -> Result<Vec<TokenId>, String> {
-        if self.two_row.is_some() {
+        if self.two_row.is_some() || self.options.logprobs {
             return Ok(Vec::new());
         }
         let limit = limit
@@ -1890,6 +1894,7 @@ impl Generation {
         round: &RoundState,
         request: RequestId,
         samples: &[TokenId],
+        logprobs: Vec<SelectionLogprobs>,
         guesses: Vec<Guess>,
         features: Option<FeatureRef>,
         reader: &mut dyn FeatureReader,
@@ -2001,7 +2006,12 @@ impl Generation {
         let mut generated = self.generated.clone();
         let mut output = self.output.clone();
         let mut finish = self.finish;
+        let mut logprobs = logprobs.into_iter();
+        if round.forward().demand.contains(Demand::LOGPROBS) && acceptance.emitted.len() > logprobs.len() {
+            return Err("a round demanding log-probabilities emitted a token without them".into());
+        }
         for &token in &acceptance.emitted {
+            let logprobs = logprobs.next();
             generated.push(token);
             if self.options.stop_tokens.contains(&token) {
                 finish = Some(FinishReason::Stop);
@@ -2011,7 +2021,7 @@ impl Generation {
                 .published
                 .checked_add(output.len())
                 .ok_or("output index exhausted")?;
-            output.push_back(OutputToken { index, token });
+            output.push_back(OutputToken { index, token, logprobs });
         }
         if finish.is_none() && generated.len() >= self.options.max_tokens {
             finish = Some(FinishReason::Length);
@@ -2267,12 +2277,13 @@ impl StartedRound {
         &self,
         request: RequestId,
         samples: &[TokenId],
+        logprobs: Vec<SelectionLogprobs>,
         guesses: Vec<Guess>,
         features: Option<FeatureRef>,
         reader: &mut dyn FeatureReader,
     ) -> Result<PreparedGenerationTransition, String> {
         self.generation
-            .prepare_round_transition(&self.round, request, samples, guesses, features, reader)
+            .prepare_round_transition(&self.round, request, samples, logprobs, guesses, features, reader)
     }
 
     /// Apply a fully checked transition after physical state reconciliation,
@@ -2542,6 +2553,7 @@ mod seal_front_pass_real_pricing_tests {
             },
             seed: 0,
             forced_quantum: 0,
+            logprobs: false,
             method: MethodChoice::Mtp {
                 proposals: proposals as u8,
             },
@@ -3027,7 +3039,7 @@ mod seal_front_pass_real_pricing_tests {
             panic!("expected plain round");
         };
         let plain_transition = plain_round
-            .prepare_round_transition(RequestId(1), &[TokenId(11)], Vec::new(), None, &mut ZeroReader)
+            .prepare_round_transition(RequestId(1), &[TokenId(11)], Vec::new(), Vec::new(), None, &mut ZeroReader)
             .unwrap();
         let (trailing, _) = plain_round.commit(plain_transition);
         let Ok(RoundStart::Target(started)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
@@ -3035,7 +3047,7 @@ mod seal_front_pass_real_pricing_tests {
         };
         let features = FeatureRef::logical(magnitude_executor::ResourceDomainId::new("test").unwrap(), 1, 4).unwrap();
         let transition = started
-            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Some(features), &mut ZeroReader)
+            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), Vec::new(), Some(features), &mut ZeroReader)
             .unwrap();
         let (trailing, _effects) = started.commit(transition);
         let Ok(RoundStart::Method(_, ops)) = trailing.start_round(RequestId(1), 16, FrontGrant::Verify(1)) else {
@@ -3083,6 +3095,7 @@ mod seal_front_pass_real_pricing_tests {
                 },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::DFlash { proposals: 3 },
                 end_of_generation: EndOfGeneration::default(),
                 reasoning_budget: None,
@@ -3117,7 +3130,7 @@ mod seal_front_pass_real_pricing_tests {
         assert_eq!(started.round_forward().demand, Demand::NONE);
         assert!(started.round_forward().prime.is_none());
         let transition = started
-            .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut FailingReader)
+            .prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(), None, &mut FailingReader)
             .unwrap();
         let (transient_one, effects) = started.commit(transition);
         assert!(effects.operations.is_empty());
@@ -3133,6 +3146,7 @@ mod seal_front_pass_real_pricing_tests {
             .prepare_round_transition(
                 RequestId(1),
                 &[TokenId(9)],
+                Vec::new(),
                 Vec::new(),
                 None,
                 &mut FailingReader,
@@ -3198,6 +3212,7 @@ mod seal_front_pass_real_pricing_tests {
                 },
                 seed: 0,
                 forced_quantum: 0,
+                logprobs: false,
                 method: MethodChoice::DFlash { proposals: 5 },
                 end_of_generation: EndOfGeneration::default(),
                 reasoning_budget: None,
@@ -3262,7 +3277,7 @@ mod seal_front_pass_real_pricing_tests {
 
         // Step through all 5 chunks and verify exact `method_checkpoint().accounts_for(2500)`.
         let t0 = started0
-            .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut DummyReader)
+            .prepare_round_transition(RequestId(1), &[], Vec::new(), Vec::new(), None, &mut DummyReader)
             .unwrap();
         generation = started0.commit(t0).0;
         for chunk_idx in 1..5 {
@@ -3288,7 +3303,7 @@ mod seal_front_pass_real_pricing_tests {
                 (Vec::new(), None)
             };
             let tr = started
-                .prepare_round_transition(RequestId(1), &selected, Vec::new(), features, &mut DummyReader)
+                .prepare_round_transition(RequestId(1), &selected, Vec::new(), Vec::new(), features, &mut DummyReader)
                 .unwrap();
             generation = started.commit(tr).0;
         }
