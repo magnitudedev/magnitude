@@ -1668,6 +1668,20 @@ impl AttentionBinding {
         self.value().unwrap_or_else(|| self.query_segment())
     }
 
+    /// Structural shape predicate for fusing a selected-read indexer query
+    /// (`IQ`) into segment 4 of `attention_project`: an attending launch
+    /// (`attends`), no `pre_norm`, and reading `IndexerInput::Hidden` directly
+    /// (independent of key-pool gating). Shared between kernel preparation
+    /// ([`Self::fuses_indexer_query`]) and graph weight loading so `IQ` cannot
+    /// diverge between prepared kernels and drafted graphs.
+    pub(crate) fn indexer_query_fusible_shape(
+        attends: bool,
+        has_pre_norm: bool,
+        input_is_hidden: bool,
+    ) -> bool {
+        attends && !has_pre_norm && input_is_hidden
+    }
+
     /// Whether this attention layer fuses its selected-read indexer query (`IQ`)
     /// into segment 4 of the main `attention_project` launch.
     ///
@@ -1678,13 +1692,14 @@ impl AttentionBinding {
         let Some(selection) = self.selection else {
             return false;
         };
-        if self.key_value_only
-            || selection.indexer.pre_norm.is_some()
-            || !matches!(
+        if !Self::indexer_query_fusible_shape(
+            !self.key_value_only,
+            selection.indexer.pre_norm.is_some(),
+            matches!(
                 selection.indexer.input,
                 magnitude_family_contracts::IndexerInput::Hidden
-            )
-        {
+            ),
+        ) {
             return false;
         }
         let recipe = self.query_segment().operand_recipe();
