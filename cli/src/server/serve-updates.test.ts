@@ -2,10 +2,10 @@ import { Duration, Effect, Fiber, Option, Stream, TestClock, TestContext } from 
 import { describe, expect, it } from "vitest"
 import type { PreparedUpdate, PreparedUpdateStore, UnattendedHold } from "@magnitudedev/daemon-management/desktop-native"
 import type { UpdateOutcome } from "@magnitudedev/release/hosted-update"
-import type { ApplicationUpdate } from "@magnitudedev/daemon-management/application-update"
+import { unavailableUpdateHardware, UpdateHardwareSource, type ApplicationUpdate } from "@magnitudedev/daemon-management/application-update"
 import type { ApplicationUpdateState } from "@magnitudedev/sdk/desktop-host"
 import { CLI_VERSION } from "../version"
-import { announceAvailableUpdates, announceFailedUpdates, IdleInstallationSystem, makeAvailableNotice, makeDownloadedNotice, makeIdleInstallation } from "./serve-updates"
+import { announceAvailableUpdates, announceFailedUpdates, IdleInstallationSystem, initializeServeUpdates, makeAvailableNotice, makeDownloadedNotice, makeIdleInstallation } from "./serve-updates"
 
 const release = { version: "99.0.0", bytes: 1, sha256: "a".repeat(64), signature: "A".repeat(86) + "==" }
 const updatesIn = (...transfers: ApplicationUpdateState["transfer"][]) => ({
@@ -256,5 +256,29 @@ describe("failed update notice", () => {
     const updates = { changes: Stream.fromIterable(states) } as unknown as ApplicationUpdate
     await Effect.runPromise(announceFailedUpdates(updates, line => Effect.sync(() => { lines.push(line) })))
     expect(lines).toEqual([refused, "Could not download Magnitude 2.1.0."])
+  })
+})
+
+describe("installations a package manager owns", () => {
+  it("reports updates as not in this build, naming the manager, without inspecting the installation", async () => {
+    const previous = process.env.MAGNITUDE_UPDATES_MANAGED_BY
+    process.env.MAGNITUDE_UPDATES_MANAGED_BY = "Homebrew"
+    try {
+      const update = await Effect.runPromise(initializeServeUpdates(
+        { _tag: "Installed", resourcesDirectory: "missing", layout: "Desktop" },
+        { dataDirectory: "missing", isolated: false, port: 0, endpoint: "http://127.0.0.1:0" },
+        "missing/desktop-host.node",
+        "headless",
+      ).pipe(Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware), Effect.scoped))
+      const state = await Effect.runPromise(update.state)
+      expect(state.transfer).toEqual({
+        _tag: "Unavailable",
+        kind: "NotInThisBuild",
+        message: "This Magnitude installation is managed by Homebrew: update it with Homebrew.",
+      })
+    } finally {
+      if (previous === undefined) delete process.env.MAGNITUDE_UPDATES_MANAGED_BY
+      else process.env.MAGNITUDE_UPDATES_MANAGED_BY = previous
+    }
   })
 })
