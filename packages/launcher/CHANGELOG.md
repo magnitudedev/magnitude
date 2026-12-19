@@ -1,5 +1,11 @@
 # @magnitudedev/cli
 
+## 0.3.41
+
+### Patch Changes
+
+- [`aa338d7`](https://github.com/magnitudedev/magnitude/commit/aa338d7014446251d70b820baa37135251109456) Thanks [@anerli](https://github.com/anerli)! - Add support for Meta Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b:gguf:q4-qat`) including split-frame `muse-glimmer-1.5` vision encoding, `to=commentary` and closed `reasoning_effort` chat template/parser handling, DFlash2 speculative decoding, and catalog registration.
+
 ## 0.3.40
 
 ### Patch Changes
