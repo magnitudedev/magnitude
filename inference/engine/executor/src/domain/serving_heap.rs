@@ -2017,14 +2017,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             bank.value(val);
                             if let Some(plan) = self.expert_bank_plan() {
                                 if let Some((below, host_slots, evict_saved, evict_bytes)) = marginal_evict {
-                                    let defense_uses = bank_uses.max(prior.decode_steps()).max(1);
                                     let block_ssd = eviction_ssd_seconds(plan, below, bank.slots(), host_slots);
-                                    let defense_val = Value::per_byte(
-                                        (evict_saved * defense_uses as f64 + block_ssd).max(0.0),
+                                    marginal_evict_defense_gs = Some(Value::per_byte(
+                                        (evict_saved * bank_uses.max(1) as f64 + block_ssd).max(0.0),
                                         evict_bytes,
-                                    );
-                                    marginal_evict_defense_gs = Some(defense_val);
-                                    marginal_evict_defense_prefix = Some(defense_val);
+                                    ));
+                                    marginal_evict_defense_prefix = Some(Value::per_byte(
+                                        (evict_saved * prefix_bank_uses.max(1) as f64 + block_ssd).max(0.0),
+                                        evict_bytes,
+                                    ));
                                 }
                             }
                         }
@@ -2188,12 +2189,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 .expect("cached decode_price is available");
                             let saved = (at_lo - at_victim).max(0.0);
                             if lo_slots < current {
-                                // Defending live resident bank slots against
-                                // eviction: price the serving workload decode
-                                // loss plus prefill SSD streaming and refill
-                                // cost over `prior.decode_steps()`.
-                                let defending_whole = !plan.whole_at(lo_slots) && plan.whole_at(hi_slots);
-                                let effective_uses = uses.max(prior.decode_steps()).max(1);
+                                // Defending live bank slots against eviction:
+                                // only a whole-resident (`RunStage::Resident`)
+                                // bank uses the full serving-workload
+                                // `prior.decode_steps()` floor; partial
+                                // streamed banks stay on their commensurate
+                                // horizon (`uses`: `bank_uses` for
+                                // `GraphSlots`, per-turn `prefix_bank_uses` for
+                                // `Prefix`), plus any genuinely added SSD spill
+                                // cost.
+                                let defending_whole = (bank.all_whole_published() || plan.whole_at(current))
+                                    && !plan.whole_at(lo_slots)
+                                    && (plan.whole_at(hi_slots) || hi_slots >= current);
+                                let effective_uses = if defending_whole {
+                                    uses.max(prior.decode_steps()).max(1)
+                                } else {
+                                    uses.max(1)
+                                };
                                 let ssd_cost = eviction_ssd_seconds(plan, lo_slots, hi_slots, host_slots);
                                 let net_saved_total = (saved * effective_uses as f64 + ssd_cost).max(0.0);
                                 let mut val = Value::per_byte(net_saved_total, bytes);
