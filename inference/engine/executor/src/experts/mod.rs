@@ -66,6 +66,15 @@ pub(crate) fn mesh_expert_group_enabled() -> bool {
     })
 }
 
+/// Only the internal directory representation changes. Read once per process.
+#[inline]
+fn mesh_indexed_residency() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("MAGNITUDE_MESH_INDEXED_RESIDENCY").is_some_and(|v| v == "1")
+    })
+}
+
 /// Opt-in residency policy independent of the grouped DMA implementation.
 /// Read once, when the first live ranking is constructed.
 fn mesh_hot_experts_enabled() -> bool {

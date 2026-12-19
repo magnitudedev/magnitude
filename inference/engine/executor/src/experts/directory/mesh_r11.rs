@@ -424,6 +424,76 @@ mod tests {
         assert!(d.bank.covering(0) >= d.reserved(0), "released slots must cover the floor");
     }
 
+    fn representation(d: &mut Directory, indexed: bool) {
+        d.indexed = indexed;
+        for set in d.wanted.iter_mut().chain(d.unwanted.iter_mut()) {
+            let mut other = Membership::new(16, indexed);
+            for id in set.iter() { assert!(other.keep(id, true)); }
+            *set = other;
+        }
+    }
+
+    #[test]
+    fn mesh_r45_reserve_callback_order_and_release_equivalence() {
+        for (full, budget, blocked) in [
+            (true, 0, None), (true, 1, None), (true, 4, Some(4)),
+            (true, 2, Some(0)), (false, 3, Some(6)),
+        ] {
+            let run = |indexed| {
+                let mut d = fixture(full);
+                representation(&mut d, indexed);
+                let mut calls = Vec::new();
+                let got = d.promotions_with(&Unbegun::at(81), budget, |g,r| {
+                    calls.push((g,r));
+                    Some(r) != blocked
+                });
+                assert!(!calls.is_empty());
+                (got,calls,d.stirred,d.bank_free_count(0),d.held_count(0))
+            };
+            assert_eq!(run(false),run(true));
+        }
+    }
+
+    #[test]
+    fn mesh_r45_exact_home_assignment_after_stamped_release() {
+        let run = |indexed| {
+            let mut d = fixture(true);
+            representation(&mut d, indexed);
+            let at = Unbegun::at(81);
+            let leave = d.promotions(&at, 1);
+            assert_eq!(leave.releases.len(), 1);
+            let steps = steps();
+            steps.begin_through(80);
+            assert!(!d.drain(Point::START, &steps));
+            assert!(d.drain_with(Point::whole(81,0,81), &steps, |_,_| true));
+            let mut calls = Vec::new();
+            let refill = d.promotions_with(&at, 1, |g,r| { calls.push((g,r)); true });
+            assert_eq!(refill.promotions.len(), 1);
+            complete(&mut d, &refill.promotions[0]);
+            (leave,refill,calls,d.bank_free_count(0),d.held_count(0))
+        };
+        assert_eq!(run(false),run(true));
+    }
+
+    #[test]
+    fn mesh_r45_exact_victim_floor_bits_across_ranks_and_prompt_override() {
+        let mut d = fixture(true);
+        d.settle_changes();
+        assert!(!d.unwanted[0].is_empty());
+        for prompt in [false,true] {
+            if prompt { d.prompt_reads.insert((0, 0), PromptRead { step: 81, weight: 1.0 }); }
+            for most in [0,1,2,4,usize::MAX] {
+                let mut run = |indexed| {
+                    representation(&mut d, indexed);
+                    let reuse = Reuse::of(&d.ranking);
+                    let choices = d.victims(&reuse,0,&[0],most,false);
+                    (choices.released,choices.floor.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+                };
+                assert_eq!(run(false),run(true));
+            }
+        }
+    }
+
     #[test]
     fn mesh_r11_stalled_group_releases_once_and_refills_through_normal_copy() {
         let mut directory = fixture(true);

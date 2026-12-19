@@ -35,6 +35,8 @@
 #[cfg(any(test, feature = "expert-routing"))]
 mod replay;
 mod mesh_r11;
+mod membership;
+use membership::Membership;
 mod stage_credit;
 pub(in crate::experts) use stage_credit::HintCheck;
 mod stack;
@@ -466,8 +468,9 @@ pub(super) struct Directory {
     /// ([`Self::resettle`]): the experts of the pool the bank lacks and no
     /// placement takes (`wanted`), and those the bank holds outside it
     /// (`unwanted`), the records promotions take.
-    wanted: Vec<BTreeSet<usize>>,
-    unwanted: Vec<BTreeSet<usize>>,
+    wanted: Vec<Membership>,
+    unwanted: Vec<Membership>,
+    indexed: bool,
     /// Whether a promotion may have become possible since promotions were
     /// last taken ([`Self::promotions`]): a want or a victim gained or lost,
     /// a landing into the tier, or a copy's price changed (a record freed or
@@ -1099,8 +1102,9 @@ impl Directory {
             prompt_layer_total: vec![(0, 0.0); layers.len()],
             token_reads: HashMap::new(),
             ranking,
-            wanted: vec![BTreeSet::new(); layers.len()],
-            unwanted: vec![BTreeSet::new(); layers.len()],
+            wanted: experts.iter().map(|&n| Membership::new(n, super::mesh_indexed_residency())).collect(),
+            unwanted: experts.iter().map(|&n| Membership::new(n, super::mesh_indexed_residency())).collect(),
+            indexed: super::mesh_indexed_residency(),
             stirred: false,
             withheld: None,
             mesh_swap: mesh_r11::Swap::configured(records.len()),
@@ -1171,15 +1175,8 @@ impl Directory {
         let placing = self.bank.placing((layer, expert));
         // Whether `set` holds `expert` exactly when `member`: whether it
         // gained it.
-        let keep = |set: &mut BTreeSet<usize>, member: bool| match member {
-            true => set.insert(expert),
-            false => {
-                set.remove(&expert);
-                false
-            }
-        };
-        let wanted = keep(&mut self.wanted[layer], top && !held && !placing);
-        let unwanted = keep(&mut self.unwanted[layer], held && !top);
+        let wanted = self.wanted[layer].keep(expert, top && !held && !placing);
+        let unwanted = self.unwanted[layer].keep(expert, held && !top);
         self.stirred |= wanted | unwanted;
     }
 
@@ -1467,7 +1464,7 @@ impl Directory {
     /// Number of currently `Record::Free` slots in `group`.
     #[cfg(test)]
     pub fn bank_free_count(&self, group: usize) -> usize {
-        self.bank.free(group).count()
+        self.bank.free_count(group)
     }
 
     /// Group `group` keeps `records` of its records free or releasing from
@@ -2635,7 +2632,9 @@ impl Directory {
                 let order = reuse.top_order(group);
                 let need = budget_left.saturating_add(self.reserve[group]);
                 let want_limit = need.max(64).saturating_mul(4).min(order.len());
-                let (wanted, truncated) = if self.prompt_reads.is_empty() {
+                let (wanted, truncated) = if self.indexed && members.iter().all(|&l| self.wanted[l].is_empty()) {
+                    (Vec::new(), false)
+                } else if self.prompt_reads.is_empty() {
                     let mut wanted = Vec::with_capacity(want_limit);
                     let mut more = false;
                     for &(_, layer, expert) in order.iter().rev() {
@@ -2652,7 +2651,7 @@ impl Directory {
                 } else {
                     let wanted = members
                         .iter()
-                        .flat_map(|&layer| self.wanted[layer].iter().map(move |&expert| (layer, expert)))
+                        .flat_map(|&layer| self.wanted[layer].iter().map(move |expert| (layer, expert)))
                         .filter(|&(layer, expert)| self.in_tier(layer, expert))
                         .collect::<Vec<_>>();
                     (wanted, false)
@@ -2669,41 +2668,61 @@ impl Directory {
             // Prefer permanent records past `0..lent` first so the hottest
             // experts survive across prompt groups untouched, then fill
             // `0..lent` during decode when `!lending`.
-            let non_lent_free: Vec<usize> = self
-                .bank
-                .free(group)
-                .filter(|&record| self.bank.usable_when(group, record, true) && can_reuse(group, record))
-                .collect();
-            let lent_free: Vec<usize> = self
-                .bank
-                .free(group)
-                .filter(|&record| !lending && self.bank.lends(group, record) && self.bank.usable_when(group, record, false) && can_reuse(group, record))
-                .collect();
-            let total_free = non_lent_free.len() + lent_free.len();
             let demand_reserve = self.demand_replenish_target(group);
-            let available = total_free.saturating_sub(demand_reserve);
-            let count = take.min(available);
-            // Match each wanted expert to its own free NON-LENT home record first
-            // (never stealing a lent record while permanent non-lent records exist),
-            // then pair remaining experts with remaining non-lent records, then lent.
-            let mut non_lent_set: std::collections::HashSet<usize> = non_lent_free.iter().copied().collect();
-            let mut assigned: Vec<((usize, usize), usize)> = Vec::with_capacity(count);
-            let mut unmatched: Vec<(usize, usize)> = Vec::new();
-            for &(layer, expert) in wanted.iter().take(count) {
-                let home = self.home(layer) + expert;
-                if non_lent_set.remove(&home) {
-                    assigned.push(((layer, expert), home));
-                } else {
-                    unmatched.push((layer, expert));
+            // A record that fails can_reuse() can only *reduce* supply.
+            // If the raw upper bound cannot clear the reserve, no matching
+            // can succeed. Keep the exact two callback passes: a failed
+            // placement still uses total_free in the normal reserve logic.
+            let (total_free, assigned) = if self.indexed
+                && (take == 0 || self.bank.free_count(group) <= demand_reserve)
+            {
+                let permanent = self.bank.free(group)
+                    .filter(|&r| self.bank.usable_when(group, r, true) && can_reuse(group, r))
+                    .count();
+                let lent = if lending { 0 } else {
+                    self.bank.free(group)
+                        .filter(|&r| self.bank.lends(group, r)
+                            && self.bank.usable_when(group, r, false) && can_reuse(group, r))
+                        .count()
+                };
+                (permanent + lent, Vec::new())
+            } else {
+                let non_lent_free: Vec<usize> = self
+                    .bank
+                    .free(group)
+                    .filter(|&record| self.bank.usable_when(group, record, true) && can_reuse(group, record))
+                    .collect();
+                let lent_free: Vec<usize> = self
+                    .bank
+                    .free(group)
+                    .filter(|&record| !lending && self.bank.lends(group, record) && self.bank.usable_when(group, record, false) && can_reuse(group, record))
+                    .collect();
+                let total_free = non_lent_free.len() + lent_free.len();
+                let available = total_free.saturating_sub(demand_reserve);
+                let count = take.min(available);
+                // Match each wanted expert to its own free NON-LENT home record first
+                // (never stealing a lent record while permanent non-lent records exist),
+                // then pair remaining experts with remaining non-lent records, then lent.
+                let mut non_lent_set: std::collections::HashSet<usize> = non_lent_free.iter().copied().collect();
+                let mut assigned: Vec<((usize, usize), usize)> = Vec::with_capacity(count);
+                let mut unmatched: Vec<(usize, usize)> = Vec::new();
+                for &(layer, expert) in wanted.iter().take(count) {
+                    let home = self.home(layer) + expert;
+                    if non_lent_set.remove(&home) {
+                        assigned.push(((layer, expert), home));
+                    } else {
+                        unmatched.push((layer, expert));
+                    }
                 }
-            }
-            let remaining_free = non_lent_free
-                .into_iter()
-                .filter(|r| non_lent_set.contains(r))
-                .chain(lent_free);
-            for (staged, record) in unmatched.into_iter().zip(remaining_free) {
-                assigned.push((staged, record));
-            }
+                let remaining_free = non_lent_free
+                    .into_iter()
+                    .filter(|r| non_lent_set.contains(r))
+                    .chain(lent_free);
+                for (staged, record) in unmatched.into_iter().zip(remaining_free) {
+                    assigned.push((staged, record));
+                }
+                (total_free, assigned)
+            };
             let promoted = assigned.len();
             budget_left -= promoted;
             let short = wanted.len() - promoted;
@@ -2797,6 +2816,9 @@ impl Directory {
     /// gives up for it is the least any unwanted holding is worth within
     /// τ_0, whichever the ranking releases first.
     fn victims(&self, reuse: &Reuse, group: usize, members: &[usize], most: usize, lending: bool) -> Victims {
+        if self.indexed && members.iter().all(|&l| self.unwanted[l].is_empty()) {
+            return Victims { released: Vec::new(), floor: Vec::new() };
+        }
         let held: Vec<(Staged, usize)> = if self.prompt_reads.is_empty() && most < usize::MAX {
             let order = reuse.top_order(group);
             let mut held = Vec::with_capacity(most.min(order.len()));
@@ -2816,14 +2838,32 @@ impl Directory {
             members
                 .iter()
                 .filter(|&&layer| !self.is_layer_whole_published(layer))
-                .flat_map(|&layer| self.unwanted[layer].iter().map(move |&expert| (layer, expert)))
+                .flat_map(|&layer| self.unwanted[layer].iter().map(move |expert| (layer, expert)))
                 .map(|staged @ (layer, expert)| (staged, self.bank.held(layer, expert).expect("an unwanted expert is held")))
                 .filter(|&(_, record)| self.bank.usable_when(group, record, lending))
                 .collect::<Vec<_>>()
         };
         let ranker = reuse.ranker(group, Tier::COMPUTE, Reader::Move);
-        let mut released = held.iter().map(|&((layer, expert), record)| (self.ranked(ranker, layer, expert, None), record)).collect::<Vec<_>>();
-        let mut floor = held.iter().map(|&(staged, _)| self.uses(ranker, staged) / ranker.footprint(staged.0) as f64).collect::<Vec<_>>();
+        let (mut released, mut floor) = if self.indexed {
+            let mut released = Vec::with_capacity(held.len());
+            let mut floor = Vec::with_capacity(held.len());
+            for &((layer, expert), slot) in &held {
+                // Evaluate the immutable ranker once. Ranking uses normalized(),
+                // while price comparisons must retain direct f64 division.
+                let read = beside(&self.prompt_reads, (layer, expert), None);
+                let expected = ranker.expected(layer, expert, read);
+                let size = ranker.footprint(layer);
+                let last = ranker.last(layer, expert).max(read.map(|r| r.step));
+                let rank = Rank::new(expected.normalized(size), last);
+                released.push((Ranked { rank, layer, expert }, slot));
+                floor.push(expected.uses() / size as f64);
+            }
+            (released, floor)
+        } else {
+            let released = held.iter().map(|&((layer, expert), record)| (self.ranked(ranker, layer, expert, None), record)).collect::<Vec<_>>();
+            let floor = held.iter().map(|&(staged, _)| self.uses(ranker, staged) / ranker.footprint(staged.0) as f64).collect::<Vec<_>>();
+            (released, floor)
+        };
         if held.len() > most {
             released.select_nth_unstable(most);
             released.truncate(most);
@@ -2870,7 +2910,7 @@ impl Directory {
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
         // The records past the reserve displace nothing; a promotion into
         // the reserve is paid for by the release that refills it.
-        let free = self.bank.free(group).filter(|&record| self.bank.usable_when(group, record, lending)).count();
+        let free = self.bank.usable_free_count(group, lending);
         let mut free_left = free.saturating_sub(self.reserve[group]);
         let count = ranked.len();
         let mut earning = Vec::new();
@@ -3165,7 +3205,7 @@ impl Directory {
 
     /// Number of currently `Record::Free` slots in `group`.
     pub fn free_count(&self, group: usize) -> usize {
-        self.bank.free(group).count()
+        self.bank.free_count(group)
     }
 
     /// Read-only access to the single-owner [`BankPool`](super::pool::BankPool).
@@ -3781,7 +3821,7 @@ impl Directory {
                     let replenish_target = self.demand_replenish_target(group);
                     let cap = self.bank.capacity(group);
                     if !matches!(group_state, Some((g, ..)) if g == group) {
-                        let free_now = self.bank.free(group).count();
+                        let free_now = self.bank.free_count(group);
                         let held_total: usize = self.homes[group]
                             .iter()
                             .map(|&(_, l)| self.bank.held_count(l))
@@ -3826,7 +3866,7 @@ impl Directory {
                                 if self.is_layer_whole_published(v_layer) || self.unwanted[v_layer].is_empty() {
                                     continue;
                                 }
-                                for &v_expert in &self.unwanted[v_layer] {
+                                for v_expert in self.unwanted[v_layer].iter() {
                                     let Some(v_record) = self.bank.held(v_layer, v_expert) else {
                                         continue;
                                     };
