@@ -188,7 +188,8 @@
       "name": "Mistral 5",
       "lab": "mistral",
       "architectures": [
-        "nemochonk"
+        "nemochonk",
+        "mistral5"
       ],
       "status": "supported"
     }

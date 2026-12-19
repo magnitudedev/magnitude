@@ -1,6 +1,6 @@
 //! Mistral 5 ("NemoChonk") as a registered model family.
 
-use crate::{inspect_components, FAMILY_ID};
+use crate::{inspect_components, ARCHITECTURES, FAMILY_ID};
 use magnitude_artifacts::{
     gguf::Directory, media::PreparedMedia, BoundaryRule, InputLayout, InputSpan, PackageIdentity,
     TokenId,
@@ -162,7 +162,7 @@ impl ModelFamily for NemochonkFamily {
     }
 
     fn architectures(&self) -> &'static [&'static str] {
-        &[FAMILY_ID]
+        ARCHITECTURES
     }
 
     fn inspect(

@@ -220,6 +220,36 @@ pub(crate) fn admit_transforms(
                     ));
                 }
             }
+            ImportTransform::SigmoidScale { .. } => {
+                if !dense
+                    || shape.len() != 1
+                    || !matches!(
+                        descriptor.transforms.as_slice(),
+                        [ImportTransform::SigmoidScale { .. }]
+                            | [ImportTransform::Flatten, ImportTransform::SigmoidScale { .. }]
+                    )
+                {
+                    return Err(format!(
+                        "{:?}: sigmoid scale requires a 1D dense vector as the weight's only transform (optionally after Flatten)",
+                        descriptor.name
+                    ));
+                }
+            }
+            ImportTransform::DiagonalRetention { .. } => {
+                if !dense
+                    || shape.len() != 1
+                    || !matches!(
+                        descriptor.transforms.as_slice(),
+                        [ImportTransform::DiagonalRetention { .. }]
+                            | [ImportTransform::Flatten, ImportTransform::DiagonalRetention { .. }]
+                    )
+                {
+                    return Err(format!(
+                        "{:?}: diagonal retention requires a 1D dense vector as the weight's only transform (optionally after Flatten)",
+                        descriptor.name
+                    ));
+                }
+            }
             _ => {}
         }
         // The shape after this transform: its prefix's, which also checks
@@ -390,9 +420,12 @@ pub(crate) fn apply(
                     descriptor.name
                 ));
             }
-            ImportTransform::SphericalResidualSkip | ImportTransform::MultiplyBySigmoid { .. } => {
+            ImportTransform::SphericalResidualSkip
+            | ImportTransform::MultiplyBySigmoid { .. }
+            | ImportTransform::SigmoidScale { .. }
+            | ImportTransform::DiagonalRetention { .. } => {
                 return Err(format!(
-                    "{:?}: a spherical gate transform is computed by `upload_bytes`",
+                    "{:?}: host elementwise transform is computed by `upload_bytes`",
                     descriptor.name
                 ));
             }
@@ -520,6 +553,28 @@ pub(crate) fn upload_bytes(
             })?;
             let companion_bytes = companion.read().map_err(|error| error.to_string())?;
             return transform_multiply_by_sigmoid(dtype, &bytes, companion.dtype, &companion_bytes);
+        }
+        [ImportTransform::SigmoidScale { scale }]
+        | [ImportTransform::Flatten, ImportTransform::SigmoidScale { scale }] => {
+            let dtype = plan.source.dtype().ok_or_else(|| {
+                format!(
+                    "{:?}: sigmoid scale requires dense storage, not {}",
+                    plan.descriptor.name,
+                    plan.source.name()
+                )
+            })?;
+            return transform_sigmoid_scale(dtype, &bytes, *scale);
+        }
+        [ImportTransform::DiagonalRetention { max_forget }]
+        | [ImportTransform::Flatten, ImportTransform::DiagonalRetention { max_forget }] => {
+            let dtype = plan.source.dtype().ok_or_else(|| {
+                format!(
+                    "{:?}: diagonal retention requires dense storage, not {}",
+                    plan.descriptor.name,
+                    plan.source.name()
+                )
+            })?;
+            return transform_diagonal_retention(dtype, &bytes, *max_forget);
         }
         _ => {}
     }
@@ -762,6 +817,10 @@ pub(crate) fn produces_f32(descriptor: &WeightDescriptor) -> bool {
             | [ImportTransform::Flatten, ImportTransform::SphericalResidualSkip]
             | [ImportTransform::MultiplyBySigmoid { .. }]
             | [ImportTransform::Flatten, ImportTransform::MultiplyBySigmoid { .. }]
+            | [ImportTransform::SigmoidScale { .. }]
+            | [ImportTransform::Flatten, ImportTransform::SigmoidScale { .. }]
+            | [ImportTransform::DiagonalRetention { .. }]
+            | [ImportTransform::Flatten, ImportTransform::DiagonalRetention { .. }]
     )
 }
 
@@ -823,6 +882,47 @@ fn transform_spherical_residual_skip(
         };
         out.extend_from_slice(&(r as f32).to_le_bytes())
             .map_err(|error| format!("spherical residual skip output buffer: {error}"))?;
+    }
+    Ok(out)
+}
+
+/// Map each element `x` of a dense 1D vector to `scale * sigmoid(x)` in F64,
+/// rounded to F32.
+fn transform_sigmoid_scale(
+    dtype: seismic::DType,
+    bytes: &[u8],
+    scale: f64,
+) -> Result<TransientBuffer, String> {
+    let values = decode_dense_f64(dtype, bytes)?;
+    let mut out = TransientBuffer::with_capacity(values.len() * 4)
+        .map_err(|error| format!("sigmoid scale output buffer: {error}"))?;
+    for x in values {
+        let y = scale / (1.0 + (-x).exp());
+        out.extend_from_slice(&(y as f32).to_le_bytes())
+            .map_err(|error| format!("sigmoid scale output buffer: {error}"))?;
+    }
+    Ok(out)
+}
+
+/// Map a dense 1D vector `[s]` of retention logits to the `[s, s]` diagonal
+/// F32 matrix `diag(1 - max_forget * sigmoid(-x))`.
+fn transform_diagonal_retention(
+    dtype: seismic::DType,
+    bytes: &[u8],
+    max_forget: f64,
+) -> Result<TransientBuffer, String> {
+    let values = decode_dense_f64(dtype, bytes)?;
+    let s = values.len();
+    let total = s
+        .checked_mul(s)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("diagonal retention output byte length overflows usize")?;
+    let mut out = TransientBuffer::zeroed(total)
+        .map_err(|error| format!("diagonal retention output buffer: {error}"))?;
+    for (i, x) in values.into_iter().enumerate() {
+        let diag = (1.0 - max_forget / (1.0 + x.exp())) as f32;
+        let offset = (i * s + i) * 4;
+        out[offset..offset + 4].copy_from_slice(&diag.to_le_bytes());
     }
     Ok(out)
 }
@@ -1614,5 +1714,63 @@ mod tests {
         );
         assert!(!produces_f32(&bad_skip));
         assert!(admit(&bad_skip, &[5], Element::f32()).is_err());
+    }
+
+    #[test]
+    fn sigmoid_scale_and_diagonal_retention_match_mistral5_wide_residual_math() {
+        let read_desc = descriptor(&[3], vec![ImportTransform::SigmoidScale { scale: 1.0 }]);
+        assert!(produces_f32(&read_desc));
+        assert_eq!(admit(&read_desc, &[3], Element::f32()).unwrap(), [3]);
+        assert!(admit(&read_desc, &[3], Element::named("gguf_q8_0").unwrap()).is_err());
+        assert!(admit(&read_desc, &[1, 3], Element::f32()).is_err());
+
+        // Real NemoChonk Nano wide_res_readout logits vs pre-activated hc_head_read.
+        let readout_logits = [1.2734375f32, -2.84375, 0.07861328];
+        let readout_bytes =
+            transform_sigmoid_scale(seismic::DType::F32, &f32s(&readout_logits), 1.0).unwrap();
+        let readout_vals: Vec<f32> = readout_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (got, expected) in readout_vals.iter().zip([0.781331f32, 0.055005, 0.519643]) {
+            assert!((got - expected).abs() < 1e-5, "got {got}, expected {expected}");
+        }
+
+        // Real NemoChonk Nano blk.0 attn_wide_res_write logits vs 2 * sigmoid(x).
+        let write_logits = [-4.65625f32, -19.375, -3.421875];
+        let write_bytes =
+            transform_sigmoid_scale(seismic::DType::F32, &f32s(&write_logits), 2.0).unwrap();
+        let write_vals: Vec<f32> = write_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (got, expected) in write_vals.iter().zip([0.018825f32, 0.0, 0.063238]) {
+            assert!((got - expected).abs() < 1e-5, "got {got}, expected {expected}");
+        }
+
+        // Real NemoChonk Nano blk.0 attn_wide_res_retention logits vs diag(1 - 0.1 * sigmoid(-x)).
+        let mix_desc = descriptor(
+            &[3, 3],
+            vec![ImportTransform::DiagonalRetention { max_forget: 0.1 }],
+        );
+        assert!(produces_f32(&mix_desc));
+        assert_eq!(admit(&mix_desc, &[3], Element::f32()).unwrap(), [3, 3]);
+        assert!(admit(&mix_desc, &[3, 3], Element::f32()).is_err());
+
+        let ret_logits = [-5.3125f32, -5.75, -0.92578125];
+        let mix_bytes =
+            transform_diagonal_retention(seismic::DType::F32, &f32s(&ret_logits), 0.1).unwrap();
+        let mix_vals: Vec<f32> = mix_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let expected_mix = [
+            0.900491f32, 0.0, 0.0, //
+            0.0, 0.900317, 0.0, //
+            0.0, 0.0, 0.928378,
+        ];
+        for (got, expected) in mix_vals.iter().zip(expected_mix) {
+            assert!((got - expected).abs() < 1e-5, "got {got}, expected {expected}");
+        }
     }
 }

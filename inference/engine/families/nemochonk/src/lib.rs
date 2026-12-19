@@ -51,8 +51,8 @@ use magnitude_family_contracts::{
     ExitNorm, ExitSite, ExpertSelection, FamilyError, FamilyId, FeedForwardUp, GateFunction,
     GateNormOrder, GateProjection, GatedDelta, GluCap, HeadComponent, HeadNorm, HeadWeights,
     HistoryReads, HistoryRows, HistorySource, HyperConnectionExit, HyperConnectionInput,
-    HyperConnectionMixing, HyperConnectionWeights, HyperConnections, Indexer, IndexerInput,
-    IndexerKeys, IndexerQuery, InputNorm, InputSemantics, LatentExperts, LayerNorm,
+    HyperConnectionMixing, HyperConnectionWeights, HyperConnections, ImportTransform, Indexer,
+    IndexerInput, IndexerKeys, IndexerQuery, InputNorm, InputSemantics, LatentExperts, LayerNorm,
     MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection, Pool, PoolNorm,
     PooledRows, ProjectedRows, QueryKeys, QueryProjection, RecurrentDecay, RecurrentGate,
     RecurrentHeadMapping, ResidualForm, RmsNorm, Rotary, RouteNormalization, RoutedFfn, Router,
@@ -62,6 +62,28 @@ use magnitude_family_contracts::{
 };
 
 pub const FAMILY_ID: &str = "nemochonk";
+pub const MISTRAL5_ARCH: &str = "mistral5";
+pub const ARCHITECTURES: &[&str] = &[FAMILY_ID, MISTRAL5_ARCH];
+
+/// llama.cpp GGUF dialect for Mistral 5 ("NemoChonk"):
+/// - `Nemochonk` (`general.architecture = "nemochonk"`, PR #35028): pre-activated
+///   `hc_*` wide-residual tensors and Householder-major `[P, H, ...]` GDP layout.
+/// - `Mistral5` (`general.architecture = "mistral5"`): raw `wide_res_*` logits
+///   with `wide_residual.max_forget` and head-major `[H, P, ...]` GDP layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    Nemochonk,
+    Mistral5,
+}
+
+impl Dialect {
+    pub(crate) fn architecture(self) -> &'static str {
+        match self {
+            Self::Nemochonk => FAMILY_ID,
+            Self::Mistral5 => MISTRAL5_ARCH,
+        }
+    }
+}
 
 /// llama.cpp's `expert_gating_func` for sigmoid scores
 /// (`LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID`).
@@ -76,16 +98,69 @@ const DEFAULT_RELU_CLAMP: f64 = 16.0;
 /// Gated DeltaProduct q/k L2 normalization epsilon (`1e-6`).
 const GDP_KEY_NORM_EPSILON: f64 = 1e-6;
 
-pub fn recognize(directory: &Directory) -> Result<(), FamilyError> {
+pub fn recognize(directory: &Directory) -> Result<&'static str, FamilyError> {
     match directory
         .value("general.architecture")
         .and_then(Value::string)
     {
-        Some(FAMILY_ID) => Ok(()),
+        Some(FAMILY_ID) => Ok(FAMILY_ID),
+        Some(MISTRAL5_ARCH) => Ok(MISTRAL5_ARCH),
         architecture => Err(FamilyError::invalid(format!(
-            "GGUF architecture {architecture:?} is not {FAMILY_ID:?}"
+            "GGUF architecture {architecture:?} is not one of {ARCHITECTURES:?}"
         ))),
     }
+}
+
+pub(crate) fn recognize_dialect(directory: &Directory) -> Result<Dialect, FamilyError> {
+    match recognize(directory)? {
+        FAMILY_ID => Ok(Dialect::Nemochonk),
+        MISTRAL5_ARCH => Ok(Dialect::Mistral5),
+        other => unreachable!("recognize only returns known architectures, got {other:?}"),
+    }
+}
+
+/// Permutation from head-major `[H, P]` to Householder-major `[P, H]`.
+fn gdp_beta_permute_order(heads: u64, steps: u64) -> Result<Vec<u64>, FamilyError> {
+    let total = usize::try_from(product(&[steps, heads])?)
+        .map_err(|_| FamilyError::invalid("nemochonk GDP beta permutation overflows usize"))?;
+    let mut order = Vec::with_capacity(total);
+    for p in 0..steps {
+        for h in 0..heads {
+            order.push(h * steps + p);
+        }
+    }
+    Ok(order)
+}
+
+/// Permutation over concatenated `[Q, K, V]` channels from head-major
+/// `K: [H_k, P, D_k], V: [H_v, P, D_v]` to Householder-major
+/// `K: [P, H_k, D_k], V: [P, H_v, D_v]` (leaving `Q` untouched).
+fn gdp_qkv_permute_order(g: &GdpGeometry) -> Result<Vec<u64>, FamilyError> {
+    let q_rows = product(&[g.key_heads, g.key_width])?;
+    let k_rows = product(&[g.householder_steps, g.key_heads, g.key_width])?;
+    let v_rows = product(&[g.householder_steps, g.value_heads, g.value_width])?;
+    let channels = q_rows
+        .checked_add(k_rows)
+        .and_then(|n| n.checked_add(v_rows))
+        .ok_or_else(|| FamilyError::invalid("nemochonk GDP channel permutation overflows"))?;
+    let total = usize::try_from(channels)
+        .map_err(|_| FamilyError::invalid("nemochonk GDP channel permutation overflows usize"))?;
+    let mut order = Vec::with_capacity(total);
+    order.extend(0..q_rows);
+    for p in 0..g.householder_steps {
+        for h in 0..g.key_heads {
+            let src_base = q_rows + (h * g.householder_steps + p) * g.key_width;
+            order.extend(src_base..src_base + g.key_width);
+        }
+    }
+    let v_base = q_rows + k_rows;
+    for p in 0..g.householder_steps {
+        for h in 0..g.value_heads {
+            let src_base = v_base + (h * g.householder_steps + p) * g.value_width;
+            order.extend(src_base..src_base + g.value_width);
+        }
+    }
+    Ok(order)
 }
 
 pub(crate) fn product(dimensions: &[u64]) -> Result<u64, FamilyError> {
@@ -126,6 +201,16 @@ impl<'a, 'b> Layer<'a, 'b> {
     pub(crate) fn weight(&mut self, suffix: &str, shape: &[u64]) -> Result<WeightDescriptor, FamilyError> {
         let name = self.name(suffix);
         Ok(self.tensors.bind(&name, shape)?)
+    }
+
+    pub(crate) fn transformed(
+        &mut self,
+        suffix: &str,
+        stored: &[u64],
+        transforms: Vec<ImportTransform>,
+    ) -> Result<WeightDescriptor, FamilyError> {
+        let name = self.name(suffix);
+        Ok(self.tensors.bind_transformed(&name, stored, transforms)?)
     }
 
     pub(crate) fn conv1d(
@@ -186,8 +271,9 @@ pub(crate) struct GdpGeometry {
     pub(crate) decay_min: Option<f64>,
 }
 
-/// Architecture geometry parsed from `nemochonk.*` metadata.
+/// Architecture geometry parsed from `nemochonk.*` or `mistral5.*` metadata.
 pub(crate) struct Geometry {
+    pub(crate) dialect: Dialect,
     pub(crate) hidden: u64,
     pub(crate) heads: u64,
     pub(crate) head_dim: u64,
@@ -197,6 +283,7 @@ pub(crate) struct Geometry {
     pub(crate) indexer_width: u64,
     pub(crate) indexer_top_k: u64,
     pub(crate) streams: u64,
+    pub(crate) max_forget: Option<f64>,
     pub(crate) relu_cap: GluCap,
     pub(crate) gdp: GdpGeometry,
     pub(crate) moe: Option<MoeGeometry>,
@@ -205,22 +292,28 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
-    pub(crate) fn read(m: &Metadata, blocks: u64) -> Result<Self, FamilyError> {
+    pub(crate) fn read(m: &Metadata, dialect: Dialect, blocks: u64) -> Result<Self, FamilyError> {
         // NemoChonk is NoPE; TextModel::set_gguf_parameters still writes
         // rope.freq_base from params.json's rope_theta.
         m.ignore("rope.freq_base");
         m.invariant_count("rope.dimension_count", 0, "0 (no rotary positions)")?;
 
         let hidden = m.integer("embedding_length")?;
-        let heads_arr = m.per_layer("attention.head_count", blocks)?;
-        let heads = heads_arr[0];
-        if heads_arr.iter().any(|&h| h != heads) {
-            let key = m.key("attention.head_count");
-            return Err(FamilyError::metadata(
-                &key,
-                format!("{key} must be uniform across layers"),
-            ));
-        }
+        let heads = match m.value("attention.head_count") {
+            Some(Value::Array(_)) => {
+                let heads_arr = m.layer_counts("attention.head_count", blocks)?;
+                let first = heads_arr[0];
+                if first == 0 || heads_arr.iter().any(|&h| h != first) {
+                    let key = m.key("attention.head_count");
+                    return Err(FamilyError::metadata(
+                        &key,
+                        format!("{key} must be a positive uniform integer across layers"),
+                    ));
+                }
+                first
+            }
+            _ => m.integer("attention.head_count")?,
+        };
         let kv_counts = m.uniform_or_layer_counts("attention.head_count_kv", blocks)?;
         let kv_key = m.key("attention.head_count_kv");
         let mixers = kv_counts
@@ -235,6 +328,20 @@ impl Geometry {
                 )),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(indexer_types) = m.optional_flags("attention.indexer.types", blocks)? {
+            for (block, (&has_indexer, &mixer)) in indexer_types.iter().zip(&mixers).enumerate() {
+                let expected = mixer == Mixer::SparseMqa;
+                if has_indexer != expected {
+                    let key = m.key("attention.indexer.types");
+                    return Err(FamilyError::metadata(
+                        &key,
+                        format!(
+                            "{key}: block {block} states {has_indexer} but attention.head_count_kv expects {expected}"
+                        ),
+                    ));
+                }
+            }
+        }
 
         let head_dim = match m.optional_integer("attention.key_length")? {
             Some(width) => width,
@@ -259,7 +366,21 @@ impl Geometry {
         let indexer_heads = m.integer("attention.indexer.head_count")?;
         let indexer_width = m.integer("attention.indexer.key_length")?;
         let indexer_top_k = m.integer("attention.indexer.top_k")?;
-        let streams = m.integer("hyper_connection.count")?;
+        let streams = match m.optional_integer("hyper_connection.count")? {
+            Some(count) => count,
+            None => m.integer("wide_residual.stream_count")?,
+        };
+        let max_forget = match m.optional_number("wide_residual.max_forget")? {
+            None => None,
+            Some(v) if (0.0..=1.0).contains(&v) => Some(v),
+            Some(_) => {
+                let key = m.key("wide_residual.max_forget");
+                return Err(FamilyError::metadata(
+                    &key,
+                    format!("{key} must lie in [0, 1]"),
+                ));
+            }
+        };
 
         let conv_kernel = m.integer("ssm.conv_kernel")?;
         let key_heads = m.integer("ssm.group_count")?;
@@ -274,14 +395,22 @@ impl Geometry {
             ));
         }
         let value_width = ssm_inner / value_heads;
-        let householder_steps = m
-            .optional_integer("ssm.householder_count")?
-            .unwrap_or(DEFAULT_HOUSEHOLDER_STEPS);
-        let decay_min = match m.optional_number("ssm.decay_min")? {
+        let householder_steps = match m.optional_integer("ssm.householder_count")? {
+            Some(v) => v,
+            None => m
+                .optional_integer("gdp.householder_count")?
+                .unwrap_or(DEFAULT_HOUSEHOLDER_STEPS),
+        };
+        let decay_key = if m.value("ssm.decay_min").is_some() {
+            "ssm.decay_min"
+        } else {
+            "gdp.decay_lower_bound"
+        };
+        let decay_min = match m.optional_number(decay_key)? {
             None | Some(0.0) => None,
             Some(v) if v < 0.0 => Some(v),
             Some(_) => {
-                let key = m.key("ssm.decay_min");
+                let key = m.key(decay_key);
                 return Err(FamilyError::metadata(
                     &key,
                     format!("{key} must be non-positive"),
@@ -289,11 +418,16 @@ impl Geometry {
             }
         };
 
+        let relu_key = if m.value("relu_clamp").is_some() {
+            "relu_clamp"
+        } else {
+            "activation.relu_sqr_clamp"
+        };
         let relu_clamp_value = m
-            .optional_positive_number("relu_clamp")?
+            .optional_positive_number(relu_key)?
             .unwrap_or(DEFAULT_RELU_CLAMP);
         let relu_cap = GluCap::new(relu_clamp_value).map_err(|error| {
-            FamilyError::metadata(m.key("relu_clamp"), error.to_string())
+            FamilyError::metadata(m.key(relu_key), error.to_string())
         })?;
 
         let dense_lengths = m.uniform_or_layer_counts("feed_forward_length", blocks)?;
@@ -333,16 +467,27 @@ impl Geometry {
             };
             let normalize = m.flag("expert_weights_norm")?;
             let scale = m.positive_number("expert_weights_scale")?;
-            let bias_space = match m.string("router_bias_space")? {
-                "score" => RouterBiasSpace::Score,
-                "logit" => RouterBiasSpace::Logit,
-                other => {
+            let bias_space = match m.optional_string("router_bias_space")? {
+                Some("score") => RouterBiasSpace::Score,
+                Some("logit") => RouterBiasSpace::Logit,
+                Some(other) => {
                     let key = m.key("router_bias_space");
                     return Err(FamilyError::metadata(
                         &key,
                         format!("{key}: unsupported router bias space {other:?} (expected \"score\" or \"logit\")"),
                     ));
                 }
+                None => match m.optional_flag("expert_bias_in_logits")? {
+                    Some(false) => RouterBiasSpace::Score,
+                    Some(true) => RouterBiasSpace::Logit,
+                    None => {
+                        let key = m.key(match dialect {
+                            Dialect::Nemochonk => "router_bias_space",
+                            Dialect::Mistral5 => "expert_bias_in_logits",
+                        });
+                        return Err(FamilyError::metadata(&key, format!("missing {key}")));
+                    }
+                },
             };
             Some(MoeGeometry {
                 experts,
@@ -363,6 +508,7 @@ impl Geometry {
         };
 
         Ok(Self {
+            dialect,
             hidden,
             heads,
             head_dim,
@@ -372,6 +518,7 @@ impl Geometry {
             indexer_width,
             indexer_top_k,
             streams,
+            max_forget,
             relu_cap,
             gdp: GdpGeometry {
                 conv_kernel,
@@ -404,13 +551,41 @@ impl Geometry {
         op: Operator,
     ) -> Result<Sublayer, FamilyError> {
         let s = self.streams;
+        let hc_read = format!("hc_{site}_read.weight");
+        let static_site = if layer.contains(&hc_read) {
+            StaticSite {
+                read: layer.weight(&hc_read, &[s])?,
+                write: layer.weight(&format!("hc_{site}_write.weight"), &[s])?,
+                mix: layer.weight(&format!("hc_{site}_mix.weight"), &[s, s])?,
+            }
+        } else {
+            let max_forget = self.max_forget.ok_or_else(|| {
+                FamilyError::metadata(
+                    format!("{}.wide_residual.max_forget", self.dialect.architecture()),
+                    "wide_res_retention requires wide_residual.max_forget metadata",
+                )
+            })?;
+            StaticSite {
+                read: layer.transformed(
+                    &format!("{site}_wide_res_read.weight"),
+                    &[s],
+                    vec![ImportTransform::SigmoidScale { scale: 1.0 }],
+                )?,
+                write: layer.transformed(
+                    &format!("{site}_wide_res_write.weight"),
+                    &[s],
+                    vec![ImportTransform::SigmoidScale { scale: 2.0 }],
+                )?,
+                mix: layer.transformed(
+                    &format!("{site}_wide_res_retention.weight"),
+                    &[s],
+                    vec![ImportTransform::DiagonalRetention { max_forget }],
+                )?,
+            }
+        };
         Ok(Sublayer {
             input: InputNorm::HyperConnectionMix(HyperConnectionInput {
-                site: HyperConnectionWeights::Static(StaticSite {
-                    read: layer.weight(&format!("hc_{site}_read.weight"), &[s])?,
-                    write: layer.weight(&format!("hc_{site}_write.weight"), &[s])?,
-                    mix: layer.weight(&format!("hc_{site}_mix.weight"), &[s, s])?,
-                }),
+                site: HyperConnectionWeights::Static(static_site),
                 norm: Some(self.rms(layer.weight(&format!("{norm}.weight"), &[self.hidden])?)),
             }),
             op,
@@ -457,7 +632,7 @@ impl Geometry {
             .ok_or_else(|| FamilyError::invalid("nemochonk gated delta channels overflow"))?;
         let beta_rows = product(&[g.householder_steps, g.value_heads])?;
 
-        let query_key_value = layer.parts(
+        let mut query_key_value = layer.parts(
             ("attn_q.weight", &[q_rows, hidden]),
             &[
                 ("attn_k.weight", &[k_rows, hidden]),
@@ -465,8 +640,22 @@ impl Geometry {
             ],
             false,
         )?;
-        let convolution = layer.conv1d("ssm_conv1d.weight", channels, g.conv_kernel)?;
-        let beta = layer.weight("ssm_beta.weight", &[beta_rows, hidden])?;
+        let mut convolution = layer.conv1d("ssm_conv1d.weight", channels, g.conv_kernel)?;
+        let mut beta = layer.weight("ssm_beta.weight", &[beta_rows, hidden])?;
+        if self.dialect == Dialect::Mistral5 && g.householder_steps > 1 {
+            let qkv_order = gdp_qkv_permute_order(g)?;
+            query_key_value
+                .transforms
+                .push(ImportTransform::PermuteRows {
+                    order: qkv_order.clone(),
+                });
+            convolution
+                .transforms
+                .push(ImportTransform::PermuteRows { order: qkv_order });
+            beta.transforms.push(ImportTransform::PermuteRows {
+                order: gdp_beta_permute_order(g.value_heads, g.householder_steps)?,
+            });
+        }
         let alpha = layer.weight("ssm_alpha.weight", &[g.value_heads, hidden])?;
         let time_bias = layer.weight("ssm_dt.bias", &[g.value_heads])?;
         let decay_name = if layer.contains("ssm_a.weight") {
@@ -477,7 +666,12 @@ impl Geometry {
         let decay = layer.weight(decay_name, &[g.value_heads])?;
         let gate = layer.weight("attn_gate.weight", &[inner, hidden])?;
         let norm = self.rms(layer.weight("ssm_norm.weight", &[inner])?);
-        let output = layer.weight("attn_output.weight", &[hidden, inner])?;
+        let output_name = if layer.contains("attn_output.weight") {
+            "attn_output.weight"
+        } else {
+            "ssm_out.weight"
+        };
+        let output = layer.weight(output_name, &[hidden, inner])?;
 
         Ok(GatedDelta {
             convolution_width: g.conv_kernel,
@@ -630,6 +824,18 @@ impl Geometry {
             };
             let norm = self.rms(layer.weight("ffn_pre_exp_norm.weight", &[hidden])?);
             Some(ShortcutInput { stream_read, norm })
+        } else if layer.contains("ffn_shortcut_norm.weight") {
+            let stream_read = if has_streams {
+                Some(layer.transformed(
+                    "ffn_shortcut_wide_res_read.weight",
+                    &[self.streams],
+                    vec![ImportTransform::SigmoidScale { scale: 1.0 }],
+                )?)
+            } else {
+                None
+            };
+            let norm = self.rms(layer.weight("ffn_shortcut_norm.weight", &[hidden])?);
+            Some(ShortcutInput { stream_read, norm })
         } else {
             None
         };
@@ -681,9 +887,23 @@ impl Geometry {
             input_basis: None,
             latent: Some(LatentExperts {
                 width: latent_width,
-                down: layer.weight("ffn_latent_down.weight", &[latent_width, hidden])?,
+                down: layer.weight(
+                    if layer.contains("ffn_latent_down.weight") {
+                        "ffn_latent_down.weight"
+                    } else {
+                        "ffn_routed_down.weight"
+                    },
+                    &[latent_width, hidden],
+                )?,
                 norm: Some(self.rms(layer.weight("ffn_routed_norm.weight", &[latent_width])?)),
-                up: layer.weight("ffn_latent_up.weight", &[hidden, latent_width])?,
+                up: layer.weight(
+                    if layer.contains("ffn_latent_up.weight") {
+                        "ffn_latent_up.weight"
+                    } else {
+                        "ffn_routed_up.weight"
+                    },
+                    &[hidden, latent_width],
+                )?,
             }),
             shared,
             routed_input,
@@ -697,8 +917,8 @@ pub fn inspect_components(
     projector: Option<&Directory>,
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, FamilyError> {
-    recognize(directory)?;
-    let m = Metadata::new(directory, FAMILY_ID);
+    let dialect = recognize_dialect(directory)?;
+    let m = Metadata::new(directory, dialect.architecture());
     let blocks = m.bounded_block_count("block_count")?;
     let predicted = m.default_count("nextn_predict_layers", 0)?;
     if predicted > 1 {
@@ -721,14 +941,22 @@ pub fn inspect_components(
         ));
     }
 
-    let geometry = Geometry::read(&m, blocks)?;
+    let geometry = Geometry::read(&m, dialect, blocks)?;
     let hidden = geometry.hidden;
     let mut tensors = Tensors::new(&m)?;
     let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output = tensors.bind("output.weight", &[vocabulary, hidden])?;
     let output_norm = geometry.rms(tensors.bind("output_norm.weight", &[hidden])?);
-    let hc_head_read = tensors.bind("hc_head_read.weight", &[geometry.streams])?;
+    let hc_head_read = if tensors.contains("hc_head_read.weight") {
+        tensors.bind("hc_head_read.weight", &[geometry.streams])?
+    } else {
+        tensors.bind_transformed(
+            "wide_res_readout.weight",
+            &[geometry.streams],
+            vec![ImportTransform::SigmoidScale { scale: 1.0 }],
+        )?
+    };
 
     let trunk_blocks = (0..trunk)
         .map(|block| {

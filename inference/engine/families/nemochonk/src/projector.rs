@@ -298,7 +298,7 @@ pub fn describe_projector(
         .optional_integer("clip.vision.preproc_image_size")?
         .unwrap_or(image_size);
     let resampling = match meta.optional_string("clip.vision.image_resize_algo")? {
-        Some("bicubic_f32") => VisionResampling::BicubicF32,
+        Some("bicubic_f32" | "bicubic_opencv") => VisionResampling::BicubicF32,
         Some("bicubic") | None => VisionResampling::Bicubic,
         Some(other) => {
             return Err(FamilyError::metadata(

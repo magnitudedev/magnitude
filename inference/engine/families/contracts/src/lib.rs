@@ -394,6 +394,41 @@ impl WeightDescriptor {
                         )));
                     }
                 }
+                ImportTransform::SigmoidScale { scale } => {
+                    if shape.len() != 1 {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid scale of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    }
+                    if !scale.is_finite() || *scale <= 0.0 {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid scale of {:?} must be finite and positive, not {scale}",
+                            self.name
+                        )));
+                    }
+                }
+                ImportTransform::DiagonalRetention { max_forget } => {
+                    let [streams] = shape[..] else {
+                        return Err(DefinitionError::new(format!(
+                            "diagonal retention of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    };
+                    if streams == 0 {
+                        return Err(DefinitionError::new(format!(
+                            "diagonal retention of {:?} requires at least one stream",
+                            self.name
+                        )));
+                    }
+                    if !max_forget.is_finite() || !(0.0..=1.0).contains(max_forget) {
+                        return Err(DefinitionError::new(format!(
+                            "diagonal retention max_forget of {:?} must be in [0, 1], not {max_forget}",
+                            self.name
+                        )));
+                    }
+                    shape = vec![streams, streams];
+                }
             }
         }
         Ok(shape)
@@ -499,6 +534,14 @@ pub enum ImportTransform {
     /// F32, so the spherical branch gate is folded into the post-norm weight
     /// once at import time.
     MultiplyBySigmoid { tensor: String },
+    /// Map each element `x` of a 1D dense vector to `scale * sigmoid(x)` in
+    /// F64, rounded to F32, turning stored wide-residual read/write logits
+    /// into pre-activated static weights once at import time.
+    SigmoidScale { scale: f64 },
+    /// Map a 1D dense vector `[s]` of wide-residual retention logits to the
+    /// `[s, s]` diagonal F32 matrix `diag(1 - max_forget * sigmoid(-x))` in
+    /// F64, rounded to F32, once at import time.
+    DiagonalRetention { max_forget: f64 },
 }
 
 impl ImportTransform {
@@ -532,11 +575,15 @@ impl ImportTransform {
     /// `[matrices, rows, columns]` stack, the same tile for every matrix)
     /// dividing it exactly.
     pub fn grid_tile(shape: &[u64], grid: &[u64]) -> Option<[u64; 2]> {
-        let (Some(([rows, columns], stack)), Some(([grid_rows, grid_columns], grid_stack))) =
-            (Self::matrices(shape), Self::matrices(grid))
-        else {
-            return None;
-        };
+        let ([rows, columns], stack) = Self::matrices(shape)?;
+        let ([grid_rows, grid_columns], grid_stack) = Self::matrices(grid).or_else(|| {
+            // A `[1, grid_columns]` scale grid loses its leading unit axis
+            // when GGML's trailing unit dimensions are canonicalized.
+            let [grid_columns] = *grid else {
+                return None;
+            };
+            (stack.is_none() && grid_columns > 1).then_some(([1, grid_columns], None))
+        })?;
         if stack != grid_stack
             || grid_rows == 0
             || grid_columns == 0
@@ -772,6 +819,11 @@ impl std::hash::Hash for ImportTransform {
             }
             Self::Shortlist | Self::DraftQ4_0 | Self::DraftQ8_0 | Self::SphericalResidualSkip => {}
             Self::MultiplyBySigmoid { tensor } => tensor.hash(state),
+            Self::SigmoidScale { scale } => scale.to_bits().hash(state),
+            Self::DiagonalRetention { max_forget } => {
+                let normalized = if *max_forget == 0.0 { 0.0 } else { *max_forget };
+                normalized.to_bits().hash(state);
+            }
         }
     }
 }
@@ -2817,6 +2869,7 @@ mod tests {
         assert_eq!(ImportTransform::grid_tile(&[64, 256], &[2, 8]), Some([32, 32]));
         assert_eq!(ImportTransform::grid_tile(&[64, 256], &[64, 8]), Some([1, 32]));
         assert_eq!(ImportTransform::grid_tile(&[64, 256], &[1, 2]), Some([64, 128]));
+        assert_eq!(ImportTransform::grid_tile(&[64, 256], &[2]), Some([64, 128]));
         for (shape, grid) in [
             ([300, 4096], [10, 128]),
             ([192, 256], [2, 8]),

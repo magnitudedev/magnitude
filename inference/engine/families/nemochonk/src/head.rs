@@ -2,7 +2,7 @@
 //! (`HeadComponent::Target`) and packaged as a separate draft GGUF
 //! (`HeadComponent::Draft`).
 
-use crate::{product, recognize, FeedForwardKind, Geometry, Layer, Mixer, FAMILY_ID};
+use crate::{product, recognize_dialect, FeedForwardKind, Geometry, Layer, Mixer, FAMILY_ID};
 use magnitude_artifacts::gguf::Directory;
 use magnitude_family_common::{Metadata, Tensors};
 use magnitude_family_contracts::{
@@ -80,14 +80,14 @@ pub(crate) fn build_head(
 /// repeated) and a compact standalone layout (`block_count = 1`, tensors under
 /// `blk.0.*`, with or without repeated token tables).
 pub fn inspect_head(draft: &Directory, target: &ModelDefinition) -> Result<Head, FamilyError> {
-    recognize(draft)?;
+    let dialect = recognize_dialect(draft)?;
     if target.family.0 != FAMILY_ID || target.head.is_some() || target.draft.is_some() {
         return Err(FamilyError::mismatch(
             "nemochonk prediction head requires a nemochonk target without a drafter",
         ));
     }
 
-    let m = Metadata::new(draft, FAMILY_ID);
+    let m = Metadata::new(draft, dialect.architecture());
     let decoder = &target.decoder;
     if let Some(vocab_size) = m.optional_integer("vocab_size")? {
         if vocab_size != decoder.vocabulary {
@@ -126,7 +126,7 @@ pub fn inspect_head(draft: &Directory, target: &ModelDefinition) -> Result<Head,
         ));
     }
 
-    let geometry = Geometry::read(&m, block_count)?;
+    let geometry = Geometry::read(&m, dialect, block_count)?;
     if geometry.hidden != decoder.hidden {
         return Err(FamilyError::mismatch(format!(
             "prediction head hidden width {} differs from target {}",

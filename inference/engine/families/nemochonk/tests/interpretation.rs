@@ -881,4 +881,325 @@ fn pixtral_projector_with_and_without_img_end_and_input_adapter() {
     assert_eq!(vision_b.output_rows([1, 4, 6]).unwrap(), 8); // 6 cells + 1 break + 1 end
     assert_eq!(NemochonkFamily.media_placeholder(&def_b), Some(IMAGE_PLACEHOLDER));
     assert_eq!(IMAGE_END_TOKEN, "[IMG_END]");
+
+    // Case 3: ggml-org mmproj declares `bicubic_opencv` resize algorithm.
+    let mut proj_opencv = build_pixtral_projector(NANO.dim, 2, false);
+    for kv in &mut proj_opencv.metadata {
+        if kv.name == "clip.vision.image_resize_algo" {
+            kv.value = Value::Scalar(Scalar::String("bicubic_opencv".into()));
+        }
+    }
+    let def_c = inspect_components(
+        &target_dir,
+        Some(&proj_opencv),
+        test_identity(7, true),
+    )
+    .unwrap();
+    assert_eq!(
+        def_c.vision.as_ref().unwrap().preprocessing.resampling,
+        VisionResampling::BicubicF32
+    );
+}
+
+fn meta_bool_arr(k: &str, values: &[bool]) -> Metadata {
+    Metadata {
+        name: k.into(),
+        value: Value::Array(Array::of(values.iter().map(|&v| Scalar::Bool(v))).unwrap()),
+    }
+}
+
+fn build_mistral5_directory(spec: ModelSpec, blocks: &[&str]) -> Directory {
+    let n_blocks = blocks.len() as u64;
+    let vocab = 262_144u64;
+    let dim = spec.dim;
+    let inner = spec.gdp_heads * spec.gdp_dv;
+    let q_rows = spec.gdp_heads * spec.gdp_dk;
+    let k_rows = 3 * q_rows;
+    let v_rows = 3 * inner;
+    let conv_ch = q_rows + k_rows + v_rows;
+    let beta_rows = 3 * spec.gdp_heads;
+    let attn_q_rows = spec.heads * spec.head_dim;
+
+    let mut metadata = vec![
+        meta_str("general.architecture", "mistral5"),
+        meta_u32("mistral5.block_count", n_blocks),
+        meta_u32("mistral5.context_length", 1_048_576),
+        meta_u32("mistral5.embedding_length", dim),
+        meta_u32("mistral5.vocab_size", vocab),
+        meta_u32("mistral5.attention.head_count", spec.heads),
+        meta_u32_arr(
+            "mistral5.attention.head_count_kv",
+            &blocks
+                .iter()
+                .map(|b| if b.contains('M') { 0 } else { 1 })
+                .collect::<Vec<_>>(),
+        ),
+        meta_bool_arr(
+            "mistral5.attention.indexer.types",
+            &blocks.iter().map(|b| b.contains('*')).collect::<Vec<_>>(),
+        ),
+        meta_u32("mistral5.attention.key_length", spec.head_dim),
+        meta_u32("mistral5.attention.value_length", spec.head_dim),
+        meta_f32("mistral5.attention.layer_norm_rms_epsilon", 1e-5),
+        meta_f32("mistral5.attention.layer_norm_epsilon", 1e-6),
+        meta_u32("mistral5.attention.indexer.head_count", spec.idx_heads),
+        meta_u32("mistral5.attention.indexer.key_length", spec.idx_dim),
+        meta_u32("mistral5.attention.indexer.top_k", 2048),
+        meta_u32("mistral5.wide_residual.stream_count", 3),
+        meta_f32("mistral5.wide_residual.max_forget", 0.1),
+        meta_f32("mistral5.activation.relu_sqr_clamp", 16.0),
+        meta_u32("mistral5.gdp.householder_count", 3),
+        meta_u32("mistral5.ssm.conv_kernel", 4),
+        meta_u32("mistral5.ssm.group_count", spec.gdp_heads),
+        meta_u32("mistral5.ssm.time_step_rank", spec.gdp_heads),
+        meta_u32("mistral5.ssm.state_size", spec.gdp_dk),
+        meta_u32("mistral5.ssm.inner_size", inner),
+        meta_u32_arr(
+            "mistral5.feed_forward_length",
+            &blocks
+                .iter()
+                .map(|b| if b.contains('-') { spec.dense_ff } else { 0 })
+                .collect::<Vec<_>>(),
+        ),
+        meta_u32_arr(
+            "mistral5.expert_feed_forward_length",
+            &blocks
+                .iter()
+                .map(|b| if b.contains('E') { spec.exp_ff } else { 0 })
+                .collect::<Vec<_>>(),
+        ),
+        meta_u32("mistral5.expert_count", spec.experts),
+        meta_u32("mistral5.expert_used_count", spec.selected),
+        meta_u32("mistral5.expert_shared_count", 1),
+        meta_u32("mistral5.expert_shared_feed_forward_length", spec.exp_ff),
+        meta_u32("mistral5.expert_latent_length", spec.latent),
+        meta_u32("mistral5.expert_gating_func", 2),
+        meta_bool("mistral5.expert_weights_norm", true),
+        meta_f32("mistral5.expert_weights_scale", 3.16),
+        meta_bool("mistral5.expert_bias_in_logits", spec.bias_space == "logit"),
+    ];
+    if let Some(dmin) = spec.decay_min {
+        metadata.push(meta_f32("mistral5.gdp.decay_lower_bound", dmin));
+    }
+
+    let mut tensors = vec![
+        tensor("token_embd.weight", &[vocab, dim], Encoding::Q8_0),
+        tensor("output.weight", &[vocab, dim], Encoding::Q8_0),
+        tensor("output_norm.weight", &[dim], Encoding::F32),
+        tensor("wide_res_readout.weight", &[3], Encoding::F32),
+    ];
+
+    for (b, &kind) in blocks.iter().enumerate() {
+        let p = format!("blk.{b}.");
+        tensors.push(tensor(format!("{p}attn_wide_res_read.weight"), &[3], Encoding::F32));
+        tensors.push(tensor(format!("{p}attn_wide_res_write.weight"), &[3], Encoding::F32));
+        tensors.push(tensor(format!("{p}attn_wide_res_retention.weight"), &[3], Encoding::F32));
+        tensors.push(tensor(format!("{p}attn_norm.weight"), &[dim], Encoding::F32));
+
+        if kind.contains('M') {
+            tensors.push(tensor(format!("{p}attn_q.weight"), &[q_rows, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}attn_k.weight"), &[k_rows, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}attn_v.weight"), &[v_rows, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}ssm_conv1d.weight"), &[conv_ch, 4], Encoding::F32));
+            tensors.push(tensor(format!("{p}ssm_beta.weight"), &[beta_rows, dim], Encoding::BF16));
+            tensors.push(tensor(format!("{p}ssm_alpha.weight"), &[spec.gdp_heads, dim], Encoding::BF16));
+            tensors.push(tensor(format!("{p}ssm_dt.bias"), &[spec.gdp_heads], Encoding::F32));
+            tensors.push(tensor(format!("{p}ssm_a"), &[spec.gdp_heads], Encoding::F32));
+            tensors.push(tensor(format!("{p}attn_gate.weight"), &[inner, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}ssm_norm.weight"), &[inner], Encoding::F32));
+            tensors.push(tensor(format!("{p}ssm_out.weight"), &[dim, inner], Encoding::Q8_0));
+        } else {
+            tensors.push(tensor(format!("{p}attn_q.weight"), &[attn_q_rows, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}attn_k.weight"), &[spec.head_dim, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}attn_v.weight"), &[spec.head_dim, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}attn_output.weight"), &[dim, attn_q_rows], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}indexer.q_norm.weight"), &[dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}indexer.q_norm.bias"), &[dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}indexer.attn_q_b.weight"), &[spec.idx_heads * spec.idx_dim, dim], Encoding::BF16));
+            tensors.push(tensor(format!("{p}indexer.attn_k.weight"), &[spec.idx_dim, dim], Encoding::BF16));
+            tensors.push(tensor(format!("{p}indexer.k_norm.weight"), &[spec.idx_dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}indexer.k_norm.bias"), &[spec.idx_dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}indexer.proj.weight"), &[spec.idx_heads, dim], Encoding::BF16));
+        }
+
+        if kind.contains('-') {
+            tensors.push(tensor(format!("{p}ffn_wide_res_read.weight"), &[3], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_wide_res_write.weight"), &[3], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_wide_res_retention.weight"), &[3], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_norm.weight"), &[dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_up.weight"), &[spec.dense_ff, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}ffn_down.weight"), &[dim, spec.dense_ff], Encoding::Q8_0));
+        } else if kind.contains('E') {
+            tensors.push(tensor(format!("{p}ffn_wide_res_read.weight"), &[3], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_wide_res_write.weight"), &[3], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_wide_res_retention.weight"), &[3], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_norm.weight"), &[dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_shortcut_wide_res_read.weight"), &[3], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_shortcut_norm.weight"), &[dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_gate_inp.weight"), &[spec.experts, dim], Encoding::F32));
+            tensors.push(tensor(format!("{p}exp_probs_b.bias"), &[spec.experts], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_routed_down.weight"), &[spec.latent, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}ffn_routed_norm.weight"), &[spec.latent], Encoding::F32));
+            tensors.push(tensor(format!("{p}ffn_routed_up.weight"), &[dim, spec.latent], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}ffn_up_exps.weight"), &[spec.experts, spec.exp_ff, spec.latent], Encoding::Mxfp4));
+            tensors.push(tensor(format!("{p}ffn_down_exps.weight"), &[spec.experts, spec.latent, spec.exp_ff], Encoding::Mxfp4));
+            tensors.push(tensor(format!("{p}ffn_up_shexp.weight"), &[spec.exp_ff, dim], Encoding::Q8_0));
+            tensors.push(tensor(format!("{p}ffn_down_shexp.weight"), &[dim, spec.exp_ff], Encoding::Q8_0));
+        }
+    }
+
+    Directory {
+        version: 3,
+        byte_order: ByteOrder::Little,
+        alignment: 32,
+        data_offset: 0,
+        metadata,
+        tensors,
+    }
+}
+
+#[test]
+fn mistral5_dialect_interprets_nano_and_flash_with_logit_and_gdp_transforms() {
+    for (spec, expected_bias, expected_decay_min) in [
+        (NANO, RouterBiasSpace::Score, None),
+        (FLASH, RouterBiasSpace::Logit, Some(-20.0)),
+    ] {
+        let dir = build_mistral5_directory(spec, &["M-", "M", "*E", "ME"]);
+        assert!(NemochonkFamily.recognizes(&dir));
+        let def = NemochonkFamily
+            .inspect(&dir, None, test_identity(10, false))
+            .unwrap();
+        assert_eq!(def.family.0, FAMILY_ID);
+        assert_eq!(def.decoder.blocks.len(), 4);
+
+        // Exit readout uses SigmoidScale { scale: 1.0 } on wide_res_readout.weight.
+        let ExitNorm::HyperConnectionHead(HyperConnectionExit {
+            site: ExitSite::Static { read },
+            ..
+        }) = &def.decoder.exit.norm
+        else {
+            panic!("expected Static HyperConnectionHead exit");
+        };
+        assert_eq!(read.name, "wide_res_readout.weight");
+        assert_eq!(read.transforms, [ImportTransform::SigmoidScale { scale: 1.0 }]);
+
+        // Block 0: wide_res site transforms + GDP [H, P, ...] -> [P, H, ...] row permutations.
+        let b0 = &def.decoder.blocks[0];
+        let InputNorm::HyperConnectionMix(hc) = &b0.sublayers[0].input else {
+            panic!("expected HyperConnectionMix");
+        };
+        let HyperConnectionWeights::Static(site) = &hc.site else {
+            panic!("expected Static hyper-connection site");
+        };
+        assert_eq!(site.read.transforms, [ImportTransform::SigmoidScale { scale: 1.0 }]);
+        assert_eq!(site.write.transforms, [ImportTransform::SigmoidScale { scale: 2.0 }]);
+        assert_eq!(site.mix.shape, [3, 3]);
+        assert_eq!(
+            site.mix.transforms,
+            [ImportTransform::DiagonalRetention { max_forget: 0.1 }]
+        );
+
+        let Operator::GatedDelta(gdp) = &b0.sublayers[0].op else {
+            panic!("expected GatedDelta in block 0");
+        };
+        assert_eq!(gdp.output.name, "blk.0.ssm_out.weight");
+        assert!(matches!(
+            gdp.decay,
+            RecurrentDecay::PerHead { decay_min, .. } if decay_min == expected_decay_min
+        ));
+        // Verify beta permutation maps logical (p=0,h=1) -> stored 3 and (p=1,h=0) -> stored 1.
+        let [ImportTransform::PermuteRows { order: beta_order }] = gdp.beta.transforms.as_slice()
+        else {
+            panic!("expected PermuteRows on mistral5 ssm_beta");
+        };
+        assert_eq!(beta_order[0], 0);
+        assert_eq!(beta_order[1], 3);
+        assert_eq!(beta_order[spec.gdp_heads as usize], 1);
+
+        // Verify qkv has [AppendRows, PermuteRows] and conv1d has [PermuteRows].
+        assert!(matches!(
+            gdp.query_key_value.transforms.as_slice(),
+            [ImportTransform::AppendRows { .. }, ImportTransform::PermuteRows { .. }]
+        ));
+        let [ImportTransform::PermuteRows { order: conv_order }] =
+            gdp.convolution.transforms.as_slice()
+        else {
+            panic!("expected PermuteRows on mistral5 ssm_conv1d");
+        };
+        let q_rows = (spec.gdp_heads * spec.gdp_dk) as usize;
+        assert_eq!(conv_order[0], 0);
+        assert_eq!(conv_order[q_rows], q_rows as u64);
+        assert_eq!(
+            conv_order[q_rows + (spec.gdp_heads * spec.gdp_dk) as usize],
+            (q_rows + spec.gdp_dk as usize) as u64
+        );
+
+        // Block 2 (*E): MoE shortcut and routed down/up + router bias space.
+        let Operator::RoutedFfn(moe) = &def.decoder.blocks[2].sublayers[1].op else {
+            panic!("expected RoutedFfn in block 2");
+        };
+        assert_eq!(moe.latent.as_ref().unwrap().down.name, "blk.2.ffn_routed_down.weight");
+        assert_eq!(moe.latent.as_ref().unwrap().up.name, "blk.2.ffn_routed_up.weight");
+        let shortcut = moe.routed_input.as_ref().expect("expected MoE shortcut");
+        let shortcut_read = shortcut.stream_read.as_ref().unwrap();
+        assert_eq!(shortcut_read.name, "blk.2.ffn_shortcut_wide_res_read.weight");
+        assert_eq!(
+            shortcut_read.transforms,
+            [ImportTransform::SigmoidScale { scale: 1.0 }]
+        );
+        assert!(matches!(
+            moe.router.selection,
+            ExpertSelection::TopK { bias_space, .. } if bias_space == expected_bias
+        ));
+    }
+}
+
+/// Optional real-header check against live community GGUF headers when
+/// `NEMOCHONK_LIVE_HEADERS_DIR` is set. Skips cleanly when unset.
+#[test]
+fn live_community_gguf_headers_inspect_cleanly() {
+    let Some(dir) = std::env::var_os("NEMOCHONK_LIVE_HEADERS_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(dir);
+    let inspect = |name: &str| {
+        magnitude_artifacts::gguf::inspect_component_header(
+            &root.join(name),
+            &magnitude_artifacts::gguf::FileHeaders,
+        )
+        .unwrap()
+        .0
+    };
+
+    // 1. ggml-org (4D padded nemochonk + bicubic_opencv mmproj + separate MTP)
+    let ggml = inspect("ggml-org-nano.gguf");
+    let ggml_proj = inspect("ggml-org-mmproj.gguf");
+    let ggml_mtp = inspect("ggml-org-mtp.gguf");
+    let ggml_def = inspect_components(&ggml, Some(&ggml_proj), test_identity(20, true)).unwrap();
+    assert_eq!(ggml_def.decoder.blocks.len(), 40);
+    assert_eq!(
+        ggml_def.vision.as_ref().unwrap().preprocessing.resampling,
+        VisionResampling::BicubicF32
+    );
+    inspect_head(&ggml_mtp, &ggml_def).unwrap();
+
+    // 2. loom-fun (4D padded nemochonk)
+    let loom = inspect("loom-fun-nano.gguf");
+    let loom_def = inspect_components(&loom, None, test_identity(21, false)).unwrap();
+    assert_eq!(loom_def.decoder.blocks.len(), 40);
+
+    // 3. foobarbif (2-shard nemochonk)
+    let foobar = inspect("foobarbif-nano-00001-of-00002.gguf");
+    let foobar_def = inspect_components(&foobar, None, test_identity(22, false)).unwrap();
+    assert_eq!(foobar_def.decoder.blocks.len(), 40);
+
+    // 4. mrfakename Nano (2-shard mistral5 + 4D padded)
+    let mr_nano = inspect("mrfakename-nano-00001-of-00002.gguf");
+    let mr_nano_def = inspect_components(&mr_nano, None, test_identity(23, false)).unwrap();
+    assert_eq!(mr_nano_def.decoder.blocks.len(), 40);
+
+    // 5. mrfakename Flash (7-shard mistral5 + 4D padded)
+    let mr_flash = inspect("mrfakename-flash-00001-of-00007.gguf");
+    let mr_flash_def = inspect_components(&mr_flash, None, test_identity(24, false)).unwrap();
+    assert_eq!(mr_flash_def.decoder.blocks.len(), 52);
 }

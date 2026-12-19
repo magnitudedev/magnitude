@@ -17,6 +17,7 @@ const DRAFTER_ARCHITECTURES: &[&str] = &[
     magnitude_family_gemma4::ASSISTANT_ARCHITECTURE,
     magnitude_family_qwen4exp::FAMILY_ID,
     magnitude_family_registry::NEMOCHONK_ARCHITECTURE,
+    magnitude_family_registry::MISTRAL5_ARCHITECTURE,
 ];
 
 /// The `general.architecture` values the engine recognizes, as targets and
@@ -153,7 +154,9 @@ mod tests {
         }
         assert!(architectures.targets.contains(&"llama"));
         assert!(architectures.targets.contains(&"nemochonk"));
+        assert!(architectures.targets.contains(&"mistral5"));
         assert!(architectures.drafters.contains(&"nemochonk"));
+        assert!(architectures.drafters.contains(&"mistral5"));
         assert!(architectures.drafters.contains(&"dflash"));
         assert!(!architectures.targets.contains(&"dflash"));
     }
