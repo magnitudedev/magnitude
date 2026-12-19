@@ -8898,9 +8898,18 @@ fn landing_done(entry: usize) -> usize {
 /// list of step low word `low`, as its read lands: the entry's words, then
 /// the head (the step's low word, the count) by one 64-bit release store.
 fn append_landing(landing: &seismic::Tensor, low: i32, index: usize, from: i32, to: i32) {
+    append_landing_with_leads(landing, low, index, from, to, [0, 0, 0]);
+}
+
+/// A host appending entry `index` `(from, to, leads)` to a running launch's
+/// landing list of step low word `low`, matching `LandingList::append_with_leads`.
+fn append_landing_with_leads(landing: &seismic::Tensor, low: i32, index: usize, from: i32, to: i32, leads: [u32; 3]) {
     let entry = constants::LANDING_ENTRY(index as u64);
     landing.store_release(4 * (entry + constants::LANDING_FROM), from as u32).unwrap();
     landing.store_release(4 * (entry + constants::LANDING_TO), to as u32).unwrap();
+    landing.store_release(4 * (entry + constants::LANDING_LEAD_GATE), leads[0]).unwrap();
+    landing.store_release(4 * (entry + constants::LANDING_LEAD_UP), leads[1]).unwrap();
+    landing.store_release(4 * (entry + constants::LANDING_LEAD_DOWN), leads[2]).unwrap();
     landing
         .store_release_u64(4 * constants::LANDING_HEAD, u64::from(low as u32) | (index as u64 + 1) << 32)
         .unwrap();
@@ -10048,11 +10057,13 @@ fn streaming_a_landing_stops_once_its_slot_is_answered_or_failed() {
     }
 }
 
-/// The landing launches' scratch counters are atomic device memory across every
-/// streaming backend, declared `device atomic_int *` in Metal entries and
-/// driven by wait-free atomic primitives (`streaming_atomic_max` /
-/// `streaming_atomic_exchange`) with device fences and bounded waiter direct
-/// peeks rather than weak-CAS or idempotent `add 0` spin loops.
+/// The landing launches' scratch counters and cached entries are device-coherent
+/// atomic device memory across every streaming backend, declared
+/// `coherent(device) device atomic_int *` in Metal entries and driven by
+/// coherent L2/SLC RMW primitives (`atomic_fetch_add_explicit` /
+/// `atomic_fetch_max_explicit` / `atomic_exchange_explicit`) with device fences
+/// and bounded waiter direct peeks rather than non-coherent relaxed
+/// `atomic_load_explicit` / `atomic_store_explicit` or weak-CAS spin loops.
 #[test]
 fn streaming_landing_counters_use_atomic_device_protocol() {
     for (entry, source) in [
@@ -10060,29 +10071,62 @@ fn streaming_landing_counters_use_atomic_device_protocol() {
         ("metal/routed_round.metal", include_str!("../kernels/metal/routed_round.metal")),
     ] {
         assert!(
-            source.contains("device atomic_int *counters [[buffer(SEISMIC_BUFFER_SCRATCH_COUNTERS)]]"),
-            "{entry} must declare its sync counters as `device atomic_int *`"
+            source.contains("coherent(device) device atomic_int *counters [[buffer(SEISMIC_BUFFER_SCRATCH_COUNTERS)]]"),
+            "{entry} must declare its sync counters as `coherent(device) device atomic_int *`"
+        );
+        assert!(
+            source.contains("coherent(device) device atomic_int *entries [[buffer(SEISMIC_BUFFER_SCRATCH_ENTRIES)]]"),
+            "{entry} must declare its cached entries as `coherent(device) device atomic_int *`"
         );
         assert!(
             !source.contains("device int *counters"),
             "{entry} must not declare atomic counters as plain `device int *`"
         );
+        assert!(
+            !source.contains("device int *entries"),
+            "{entry} must not declare atomic entries as plain `device int *`"
+        );
     }
-    let metal_control = include_str!("../kernels/metal/lib/streaming/control.h");
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let metal_control = strip_line_comments(include_str!("../kernels/metal/lib/streaming/control.h"));
     for required in [
-        "#define STREAMING_ATOMIC_WORDS device atomic_int *",
+        "#define STREAMING_ATOMIC_WORDS coherent(device) device atomic_int *",
         "streaming_device_fence",
-        "atomic_load_explicit",
-        "atomic_store_explicit",
+        "atomic_fetch_add_explicit",
         "atomic_fetch_max_explicit",
         "atomic_exchange_explicit",
     ] {
         assert!(metal_control.contains(required), "metal/lib/streaming/control.h missing {required}");
     }
+    for forbidden in [
+        "atomic_load_explicit",
+        "atomic_store_explicit",
+        "atomic_compare_exchange_weak_explicit",
+    ] {
+        assert!(
+            !metal_control.contains(forbidden),
+            "metal/lib/streaming/control.h must not use non-coherent or weak-CAS primitive `{forbidden}`"
+        );
+    }
+    let progressive = strip_line_comments(include_str!("../kernels/metal/lib/readout/progressive.h"));
     assert!(
-        !metal_control.contains("atomic_compare_exchange_weak_explicit"),
-        "metal/lib/streaming/control.h must not spin on weak CAS"
+        progressive.contains("coherent(device) device atomic_uint *bounds"),
+        "metal/lib/readout/progressive.h must qualify `bounds` with `coherent(device)`"
     );
+    for forbidden in [
+        "atomic_load_explicit(&bounds[",
+        "atomic_store_explicit(&bounds[",
+    ] {
+        assert!(
+            !progressive.contains(forbidden),
+            "metal/lib/readout/progressive.h must use coherent RMWs on `bounds`, not `{forbidden}`"
+        );
+    }
     let land = include_str!("../kernels/streaming/land.hpp");
     for required in [
         "STREAMING_ATOMIC_WORDS",
@@ -10587,6 +10631,448 @@ fn streaming_land_delayed_publication_and_scratch_reuse_canaries() {
     run_round(&mut slot, STREAMING_SEQUENCE as u64 + 20, &[(0, 1, 1), (1, 4, 2)], false, 3, 0xA5);
     // Round 1: reuse exact same scratch & slot with different (from, to) + SLOT_FAILED; slot 5 canary 0x5A.
     run_round(&mut slot, STREAMING_SEQUENCE as u64 + 21, &[(2, 2, 3)], true, 5, 0x5A);
+}
+
+/// Regression test for Issue #606: staggered incremental entry arrival across
+/// 32 iterations on a single reused `NativeGraphFamilySlot` (so the exact same
+/// device `counters` and `entries` scratch buffers retain non-zero sentinel
+/// values from the prior launch in every core's L1 cache) for both
+/// `routed_round` and `routed_land` at full `LAND_GROUPS` (64) threadgroups.
+///
+/// Each launch appends 8 entries with distinct `(from, to, leads)` tuples
+/// incrementally while all 64 threadgroups actively convert earlier entries
+/// and race to observe newly cached `entries` after `LAND_HEARD` advances.
+/// Non-coherent relaxed `atomic_load_explicit` / `atomic_store_explicit` on
+/// Apple Silicon lets non-poller cores read stale `entries` (`from`, `to`, or
+/// byte `leads`) from a prior launch or miss the poller's L1 writes, poisoning
+/// destination bank/scratch slots. Verifies bit-exact conversion against CPU
+/// reference imports, exact `DONE` stamps, `SLOT_VIOLATED == 0`, and untouched
+/// canary slots on every iteration.
+#[test]
+fn streaming_staggered_arrival_round_and_land_entries_coherent() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    const POOL: usize = 12;
+    const ENTRIES: usize = 8;
+    const CAPACITY: usize = 12;
+    const DEST_SLOTS: usize = 10;
+    const ITERATIONS: usize = 32;
+
+    let charges = seismic::Charges::tally(&device);
+    let form = ServedForm::qwen35b(&device);
+    let in_kernels = device.backend().parks_in_kernels();
+
+    // Precompute distinct non-zero byte leads per (expert, tensor) and lay out
+    // `2 * POOL` source records where even record `2 * expert` holds expert's
+    // stored matrix starting at `+lead` bytes surrounded by `0xA5` poison.
+    // Reading any stale `lead` or stale `from` immediately reads poison or the
+    // wrong expert's weights.
+    let leads: [[u32; 3]; POOL] = std::array::from_fn(|expert| {
+        std::array::from_fn(|tensor| 16u32 * (1u32 + ((expert * 3 + tensor * 5) % 15) as u32))
+    });
+    let expected_imports: [[Vec<u8>; 3]; POOL] = std::array::from_fn(|expert| {
+        std::array::from_fn(|tensor| form.import(expert, tensor))
+    });
+    let source_with_leads: [seismic::Tensor; 3] = std::array::from_fn(|tensor| {
+        let kind = form.kind(tensor);
+        let per = kind.source.canonical_byte_len(&kind.shape(1)).unwrap() as usize;
+        let total_records = (2 * POOL) as u64;
+        let mut bytes = vec![0xA5u8; per * total_records as usize];
+        for expert in 0..POOL {
+            let stored = form.stored(expert, tensor);
+            let start = (2 * expert) * per + leads[expert][tensor] as usize;
+            bytes[start..start + stored.len()].copy_from_slice(&stored);
+        }
+        seismic::Tensor::from_host(&charges, kind.source, &kind.shape(total_records), &bytes).unwrap()
+    });
+
+    // Build a deterministic per-iteration schedule of 8 distinct experts mapped
+    // to 8 distinct destination slots (leaving 2 untouched canary slots), with
+    // reversed order on odd iterations so every `entries[e]` changes every run.
+    let schedule = |iter: usize| -> Vec<(usize, i32, i32, [u32; 3])> {
+        let mut items: Vec<(usize, i32, i32, [u32; 3])> = (0..ENTRIES)
+            .map(|e| {
+                let expert = (iter * 5 + e * 5) % POOL;
+                let to = (iter * 7 + e * 3) % DEST_SLOTS;
+                (expert, (2 * expert) as i32, to as i32, leads[expert])
+            })
+            .collect();
+        if iter % 2 == 1 {
+            items.reverse();
+        }
+        items
+    };
+
+    let stagger = |iter: usize, index: usize| {
+        if !in_kernels {
+            return;
+        }
+        match (iter + index) % 4 {
+            0 => {}
+            1 => std::thread::yield_now(),
+            2 => std::thread::sleep(std::time::Duration::from_micros(50)),
+            _ => std::thread::sleep(std::time::Duration::from_micros(150)),
+        }
+    };
+
+    let verify_dest = |label: &str, dest: &[seismic::Tensor; 3], items: &[(usize, i32, i32, [u32; 3])], canary_byte: u8| {
+        for (tensor, records) in dest.iter().enumerate() {
+            let bytes = records.read_to_host().unwrap();
+            let width = form.kind(tensor).slot_bytes();
+            for slot in 0..DEST_SLOTS {
+                let held = &bytes[slot * width..(slot + 1) * width];
+                if let Some(&(expert, _, _, _)) = items.iter().find(|&&(_, _, to, _)| to as usize == slot) {
+                    assert!(
+                        held == expected_imports[expert][tensor].as_slice(),
+                        "{label}: tensor {tensor} dest slot {slot} (expert {expert}) corrupted (stale entries cache?)"
+                    );
+                } else {
+                    assert!(
+                        held.iter().all(|&b| b == canary_byte),
+                        "{label}: tensor {tensor} canary slot {slot} clobbered (stale `to` in entries cache?)"
+                    );
+                }
+            }
+        }
+    };
+
+    let parks = seismic::Timeline::<seismic::timeline::Parks>::new(&device).unwrap();
+
+    // --- 1. `routed_round` staggered arrival across 32 reused-slot iterations ---
+    {
+        let round_kernel = form.round_kernel(&device);
+        let scratch_table_layout = SlotTable::scratch(FLIGHT, 1);
+        let step_proto = streaming_step(&device);
+        let scratch_tbl_proto = shared_i32(
+            &device,
+            &scratch_table_layout.extents(),
+            &vec![0; scratch_table_layout.words() as usize],
+        );
+        let window_tensor = i32_tensor(&device, &[1], &[0]);
+        let landing_proto = shared_i32(
+            &device,
+            &[constants::LANDING_ENTRY(CAPACITY as u64)],
+            &landing_words(0, 0, &[], CAPACITY),
+        );
+        let tiered = host_words(&device, &[constants::LIST_ENTRY(1)]);
+        let seeds = host_words(&device, &[constants::LIST_ENTRY(1)]);
+        let map = host_words(&device, &[1, constants::MAP_WORDS]);
+        let grid = i32_tensor(&device, &[3], &[constants::LAND_GROUPS as i32, 1, 1]);
+        let dest_proto = form.records(&device, true, DEST_SLOTS as u64, |_, _| None);
+
+        let mut graph = device.native_graph();
+        let park_port = graph.timeline(seismic::timeline::Park);
+        let mut port = |tensor: &seismic::Tensor| graph.port(tensor.element(), &tensor.extents()).unwrap();
+        let step_port = port(&step_proto);
+        let mut scratch_tbl_port = port(&scratch_tbl_proto);
+        let window_port = port(&window_tensor);
+        let mut landing_port = port(&landing_proto);
+        let tiered_port = port(&tiered);
+        let seeds_port = port(&seeds);
+        let map_port = port(&map);
+        let grid_port = port(&grid);
+        let conv_ports = [&source_with_leads[0], &source_with_leads[1], &source_with_leads[2]].map(&mut port);
+        let dest_ports = [&dest_proto[0], &dest_proto[1], &dest_proto[2]].map(&mut port);
+        let [mut gate_port, mut up_port, mut down_port] = dest_ports.clone();
+        graph
+            .enqueue(
+                &round_kernel,
+                routed_round::WorkflowArgs {
+                    step: step_port.tensor().into(),
+                    scratch: scratch_tbl_port.tensor_mut().into(),
+                    window: window_port.tensor().into(),
+                    rounds: 1i32.into(),
+                    round: 0i32.into(),
+                    landing: landing_port.tensor_mut().into(),
+                    tiered: tiered_port.tensor().into(),
+                    conveyor_gate: conv_ports[0].tensor().into(),
+                    conveyor_up: conv_ports[1].tensor().into(),
+                    conveyor_down: conv_ports[2].tensor().into(),
+                    gate: gate_port.tensor_mut().into(),
+                    up: up_port.tensor_mut().into(),
+                    down: down_port.tensor_mut().into(),
+                    seeds: seeds_port.tensor().into(),
+                    map: map_port.tensor().into(),
+                    grid: grid_port.tensor().into(),
+                },
+            )
+            .unwrap();
+        let plan = graph.seal().unwrap();
+        let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 1).unwrap();
+        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes()).unwrap();
+        // Single reused slot so `counters` and `entries` scratch retain prior launch values.
+        let mut slot = family.new_slot_in(&charges, &arena, &[family.upload_bytes()]).unwrap();
+        family.record_decode().unwrap();
+
+        for iter in 0..ITERATIONS {
+            let q = STREAMING_SEQUENCE as u64 + 100 + iter as u64;
+            let low = q as i32;
+            let items = schedule(iter);
+            let canary_byte = if iter % 2 == 0 { 0x5Au8 } else { 0xA5u8 };
+            let step = i32_tensor(&device, &[constants::STEP_WORDS], &step_words(q));
+            let scratch_tbl = shared_i32(
+                &device,
+                &scratch_table_layout.extents(),
+                &vec![0; scratch_table_layout.words() as usize],
+            );
+            let _pulse = pulse(&scratch_tbl, scratch_table_layout);
+            let landing = shared_i32(
+                &device,
+                &[constants::LANDING_ENTRY(CAPACITY as u64)],
+                &landing_words((q - 1) as i32, CAPACITY, &[], CAPACITY),
+            );
+            let dest = form.records(&device, true, DEST_SLOTS as u64, |_, _| None);
+            for rec in &dest {
+                let len = rec.read_to_host().unwrap().len();
+                rec.clone().write_from_host(&vec![canary_byte; len]).unwrap();
+            }
+
+            let lane = scratch_table_layout.lane(q, constants::ROUND_LANE(0));
+            let serve = |tbl: &seismic::Tensor, list: &seismic::Tensor| {
+                if in_kernels {
+                    while tbl.load_acquire_u64(4 * (lane + constants::SLOT_REQUEST)).unwrap() != q {
+                        std::thread::yield_now();
+                    }
+                }
+                for (index, &(_, from, to, entry_leads)) in items.iter().enumerate() {
+                    stagger(iter, index);
+                    append_landing_with_leads(list, low, index, from, to, entry_leads);
+                }
+                stagger(iter, ENTRIES);
+                tbl.store_release_u64(4 * (lane + constants::SLOT_ANSWER), q).unwrap();
+            };
+
+            let mut bindings = plan.bindings();
+            if in_kernels {
+                bindings.set_park(park_port, &parks).unwrap();
+            } else {
+                serve(&scratch_tbl, &landing);
+                bindings.set_answered(park_port).unwrap();
+            }
+            for (p, t) in [
+                (&step_port, &step),
+                (&scratch_tbl_port, &scratch_tbl),
+                (&window_port, &window_tensor),
+                (&landing_port, &landing),
+                (&tiered_port, &tiered),
+                (&conv_ports[0], &source_with_leads[0]),
+                (&conv_ports[1], &source_with_leads[1]),
+                (&conv_ports[2], &source_with_leads[2]),
+                (&dest_ports[0], &dest[0]),
+                (&dest_ports[1], &dest[1]),
+                (&dest_ports[2], &dest[2]),
+                (&seeds_port, &seeds),
+                (&map_port, &map),
+                (&grid_port, &grid),
+            ] {
+                bindings.set(&charges, p, t).unwrap();
+            }
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let mut active = slot.activate(&plan).unwrap();
+            active
+                .attach(bindings, plan.new_outputs(&charges).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            let completion = sequence.submit().unwrap();
+            if in_kernels {
+                serve(&scratch_tbl, &landing);
+            }
+            completion.wait().unwrap();
+
+            assert_eq!(
+                read_i32(&scratch_tbl)[(lane + constants::SLOT_VIOLATED) as usize],
+                0,
+                "routed_round iter {iter}: SLOT_VIOLATED set"
+            );
+            let lwords = read_i32(&landing);
+            for index in 0..ENTRIES {
+                assert_eq!(lwords[landing_done(index)], low, "routed_round iter {iter}: entry {index} DONE");
+            }
+            for index in ENTRIES..CAPACITY {
+                assert_ne!(lwords[landing_done(index)], low, "routed_round iter {iter}: unlanded entry {index} DONE");
+            }
+            verify_dest(&format!("routed_round iter {iter}"), &dest, &items, canary_byte);
+        }
+    }
+
+    // --- 2. `routed_land` staggered arrival across 32 reused-slot iterations ---
+    {
+        let k = ENTRIES as u64;
+        let land_kernel = form.land_kernel(&device, k);
+        let requested: Vec<i32> = (0..ENTRIES as i32).collect();
+        let step_proto = streaming_step(&device);
+        let (table, proto_words) = file_words(k, STREAMING_SEQUENCE as u64, &requested, &[], None);
+        let file_proto = shared_i32(&device, &table.extents(), &proto_words);
+        let sources_proto = decode_sources(&device, 1, k, &[-1; ENTRIES]);
+        let policy = shared_i32(&device, &[constants::POLICY_WORDS], &[0; constants::POLICY_WORDS as usize]);
+        let landing_proto = shared_i32(
+            &device,
+            &[constants::LANDING_ENTRY(CAPACITY as u64)],
+            &landing_words(0, 0, &[], CAPACITY),
+        );
+        let bank_proto = form.records(&device, true, DEST_SLOTS as u64, |_, _| None);
+        let grid = land_grid(&device, true);
+        let empty_routes = seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[0, k]).unwrap();
+        let empty_weights = seismic::Tensor::zeros(&charges, seismic::Element::f32(), &[0, k]).unwrap();
+        let empty_norm = seismic::Tensor::zeros(&charges, seismic::Element::bf16(), &[0, form.down.matrix[0]]).unwrap();
+        let empty_site = seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[0, 0]).unwrap();
+        let empty_site_rows = seismic::Tensor::zeros(
+            &charges,
+            seismic::Element::f32(),
+            &[0, constants::VERIFY_ROWS, form.down.matrix[0]],
+        )
+        .unwrap();
+
+        let mut graph = device.native_graph();
+        let park_port = graph.timeline(seismic::timeline::Park);
+        let mut port = |tensor: &seismic::Tensor| graph.port(tensor.element(), &tensor.extents()).unwrap();
+        let step_port = port(&step_proto);
+        let mut file_port = port(&file_proto);
+        let mut sources_port = port(&sources_proto);
+        let policy_port = port(&policy);
+        let mut landing_port = port(&landing_proto);
+        let grid_port = port(&grid);
+        let routes_port = port(&empty_routes);
+        let weights_port = port(&empty_weights);
+        let norm_port = port(&empty_norm);
+        let mut site_port = port(&empty_site);
+        let mut site_rows_port = port(&empty_site_rows);
+        let staging_ports = [&source_with_leads[0], &source_with_leads[1], &source_with_leads[2]].map(&mut port);
+        let bank_ports = [&bank_proto[0], &bank_proto[1], &bank_proto[2]].map(&mut port);
+        let [mut gate_port, mut up_port, mut down_port] = bank_ports.clone();
+        graph
+            .enqueue(
+                &land_kernel,
+                routed_land::WorkflowArgs {
+                    step: step_port.tensor().into(),
+                    file: file_port.tensor_mut().into(),
+                    sources: sources_port.tensor_mut().into(),
+                    policy: policy_port.tensor().into(),
+                    landing: landing_port.tensor_mut().into(),
+                    staging_gate: staging_ports[0].tensor().into(),
+                    staging_up: staging_ports[1].tensor().into(),
+                    staging_down: staging_ports[2].tensor().into(),
+                    gate: gate_port.tensor_mut().into(),
+                    up: up_port.tensor_mut().into(),
+                    down: down_port.tensor_mut().into(),
+                    grid: grid_port.tensor().into(),
+                    routes: routes_port.tensor().into(),
+                    weights: weights_port.tensor().into(),
+                    normalized: norm_port.tensor().into(),
+                    site: site_port.tensor_mut().into(),
+                    site_rows: site_rows_port.tensor_mut().into(),
+                },
+            )
+            .unwrap();
+        let plan = graph.seal().unwrap();
+        let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 1).unwrap();
+        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes()).unwrap();
+        let mut slot = family.new_slot_in(&charges, &arena, &[family.upload_bytes()]).unwrap();
+        family.record_decode().unwrap();
+
+        for iter in 0..ITERATIONS {
+            let q = STREAMING_SEQUENCE as u64 + 300 + iter as u64;
+            let low = q as i32;
+            let items = schedule(iter);
+            let canary_byte = if iter % 2 == 0 { 0x5Au8 } else { 0xA5u8 };
+            let step = i32_tensor(&device, &[constants::STEP_WORDS], &step_words(q));
+            let (_, fwords) = file_words(k, q, &requested, &[], None);
+            let file = shared_i32(&device, &table.extents(), &fwords);
+            let _pulse = pulse(&file, table);
+            let landing = shared_i32(
+                &device,
+                &[constants::LANDING_ENTRY(CAPACITY as u64)],
+                &landing_words((q - 1) as i32, CAPACITY, &[], CAPACITY),
+            );
+            let sources = decode_sources(&device, 1, k, &[-1; ENTRIES]);
+            let bank = form.records(&device, true, DEST_SLOTS as u64, |_, _| None);
+            for rec in &bank {
+                let len = rec.read_to_host().unwrap().len();
+                rec.clone().write_from_host(&vec![canary_byte; len]).unwrap();
+            }
+
+            let lane = table.lane(q, 0);
+            let serve = |f: &seismic::Tensor, list: &seismic::Tensor| {
+                if in_kernels {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                for (index, &(_, from, to, entry_leads)) in items.iter().enumerate() {
+                    stagger(iter, index);
+                    append_landing_with_leads(list, low, index, from, to, entry_leads);
+                    f.store_release(
+                        4 * (lane + constants::FILE_ENTRY(index as u64) + constants::FILE_RECORD),
+                        to as u32,
+                    )
+                    .unwrap();
+                }
+                stagger(iter, ENTRIES);
+                f.store_release_u64(4 * (lane + constants::SLOT_ANSWER), q).unwrap();
+            };
+
+            let mut bindings = plan.bindings();
+            if in_kernels {
+                bindings.set_park(park_port, &parks).unwrap();
+            } else {
+                serve(&file, &landing);
+                bindings.set_answered(park_port).unwrap();
+            }
+            for (p, t) in [
+                (&step_port, &step),
+                (&file_port, &file),
+                (&sources_port, &sources),
+                (&policy_port, &policy),
+                (&landing_port, &landing),
+                (&staging_ports[0], &source_with_leads[0]),
+                (&staging_ports[1], &source_with_leads[1]),
+                (&staging_ports[2], &source_with_leads[2]),
+                (&bank_ports[0], &bank[0]),
+                (&bank_ports[1], &bank[1]),
+                (&bank_ports[2], &bank[2]),
+                (&grid_port, &grid),
+                (&routes_port, &empty_routes),
+                (&weights_port, &empty_weights),
+                (&norm_port, &empty_norm),
+                (&site_port, &empty_site),
+                (&site_rows_port, &empty_site_rows),
+            ] {
+                bindings.set(&charges, p, t).unwrap();
+            }
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let mut active = slot.activate(&plan).unwrap();
+            active
+                .attach(bindings, plan.new_outputs(&charges).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            let completion = sequence.submit().unwrap();
+            if in_kernels {
+                serve(&file, &landing);
+            }
+            completion.wait().unwrap();
+
+            assert_eq!(
+                read_i32(&file)[(lane + constants::SLOT_VIOLATED) as usize],
+                0,
+                "routed_land iter {iter}: SLOT_VIOLATED set"
+            );
+            let lwords = read_i32(&landing);
+            for index in 0..ENTRIES {
+                assert_eq!(lwords[landing_done(index)], low, "routed_land iter {iter}: entry {index} DONE");
+            }
+            for index in ENTRIES..CAPACITY {
+                assert_ne!(lwords[landing_done(index)], low, "routed_land iter {iter}: unlanded entry {index} DONE");
+            }
+            let expected_records: Vec<i32> = items.iter().map(|&(_, _, to, _)| to).collect();
+            assert_eq!(
+                read_i32(&sources),
+                magnitude_kernels::source_words(&expected_records, &[-1; ENTRIES]),
+                "routed_land iter {iter}: sources"
+            );
+            verify_dest(&format!("routed_land iter {iter}"), &bank, &items, canary_byte);
+        }
+    }
 }
 /// body on the same words: dense BF16 records landed into F32 ones (the
 /// interpreter binds dense elements alone), at the smallest shapes reaching

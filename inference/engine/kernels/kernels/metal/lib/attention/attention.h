@@ -1606,6 +1606,16 @@ inline void prefill_decode(affine_history history, history_window window, decode
 // scratch as history holds them, from the one encoding the history policy
 // appends at the row's destination (`hold`). A layer without fresh rows
 // prepares only queries.
+template <typename Operand>
+inline Operand prefill_operand(float v) {
+    if constexpr (metal::is_same<Operand, half>::value
+        && !metal::is_same<activation::Act, element::F16>::value) {
+        if (metal::isfinite(v))
+            v = metal::clamp(v, -65504.0f, 65504.0f);
+    }
+    return Operand(v);
+}
+
 template <uint QT, class Planes>
 inline void prefill_prepare(Planes planes, device const Scalar *query,
     device const Scalar *key, device const Scalar *value, device const float *query_norm,
@@ -1648,13 +1658,7 @@ inline void prefill_prepare(Planes planes, device const Scalar *query,
             const ulong head = row * KV * G + kv_head * G + g;
             head_rotary<ATTENTION_QUERY_NORM>(query + head * ATTENTION_QUERY_STRIDE, query_norm, table, epsilon, lane, x);
             for (uint i = 0; i < E; ++i) {
-                float qv = activation::Act::round(x[i]);
-                if constexpr (metal::is_same<Operand, half>::value
-                    && !metal::is_same<activation::Act, element::F16>::value) {
-                    if (metal::isfinite(qv))
-                        qv = metal::clamp(qv, -65504.0f, 65504.0f);
-                }
-                queries[head * W + lane * E + i] = Operand(qv);
+                queries[head * W + lane * E + i] = prefill_operand<Operand>(activation::Act::round(x[i]));
             }
         }
     }
@@ -1673,8 +1677,8 @@ inline void prefill_prepare(Planes planes, device const Scalar *query,
     if (inject_only)
         return;
     for (uint i = 0; i < E; ++i) {
-        keys[source + lane * E + i] = Operand(x[i]);
-        values[source + lane * E + i] = Operand(y[i]);
+        keys[source + lane * E + i] = prefill_operand<Operand>(x[i]);
+        values[source + lane * E + i] = prefill_operand<Operand>(y[i]);
     }
 }
 

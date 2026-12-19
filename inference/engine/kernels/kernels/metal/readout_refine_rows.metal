@@ -20,7 +20,7 @@ kernel void readout_refine_rows_gather(
     device const int *constrained [[buffer(SEISMIC_BUFFER_CONSTRAINED)]],
     SEISMIC_RESULT_0_PARAM(logits),
     SEISMIC_RESULT_1_PARAM(threshold),
-    device atomic_uint *bounds [[buffer(SEISMIC_BUFFER_SCRATCH_BOUNDS)]],
+    coherent(device) device atomic_uint *bounds [[buffer(SEISMIC_BUFFER_SCRATCH_BOUNDS)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     threadgroup uchar *shared [[threadgroup(0)]],
     uint tile [[threadgroup_position_in_grid]],
