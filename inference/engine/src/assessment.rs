@@ -301,23 +301,20 @@ impl AssessmentStructure {
     ///    (`Measured { pending: true }`).
     /// 3. Otherwise, `self.selected` (rank 0).
     pub fn next_measurement_device(&self, kernels: &Path, storage: &Path) -> &SelectedDevice {
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Pending(_)
-            )
-        }) {
-            return dev;
+        if self.devices.len() <= 1 {
+            return &self.selected;
         }
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Measured { pending: true, .. }
-            )
-        }) {
-            return dev;
+        let mut refining = None;
+        for dev in &self.devices {
+            match stored_measurements(&self.topology, &dev.info, kernels, storage) {
+                Measurements::Pending(_) => return dev,
+                Measurements::Measured { pending: true, .. } if refining.is_none() => {
+                    refining = Some(dev);
+                }
+                _ => {}
+            }
         }
-        &self.selected
+        refining.unwrap_or(&self.selected)
     }
 
     /// What this machine's stored records give assessment now: the selected

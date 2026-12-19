@@ -853,23 +853,42 @@ async fn make_room<M: MeasuredMachine>(
     job: &mut DeviceJob,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Room {
+    if *shutdown.borrow() {
+        return Room::Shutdown;
+    }
+    if job.check_preempted() {
+        return Room::Preempted;
+    }
     let room = {
         let machine = Arc::clone(machine);
-        magnitude_service_utils::blocking::run(move || machine.room()).await
+        let sizing = magnitude_service_utils::blocking::run(move || machine.room());
+        tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => return Room::Shutdown,
+            () = job.preempted() => return Room::Preempted,
+            room = sizing => room,
+        }
     };
     let bytes = match room {
         Ok(bytes) => bytes,
         Err(error) => return Room::Unsized(format!("{error:#}")),
     };
+    if *shutdown.borrow() {
+        return Room::Shutdown;
+    }
+    if job.check_preempted() {
+        return Room::Preempted;
+    }
     tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => Room::Shutdown,
+        () = job.preempted() => Room::Preempted,
         answer = resident.claim(bytes) => match answer {
             Ok(RoomAnswer::Made) => Room::Made,
             Ok(RoomAnswer::Refused(refusal)) => Room::Unmade(Unmade::Refused(refusal)),
             Ok(RoomAnswer::Released) => unreachable!("the job's room is released only by the end of its hold"),
             Err(error) => Room::Unmade(Unmade::Unanswered(error)),
         },
-        () = job.preempted() => Room::Preempted,
-        () = wait_shutdown(shutdown) => Room::Shutdown,
     }
 }
 
@@ -931,6 +950,18 @@ async fn run_job<M: MeasuredMachine>(
             None,
         );
     }
+    if exclusive.check_preempted() {
+        return (
+            JobEnd {
+                outcome: JobOutcome::Preempted,
+                recorded: 0,
+                probed: 0,
+                opened: false,
+            },
+            None,
+            None,
+        );
+    }
     let time = job_time();
     let started = {
         let machine = Arc::clone(machine);
@@ -964,6 +995,9 @@ async fn run_job<M: MeasuredMachine>(
     let mut probed = 0;
     let outcome = loop {
         tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => break Err(Killed::Shutdown),
+            () = exclusive.preempted() => break Err(Killed::Preempted),
             frame = frames.recv() => {
                 match frame {
                     Some(JobFrame::Attempting(key)) => {
@@ -1003,8 +1037,6 @@ async fn run_job<M: MeasuredMachine>(
             }
             // Each frame ends the silence: a job is hung only once silent past its limit.
             () = tokio::time::sleep(hang_silence(opened)) => break Err(Killed::Hung),
-            () = exclusive.preempted() => break Err(Killed::Preempted),
-            () = wait_shutdown(shutdown) => break Err(Killed::Shutdown),
         }
     };
     let hung_diagnostics = matches!(outcome, Err(Killed::Hung)).then(|| process.diagnostics());
@@ -1235,6 +1267,9 @@ mod tests {
         refusals: AtomicUsize,
         /// Each job's start and what a resident model beside it was asked, in order.
         log: Arc<Mutex<Vec<String>>>,
+        /// Optional gate that pauses `MeasuredMachine::room()` until released, signaling
+        /// entry on the first channel and blocking on the second.
+        room_gate: Mutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
 
     impl ScriptedMachine {
@@ -1249,6 +1284,7 @@ mod tests {
                 recorded_failures: Mutex::new(Vec::new()),
                 refusals: AtomicUsize::new(0),
                 log: Arc::default(),
+                room_gate: Mutex::new(None),
             })
         }
 
@@ -1329,6 +1365,10 @@ mod tests {
         }
 
         fn room(&self) -> anyhow::Result<u64> {
+            if let Some((entered, release)) = self.room_gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             Ok(SCRATCH)
         }
     }
@@ -2558,5 +2598,105 @@ mod tests {
         );
         shutdown_tx.send_replace(true);
         owner.ended().await;
+    }
+
+    /// Regression for the 18-35s beside-idle admission stall and spurious `IdleClass` eviction:
+    /// when a request arrives while `make_room()` is blocked inside `machine.room()`, `make_room()`
+    /// must preempt immediately, release the beside-idle `DeviceJob` so `admit_request()` unblocks
+    /// at once, and never call `resident.claim()` or `machine.start()`.
+    #[tokio::test(start_paused = true)]
+    async fn preemption_during_machine_room_admits_request_immediately_without_claiming_room() {
+        let machine = ScriptedMachine::new(Vec::new(), vec![PENDING]);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *machine.room_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        let idle = room(&machine, RoomAnswer::Made);
+        device.resident_idle(Some(idle));
+
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (_status, owner) = start(
+            machine.clone(),
+            PENDING,
+            device.clone(),
+            settled(),
+            shutdown,
+        );
+
+        // Wait until `measurement::run` has acquired the beside-idle hold and entered `machine.room()`.
+        entered_rx
+            .await
+            .expect("measurement loop entered machine.room()");
+
+        // A request arrives while `machine.room()` is STILL blocked on `release_rx`!
+        device.resident_leased();
+        // `admit_request()` MUST unblock immediately without waiting for `machine.room()`.
+        let admit = tokio::spawn({
+            let device = device.clone();
+            async move { device.admit_request().await }
+        });
+        for _ in 0..64 {
+            if admit.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            admit.is_finished(),
+            "admit_request must unblock immediately when preemption arrives during machine.room()"
+        );
+        admit.await.unwrap();
+        assert_eq!(
+            machine.log(),
+            vec!["release".to_owned()],
+            "preempted make_room must never call resident.claim() or machine.start()"
+        );
+        assert_eq!(machine.started.load(Ordering::SeqCst), 0);
+
+        // Shut down cleanly and unblock the detached blocking thread.
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+        let _ = release_tx.send(());
+    }
+
+    /// An already-preempted `DeviceJob` entering `make_room()` or `run_job()` must return
+    /// `Preempted` immediately without calling `resident.claim()` or `machine.start()`.
+    #[tokio::test(start_paused = true)]
+    async fn already_preempted_job_never_claims_room_or_spawns_worker() {
+        let (unused, _, _open) = job(Vec::new());
+        let machine = ScriptedMachine::new(vec![unused], vec![PENDING]);
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        let idle = room(&machine, RoomAnswer::Made);
+        device.resident_idle(Some(idle.clone()));
+        let mut held = device.measurement().await;
+        // Request arrives and preempts `held` BEFORE `make_room` or `run_job` starts.
+        device.resident_leased();
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let room_outcome = make_room(&machine, idle.room.as_ref(), &mut held, &mut shutdown).await;
+        assert!(matches!(room_outcome, Room::Preempted));
+        assert!(
+            machine.log().is_empty(),
+            "already-preempted make_room must not call resident.claim(): {:?}",
+            machine.log()
+        );
+        drop(held);
+        drop(_resident);
+
+        // Same guarantee for `run_job`: an already-preempted exclusive hold must not call `machine.start()`.
+        let exclusive = device.try_job().expect("device is free");
+        let waiting_share = tokio::spawn({
+            let device = device.clone();
+            async move { device.share().await }
+        });
+        settle().await;
+        let (end, released, failed) = run_job(&machine, exclusive, &mut shutdown, |_| {}).await;
+        assert!(matches!(end.outcome, JobOutcome::Preempted));
+        assert!(released.is_none());
+        assert!(failed.is_none());
+        assert_eq!(machine.started.load(Ordering::SeqCst), 0);
+        drop(waiting_share.await.unwrap());
     }
 }
