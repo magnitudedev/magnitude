@@ -399,17 +399,98 @@ impl ExpertBank {
 
 }
 
+/// Structured reason an idle-boundary home rehome / missing-expert fill paused
+/// for headroom or a transient capacity refusal, carrying the exact condition
+/// [`ExpertBank::can_begin_rehome`] must observe before retrying so background
+/// rehome neither breaks the bank nor hot-spins on unchanged ledger readings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RehomeHeadroomBlock {
+    pub(super) required_bytes: u64,
+    pub(super) contract: Option<seismic::Contract>,
+    pub(super) uma_slab_fault: bool,
+    pub(super) blocked_readings: u64,
+}
+
 /// Outcome of one idle-boundary home rehome / missing-expert fill pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct RehomeOutcome {
     /// Whether any expert was moved into its home slot or loaded from host/disk.
     pub(super) changed: bool,
-    /// Whether `from_disk` stopped early because live UMA headroom dropped below
-    /// the store's OS supply reserve while demand-faulting slab pages.
-    pub(super) stopped_by_headroom: bool,
+    /// Structured headroom/capacity pause if rehome stopped early because live
+    /// UMA slab-fault headroom dropped below the store's supply reserve or a
+    /// transient allocation hit a capacity refusal; `None` otherwise.
+    pub(super) headroom_block: Option<RehomeHeadroomBlock>,
     /// Whether at least one group was skipped solely because `allow_disk_fill`
     /// was `false` (active request decode) and missing experts remain on disk.
     pub(super) deferred_for_disk: bool,
+}
+
+/// Classify a [`seismic::ExecutionError`] as a transient memory-capacity
+/// refusal (`Some(required_bytes)`), leaving terminal failures such as
+/// `DeviceLost`, `SubmissionFailed`, `SynchronizationFailed`, and
+/// `ConstructionContradiction` as `None`.
+fn execution_capacity_refusal(error: &seismic::ExecutionError) -> Option<u64> {
+    if error.is_device_lost() {
+        return None;
+    }
+    if let Some((required, _)) = error.capacity_refusal() {
+        return Some(required.max(1));
+    }
+    match error {
+        seismic::ExecutionError::AllocationFailed(_) => Some(1),
+        seismic::ExecutionError::IssueAndCompletionFailed { issue, completion } => {
+            execution_capacity_refusal(issue).or_else(|| execution_capacity_refusal(completion))
+        }
+        _ => None,
+    }
+}
+
+/// Classify a [`seismic::TensorError`] as a transient memory-capacity refusal
+/// (`Some(required_bytes)`), leaving layout/IO/device-loss failures as `None`.
+fn tensor_capacity_refusal(error: &seismic::TensorError) -> Option<u64> {
+    match error {
+        seismic::TensorError::Execution(execution) => execution_capacity_refusal(execution),
+        _ => None,
+    }
+}
+
+/// Classify a [`seismic::TransferError`] as a transient memory-capacity refusal
+/// (`Some(required_bytes)`), leaving invalid runs, `InPlace`, and fatal device
+/// errors as `None`.
+fn transfer_capacity_refusal(error: &seismic::TransferError) -> Option<u64> {
+    match error {
+        seismic::TransferError::RefusedBeforeIssue(execution)
+        | seismic::TransferError::Execution(execution) => execution_capacity_refusal(execution),
+        seismic::TransferError::InPlace | seismic::TransferError::Run(_) => None,
+    }
+}
+
+/// Classify a [`crate::WeightImportError`] as a transient memory-capacity
+/// refusal (`Some((contract, required_bytes))`), leaving genuine fatal errors
+/// (`Artifact`, `Read`, `Invalid`, `Device`, `DeviceLost`, `Invariant`, etc.)
+/// as `None`.
+fn weight_import_capacity_refusal(
+    error: &crate::WeightImportError,
+) -> Option<(seismic::Contract, u64)> {
+    match error {
+        crate::WeightImportError::Refused {
+            contract,
+            required,
+            ..
+        } => Some((*contract, (*required).max(1))),
+        crate::WeightImportError::Allocation(
+            crate::AllocationError::Tensor(tensor)
+            | crate::AllocationError::Workflow(seismic::WorkflowError::TensorView(tensor)),
+        ) => tensor_capacity_refusal(tensor).map(|required| (seismic::Contract::Upload, required)),
+        crate::WeightImportError::Submit(crate::SubmitError::Capacity(cap)) => {
+            let contract = match cap.resource {
+                crate::ResourceKind::HostStaging => seismic::Contract::Upload,
+                _ => seismic::Contract::DeviceOnly,
+            };
+            Some((contract, cap.required.max(cap.lacks())))
+        }
+        _ => None,
+    }
 }
 
 /// Owned handles for executing [`execute_rehome`] either synchronously at
@@ -439,9 +520,10 @@ pub(super) fn execute_rehome(
     if stop.load(Ordering::Acquire) {
         return Ok(RehomeOutcome::default());
     }
-    let mut stopped_by_headroom = false;
+    let mut headroom_block: Option<RehomeHeadroomBlock> = None;
     let mut deferred_for_disk = false;
     let bank_ledger = ledgers.of(BankTier::Bank);
+    let upload_ledger = ledgers.of_contract(&work.device, seismic::Contract::Upload);
     let changed = work.watcher.run_rehome_transaction(|plans, committed| {
         ledgers.with_transient_charges(&work.device, crate::memory::ledger::CommittedKind::Upload, |charges| {
             let mut transfer: Option<seismic::Transfer> = None;
@@ -464,10 +546,36 @@ pub(super) fn execute_rehome(
                 if !plan.moved.is_empty() {
                     let slot_moves: Vec<(usize, usize)> =
                         plan.moved.iter().map(|&(_, old, new)| (old, new)).collect();
-                    let completed_moves = work
+                    let completed_moves = match work
                         .stores
                         .permute_slots_until(group, &slot_moves, plan.free_slot, charges, stop)
-                        .map_err(|error| format!("rehome permute_slots failed for group {group}: {error}"))?;
+                    {
+                        Ok(moves) => moves,
+                        Err(error) => {
+                            if let Some(required_bytes) = tensor_capacity_refusal(&error) {
+                                let contract = seismic::Contract::DeviceOnly;
+                                let blocked_readings =
+                                    ledgers.of_contract(&work.device, contract).readings();
+                                tracing::warn!(
+                                    group,
+                                    ?contract,
+                                    required_bytes,
+                                    blocked_readings,
+                                    "idle rehome slot permutation paused on transient capacity refusal: {error}"
+                                );
+                                headroom_block = Some(RehomeHeadroomBlock {
+                                    required_bytes,
+                                    contract: Some(contract),
+                                    uma_slab_fault: false,
+                                    blocked_readings,
+                                });
+                                break 'plans;
+                            }
+                            return Err(format!(
+                                "rehome permute_slots failed for group {group}: {error}"
+                            ));
+                        }
+                    };
                     let planned_by_source: std::collections::HashMap<usize, (super::staging::Staged, usize)> = plan
                         .moved
                         .iter()
@@ -491,10 +599,33 @@ pub(super) fn execute_rehome(
                 if !plan.from_host.is_empty() {
                     if let Some(host_stores) = &work.host_stores {
                         if transfer.is_none() {
-                            transfer = Some(
-                                seismic::Transfer::new(&work.device)
-                                    .map_err(|error| format!("rehome host->bank transfer open failed: {error}"))?,
-                            );
+                            transfer = Some(match seismic::Transfer::new(&work.device) {
+                                Ok(transfer) => transfer,
+                                Err(error) => {
+                                    if let Some(required_bytes) = transfer_capacity_refusal(&error) {
+                                        let contract = seismic::Contract::DeviceOnly;
+                                        let blocked_readings =
+                                            ledgers.of_contract(&work.device, contract).readings();
+                                        tracing::warn!(
+                                            group,
+                                            ?contract,
+                                            required_bytes,
+                                            blocked_readings,
+                                            "idle rehome host->bank transfer open paused on transient capacity refusal: {error}"
+                                        );
+                                        headroom_block = Some(RehomeHeadroomBlock {
+                                            required_bytes,
+                                            contract: Some(contract),
+                                            uma_slab_fault: false,
+                                            blocked_readings,
+                                        });
+                                        break 'plans;
+                                    }
+                                    return Err(format!(
+                                        "rehome host->bank transfer open failed: {error}"
+                                    ));
+                                }
+                            });
                         }
                         let transfer = transfer.as_ref().expect("transfer initialized");
                         let region_count = work.stores.region_count(group);
@@ -529,9 +660,33 @@ pub(super) fn execute_rehome(
                                     })
                                 })
                                 .collect();
-                            let ticket = transfer
-                                .copy(&items)
-                                .map_err(|error| format!("rehome host->bank copy failed for group {group}: {error}"))?;
+                            let ticket = match transfer.copy(&items) {
+                                Ok(ticket) => ticket,
+                                Err(error) => {
+                                    if let Some(required_bytes) = transfer_capacity_refusal(&error) {
+                                        let contract = seismic::Contract::DeviceOnly;
+                                        let blocked_readings =
+                                            ledgers.of_contract(&work.device, contract).readings();
+                                        tracing::warn!(
+                                            group,
+                                            ?contract,
+                                            required_bytes,
+                                            blocked_readings,
+                                            "idle rehome host->bank copy paused on transient capacity refusal: {error}"
+                                        );
+                                        headroom_block = Some(RehomeHeadroomBlock {
+                                            required_bytes,
+                                            contract: Some(contract),
+                                            uma_slab_fault: false,
+                                            blocked_readings,
+                                        });
+                                        break 'plans;
+                                    }
+                                    return Err(format!(
+                                        "rehome host->bank copy failed for group {group}: {error}"
+                                    ));
+                                }
+                            };
                             let done = transfer
                                 .wait(ticket, std::time::Duration::from_secs(60))
                                 .map_err(|error| format!("rehome host->bank wait failed for group {group}: {error}"))?;
@@ -561,7 +716,7 @@ pub(super) fn execute_rehome(
                             .stacks
                             .get(*stack)
                             .ok_or_else(|| format!("rehome disk import stack {stack} out of range"))?;
-                        let expert_bytes: u64 = stack_import
+                        let region_expert_bytes: Vec<u64> = stack_import
                             .regions
                             .iter()
                             .map(|r| {
@@ -575,8 +730,10 @@ pub(super) fn execute_rehome(
                                 );
                                 (total / total_experts).max(1)
                             })
-                            .sum::<u64>()
-                            .max(1);
+                            .collect();
+                        let expert_bytes: u64 = region_expert_bytes.iter().copied().sum::<u64>().max(1);
+                        let max_region_expert_bytes: u64 =
+                            region_expert_bytes.iter().copied().max().unwrap_or(1);
                         let batch_experts = (REHOME_BATCH_BYTES / expert_bytes).max(1) as usize;
                         let first = stack_import.home;
                         let first_usize = usize::try_from(first)
@@ -587,6 +744,28 @@ pub(super) fn execute_rehome(
                                 break 'plans;
                             }
                             let batch_bytes = (batch.len() as u64).saturating_mul(expert_bytes);
+                            let upload_bytes = (batch.len() as u64)
+                                .saturating_mul(max_region_expert_bytes)
+                                .min(REHOME_BATCH_BYTES.max(max_region_expert_bytes));
+                            let upload_room = upload_ledger.estimate().unclaimed_transient_room();
+                            if upload_room < upload_bytes {
+                                let blocked_readings = upload_ledger.readings();
+                                tracing::info!(
+                                    group,
+                                    stack,
+                                    upload_bytes,
+                                    upload_room,
+                                    blocked_readings,
+                                    "idle rehome SSD fill paused: unclaimed upload room below batch upload requirement"
+                                );
+                                headroom_block = Some(RehomeHeadroomBlock {
+                                    required_bytes: upload_bytes,
+                                    contract: Some(seismic::Contract::Upload),
+                                    uma_slab_fault: false,
+                                    blocked_readings,
+                                });
+                                break 'plans;
+                            }
                             if !work.tiered {
                                 let sample = work.device.host_sample();
                                 if !bank_ledger.estimate().allows_uma_slab_fault(&sample, batch_bytes) {
@@ -599,7 +778,12 @@ pub(super) fn execute_rehome(
                                         clean_cache = sample.supply.clean_cache,
                                         "idle rehome SSD fill paused: live UMA headroom below supply reserve"
                                     );
-                                    stopped_by_headroom = true;
+                                    headroom_block = Some(RehomeHeadroomBlock {
+                                        required_bytes: batch_bytes,
+                                        contract: None,
+                                        uma_slab_fault: true,
+                                        blocked_readings: bank_ledger.readings(),
+                                    });
                                     break 'plans;
                                 }
                             }
@@ -611,12 +795,15 @@ pub(super) fn execute_rehome(
                                 }
                             }
                             for region_import in &stack_import.regions {
+                                if stop.load(Ordering::Acquire) {
+                                    break 'plans;
+                                }
                                 let (_, home_tensor) = home_tensors
                                     .iter()
                                     .nth(region_import.region)
                                     .ok_or_else(|| format!("home tensor missing for stack {stack} region {}", region_import.region))?;
                                 let region = region_import.region;
-                                crate::programs::native_import::import_expert_ranges_bounded(
+                                if let Err(error) = crate::programs::native_import::import_expert_ranges_bounded(
                                     &region_import.entry,
                                     charges,
                                     &region_import.weight,
@@ -630,8 +817,31 @@ pub(super) fn execute_rehome(
                                             .view(stack_import.group, region, slot)
                                             .ok_or_else(|| format!("home record {slot} of group {} is not held", stack_import.group))
                                     },
-                                )
-                                .map_err(|error| error.to_string())?;
+                                ) {
+                                    if let Some((contract, required_bytes)) =
+                                        weight_import_capacity_refusal(&error)
+                                    {
+                                        let blocked_readings =
+                                            ledgers.of_contract(&work.device, contract).readings();
+                                        tracing::warn!(
+                                            group,
+                                            stack,
+                                            region,
+                                            ?contract,
+                                            required_bytes,
+                                            blocked_readings,
+                                            "idle rehome SSD fill paused on transient capacity refusal: {error}"
+                                        );
+                                        headroom_block = Some(RehomeHeadroomBlock {
+                                            required_bytes,
+                                            contract: Some(contract),
+                                            uma_slab_fault: false,
+                                            blocked_readings,
+                                        });
+                                        break 'plans;
+                                    }
+                                    return Err(error.to_string());
+                                }
                             }
                             group_commit
                                 .loaded
@@ -652,11 +862,11 @@ pub(super) fn execute_rehome(
             max_slots = work.max_slots,
             all_whole = work.watcher.all_whole_published(),
             preempted = stop.load(Ordering::Acquire),
-            stopped_by_headroom,
+            headroom_blocked = headroom_block.is_some(),
             "rehomed elastic expert bank into home records"
         );
     }
-    Ok(RehomeOutcome { changed, stopped_by_headroom, deferred_for_disk })
+    Ok(RehomeOutcome { changed, headroom_block, deferred_for_disk })
 }
 
 impl ExpertBank {
@@ -691,7 +901,9 @@ impl ExpertBank {
         let allow_disk = allow_disk_fill && !(self.plan.tiered() && self.host_growing());
         let work = self.rehome_work();
         let never_stop = std::sync::atomic::AtomicBool::new(false);
-        execute_rehome(&work, ledgers, allow_disk, &never_stop).map(|outcome| outcome.changed)
+        let outcome = execute_rehome(&work, ledgers, allow_disk, &never_stop)?;
+        self.commitment().rehome_headroom_block = outcome.headroom_block;
+        Ok(outcome.changed)
     }
 
     /// A tier copy takes `blocks` from now on (`assessment::TierCopyCosts`,
@@ -1957,6 +2169,171 @@ fn homes(plan: &ExpertBankPlan, layout: &BankLayout<Tensor>) -> Result<Vec<Recor
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn rehome_capacity_refusal_classifiers_preserve_typed_refusals_and_keep_fatal_errors() {
+    const MIB: u64 = 1 << 20;
+
+    // 1. ExecutionError classifier: preserves capacity refusals, rejects DeviceLost and fatal errors.
+    let alloc_cap = seismic::ExecutionError::AllocationCapacity {
+        required: (16 * MIB).into(),
+        available: 0,
+    };
+    assert_eq!(execution_capacity_refusal(&alloc_cap), Some(16 * MIB));
+    let dev_refused = seismic::ExecutionError::DeviceRefused {
+        required: 4 * MIB,
+        reading: seismic::RefusalReading::WorkingSet {
+            recommended: 22 * 1024 * MIB,
+            allocated: 22 * 1024 * MIB,
+        },
+    };
+    assert_eq!(execution_capacity_refusal(&dev_refused), Some(4 * MIB));
+    assert_eq!(
+        execution_capacity_refusal(&seismic::ExecutionError::AllocationFailed("oom".into())),
+        Some(1)
+    );
+    let compound_cap = seismic::ExecutionError::IssueAndCompletionFailed {
+        issue: Box::new(alloc_cap.clone()),
+        completion: Box::new(seismic::ExecutionError::SubmissionFailed("follow-up".into())),
+    };
+    assert_eq!(execution_capacity_refusal(&compound_cap), Some(16 * MIB));
+    let compound_lost = seismic::ExecutionError::IssueAndCompletionFailed {
+        issue: Box::new(alloc_cap.clone()),
+        completion: Box::new(seismic::ExecutionError::DeviceLost("gpu hang".into())),
+    };
+    assert_eq!(execution_capacity_refusal(&compound_lost), None);
+    assert_eq!(
+        execution_capacity_refusal(&seismic::ExecutionError::DeviceLost("gpu hang".into())),
+        None
+    );
+    assert_eq!(
+        execution_capacity_refusal(&seismic::ExecutionError::SubmissionFailed("bad cmd".into())),
+        None
+    );
+    assert_eq!(
+        execution_capacity_refusal(&seismic::ExecutionError::SynchronizationFailed("timeout".into())),
+        None
+    );
+
+    // 2. TensorError & TransferError classifiers.
+    assert_eq!(
+        tensor_capacity_refusal(&seismic::TensorError::Execution(alloc_cap.clone())),
+        Some(16 * MIB)
+    );
+    assert_eq!(
+        tensor_capacity_refusal(&seismic::TensorError::Execution(
+            seismic::ExecutionError::DeviceLost("lost".into())
+        )),
+        None
+    );
+    assert_eq!(
+        tensor_capacity_refusal(&seismic::TensorError::SlabLayout("corrupt".into())),
+        None
+    );
+    assert_eq!(
+        transfer_capacity_refusal(&seismic::TransferError::RefusedBeforeIssue(alloc_cap.clone())),
+        Some(16 * MIB)
+    );
+    assert_eq!(
+        transfer_capacity_refusal(&seismic::TransferError::Execution(dev_refused.clone())),
+        Some(4 * MIB)
+    );
+    assert_eq!(transfer_capacity_refusal(&seismic::TransferError::InPlace), None);
+    assert_eq!(
+        transfer_capacity_refusal(&seismic::TransferError::Run("oob".into())),
+        None
+    );
+    assert_eq!(
+        transfer_capacity_refusal(&seismic::TransferError::Execution(
+            seismic::ExecutionError::DeviceLost("lost".into())
+        )),
+        None
+    );
+
+    // 3. WeightImportError classifier: typed Refused, Allocation(Tensor), Submit(Capacity)
+    //    preserve contract + required bytes; fatal errors return None.
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Refused {
+            contract: seismic::Contract::Upload,
+            required: 16 * MIB,
+            available: 0,
+            reason: "ledger refused".into(),
+        }),
+        Some((seismic::Contract::Upload, 16 * MIB))
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Refused {
+            contract: seismic::Contract::DeviceOnly,
+            required: 8 * MIB,
+            available: 0,
+            reason: "vram full".into(),
+        }),
+        Some((seismic::Contract::DeviceOnly, 8 * MIB))
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Allocation(
+            crate::AllocationError::Tensor(seismic::TensorError::Execution(dev_refused)),
+        )),
+        Some((seismic::Contract::Upload, 4 * MIB))
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Submit(
+            crate::SubmitError::Capacity(crate::CapacityError::new(
+                crate::ResourceKind::HostStaging,
+                12 * MIB,
+                0,
+            )),
+        )),
+        Some((seismic::Contract::Upload, 12 * MIB))
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Submit(
+            crate::SubmitError::Capacity(crate::CapacityError::new(
+                crate::ResourceKind::DeviceMemory,
+                6 * MIB,
+                0,
+            )),
+        )),
+        Some((seismic::Contract::DeviceOnly, 6 * MIB))
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Submit(
+            crate::SubmitError::Capacity(crate::CapacityError::unspecified(
+                crate::ResourceKind::DeviceMemory,
+            )),
+        )),
+        Some((seismic::Contract::DeviceOnly, 1))
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Invalid("corrupt".into())),
+        None
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Device("driver error".into())),
+        None
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Submit(
+            crate::SubmitError::Device(crate::DeviceError::Lost("lost".into())),
+        )),
+        None
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Allocation(
+            crate::AllocationError::Tensor(seismic::TensorError::Execution(
+                seismic::ExecutionError::DeviceLost("lost".into()),
+            )),
+        )),
+        None
+    );
+    assert_eq!(
+        weight_import_capacity_refusal(&crate::WeightImportError::Allocation(
+            crate::AllocationError::Thread("spawn failed".into()),
+        )),
+        None
+    );
 }
 
 #[cfg(test)]

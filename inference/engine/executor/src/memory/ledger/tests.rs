@@ -7688,3 +7688,127 @@ fn metal_own_current_allocated_size_is_not_double_counted_as_others_wired() {
     ledger.change(|_| weights.entry().freed(&weights.entry().change(), HELD, Wired));
     drop(weights);
 }
+
+/// Regression for non-yielding transient rehome charges (`DeviceLedgers::with_transient_charges`):
+/// - At `allocatable == 0` (entire budget held by committed + `CacheKind::Bank`),
+///   `with_transient_charges` refuses cleanly with a typed capacity refusal and
+///   NEVER yields `CacheKind::Bank` / `CacheKind::Prefix`.
+/// - Even when `allocatable > 0` while `unclaimed_transient_room() == 0`
+///   (e.g. unbacked cache or another claim holds the remaining budget),
+///   `with_transient_charges` refuses without yielding any cache.
+/// - Once genuine unclaimed room opens (`unclaimed_transient_room() >= bytes`),
+///   transient allocations succeed and immediately return their reservation on
+///   drop so subsequent batches observe exact live `unclaimed_transient_room()`.
+#[test]
+fn with_transient_charges_never_yields_cache_and_refuses_at_zero_allocatable() {
+    const MB: u64 = 1 << 20;
+    const TOTAL: u64 = 8 * MB;
+    const ALLOC_WORDS: u64 = 16 * 1024; // 64 KiB in u32 elements
+
+    let catalog = seismic::Devices::discover(&[]).expect("device catalog");
+    let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+        .expect("CPU backend opens");
+    let scope = Ledgers::new();
+    let figures = Reading::device(TOTAL, TOTAL, crate::domain::fixtures::NO_LAG);
+    let (ledgers, _) = DeviceLedgers::open_in(&scope, &device, shape()).read_scripted(figures);
+    let ledger = ledgers.device().clone();
+    let records_pool = ledger.pool_block(
+        PoolClass::PRIMARY_RECORDS,
+        NonZeroU64::new(MB).expect("non-zero block"),
+    );
+    let state_pool = ledger.pool_block(
+        PoolClass::HistoryState,
+        NonZeroU64::new(MB).expect("non-zero block"),
+    );
+
+    // 1. Fill the entire budget: 4 MiB committed + 4 MiB backed `CacheKind::Bank`.
+    //    `allocatable == 0`, `free == 0`, `unclaimed_transient_room() == 0`.
+    let weights = commit(&ledger, 4 * MB);
+    let bank = ledger.cached(CacheKind::Bank, 4 * MB).expect("bank fits");
+    assert_eq!(ledger.estimate().allocatable(), 0);
+    assert_eq!(ledger.estimate().unclaimed_transient_room(), 0);
+
+    let err = ledgers
+        .with_transient_charges(&device, CommittedKind::Upload, |charges| {
+            seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+        })
+        .expect_err("transient upload must refuse at zero allocatable");
+    assert!(
+        err.capacity_refusal().is_some(),
+        "transient refusal must preserve typed capacity refusal, got {err:?}"
+    );
+    assert_eq!(
+        bank.bytes(),
+        4 * MB,
+        "non-yielding transient charges must never yield CacheKind::Bank"
+    );
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), 4 * MB);
+    assert_eq!(ledger.estimate().releasing(), 0);
+
+    // 2. Even when `allocatable > 0` (2 MiB unallocated `CacheKind::Prefix` +
+    //    2 MiB backed `CacheKind::Bank`), `free == 0` so
+    //    `unclaimed_transient_room() == 0`: must still refuse and NEVER yield
+    //    either `CacheKind::Prefix` or `CacheKind::Bank`.
+    drop(bank);
+    ledger.change(|_| {
+        records_pool
+            .blocks
+            .freed(&records_pool.blocks.change(), 4 * MB, Pageable);
+    });
+    let mut clock = Clock::new();
+    let bank2 = ledger.cached(CacheKind::Bank, 2 * MB).expect("2 MiB bank fits");
+    let prefix = ledger
+        .cache(CacheKind::Prefix, 2 * MB, Reclaim::Unbacked)
+        .expect("2 MiB unbacked prefix fits");
+    assert_eq!(ledger.estimate().allocatable(), 2 * MB);
+    assert_eq!(ledger.estimate().free(), 0);
+    assert_eq!(ledger.estimate().unclaimed_transient_room(), 0);
+
+    let err2 = ledgers
+        .with_transient_charges(&device, CommittedKind::Upload, |charges| {
+            seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+        })
+        .expect_err("transient upload must refuse when free == 0 even if allocatable > 0");
+    assert!(err2.capacity_refusal().is_some());
+    assert_eq!(bank2.bytes(), 2 * MB, "CacheKind::Bank must remain untouched");
+    assert_eq!(prefix.bytes(), 2 * MB, "CacheKind::Prefix must remain untouched");
+    assert_eq!(ledger.estimate().releasing(), 0);
+
+    // 3. Once genuine unclaimed room opens (+1 MiB), transient allocations
+    //    succeed across consecutive batches without yielding caches or
+    //    retaining a stale peak reservation between drops.
+    let expanded = Reading::device(TOTAL + MB, 3 * MB, crate::domain::fixtures::NO_LAG);
+    ledger.read(ledger.sampled(clock.next()), expanded);
+    let room_before = ledger.estimate().unclaimed_transient_room();
+    assert_eq!(room_before, MB);
+
+    ledgers.with_transient_charges(&device, CommittedKind::Upload, |charges| {
+        let first = seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+            .expect("first transient allocation fits unclaimed room");
+        let after_first = ledger.estimate().unclaimed_transient_room();
+        assert!(after_first < room_before);
+        drop(first);
+        let second = seismic::Tensor::zeros(charges, seismic::Element::u32(), &[ALLOC_WORDS])
+            .expect("second transient allocation fits live unclaimed room");
+        assert!(
+            ledger.estimate().unclaimed_transient_room() >= after_first,
+            "second sequential transient allocation must reuse or stay within first batch footprint"
+        );
+        drop(second);
+    });
+    assert_eq!(
+        ledger.estimate().unclaimed_transient_room(),
+        room_before,
+        "exiting with_transient_charges must close holders and return all transient room"
+    );
+    assert_eq!(bank2.bytes(), 2 * MB);
+    assert_eq!(prefix.bytes(), 2 * MB);
+
+    drop((prefix, bank2, weights));
+    ledger.change(|_| {
+        records_pool
+            .blocks
+            .freed(&records_pool.blocks.change(), 2 * MB, Pageable);
+    });
+    drop((records_pool, state_pool));
+}

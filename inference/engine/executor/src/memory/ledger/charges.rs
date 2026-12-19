@@ -20,6 +20,13 @@ use super::vocabulary::{CommittedKind, Holding, PoolClass};
 pub(super) struct Record {
     pub(super) ledger: Ledger,
     pub(super) id: EntryId,
+    /// When `true`, [`seismic::memory::Entry::take`] admits only genuinely
+    /// unclaimed free room ([`State::entry_take_unclaimed`]) without ever
+    /// yielding live cache entries (`Bank`, `Prefix`, `Drafter`, etc.), and
+    /// [`seismic::memory::Entry::freed`] releases freed bytes back to
+    /// `unclaimed_transient_room` immediately rather than retaining a peak
+    /// reservation across batches.
+    non_yielding: bool,
     /// What runs as the holder is gone ([`Holder`]).
     closing: std::sync::Mutex<Closing>,
 }
@@ -40,6 +47,10 @@ pub(super) struct Holder(Arc<Record>);
 impl Holder {
     pub(super) fn new(ledger: Ledger, id: EntryId) -> Self {
         Self(Arc::new(Record::new(ledger, id)))
+    }
+
+    pub(super) fn new_unclaimed(ledger: Ledger, id: EntryId) -> Self {
+        Self(Arc::new(Record::new_unclaimed(ledger, id)))
     }
 
     /// The entry, as Seismic charges it.
@@ -81,7 +92,11 @@ impl Drop for Record {
 
 impl Record {
     pub(super) fn new(ledger: Ledger, id: EntryId) -> Self {
-        Self { ledger, id, closing: std::sync::Mutex::new(Closing::Open(Vec::new())) }
+        Self { ledger, id, non_yielding: false, closing: std::sync::Mutex::new(Closing::Open(Vec::new())) }
+    }
+
+    pub(super) fn new_unclaimed(ledger: Ledger, id: EntryId) -> Self {
+        Self { ledger, id, non_yielding: true, closing: std::sync::Mutex::new(Closing::Open(Vec::new())) }
     }
 
     /// `charge`, a record of an OS effect of the process's memory, made
@@ -122,7 +137,13 @@ impl seismic::memory::Entry for Record {
     }
 
     fn take(&self, _change: &seismic::memory::Change, bytes: u64, wiring: seismic::memory::Wiring) -> Result<(), seismic::memory::Refused> {
-        self.charge(|state| state.entry_take(&self.ledger.store.identity, self.id, bytes, wiring))
+        self.charge(|state| {
+            if self.non_yielding {
+                state.entry_take_unclaimed(&self.ledger.store.identity, self.id, bytes, wiring)
+            } else {
+                state.entry_take(&self.ledger.store.identity, self.id, bytes, wiring)
+            }
+        })
     }
 
     fn take_unclaimed(
@@ -143,7 +164,7 @@ impl seismic::memory::Entry for Record {
     /// recorded, so it never frees more than the entry holds.
     fn freed(&self, _change: &seismic::memory::Change, bytes: u64, wiring: seismic::memory::Wiring) {
         if let Some(mut state) = self.ledger.unpoisoned() {
-            state.entry_freed(self.id, bytes, wiring);
+            state.entry_freed_with(self.id, bytes, wiring, self.non_yielding);
         }
     }
 
@@ -389,6 +410,10 @@ impl State {
     /// # Panics
     /// For a pooled holding, as [`Self::entry_take`].
     fn entry_freed(&mut self, id: EntryId, bytes: u64, wiring: seismic::memory::Wiring) {
+        self.entry_freed_with(id, bytes, wiring, false);
+    }
+
+    fn entry_freed_with(&mut self, id: EntryId, bytes: u64, wiring: seismic::memory::Wiring, shrink_transient: bool) {
         let entry = *self.entry(id);
         assert!(!entry.holding.pooled(), "invariant violated: {:?} is freed; the pool's entry frees its granules", entry.holding);
         if wiring == seismic::memory::Wiring::Wired {
@@ -406,11 +431,15 @@ impl State {
         self.allocated -= released;
         self.allocate(id, allocated);
         // A pool's entry holds spare granules that follow `allocated`; an
-        // import's upload window (`CommittedKind::Upload`) and an in-process
-        // measurement's room (`CommittedKind::Measurement`) are reusable peak
-        // reservations across batches/points, released whole when their holder
-        // drops.
-        if !matches!(entry.holding, Holding::Pool(_) | Holding::Committed(CommittedKind::Upload | CommittedKind::Measurement)) {
+        // import's pre-claimed upload window (`CommittedKind::Upload`) and an
+        // in-process measurement's room (`CommittedKind::Measurement`) are
+        // reusable peak reservations across batches/points, released whole when
+        // their holder drops. Non-yielding transient charges (`shrink_transient`)
+        // have no pre-claimed reservation and release freed bytes immediately
+        // so `Estimate::unclaimed_transient_room` remains exact across batches.
+        if shrink_transient
+            || !matches!(entry.holding, Holding::Pool(_) | Holding::Committed(CommittedKind::Upload | CommittedKind::Measurement))
+        {
             let next = entry.bytes.saturating_sub(held).max(entry.reserved_floor).max(allocated);
             self.resize(id, next);
         }
@@ -425,6 +454,17 @@ impl Ledger {
     pub(super) fn growing(&self, kind: CommittedKind) -> Record {
         let id = self.state().insert_for_rank(Holding::Committed(kind), 0, self.rank);
         Record::new(self.clone(), id)
+    }
+
+    /// Like [`Self::growing`], but returns a [`Holder`] whose entry admits
+    /// allocations strictly from genuinely unclaimed free room
+    /// ([`State::entry_take_unclaimed`]) without ever yielding live cache
+    /// entries (`Bank`, `Prefix`, `Drafter`, etc.), releases freed direct
+    /// allocations immediately, and fires [`seismic::memory::Entry::on_close`]
+    /// hooks on drop so carved idle blocks never leak.
+    pub(super) fn growing_unclaimed(&self, kind: CommittedKind) -> Holder {
+        let id = self.state().insert_for_rank(Holding::Committed(kind), 0, self.rank);
+        Holder::new_unclaimed(self.clone(), id)
     }
 
     /// The store's granule pool of `class` opened with blocks of `block`

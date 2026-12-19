@@ -480,10 +480,11 @@ pub(super) struct Commitment {
     /// missing experts remained on disk; suppresses redundant spawns on every
     /// flight boundary until idle (`allow_disk_fill == true`) or slots change.
     pub(super) rehome_deferred_disk: Option<(u64, u64)>,
-    /// Whether the most recent `from_disk` rehome paused because live UMA
-    /// headroom dropped below the store's OS supply reserve; cleared once live
-    /// UMA headroom recovers or bank slots change.
-    pub(super) rehome_headroom_blocked: bool,
+    /// Structured headroom/capacity pause recorded when the most recent rehome
+    /// paused for live UMA slab-fault supply pressure or a transient capacity
+    /// refusal; cleared once all blocking conditions recover or bank slots
+    /// change.
+    pub(super) rehome_headroom_block: Option<super::RehomeHeadroomBlock>,
     /// Serializes concurrent [`ShrinkRequest::SyncReclaim`] calls on this tier
     /// outside the commitment lock. Never acquired by domain resize methods.
     reclaim_lock: Arc<Mutex<()>>,
@@ -496,7 +497,7 @@ impl Commitment {
             resize: TierResize::Idle,
             running: None,
             rehome_deferred_disk: None,
-            rehome_headroom_blocked: false,
+            rehome_headroom_block: None,
             reclaim_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -515,6 +516,77 @@ impl Commitment {
             &self.resize,
             TierResize::Growing { growing, backing: true } if !growing.is_done()
         )
+    }
+
+    /// Apply the completed outcome of [`TierResize::Rehoming`], transitioning
+    /// back to [`TierResize::Idle`] on `Ok` (recording any structured
+    /// [`super::RehomeHeadroomBlock`] or active-decode disk deferral) or to
+    /// [`TierResize::Broken`] on a genuine non-capacity `Err`.
+    pub(super) fn finish_rehome(
+        &mut self,
+        host_slots: u64,
+        outcome: Result<super::RehomeOutcome, String>,
+    ) -> Result<bool, String> {
+        match outcome {
+            Ok(outcome) => {
+                let slots = self.slots.load(Ordering::Acquire);
+                if outcome.deferred_for_disk && !outcome.changed {
+                    self.rehome_deferred_disk = Some((slots, host_slots));
+                } else {
+                    self.rehome_deferred_disk = None;
+                }
+                self.rehome_headroom_block = outcome.headroom_block;
+                self.resize = TierResize::Idle;
+                Ok(outcome.changed || outcome.headroom_block.is_some())
+            }
+            Err(reason) => {
+                self.resize = TierResize::Broken(reason.clone());
+                Err(reason)
+            }
+        }
+    }
+
+    /// Check whether any standing [`Self::rehome_headroom_block`] has cleared
+    /// (requiring fresh ledger readings and sufficient unclaimed transient room
+    /// for contract capacity refusals, plus live UMA slab-fault headroom when
+    /// `uma_slab_fault` is set), clearing the block only once every condition
+    /// passes so rehome never hot-spins.
+    pub(super) fn check_rehome_headroom_gate(
+        &mut self,
+        device: &seismic::Device,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        tiered: bool,
+        allow_disk: bool,
+    ) -> bool {
+        let Some(block) = self.rehome_headroom_block else {
+            return true;
+        };
+        if block.uma_slab_fault {
+            if !allow_disk {
+                return false;
+            }
+            if !tiered {
+                const REHOME_DISK_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+                let sample = device.host_sample();
+                if !ledgers
+                    .of(BankTier::Bank)
+                    .estimate()
+                    .allows_uma_slab_fault(&sample, block.required_bytes.max(REHOME_DISK_BATCH_BYTES))
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(contract) = block.contract {
+            let ledger = ledgers.of_contract(device, contract);
+            if ledger.readings() <= block.blocked_readings
+                || ledger.estimate().unclaimed_transient_room() < block.required_bytes
+            {
+                return false;
+            }
+        }
+        self.rehome_headroom_block = None;
+        true
     }
 }
 
@@ -1969,22 +2041,7 @@ impl ExpertBank {
         let mut commitment = self.commitment();
         match &commitment.resize {
             TierResize::Rehoming(rehoming) => match rehoming.ended() {
-                Some(Ok(outcome)) => {
-                    let slots = commitment.slots.load(Ordering::Acquire);
-                    let host_slots = self.host_slots();
-                    if outcome.deferred_for_disk && !outcome.changed {
-                        commitment.rehome_deferred_disk = Some((slots, host_slots));
-                    } else {
-                        commitment.rehome_deferred_disk = None;
-                    }
-                    commitment.rehome_headroom_blocked = outcome.stopped_by_headroom;
-                    commitment.resize = TierResize::Idle;
-                    Ok(())
-                }
-                Some(Err(reason)) => {
-                    commitment.resize = TierResize::Broken(reason.clone());
-                    Err(reason)
-                }
+                Some(outcome) => commitment.finish_rehome(self.host_slots(), outcome).map(|_| ()),
                 None => Ok(()),
             },
             TierResize::Broken(reason) => Err(reason.clone()),
@@ -1993,19 +2050,19 @@ impl ExpertBank {
     }
 
     pub(super) fn rehome_headroom_blocked(&self) -> bool {
-        self.commitment().rehome_headroom_blocked
+        self.commitment().rehome_headroom_block.is_some()
     }
 
     /// Whether a serving-time background rehome wants a flight gap right now
     /// (suppresses unnecessary pipeline breaks when active-decode disk fill is
-    /// already known to be deferred at the current slot counts or UMA headroom
-    /// is currently blocked).
+    /// already known to be deferred at the current slot counts or headroom /
+    /// capacity is currently blocked).
     pub(super) fn rehome_wants_gap(&self) -> bool {
         if !self.needs_rehome() || (self.plan.tiered() && self.host_growing()) {
             return false;
         }
         let commitment = self.commitment();
-        if commitment.resizing() || commitment.rehome_headroom_blocked {
+        if commitment.resizing() || commitment.rehome_headroom_block.is_some() {
             return false;
         }
         let slots = commitment.slots.load(Ordering::Acquire);
@@ -2036,24 +2093,7 @@ impl ExpertBank {
         if !allow_disk && commitment.rehome_deferred_disk == Some((slots, host_slots)) {
             return false;
         }
-        if commitment.rehome_headroom_blocked {
-            if !allow_disk {
-                return false;
-            }
-            if !self.plan.tiered() {
-                const REHOME_DISK_BATCH_BYTES: u64 = 16 * 1024 * 1024;
-                let sample = self.device.host_sample();
-                if !ledgers
-                    .of(BankTier::Bank)
-                    .estimate()
-                    .allows_uma_slab_fault(&sample, REHOME_DISK_BATCH_BYTES)
-                {
-                    return false;
-                }
-            }
-            commitment.rehome_headroom_blocked = false;
-        }
-        true
+        commitment.check_rehome_headroom_gate(&self.device, ledgers, self.plan.tiered(), allow_disk)
     }
 
     /// Start background idle-boundary home rehoming and missing-expert fill on
@@ -2100,24 +2140,9 @@ impl ExpertBank {
         let Some(outcome) = rehoming.ended() else {
             return Ok(false);
         };
-        match outcome {
-            Ok(outcome) => {
-                let slots = commitment.slots.load(Ordering::Acquire);
-                let host_slots = self.host_slots();
-                if outcome.deferred_for_disk && !outcome.changed {
-                    commitment.rehome_deferred_disk = Some((slots, host_slots));
-                } else {
-                    commitment.rehome_deferred_disk = None;
-                }
-                commitment.rehome_headroom_blocked = outcome.stopped_by_headroom;
-                commitment.resize = TierResize::Idle;
-                Ok(outcome.changed || outcome.stopped_by_headroom)
-            }
-            Err(reason) => {
-                commitment.resize = TierResize::Broken(reason.clone());
-                Err(DomainError::invariant(reason))
-            }
-        }
+        commitment
+            .finish_rehome(self.host_slots(), outcome)
+            .map_err(DomainError::invariant)
     }
 
     /// Drain settled blocks owed to the OS/driver from `stores`'s pool at a
@@ -2305,7 +2330,7 @@ impl ExpertBank {
             Some(Ok((grown, spent))) => {
                 let slots = commitment.slots.load(Ordering::Acquire);
                 tracing::info!("the expert bank's growth ended at {slots} slots, {spent}: {grown:?}");
-                commitment.rehome_headroom_blocked = false;
+                commitment.rehome_headroom_block = None;
                 commitment.rehome_deferred_disk = None;
                 commitment.resize = TierResize::Idle;
                 Ok(Some(grown))
@@ -2483,7 +2508,7 @@ impl ExpertBank {
                     if commitment.resizing() {
                         return Ok(BankStep::Running);
                     }
-                    commitment.rehome_headroom_blocked = false;
+                    commitment.rehome_headroom_block = None;
                     commitment.rehome_deferred_disk = None;
                     let (from, charged) = (commitment.slots.load(Ordering::Acquire), stores.charged());
                     let Some(Evicted { slots, records, trip, .. }) =
@@ -2651,7 +2676,7 @@ impl ExpertBank {
                 let ReclaimPreempt { growing: stopped, rehoming: stopped_rehome, retiring } = match tier {
                     BankTier::Bank => {
                         let mut commitment = self.commitment();
-                        commitment.rehome_headroom_blocked = false;
+                        commitment.rehome_headroom_block = None;
                         commitment.rehome_deferred_disk = None;
                         commitment.resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError::Invariant(r)))?
                     }
@@ -4089,7 +4114,7 @@ mod rise_gate_tests {
                 }
                 Ok(RehomeOutcome {
                     changed: true,
-                    stopped_by_headroom: false,
+                    headroom_block: None,
                     deferred_for_disk: false,
                 })
             },
@@ -4111,5 +4136,147 @@ mod rise_gate_tests {
         done.wait_ready();
         resize.finish_reclaiming();
         assert!(matches!(resize, TierResize::Idle));
+    }
+
+    #[test]
+    fn rehome_upload_capacity_refusal_pauses_without_breaking_bank_or_spinning() {
+        use super::{Commitment, Rehoming, TierResize};
+        use crate::CompletionWake;
+        use crate::experts::bank::{RehomeHeadroomBlock, RehomeOutcome};
+        use crate::memory::ledger::{CacheKind, CommittedKind, DeviceLedgers, Ledgers, LoadShape, PoolClass};
+        use crate::memory::supply::Reading;
+        use crate::storage_thread::StorageThread;
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        const MIB: u64 = 1 << 20;
+        const TOTAL: u64 = 32 * MIB;
+        const REQUIRED: u64 = 4 * MIB;
+
+        let catalog = seismic::Devices::discover(&[]).expect("device catalog");
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("CPU backend opens");
+        let scope = Ledgers::new();
+        let t0 = Instant::now();
+        let initial = Reading::device(TOTAL, TOTAL, crate::domain::fixtures::NO_LAG);
+        let (ledgers, _) = DeviceLedgers::open_in(
+            &scope,
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        )
+        .read_scripted(initial);
+        let upload_ledger = ledgers.of_contract(&device, seismic::Contract::Upload).clone();
+        let _pool = upload_ledger.pool_block(
+            PoolClass::PRIMARY_RECORDS,
+            NonZeroU64::new(MIB).expect("non-zero block"),
+        );
+
+        // Fill the entire 32 MiB budget (16 MiB committed + 16 MiB Bank cache) so
+        // `unclaimed_transient_room() == 0`.
+        let committed = upload_ledger
+            .change(|keeping| {
+                upload_ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 16 * MIB)
+            })
+            .expect("committed fits");
+        upload_ledger
+            .change(|_| {
+                committed
+                    .entry()
+                    .take(&committed.entry().change(), 16 * MIB, seismic::memory::Wiring::Pageable)
+            })
+            .expect("committed backed");
+        let bank_cache = upload_ledger
+            .cached(CacheKind::Bank, 16 * MIB)
+            .expect("bank cache fits");
+        assert_eq!(upload_ledger.estimate().unclaimed_transient_room(), 0);
+        let blocked_readings = upload_ledger.readings();
+
+        // 1. A background rehome pass that pauses on an Upload capacity refusal
+        //    returns `Ok(RehomeOutcome { headroom_block: Some(...) })`: harvesting
+        //    via `finish_rehome` transitions `TierResize::Rehoming` back to
+        //    `TierResize::Idle` (NEVER `TierResize::Broken`), signals `Ok(true)`
+        //    so the owner takes a fresh reading, and records the block.
+        let thread = StorageThread::start("test-rehome-upload-pause").expect("storage thread");
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = thread.run(CompletionWake::new(|| {}), move || {
+            Ok(RehomeOutcome {
+                changed: false,
+                headroom_block: Some(RehomeHeadroomBlock {
+                    required_bytes: REQUIRED,
+                    contract: Some(seismic::Contract::Upload),
+                    uma_slab_fault: false,
+                    blocked_readings,
+                }),
+                deferred_for_disk: false,
+            })
+        });
+        let mut commitment = Commitment::new(Arc::new(std::sync::atomic::AtomicU64::new(16)));
+        commitment.resize = TierResize::Rehoming(Rehoming { stop, done: done.clone() });
+        done.wait_ready();
+        let outcome = match &commitment.resize {
+            TierResize::Rehoming(rehoming) => rehoming.ended().expect("rehome finished"),
+            _ => unreachable!("just set Rehoming"),
+        };
+        let needs_reading = commitment
+            .finish_rehome(0, outcome)
+            .expect("upload capacity pause must never break the bank");
+        assert!(needs_reading, "headroom pause must signal owner to refresh readings");
+        assert!(matches!(commitment.resize, TierResize::Idle));
+        assert_eq!(
+            commitment.rehome_headroom_block,
+            Some(RehomeHeadroomBlock {
+                required_bytes: REQUIRED,
+                contract: Some(seismic::Contract::Upload),
+                uma_slab_fault: false,
+                blocked_readings,
+            })
+        );
+
+        // 2. Spin-free retry gating: same reading (`readings == blocked_readings`)
+        //    stays gated even across repeated polls (`false`), never hot-spinning.
+        assert!(
+            !commitment.check_rehome_headroom_gate(&device, &ledgers, false, true),
+            "must not retry before a newer reading arrives"
+        );
+        assert!(commitment.rehome_headroom_block.is_some());
+
+        // 3. New reading arrives (`readings > blocked_readings`), but unclaimed
+        //    room is still only 2 MiB (< 4 MiB required): stays gated (`false`).
+        upload_ledger.read(
+            upload_ledger.sampled(t0 + Duration::from_secs(1)),
+            Reading::device(TOTAL + 2 * MIB, 2 * MIB, crate::domain::fixtures::NO_LAG),
+        );
+        assert!(upload_ledger.readings() > blocked_readings);
+        assert_eq!(upload_ledger.estimate().unclaimed_transient_room(), 2 * MIB);
+        assert!(
+            !commitment.check_rehome_headroom_gate(&device, &ledgers, false, true),
+            "must stay gated while unclaimed upload room (2 MiB) < required (4 MiB)"
+        );
+        assert!(commitment.rehome_headroom_block.is_some());
+
+        // 4. New reading arrives with 4 MiB unclaimed room (>= required):
+        //    gate opens (`true`) and clears `rehome_headroom_block`.
+        upload_ledger.read(
+            upload_ledger.sampled(t0 + Duration::from_secs(2)),
+            Reading::device(TOTAL + REQUIRED, REQUIRED, crate::domain::fixtures::NO_LAG),
+        );
+        assert_eq!(upload_ledger.estimate().unclaimed_transient_room(), REQUIRED);
+        assert!(
+            commitment.check_rehome_headroom_gate(&device, &ledgers, false, true),
+            "gate must open once fresh reading provides >= required unclaimed upload room"
+        );
+        assert!(commitment.rehome_headroom_block.is_none());
+
+        // 5. Genuine non-capacity errors still break the tier cleanly.
+        let fatal = commitment.finish_rehome(0, Err("fatal artifact corruption".into()));
+        assert!(fatal.is_err());
+        assert!(matches!(commitment.resize, TierResize::Broken(_)));
+
+        upload_ledger.change(|_| {
+            committed
+                .entry()
+                .freed(&committed.entry().change(), 16 * MIB, seismic::memory::Wiring::Pageable)
+        });
+        drop((bank_cache, committed));
     }
 }

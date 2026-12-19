@@ -940,6 +940,18 @@ impl Estimate {
         self.budget().saturating_sub(self.allocated.saturating_add(self.read.credited))
     }
 
+    /// Unclaimed free room available to a non-yielding transient allocation
+    /// (such as idle-boundary rehome wave-copy scratch or `<= 16 MiB` disk
+    /// import upload buffers): bounded by physical [`Self::allocatable`],
+    /// free room beyond [`Self::guarantee`], and `budget - held_now - credited`
+    /// (matching [`State::entry_take_unclaimed`] so pre-checks and charges
+    /// share one authority and never silently yield cache).
+    pub fn unclaimed_transient_room(&self) -> u64 {
+        self.allocatable()
+            .min(self.free().saturating_sub(self.guarantee()))
+            .min(self.budget().saturating_sub(self.held_now().saturating_add(self.credited())))
+    }
+
     /// The speed guarantee: free room the bank's target leaves for growth
     /// that arrives within one reading, others' rise since the reading
     /// before. Nothing of the process's own grows unreserved: a request's
