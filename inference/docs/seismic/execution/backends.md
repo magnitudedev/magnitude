@@ -14,7 +14,7 @@ No backend may silently change numerical modes, replace an unavailable operation
 
 | Backend | Native execution concerns |
 | --- | --- |
-| CPU | One process-wide worker pool (a participant per physical performance core, the submitter included); a native submission runs as one pool job with a barrier between launches, each launch using at most as many participants as it has work items; host address bindings, dependency completion and the required saved/restored floating environment. |
+| CPU | One process-wide worker pool (a participant per physical performance core, the submitter included, plus SMT siblings where available); `SEISMIC_CPU_THREADS` bounds its total participants so a multi-process host can keep the pools from competing for the same cores; a native submission runs as one pool job with a barrier between launches, each launch using at most as many participants as it has work items; host address bindings, dependency completion and the required saved/restored floating environment. |
 | Metal | Pipeline and resource bindings, command encoding/submission (a submission's independent launches together in concurrent encoders, the encoders in order: see Ordering and completion), residency where required, synchronization and command completion. |
 | CUDA | Module/function bindings, streams/events, dispatch and synchronization (a replayed submission's launches as a graph in stream order: see Ordering and completion), and any selected native allocation/mapping lifecycle. |
 

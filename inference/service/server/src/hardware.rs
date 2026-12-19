@@ -435,6 +435,8 @@ fn snapshot(
         .cores()
         .map_err(InventoryError::Internal)?
         .get();
+    let cpu_pool_cores = seismic::threads::cpu_threads()
+        .map_or(cpu_pool_cores, |limit| cpu_pool_cores.min(limit.get()));
     Ok(HardwareSnapshot {
         captured_at: u64::try_from(captured_at).map_err(|error| internal(&error))?,
         platform: std::env::consts::OS.to_owned(),

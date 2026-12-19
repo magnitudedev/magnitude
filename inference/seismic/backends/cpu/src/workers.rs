@@ -719,6 +719,19 @@ pub enum LaunchFailure {
     Scratch(ExecutionError),
 }
 
+/// The physical and maximum total participant counts of a host pool for
+/// `physical` cores under `limit` (`SEISMIC_CPU_THREADS`): the cap bounds
+/// every participant, lowering the physical count where it is smaller and the
+/// SMT siblings where it falls between the physical count and their sum.
+fn host_pool_sizes(physical: usize, limit: Option<std::num::NonZeroUsize>) -> (usize, usize) {
+    let max_units = seismic_lang::cpu::CPU_MAX_UNITS as usize;
+    let physical = physical.clamp(1, max_units);
+    let limit = limit.map(|limit| limit.get().min(max_units));
+    let physical = limit.map_or(physical, |limit| physical.min(limit));
+    let max_total = limit.unwrap_or(max_units);
+    (physical, max_total)
+}
+
 impl Workers {
     /// A pool of `count` participants (at least one): the submitting thread
     /// and `count - 1` pool threads.
@@ -733,12 +746,12 @@ impl Workers {
 
     /// A host pool of `physical` physical-core participants plus any available
     /// SMT sibling participants (pinned after the physical cores) for
-    /// bandwidth-bound single-row decode launches.
+    /// bandwidth-bound single-row decode launches, bounded by the process's
+    /// [`seismic_threads::cpu_threads`] cap where it sets one.
     pub(crate) fn new_host(physical: usize) -> Result<Self, std::io::Error> {
-        let max_units = seismic_lang::cpu::CPU_MAX_UNITS as usize;
-        let physical = physical.clamp(1, max_units);
+        let (physical, max_total) = host_pool_sizes(physical, seismic_threads::cpu_threads());
         #[cfg(target_os = "linux")]
-        let (total, pinned) = match seismic_threads::affinity::physical_then_smt_cpus(physical, max_units) {
+        let (total, pinned) = match seismic_threads::affinity::physical_then_smt_cpus(physical, max_total) {
             Some(cpus) => (cpus.len(), Some(cpus)),
             None => (physical, distinct_physical_cpus(physical)),
         };
@@ -1140,6 +1153,23 @@ mod tests {
                 .collect(),
             ordered: AtomicBool::new(true),
         }
+    }
+
+    /// The host pool's participants never exceed the process's
+    /// `SEISMIC_CPU_THREADS` cap: a cap below the physical cores lowers both
+    /// counts, one above them leaves room for SMT siblings up to the cap, and
+    /// no cap leaves the machine's units and participants.
+    #[test]
+    fn host_pool_sizes_never_exceed_the_process_cap() {
+        let limit = |workers| Some(std::num::NonZeroUsize::new(workers).unwrap());
+        assert_eq!(host_pool_sizes(8, None), (8, seismic_lang::cpu::CPU_MAX_UNITS as usize));
+        assert_eq!(host_pool_sizes(8, limit(4)), (4, 4));
+        assert_eq!(host_pool_sizes(8, limit(8)), (8, 8));
+        assert_eq!(host_pool_sizes(8, limit(12)), (8, 12));
+        assert_eq!(host_pool_sizes(0, None), (1, seismic_lang::cpu::CPU_MAX_UNITS as usize));
+        assert_eq!(host_pool_sizes(0, Some(std::num::NonZeroUsize::MIN)), (1, 1));
+        let (physical, max_total) = host_pool_sizes(8, limit(4096));
+        assert_eq!((physical, max_total), (8, seismic_lang::cpu::CPU_MAX_UNITS as usize));
     }
 
     #[test]

@@ -404,7 +404,8 @@ mod schema {
         /// The host's logical CPUs (hardware threads) in that topology: a VM's vCPUs.
         pub logical_cpus: usize,
         /// The cores the engine's CPU pool runs on: the performance cores this process may run
-        /// on, under its CPU quota, one thread each.
+        /// on, under its CPU quota, one thread each, bounded by `SEISMIC_CPU_THREADS` where the
+        /// host sets one.
         pub cpu_pool_cores: usize,
         /// Engine build identity: engine version plus kernel bundle identity.
         pub native_build: String,
