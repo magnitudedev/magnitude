@@ -126,6 +126,7 @@ fn controls(sampling: SamplingControls) -> GenerationControls {
         reasoning_budget: None,
         suppressed_tokens: BTreeSet::new(),
         prompt_cache: PromptCache::Allowed { partition: None },
+        logprobs: None,
     }
 }
 
@@ -149,6 +150,7 @@ fn limits(tokenizer: &ByteBpeTokenizer, context_tokens: usize) -> ModelLimits {
         output_capacity: 8,
         forced_quantum: 4,
         method: MethodPolicy::Plain,
+        logprobs: false,
     }
 }
 
@@ -241,6 +243,32 @@ fn generation_options_forward_all_sampling_shaping_options() {
             ),
             Err(ChatError::InvalidRequest(_))
         ));
+    }
+}
+
+#[test]
+fn log_probabilities_are_read_only_from_a_load_that_serves_them() {
+    let tokenizer = tokenizer();
+    let prepared = prepared(&tokenizer, "");
+    let requested = GenerationControls {
+        logprobs: Some(0),
+        ..controls(identity_sampling())
+    };
+    for serves in [false, true] {
+        let options = generation_options(
+            &prepared,
+            prepared.prompt_tokens(),
+            &requested,
+            &tokenizer,
+            &ModelLimits {
+                logprobs: serves,
+                ..limits(&tokenizer, 128)
+            },
+        );
+        match serves {
+            true => assert!(options.unwrap().logprobs),
+            false => assert!(matches!(options, Err(ChatError::InvalidRequest(_)))),
+        }
     }
 }
 
@@ -454,6 +482,7 @@ fn token_stream_is_chunk_invariant_and_stops_before_semantic_parsing() {
                 .feed(&OutputToken {
                     index,
                     token: TokenId(u32::from(byte)),
+                    logprobs: None,
                 })
                 .unwrap(),
         );
@@ -530,6 +559,7 @@ fn json_constrained_generation_starts_with_and_without_forced_runs() {
             },
             seed: 0,
             forced_quantum,
+            logprobs: false,
             method: magnitude_generation::MethodChoice::Plain,
             end_of_generation: EndOfGeneration::Stop,
             reasoning_budget: None,
@@ -702,7 +732,7 @@ fn parse_generated(
     for (index, token) in tokens.into_iter().enumerate() {
         events.extend(
             stream
-                .feed(&OutputToken { index, token })
+                .feed(&OutputToken { index, token, logprobs: None })
                 .unwrap(),
         );
     }

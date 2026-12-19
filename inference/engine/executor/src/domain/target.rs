@@ -1082,6 +1082,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.selection_read = Some(Instant::now());
             decode_selected(&bytes)?
         };
+        let logprobs = match output.as_ref().and_then(|result| result.logprobs.as_ref()) {
+            None => Vec::new(),
+            Some((tokens, values)) => {
+                let read = |tensor: &crate::resources::GraphOutputTensor| {
+                    tensor.tensor().read_to_host().map_err(|error| {
+                        DomainError::Device(crate::DeviceError::Transfer(error.to_string()))
+                    })
+                };
+                super::in_flight::decode_logprobs(&read(tokens)?, &read(values)?, selected.len())?
+            }
+        };
         // The guesses of the chain made behind the step, per selected row:
         // the front head launch's entry row of each (`guess_chain`'s
         // `guesses`); none of a step that chains nothing.
@@ -1136,6 +1147,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .get(index)
                     .expect("invariant violated: target selection count differs"),
             );
+            let demand = crate::batching::Demand::from_bits(upload.demand[row])
+                .expect("invariant violated: target selection demand is invalid");
+            if demand.contains(crate::batching::Demand::LOGPROBS) {
+                result.logprobs = Some(
+                    logprobs
+                        .get(index)
+                        .cloned()
+                        .ok_or("a target selection demanding log-probabilities has none")?,
+                );
+            }
             guessed[row] = *guesses.get(index).ok_or("target guess count differs")?;
         }
         let mut request_start = 0usize;

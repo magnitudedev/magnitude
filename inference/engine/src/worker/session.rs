@@ -1019,7 +1019,7 @@ mod tests {
                 retirement: Some(retirement),
             },
         );
-        sender.try_output(vec![magnitude_generation::OutputToken { index: 0, token: TokenId(7) }]).unwrap();
+        sender.try_output(vec![magnitude_generation::OutputToken { index: 0, token: TokenId(7), logprobs: None }]).unwrap();
         sender.fail(Scheduled::WorkerClosed);
         session.forward_streams().unwrap();
         assert!(sent.lock().unwrap().is_empty());
