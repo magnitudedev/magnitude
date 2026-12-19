@@ -133,7 +133,7 @@ constexpr bool CHOICE_RHT_STAGED = false;
                               blockIdx.x, SEISMIC_DIM_H, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_RHT_OPERANDS));
 
 #define ROUTED_GATE_UP_GATHERED_BODY(NB)                                                                        \
-    using Shape = routed::DecodeGatheredShape<GATHER_TPW, GATHER_KSPLIT, NB>;                                   \
+    using Shape = routed::DecodeGatheredShape<GATHER_TPW, KSPLIT, NB>;                                          \
     using Readers = routed::DecodeReaders<packets::W0, packets::W1>;                                            \
     __shared__ projection::GemvShared<Shape, Raw, 0, routed::DecodePoints<packets::W0, packets::W1>> shared;    \
     __shared__ routed::Gathered table;                                                                          \
