@@ -182,42 +182,60 @@ describe("Explore's search schedule", () => {
 
 describe("shouldPreloadPopularModels", () => {
   const makeModels = (
-    residencyTag: "Unloaded" | "Loading" | "Ready" | "Stopping" | null,
-    measured = true,
-    assessed = true,
+    options: {
+      readonly models?: readonly unknown[]
+      readonly hidden?: readonly unknown[]
+      readonly discovered?: boolean
+      readonly measured?: boolean
+      readonly assessed?: boolean
+    } = {},
   ): Result.Result<LocalModelsState, unknown> =>
     Result.success({
-      models: residencyTag === null
-        ? []
-        : [{
-            modelId: "hf:test/m/m.gguf",
-            acquisitionState: {
-              _tag: "Installed",
-              residencyState: residencyTag === "Loading"
-                ? { _tag: "Loading", stage: "loading", fraction: 0.5 }
-                : { _tag: residencyTag },
-            },
-          }],
-      hidden: [],
+      models: options.models ?? [],
+      hidden: options.hidden ?? [],
       preparation: {
-        measurement: measured ? { _tag: "Measured" } : { _tag: "Measuring" },
-        assessment: { complete: assessed },
+        discovery: { complete: options.discovered ?? true },
+        measurement: (options.measured ?? true) ? { _tag: "Measured" } : { _tag: "Measuring" },
+        assessment: { complete: options.assessed ?? true },
       },
     } as unknown as LocalModelsState)
 
-  it("enables gentle preloading only when idle after measurement and catalog assessment complete", () => {
-    const hw = Result.success({})
-    expect(shouldPreloadPopularModels(hw, makeModels(null, true, true))).toBe(true)
-    expect(shouldPreloadPopularModels(hw, makeModels("Unloaded", true, true))).toBe(true)
-    expect(shouldPreloadPopularModels(hw, makeModels(null, false, true))).toBe(false)
-    expect(shouldPreloadPopularModels(hw, makeModels(null, true, false))).toBe(false)
+  const installedModel = (residencyTag: "Unloaded" | "Loading" | "Ready" | "Stopping") => ({
+    modelId: "hf:test/m/m.gguf",
+    acquisitionState: {
+      _tag: "Installed",
+      residencyState: residencyTag === "Loading"
+        ? { _tag: "Loading", stage: "loading", fraction: 0.5 }
+        : { _tag: residencyTag },
+    },
   })
 
-  it("pauses hidden preloading while any local model is loading, loaded/serving, or stopping", () => {
+  it("enables gentle preloading only when no models are on this computer and startup preparation completed", () => {
     const hw = Result.success({})
-    expect(shouldPreloadPopularModels(hw, makeModels("Loading"))).toBe(false)
-    expect(shouldPreloadPopularModels(hw, makeModels("Ready"))).toBe(false)
-    expect(shouldPreloadPopularModels(hw, makeModels("Stopping"))).toBe(false)
+    const notInstalledCatalog = {
+      modelId: "hf:catalog/m/m.gguf",
+      acquisitionState: { _tag: "NotInstalled" },
+    }
+    expect(shouldPreloadPopularModels(hw, makeModels())).toBe(true)
+    expect(shouldPreloadPopularModels(hw, makeModels({ models: [notInstalledCatalog] }))).toBe(true)
+    expect(shouldPreloadPopularModels(hw, makeModels({ discovered: false }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({ measured: false }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({ assessed: false }))).toBe(false)
+  })
+
+  it("skips startup preloading whenever the user already has any downloaded, external, hidden, or downloading model", () => {
+    const hw = Result.success({})
+    expect(shouldPreloadPopularModels(hw, makeModels({ models: [installedModel("Unloaded")] }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({ models: [installedModel("Loading")] }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({ models: [installedModel("Ready")] }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({ models: [installedModel("Stopping")] }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({
+      models: [{ modelId: "local:found/m.gguf", acquisitionState: { _tag: "External", residencyState: { _tag: "Unloaded" } } }],
+    }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({
+      models: [{ modelId: "hf:test/m/m.gguf", acquisitionState: { _tag: "Installing" } }],
+    }))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels({ hidden: [installedModel("Unloaded")] }))).toBe(false)
   })
 })
 

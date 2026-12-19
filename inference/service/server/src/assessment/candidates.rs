@@ -122,13 +122,15 @@ const MAX_DRAFTER_CONTENT_CACHE_ENTRIES: usize = 512;
 type Guard = Arc<dyn Send + Sync>;
 
 /// A target's header material: its ordered target shard paths, its projector, the identity
-/// of exactly those bytes, and the header digest of each file whose digest is known, so the engine
-/// reads that header from the header cache rather than the file.
+/// of exactly those bytes, the header digest of each file whose digest is known (so the engine
+/// reads that header from the header cache rather than the file), and the logical size of any
+/// virtual header-cache-backed path not present on disk.
 struct TargetMaterial {
     target_shards: Vec<PathBuf>,
     projector: Option<PathBuf>,
     identity: String,
     headers: BTreeMap<PathBuf, String>,
+    known_sizes: BTreeMap<PathBuf, u64>,
     /// The exact package when this material came from a `ServableModelBundle`, so assessment can
     /// share `ModelAssessor`'s preparation cache and in-memory release catalog headers.
     package: Option<ModelPackage>,
@@ -146,6 +148,10 @@ struct DrafterMaterial {
     path: PathBuf,
     identity: String,
     headers: BTreeMap<PathBuf, String>,
+    known_sizes: BTreeMap<PathBuf, u64>,
+    /// Optional draft-only in-memory release headers when this drafter came from the release
+    /// catalog, allowing pairing with any Hub or local target without materializing sparse files.
+    release: Option<magnitude_service_models::ReleaseBundleHeaders>,
     /// The exact draft package when this material came from a `ServableModelBundle`, so assessment
     /// can share `ModelAssessor`'s preparation cache and in-memory release catalog headers.
     package: Option<ModelPackage>,
@@ -159,10 +165,12 @@ struct DrafterMaterial {
 struct StoredHeaders {
     store: Arc<ManagedModelStore>,
     known: BTreeMap<PathBuf, String>,
-    /// Optional in-memory release headers for a catalog target whose virtual
-    /// `target/...` paths do not exist on disk, when paired with a separate
-    /// disk/preview drafter header in `known` or on disk.
-    release: Option<magnitude_service_models::ReleaseBundleHeaders>,
+    /// Logical file sizes for virtual paths served solely from the content-addressed header cache
+    /// (such as Hugging Face preview headers), never backed by files on disk.
+    known_sizes: BTreeMap<PathBuf, u64>,
+    /// Optional in-memory release headers for catalog targets (`target/...`) and/or curated
+    /// drafters (`draft/...`) whose virtual paths do not exist on disk.
+    releases: Vec<magnitude_service_models::ReleaseBundleHeaders>,
     /// The digests whose skeleton lost a payload in an earlier pass of the same read: never
     /// served again, whether or not discarding the cache entry took effect.
     lost: BTreeSet<String>,
@@ -180,13 +188,15 @@ impl StoredHeaders {
     fn read<T>(
         store: &Arc<ManagedModelStore>,
         known: BTreeMap<PathBuf, String>,
-        release: Option<magnitude_service_models::ReleaseBundleHeaders>,
+        known_sizes: BTreeMap<PathBuf, u64>,
+        releases: Vec<magnitude_service_models::ReleaseBundleHeaders>,
         read: impl Fn(&Self) -> T,
     ) -> T {
         let mut headers = Self {
             store: Arc::clone(store),
             known,
-            release,
+            known_sizes,
+            releases,
             lost: BTreeSet::new(),
             served: Mutex::default(),
         };
@@ -252,10 +262,23 @@ impl StoredHeaders {
 
 impl HeaderSource for StoredHeaders {
     fn header(&self, path: &Path) -> Result<FileHeader, ArtifactError> {
-        if let Some(release) = &self.release
-            && release.contains(path)
-        {
-            return release.header(path);
+        for release in &self.releases {
+            if release.contains(path) {
+                return release.header(path);
+            }
+        }
+        if let Some(&size) = self.known_sizes.get(path) {
+            let directory = self
+                .known
+                .get(path)
+                .and_then(|digest| self.cached(digest))
+                .ok_or_else(|| {
+                    ArtifactError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("cached GGUF header for {} is unavailable", path.display()),
+                    ))
+                })??;
+            return Ok(FileHeader { directory, size });
         }
         let size = std::fs::metadata(path)?.len();
         let directory = match self.known.get(path).and_then(|digest| self.cached(digest)) {
@@ -273,9 +296,11 @@ impl HeaderSource for StoredHeaders {
     }
 
     fn same_file(&self, left: &Path, right: &Path) -> Result<bool, ArtifactError> {
-        if let Some(release) = &self.release
-            && (release.contains(left) || release.contains(right))
-        {
+        let is_virtual = |path: &Path| {
+            self.known_sizes.contains_key(path)
+                || self.releases.iter().any(|release| release.contains(path))
+        };
+        if is_virtual(left) || is_virtual(right) {
             return Ok(left == right);
         }
         FileHeaders.same_file(left, right)
@@ -2236,7 +2261,7 @@ impl ManagedModelCandidates {
         drafter: Option<&DrafterMaterial>,
         method: ModelMethod,
     ) -> Result<(ModelPackagePaths, CandidateHeaderSource), InventoryError> {
-        let release = match &target.package {
+        let target_release = match &target.package {
             Some(target_pkg) => self.assessor.release_catalog().bundle_headers(
                 &ServableModelBundle::Standalone {
                     package: target_pkg.clone(),
@@ -2245,7 +2270,7 @@ impl ManagedModelCandidates {
             None => None,
         };
         if drafter.is_none()
-            && let Some(headers) = release
+            && let Some(headers) = target_release
         {
             let paths = ModelPackagePaths {
                 target_shards: headers.target_shards().to_vec(),
@@ -2267,13 +2292,27 @@ impl ManagedModelCandidates {
             .chain(drafter.iter().flat_map(|drafter| &drafter.headers))
             .map(|(path, digest)| (path.clone(), digest.clone()))
             .collect::<BTreeMap<_, _>>();
-        let source = if known.is_empty() && release.is_none() {
+        let known_sizes = target
+            .known_sizes
+            .iter()
+            .chain(drafter.iter().flat_map(|drafter| &drafter.known_sizes))
+            .map(|(path, size)| (path.clone(), *size))
+            .collect::<BTreeMap<_, _>>();
+        let mut releases = Vec::new();
+        if let Some(headers) = target_release {
+            releases.push(headers);
+        }
+        if let Some(headers) = drafter.and_then(|drafter| drafter.release.clone()) {
+            releases.push(headers);
+        }
+        let source = if known.is_empty() && known_sizes.is_empty() && releases.is_empty() {
             CandidateHeaderSource::Files
         } else {
             CandidateHeaderSource::Stored {
                 store: Arc::clone(self.models()),
                 known,
-                release,
+                known_sizes,
+                releases,
             }
         };
         Ok((paths, source))
@@ -2353,22 +2392,38 @@ impl ManagedModelCandidates {
         };
         let prepared = self
             .models()
-            .prepare_preview_from_repository_snapshot(&source, snapshot)
+            .prepare_preview_headers_from_repository_snapshot(&source, snapshot)
             .await?;
-        let (target_shards, projector) = resolved_paths(&prepared.model)?;
         let identity = header_identity(
             prepared
-                .headers
+                .target_shards
                 .iter()
+                .chain(prepared.projector.iter())
                 .map(|header| (path_string(&header.path), header.digest.clone())),
         );
+        let mut headers = BTreeMap::new();
+        let mut known_sizes = BTreeMap::new();
+        let mut target_shards = Vec::with_capacity(prepared.target_shards.len());
+        for shard in prepared.target_shards {
+            let virtual_path = virtual_hf_path(&prepared.repository, &prepared.commit, &shard.path);
+            headers.insert(virtual_path.clone(), shard.digest);
+            known_sizes.insert(virtual_path.clone(), shard.size_bytes);
+            target_shards.push(virtual_path);
+        }
+        let projector = prepared.projector.map(|proj| {
+            let virtual_path = virtual_hf_path(&prepared.repository, &prepared.commit, &proj.path);
+            headers.insert(virtual_path.clone(), proj.digest);
+            known_sizes.insert(virtual_path.clone(), proj.size_bytes);
+            virtual_path
+        });
         Ok(TargetMaterial {
             target_shards,
             projector,
             identity,
-            headers: preview_headers(&prepared),
+            headers,
+            known_sizes,
             package: None,
-            _guards: vec![Arc::new(prepared)],
+            _guards: Vec::new(),
         })
     }
 
@@ -2385,25 +2440,23 @@ impl ManagedModelCandidates {
         };
         let prepared = self
             .models()
-            .prepare_preview_from_repository_snapshot(&source, snapshot)
+            .prepare_preview_headers_from_repository_snapshot(&source, snapshot)
             .await?;
-        let (target_shards, _) = resolved_paths(&prepared.model)?;
-        let path = target_shards
+        let header = prepared
+            .target_shards
             .into_iter()
             .next()
             .ok_or_else(|| InventoryError::NotReady("drafter has no runnable weights".to_owned()))?;
-        let identity = prepared
-            .headers
-            .iter()
-            .map(|header| header.digest.clone())
-            .collect::<Vec<_>>()
-            .join(",");
+        let virtual_path = virtual_hf_path(&prepared.repository, &prepared.commit, &header.path);
+        let identity = header.digest.clone();
         Ok(DrafterMaterial {
-            path,
+            headers: BTreeMap::from([(virtual_path.clone(), header.digest)]),
+            known_sizes: BTreeMap::from([(virtual_path.clone(), header.size_bytes)]),
+            path: virtual_path,
             identity,
-            headers: preview_headers(&prepared),
+            release: None,
             package: None,
-            _guards: vec![Arc::new(prepared)],
+            _guards: Vec::new(),
         })
     }
 
@@ -2421,8 +2474,10 @@ impl ManagedModelCandidates {
         let identity = self.models().local_gguf(&path)?.inspection.header_digest;
         Ok(DrafterMaterial {
             headers: BTreeMap::from([(path.clone(), identity.clone())]),
+            known_sizes: BTreeMap::new(),
             identity,
             path,
+            release: None,
             package: None,
             _guards: Vec::new(),
         })
@@ -2471,6 +2526,7 @@ impl ManagedModelCandidates {
                 projector,
                 identity,
                 headers: BTreeMap::new(),
+                known_sizes: BTreeMap::new(),
                 package: Some(target_package),
                 _guards: vec![Arc::new(resolved)],
             })
@@ -2498,6 +2554,7 @@ impl ManagedModelCandidates {
                     projector: headers.projector().map(PathBuf::from),
                     identity: format!("package:{}", target_package.id.0),
                     headers: BTreeMap::new(),
+                    known_sizes: BTreeMap::new(),
                     package: Some(target_package),
                     _guards: Vec::new(),
                 };
@@ -2511,10 +2568,13 @@ impl ManagedModelCandidates {
                                 )
                             })?
                             .to_path_buf();
+                        let draft_headers = headers.into_draft_only();
                         Some(DrafterMaterial {
                             path,
                             identity: format!("package:{}", draft.id.0),
                             headers: BTreeMap::new(),
+                            known_sizes: BTreeMap::new(),
+                            release: draft_headers,
                             package: Some(draft),
                             _guards: Vec::new(),
                         })
@@ -2535,6 +2595,7 @@ impl ManagedModelCandidates {
                 projector,
                 identity: format!("package:{}", target_package.id.0),
                 headers: BTreeMap::new(),
+                known_sizes: BTreeMap::new(),
                 package: Some(target_package),
                 _guards: vec![Arc::clone(&guard)],
             };
@@ -2544,6 +2605,8 @@ impl ManagedModelCandidates {
                     path,
                     identity: format!("package:{}", draft.id.0),
                     headers: BTreeMap::new(),
+                    known_sizes: BTreeMap::new(),
+                    release: None,
                     package: Some(draft),
                     _guards: vec![guard],
                 });
@@ -2551,13 +2614,41 @@ impl ManagedModelCandidates {
         })
     }
 
-    /// A bundle's separate draft as material, resolved and identified by its exact package;
-    /// none when the bundle has no separate draft.
+    /// A bundle's separate draft as material, resolved from in-memory release headers when
+    /// available (without materializing temporary sparse files on disk) or via
+    /// `ModelAssessor::resolve_material` otherwise; none when the bundle has no separate draft.
     fn drafter_material(
         &self,
         bundle: ServableModelBundle,
     ) -> BoxFuture<'_, Result<Option<DrafterMaterial>, InventoryError>> {
         Box::pin(async move {
+            let ServableModelBundle::SpeculativeDecoding {
+                draft_source: SpeculativeDraftSource::Separate { draft },
+                ..
+            } = &bundle
+            else {
+                return Ok(None);
+            };
+            if let Some(headers) = self.assessor.release_catalog().bundle_headers(&bundle)? {
+                let path = headers
+                    .draft()
+                    .ok_or_else(|| {
+                        InventoryError::Integrity(
+                            "catalog speculative bundle has no draft header".to_owned(),
+                        )
+                    })?
+                    .to_path_buf();
+                let draft_headers = headers.into_draft_only();
+                return Ok(Some(DrafterMaterial {
+                    path,
+                    identity: format!("package:{}", draft.id.0),
+                    headers: BTreeMap::new(),
+                    known_sizes: BTreeMap::new(),
+                    release: draft_headers,
+                    package: Some(draft.clone()),
+                    _guards: Vec::new(),
+                }));
+            }
             let resolved = self.assessor.resolve_material(bundle).await?;
             let ServableModelBundle::SpeculativeDecoding {
                 draft_source: SpeculativeDraftSource::Separate { draft },
@@ -2573,6 +2664,8 @@ impl ManagedModelCandidates {
                 path,
                 identity,
                 headers: BTreeMap::new(),
+                known_sizes: BTreeMap::new(),
+                release: None,
                 package: Some(draft_package),
                 _guards: vec![Arc::new(resolved)],
             }))
@@ -4017,6 +4110,7 @@ impl ManagedModelCandidates {
                     projector: headers.projector().map(PathBuf::from),
                     identity,
                     headers: BTreeMap::new(),
+                    known_sizes: BTreeMap::new(),
                     package: Some(target_package),
                     _guards: Vec::new(),
                 }
@@ -4579,62 +4673,15 @@ impl ManagedModelCandidates {
         let (drafter, size_bytes, on_this_computer, reference) = match draft_source {
             SpeculativeDraftSource::Embedded => (None, 0, true, DrafterReference::Embedded),
             SpeculativeDraftSource::Separate { draft } => {
-                // Only reuse virtual in-memory `ReleaseBundleHeaders` paths when the target is
-                // also a bundle package (so `assess` routes both through `prepare_bundle_cached`);
-                // a disk/Hub target reads its draft from disk via `FileHeaders`/`StoredHeaders`.
-                let material = if target.material.package.is_some() {
-                    match self
-                        .assessor
-                        .release_catalog()
-                        .bundle_headers(&matched.model.configuration.bundle)
-                    {
-                        Ok(Some(headers)) => {
-                            let Some(path) = headers.draft() else {
-                                tracing::warn!(
-                                    model.id = %matched.model_id.as_str(),
-                                    "catalog speculative bundle has no draft header"
-                                );
-                                return None;
-                            };
-                            DrafterMaterial {
-                                path: path.to_path_buf(),
-                                identity: format!("package:{}", draft.id.0),
-                                headers: BTreeMap::new(),
-                                package: Some(draft.clone()),
-                                _guards: Vec::new(),
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                model.id = %matched.model_id.as_str(),
-                                "catalog drafter bundle headers invalid"
-                            );
-                            return None;
-                        }
-                        Ok(None) => match self
-                            .drafter_material(matched.model.configuration.bundle.clone())
-                            .await
-                        {
-                            Ok(Some(material)) => material,
-                            Ok(None) => return None,
-                            Err(error) => {
-                                tracing::warn!(%error, "catalog drafter material is unavailable");
-                                return None;
-                            }
-                        },
-                    }
-                } else {
-                    match self
-                        .drafter_material(matched.model.configuration.bundle.clone())
-                        .await
-                    {
-                        Ok(Some(material)) => material,
-                        Ok(None) => return None,
-                        Err(error) => {
-                            tracing::warn!(%error, "catalog drafter material is unavailable");
-                            return None;
-                        }
+                let material = match self
+                    .drafter_material(matched.model.configuration.bundle.clone())
+                    .await
+                {
+                    Ok(Some(material)) => material,
+                    Ok(None) => return None,
+                    Err(error) => {
+                        tracing::warn!(%error, "catalog drafter material is unavailable");
+                        return None;
                     }
                 };
                 let reference = catalog_draft_reference(&matched.model)?;
@@ -5639,7 +5686,8 @@ enum CandidateHeaderSource {
     Stored {
         store: Arc<ManagedModelStore>,
         known: BTreeMap<PathBuf, String>,
-        release: Option<magnitude_service_models::ReleaseBundleHeaders>,
+        known_sizes: BTreeMap<PathBuf, u64>,
+        releases: Vec<magnitude_service_models::ReleaseBundleHeaders>,
     },
 }
 
@@ -5652,11 +5700,14 @@ impl CandidateHeaderSource {
         match self {
             Self::Release(headers) => ModelAssessor::prepare_from_headers(paths, &headers, structure),
             Self::Files => ModelAssessor::prepare_from_headers(paths, &FileHeaders, structure),
-            Self::Stored { store, known, release } => {
-                StoredHeaders::read(&store, known, release, |headers| {
-                    ModelAssessor::prepare_from_headers(paths, headers, structure)
-                })
-            }
+            Self::Stored {
+                store,
+                known,
+                known_sizes,
+                releases,
+            } => StoredHeaders::read(&store, known, known_sizes, releases, |headers| {
+                ModelAssessor::prepare_from_headers(paths, headers, structure)
+            }),
         }
     }
 }
@@ -6679,20 +6730,10 @@ fn unreadable_local_group(
     Some(super::assessor::unreadable_assessment(detail))
 }
 
-/// Each preview header's digest, keyed by the path its file was materialized at.
-fn preview_headers(prepared: &magnitude_service_models::PreparedPreview) -> BTreeMap<PathBuf, String> {
-    prepared
-        .model
-        .components
-        .iter()
-        .filter_map(|component| {
-            let header = prepared
-                .headers
-                .iter()
-                .find(|header| component.path.ends_with(&header.path))?;
-            Some((component.path.clone(), header.digest.clone()))
-        })
-        .collect()
+/// Virtual non-disk path identifying a Hugging Face file whose header is served directly from
+/// `HeaderCache` without materializing `.work` files on disk.
+fn virtual_hf_path(repository: &str, commit: &str, relative: &Path) -> PathBuf {
+    PathBuf::from(format!("hf/{repository}/{commit}/{}", path_string(relative)))
 }
 
 pub(super) struct CancelOnDrop(pub(super) Arc<std::sync::atomic::AtomicBool>);
@@ -7293,6 +7334,7 @@ fn local_target_in_store(
         projector,
         identity: identity.join(","),
         headers,
+        known_sizes: BTreeMap::new(),
         package: None,
         _guards: Vec::new(),
     })
@@ -7303,7 +7345,7 @@ fn read_cached_in_store<T>(
     digest: &str,
     read: impl Fn(&Directory) -> Option<T>,
 ) -> Option<T> {
-    StoredHeaders::read(store, BTreeMap::new(), None, |headers| {
+    StoredHeaders::read(store, BTreeMap::new(), BTreeMap::new(), Vec::new(), |headers| {
         let directory = magnitude_service_models::gguf::known_tensors(headers.cached(digest)?);
         read(&directory.ok()?)
     })

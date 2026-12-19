@@ -514,6 +514,25 @@ pub struct PreparedPreviewHeader {
     pub digest: String,
 }
 
+/// One remote GGUF component's virtual header metadata, backed directly by the content-addressed
+/// header cache without materializing temporary files in `.work`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualPreviewHeader {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub digest: String,
+}
+
+/// Header-cache-backed assessment material for a Hugging Face repository snapshot selection,
+/// requiring zero temporary `.work` files or sparse file writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualPreviewHeaders {
+    pub repository: String,
+    pub commit: String,
+    pub target_shards: Vec<VirtualPreviewHeader>,
+    pub projector: Option<VirtualPreviewHeader>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedArtifact {
     repository: String,
@@ -1188,6 +1207,79 @@ impl ManagedModelStore {
                     .write_index(ModelIndexKind::Artifact, &evidence, &artifact);
                 artifact
             }
+        })
+    }
+
+    /// Ensures every header named by `source` in `snapshot` is stored in the deduplicated header
+    /// cache and returns virtual component metadata without materializing `.work` sparse files or
+    /// running local file inspection.
+    pub async fn prepare_preview_headers_from_repository_snapshot(
+        &self,
+        source: &ModelPreviewSource,
+        snapshot: &HuggingFaceRepositorySnapshot,
+    ) -> Result<VirtualPreviewHeaders, InventoryError> {
+        validate_source(source)?;
+        if snapshot.repository != source.repository || snapshot.commit != source.revision {
+            return Err(InventoryError::Integrity(
+                "repository snapshot does not match the preview source".to_owned(),
+            ));
+        }
+        let selected = select_repository_snapshot_components(&snapshot.gguf_files, source)?;
+        let fetched = futures_util::stream::iter(selected.into_iter().enumerate())
+            .map(|(index, component)| async move {
+                let file = HuggingFaceRepositoryFile {
+                    path: component.path.clone(),
+                    size_bytes: component.size_bytes,
+                    content: component.content.clone(),
+                };
+                let digest = self
+                    .ensure_hugging_face_gguf_header(&source.repository, &snapshot.commit, &file)
+                    .await?;
+                Ok::<_, InventoryError>((
+                    index,
+                    component.role,
+                    VirtualPreviewHeader {
+                        path: component.path,
+                        size_bytes: component.size_bytes,
+                        digest,
+                    },
+                ))
+            })
+            .buffer_unordered(6)
+            .collect::<Vec<_>>()
+            .await;
+        let mut components = fetched
+            .into_iter()
+            .collect::<Result<Vec<_>, InventoryError>>()?;
+        components.sort_by_key(|(index, _, _)| *index);
+        let mut target_shards = Vec::new();
+        let mut projector = None;
+        for (_, role, header) in components {
+            match role {
+                ComponentRole::Weights | ComponentRole::Shard | ComponentRole::Draft => {
+                    target_shards.push(header);
+                }
+                ComponentRole::Projector => {
+                    if projector.is_some() {
+                        return Err(InventoryError::InvalidRequest(
+                            "model resolves more than one projector".to_owned(),
+                        ));
+                    }
+                    projector = Some(header);
+                }
+                ComponentRole::Mtp | ComponentRole::Auxiliary => {}
+            }
+        }
+        if target_shards.is_empty() {
+            return Err(InventoryError::NotReady(
+                "model has no runnable weights".to_owned(),
+            ));
+        }
+        Ok(VirtualPreviewHeaders {
+            repository: source.repository.clone(),
+            commit: snapshot.commit.clone(),
+            target_shards,
+            projector,
         })
     }
 
@@ -2314,6 +2406,39 @@ impl CachedRemoteHeader {
 }
 
 impl ManagedModelStore {
+    /// Ensures the header of one file of an immutable repository snapshot is in the deduplicated
+    /// header cache and returns its sha256 digest without reassembling the full header bytes on a
+    /// cache hit.
+    pub async fn ensure_hugging_face_gguf_header(
+        &self,
+        repository: &str,
+        commit: &str,
+        file: &HuggingFaceRepositoryFile,
+    ) -> Result<String, InventoryError> {
+        let store = self.clone();
+        let repo = repository.to_owned();
+        let rev = commit.to_owned();
+        let cached_file = file.clone();
+        let cached = magnitude_service_utils::blocking::run(move || {
+            match store.cached_hugging_face_header(&repo, &rev, &cached_file) {
+                Some(CachedRemoteHeader::Unreadable { detail, .. }) => {
+                    Some(Err(InventoryError::Integrity(detail)))
+                }
+                Some(CachedRemoteHeader::Read { digest }) if store.cache.has_header(&digest) => {
+                    Some(Ok(digest))
+                }
+                _ => None,
+            }
+        })
+        .await;
+        if let Some(result) = cached {
+            return result;
+        }
+        self.hugging_face_gguf_header(repository, commit, file, &[])
+            .await
+            .map(|header| header.digest)
+    }
+
     /// The header of one file of an immutable repository snapshot, fetched by range requests once
     /// and then served from the header cache. `references` are headers of other files of the same
     /// repository, whose large metadata entries (a shared tokenizer) this file's header most
@@ -5637,5 +5762,131 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn virtual_preview_headers_deduplicate_chunks_without_work_or_inspection_files() {
+        use std::sync::atomic::Ordering;
+
+        let q8 = model_file("Model Q8_0", 150_000, None, 7);
+        let q4 = model_file("Model Q4_K_M", 150_000, None, 15);
+        let (endpoint, requests, _sent) = serve_ranges(vec![
+            ("model-Q8_0.gguf", q8.clone()),
+            ("model-Q4_K_M.gguf", q4.clone()),
+        ]);
+        let (temporary, store) = stub_store(endpoint).await;
+        let cache_root = temporary.path().join("cache");
+        let commit = "a".repeat(40);
+        let make_file = |path: &str, bytes: &[u8]| HuggingFaceRepositoryFile {
+            path: PathBuf::from(path),
+            size_bytes: bytes.len() as u64,
+            content: ContentIdentity::Sha256 {
+                value: format!("{:x}", Sha256::digest(bytes)),
+            },
+        };
+        let snapshot = HuggingFaceRepositorySnapshot {
+            repository: "owner/repo".to_owned(),
+            commit: commit.clone(),
+            last_modified: None,
+            downloads: None,
+            likes: None,
+            gated: false,
+            private: false,
+            license: None,
+            license_url: None,
+            base_models: Vec::new(),
+            tags: Vec::new(),
+            gguf_files: vec![
+                make_file("model-Q8_0.gguf", &q8),
+                make_file("model-Q4_K_M.gguf", &q4),
+            ],
+        };
+
+        let first = store
+            .prepare_preview_headers_from_repository_snapshot(
+                &ModelPreviewSource {
+                    repository: snapshot.repository.clone(),
+                    revision: commit.clone(),
+                    shards: vec![PathBuf::from("model-Q8_0.gguf")],
+                    additional_components: Vec::new(),
+                },
+                &snapshot,
+            )
+            .await
+            .expect("first virtual preview headers");
+        let second = store
+            .prepare_preview_headers_from_repository_snapshot(
+                &ModelPreviewSource {
+                    repository: snapshot.repository.clone(),
+                    revision: commit.clone(),
+                    shards: vec![PathBuf::from("model-Q4_K_M.gguf")],
+                    additional_components: Vec::new(),
+                },
+                &snapshot,
+            )
+            .await
+            .expect("second virtual preview headers");
+
+        assert_eq!(first.target_shards.len(), 1);
+        assert_eq!(first.target_shards[0].path, PathBuf::from("model-Q8_0.gguf"));
+        assert_eq!(first.target_shards[0].size_bytes, q8.len() as u64);
+        assert_eq!(second.target_shards.len(), 1);
+        assert_eq!(second.target_shards[0].path, PathBuf::from("model-Q4_K_M.gguf"));
+        assert_eq!(second.target_shards[0].size_bytes, q4.len() as u64);
+        assert_ne!(first.target_shards[0].digest, second.target_shards[0].digest);
+
+        // Both headers are readable directly from the deduplicated HeaderCache skeleton.
+        assert!(
+            store
+                .cached_header_directory(&first.target_shards[0].digest)
+                .is_some_and(|dir| dir.is_ok())
+        );
+        assert!(
+            store
+                .cached_header_directory(&second.target_shards[0].digest)
+                .is_some_and(|dir| dir.is_ok())
+        );
+
+        // Shared tokenizer chunk must be deduplicated into a single chunk file.
+        let chunk_files = fs::read_dir(cache_root.join("blobs/gguf-header-chunks"))
+            .expect("header chunks directory")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .count();
+        assert_eq!(
+            chunk_files, 1,
+            "shared tokenizer chunk across two quants must be written once"
+        );
+
+        // Zero files/directories in .work and zero orphaned GGUF inspections.
+        assert!(
+            !cache_root.join(".work").exists(),
+            "virtual preview must never create cache/.work"
+        );
+        assert!(
+            !cache_root.join("indexes/inspections/gguf").exists(),
+            "virtual preview must never write indexes/inspections/gguf"
+        );
+
+        // Cache hit makes zero additional Hub requests.
+        let requests_after_cold = requests.load(Ordering::SeqCst);
+        let repeat = store
+            .prepare_preview_headers_from_repository_snapshot(
+                &ModelPreviewSource {
+                    repository: snapshot.repository.clone(),
+                    revision: commit,
+                    shards: vec![PathBuf::from("model-Q4_K_M.gguf")],
+                    additional_components: Vec::new(),
+                },
+                &snapshot,
+            )
+            .await
+            .expect("cached virtual preview headers");
+        assert_eq!(repeat, second);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            requests_after_cold,
+            "cached virtual preview must not re-fetch from Hub"
+        );
     }
 }

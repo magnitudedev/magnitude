@@ -780,9 +780,10 @@ const POPULAR_INITIAL_BATCH = 8
 export const POPULAR_PRELOAD_QUICK_CHECKS = 2
 
 /**
- * Whether hidden background preloading of the default Popular tab should run: only once hardware
- * measurement and catalog assessment have settled, and paused while any local model is actively
- * requested, loading, loaded/serving, or stopping.
+ * Whether hidden background preloading of the default Popular tab should run: only for users
+ * without any models on this computer yet, once discovery, hardware measurement, and catalog
+ * assessment have settled, and paused while any local model is actively requested, loading,
+ * loaded/serving, stopping, or downloading.
  */
 export const shouldPreloadPopularModels = (
   hardware: Result.Result<unknown, unknown>,
@@ -790,8 +791,11 @@ export const shouldPreloadPopularModels = (
 ): boolean =>
   Result.isSuccess(hardware)
   && Result.isSuccess(models)
+  && models.value.preparation.discovery.complete
   && models.value.preparation.measurement._tag === "Measured"
   && models.value.preparation.assessment.complete
+  && !models.value.models.some((model) => onThisComputer(model) || model.acquisitionState._tag === "Installing")
+  && !models.value.hidden.some(onThisComputer)
   && Option.isNone(activeLocalModel(models.value))
 
 const popularStateOf = (searched: ExploreResults): PopularHuggingFaceState => {
@@ -807,9 +811,10 @@ const popularStateOf = (searched: ExploreResults): PopularHuggingFaceState => {
 
 /**
  * Quietly warms ONLY the default Popular Hugging Face feed (1 initial batch, gentle concurrency,
- * no multi-page crawling) into the shared query cache once the service is idle after hardware
- * measurement and catalog assessment, so opening Explore is fast without burning startup CPU or
- * crawling Uncensored/Finetunes eagerly. Pauses automatically while a local model is active.
+ * no multi-page crawling) into the shared query cache for first-time users who have no models on
+ * this computer yet, once discovery, hardware measurement, and catalog assessment have settled.
+ * Skips startup preloading completely when the user already has downloaded/external models or
+ * while any local model is active or downloading.
  */
 export function PopularModelsPreloader() {
   const models = useLocalModels()
