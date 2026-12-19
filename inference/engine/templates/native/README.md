@@ -265,6 +265,11 @@ that rejects `"none"`, so disabling reasoning on a template reading `reasoning_e
 `"low"` instead of `reasoning_strength="none"` while still opening ` to=user<|message|>` when no
 tools are callable.
 
+Patch 0050 lists `enable_thinking` among the Ministral 3 handler's context variables beside
+`reasoning_effort`. Patch 0047 handles `enable_thinking: false` in the handler, not in the template,
+so reasoning inspection never probed the switch on a template such as Mistral 5's, and a request
+to disable reasoning was refused as unsupported.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
