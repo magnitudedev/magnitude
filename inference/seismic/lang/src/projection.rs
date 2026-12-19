@@ -1278,10 +1278,29 @@ fn gated(gate: Option<&Gate>, when: Option<Expr>) -> Option<Expr> {
 
 /// Whether a launch or buffer of condition `when` is no part of an entry of
 /// rows `m` bound at `rows`: it needs more rows than the contract admits, or
-/// the entry's facts decide it false (a routed projection's `SHARED`,
-/// `STACKED`, ..).
+/// the entry's facts (including single-value entry-wide parameter restatements)
+/// decide it false (a routed projection's `SHARED`, `STACKED`, ..).
 fn beyond(when: &Option<Expr>, instance: &Instance, rows: Option<u64>) -> bool {
-    when.as_ref().is_some_and(|when| needs_more_rows(when, &instance.m, rows, instance.constants) || matches!(when.kind, ExprKind::Bool(false)))
+    let Some(when) = when.as_ref() else {
+        return false;
+    };
+    let has_fixed = instance
+        .restated
+        .iter()
+        .any(|restated| restated.launch.is_none() && restated.param.values.len() == 1);
+    if !has_fixed {
+        return needs_more_rows(when, &instance.m, rows, instance.constants)
+            || matches!(when.kind, ExprKind::Bool(false));
+    }
+    let fixed: BTreeMap<String, u64> = instance
+        .restated
+        .iter()
+        .filter(|restated| restated.launch.is_none() && restated.param.values.len() == 1)
+        .map(|restated| (restated.param.name.name.clone(), restated.param.values[0]))
+        .collect();
+    let folded = fold(substitute_values(when.clone(), &fixed));
+    needs_more_rows(&folded, &instance.m, rows, instance.constants)
+        || matches!(folded.kind, ExprKind::Bool(false))
 }
 
 /// The launch parameters the entry restates entry-wide, each with the
@@ -4054,5 +4073,76 @@ native proj for metal from \"proj.metal\":
             native.default_specialization_without_device(&statics).is_none(),
             "projection with device.* requires a device to resolve defaults and constraints"
         );
+    }
+
+    #[test]
+    fn beyond_folds_single_value_entry_wide_restates() {
+        let mut sources = SourceSet::default();
+        sources.push(SourceFile {
+            path: "ops.seismic".to_owned(),
+            text: "\
+fn fixed_off[M, H, N](x: &tensor[M, H] f32, weight: &tensor[N, H] W) -> tensor[M, N] f32:
+    let mut out = tensor[M, N] f32
+    parallel for row in 0..M:
+        parallel for col in 0..N:
+            out[row, col] = x[row, 0]
+    return out
+
+fn multi_val[M, H, N](x: &tensor[M, H] f32, weight: &tensor[N, H] W) -> tensor[M, N] f32:
+    let mut out = tensor[M, N] f32
+    parallel for row in 0..M:
+        parallel for col in 0..N:
+            out[row, col] = x[row, 0]
+    return out
+
+fn launch_local[M, H, N](x: &tensor[M, H] f32, weight: &tensor[N, H] W) -> tensor[M, N] f32:
+    let mut out = tensor[M, N] f32
+    parallel for row in 0..M:
+        parallel for col in 0..N:
+            out[row, col] = x[row, 0]
+    return out
+
+projection dense for metal:
+    params (arithmetic EXTRA in [1, 0] default 1)
+    scratch extra_buf bytes (M * N * 4) when EXTRA == 1
+    launch base:
+        params (LOCAL in [1, 0] default 1)
+        threadgroups (ceil_div(N, 32), 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+    launch extra when EXTRA == 1:
+        threadgroups (ceil_div(N, 32), 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+native fixed_off for metal from \"fixed_off.metal\":
+    static (H, N)
+    project dense single (weight)
+    restate arithmetic EXTRA in [0] default 0
+
+native multi_val for metal from \"multi_val.metal\":
+    static (H, N)
+    project dense single (weight)
+    restate arithmetic EXTRA in [0, 1] default 0
+
+native launch_local for metal from \"launch_local.metal\":
+    static (H, N)
+    project dense single (weight)
+    restate base LOCAL in [0] default 0
+"
+            .to_owned(),
+        });
+        let module = crate::native_source::check_fixture(sources, &[]).expect("restate beyond fixture checks");
+
+        let off = module.native_implementation(module.entry_named("fixed_off").unwrap(), BackendName::Metal).unwrap();
+        assert!(off.scratch.is_empty(), "single-value entry-wide restate 0 must prune guarded scratch");
+        assert_eq!(off.launches.len(), 1, "single-value entry-wide restate 0 must prune guarded launch");
+        assert_eq!(off.launches[0].kernel, "fixed_off_base");
+
+        let multi = module.native_implementation(module.entry_named("multi_val").unwrap(), BackendName::Metal).unwrap();
+        assert_eq!(multi.scratch.len(), 1, "multi-valued restate must keep guarded scratch");
+        assert_eq!(multi.launches.len(), 2, "multi-valued restate must keep guarded launch");
+
+        let local = module.native_implementation(module.entry_named("launch_local").unwrap(), BackendName::Metal).unwrap();
+        assert_eq!(local.scratch.len(), 1, "launch-local restate must not prune unrelated scratch");
+        assert_eq!(local.launches.len(), 2, "launch-local restate must not prune unrelated launches");
     }
 }

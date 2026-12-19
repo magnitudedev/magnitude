@@ -77,7 +77,7 @@ __launch_bounds__(256, PROJECTION_SEGMENTED_GEMV_BLOCKS(KSPLIT, RESIDENCY)) __gl
 
 #ifdef SEISMIC_FORMING_PROJECT_SEGMENTS_GEMV16
 template <unsigned INT8, unsigned STAGING, unsigned KSPLIT>
-__global__ void project_segments_gemv16(SEISMIC_KERNEL_PARAMS) {
+__launch_bounds__(256, PROJECTION_SEGMENTED_GEMV16_BLOCKS(KSPLIT)) __global__ void project_segments_gemv16(SEISMIC_KERNEL_PARAMS) {
     PROJECTION_SEGMENTED_GEMV(2, KSPLIT, STAGING, 0, 1);
 }
 #endif
