@@ -70,6 +70,36 @@ pub fn quota() -> NonZeroUsize {
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
 }
 
+/// The most participants a CPU execution worker pool may hold, fixed at its
+/// first read: the process's one setting of it.
+static CPU_THREADS: OnceLock<Option<NonZeroUsize>> = OnceLock::new();
+
+/// The most participants a CPU execution worker pool may hold, or `None`
+/// where the pool sizes itself by the machine's performance cores and their
+/// SMT siblings: the variable the process was started with,
+/// `SEISMIC_CPU_THREADS`, a positive count. The count bounds every thread a
+/// CPU execution job may use, the submitting thread included, so a host
+/// running several processes on a CPU-only machine can keep their execution
+/// pools from competing for the same cores. A host sets it before it opens a
+/// CPU device; the processes it starts inherit it, so every process opens
+/// the device with the same pool.
+///
+/// # Panics
+/// Where the variable is set to anything but a positive count: a pool sized
+/// by a value the host did not mean is one its host did not ask for.
+pub fn cpu_threads() -> Option<NonZeroUsize> {
+    *CPU_THREADS.get_or_init(|| cpu_threads_from(std::env::var_os("SEISMIC_CPU_THREADS").as_deref()))
+}
+
+/// [`cpu_threads`] of the variable's `raw` value.
+fn cpu_threads_from(raw: Option<&std::ffi::OsStr>) -> Option<NonZeroUsize> {
+    let raw = raw?;
+    match raw.to_str().and_then(|raw| raw.trim().parse::<NonZeroUsize>().ok()) {
+        Some(workers) => Some(workers),
+        None => panic!("invariant violated: SEISMIC_CPU_THREADS takes a positive worker count, not {raw:?}"),
+    }
+}
+
 /// The stack of every thread this process starts, and of every runtime
 /// worker it builds ([`spawn`], [`spawn_scoped`], [`run`], `runtime`): the
 /// one stack size the process decides, never one a platform or library
@@ -407,6 +437,16 @@ pub fn worker_init() -> impl Fn() + Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The CPU execution worker count is the host's positive count, and none
+    /// where it set none: the machine sizes the pools.
+    #[test]
+    fn cpu_threads_read_the_hosts_positive_count() {
+        let read = |raw: &str| cpu_threads_from(Some(std::ffi::OsStr::new(raw)));
+        assert_eq!(read("4"), NonZeroUsize::new(4));
+        assert_eq!(read(" 1 "), NonZeroUsize::new(1));
+        assert_eq!(cpu_threads_from(None), None);
+    }
 
     /// Work that touches `bytes` of its stack: what an unoptimized build's
     /// deepest load path does in frames of its own.

@@ -668,7 +668,8 @@ impl DevicePrograms {
 }
 
 /// The machine's cores as this process sees them (`Processors::cores`): the
-/// CPU device's pool (`seismic_cpu::open_host`). Never the process's thread
+/// CPU device's pool (`seismic_cpu::open_host`), bounded by the process's
+/// `SEISMIC_CPU_THREADS` cap where it sets one. Never the process's thread
 /// share: the pool's size is part of the CPU device's identity, which every
 /// process of the machine, serving or measuring, must open alike.
 /// A device's memory comes only through these, so each allocation is work its
