@@ -1,5 +1,17 @@
 # @magnitudedev/cli
 
+## 0.3.41
+
+### Patch Changes
+
+- [`caa9e6f`](https://github.com/magnitudedev/magnitude/commit/caa9e6f6188d242207060802c714d5569d63c467) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add support for Meta Muse Glimmer 1.5 30B (`muse-glimmer-1.5-30b:gguf:q4-qat`) including split-frame `muse-glimmer-1.5` vision encoding, `to=commentary` and closed `reasoning_effort` chat template/parser handling, DFlash2 speculative decoding, and catalog registration.
+
+- [`f4ccbc9`](https://github.com/magnitudedev/magnitude/commit/f4ccbc91e11a5dc0fae95ade931f97af095c8fc5) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add the Mistral AI logo to the model catalog, strip trailing GGML unit dimensions when reading 4-D-padded `llama.cpp` GGUF headers (along with `bicubic_opencv` Pixtral `mmproj` and standalone MTP draft support), and add full `mistral5` GGUF dialect support (wide-residual logit transforms and head-major GDP row permutation) so community Mistral 5 / NemoChonk GGUFs run directly in Magnitude.
+
+- [`b31c819`](https://github.com/magnitudedev/magnitude/commit/b31c819ac6badebb31f8b0e72783608957624b05) Thanks [@anerli](https://github.com/anerli)! - Fix detached drafter priming latency leaking onto Round 1 verification (`host_turn` now opens only when a flight returns bindings) and add budgeted singleton verification confirmation probing in the adaptive draft controller so a single transient latency spike on a resident target can no longer permanently clamp draft verification width.
+
+- [`219ad60`](https://github.com/magnitudedev/magnitude/commit/219ad607896d89972fa6e89f3e1ceb7dc0ceecd8) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add the Mistral AI provider logo to the model catalog and update the DeepSeek V4.1 Flash 1214 catalog pin to the rebalanced `IQ2_XXS` and `IQ3_XXS` quants.
+
 ## 0.3.40
 
 ### Patch Changes
