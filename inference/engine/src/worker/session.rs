@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     task::{Context, Poll, Wake, Waker},
 };
 
@@ -53,20 +53,32 @@ struct SignalState {
 }
 
 impl Signal {
+    /// A panic in a worker thread poisons the lock it held. The inbox is still
+    /// consistent (each update is a single operation), so recover it and keep
+    /// serving instead of failing for every agent (#441).
+    fn lock(&self) -> MutexGuard<'_, SignalState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn push(&self, inbound: Inbound) {
-        self.state.lock().unwrap().inbox.push_back(inbound);
+        self.lock().inbox.push_back(inbound);
         self.changed.notify_one();
     }
 
     fn notify(&self) {
-        self.state.lock().unwrap().woken = true;
+        self.lock().woken = true;
         self.changed.notify_one();
     }
 
     fn wait(&self) -> VecDeque<Inbound> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         while state.inbox.is_empty() && !state.woken {
-            state = self.changed.wait(state).unwrap();
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         state.woken = false;
         std::mem::take(&mut state.inbox)
@@ -235,8 +247,17 @@ impl Session {
         }
     }
 
+    /// A panic in a worker thread poisons the outbound lock. The transport is
+    /// still usable, so recover it and keep serving instead of failing for
+    /// every agent (#441).
+    fn sender(&self) -> MutexGuard<'_, Box<dyn MessageSender<WorkerMessage>>> {
+        self.outbound
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn send(&self, message: WorkerMessage) -> Result<(), TransportError> {
-        self.outbound.lock().unwrap().send(message)
+        self.sender().send(message)
     }
 
     /// Serve the connection until shutdown, host loss or unload; then the
@@ -653,7 +674,7 @@ impl Session {
             }
         });
         if !retired.is_empty() {
-            let mut outbound = self.outbound.lock().unwrap();
+            let mut outbound = self.sender();
             for id in retired {
                 outbound.send(WorkerMessage::Retired { request_id: id })?;
             }
@@ -813,7 +834,7 @@ impl Session {
             self.retire_stream(id);
         }
         if !messages.is_empty() {
-            let mut outbound = self.outbound.lock().unwrap();
+            let mut outbound = self.sender();
             for message in messages {
                 outbound.send(message)?;
             }
@@ -1033,6 +1054,52 @@ mod tests {
             WorkerMessage::Retired { request_id: retired },
             WorkerMessage::Unloaded { .. }
         ] if *output == id && *failed == id && *retired == id));
+    }
+
+    /// A panic in any worker thread poisons the locks it held. The worker
+    /// must recover them and keep serving: a poisoned lock is not an
+    /// invariant violation that justifies unloading the model for every
+    /// agent (#441).
+    #[test]
+    fn a_poisoned_outbound_lock_still_reaches_the_host() {
+        let (session, sent) = control_session();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = session.outbound.lock().unwrap();
+            panic!("a worker thread panicked holding the outbound lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(session.outbound.is_poisoned());
+
+        session
+            .send(WorkerMessage::Observed {
+                observation: Err(RequestError::Overloaded),
+            })
+            .expect("the session sends through a poisoned lock");
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [WorkerMessage::Observed {
+                observation: Err(RequestError::Overloaded)
+            }]
+        ));
+    }
+
+    /// The signal is the session's single wake source: a poisoned state lock
+    /// still takes what the reader pushed and wakes the session for it.
+    #[test]
+    fn a_poisoned_signal_lock_still_delivers_inbound_messages() {
+        let signal = Signal::default();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = signal.state.lock().unwrap();
+            panic!("a worker thread panicked holding the signal");
+        }));
+        assert!(poisoned.is_err());
+        assert!(signal.state.is_poisoned());
+
+        signal.push(Inbound::Message(HostMessage::Observe));
+        assert!(matches!(
+            signal.wait().front(),
+            Some(Inbound::Message(HostMessage::Observe))
+        ));
     }
 
     #[test]
