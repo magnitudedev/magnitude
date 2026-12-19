@@ -1,6 +1,6 @@
 //! The strict `llama` feature set as a registered model family.
 
-use crate::{inspect_components, FAMILY_ID};
+use crate::{inspect_components, FAMILY_ID, NANBEIGE};
 use magnitude_artifacts::{gguf::Directory, PackageIdentity};
 use magnitude_family_common::TextInput;
 use magnitude_family_contracts::{
@@ -15,7 +15,7 @@ impl ModelFamily for LlamaFamily {
     }
 
     fn architectures(&self) -> &'static [&'static str] {
-        &[FAMILY_ID]
+        &[FAMILY_ID, NANBEIGE]
     }
 
     fn inspect(
