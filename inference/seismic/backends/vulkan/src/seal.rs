@@ -58,19 +58,23 @@ pub struct Environment {
     /// merged into one return block per function and dead branches/helpers
     /// pruned (`DeadBranchElim` + `MergeReturn` + `EliminateDeadFunctions` +
     /// `AggressiveDCE`). Scoped to `vk::DriverId::AMD_PROPRIETARY` (observed on
-    /// Windows `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`),
+    /// Windows `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`)
+    /// and `vk::DriverId::QUALCOMM_PROPRIETARY` (Adreno QGLC, Issue #688),
     /// where `spirv-val`-valid modules declaring `MaximallyReconvergesKHR`
-    /// with early returns or dead branches segfault in
+    /// with early returns or dead branches crash in
     /// `vkCreateComputePipelines`; disabled elsewhere because `MergeReturn`
     /// regressed `attention_decode_k8v4` by +17.67% on NVIDIA Vulkan.
     pub merge_maximal_reconvergence_returns: bool,
     /// Helper function calls are inlined into `main` in shipped SPIR-V
     /// (`InlineExhaustive` + `EliminateDeadFunctions` + `DeadBranchElim` +
-    /// `AggressiveDCE`, preceded by `DeadBranchElim` + `MergeReturn` whenever a
-    /// called helper has an early return). Scoped to `vk::DriverId::MESA_RADV`,
-    /// where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
-    /// exhibits exponential compile time and multi-gigabyte RAM blowup on
-    /// deeply nested SPIR-V call graphs.
+    /// `AggressiveDCE`, preceded by `DeadBranchElim` + `MergeReturn` whenever
+    /// `merge_maximal_reconvergence_returns` or a called helper has an early
+    /// return). Scoped to `vk::DriverId::MESA_RADV` (where Mesa 23.x's
+    /// `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits exponential
+    /// compile time and multi-gigabyte RAM blowup on deeply nested SPIR-V call
+    /// graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY` (where Adreno QGLC hits
+    /// an internal assertion error in `vkCreateComputePipelines` on un-inlined
+    /// array-passing call chains, Issue #688).
     pub inline_calls: bool,
 }
 

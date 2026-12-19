@@ -2702,6 +2702,15 @@ void main() { SEISMIC_KERNEL(); }
                     ..ENVIRONMENT
                 },
             ),
+            (
+                "QUALCOMM_PROPRIETARY",
+                seal::Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: true,
+                    inline_calls: true,
+                    ..ENVIRONMENT
+                },
+            ),
         ];
         for (name, env) in envs {
             let module = compile(glsl, "probe", env)
@@ -2827,5 +2836,59 @@ void main() {{ SEISMIC_KERNEL(); }}
                 "{elem} module must not emit OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR"
             );
         }
+    }
+
+    /// Regression for Issue #688: when BOTH `inline_calls` and
+    /// `merge_maximal_reconvergence_returns` are enabled (`QUALCOMM_PROPRIETARY`),
+    /// `DeadBranchElim` + `MergeReturn` + `InlineExhaustive` +
+    /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE` compose
+    /// cleanly to produce `spirv-val`-valid SPIR-V with zero `OpFunctionCall`
+    /// instructions and a single merged return in the entry point (even when
+    /// both `main`/entry and helpers contain early returns and returns inside
+    /// loops under `MaximallyReconvergesKHR`).
+    #[test]
+    fn combined_inline_calls_and_merge_returns_produces_single_return_inlined_spirv() {
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_RETURN: u32 = 253;
+        const OP_RETURN_VALUE: u32 = 254;
+        let helpers = "\
+            uint64_t early_helper(uint x) { if (x == 0u) return 0ul; if (x == 1u) return 1ul; return uint64_t(x) + 1ul; }\n\
+            uint64_t loop_helper(uint n) { for (uint i = 0u; i < n; ++i) { if (i == 3u) return uint64_t(i); } return uint64_t(n); }";
+        let body = format!(
+            "if (gl_WorkGroupID.x == 999u) return; \
+             data.x[gl_WorkGroupID.x] = early_helper(gl_WorkGroupID.x) + loop_helper(gl_WorkGroupID.x); \
+             {}",
+            strided(true)
+        );
+        let glsl = source(helpers, &body);
+        let qualcomm_env = seal::Environment {
+            float16: false,
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            inline_calls: true,
+            ..ENVIRONMENT
+        };
+        let module = compile(&glsl, "probe", qualcomm_env).expect("QUALCOMM_PROPRIETARY formation succeeds");
+        validate(&module).expect("QUALCOMM_PROPRIETARY shipped SPIR-V passes spirv-val");
+        let instructions = seal::instructions(&module).expect("valid module");
+        let calls = instructions.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count();
+        assert_eq!(calls, 0, "expected 0 OpFunctionCall instructions, found {calls}");
+        let functions = instructions.iter().filter(|i| i.opcode == OP_FUNCTION).count();
+        assert_eq!(functions, 1, "expected only entry point function remaining, found {functions}");
+        let (mut current, mut max_returns) = (0usize, 0usize);
+        for instruction in &instructions {
+            match instruction.opcode {
+                OP_FUNCTION => current = 0,
+                OP_RETURN | OP_RETURN_VALUE => current += 1,
+                OP_FUNCTION_END => max_returns = max_returns.max(current),
+                _ => {}
+            }
+        }
+        assert!(
+            max_returns <= 1,
+            "expected at most 1 return in entry point after MergeReturn + InlineExhaustive, found {max_returns}"
+        );
     }
 }

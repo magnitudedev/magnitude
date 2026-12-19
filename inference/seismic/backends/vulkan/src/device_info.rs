@@ -61,6 +61,7 @@ pub struct FormationTarget {
     /// Merge early returns in modules declaring `MaximallyReconvergesKHR`
     /// (`DeadBranchElim` + `MergeReturn`): set on `vk::DriverId::AMD_PROPRIETARY`
     /// (Windows `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`)
+    /// and `vk::DriverId::QUALCOMM_PROPRIETARY` (Adreno QGLC, Issue #688),
     /// where `spirv-val`-valid modules with early returns and maximal
     /// reconvergence crash `vkCreateComputePipelines`, and false elsewhere
     /// (including `AMD_OPEN_SOURCE` and NVIDIA, where `MergeReturn` regressed
@@ -71,10 +72,13 @@ pub struct FormationTarget {
     /// by `DeadBranchElim` + `MergeReturn` whenever
     /// `merge_maximal_reconvergence_returns` or a called helper has an early
     /// return so `InlineExhaustive` can inline it without hitting its
-    /// `PrettyPrint` warning path): set globally only on
-    /// `vk::DriverId::MESA_RADV` (where Mesa 23.x's `nir_inline_functions` /
-    /// `nir_opt_copy_prop_vars` exhibits exponential compile time and
-    /// multi-gigabyte memory blowup on deeply nested SPIR-V call graphs).
+    /// `PrettyPrint` warning path): set globally on `vk::DriverId::MESA_RADV`
+    /// (where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
+    /// exhibits exponential compile time and multi-gigabyte memory blowup on
+    /// deeply nested SPIR-V call graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY`
+    /// (where Adreno QGLC hits an internal assertion error in
+    /// `vkCreateComputePipelines` on un-inlined array-passing call chains,
+    /// Issue #688).
     /// Must stay false globally on `vk::DriverId::AMD_PROPRIETARY` (Windows
     /// consumer Adrenalin `amdvlk64.dll` LLPC segfaults in
     /// `vkCreateComputePipelines` on general kernels run through
@@ -693,8 +697,10 @@ impl DeviceInfo {
 
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
-        let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
-        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw();
+        let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw()
+            || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw();
+        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
+            || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw();
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
             target.consistent(),
@@ -1630,6 +1636,29 @@ mod tests {
         let nvidia = device_for(vk::DriverId::NVIDIA_PROPRIETARY).formation(&properties);
         assert!(!nvidia.merge_maximal_reconvergence_returns);
         assert!(!nvidia.inline_calls);
+
+        let qualcomm = device_for(vk::DriverId::QUALCOMM_PROPRIETARY).formation(&properties);
+        assert!(
+            qualcomm.merge_maximal_reconvergence_returns,
+            "QUALCOMM_PROPRIETARY must enable merge_maximal_reconvergence_returns (Issue #688)"
+        );
+        assert!(
+            qualcomm.inline_calls,
+            "QUALCOMM_PROPRIETARY must enable global inline_calls (Issue #688)"
+        );
+        assert!(qualcomm.identity().contains("merge_maximal_reconvergence_returns=true"));
+        assert!(qualcomm.identity().contains("inline_calls=true"));
+
+        // Without maximal_reconvergence, QUALCOMM_PROPRIETARY still keeps inline_calls=true
+        // and stays consistent with merge_maximal_reconvergence_returns=false.
+        let mut no_max_reconv_queried = queried.clone();
+        no_max_reconv_queried.shader_maximal_reconvergence = false;
+        let no_max_reconv_props =
+            seismic_lang::device::vulkan::describe(&no_max_reconv_queried, &Probed::default()).unwrap();
+        let qualcomm_no_mr = device_for(vk::DriverId::QUALCOMM_PROPRIETARY).formation(&no_max_reconv_props);
+        assert!(!qualcomm_no_mr.merge_maximal_reconvergence_returns);
+        assert!(qualcomm_no_mr.inline_calls);
+        assert!(qualcomm_no_mr.consistent());
     }
 
     #[test]

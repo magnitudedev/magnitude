@@ -1296,3 +1296,170 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
         requests.len()
     );
 }
+
+/// Regression for Issue #688: Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`,
+/// fixed Wave64 `subgroup_lanes = 64`, `float16 = false`, `matrix = false`,
+/// `maximal_reconvergence = true`, `inline_calls = true`,
+/// `merge_maximal_reconvergence_returns = true`) — plus Wave64 without
+/// `maximal_reconvergence` and Wave32 with `maximal_reconvergence` — forms
+/// `dense_expand` (including `dense_expand_gemv4`) and `gated_delta_step`
+/// cleanly to `spirv-val`-valid SPIR-V with zero `OpFunctionCall`
+/// instructions, zero `OpCapability Float16`, and at most one return per
+/// function when `maximal_reconvergence` is enabled.
+#[test]
+fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+
+    const ADRENO_X2_90_WAVE64_BASE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_X2_90_WAVE64_MAX_RECONV: seismic_vulkan::FormationTarget =
+        seismic_vulkan::FormationTarget {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            ..ADRENO_X2_90_WAVE64_BASE
+        };
+    const ADRENO_X2_90_WAVE32_MAX_RECONV: seismic_vulkan::FormationTarget =
+        seismic_vulkan::FormationTarget {
+            subgroup_lanes: 32,
+            ..ADRENO_X2_90_WAVE64_MAX_RECONV
+        };
+
+    struct AdrenoVerifier;
+    impl Forming for AdrenoVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_CAPABILITY: u32 = 17;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_RETURN: u32 = 253;
+            const OP_RETURN_VALUE: u32 = 254;
+            const CAP_FLOAT16: u32 = 9;
+
+            let label = format!(
+                "ADRENO_X2_90_W{}{}",
+                facts.subgroup_lanes,
+                if facts.maximal_reconvergence { "+MR" } else { "" }
+            );
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut at = 5;
+                let mut inst_count = 0usize;
+                let mut function_calls = 0usize;
+                let mut current_returns = 0usize;
+                let mut max_returns = 0usize;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    inst_count += 1;
+                    match opcode {
+                        OP_CAPABILITY if words >= 2 && module[at + 1] == CAP_FLOAT16 => {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} emitted OpCapability Float16 with float16=false",
+                                entry.symbol
+                            ));
+                        }
+                        OP_FUNCTION => current_returns = 0,
+                        OP_RETURN | OP_RETURN_VALUE => current_returns += 1,
+                        OP_FUNCTION_END => max_returns = max_returns.max(current_returns),
+                        OP_FUNCTION_CALL => function_calls += 1,
+                        _ => {}
+                    }
+                    at += words;
+                }
+                eprintln!(
+                    "[{label}] {}: words={} insts={} calls={} max_returns={}",
+                    entry.symbol,
+                    module.len(),
+                    inst_count,
+                    function_calls,
+                    max_returns
+                );
+                if function_calls != 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} left {function_calls} OpFunctionCall instructions (expected 0)",
+                        entry.symbol
+                    ));
+                }
+                if facts.maximal_reconvergence && max_returns > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} has {max_returns} returns in a function (expected <= 1 under merge_maximal_reconvergence_returns)",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let q4 = Element::named("q4g32s@rows16").unwrap();
+    let requests = vec![
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q4), ("UW", q4), ("A", bf16)],
+            &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        request(
+            "gated_delta_step",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 48), ("W", 128)],
+        ),
+    ];
+    let configs = [
+        Configuration::Vulkan(ADRENO_X2_90_WAVE64_BASE),
+        Configuration::Vulkan(ADRENO_X2_90_WAVE64_MAX_RECONV),
+        Configuration::Vulkan(ADRENO_X2_90_WAVE32_MAX_RECONV),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &AdrenoVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed Adreno X2-90 formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}
