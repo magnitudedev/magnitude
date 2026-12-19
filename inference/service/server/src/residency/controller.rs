@@ -945,7 +945,7 @@ fn residency_target(
 ) -> ResolvedResidencyTarget {
     let configuration_key = serving_configuration_fingerprint(
         &servable_model_bundle_key_for_bundle(&configuration.bundle),
-        &configuration.profile,
+        &configuration,
     );
     let auto_drafter = drafter_choice == DrafterChoice::Auto;
     let auto_context = context_choice.is_auto();
@@ -963,7 +963,7 @@ fn residency_target(
         } else {
             servable_model_bundle_key_for_bundle(&configuration.bundle)
         };
-        let base = serving_configuration_fingerprint(&bundle_key, &configuration.profile);
+        let base = serving_configuration_fingerprint(&bundle_key, &configuration);
         let drafter_tag = if auto_drafter { "da" } else { "de" };
         let context_tag = if auto_context { "ca" } else { "ce" };
         format!("{drafter_tag}:{context_tag}:{base}")
@@ -997,11 +997,11 @@ fn live_fallback_configurations(
         for tokens in magnitude_engine::assessment::served_contexts(initial_ctx) {
             if tokens < initial_ctx {
                 candidates.push(ModelServingConfiguration {
-                    bundle: initial.bundle.clone(),
                     profile: ServingProfile {
                         context_length: tokens,
                         ..initial.profile.clone()
                     },
+                    ..initial.clone()
                 });
             }
         }
@@ -1023,6 +1023,7 @@ fn live_fallback_configurations(
                     context_length: tokens,
                     ..initial.profile.clone()
                 },
+                image_tokens: initial.image_tokens,
             });
         }
     }
@@ -1979,7 +1980,7 @@ impl EngineResidency {
         };
         let effective_configuration_key = serving_configuration_fingerprint(
             &servable_model_bundle_key_for_bundle(&live.configuration.bundle),
-            &live.configuration.profile,
+            &live.configuration,
         );
         let updated_target = ResolvedResidencyTarget {
             model_id: model_id.clone(),
@@ -2087,7 +2088,7 @@ impl EngineResidency {
                                 &servable_model_bundle_key_for_bundle(
                                     &initial_live.configuration.bundle,
                                 ),
-                                &initial_live.configuration.profile,
+                                &initial_live.configuration,
                             );
                             driver.client.notifier().send(
                                 ResidencyNotification::LoadConfigurationUpdated {
@@ -2244,7 +2245,7 @@ impl EngineResidency {
                                                         &servable_model_bundle_key_for_bundle(
                                                             &recovered.configuration.bundle,
                                                         ),
-                                                        &recovered.configuration.profile,
+                                                        &recovered.configuration,
                                                     );
                                                 driver.client.notifier().send(
                                                     ResidencyNotification::LoadConfigurationUpdated {
@@ -3063,6 +3064,7 @@ mod tests {
                 package: test_package("target-v1"),
             },
             profile: ServingProfile { context_length: 131_072 },
+            image_tokens: None,
         };
         let auto_target = residency_target(
             id.clone(),
@@ -3808,6 +3810,7 @@ mod tests {
                 package: target_v1.clone(),
             },
             profile: profile_32k.clone(),
+            image_tokens: None,
         };
         let drafted = ModelServingConfiguration {
             bundle: ServableModelBundle::SpeculativeDecoding {
@@ -3818,6 +3821,7 @@ mod tests {
                 method: magnitude_service_contracts::models::SpeculativeMethod::DFlash,
             },
             profile: profile_32k.clone(),
+            image_tokens: None,
         };
 
         let auto_plain = residency_target(
@@ -3904,6 +3908,7 @@ mod tests {
             ModelServingConfiguration {
                 bundle: ServableModelBundle::Standalone { package: target_v2 },
                 profile: profile_32k,
+                image_tokens: None,
             },
             DrafterChoice::Auto,
             ContextChoice::Auto,
@@ -3926,6 +3931,7 @@ mod tests {
             profile: ServingProfile {
                 context_length: 262_144,
             },
+            image_tokens: None,
         };
 
         // 1. (Auto drafter, Auto context): step down Auto context keeping DFlash2 down to 32K

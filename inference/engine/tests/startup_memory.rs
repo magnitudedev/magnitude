@@ -27,6 +27,7 @@ fn model() -> ResolvedEngineConfiguration {
         ),
         model: ModelPolicy::default(),
         context_tokens: Some(1024),
+        image_cells: None,
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Backend(BackendName::Cpu),

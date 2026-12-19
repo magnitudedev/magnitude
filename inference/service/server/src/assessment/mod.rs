@@ -1593,6 +1593,7 @@ mod tests {
             profile: magnitude_service_contracts::models::ServingProfile {
                 context_length: 8_192,
             },
+            image_tokens: None,
         }
     }
 

@@ -185,6 +185,7 @@ fn run(arguments: &Arguments) -> Result<(), String> {
         ),
         model: ModelPolicy::default(),
         context_tokens: Some(8192),
+        image_cells: None,
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: arguments.device,

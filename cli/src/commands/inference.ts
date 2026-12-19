@@ -116,6 +116,13 @@ export const registerInferenceCommands = (program: Command): void => {
     .option("--json", JSON_HELP)
     .action((modelId, context, options) => loadRuntime().then(({ execute, manageModelContext }) =>
       execute(manageModelContext(modelId, context, options))))
+  models.command("image-tokens")
+    .description("Set the most tokens one image takes for a model; a larger image is resized down")
+    .argument("<model-id>", "Canonical model ID from `magnitude models list`")
+    .argument("<tokens>", "auto (the model's own image size) or a token count")
+    .option("--json", JSON_HELP)
+    .action((modelId, tokens, options) => loadRuntime().then(({ execute, setModelImageTokens }) =>
+      execute(setModelImageTokens(modelId, tokens, options))))
   models.command("hide")
     .description("Hide a model on this computer from model selection without deleting its files")
     .argument("<model-id>", "Canonical model ID from `magnitude models list`")

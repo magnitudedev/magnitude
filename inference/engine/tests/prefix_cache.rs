@@ -66,6 +66,7 @@ fn resolved(projector: bool) -> ResolvedEngineConfiguration {
             record_routes: false,
         },
         context_tokens: Some(CONTEXT),
+        image_cells: None,
         service: limits(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,

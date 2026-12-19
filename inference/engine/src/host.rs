@@ -22,7 +22,7 @@ use magnitude_family_contracts::{
     FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
     PreparedModelInput, TokenPlan,
 };
-use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
+use std::{fmt, num::NonZeroUsize, ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 /// The package's chat and input semantics: tokenizer, templates, media
 /// processor and the recognized family's input adapter. Holds only pure
@@ -285,6 +285,7 @@ impl HostArtifacts {
     pub(crate) fn interpret(
         package: Package,
         served_context: Option<usize>,
+        image_cells: Option<NonZeroUsize>,
         launch_rows: Option<usize>,
     ) -> Result<Self, ResolveError> {
         let (family, admitted) = package_definition(&package)?;
@@ -305,7 +306,9 @@ impl HostArtifacts {
         let unsupported =
             |detail: String| ResolveError::Unsupported(UnsupportedModel::unreadable(detail));
         if let Some(launch_rows) = launch_rows {
-            let cells = image_cell_limit(&definition, launch_rows, MAX_IMAGE_CELLS)
+            let served =
+                image_cells.map_or(MAX_IMAGE_CELLS, |cells| cells.get().min(MAX_IMAGE_CELLS));
+            let cells = image_cell_limit(&definition, launch_rows, served)
                 .map_err(|error| unsupported(error.to_string()))?;
             bound_images(&mut definition, cells).map_err(unsupported)?;
         }
@@ -393,7 +396,7 @@ impl HostArtifacts {
         let opened = package.open().map_err(|error| {
             ResolveError::Artifact(ArtifactError::from_artifacts(error, package.target()))
         })?;
-        Self::interpret(opened, None, None)
+        Self::interpret(opened, None, None, None)
     }
 
     pub fn package_identity(&self) -> PackageIdentity {

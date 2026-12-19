@@ -1157,6 +1157,16 @@ fn resolve_requested_root(raw: &str) -> Result<PathBuf, InventoryError> {
     }
 }
 
+fn image_tokens_by_model(
+    configuration: &LocalModelsConfiguration,
+) -> std::collections::BTreeMap<ModelId, std::num::NonZeroU32> {
+    configuration
+        .image_tokens
+        .iter()
+        .map(|attachment| (attachment.model_id.clone(), attachment.tokens))
+        .collect()
+}
+
 fn ensure_writable(root: &Path) -> Result<(), InventoryError> {
     let probe = root.join(format!(".magnitude-write-check-{}", std::process::id()));
     std::fs::write(&probe, b"").map_err(|error| {
@@ -1832,7 +1842,12 @@ impl LocalModels for SwappableRuntime {
                         .collect()
                 })
                 .unwrap_or_default();
+            let previous_image_tokens = previous_config
+                .as_ref()
+                .map(image_tokens_by_model)
+                .unwrap_or_default();
             let updated = active.model_services.local.configure(configuration).await?;
+            let next_image_tokens = image_tokens_by_model(&updated);
             let next_contexts: std::collections::BTreeMap<ModelId, ContextChoice> = updated
                 .contexts
                 .iter()
@@ -1867,6 +1882,15 @@ impl LocalModels for SwappableRuntime {
                     changed_context_models.insert(model_id.clone());
                 }
             }
+            let changed_image_models: std::collections::BTreeSet<ModelId> = previous_image_tokens
+                .keys()
+                .chain(next_image_tokens.keys())
+                .filter(|model_id| {
+                    previous_image_tokens.get(*model_id) != next_image_tokens.get(*model_id)
+                        && !changed_context_models.contains(*model_id)
+                })
+                .cloned()
+                .collect();
             let mut drafter_refresh_models = changed_context_models.clone();
             for (model_id, previous_drafter) in &previous_drafters {
                 let next_drafter = next_drafters
@@ -1893,6 +1917,9 @@ impl LocalModels for SwappableRuntime {
             }
             for model_id in changed_context_models {
                 active.instances.cancel_optimizations_for(&model_id);
+                active.instances.release_idle_model(model_id).await;
+            }
+            for model_id in changed_image_models {
                 active.instances.release_idle_model(model_id).await;
             }
             Ok(updated)

@@ -254,6 +254,12 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
           customModelCommands.setModelContext(modelId, context),
         ),
 
+      SetModelImageTokens: ({ modelId, imageTokens }) =>
+        observeRpcDefects(
+          "SetModelImageTokens",
+          customModelCommands.setModelImageTokens(modelId, imageTokens),
+        ),
+
       HideModel: ({ modelId }) =>
         observeRpcDefects("HideModel", customModelCommands.hide(modelId).pipe(Effect.as({}))),
 

@@ -8,6 +8,7 @@
 //! Studio, llama.cpp, Ollama and folders, in that order.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -1525,6 +1526,7 @@ impl ModelContext<'_> {
         let serving = ModelServingConfiguration {
             bundle,
             profile: profile.clone(),
+            image_tokens: self.image_tokens(&model_id),
         };
         let mut installation = resolved_installation(installed);
         if matches!(origin, LocalModelOrigin::Added { .. })
@@ -1672,6 +1674,14 @@ impl ModelContext<'_> {
             .iter()
             .find(|attachment| attachment.model_id == *model_id)
             .map_or(ContextChoice::Auto, |attachment| attachment.context)
+    }
+
+    fn image_tokens(&self, model_id: &ModelId) -> Option<NonZeroU32> {
+        self.configuration
+            .image_tokens
+            .iter()
+            .find(|attachment| attachment.model_id == *model_id)
+            .map(|attachment| attachment.tokens)
     }
 
     /// An added model whose target is not in the store yet: its row exists from the configuration,
@@ -4164,6 +4174,7 @@ mod tests {
                 profile: ServingProfile {
                     context_length: 4_096,
                 },
+                image_tokens: None,
             },
             display_name: "Model".to_owned(),
             variant_label: "Q4".to_owned(),

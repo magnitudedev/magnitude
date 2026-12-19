@@ -230,6 +230,21 @@ export const withContextChoice = (
   }
 }
 
+export const withImageTokens = (
+  config: CustomModelsConfig,
+  modelId: ModelId,
+  tokens: Option.Option<number>,
+): CustomModelsConfig => {
+  const imageTokens = Object.fromEntries(Object.entries(config.imageTokens).filter(([id]) => !sameModelId(id, modelId)))
+  return {
+    ...config,
+    imageTokens: Option.match(tokens, {
+      onNone: () => imageTokens,
+      onSome: (bound) => ({ ...imageTokens, [modelId]: bound }),
+    }),
+  }
+}
+
 /** Whether a model is hidden, by its ID with any `local:` label. */
 export const isHidden = (config: CustomModelsConfig, modelId: ModelId): boolean =>
   config.hidden.some((hidden) => sameModelId(hidden, modelId))
@@ -259,12 +274,19 @@ export const withCanonicalReferences = (
     }
     return [[renamed.value, setting] as const]
   })
-  const contexts = Object.entries(config.contexts).flatMap(([id, tokens]) => {
-    if (tokens === undefined) return []
-    const renamed = canonical(id)
-    return Option.isSome(renamed) ? [[renamed.value, tokens] as const] : []
-  })
-  return { ...config, hidden, drafters: Object.fromEntries(drafters), contexts: Object.fromEntries(contexts) }
+  const renamedTokens = (entries: Readonly<Record<string, number | undefined>>) =>
+    Object.fromEntries(Object.entries(entries).flatMap(([id, tokens]) => {
+      if (tokens === undefined) return []
+      const renamed = canonical(id)
+      return Option.isSome(renamed) ? [[renamed.value, tokens] as const] : []
+    }))
+  return {
+    ...config,
+    hidden,
+    drafters: Object.fromEntries(drafters),
+    contexts: renamedTokens(config.contexts),
+    imageTokens: renamedTokens(config.imageTokens),
+  }
 }
 
 const isCanonicalModelId = Schema.is(ModelIdSchema)
@@ -310,5 +332,8 @@ export const localModelsConfiguration = (
     tokens !== undefined && isCanonicalModelId(modelId)
       ? [{ modelId, context: { _tag: "Fixed", tokens } }]
       : [],
+  )),
+  imageTokens: Option.some(Object.entries(config.imageTokens).flatMap(([modelId, tokens]): readonly Native.ImageTokensAttachment[] =>
+    tokens !== undefined && isCanonicalModelId(modelId) ? [{ modelId, tokens }] : [],
   )),
 })
