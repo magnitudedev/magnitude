@@ -8,7 +8,7 @@ use magnitude_artifacts::{
     gguf::{Array, Element, Elements, Kind, Scalar, Strings, Value as GgufValue},
     TemplatePayload, TokenizerPayload, UnsupportedReason,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The text array `key`, decoded from the container's payload.
 fn text<'a>(payload: &'a TokenizerPayload, key: &str) -> Result<&'a Strings, String> {
@@ -235,6 +235,14 @@ impl Profile {
                 ignore_merges: false,
                 sequence_start: SequenceStart::Declared { default: false },
             },
+            // SentencePiece BPE (Nanbeige): piece scores instead of merges.
+            ("llama", Some("default")) => Self {
+                normalization: Normalization::MetaspacePrefixed,
+                splits: &[],
+                encoding: PieceEncoding::MetaspaceByteFallback,
+                ignore_merges: false,
+                sequence_start: SequenceStart::Declared { default: true },
+            },
             _ => {
                 return Err(UnsupportedReason::Tokenizer {
                     model: model.into(),
@@ -265,6 +273,7 @@ const INTERPRETED_KEYS: &[&str] = &[
     // sequence.
     "tokenizer.ggml.add_sep_token",
     "tokenizer.ggml.add_space_prefix",
+    "tokenizer.ggml.metaspace.prepend_scheme",
     // Decoding emits every piece's bytes as they are: it never cleans up the
     // spaces before punctuation.
     "tokenizer.ggml.clean_spaces",
@@ -384,7 +393,6 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     );
     for key in [
         "tokenizer.ggml.add_eos_token",
-        "tokenizer.ggml.add_space_prefix",
         "tokenizer.ggml.clean_spaces",
     ] {
         if flag(payload, key)? == Some(true) {
@@ -398,6 +406,14 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
                 key: "tokenizer.ggml.normalizer.nfc".into(),
             });
         }
+    }
+    let prefixed = matches!(&profile, Ok(p) if p.normalization == Normalization::MetaspacePrefixed);
+    let prefix = flag(payload, "tokenizer.ggml.add_space_prefix")? == Some(true);
+    let scheme = text("tokenizer.ggml.metaspace.prepend_scheme")?;
+    if prefix != prefixed || scheme != prefixed.then_some("first") {
+        unsupported.push(UnsupportedReason::UnrecognizedMetadata {
+            key: "tokenizer.ggml.add_space_prefix".into(),
+        });
     }
     let profile = match profile {
         Ok(profile) if unsupported.is_empty() => profile,
@@ -418,7 +434,7 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     if length("tokenizer.ggml.token_type")? != vocabulary {
         return Err("GGUF token kinds do not cover the vocabulary".into());
     }
-    length("tokenizer.ggml.merges")?;
+    length("tokenizer.ggml.merges").or_else(|_| length("tokenizer.ggml.scores"))?;
     additional_eos(payload, vocabulary)?;
     match payload
         .value("tokenizer.ggml.eos_token_id")
@@ -445,6 +461,33 @@ fn additional_eos(payload: &TokenizerPayload, vocabulary: usize) -> Result<Vec<T
         }).collect(),
         Some(_) => Err(TokenizerError::Invalid(format!("{key} requires an array"))),
     }
+}
+
+/// The container's merges. Without any, every split of a piece into two pieces,
+/// the highest-scoring piece first, which merges as SentencePiece does.
+fn merges(payload: &TokenizerPayload, pieces: &[String]) -> Result<Vec<String>, TokenizerError> {
+    if payload.value("tokenizer.ggml.merges").is_some() {
+        return Ok(strings(payload, "tokenizer.ggml.merges")?);
+    }
+    let Some(GgufValue::Array(scores)) = payload.value("tokenizer.ggml.scores") else {
+        return Err("missing tokenizer.ggml.scores".into());
+    };
+    let Elements::Float(scores) = elements(scores)? else {
+        return Err("tokenizer.ggml.scores requires floats".into());
+    };
+    let mut ranked: Vec<_> = pieces.iter().zip(scores).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(a.1));
+    let known: HashSet<&str> = pieces.iter().map(String::as_str).collect();
+    let mut merges = Vec::new();
+    for (piece, _) in ranked {
+        for (at, _) in piece.char_indices().skip(1) {
+            let (left, right) = piece.split_at(at);
+            if known.contains(left) && known.contains(right) {
+                merges.push(format!("{left} {right}"));
+            }
+        }
+    }
+    Ok(merges)
 }
 
 /// Select and adapt a supported BPE profile entirely from the package's
@@ -479,7 +522,7 @@ pub fn gguf_byte_bpe(
     };
     // A merge names two pieces separated by the first space after its first
     // character, so the left piece may itself be a space.
-    let merges = strings(payload, "tokenizer.ggml.merges")?
+    let merges = merges(payload, &pieces)?
         .into_iter()
         .map(|entry| {
             let split = entry
@@ -709,6 +752,19 @@ mod normalization_tests {
         };
         let bundle = gguf_templates(&templates, &tokenizer).unwrap();
         assert_eq!(bundle.special_token("sep_token"), Some("<sep>"));
+    }
+
+    #[test]
+    fn without_merges_the_highest_scoring_piece_merges_first() {
+        let pieces = ["th", "he", "▁t", "▁", "t", "h", "e"].map(String::from);
+        let scores = Array::from(vec![-138.0, -4.0, -1.0, -200.0, -201.0, -202.0, -203.0]);
+        let payload = TokenizerPayload {
+            metadata: vec![Metadata {
+                name: "tokenizer.ggml.scores".into(),
+                value: GgufValue::Array(scores),
+            }],
+        };
+        assert_eq!(merges(&payload, &pieces).unwrap(), ["▁ t", "h e", "t h"]);
     }
 
     #[test]
