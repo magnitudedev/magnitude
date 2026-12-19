@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as FileSystem from "@effect/platform/FileSystem"
@@ -82,6 +82,28 @@ describe("recoverable JSONL storage", () => {
 
     expect(exit._tag).toBe("Failure")
     expect(await readFile(filePath, "utf-8")).toBe('{"type":"committed"}\n')
+  })
+
+  test("keeps a discarded corrupt tail beside the file while repairing the rest", async () => {
+    const filePath = join(tmpDir, "events.jsonl")
+    await writeFile(filePath, '{"type":"committed"}\n{"type":', "utf-8")
+
+    const records = await Effect.runPromise(
+      Effect.gen(function* () {
+        const io = yield* makeStorageIo()
+        return yield* io
+          .recoverableJsonLines<{ readonly type: string }>(filePath)
+          .readAndRepair
+      }).pipe(Effect.provide(Layer.merge(BunFileSystem.layer, BunPath.layer)))
+    )
+
+    expect(records).toEqual([{ type: "committed" }])
+    expect(await readFile(filePath, "utf-8")).toBe('{"type":"committed"}\n')
+    const backups = (await readdir(tmpDir)).filter((name) =>
+      name.startsWith("events.jsonl.corrupt-")
+    )
+    expect(backups).toHaveLength(1)
+    expect(await readFile(join(tmpDir, backups[0]!), "utf-8")).toBe('{"type":')
   })
 
   test("rolls back a partially written append after a filesystem error", async () => {

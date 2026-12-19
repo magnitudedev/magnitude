@@ -2,7 +2,7 @@ import * as FileSystem from "@effect/platform/FileSystem";
 import * as Path from "@effect/platform/Path";
 import { SystemError, type PlatformError } from "@effect/platform/Error";
 import { randomUUID } from "node:crypto";
-import { Effect, Schema, SynchronizedRef } from "effect";
+import { Effect, Either, Schema, SynchronizedRef } from "effect";
 
 // =============================================================================
 // Error types
@@ -243,6 +243,20 @@ export function makeStorageIo(): Effect.Effect<
         return next;
       });
 
+    // A discarded tail can hold the only copy of a prepared update or a session
+    // record, so it is kept beside the file for recovery instead of being lost
+    // to the truncation that makes the rest readable.
+    const preserveDiscardedTail = (
+      filePath: string,
+      tail: Uint8Array
+    ): Effect.Effect<string, PlatformError> =>
+      Effect.gen(function* () {
+        const timestamp = new Date().toISOString().replaceAll(/[-:.]/g, "");
+        const backupPath = `${filePath}.corrupt-${timestamp}-${randomUUID()}`;
+        yield* fs.writeFile(backupPath, tail);
+        return backupPath;
+      });
+
     const readAndRepairJsonLinesUnlocked = <T>(filePath: string) =>
       Effect.gen(function* () {
         const raw = yield* readFileBytes(filePath);
@@ -285,19 +299,33 @@ export function makeStorageIo(): Effect.Effect<
               })
             );
           } else {
-            yield* fs.truncate(filePath, recordStart).pipe(
-              Effect.uninterruptible
+            const discardedByteCount = raw.byteLength - recordStart;
+            // Preserve and truncate as one uninterruptible step: once the tail
+            // is gone it cannot be recovered, so an interruption must not land
+            // between the copy and the truncation.
+            const preserved = yield* Effect.uninterruptible(
+              Effect.gen(function* () {
+                const backup = yield* preserveDiscardedTail(
+                  filePath,
+                  raw.subarray(recordStart)
+                ).pipe(Effect.either);
+                yield* fs.truncate(filePath, recordStart);
+                return backup;
+              })
             );
             repairedByteLength = recordStart;
-            yield* Effect.logWarning(
+            yield* Effect.logError(
               "[storage] Discarded incomplete final JSONL record"
             ).pipe(
               Effect.annotateLogs({
                 filePath,
                 originalByteLength: raw.byteLength,
                 repairedByteLength,
-                discardedByteCount: raw.byteLength - repairedByteLength,
+                discardedByteCount,
                 tail: "invalid-json",
+                ...(Either.isRight(preserved)
+                  ? { backupPath: preserved.right }
+                  : { preservationError: String(preserved.left) }),
               })
             );
           }
