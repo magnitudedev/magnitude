@@ -179,6 +179,16 @@ function classifyAssignmentValue(value: string): ClassificationResult {
 
 function extractCommandSubstitutions(value: string): string[] {
   const results: string[] = []
+
+  // Backtick substitution is the legacy spelling of $(); the parser keeps it
+  // inside the word, so classify its contents the same way.
+  for (let open = value.indexOf('`'); open !== -1;) {
+    const close = value.indexOf('`', open + 1)
+    if (close === -1) break
+    results.push(value.slice(open + 1, close))
+    open = value.indexOf('`', close + 1)
+  }
+
   let i = 0
 
   while (i < value.length) {

@@ -304,6 +304,14 @@ describe('shell-classifier', () => {
     test('assignment with unsafe $() is normal', () => {
       expect(classifyShellCommand('result=$(npm install)').tier).toBe('normal')
     })
+
+    test('assignment with readonly backtick substitution is readonly', () => {
+      expect(classifyShellCommand('latest=`ls -t dir | head -1`').tier).toBe('readonly')
+    })
+
+    test('assignment with forbidden backtick substitution is forbidden', () => {
+      expect(classifyShellCommand('result=`rm -rf /usr`').tier).toBe('forbidden')
+    })
   })
 
   describe('writesStayWithin', () => {
