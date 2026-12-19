@@ -25,8 +25,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::hugging_face::{
-    HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, error_chain, is_proxy_auth_error,
-    is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
+    HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, error_chain, hub_error_header, is_gated_repo,
+    is_proxy_auth_error, is_proxy_auth_reqwest_error, require_requested_revision,
+    revision_metadata_url,
 };
 use crate::identity::{content_id, inventory_entry_id};
 use crate::inventory::{DownloadSpace, ManagedModelStore, build_model, hf_repo_dir, now};
@@ -2890,9 +2891,12 @@ async fn hub_api_metadata(
         return Err(DownloadError {
             kind: match status.as_u16() {
                 401 => DownloadErrorKind::CredentialRejected,
-                403 => DownloadErrorKind::SourceAccessDenied {
-                    credentialed: token.is_some(),
-                },
+                403 if is_gated_repo(hub_error_header(response.headers(), "x-error-code")) => {
+                    DownloadErrorKind::SourceAccessDenied {
+                        credentialed: token.is_some(),
+                    }
+                }
+                403 => DownloadErrorKind::SourceUnavailable,
                 404 => DownloadErrorKind::MissingSource,
                 _ if retryable => DownloadErrorKind::Network,
                 _ => DownloadErrorKind::InvalidRequest,
@@ -3000,12 +3004,13 @@ fn map_hf_error(error: HFError) -> DownloadError {
     }
     let (kind, retryable) = match &error {
         HFError::AuthRequired { .. } => (DownloadErrorKind::CredentialRejected, false),
-        HFError::Forbidden { .. } => (
+        HFError::Forbidden { context } if is_gated_repo(context.error_code.as_deref()) => (
             DownloadErrorKind::SourceAccessDenied {
                 credentialed: false,
             },
             false,
         ),
+        HFError::Forbidden { .. } => (DownloadErrorKind::SourceUnavailable, false),
         HFError::RepoNotFound { .. }
         | HFError::RevisionNotFound { .. }
         | HFError::EntryNotFound { .. } => (DownloadErrorKind::MissingSource, false),
@@ -5422,6 +5427,57 @@ mod tests {
                 access: HuggingFaceAccess::AcceptTerms
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_outside_a_gated_repository_does_not_ask_to_sign_in() {
+        for (extra, token, expected) in [
+            (
+                "X-Error-Code: GatedRepo\r\n",
+                None,
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::SignIn,
+                },
+            ),
+            (
+                "X-Error-Code: GatedRepo\r\n",
+                Some("hf_test"),
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::AcceptTerms,
+                },
+            ),
+            (
+                "X-Error-Message: This model is not available in your region.\r\n",
+                Some("hf_test"),
+                DownloadFailure::SourceUnavailable,
+            ),
+        ] {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("hub listener");
+            let endpoint = format!("http://{}", listener.local_addr().expect("hub address"));
+            std::thread::spawn(move || {
+                let Ok((mut connection, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(connection.try_clone().expect("hub stream"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = write!(
+                    connection,
+                    "HTTP/1.1 403 Forbidden\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            });
+            let client = hf_hub::HFClient::builder()
+                .endpoint(&endpoint)
+                .build()
+                .expect("hub client");
+            let error = hub_api_metadata(&client, token, "owner/repository", &"a".repeat(40))
+                .await
+                .expect_err("refused metadata");
+            assert_eq!(error.to_failure(), Some(expected), "{extra} with {token:?}");
+        }
     }
 
     #[tokio::test]

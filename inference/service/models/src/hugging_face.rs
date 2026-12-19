@@ -37,6 +37,21 @@ pub(crate) fn require_requested_revision(
     }
 }
 
+pub(crate) fn hub_error_header<'a>(
+    headers: &'a reqwest::header::HeaderMap,
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+pub(crate) fn is_gated_repo(error_code: Option<&str>) -> bool {
+    error_code == Some("GatedRepo")
+}
+
 pub(crate) const PROXY_AUTH_REQUIRED_MESSAGE: &str =
     "proxy authentication required (HTTP 407): check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings";
 

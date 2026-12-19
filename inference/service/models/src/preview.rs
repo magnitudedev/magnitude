@@ -27,7 +27,8 @@ use crate::candidate_files::RecognizedArchitectures;
 use crate::catalog::write_header_file;
 use crate::developers::DeveloperEvidence;
 use crate::hugging_face::{
-    error_chain, is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
+    error_chain, hub_error_header, is_gated_repo, is_proxy_auth_reqwest_error,
+    require_requested_revision, revision_metadata_url,
 };
 use crate::identity::content_id;
 use crate::inventory::{ManagedModelStore, build_model, now};
@@ -2018,6 +2019,14 @@ impl<'a> RemoteRanges<'a> {
         .await?;
         match response.status() {
             reqwest::StatusCode::UNAUTHORIZED => return Err(hub_sign_in_required()),
+            reqwest::StatusCode::FORBIDDEN
+                if !is_gated_repo(hub_error_header(response.headers(), "x-error-code")) =>
+            {
+                return Err(hub_access_refused(hub_error_header(
+                    response.headers(),
+                    "x-error-message",
+                )));
+            }
             reqwest::StatusCode::FORBIDDEN if credentialed => return Err(hub_terms_required()),
             reqwest::StatusCode::FORBIDDEN => return Err(hub_sign_in_required()),
             _ => {}
@@ -2173,7 +2182,7 @@ fn valid_content_range(
 }
 
 /// A gated or private repository's files refused with 401: no token was presented, or the Hub
-/// rejected it even after the anonymous retry. A 403 without a token means the same.
+/// rejected it even after the anonymous retry. A gated 403 without a token means the same.
 pub(crate) fn hub_sign_in_required() -> InventoryError {
     InventoryError::ModelOperation {
         code: "hugging_face_sign_in_required".to_owned(),
@@ -2189,6 +2198,17 @@ pub(crate) fn hub_terms_required() -> InventoryError {
     InventoryError::ModelOperation {
         code: "hugging_face_terms_required".to_owned(),
         message: "Accept this model's terms on Hugging Face, then try again. Some models also need the author's approval.".to_owned(),
+        retryable: false,
+    }
+}
+
+pub(crate) fn hub_access_refused(reason: Option<&str>) -> InventoryError {
+    InventoryError::ModelOperation {
+        code: "hugging_face_access_refused".to_owned(),
+        message: match reason {
+            Some(reason) => format!("Hugging Face refused to serve this model's files: {reason}"),
+            None => "Hugging Face refused to serve this model's files.".to_owned(),
+        },
         retryable: false,
     }
 }
@@ -3805,16 +3825,18 @@ mod tests {
 
     /// 401 means Hugging Face wants a signed-in account: no token was sent, or it rejected the
     /// token even after the anonymous retry. 403 to a token (`X-Error-Code: GatedRepo`) means the
-    /// account must accept the repository's terms; 403 without one still means signing in.
+    /// account must accept the repository's terms; a gated 403 without one still means signing in.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_gated_repository_refusing_its_files_asks_to_sign_in_or_accept_its_terms() {
+    async fn a_refused_file_asks_to_sign_in_or_accept_its_terms_or_says_why_the_hub_refused() {
         let bearer = Some("Bearer hf_test".to_owned());
-        for (status, extra, token, code, requests) in [
+        let region = "X-Error-Message: This model is not available in your region.\r\n";
+        for (status, extra, token, code, message, requests) in [
             (
                 "401 Unauthorized",
                 "",
                 None,
                 "hugging_face_sign_in_required",
+                "Sign in to Hugging Face",
                 vec![None],
             ),
             (
@@ -3822,6 +3844,7 @@ mod tests {
                 "",
                 Some("hf_test"),
                 "hugging_face_sign_in_required",
+                "Sign in to Hugging Face",
                 vec![bearer.clone(), None],
             ),
             (
@@ -3829,6 +3852,7 @@ mod tests {
                 "X-Error-Code: GatedRepo\r\n",
                 Some("hf_test"),
                 "hugging_face_terms_required",
+                "Accept this model's terms",
                 vec![bearer.clone()],
             ),
             (
@@ -3836,6 +3860,31 @@ mod tests {
                 "X-Error-Code: GatedRepo\r\n",
                 None,
                 "hugging_face_sign_in_required",
+                "Sign in to Hugging Face",
+                vec![None],
+            ),
+            (
+                "403 Forbidden",
+                region,
+                None,
+                "hugging_face_access_refused",
+                "not available in your region",
+                vec![None],
+            ),
+            (
+                "403 Forbidden",
+                region,
+                Some("hf_test"),
+                "hugging_face_access_refused",
+                "not available in your region",
+                vec![bearer.clone()],
+            ),
+            (
+                "403 Forbidden",
+                "",
+                None,
+                "hugging_face_access_refused",
+                "Hugging Face refused",
                 vec![None],
             ),
         ] {
@@ -3854,13 +3903,14 @@ mod tests {
             .unwrap_err();
             let InventoryError::ModelOperation {
                 code: refused,
-                message: _,
+                message: shown,
                 retryable,
             } = error
             else {
-                panic!("a refused gated file is a model operation failure: {error:?}");
+                panic!("a refused file is a model operation failure: {error:?}");
             };
             assert_eq!(refused, code, "{status} with {token:?}");
+            assert!(shown.contains(message), "{status} with {token:?}: {shown}");
             assert!(!retryable);
             assert_eq!(*seen.lock().unwrap(), requests, "{status} with {token:?}");
         }
