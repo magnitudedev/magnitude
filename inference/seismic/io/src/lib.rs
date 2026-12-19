@@ -145,6 +145,7 @@ pub mod fence;
 pub mod lease;
 pub mod metrics;
 pub mod plane;
+mod ple_pages;
 pub mod schedule;
 pub mod scheduler;
 pub mod store;

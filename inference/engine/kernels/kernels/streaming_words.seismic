@@ -202,6 +202,10 @@ const READY_RING_FILE_GATE_ADDR = 14
 # `1..=DECODE_STAGE_SLOTS` when SM-staged). Single owner so `DecodeReactor`
 # never re-derives SM-staging counts from `front_sources_host`.
 const READY_RING_STAGE_COUNT = 16
+# Mesh host staging protocol. Two previously reserved words, same 128B slot.
+# Keep the request immutable for all CTAs. Only CTA 0 writes the acknowledgement.
+const READY_RING_MESH_STAGE = 17
+const READY_RING_MESH_ACK = 18
 const READY_RING_WORDS = 32
 
 const READY_FLAG_FILE_PENDING = 1

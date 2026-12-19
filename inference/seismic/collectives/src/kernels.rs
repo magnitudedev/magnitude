@@ -939,6 +939,15 @@ DONE:
     ld.param.u64 %rd1, [p_logits];
     ld.param.u32 %r1, [p_count];
 
+    // Each CTA owns one contiguous vocabulary row. Keep the reduction and
+    // tie break local to that row. Grid.x == 1 preserves single-row offsets.
+    mov.u32 %r3, %ctaid.x;
+    mul.wide.u32 %rd2, %r3, 8;
+    add.u64 %rd0, %rd0, %rd2;
+    mul.wide.u32 %rd2, %r3, %r1;
+    shl.b64 %rd2, %rd2, 2;
+    add.u64 %rd1, %rd1, %rd2;
+
     mov.f32 %f0, 0fFF800000;
     mov.u32 %r2, 0xffffffff;
     mov.u32 %r9, 0xffffffff;

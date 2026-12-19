@@ -524,6 +524,66 @@ mod tests {
     }
 
     #[test]
+    fn mesh_selection_mask_tracks_512_budget_and_forced_closure() {
+        let state = controlled(EndOfGeneration::Stop, Some(budget(512, true)));
+        let state = state.stage(&[TokenId(1); 511]).unwrap();
+        assert!(state.preview_masks(&[]).unwrap().remove(0).is_none());
+        assert_eq!(allowed(&state.mask().unwrap()).len(), 14);
+
+        // One MTP proposal straddles both forced end tokens.
+        let rows = crate::verification_selects(
+            511, &[], &[TokenId(1), TokenId(11), TokenId(12)], Some(state.as_ref()),
+            crate::Sampling::Greedy,
+            crate::Shaping { temperature: 0.0, top_k: 40, top_p: 0.95, ..Default::default() },
+            42,
+        ).unwrap();
+        assert!(rows[0].is_raw_greedy());
+        assert_eq!(allowed(rows[1].mask.as_deref().unwrap()), vec![11]);
+        assert_eq!(allowed(rows[2].mask.as_deref().unwrap()), vec![12]);
+        assert!(rows[3].is_raw_greedy());
+        assert_eq!(state.position(), 511);
+        let closing = state.stage(&[TokenId(1)]).unwrap();
+        assert!(closing.stage(&[TokenId(2)]).is_err());
+        let after = closing.stage(&[TokenId(11), TokenId(12)]).unwrap();
+        assert!(after.preview_masks(&[]).unwrap().remove(0).is_none());
+    }
+
+    #[test]
+    fn mesh_selection_mask_preserves_suppression_grammar_and_sampling() {
+        let suppressed = Controlled::compose(
+            None, EndOfGeneration::Suppress, &BTreeSet::from([TokenId(13)]),
+            &BTreeSet::from([TokenId(7)]), Some(&budget(512, true)), 14,
+        ).unwrap().unwrap();
+        let kept = suppressed.preview_masks(&[]).unwrap().remove(0).unwrap();
+        assert_eq!(kept, suppressed.mask().unwrap());
+        assert!(!allowed(&kept).contains(&7) && !allowed(&kept).contains(&13));
+
+        let inner = AllowSet {
+            allowed: BTreeSet::from([TokenId(1)]), vocabulary: 14, position: 0,
+        };
+        let grammar = Controlled::compose(
+            Some(Box::new(inner)), EndOfGeneration::Stop, &BTreeSet::new(),
+            &BTreeSet::new(), Some(&budget(1, true)), 14,
+        ).unwrap().unwrap();
+        assert_eq!(allowed(&grammar.preview_masks(&[]).unwrap().remove(0).unwrap()), vec![1]);
+        let conflict = grammar.stage(&[TokenId(1)]).unwrap();
+        assert!(allowed(&conflict.preview_masks(&[]).unwrap().remove(0).unwrap()).is_empty());
+
+        let open = controlled(EndOfGeneration::Stop, Some(budget(512, true)));
+        for (sampling, shaping) in [
+            (crate::Sampling::Categorical, crate::Shaping::default()),
+            (crate::Sampling::Greedy, crate::Shaping {
+                temperature: 0.0, repetition_penalty: 1.1, ..Default::default()
+            }),
+        ] {
+            let rows = crate::verification_selects(
+                0, &[], &[], Some(open.as_ref()), sampling, shaping, 42,
+            ).unwrap();
+            assert!(!rows[0].is_raw_greedy());
+        }
+    }
+
+    #[test]
     fn uncontrolled_requests_keep_their_grammar_untouched() {
         assert!(Controlled::compose(
             None,

@@ -604,7 +604,15 @@ impl DeviceLock {
     /// share is waiting, and nothing else runs beside it, all read in one decision with the
     /// model's idleness.
     fn try_beside(&self) -> Result<DeviceJob, Option<Instant>> {
-        let period = self.quiet.lock().expect("quiet lock").period();
+        // Extend only the idle interval of resident sharing. Calibration on
+        // an unoccupied device and request preemption are unchanged.
+        let floor = std::env::var("MAGNITUDE_RESIDENT_QUIET_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(QUIET_FLOOR)
+            .clamp(QUIET_FLOOR, QUIET_CEILING);
+        let period = self.quiet.lock().expect("quiet lock").period().max(floor);
         let now = Instant::now();
         let mut taken = Err(None);
         self.sharing.send_if_modified(|sharing| {

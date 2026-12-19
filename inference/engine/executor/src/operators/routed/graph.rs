@@ -1989,7 +1989,7 @@ fn begin_unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Siz
     let back_reads = layer.reads_for_sources(graph, &ports, back_view, constants)?;
     let file_reads = layer.reads_for_sources(graph, &ports, file_view, constants)?;
     let split_hits = layer.can_split_hits();
-    let direct_tier = split_hits && layer.direct_tier();
+    let direct_tier = split_hits && layer.direct_tier_for_rows(rows);
     // When no CPU site reads `input`, issue `routed_stage_host` immediately
     // after `routed_select_streamed` (before `ffn_latent_down`) so
     // `DecodeReactor` CE DMA starts as early as possible. When a CPU site is

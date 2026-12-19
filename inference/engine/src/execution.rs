@@ -23,6 +23,7 @@ use magnitude_executor::{
     platform::{self, DeviceRequest, OpenedPlatform, PlatformConfig, PlatformError},
 };
 use magnitude_family_contracts::{HeadHistory, InputLayout, PreparedModelInput, TokenPlan};
+use magnitude_executor::mesh::sharded::stage_pipeline::{self, StageLayout};
 #[cfg(test)]
 use seismic::BackendName;
 use seismic::{Devices, ExecutorSelector};
@@ -845,6 +846,10 @@ fn stage_sharded_mesh_ranks(
             "sharded mesh requires P >= 2 devices, got {p}"
         )));
     }
+    let stages = stage_pipeline::enabled()
+        .then(|| StageLayout::from_definition(&manifest.definition, p))
+        .transpose()
+        .map_err(internal)?;
     let (expert_k_align, shared_k_align, recurrent_k_align) =
         resolve_mesh_k_aligns(&manifest.definition, package.target());
     let mut shard_plan =
@@ -854,9 +859,12 @@ fn stage_sharded_mesh_ranks(
             expert_k_align,
             shared_k_align,
             recurrent_k_align,
-            placement.streamed_experts,
+            placement.streamed_experts && stages.is_none(),
         )
         .map_err(internal)?;
+    if let Some(layout) = stages {
+        layout.configure_plan(&mut shard_plan).map_err(internal)?;
+    }
 
     let (drafter_admitted, rank0_method) = admitted_sharded_drafter_method(manifest);
     let max_rows = manifest.service.prefill_tokens().max(64) as u64;
@@ -901,7 +909,12 @@ fn stage_sharded_mesh_ranks(
             magnitude_executor::PlannedMethod::Plain
         };
         let rank_def: std::borrow::Cow<'_, magnitude_family_contracts::ModelDefinition> =
-            if rank > 0
+            if let Some(layout) = stages {
+                let layers = layout.layers(rank).map_err(internal)?;
+                let definition = layout.rank_definition(&manifest.definition, rank).map_err(internal)?;
+                tracing::info!(rank, ?layers, head, vision, "preparing contiguous decoder stage");
+                std::borrow::Cow::Owned(definition)
+            } else if rank > 0
                 && (manifest.definition.vision.is_some()
                     || manifest.definition.head.is_some()
                     || manifest.definition.draft.is_some())
@@ -939,7 +952,8 @@ fn stage_sharded_mesh_ranks(
             )
             .map_err(|e| plan_load_error(e, &selected))?,
         );
-        prepared_drafts.push((device, selected, rank_budget, base_draft));
+        let stage_def = stages.map(|_| Box::new(rank_def.into_owned()));
+        prepared_drafts.push((device, selected, rank_budget, base_draft, stage_def));
     }
 
     let output_role = magnitude_family_contracts::WeightRole {
@@ -974,17 +988,21 @@ fn stage_sharded_mesh_ranks(
     // Slice each rank BEFORE bounded Whole / bank planning so admission judges
     // rank-local sliced weight demand rather than the full unsliced model.
     let mut pre_reconcile = Vec::with_capacity(p);
-    for (rank, (device, selected, rank_budget, base_draft)) in
+    for (rank, (device, selected, rank_budget, base_draft, stage_def)) in
         prepared_drafts.into_iter().enumerate()
     {
-        let sharded_def = Box::new(
-            magnitude_executor::mesh::shard_model_definition(
+        let sharded_def = match stage_def {
+            Some(local) => local,
+            None => Box::new(magnitude_executor::mesh::shard_model_definition(
                 &manifest.definition,
                 &shard_plan,
                 rank,
             )
-            .map_err(internal)?,
-        );
+            .map_err(internal)?),
+        };
+        // Stage drafts already contain only the owned layers. The common
+        // slicing pass still handles tied embeddings, rank-0 MTP sharing,
+        // packed readout selection, and the physical vocabulary partition.
         let sharded_load = Box::new(
             base_draft
                 .load()
@@ -1056,7 +1074,7 @@ fn stage_sharded_mesh_ranks(
         mut sharded_load,
     ) in pre_reconcile
     {
-        if needs_bank_planning && any_banked && !placement.streamed_experts {
+        if stages.is_none() && needs_bank_planning && any_banked && !placement.streamed_experts {
             // `reconcile_streamed_bank` switched experts to full-width disjoint
             // streamed EP and pinned shared experts to rank 0; re-slice from the
             // original unbanked draft against the reconciled `shard_plan` and
@@ -1133,6 +1151,21 @@ fn stage_sharded_mesh_ranks(
         },
     )
     .map_err(internal)?;
+    if let Some(layout) = stages {
+        for (rank, _, _, _, _, def, load) in &staged_ranks {
+            let range = layout.layers(*rank).map_err(internal)?;
+            if def.decoder.blocks != manifest.definition.decoder.blocks[range.clone()]
+                || load.weights().any(|weight| match weight.role.scope {
+                    magnitude_family_contracts::WeightScope::TargetSublayer(s)
+                    | magnitude_family_contracts::WeightScope::TargetBranch { sublayer: s, .. } =>
+                        s.block as usize >= range.len() || !weight.slice.is_full(),
+                    _ => false,
+                })
+            {
+                return Err(internal(format!("stage {rank} has nonlocal or partial layer weights")));
+            }
+        }
+    }
 
     Ok(StagedShardedMesh {
         shard_plan,
@@ -1452,6 +1485,33 @@ fn load_sharded_rank(
         )
         .map_err(internal)?,
     );
+    if stage_pipeline::enabled() {
+        // Qwen4exp may place an n-gram convolution on just one stage. Check
+        // the physical state against the local layer order and the common
+        // speculative tape depth, not against the peer's component ordinals.
+        let expected = magnitude_state::ModelStateLayout::derive(
+            &sharded_def.decoder,
+            &[],
+            manifest.model.kv_codec,
+            target_method.draft_rows(),
+        ).map_err(internal)?;
+        let target = state_plan.target_state();
+        if expected.target_recurrent != target.recurrent_components
+            || !expected.target_history.iter().eq(target.history.iter().map(|h| &h.layout))
+            || (rank != 0 && state_plan.head_state().is_some())
+        {
+            return Err(internal(format!("stage {rank} history, MTP or recurrent state layout mismatch")));
+        }
+        tracing::info!(
+            rank,
+            blocks = sharded_def.decoder.blocks.len(),
+            recurrent_components = target.recurrent_components.len(),
+            history_domains = target.domains.len(),
+            context = target.context_rows,
+            tape_rows = target_method.draft_rows(),
+            "validated decoder stage state"
+        );
+    }
     let sharded_load_for_prepare = (*sharded_load)
         .clone()
         .with_target_readout_vocabulary(readout_vocab.vocab_len);
@@ -1965,6 +2025,12 @@ pub(crate) fn load_mesh_domain_in(
             target_kv_budget_bytes,
         )
         .map_err(|e| planning_load_error(e, &primary_selected))?;
+    if stage_pipeline::enabled() && mesh_plan.devices.len() != 2 {
+        return Err(internal(format!(
+            "layer stages requested but placement admitted {} active devices",
+            mesh_plan.devices.len()
+        )));
+    }
     mesh_plan
         .shards
         .verify_prefill_decode_coverage(manifest.service.prefill_tokens() as u64, 1)
@@ -2078,9 +2144,13 @@ pub(crate) fn load_mesh_domain_in(
         let _ = seismic::return_freed_pages();
     }
 
+    // Report the plan actually attached to the loaded graphs, including any
+    // layer ownership, reconciled banks and physical readout clamps.
+    let shard_plan = sharded.shard_plan().clone();
+    let admitted_history_rows = admitted_history_rows.min(sharded.max_seq_len());
     Ok(LoadAttempt::Loaded(Box::new(MeshLoadedDomain {
         runtime: MeshRuntime::Sharded(Box::new(sharded)),
-        shard_plan: mesh_plan.shards,
+        shard_plan,
         placement: mesh_plan.placement,
         budget: mesh_plan.budget,
         target_kv_budget_bytes,

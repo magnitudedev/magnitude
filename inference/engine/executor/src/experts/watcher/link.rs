@@ -25,6 +25,7 @@ use super::core::Core;
 use crate::assessment::TierCopyCosts;
 use crate::experts::copies::{BatchItem, Run, Signal, TransferPriority};
 use crate::experts::directory::{BankRecord, HostRecord, MissCurve, Point};
+use crate::experts::directory::HintCheck;
 use crate::experts::interest::{Act, Admit, Class, Ledger, Read as ReadState, Scheduled};
 use crate::experts::map::stage_word;
 use crate::experts::staging::Staged;
@@ -139,6 +140,7 @@ impl LinkMover {
                 shared.telemetry.moved(link, completed.len());
             }
             for &(group, record) in &completed {
+                core.directory.note_promotion_bytes(bytes[group]);
                 shared
                     .transport
                     .try_release_hint_slot(crate::experts::transport::DestSlot { group, slot: record.index() });
@@ -174,6 +176,7 @@ impl LinkMover {
             }
         }
         if staged_count > 0 {
+            core.directory.note_stage_bytes(staged_count, staged_bytes);
             if let Some(ref copy) = copy {
                 let link = copy.transfer.transfer_seconds(staged_bytes as f64);
                 shared.telemetry.staged_link(link, staged_count);
@@ -372,7 +375,10 @@ impl LinkMover {
             for promotion @ (group, record, _) in queued {
                 let depth = permanent_post_depth(copy.depth(bytes[group]), copier.copies.flight(), core.directory.staging_copying().len());
                 match post_promote(core, shared, copier, depth, promotion) {
-                    Ok(true) => moved = true,
+                    Ok(true) => {
+                        core.directory.note_promotion_post(group, promotion.2, bytes[group]);
+                        moved = true;
+                    }
                     Ok(false) => break,
                     Err(error) => {
                         core.directory.unpromoted(group, record);
@@ -537,6 +543,11 @@ impl LinkMover {
                                 continue;
                             }
                             let target_step = if step < frontier || core.steps.ended(step) { next_step } else { step };
+                            // Filter only new Expected issues. Scheduling must
+                            // still process cancellation and reprice live hints.
+                            if core.directory.defer_optional_stage(group, target_step, HintCheck::Expected) {
+                                continue;
+                            }
                             // Never stage an expert for a `(target_step, layer)`
                             // already past `progress`: `drain_staging_with` would
                             // immediately drain it on completion, causing an
@@ -738,7 +749,9 @@ impl LinkMover {
                 carryover_cap.saturating_sub(directory.staged_for_step(group, target_step))
             };
             let max_room = room_for_step(&core.directory, next_step);
-            if draft_idle > 0.0 && max_room > 0 && copier.copies.flight() < stage_depth && idle.get().remaining() > 0.0 {
+            if draft_idle > 0.0 && max_room > 0 && copier.copies.flight() < stage_depth && idle.get().remaining() > 0.0
+                && !core.directory.defer_optional_stage(group, next_step, HintCheck::Carryover)
+            {
                 let room = stage_depth.saturating_sub(copier.copies.flight()).min(max_room);
                 let mut carryover = {
                     let reuse = core.directory.reuse_now();
@@ -833,13 +846,24 @@ impl LinkMover {
             return false;
         }
         let directory = &mut core.directory;
+        // Leave stirred/changed set for the wake on the final foreground
+        // exit. Returning false is not progress: never spin on a deferral.
+        // The caller still services the existing copy queues and all demand.
+        if core.steps.defer_optional_ask(false, || directory.only_optional_promotions(budget, None)) {
+            return false;
+        }
         let asked = core.steps.unbegun_beside_frontier(|_, at| {
-            shared.transport.with_slot_reuse(|can_reuse| {
+            // A caller may have registered while we waited for Steps.
+            if core.steps.defer_optional_ask(true, || directory.only_optional_promotions(budget, Some(at))) {
+                return None;
+            }
+            Some(shared.transport.with_slot_reuse(|can_reuse| {
                 directory.promotions_with(at, budget, |group, slot| {
                     can_reuse(crate::experts::transport::DestSlot { group, slot })
                 })
-            })
+            }))
         });
+        let Some(asked) = asked else { return false };
         for &(group, tier_record) in &asked.surrendered {
             shared.transport.bump_source_generation(group, tier_record);
         }

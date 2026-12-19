@@ -719,6 +719,9 @@ impl RankShardPlan {
 /// Unified `P >= 1` sharding plan across all active ranks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshShardPlan {
+    /// With layer stages the decoder scopes in each rank's load plan are
+    /// local to that rank. The layout maps those scopes to artifact layers.
+    pub stage_layout: Option<super::sharded::stage_pipeline::StageLayout>,
     pub ranks: Vec<RankShardPlan>,
     pub decode_active_ranks: Vec<usize>,
     pub prefill_active_ranks: Vec<usize>,
@@ -901,6 +904,7 @@ impl MeshShardPlan {
         }
 
         Ok(Self {
+            stage_layout: None,
             ranks,
             decode_active_ranks,
             prefill_active_ranks,
@@ -1499,6 +1503,11 @@ impl MeshShardPlan {
                 rank_has_bank.len()
             ));
         }
+        // A bank can serve every expert of its own layers. Applying the
+        // streamed EP mask here would silently drop routes on both stages.
+        if let Some(layout) = self.stage_layout {
+            return layout.validate_plan(self);
+        }
         let banked_count = rank_has_bank.iter().filter(|&&b| b).count();
         if banked_count == 0 {
             return Ok(());
@@ -1616,6 +1625,18 @@ impl MeshShardPlan {
     ) -> Option<Option<AxisSlice>> {
         if self.is_single() {
             return Some(Some(AxisSlice::Full));
+        }
+        if self.stage_layout.is_some() {
+            match role.scope {
+                // Roles have already been reindexed from a rank-local
+                // definition. Preserve all heads and all expert channels.
+                WeightScope::TargetSublayer(_) | WeightScope::TargetBranch { .. } => {
+                    return Some(Some(AxisSlice::Full));
+                }
+                // Entry, output (including MTP sharing) and component
+                // ownership follow the existing readout preparation rules.
+                _ => {}
+            }
         }
         // Drafter weights (MTP, DFlash, LiLiCorr) live strictly on rank 0.
         if matches!(
@@ -1978,6 +1999,9 @@ impl MeshShardPlan {
         prefill_rows: u64,
         decode_rows: u64,
     ) -> Result<(), String> {
+        if let Some(layout) = self.stage_layout {
+            return layout.validate_plan(self);
+        }
         let p = self.ranks.len();
 
         // 1. Prefill FFN coverage.
@@ -2081,8 +2105,7 @@ mod tests {
         PlacementInput, WorkloadPrior,
     };
 
-    #[test]
-    fn replicated_expert_placement_stays_unsharded_without_full_model_overlap() {
+    fn routed_placement_fixture() -> (ModelDefinition, PlacementPlan) {
         use magnitude_family_contracts::*;
         let w = |name: &str, shape: Vec<u64>| WeightDescriptor {
             name: name.to_owned(),
@@ -2243,6 +2266,66 @@ mod tests {
         assert_eq!(placement.active_devices.len(), 2);
         placement.full_model_overlap_funded = false;
         placement.expert_placement = ExpertPlacement::Replicated;
+        (def, placement)
+    }
+
+    #[test]
+    fn mesh_r5_stage_ownership_precedes_expert_and_state_plans() {
+        use crate::mesh::sharded::stage_pipeline::StageLayout;
+        use magnitude_family_contracts::{HistoryRows, SublayerIndex};
+        let (mut def, placement) = routed_placement_fixture();
+        let template = def.decoder.blocks[0].clone();
+        def.decoder.blocks = (0..48).map(|i| {
+            let mut block = template.clone();
+            let Operator::RoutedFfn(experts) = &mut block.sublayers[1].op else { unreachable!() };
+            experts.expert_down.name = format!("blk.{i}.ffn_down_exps.weight");
+            block
+        }).collect();
+        let layout = StageLayout::from_definition(&def, 2).unwrap();
+        let mut plan = MeshShardPlan::from_definition_for_streamed(&def, &placement, true).unwrap();
+        layout.configure_plan(&mut plan).unwrap();
+        plan.reconcile_streamed_bank(&placement, &[true, true]).unwrap();
+        plan.verify_prefill_decode_coverage(1024, 5).unwrap();
+        for rank in 0..2 {
+            let local = crate::mesh::sharded::shard_model_definition(&def, &plan, rank).unwrap();
+            let start = rank * 24;
+            assert_eq!(local.decoder.blocks, def.decoder.blocks[start..start + 24]);
+            let r = &plan.ranks[rank];
+            assert_eq!(r.layer_attention.len(), 24);
+            assert!(r.layer_attention.contains_key(&(0, 0, None)));
+            assert!(r.layer_attention.contains_key(&(23, 0, None)));
+            assert_eq!(r.attention.q_heads, IndexRange::new(0, 16));
+            assert_eq!(r.attention.kv_heads, IndexRange::new(0, 2));
+            let exp = r.expert.as_ref().unwrap();
+            assert!(!exp.sharded && !exp.streamed_bank && exp.owns_shared);
+            assert_eq!(exp.owned_experts, None);
+            let role = WeightRole {
+                scope: WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 }),
+                kind: WeightKind::ExpertDown,
+            };
+            assert_eq!(plan.weight_slice_for(role, rank), Some(AxisSlice::Full));
+        }
+        assert!(layout.rank_definition(&def, 2).is_err());
+        assert!(StageLayout::from_definition(&def, 1).is_err());
+        plan.ranks[1].expert.as_mut().unwrap().sharded = true;
+        assert!(plan.verify_prefill_decode_coverage(1024, 5).is_err());
+        let Operator::Attention(attn) = &mut def.decoder.blocks[24].sublayers[0].op else { unreachable!() };
+        attn.history[0].rows = HistoryRows::Shared {
+            source: SublayerIndex { block: 0, sublayer: 0 },
+            part: 0,
+        };
+        assert!(StageLayout::from_definition(&def, 2).is_err());
+        def.decoder.blocks.pop();
+        assert!(StageLayout::from_definition(&def, 2).is_err());
+    }
+
+    #[test]
+    fn replicated_expert_placement_stays_unsharded_without_full_model_overlap() {
+        let (def, placement) = routed_placement_fixture();
+        let Operator::RoutedFfn(routed) = &def.decoder.blocks[0].sublayers[1].op else { unreachable!() };
+        let experts = routed.experts;
+        let expert_inter = routed.intermediate;
+        let shared_inter = routed.shared.as_ref().unwrap().intermediate;
 
         let plan = MeshShardPlan::from_definition(&def, &placement)
             .expect("replicated expert placement plan");

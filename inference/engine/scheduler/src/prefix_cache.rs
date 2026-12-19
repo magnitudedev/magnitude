@@ -1079,6 +1079,34 @@ impl<S> PrefixCache<S> {
         true
     }
 
+    /// Make room for a new shared checkpoint within its partition's
+    /// host budget. Plan first: never evict a partial set if the request
+    /// cannot fit. The weight callback identifies the caller's own ledger.
+    pub fn release_idle_for_charge(
+        &mut self, path: PrefixPath<'_>, held: &BTreeSet<u64>, mut deficit: u64,
+        weight: impl Fn(&S) -> u64,
+    ) -> usize {
+        if deficit == 0 { return 0; }
+        let mut plan = BTreeSet::new();
+        while deficit > 0 {
+            let eligible = |e: &CachedPrefix<S>| !e.tainted
+                && e.key.partition.as_ref() == path.partition
+                && !held.contains(&e.id) && !plan.contains(&e.id);
+            // Prefer one sufficient entry over displacing several siblings.
+            // victim() excludes all submitted states, even if not in held.
+            let choice = self.victim(|e| eligible(e) && weight(&e.state) >= deficit)
+                .or_else(|| self.victim(|e| eligible(e) && weight(&e.state) > 0));
+            let Some(index) = choice else { return 0; };
+            let entry = &self.entries[index];
+            deficit = deficit.saturating_sub(weight(&entry.state));
+            plan.insert(entry.id);
+        }
+        for index in (0..self.entries.len()).rev() {
+            if plan.contains(&self.entries[index].id) { self.remove_entry(index); }
+        }
+        plan.len()
+    }
+
     fn unspared(&self, held: &BTreeSet<u64>) -> Option<usize> {
         let spared = self.conversation_checkpoints();
         self.victim(|entry| !spared.contains(&entry.id) && !held.contains(&entry.id))

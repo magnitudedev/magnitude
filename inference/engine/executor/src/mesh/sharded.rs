@@ -99,6 +99,97 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) const MESH_WIDTH: usize = 5;
+pub(crate) const MESH_VERIFY_ROWS: usize = magnitude_kernels::constants::VERIFY_ROWS as usize;
+
+#[path = "batch_layout.rs"]
+mod batch_layout;
+#[path = "upload_pair.rs"]
+mod upload_pair;
+#[path = "early_bank.rs"]
+mod early_bank;
+#[path = "ple_lead.rs"]
+mod ple_lead;
+#[path = "bridge_reuse.rs"]
+mod bridge_reuse;
+#[path = "bridge_slots.rs"]
+mod bridge_slots;
+#[path = "decode_pipe.rs"]
+mod decode_pipe;
+#[path = "stage_pipeline.rs"]
+pub mod stage_pipeline;
+#[path = "stage_phase.rs"]
+mod stage_phase;
+#[path = "stage_finish.rs"]
+mod stage_finish;
+#[path = "early_retire.rs"]
+mod early_retire;
+#[path = "drafter_batch.rs"]
+mod drafter_batch;
+#[path = "head_tail.rs"]
+mod head_tail;
+use batch_layout::{LaneRows, valid_mesh_widths};
+use stage_phase::{Phase, StageClock, StagePhases};
+
+pub(crate) fn mesh_mtp_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    mesh_batch_enabled() && *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_MESH_MTP")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+fn mesh_gpu_sample_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_MESH_GPU_SAMPLE")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+fn mesh_early_ple_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_MESH_EARLY_PLE")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+fn mesh_rank1_window_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_MESH_RANK1_WINDOW")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+fn mesh_reverse_window_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    mesh_rank1_window_enabled() && *ENABLED.get_or_init(|| {
+        std::env::var_os("MAGNITUDE_MESH_REVERSE_WINDOW").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+/// Called only after the entire first stage has been fenced. No other
+/// submitter can start a rank 0 flight until this standalone step returns.
+fn mesh_reverse_window_after_fence(bank: &ExpertBank, before: u64) -> Result<Option<u64>, String> {
+    let transport = bank.transport();
+    let idle_generation = || {
+        // Missing/contended probes and failed timeline reads must fail closed.
+        let p = transport.decode_reactor_progress()?;
+        (p.submitted > before && p.submitted == bank.decode_last_issued_gen()
+            && !p.is_active() && !transport.demand_active() && !transport.is_ended())
+            .then_some(p.submitted)
+    };
+    let Some(generation) = idle_generation() else { return Ok(None) };
+    // The progress counters alone do not prove that host-side retirement
+    // has finished. Keep both ExpertSteps live across this barrier.
+    bank.drain_decode_reactor_through(generation)?;
+    if idle_generation() != Some(generation) {
+        return Ok(None);
+    }
+    bank.draft_window(0.012);
+    Ok(Some(generation))
+}
+
+pub(crate) fn mesh_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_MESH_BATCH").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+}
+
 /// Returns `Some(label)` when `output` is a decoder sublayer output form not
 /// yet supported by [`ShardedMeshExecutor`].
 ///
@@ -483,6 +574,10 @@ pub fn shard_model_definition(
     if shard_plan.is_single() {
         return Ok(definition.clone());
     }
+    if let Some(layout) = shard_plan.stage_layout {
+        layout.validate_plan(shard_plan)?;
+        return layout.rank_definition(definition, rank);
+    }
     let rank_plan = shard_plan
         .ranks
         .get(rank)
@@ -642,6 +737,9 @@ pub struct MeshVerifyOutput {
     pub reductions: Option<Vec<GlobalLogitReduction>>,
     /// Per-row full `[V]` logits assembled across ranks in order `0..P-1`
     /// when `collect_full_logits` was requested (`len == out_rows`).
+    /// The independent selected-batch API may omit reductions and return
+    /// empty rows for winners proven equivalent on device. Its caller must
+    /// check the winner certificate before consuming one of those rows.
     pub full_logits: Option<Vec<Vec<f32>>>,
     /// Optional Rank-0 target conditioning features (`M` rows) captured when
     /// `capture_features` was requested.
@@ -2144,6 +2242,27 @@ struct ShardedNGramGraph<S = NativeGraphSlot> {
 }
 
 impl ShardedNGramGraph {
+    // Hash each lane with its own prefix, including any media boundaries.
+    // Early preparation and the ordinary layer path must request identical rows.
+    fn known_rows(
+        &self,
+        preceding: &[Option<u64>],
+        tokens: &[Option<u64>],
+        satellites: &[Vec<Option<u64>>],
+        lanes: Option<&LaneRows>,
+    ) -> crate::stored_table::StepRows {
+        let rows = if let Some(layout) = lanes {
+            std::iter::once(preceding)
+                .chain(satellites.iter().map(Vec::as_slice))
+                .enumerate()
+                .map(|(lane, prefix)| self.hash.rows_with_media(prefix, &tokens[layout.range(lane)]))
+                .collect()
+        } else {
+            vec![self.hash.rows_with_media(preceding, tokens)]
+        };
+        crate::stored_table::StepRows::Known(rows)
+    }
+
     fn recycle(&mut self) -> Result<(), String> {
         recycle_outputs(&mut self.outputs, &self.plan)
     }
@@ -2215,9 +2334,12 @@ impl ShardedBankPorts {
                 unified.mask_hits_back,
                 unified.direct_tier,
             )?;
-            unified
-                .bind_flight(charges, &flight, bindings)
-                .map_err(|e| format!("bind unified decode flight: {e}"))?;
+            if let Err(e) = unified.bind_flight(charges, &flight, bindings) {
+                // The caller only owns the reservation after bind_step returns
+                // its generation. Nothing from this flight has been submitted.
+                bank.cancel_unified_decode_flight(flight.gen);
+                return Err(format!("bind unified decode flight: {e}"));
+            }
             return Ok(Some(flight.gen));
         }
         Ok(None)
@@ -3594,6 +3716,7 @@ impl ShardedDrafterRuntime {
 
         let steps = proposals.len();
         let advance_rows = operation.row_count();
+        let head_seq = head_tail::detach(&mut self.head_bindings, &self.charges.device(), head_seq)?;
         let demands = head_seq.demands(advance_rows);
         if let Err(e) = self.head_bindings.provision(&demands, 1) {
             return Err((
@@ -4006,6 +4129,8 @@ pub struct ShardedRank {
     expert_sharded: bool,
     owned_experts: Option<(u64, u64)>,
     streamed_bank_ep: bool,
+    is_layer_stage: bool,
+    overlap_hold: Option<ShardedClassKey>,
     own_route_kernel: Option<seismic::NativeKernel<magnitude_kernels::routed_own_routes::Entry>>,
     recurrent_sharded: bool,
     /// True iff any attention block uses source-0 QSA (`Selection::Own` with pooled keys).
@@ -4746,17 +4871,137 @@ struct QueuedNGramRead {
     state: QueuedReadState,
 }
 
+// A reservation remains Pending until the sequence containing its actual
+// NGram graph is issued. A preceding FFN flush cannot claim this read.
+struct EarlyPleRead {
+    rank: usize,
+    layer: usize,
+    entry: usize,
+    step: Option<crate::stored_table::StoredStep>,
+    sample: Option<PleSample>,
+}
+
+struct PleSample {
+    before: crate::TableWaits,
+    start: Instant,
+    queue_us: u128,
+    bind_us: u128,
+    gate: seismic::Timeline<seismic::timeline::Gate>,
+    last_closed_us: u128,
+    first_open_us: Option<u128>,
+}
+
+impl PleSample {
+    // Poll only at existing host boundaries, never wait for the table here.
+    // These bounds include host scheduling and are not GPU stall durations.
+    fn observe(&mut self, value: u64) {
+        if self.first_open_us.is_some() {
+            return;
+        }
+        let before = self.start.elapsed().as_micros();
+        match self.gate.signalled(value) {
+            Ok(true) => self.first_open_us = Some(self.start.elapsed().as_micros()),
+            Ok(false) => self.last_closed_us = before,
+            Err(_) => {} // Diagnostic reads cannot alter the launch path.
+        }
+    }
+}
+
 /// Single owned guard for every `StoredTable::queue(...)` read issued during a
 /// mesh step.
 struct QueuedNGramReads {
     entries: Vec<QueuedNGramRead>,
+    early_ranks: usize,
+    early: Vec<EarlyPleRead>,
 }
 
 impl QueuedNGramReads {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
+            early_ranks: 0,
+            early: Vec::new(),
         }
+    }
+
+    fn prepare_ple(
+        &mut self,
+        rank: usize,
+        layer: usize,
+        table: &Arc<crate::stored_table::StoredTable>,
+        rows: crate::stored_table::StepRows,
+        sample: bool,
+    ) -> Result<(), String> {
+        if self.early.iter().any(|r| r.rank == rank && r.layer == layer) {
+            return Err(format!("duplicate early PLE rank {rank} layer {layer}"));
+        }
+        let baseline = sample.then(|| (table.waits(), Instant::now()));
+        let (step, entry) = self.queue(table, rows)
+            .map_err(|e| format!("early PLE rank {rank} layer {layer}: {e}"))?;
+        let sample = baseline.map(|(before, start)| PleSample {
+            before,
+            start,
+            queue_us: start.elapsed().as_micros(),
+            bind_us: 0,
+            gate: step.gate.clone(),
+            last_closed_us: 0,
+            first_open_us: None,
+        });
+        self.early.push(EarlyPleRead { rank, layer, entry, step: Some(step), sample });
+        Ok(())
+    }
+
+    fn take_ple(
+        &mut self,
+        rank: usize,
+        layer: usize,
+        table: &Arc<crate::stored_table::StoredTable>,
+    ) -> Result<(crate::stored_table::StoredStep, usize), String> {
+        let read = self.early.iter_mut().find(|r| r.rank == rank && r.layer == layer)
+            .ok_or_else(|| format!("missing early PLE rank {rank} layer {layer}"))?;
+        if !Arc::ptr_eq(&self.entries[read.entry].table, table) {
+            return Err(format!("early PLE table changed on rank {rank} layer {layer}"));
+        }
+        let step = read.step.take()
+            .ok_or_else(|| format!("early PLE already consumed on rank {rank} layer {layer}"))?;
+        if let Some(s) = &mut read.sample {
+            s.observe(step.value);
+            s.bind_us = s.start.elapsed().as_micros();
+        }
+        Ok((step, read.entry))
+    }
+
+    fn observe_ple(&mut self, rank: usize) {
+        for read in &mut self.early {
+            if read.rank == rank {
+                if let Some(s) = &mut read.sample {
+                    s.observe(self.entries[read.entry].value);
+                }
+            }
+        }
+    }
+
+    // Called after the stage drain, before a nested follower can name rows
+    // in the same table. The counters measure filler work, including cache hits.
+    fn report_ple(&mut self, rank: usize, rows: u64, round: u64) -> Result<(), String> {
+        for read in self.early.iter_mut().filter(|r| r.rank == rank) {
+            let entry = &self.entries[read.entry];
+            if read.step.is_some() || entry.state != QueuedReadState::Issued {
+                return Err(format!("unissued early PLE rank {rank} layer {}", read.layer));
+            }
+            if let Some(mut s) = read.sample.take() {
+                s.observe(entry.value);
+                let after = entry.table.waits();
+                eprintln!("mesh-stage-ple round={round} rank={rank} layer={} rows={rows} step={} known_steps={} known_waited={} known_rows={} queue_us={} bind_us={} last_closed_us={} open_by_us={}",
+                    read.layer, entry.value,
+                    after.known_steps.saturating_sub(s.before.known_steps),
+                    after.known_waited.saturating_sub(s.before.known_waited),
+                    after.known_rows.saturating_sub(s.before.known_rows),
+                    s.queue_us, s.bind_us, s.last_closed_us,
+                    s.first_open_us.map_or(-1, |us| us as i128));
+            }
+        }
+        Ok(())
     }
 
     /// Queue `rows` on `table` and immediately take ownership of the queued
@@ -4933,6 +5178,15 @@ pub struct ShardedMeshExecutor {
     /// Maximum `NGramHash::context` required across all `Operator::NGramInput`
     /// layers in this model (`0` when the model has no `NGramInput` layers).
     ngram_max_context: usize,
+    batch_count: u64,
+    stage_dispatch: StageDispatch,
+    stage_dual: StageDualPolicy,
+    stage_phases: StagePhases,
+    bridge_reuse: bridge_reuse::Totals,
+    bridge_slots: bridge_slots::Lease,
+    // Live only during a packed verification. The state never outlives
+    // the CUDA graph buffers rented to the current forward pass.
+    decode_pipe: Option<decode_pipe::DecodePipe>,
     /// Persistent per-rank launch pool (`P - 1` parked worker threads) for
     /// parallel `CompiledWholeStep::launch()` with zero per-step thread spawn.
     launch_pool: Option<RankLaunchPool>,
@@ -5148,6 +5402,10 @@ fn clamp_state_plan_history_rows(
     for (rank, plan) in plans.iter_mut() {
         let before: Vec<usize> = plan.target_state().domains.iter().map(|d| d.rows).collect();
         plan.clamp_history_rows(&min_rows)?;
+        stage_pipeline::audit_history(*rank, "target", plan.target_state())?;
+        if let Some(head) = plan.head_state() {
+            stage_pipeline::audit_history(*rank, "draft", head)?;
+        }
         if before != min_rows {
             tracing::info!(
                 rank = *rank,
@@ -5659,6 +5917,8 @@ impl ShardedRank {
             expert_sharded,
             owned_experts,
             streamed_bank_ep,
+            is_layer_stage: shard_plan.stage_layout.is_some(),
+            overlap_hold: None,
             own_route_kernel,
             recurrent_sharded,
             has_selection,
@@ -5718,12 +5978,12 @@ impl ShardedRank {
         let victim = self
             .graphs
             .iter()
-            .filter(|(&k, _)| Some(k) != keep && k.rows != 1)
+            .filter(|(&k, _)| Some(k) != self.overlap_hold && Some(k) != keep && k.rows != 1)
             .min_by_key(|(_, g)| g.last_used_epoch)
             .or_else(|| {
                 self.graphs
                     .iter()
-                    .filter(|(&k, _)| Some(k) != keep)
+                    .filter(|(&k, _)| Some(k) != self.overlap_hold && Some(k) != keep)
                     .min_by_key(|(_, g)| g.last_used_epoch)
             })
             .map(|(&k, _)| k);
@@ -9074,6 +9334,18 @@ impl ShardedRank {
             cursor += align16(elems.max(1));
             (start, elems)
         };
+        // Slot capacity is a property of the row class, never of this step's
+        // occupancy. One graph serves a single run, a mixed-width MTP verify
+        // and the same row count partitioned differently on the next step.
+        let slots = if has_recurrent && self.bar.is_none() {
+            mesh_graph_slots(self.target_method, rows)
+        } else {
+            1
+        };
+        // Multi-slot graphs bind the segments at byte zero of the existing
+        // control slab. Both the direct and asynchronous upload paths must
+        // overwrite them, including when returning to an ordinary prefill.
+        let segment_span = (slots > 1).then(|| reserve((slots + 1) * 2));
         let tok_span = reserve(rows);
         let media_mask_span = if has_media_mask { Some(reserve(rows)) } else { None };
         let coords_span = if has_attention { Some(reserve(rows * 4)) } else { None };
@@ -9096,7 +9368,7 @@ impl ShardedRank {
             }
         }
         let rec_spans = if has_recurrent {
-            Some((reserve(1), reserve(1), reserve(1), reserve(1)))
+            Some((reserve(slots), reserve(slots), reserve(slots), reserve(slots)))
         } else {
             None
         };
@@ -9175,14 +9447,33 @@ impl ShardedRank {
         }
         let mut out_row_buf =
             Tensor::zeros(&graph_charges, Element::i32(), &[1]).map_err(|e| e.to_string())?;
-        let mut segments_buf =
-            Tensor::zeros(&graph_charges, Element::i32(), &[2, 2]).map_err(|e| e.to_string())?;
+        let segments_buf = if let Some(span) = segment_span {
+            debug_assert_eq!(span.0, 0);
+            // Pipelined prefill owns distinct graphs and writes only slot 0.
+            // Seed its slab with a single valid run and empty padded slots.
+            let initial = MeshSlotControls::single(rows_usize, slots as usize);
+            let data = initial.segment_bytes();
+            control_slab_host[..data.len()].copy_from_slice(data);
+            let (_, pb, _, nb) = rec_spans.expect("multi-slot class has recurrent state");
+            for (offset, count) in [pb, nb] {
+                control_slab_host[offset as usize * 4..(offset + count) as usize * 4].fill(0xff);
+            }
+            slice_ctrl(span, &[slots + 1, 2])?
+        } else {
+            let mut buf = Tensor::zeros(&graph_charges, Element::i32(), &[2, 2])
+                .map_err(|e| e.to_string())?;
+            let rows_i32 = rows as i32;
+            let initial = [0i32, rows_i32, rows_i32, rows_i32].map(i32::to_le_bytes);
+            buf.write_from_host(initial.as_flattened())
+                .map_err(|e| format!("init segments_buf: {e}"))?;
+            buf
+        };
         let (stop_buf, prev_bank_buf, prev_tape_buf, next_bank_buf) = match rec_spans {
             Some((s, pb, pt, nb)) => (
-                slice_ctrl(s, &[1])?,
-                slice_ctrl(pb, &[1])?,
-                slice_ctrl(pt, &[1])?,
-                slice_ctrl(nb, &[1])?,
+                slice_ctrl(s, &[slots])?,
+                slice_ctrl(pb, &[slots])?,
+                slice_ctrl(pt, &[slots])?,
+                slice_ctrl(nb, &[slots])?,
             ),
             None => (
                 Tensor::zeros(&graph_charges, Element::i32(), &[1]).map_err(|e| e.to_string())?,
@@ -9207,7 +9498,7 @@ impl ShardedRank {
                 )
             }),
         };
-        if has_attention {
+        if has_attention || slots > 1 {
             control_slab.flush()?;
         }
 
@@ -9216,14 +9507,6 @@ impl ShardedRank {
         out_row_buf
             .write_from_host(&out_row_init)
             .map_err(|e| format!("init out_row_buf: {e}"))?;
-        let rows_i32 = rows as i32;
-        let segments_init: Vec<u8> = [0i32, rows_i32, rows_i32, rows_i32]
-            .into_iter()
-            .flat_map(i32::to_le_bytes)
-            .collect();
-        segments_buf
-            .write_from_host(&segments_init)
-            .map_err(|e| format!("init segments_buf: {e}"))?;
 
         // 1. Entry graph (TokenEmbedding lookup -> residual [rows, hidden] F32).
         //    Use `EntryTokens::Uploaded` so both resident and streamed-table
@@ -9815,7 +10098,7 @@ impl ShardedRank {
                         *delta_op,
                         hidden,
                         rows,
-                        1,
+                        slots,
                         paired.epsilon() as f32,
                         &self.state_plan,
                         recurrent_component,
@@ -10125,7 +10408,7 @@ impl ShardedRank {
                             .as_ref()
                             .is_some_and(|b| b.plan().decode_dma(self.device.backend()) && !b.plan().whole());
                     let force_branch_zeros =
-                        self.bar.is_some() || streams_geom.is_some() || is_streamed;
+                        self.bar.is_some() || streams_geom.is_some() || (is_streamed && !self.is_layer_stage);
 
                     if is_streamed
                         && !operators::routed::fused_graph::decodes(rows)
@@ -11291,7 +11574,7 @@ impl ShardedRank {
                             )
                             .map_err(|e| format!("block {block_idx} routed split: {e}"))?;
                             let r_shape = constant(r_shape_u64);
-                            let sharded_out = self.expert_sharded || is_streamed;
+                            let sharded_out = self.expert_sharded || (is_streamed && !self.is_layer_stage);
                             if is_streamed && self.owned_experts.is_some() && !self.streamed_bank_ep {
                                 return Err(format!(
                                     "rank {} block {block_idx}: ExpertOwned placement is resident-only and incompatible with streamed expert banks",
@@ -11507,7 +11790,7 @@ impl ShardedRank {
                             .map_err(|e| format!("block {block_idx} general routed split: {e}"))?;
                             let g_topo = constant_reals(g_topo_f64);
                             let g_nums = constant(g_nums_u64);
-                            let sharded_out = self.expert_sharded || is_streamed;
+                            let sharded_out = self.expert_sharded || (is_streamed && !self.is_layer_stage);
                             if is_streamed && self.owned_experts.is_some() && !self.streamed_bank_ep {
                                 return Err(format!(
                                     "rank {} block {block_idx}: ExpertOwned placement is resident-only and incompatible with streamed expert banks",
@@ -11926,7 +12209,7 @@ impl ShardedRank {
                         ng_binding,
                         &ng_sub.op.hash,
                         rows,
-                        1,
+                        slots,
                         ng_sub.op.epsilon as f32,
                         &self.state_plan,
                         comp_off,
@@ -12541,6 +12824,8 @@ impl ShardedRank {
         rows: u64,
         exit_residual: &Tensor,
         sublayer_taps: &BTreeMap<(u32, u32), Tensor>,
+        saved_residual: Option<bridge_reuse::Residual>,
+        reuse_totals: &mut bridge_reuse::Totals,
     ) -> Result<crate::FeatureRows, String> {
         let decoder = &self.definition.decoder;
         let m = rows as usize;
@@ -12712,6 +12997,11 @@ impl ShardedRank {
         // 2. Embedded MTP head: either raw F32 exit residual or normalized exit hidden.
         if let Some(head) = &self.definition.head {
             if head.residual_conditioning() {
+                if let Some(saved) = saved_residual {
+                    if let Some(features) = reuse_totals.features(saved, exit_residual, m) {
+                        return Ok(features);
+                    }
+                }
                 let raw = exit_residual
                     .read_to_host()
                     .map_err(|e| format!("read rank-0 exit residual features: {e}"))?;
@@ -13592,7 +13882,7 @@ fn validate_recurrent_tape_symmetry(
     Ok(())
 }
 
-fn validate_sharded_rank_inits(rank_inits: &[ShardedRankInit]) -> Result<(u64, u64), String> {
+fn validate_sharded_rank_inits(rank_inits: &[ShardedRankInit], stages: bool) -> Result<(u64, u64), String> {
     let hidden = rank_inits[0].definition.decoder.hidden;
     // Consume the single-owner `RankReadoutVocab` resolved before kernel
     // preparation and validate it against the live `ResidentOutput` tensors
@@ -13611,7 +13901,7 @@ fn validate_sharded_rank_inits(rank_inits: &[ShardedRankInit]) -> Result<(u64, u
                 init.rank
             ));
         }
-        if r > 0 {
+        if r > 0 && !stages {
             validate_recurrent_tape_symmetry(
                 &rank_inits[0].state_plan.target_state().recurrent_components,
                 r,
@@ -15166,6 +15456,15 @@ impl ShardedMeshExecutor {
             } else {
                 seismic_collectives::ReduceWriteMode::AddResidual
             };
+            if let (Some(pipe), Some(cuda)) = (self.decode_pipe.as_mut(), streams) {
+                // SAFETY: the same sharded F32 buffers as the ordinary
+                // collective. The owner fences both DMA streams before
+                // releasing this row class, including on failed submission.
+                unsafe {
+                    pipe.enqueue(self.device_group.collectives_mut(), elem_count,
+                        partial_ptrs, dst_ptrs, cuda, ar_mode)
+                }.map_err(|e| format!("layer {layer_idx} {sublayer_label} pipeline: {e}"))?;
+            } else {
             fallback_all_reduce(
                 self.device_group.collectives_mut(),
                 streams,
@@ -15180,6 +15479,7 @@ impl ShardedMeshExecutor {
                 ar_mode,
                 &format!("layer {layer_idx} {sublayer_label} AllReduce"),
             )?;
+            }
         }
         if has_join {
             let join_label = format!("{sublayer_label} hc_join");
@@ -15795,6 +16095,7 @@ impl ShardedMeshExecutor {
     #[allow(clippy::too_many_arguments)]
     fn run_fallback_sequential_layer(
         &mut self,
+        owner: Option<usize>,
         class_key: ShardedClassKey,
         layer_idx: usize,
         rows: u64,
@@ -15845,6 +16146,7 @@ impl ShardedMeshExecutor {
         let mut attn_joins: Vec<Option<Tensor>> = vec![None; p];
         let mut mixer_shortcuts: Vec<Option<Tensor>> = vec![None; p];
         for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+            if owner.is_some_and(|rank| rank != r_idx) { continue; }
             let adv_bindings = advance.bindings(r_idx);
             let mixer_tap = {
                 let device = &rank.device;
@@ -15977,6 +16279,7 @@ impl ShardedMeshExecutor {
                 )?;
             } else {
                 for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                    if owner.is_some_and(|rank| rank != r_idx) { continue; }
                     let seq = pending[r_idx]
                         .get_or_insert_with(|| rank.device.native_sequence(NativeQueue::Compute));
                     let mut rank_flight = Vec::with_capacity(1);
@@ -16081,11 +16384,14 @@ impl ShardedMeshExecutor {
     #[allow(clippy::too_many_arguments)]
     fn run_fallback_ngram_layer(
         &mut self,
+        owner: Option<usize>,
         class_key: ShardedClassKey,
         layer_idx: usize,
         advance: &magnitude_state::MeshOwnedAdvance,
         ngram_preceding: &[Option<u64>],
         ngram_toks_u64: &[Option<u64>],
+        satellite_history: &[Vec<Option<u64>>],
+        lane_rows: Option<&LaneRows>,
         pending: &mut [Option<NativeGraphSequence>],
         pending_ngram_indices: &mut [Vec<usize>],
         residual_tensors: &mut [Tensor],
@@ -16093,6 +16399,7 @@ impl ShardedMeshExecutor {
         queued_ngram_reads: &mut QueuedNGramReads,
     ) -> Result<(), String> {
         for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+            if owner.is_some_and(|rank| rank != r_idx) { continue; }
             let adv_bindings = advance.bindings(r_idx);
             let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
             if let Some(ng) = &mut g.layers[layer_idx].ngram {
@@ -16109,20 +16416,22 @@ impl ShardedMeshExecutor {
                     b.set(&rank.charges, port, arena)
                         .map_err(|e| format!("bind ngram bank {i}: {e}"))?;
                 }
-                let rows_needed = ng.hash.rows_with_media(ngram_preceding, ngram_toks_u64);
-                let (stored_step, ngram_entry_idx) = queued_ngram_reads
-                    .queue(
-                        &ng.stored_table,
-                        crate::stored_table::StepRows::Known(vec![rows_needed]),
-                    )
-                    .map_err(|e| format!("queue ngram {layer_idx} stored table: {e}"))?;
-                pending_ngram_indices[r_idx].push(ngram_entry_idx);
-                if self.fail_next_after_ngram_queue == Some(r_idx) {
-                    self.fail_next_after_ngram_queue = None;
-                    return Err(format!(
-                        "simulated pre-submit refusal after ngram StoredTable::queue on rank {r_idx}"
-                    ));
-                }
+                let (stored_step, ngram_entry_idx) = if r_idx < queued_ngram_reads.early_ranks {
+                    queued_ngram_reads.take_ple(r_idx, layer_idx, &ng.stored_table)?
+                } else {
+                    let rows = ng.known_rows(
+                        ngram_preceding, ngram_toks_u64, satellite_history, lane_rows,
+                    );
+                    let queued = queued_ngram_reads.queue(&ng.stored_table, rows)
+                        .map_err(|e| format!("queue ngram {layer_idx} stored table: {e}"))?;
+                    if self.fail_next_after_ngram_queue == Some(r_idx) {
+                        self.fail_next_after_ngram_queue = None;
+                        return Err(format!(
+                            "simulated pre-submit refusal after ngram StoredTable::queue on rank {r_idx}"
+                        ));
+                    }
+                    queued
+                };
                 b.set_timeline(ng.step_ports.table.gate, &stored_step.gate, stored_step.value)
                     .map_err(|e| format!("bind ngram {layer_idx} gate: {e}"))?;
                 b.set_timeline(ng.step_ports.table.read, &stored_step.read, stored_step.value)
@@ -16134,6 +16443,7 @@ impl ShardedMeshExecutor {
                     .map_err(|e| format!("attach ngram {layer_idx}: {e}"))?
                     .queue(seq)
                     .map_err(|e| format!("queue ngram {layer_idx}: {e}"))?;
+                pending_ngram_indices[r_idx].push(ngram_entry_idx);
                 let next_res = out
                     .exported(&ng.streams_out)
                     .ok_or("ngram graph did not export streams")?;
@@ -16161,7 +16471,7 @@ impl ShardedMeshExecutor {
                 rank_inits.len()
             ));
         }
-        let (hidden, vocab) = validate_sharded_rank_inits(&rank_inits)?;
+        let (hidden, vocab) = validate_sharded_rank_inits(&rank_inits, shard_plan.stage_layout.is_some())?;
         shard_plan.clamp_vocab(vocab);
         clamp_sharded_rank_bank_capacities(&mut rank_inits)?;
         clamp_sharded_rank_history_rows(&mut rank_inits)?;
@@ -16177,8 +16487,7 @@ impl ShardedMeshExecutor {
         let (store_bindings, ranks) = load_sharded_ranks(rank_inits, &shard_plan)?;
         let mesh_state =
             MeshStateStore::new(store_bindings).map_err(|e| format!("create MeshStateStore: {e}"))?;
-        let ngram_max_context = crate::operators::row_rules(&ranks[0].definition.decoder)
-            .into_iter()
+        let ngram_max_context = ranks.iter().flat_map(|r| crate::operators::row_rules(&r.definition.decoder))
             .map(|(_, hash)| hash.context as usize)
             .max()
             .unwrap_or(0);
@@ -16242,6 +16551,13 @@ impl ShardedMeshExecutor {
             streamed_chain_places_total: 0,
             chunk_rows,
             streamed_decode_tail_steps: 0,
+            batch_count: 0,
+            stage_dispatch: StageDispatch::default(),
+            stage_dual: StageDualPolicy::default(),
+            stage_phases: StagePhases::default(),
+            bridge_reuse: bridge_reuse::Totals::default(),
+            bridge_slots: bridge_slots::Lease::default(),
+            decode_pipe: None,
             ngram_max_context,
             launch_pool: RankLaunchPool::try_new(p),
             hidden,
@@ -16613,7 +16929,7 @@ impl ShardedMeshExecutor {
                 .graphs
                 .keys()
                 .copied()
-                .filter(|&k| k.rows != 1 && Some(k) != keep_class)
+                .filter(|&k| k.rows != 1 && Some(k) != rank.overlap_hold && Some(k) != keep_class)
                 .collect();
             for k in evict_keys {
                 if let Some(removed) = rank.graphs.remove(&k) {
@@ -17024,6 +17340,10 @@ impl ShardedMeshExecutor {
     }
 
     /// Number of participating ranks (`P`).
+    pub fn uses_layer_stages(&self) -> bool {
+        self.shard_plan.stage_layout.is_some()
+    }
+
     pub fn rank_count(&self) -> usize {
         self.ranks.len()
     }
@@ -17156,6 +17476,7 @@ impl ShardedMeshExecutor {
     /// outweigh the saved MoE weight reads), unsplit `1 × M` on Copy-Engine
     /// `sub = 0` strictly dominates 2-microbatch splitting.
     fn choose_copy_engine_prefill_mode(&self, rows: u64) -> Option<CopyEnginePrefillMode> {
+        if self.uses_layer_stages() { return None; }
         match self.copy_engine_prefill_schedule {
             CopyEnginePrefillSchedule::Unsplit => {
                 (rows >= 32).then_some(CopyEnginePrefillMode::Unsplit)
@@ -17429,7 +17750,8 @@ impl ShardedMeshExecutor {
     /// True iff this executor uses whole-step `DirectGraph` embedded
     /// collectives (1 `cuGraphLaunch` per rank per step).
     pub fn uses_whole_step_graph(&self) -> bool {
-        self.ranks.len() >= 2 && self.device_group.collectives().supports_whole_step_graph()
+        !self.uses_layer_stages() && self.ranks.len() >= 2
+            && self.device_group.collectives().supports_whole_step_graph()
     }
 
     /// Per-rank `(replayed, direct_fallback)` counts for whole-step `DirectGraph`
@@ -17769,13 +18091,17 @@ impl ShardedMeshExecutor {
                     "sharded mesh executor has no drafter loaded".into(),
                 ));
             };
-            drafter.step(
+            let result = drafter.step(
                 &rank0.attested,
                 rank0.bank.clone(),
                 &rank0.definition,
                 seq,
                 operation,
-            )
+            );
+            if matches!(&result, Err((None, _))) {
+                this.quarantined = true;
+            }
+            result
         })
     }
 
@@ -17859,6 +18185,241 @@ impl ShardedMeshExecutor {
         )
     }
 
+    /// Maximum real (unpadded) independent, single-token requests per graph.
+    /// The worker checks this before taking ownership of a second generation.
+    pub fn decode_batch_capacity(&self) -> usize {
+        if !mesh_batch_enabled() || self.quarantined || self.ranks.len() != 2
+            || self.supports_drafter() || self.router_probe.is_some()
+            || self.ranks.iter().any(|r| r.bar.is_some())
+        {
+            return 1;
+        }
+        self.ranks.iter().filter_map(|r| r.bank.as_ref())
+            .filter(|b| !b.all_whole_published())
+            .map(|b| b.plan().decode_rows().clamp(1, MESH_WIDTH as u64) as usize)
+            .min().unwrap_or(MESH_WIDTH)
+    }
+
+    // A fork of an active prefix may have a partially filled shared page.
+    // As in the one-sequence path, relocate only if it actually needs COW.
+    fn reserve_decode_rows(
+        &mut self, seq: MeshSequenceState, width: usize,
+    ) -> Result<magnitude_state::MeshOwnedAdvance, (MeshSequenceState, String)> {
+        let scope = VramReclaimScope {
+            rank: None, keep_class: None, min_reclaim_bytes: 128 << 20,
+        };
+        let seq = if seq.blocked_tails().is_empty() {
+            seq
+        } else {
+            self.retry_stateful_with_vram_reclaim(scope, seq, |exec, state| {
+                let devices: Vec<&Device> = exec.ranks.iter().map(|r| &r.device).collect();
+                relocate_mesh_blocked_tails(&mut exec.mesh_state, &devices, state)
+                    .map_err(|(back, e)| (Some(back), e))
+            }).map_err(|(back, e)| (back.expect("tail relocation preserves state"), e))?
+        };
+        let demands = seq.demands(width);
+        if let Err(err) = self.retry_with_vram_reclaim(scope, |this| {
+            this.mesh_state.provision(&demands, 1)
+                .map_err(|e| format!("mesh batch KV provision: {e}"))
+        }) {
+            return Err((seq, err));
+        }
+        self.mesh_state.prepare_advance_rows(seq, 1, width - 1, 0)
+            .map_err(|(back, e)| (back, format!("mesh batch KV reservation: {e}")))
+    }
+
+    /// The target's combined anchor + proposal budget is independent of how
+    /// many proposals the head can produce for a single sequence.
+    pub fn mtp_batch_rows(&self) -> usize {
+        if !mesh_mtp_enabled() || self.quarantined || self.ranks.len() != 2
+            || !matches!(self.drafter_method(), PlannedMethod::Mtp { .. })
+            || self.router_probe.is_some() || self.ranks.iter().any(|r| r.bar.is_some())
+        {
+            return 0;
+        }
+        let cap = self.ranks.iter().filter_map(|r| r.bank.as_ref())
+            .filter(|b| !b.all_whole_published())
+            .map(|b| b.plan().decode_rows() as usize)
+            .min().unwrap_or(MESH_VERIFY_ROWS);
+        cap.min(MESH_VERIFY_ROWS)
+    }
+
+    /// Input order is lane-major. Each lane starts with its own committed
+    /// anchor and carries zero or more speculative rows. Nothing is published
+    /// until the worker reconciles every target and head independently.
+    #[allow(clippy::result_large_err, clippy::type_complexity)]
+    pub fn step_mtp_batch(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        tokens: &[i32],
+        coords: &[[i32; 3]],
+        widths: &[usize],
+        collect_full_logits: bool,
+    ) -> Result<(Vec<MeshVerifyAdvance>, MeshVerifyOutput), (Vec<MeshSequenceState>, String)> {
+        self.step_independent_rows(sequences, tokens, coords, widths, collect_full_logits, true, None)
+    }
+
+    #[allow(clippy::result_large_err, clippy::type_complexity)]
+    pub fn step_decode_batch(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        tokens: &[i32],
+        coords: &[[i32; 3]],
+        collect_full_logits: bool,
+        launch_work: crate::operation::LaunchWork,
+    ) -> Result<(Vec<MeshVerifyAdvance>, MeshVerifyOutput), (Vec<MeshSequenceState>, String)> {
+        if !matches!(launch_work, crate::operation::LaunchWork::Generation) || sequences.len() > MESH_WIDTH {
+            return Err((sequences, "ineligible mesh decode".into()));
+        }
+        let count = sequences.len();
+        self.step_independent_rows(sequences, tokens, coords, &[1; MESH_WIDTH][..count], collect_full_logits, false, None)
+    }
+
+    /// Worker-only mixed sampling path. Public full-logit methods above
+    /// retain dense output, including their per-row softmax summaries.
+    #[allow(clippy::result_large_err, clippy::type_complexity)]
+    pub fn step_selected_batch(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        tokens: &[i32],
+        coords: &[[i32; 3]],
+        widths: &[usize],
+        selects: &[&crate::SelectSpec],
+        mtp: bool,
+    ) -> Result<(Vec<MeshVerifyAdvance>, MeshVerifyOutput), (Vec<MeshSequenceState>, String)> {
+        if selects.len() != tokens.len() {
+            return Err((sequences, "mesh sample and token row count mismatch".into()));
+        }
+        let full = selects.iter().any(|s| !s.is_raw_greedy());
+        self.step_independent_rows(sequences, tokens, coords, widths, full, mtp, Some(selects))
+    }
+
+    #[allow(clippy::result_large_err, clippy::type_complexity)]
+    fn step_independent_rows(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        tokens: &[i32],
+        coords: &[[i32; 3]],
+        widths: &[usize],
+        collect_full_logits: bool,
+        mtp: bool,
+        selects: Option<&[&crate::SelectSpec]>,
+    ) -> Result<(Vec<MeshVerifyAdvance>, MeshVerifyOutput), (Vec<MeshSequenceState>, String)> {
+        let n = sequences.len();
+        let (capacity, lane_cap) = if mtp {
+            (self.mtp_batch_rows(), self.drafter_method().draft_rows() + 1)
+        } else {
+            (self.decode_batch_capacity(), 1)
+        };
+        if n != widths.len() || coords.len() != tokens.len()
+            || !valid_mesh_widths(widths, tokens.len(), capacity, lane_cap)
+            || tokens.iter().any(|&t| t < 0 || t as u64 >= self.vocab)
+            || sequences.iter().zip(widths).any(|(s, &w)| s.rank_count() != self.ranks.len()
+                || w > self.max_seq_len.saturating_sub(s.position()))
+        {
+            return Err((sequences, "ineligible independent mesh verify rows".into()));
+        }
+        if self.uses_layer_stages() && self.router_probe.is_none()
+            && self.ranks.iter().all(|r| r.bar.is_none())
+            && std::env::var_os("MAGNITUDE_MESH_OVERLAP").is_some_and(|v|v=="1") {
+            if stage_k3_comparison(mtp, selects.is_some(), n, tokens.len(), capacity, lane_cap,
+                mesh_k3_comparison_enabled()) {
+                return self.run_mesh_group(StageGroup {
+                    sequences, tokens, coords, widths, collect_full_logits, mtp, selects,
+                }, StageInterleave::Alone);
+            }
+            if mtp && n == 5 && tokens.len() == 14 && !collect_full_logits && mesh_stage_dual_enabled() {
+                return self.dispatch_stage_dual(StageGroup {
+                    sequences, tokens, coords, widths, collect_full_logits, mtp, selects,
+                });
+            }
+            // Bypass both the 6+10 calibration and the generic pair planner
+            // only for an admitted 16-row, five-request MTP verification.
+            if stage_packed_16(mtp, n, tokens.len(), mesh_packed_16_enabled()) {
+                return self.run_mesh_group(StageGroup {
+                    sequences, tokens, coords, widths, collect_full_logits, mtp, selects,
+                }, StageInterleave::Alone);
+            }
+            if mtp && widths.len() == 5 && std::env::var_os("MAGNITUDE_MESH_STABLE_STAGES").is_some_and(|v|v=="1") {
+                return self.dispatch_stage_target(StageGroup {sequences,tokens,coords,widths,collect_full_logits,mtp,selects});
+            }
+            if let Some(cut)=stage_pair_split(widths) {
+                return self.step_stage_pair(sequences,tokens,coords,widths,collect_full_logits,mtp,selects,cut);
+            }
+        }
+        self.run_mesh_group(StageGroup {sequences,tokens,coords,widths,collect_full_logits,mtp,selects},
+            StageInterleave::Alone)
+    }
+
+    fn run_mesh_group(&mut self, group: StageGroup<'_>, pipeline: StageInterleave<'_>)
+        -> Result<StageSuccess,StageFailure> {
+        let StageGroup {sequences,tokens,coords,widths,collect_full_logits,mtp,selects}=group;
+        let n=sequences.len();
+        let split=!matches!(pipeline,StageInterleave::Alone);
+        let mut pending = sequences.into_iter();
+        let lead = pending.next().expect("checked nonempty batch");
+        let mut satellites = Vec::with_capacity(n - 1);
+        while let Some(seq) = pending.next() {
+            match self.reserve_decode_rows(seq, widths[satellites.len() + 1]) {
+                Ok(advance) => satellites.push(advance),
+                Err((back, err)) => {
+                    self.stage_phases.interrupt();
+                    let restored = std::iter::once(lead)
+                        .chain(satellites.into_iter().map(|a| self.mesh_state.abort(a)))
+                        .chain(std::iter::once(back)).chain(pending).collect();
+                    return Err((restored, err));
+                }
+            }
+        }
+        if !self.uses_layer_stages() && decode_pipe::enabled() && self.device_group.collectives().supports_pipelined_prefill() {
+            self.decode_pipe = decode_pipe::DecodePipe::plan(widths);
+        }
+        let output = self.step_internal(
+            lead, tokens, Some(coords), None, collect_full_logits, crate::operation::LaunchWork::Generation,
+            StepAdvanceMode::Verify {
+                committed: 1, acceptable: widths[0] - 1, out_rows: tokens.len(), capture_features: mtp,
+            }, &satellites, selects, pipeline,
+        );
+        if let Some(pipe) = self.decode_pipe.take() {
+            if pipe.started && (self.batch_count < 3 || self.batch_count % 64 == 0) {
+                eprintln!("mesh-dual-pipeline lanes={n} group_rows={:?} barriers={} elements_per_rank={} ok={}",
+                    pipe.group_rows(), pipe.barriers, pipe.elements, output.is_ok());
+            }
+        }
+        let (mut first, out) = match output {
+            Ok(StepInternalOutput::Verify(a, o)) => (a, o),
+            Ok(StepInternalOutput::Committed(..)) => unreachable!("batch is tentative"),
+            Err((back, err)) => {
+                self.stage_phases.interrupt();
+                let restored = std::iter::once(back)
+                    .chain(satellites.into_iter().map(|a| self.mesh_state.abort(a))).collect();
+                return Err((restored, err));
+            }
+        };
+        let has_ngram = first.ngram_tokens.is_some();
+        if let Some(history) = &mut first.ngram_tokens {
+            history.truncate(widths[0]);
+        }
+        let mut advances = Vec::with_capacity(n);
+        advances.push(first);
+        let mut offset = widths[0];
+        for (advance, &width) in satellites.into_iter().zip(&widths[1..]) {
+            let end = offset + width;
+            advances.push(MeshVerifyAdvance {
+                advance, ngram_tokens: has_ngram.then(|| tokens[offset..end].to_vec()),
+            });
+            offset = end;
+        }
+        if split { return Ok((advances,out)); }
+        self.batch_count += 1;
+        if self.batch_count <= 3 || self.batch_count.is_power_of_two() || self.batch_count % 64 == 0 {
+            eprintln!("mesh-batch round={} rows={} lanes={} mtp={} widths={:?} full_logits={} wall_ms={:.2} upload_ms={:.2} queue_ms={:.2} device_ms={:.2} readout_ms={:.2}",
+                self.batch_count, tokens.len(), n, mtp, widths, collect_full_logits, out.timing.wall_ms,
+                out.timing.host_upload_ms, out.timing.host_queue_ms, out.timing.device_drain_ms, out.timing.readout_ms);
+        }
+        Ok((advances, out))
+    }
+
     fn streamed_decode_chunk_size(&self, tokens_len: usize) -> Option<usize> {
         let min_bank_decode_rows = self
             .ranks
@@ -17867,6 +18428,10 @@ impl ShardedMeshExecutor {
             .filter(|b| !b.all_whole_published())
             .map(|b| usize::try_from(b.plan().decode_rows()).unwrap_or(1).max(1))
             .min();
+        if self.uses_layer_stages() {
+            let cap = min_bank_decode_rows.unwrap_or(MESH_VERIFY_ROWS).clamp(1, MESH_VERIFY_ROWS);
+            return (tokens_len > cap).then_some(cap);
+        }
         streamed_decode_chunk_size_for(tokens_len, min_bank_decode_rows)
     }
 
@@ -17950,6 +18515,9 @@ impl ShardedMeshExecutor {
                 out_rows,
                 capture_features,
             },
+            &[],
+            None,
+            StageInterleave::Alone,
         )? {
             StepInternalOutput::Verify(advance, out) => Ok((advance, out)),
             StepInternalOutput::Committed(..) => {
@@ -18027,6 +18595,9 @@ impl ShardedMeshExecutor {
             collect_full_logits,
             launch_work,
             StepAdvanceMode::CommitAll,
+            &[],
+            None,
+            StageInterleave::Alone,
         )? {
             StepInternalOutput::Committed(seq_after, out) => Ok((seq_after, out)),
             StepInternalOutput::Verify(..) => {
@@ -18045,6 +18616,9 @@ impl ShardedMeshExecutor {
         collect_full_logits: bool,
         launch_work: crate::operation::LaunchWork,
         advance_mode: StepAdvanceMode,
+        satellites: &[magnitude_state::MeshOwnedAdvance],
+        selects: Option<&[&crate::SelectSpec]>,
+        mut pipeline: StageInterleave<'_>,
     ) -> Result<StepInternalOutput, (MeshSequenceState, String)> {
         let is_verify = matches!(advance_mode, StepAdvanceMode::Verify { .. });
         let (out_rows, capture_features) = match advance_mode {
@@ -18056,6 +18630,14 @@ impl ShardedMeshExecutor {
             } => (out_rows.max(1), capture_features),
         };
         let t0 = Instant::now();
+        // A prefill, split, short wave or single request breaks the run.
+        // Count both packed row classes independently of dual calibration.
+        let trace_phase = is_verify && capture_features && self.uses_layer_stages()
+            && satellites.len() == 4 && stage_phase::tracked_rows(tokens.len()) && out_rows == tokens.len()
+            && matches!(&pipeline, StageInterleave::Alone);
+        if !trace_phase {
+            self.stage_phases.interrupt();
+        }
         // Reject immediately if this executor is permanently quarantined,
         // BEFORE any graph allocation, KV provision, or device access.
         if self.quarantined {
@@ -18070,7 +18652,25 @@ impl ShardedMeshExecutor {
         // overflow fail cleanly without panicking on slice bounds or
         // committing a partial prefix.
         let position = seq.position();
-        if let Err(err) = validate_step_inputs(position, self.max_seq_len, tokens, coords) {
+        let lane_rows = if satellites.is_empty() {
+            None
+        } else {
+            let StepAdvanceMode::Verify { committed, acceptable, .. } = advance_mode else {
+                return Err((seq, "independent rows require tentative verification".into()));
+            };
+            let widths = std::iter::once(committed + acceptable)
+                .chain(satellites.iter().map(|a| a.rank(0).map_or(0, |r| r.rows())));
+            let Some(layout) = LaneRows::checked(widths, tokens.len()) else {
+                return Err((seq, "invalid packed verification geometry".into()));
+            };
+            if coords.is_none_or(|c| c.len() != tokens.len()) {
+                return Err((seq, "missing independent positions".into()));
+            }
+            Some(layout)
+        };
+        let lead_rows = lane_rows.as_ref().map_or(tokens.len(), |r| r.range(0).len());
+        let lead_coords = coords.map(|c| if satellites.is_empty() { c } else { &c[..lead_rows] });
+        if let Err(err) = validate_step_inputs(position, self.max_seq_len, &tokens[..lead_rows], lead_coords) {
             return Err((seq, err));
         }
         if let Err(err) = validate_conditioning_overlays(tokens.len(), self.hidden, conditioning) {
@@ -18198,7 +18798,10 @@ impl ShardedMeshExecutor {
             .target_state()
             .recurrent_components
             .is_empty();
-        let (mut copy_engine_mode, mut realized_schedule_label) = if self.has_any_streamed_bank {
+        let stages = self.shard_plan.stage_layout;
+        let (mut copy_engine_mode, mut realized_schedule_label) = if stages.is_some() {
+            (None, "layer-stages")
+        } else if self.has_any_streamed_bank {
             if self.can_use_streamed_copy_engine_ar(rows) {
                 (None, "streamed-1xM-ce")
             } else {
@@ -18261,7 +18864,7 @@ impl ShardedMeshExecutor {
         } else {
             seq
         };
-        let demands = seq.demands(tokens.len());
+        let demands = seq.demands(lead_rows);
         let provision_scope = VramReclaimScope {
             rank: None,
             keep_class: None,
@@ -18337,8 +18940,15 @@ impl ShardedMeshExecutor {
         //    flag across all ranks, history domains, and rows (including
         //    microbatch B's preceding visible A rows on the 2-microbatch path).
         let split_ce = copy_engine_mode == Some(CopyEnginePrefillMode::TwoMicrobatch);
-        let (segments, scored) =
-            self.required_segments_and_scored(&advance, position, tokens.len(), split_ce);
+        let (mut segments, mut scored) =
+            self.required_segments_and_scored(&advance, position, lead_rows, split_ce);
+        for other in satellites {
+            let part = other.rank(0).expect("rank zero");
+            let (spans, needs_scoring) =
+                self.required_segments_and_scored(other, part.position(), part.rows(), false);
+            segments = segments.max(spans);
+            scored |= needs_scoring;
+        }
 
         if let Some(mode) = copy_engine_mode {
             return self
@@ -18388,7 +18998,16 @@ impl ShardedMeshExecutor {
                     }
                     Ok(())
                 },
-                |ranks| validate_rank_ffn_symmetry(ranks, class_key),
+                |ranks| if stages.is_some() {
+                    for r in ranks {
+                        let g = r.graphs.get(&class_key).ok_or("layer stage graph missing")?;
+                        if g.layers.len() != num_layers || g.layers.iter().any(|l| l.mixer.needs_all_reduce()
+                            || l.ffn.as_ref().is_some_and(|f| f.sharded() || f.is_grouped_streamed())) {
+                            return Err(format!("rank {} cannot execute an incomplete stage or a sharded operator",r.rank));
+                        }
+                    }
+                    Ok(())
+                } else { validate_rank_ffn_symmetry(ranks, class_key) },
                 |ranks, key| {
                     for rank in ranks.iter_mut() {
                         rank.graphs.remove(&key);
@@ -18432,12 +19051,12 @@ impl ShardedMeshExecutor {
                 g0.has_attention,
                 g0.has_recurrent,
                 self.has_any_streamed_bank || g0.has_streamed_bank,
-                g0.has_ngram,
+                g0.has_ngram || (stages.is_some() && self.ranks.iter().any(|r| r.graphs[&class_key].has_ngram)),
                 barriers,
             )
         };
 
-        let use_whole_step = self.uses_whole_step_graph()
+        let use_whole_step = stages.is_none() && self.uses_whole_step_graph()
             && !is_verify
             && out_rows == 1
             && !capture_features
@@ -18484,16 +19103,106 @@ impl ShardedMeshExecutor {
             None
         };
 
+        let mut step_media_flags = vec![false; tokens.len()];
+        if let Some(overlays) = conditioning {
+            for ov in overlays {
+                step_media_flags[ov.row_start..ov.row_end].fill(true);
+            }
+        }
+        let ngram_preceding: Vec<Option<u64>> = if has_ngram && position > 0 {
+            advance
+                .recent_ngram_tokens(self.ngram_max_context)
+                .iter()
+                .map(|&t| (t != magnitude_state::BLOCKED_NGRAM_TOKEN).then_some(t))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let satellite_history: Vec<Vec<Option<u64>>> = if has_ngram {
+            satellites.iter().map(|a| a.recent_ngram_tokens(self.ngram_max_context)
+                .iter().map(|&t| (t != magnitude_state::BLOCKED_NGRAM_TOKEN).then_some(t))
+                .collect()).collect()
+        } else {
+            Vec::new()
+        };
+        let ngram_toks_u64: Vec<Option<u64>> = if has_ngram {
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (!step_media_flags[i]).then_some(t as u64))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let early_ple = stages.is_some() && has_ngram && mesh_early_ple_enabled()
+            && self.ranks.iter().all(|r| r.bar.is_none());
+        let sample_ple = early_ple && (self.batch_count < 3 || self.batch_count % 64 == 0);
+        // Both paths must use the same history, packed row ownership and
+        // queue/abandon semantics. The filler already has its own worker.
+        let prepare_rank_ple = |q: &mut QueuedNGramReads, r_idx: usize, rank: &ShardedRank,
+                                inject: &mut Option<usize>| -> Result<(), String> {
+            let graph = rank.graphs.get(&class_key).expect("graphs ensured");
+            for (layer_idx, layer) in graph.layers.iter().enumerate() {
+                let Some(ng) = &layer.ngram else { continue };
+                let needed = ng.known_rows(
+                    &ngram_preceding, &ngram_toks_u64, &satellite_history, lane_rows.as_ref(),
+                );
+                q.prepare_ple(r_idx, layer_idx, &ng.stored_table, needed, sample_ple)?;
+                if *inject == Some(r_idx) {
+                    *inject = None;
+                    return Err(format!(
+                        "simulated pre-submit refusal after ngram StoredTable::queue on rank {r_idx}"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        let mut pending_ple = ple_lead::Pending::default();
+
         // 3. Upload per-step dynamic control buffers using each rank's and each
         //    attention domain's actual `visible_ranges(domain, from)` and
         //    `destinations` from `advance` (so interleaved multi-sequence KV
         //    reservations remain 100% isolated on both decode and prefill).
+        let mut ready_bank0 = None;
         let upload_res: Result<(), String> = (|| {
+            let independent = !satellites.is_empty();
+            let slot_ranges = if independent {
+                if !is_verify || has_conditioning
+                    || coords.is_some_and(|c| c.len() != tokens.len())
+                    || self.ranks.iter().any(|rank| rank.bar.is_some())
+                {
+                    return Err("incompatible independent mesh decode rows".into());
+                }
+                Some(mesh_slot_ranges(
+                    &advance,
+                    satellites,
+                    &self.mesh_state,
+                    self.ranks[0].target_method,
+                    tokens.len(),
+                    p,
+                )?)
+            } else {
+                None
+            };
             let coord_bytes: Vec<u8> = if has_attention {
                 if let Some(explicit) = coords {
                     explicit
                         .iter()
                         .flat_map(|c| [c[0], c[1], c[2], 0i32])
+                        .flat_map(i32::to_le_bytes)
+                        .collect()
+                } else if independent {
+                    std::iter::once(&advance)
+                        .chain(satellites)
+                        .flat_map(|lane| {
+                            let part = lane.rank(0).expect("validated rank");
+                            let base = part.position();
+                            (0..part.rows()).flat_map(move |i| {
+                                let pos = (base + i) as i32;
+                                [pos, pos, pos, 0i32]
+                            })
+                        })
                         .flat_map(i32::to_le_bytes)
                         .collect()
                 } else {
@@ -18523,10 +19232,7 @@ impl ShardedMeshExecutor {
             // rank's `cuMemcpyHtoDAsync` is issued (zero mid-flight realloc).
             struct RankControlPayload {
                 domain_payloads: Vec<EncodedDomainControl>,
-                stop_bytes: [u8; 4],
-                prev_bank_bytes: [u8; 4],
-                prev_tape_bytes: [u8; 4],
-                next_bank_bytes: [u8; 4],
+                recurrent: MeshSlotControls,
             }
             let domain_modes: Vec<DomainControlMode> = if has_attention {
                 let num_d = self.ranks[0].state_plan.target_state().domains.len();
@@ -18541,6 +19247,11 @@ impl ShardedMeshExecutor {
             } else {
                 Vec::new()
             };
+            let paired_upload = trace_phase && p == 2 && whole_gate.is_none()
+                && self.launch_pool.as_ref().is_some_and(|pool| pool.workers.len() == 1)
+                && self.ranks.iter().all(|rank| rank.device.info().backend() == seismic::BackendName::Cuda)
+                && upload_pair::enabled();
+            let mut entries = Vec::new();
             let mut per_rank_payloads: Vec<RankControlPayload> = Vec::with_capacity(p);
             for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
                 let mapped = rank
@@ -18554,23 +19265,39 @@ impl ShardedMeshExecutor {
                     .flat_map(|&tok| [tok, 0i32])
                     .flat_map(i32::to_le_bytes)
                     .collect();
-                let rank_adv = advance.rank(r_idx).expect("rank in bounds");
-                let adv_bindings = advance.bindings(r_idx);
                 let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
-                g.entry
-                    .slot
-                    .write_input(&g.entry.tokens_port, &token_bytes)
-                    .map_err(|e| format!("write entry tokens: {e}"))?;
-                if let Some(kt_port) = &g.entry.kept_tokens_port {
-                    let pair_bytes: Vec<u8> = tokens
-                        .iter()
-                        .flat_map(|&t| [t, 0i32])
-                        .flat_map(i32::to_le_bytes)
-                        .collect();
+                let slots = g.stop_buf.extents()[0] as usize;
+                let mut recurrent = MeshSlotControls::single(tokens.len(), slots);
+                if has_recurrent {
+                    if 1 + satellites.len() > slots {
+                        return Err("insufficient slots in mesh recurrent graph".into());
+                    }
+                    for (i, lane) in std::iter::once(&advance).chain(satellites).enumerate() {
+                        let segment = slot_ranges.as_ref().map(|ranges| ranges[i]);
+                        recurrent.bind(i, lane.bindings(r_idx), segment)?;
+                    }
+                }
+                if paired_upload {
+                    let kept = g.entry.kept_tokens_port.as_ref().map(|_| tokens
+                        .iter().flat_map(|&t| [t, 0i32])
+                        .flat_map(i32::to_le_bytes).collect());
+                    entries.push(upload_pair::Entry { tokens: token_bytes, kept });
+                } else {
                     g.entry
                         .slot
-                        .write_input(kt_port, &pair_bytes)
-                        .map_err(|e| format!("write entry kept_tokens: {e}"))?;
+                        .write_input(&g.entry.tokens_port, &token_bytes)
+                        .map_err(|e| format!("write entry tokens: {e}"))?;
+                    if let Some(kt_port) = &g.entry.kept_tokens_port {
+                        let pair_bytes: Vec<u8> = tokens
+                            .iter()
+                            .flat_map(|&t| [t, 0i32])
+                            .flat_map(i32::to_le_bytes)
+                            .collect();
+                        g.entry
+                            .slot
+                            .write_input(kt_port, &pair_bytes)
+                            .map_err(|e| format!("write entry kept_tokens: {e}"))?;
+                    }
                 }
 
                 // Build exact per-domain (destinations, visible, fresh, complete, units) buffers for this rank.
@@ -18579,19 +19306,13 @@ impl ShardedMeshExecutor {
                 if has_attention {
                     for (d_idx, dom_ctrl) in g.domain_controls.iter().enumerate() {
                         let domain = dom_ctrl.domain;
-                        let dest_rows = adv_bindings
-                            .destinations
-                            .get(domain.0)
-                            .ok_or_else(|| format!("missing history domain {} destinations", domain.0))?;
-                        let kind = self.mesh_state.history_domain_kind(domain);
-                        let encoded = encode_attention_domain_controls_with_mode(
-                            |from| rank_adv.visible_ranges(domain, from),
-                            kind,
+                        let encoded = encode_mesh_domain(
+                            &advance,
+                            satellites,
+                            r_idx,
+                            domain,
+                            self.mesh_state.history_domain_kind(domain),
                             domain_modes[d_idx],
-                            dest_rows,
-                            position,
-                            0,
-                            tokens.len(),
                             segments_usize,
                         )?;
                         domain_payloads.push(encoded);
@@ -18599,10 +19320,7 @@ impl ShardedMeshExecutor {
                 }
                 per_rank_payloads.push(RankControlPayload {
                     domain_payloads,
-                    stop_bytes: (adv_bindings.stop as i32).to_le_bytes(),
-                    prev_bank_bytes: (adv_bindings.previous_bank as i32).to_le_bytes(),
-                    prev_tape_bytes: (adv_bindings.previous_tape as i32).to_le_bytes(),
-                    next_bank_bytes: (adv_bindings.following_bank as i32).to_le_bytes(),
+                    recurrent,
                 });
             }
 
@@ -18627,7 +19345,7 @@ impl ShardedMeshExecutor {
                 for (r_idx, payload) in per_rank_payloads.iter().enumerate() {
                     let g = self.ranks[r_idx].graphs.get(&class_key).expect("graphs ensured");
                     let mut writes: Vec<(u64, &[u8])> =
-                        Vec::with_capacity(7 + payload.domain_payloads.len() * 5);
+                        Vec::with_capacity(8 + payload.domain_payloads.len() * 5);
                     writes.push((g.tokens_buf.device_address(), &raw_token_bytes));
                     if let Some(mm) = &g.media_mask_buf {
                         writes.push((mm.device_address(), &media_mask_bytes));
@@ -18650,10 +19368,14 @@ impl ShardedMeshExecutor {
                         }
                     }
                     if has_recurrent {
-                        writes.push((g.stop_buf.device_address(), &payload.stop_bytes));
-                        writes.push((g.prev_bank_buf.device_address(), &payload.prev_bank_bytes));
-                        writes.push((g.prev_tape_buf.device_address(), &payload.prev_tape_bytes));
-                        writes.push((g.next_bank_buf.device_address(), &payload.next_bank_bytes));
+                        let rec = &payload.recurrent;
+                        if rec.slots > 1 {
+                            writes.push((g._segments_buf.device_address(), rec.segment_bytes()));
+                        }
+                        writes.push((g.stop_buf.device_address(), rec.bytes(&rec.stop)));
+                        writes.push((g.prev_bank_buf.device_address(), rec.bytes(&rec.prev_bank)));
+                        writes.push((g.prev_tape_buf.device_address(), rec.bytes(&rec.prev_tape)));
+                        writes.push((g.next_bank_buf.device_address(), rec.bytes(&rec.next_bank)));
                     }
                     let rank_bytes =
                         seismic_collectives::CollectiveGroup::control_stage_required_bytes(&writes)
@@ -18703,17 +19425,58 @@ impl ShardedMeshExecutor {
                         }
                     }
                     if let Some((s_off, pb_off, pt_off, nb_off)) = slab.recurrent_byte_offsets {
-                        slab.write_slice(s_off, &payload.stop_bytes);
-                        slab.write_slice(pb_off, &payload.prev_bank_bytes);
-                        slab.write_slice(pt_off, &payload.prev_tape_bytes);
-                        slab.write_slice(nb_off, &payload.next_bank_bytes);
+                        let rec = &payload.recurrent;
+                        if rec.slots > 1 {
+                            slab.write_slice(0, rec.segment_bytes());
+                        }
+                        slab.write_slice(s_off, rec.bytes(&rec.stop));
+                        slab.write_slice(pb_off, rec.bytes(&rec.prev_bank));
+                        slab.write_slice(pt_off, rec.bytes(&rec.prev_tape));
+                        slab.write_slice(nb_off, rec.bytes(&rec.next_bank));
                     }
-                    slab.flush()?;
+                    if !paired_upload {
+                        slab.flush()?;
+                    }
+                }
+                if paired_upload {
+                    let begin = Instant::now();
+                    let pool = self.launch_pool.as_ref().expect("validated paired upload pool");
+                    // Bind an expert flight only for independent, no-tap,
+                    // no-probe decoder waves which will consume the ticket
+                    // unconditionally in the streamed step below.
+                    let opening = if stages.is_some() && !use_whole_step && has_streamed_bank
+                        && num_layers > 0 && self.router_probe.is_none() && !has_conditioning
+                        && lane_rows.is_some() && mesh_rank1_window_enabled()
+                    {
+                        let (route, work) = bank_step_classification(tokens.len(), launch_work);
+                        early_bank::candidate(&self.ranks, tokens.len(), route, work)
+                    } else { None };
+                    if let Some(bank) = opening {
+                        // opening already excludes split waves, BAR, taps,
+                        // media, non-decode and insufficient bank capacity.
+                        if early_ple && ple_lead::enabled()
+                            && self.ranks[0].graphs[&class_key].has_ngram
+                        {
+                            pending_ple.reserve((self.batch_count + 1) as u64, sample_ple, |q| {
+                                prepare_rank_ple(q, 0, &self.ranks[0], &mut self.fail_next_after_ngram_queue)
+                            })?;
+                        }
+                        ready_bank0 = Some(early_bank::overlap(bank, tokens.len(),
+                            (self.batch_count + 1) as u64, ||
+                                upload_pair::upload(pool, &mut self.ranks, class_key, &entries))?);
+                    } else {
+                        upload_pair::upload(pool, &mut self.ranks, class_key, &entries)?;
+                    }
+                    if self.batch_count <= 2 || self.batch_count % 64 == 0 {
+                        eprintln!("mesh-upload-pair rows={} round={} active=true wall_us={}",
+                            tokens.len(), self.batch_count + 1, begin.elapsed().as_micros());
+                    }
                 }
             }
             Ok(())
         })();
         if let Err(e) = upload_res {
+            let e = pending_ple.refuse(e);
             if let Some(gate) = whole_gate {
                 // Explicitly drain every rank stream that already had an async
                 // H2D copy submitted before releasing or quarantining the slot.
@@ -18739,9 +19502,19 @@ impl ShardedMeshExecutor {
         }
         let t_upload_end = Instant::now();
 
+        let mut phase_clock = StageClock::new(trace_phase, t0);
+        phase_clock.at(Phase::Provision, t1);
+        phase_clock.at(Phase::Upload, t_upload_end);
         let mut residual_tensors: Vec<Tensor> = Vec::with_capacity(p);
         let mut residual_ptrs: Vec<u64> = Vec::with_capacity(p);
         let mut argmax_participated: Vec<bool> = vec![false; p];
+        // A single constrained row should not force a full batch download.
+        // Fully stochastic batches retain the original dense path.
+        let gpu_rows = (2..=MESH_VERIFY_ROWS).contains(&out_rows)
+            && streams.is_some() && mesh_gpu_sample_enabled()
+            && (!collect_full_logits || selects.is_some_and(|ss| {
+                ss.len() == out_rows && ss.iter().any(|s| s.can_check_mesh_winner())
+            }));
         let wanted_taps: std::collections::BTreeSet<(u32, u32)> = if capture_features {
             self.ranks[0]
                 .definition
@@ -18770,35 +19543,25 @@ impl ShardedMeshExecutor {
             let seq_back = self.mesh_state.abort(advance);
             return Err((
                 seq_back,
-                format!("the target taps no residual entering sublayer ({block}, {sublayer})"),
+                pending_ple.refuse(format!("the target taps no residual entering sublayer ({block}, {sublayer})")),
             ));
         }
         let mut sublayer_taps: BTreeMap<(u32, u32), Tensor> = BTreeMap::new();
         let mut pre_collapse_rank0_residual: Option<Tensor> = None;
-
-        let mut step_media_flags = vec![false; tokens.len()];
-        if let Some(overlays) = conditioning {
-            for ov in overlays {
-                step_media_flags[ov.row_start..ov.row_end].fill(true);
-            }
-        }
-        let ngram_preceding: Vec<Option<u64>> = if has_ngram && position > 0 {
-            advance
-                .recent_ngram_tokens(self.ngram_max_context)
-                .iter()
-                .map(|&t| (t != magnitude_state::BLOCKED_NGRAM_TOKEN).then_some(t))
-                .collect()
+        // Local to this invocation, including when a split verification
+        // recursively runs a second group on the same executor.
+        let mut bridge_residual = None;
+        // Only a packed, non-recursive CUDA group owns a lease. Free old
+        // scratch on shape changes. A failure never puts its lease back.
+        let mut bridge_lease = if trace_phase && bridge_slots::enabled()
+            && p==2 && !has_conditioning && self.router_probe.is_none()
+            && wanted_taps.is_empty() && self.ranks.iter().all(|rank|
+                rank.bar.is_none() && rank.device.backend()==seismic::BackendName::Cuda)
+        {
+            Some(std::mem::take(&mut self.bridge_slots))
         } else {
-            Vec::new()
-        };
-        let ngram_toks_u64: Vec<Option<u64>> = if has_ngram {
-            tokens
-                .iter()
-                .enumerate()
-                .map(|(i, &t)| (!step_media_flags[i]).then_some(t as u64))
-                .collect()
-        } else {
-            Vec::new()
+            self.bridge_slots = bridge_slots::Lease::default();
+            None
         };
 
         let (logit_tensors, t_queue_end, t2, t3) = if use_whole_step {
@@ -19320,36 +20083,79 @@ impl ShardedMeshExecutor {
             let mut bank_steps: Vec<Option<crate::experts::ExpertStep>> = Vec::with_capacity(p);
             let mut bank_servings: Vec<Option<crate::experts::ChainServing>> =
                 Vec::with_capacity(p);
+            let mut rank1_window_widths: Option<[usize; 5]> = None;
+            let mut drain_errs = Vec::new();
+            phase_clock.mark(Phase::Setup);
             if has_streamed_bank {
                 let (step_route, launch_work) = bank_step_classification(rows as usize, launch_work);
                 if step_route == crate::experts::StepRoute::Grouped {
                     self.streamed_grouped_steps += 1;
                 }
+                // Only packed MTP verification uses four satellite advances
+                // with feature capture. Preserve the actual per-lane widths,
+                // including anchors with no proposal, across the handoff.
+                if stages.is_some() && p == 2 && num_layers > 0
+                    && matches!(&pipeline, StageInterleave::Alone)
+                    && is_verify && capture_features && satellites.len() == 4
+                    && matches!(rows, 14..=16) && out_rows == tokens.len()
+                    && step_route == crate::experts::StepRoute::Decode
+                    && launch_work == crate::operation::LaunchWork::Generation
+                    && !has_conditioning && wanted_taps.is_empty() && router_probe.is_none()
+                    && mesh_rank1_window_enabled()
+                    && self.ranks.iter().enumerate().all(|(i, r)| r.rank == i && r.bar.is_none())
+                    && self.ranks[1].bank.as_ref().is_some_and(|bank| rows <= bank.plan().decode_rows())
+                {
+                    rank1_window_widths = lane_rows.as_ref().map(|layout| {
+                        std::array::from_fn(|lane| layout.range(lane).len())
+                    }).filter(|widths| rows != 15 || *widths == [3; 5]);
+                }
                 for rank in self.ranks.iter() {
+                    // A follower waits for its leader. A standalone window
+                    // leaves rank 1 idle until its own first expert layer.
+                    if rank.rank == 1 && (matches!(pipeline, StageInterleave::Follow(..))
+                        || rank1_window_widths.is_some())
+                    {
+                        bank_steps.push(None);
+                        bank_servings.push(None);
+                        continue;
+                    }
                     if let Some(bank) = &rank.bank {
-                        match bank.begin(
-                            crate::programs::Chain::one(()),
-                            |_| step_route,
-                            |_| launch_work,
-                        ) {
-                            Ok((steps, _, serving)) => {
-                                let (_, step) = steps.into_iter().next().expect("single step");
-                                let step = prepare_mesh_bank_step(
-                                    step,
-                                    step_route,
-                                    crate::operation::RequestId(advance.request_id()),
-                                    position,
-                                    tokens,
-                                );
+                        let opened = match (rank.rank, &mut ready_bank0) {
+                            (0, slot @ Some(_)) => Ok(slot.take().expect("prepared bank zero")),
+                            _ => early_bank::open(bank, step_route, launch_work),
+                        };
+                        match opened {
+                            Ok((step, serving)) => {
+                                let step = if satellites.is_empty() {
+                                    prepare_mesh_bank_step(step, step_route,
+                                        crate::operation::RequestId(advance.request_id()), position, tokens)
+                                } else {
+                                    // One bank flight per rank for the entire layer. The stage kernel
+                                    // may resolve identical physical expert records just once. Keep
+                                    // the token and per-request routing trace distinct.
+                                    debug_assert!(matches!(step_route, crate::experts::StepRoute::Decode));
+                                    let layout = lane_rows.as_ref().expect("validated packed rows");
+                                    let rows = tokens.iter().enumerate().map(|(i, &tok)| {
+                                        let (lane, local) = layout.owner(i);
+                                        let a = if lane == 0 { &advance } else { &satellites[lane - 1] };
+                                        crate::experts::DecodeRow {
+                                            request: crate::operation::RequestId(a.request_id()),
+                                            position: (a.rank(0).expect("rank zero").position() + local) as u64,
+                                            ahead: None,
+                                            token: Some(crate::operation::TokenId(tok as u32)),
+                                        }
+                                    });
+                                    step.decoding(rows, 0)
+                                };
                                 bank_steps.push(Some(step));
                                 bank_servings.push(Some(serving));
                             }
-                            Err((e, _)) => {
+                            Err(e) => {
                                 for step in bank_steps.into_iter().flatten() {
                                     let _ = step.refuse();
                                 }
                                 let seq_back = self.mesh_state.abort(advance);
-                                return Err((seq_back, format!("rank {} bank.begin: {e}", rank.rank)));
+                                return Err((seq_back, pending_ple.refuse(format!("rank {} bank.begin: {e}", rank.rank))));
                             }
                         }
                     } else {
@@ -19361,7 +20167,10 @@ impl ShardedMeshExecutor {
                 bank_steps.resize_with(p, || None);
                 bank_servings.resize_with(p, || None);
             }
+            phase_clock.mark(Phase::InitialBank);
 
+            let mut queued_ngram_reads = pending_ple.deliver();
+            let mut early_retire_failed = false;
             let mut step_result = (|| -> Result<Vec<Option<Tensor>>, String> {
                 let mut pending: Vec<Option<NativeGraphSequence>> = self
                     .ranks
@@ -19370,6 +20179,23 @@ impl ShardedMeshExecutor {
                     .collect();
                 let mut pending_ngram_indices: Vec<Vec<usize>> = vec![Vec::new(); p];
 
+                // Start the table filler before attaching the entry graphs. All
+                // paths out of this closure drain issued work and finish the
+                // read guard, including refusal before the first GPU launch.
+                phase_clock.mark(Phase::Setup);
+                if early_ple {
+                    // A follower can fail while the leader's rank 1 has not
+                    // yet submitted its table read. Never reserve a follower
+                    // step behind an unissued reader on the same timeline.
+                    let early_ranks = if matches!(&pipeline, StageInterleave::Alone) { p } else { 1 };
+                    let prepared = queued_ngram_reads.early_ranks;
+                    queued_ngram_reads.early_ranks = early_ranks;
+                    for (r_idx, rank) in self.ranks.iter().enumerate().take(early_ranks).skip(prepared) {
+                        prepare_rank_ple(&mut queued_ngram_reads, r_idx, rank, &mut self.fail_next_after_ngram_queue)?;
+                    }
+                }
+
+                phase_clock.mark(Phase::PleQueue);
                 let mut pre_tensors: Vec<Option<Tensor>> = vec![None; p];
                 let mut bar_layer_states_all: Vec<Option<Vec<BlockAttnResLayerState>>> =
                     Vec::with_capacity(p);
@@ -19568,7 +20394,7 @@ impl ShardedMeshExecutor {
                         &mut any_unfenced,
                     )?;
                 } else {
-                    let use_parallel_ranks = self.launch_pool.is_some()
+                    let use_parallel_ranks = stages.is_none() && self.launch_pool.is_some()
                         && wanted_taps.is_empty()
                         && router_probe.is_none();
                     if use_parallel_ranks {
@@ -19577,9 +20403,71 @@ impl ShardedMeshExecutor {
                         }
                     }
                     let need_partial_tensor = streams.is_none();
-                    for layer_idx in 0..num_layers {
+                    let stage_count = if stages.is_some() { 2 } else { 1 };
+                    if stages.is_some() && (p != 2 || !wanted_taps.is_empty() || router_probe.is_some()) {
+                        return Err("layer stages require exactly two ranks without intermediate taps".into());
+                    }
+                    let mut reverse_before = None;
+                    if rank1_window_widths.is_some() {
+                        // Entry and PLE keep their usual queues. Only the idle
+                        // expert bank gets a budget. The drafter already owns
+                        // token publication and the next Began closes the window.
+                        let second = self.ranks[1].bank.as_ref().ok_or("missing rank 1 stage bank")?;
+                        second.draft_window(0.012);
+                        if mesh_reverse_window_enabled() && bank_steps[0].is_some() {
+                            reverse_before = self.ranks[0].bank.as_ref()
+                                .filter(|first| !Arc::ptr_eq(first, second))
+                                .map(|first| first.decode_last_issued_gen());
+                        }
+                    }
+                    let reuse_width = if stages.is_some() && p == 2 && is_hc
+                        && is_verify && capture_features && !satellites.is_empty()
+                        && launch_work == crate::operation::LaunchWork::Generation
+                        && out_rows == tokens.len() && out_rows <= MESH_VERIFY_ROWS
+                        && !has_conditioning && mesh_mtp_enabled() && bridge_reuse::enabled()
+                    {
+                        bridge_reuse::width(&self.ranks[0], &self.ranks[1])
+                    } else {
+                        None
+                    };
+                    let mut bridge_bytes = 0u64;
+                    let mut stage_times = [0.0; 2];
+                    let mut handoff_times = [0.0; 2];
+                    let mut stage_start = Instant::now();
+                    phase_clock.at(Phase::Entry, stage_start);
+                    let mut rank0_fenced = false;
+                    for block in 0..num_layers * stage_count {
+                        let local_rank = block / num_layers;
+                        let owner = stages.map(|_| local_rank);
+                        let layer_idx = block % num_layers;
+                        // While B executes its first half, submit A's second half
+                        // one layer at a time, never reusing A's row class or bank.
+                        let mut paired_layer = false;
+                        if local_rank == 0 {
+                            if let StageInterleave::Follow(tick,_,dual) = &mut pipeline {
+                                if *dual {
+                                    let mut delta = RankSubmitDelta::default();
+                                    let work = StageDualLayer {
+                                        key: class_key, bindings: advance.bindings(0),
+                                        sequence: bank_steps[0].as_ref().map(|step| step.sequence()),
+                                        pending: &mut pending[0], ngrams: &mut pending_ngram_indices[0],
+                                        residual: &mut residual_tensors[0], address: &mut residual_ptrs[0],
+                                        pre: &mut pre_tensors[0],
+                                    };
+                                    let result = tick(self, layer_idx, Some(StageFollowerLayer { work, delta: &mut delta }));
+                                    // Even on refusal the peer may have issued work.
+                                    delta.merge_into(&mut completions, &mut queued_ngram_reads, &mut any_unfenced);
+                                    result?;
+                                    paired_layer = true;
+                                } else {
+                                    tick(self,layer_idx,None)?;
+                                }
+                            }
+                        }
+                        if !(local_rank == 1 && matches!(pipeline, StageInterleave::Lead(_))) {
+                        if !paired_layer {
                         let (mixer_needs_ar, ffn_sharded, ffn_grouped) = {
-                            let layer = &self.ranks[0]
+                            let layer = &self.ranks[local_rank]
                                 .graphs
                                 .get(&class_key)
                                 .expect("graphs ensured")
@@ -19621,6 +20509,7 @@ impl ShardedMeshExecutor {
                             )?;
                         } else {
                             self.run_fallback_sequential_layer(
+                                owner,
                                 class_key,
                                 layer_idx,
                                 rows,
@@ -19656,19 +20545,334 @@ impl ShardedMeshExecutor {
                             )?;
                         }
 
-                        // Optional replicated NGramInput (Engram) on all ranks.
+                        }
+                        // Each group queues its own PLE once, after the two
+                        // independent mixer/FFN submissions have joined.
                         self.run_fallback_ngram_layer(
+                            owner,
                             class_key,
                             layer_idx,
                             &advance,
                             &ngram_preceding,
                             &ngram_toks_u64,
+                            &satellite_history,
+                            lane_rows.as_ref(),
                             &mut pending,
                             &mut pending_ngram_indices,
                             &mut residual_tensors,
                             &mut residual_ptrs,
                             &mut queued_ngram_reads,
                         )?;
+                        if sample_ple {
+                            queued_ngram_reads.observe_ple(local_rank);
+                        }
+                        }
+                        if stages.is_some() && layer_idx + 1 == num_layers {
+                            // No rank may publish the next stage until the producer's
+                            // activations (including the optional PLE update) are final.
+                            phase_clock.mark(if local_rank == 0 { Phase::Layers0 } else { Phase::Layers1 });
+                            flush_rank_sequences(&mut pending, &mut pending_ngram_indices,
+                                &mut completions, &mut queued_ngram_reads, &mut any_unfenced)?;
+                            phase_clock.mark(if local_rank == 0 { Phase::Flush0 } else { Phase::Flush1 });
+                            // Rank 0 has already handed off its activations. Only
+                            // rank 1 layers ran after that fence, including any
+                            // reverse-window work. Keep every graph output,
+                            // advance and PLE guard alive until the usual exit.
+                            let joined = if local_rank == 1 && rank0_fenced
+                                && pending[0].is_none() && pending_ngram_indices[0].is_empty()
+                                && !any_unfenced && accepted_dma_pass_fences.is_empty()
+                                && drain_errs.is_empty()
+                                && !self.decode_pipe.as_ref().is_some_and(|pipe| pipe.started)
+                            {
+                                let pair = early_retire::try_wait(&self.ranks, self.launch_pool.as_ref(),
+                                    &mut bank_steps, &mut completions);
+                                if pair.is_none() {
+                                    phase_clock.early_skip = Some(early_retire::Skip::Admission);
+                                }
+                                pair
+                            } else {
+                                if local_rank == 1 && rank0_fenced {
+                                    phase_clock.early_skip = Some(early_retire::Skip::Wait1);
+                                }
+                                None
+                            };
+                            if let Some(joined) = joined {
+                                phase_clock.early_retire = Some(joined.times);
+                                any_unfenced |= joined.unfenced;
+                                if let Some(error) = joined.error {
+                                    early_retire_failed = true;
+                                    return Err(error);
+                                }
+                            } else if let Err(err) = early_retire::wait_all(&mut completions, NativeGraphCompletion::wait) {
+                                any_unfenced = true;
+                                return Err(format!("stage {local_rank} completion: {err}"));
+                            }
+                            let stage_end = Instant::now();
+                            stage_times[local_rank] = stage_end.duration_since(stage_start).as_secs_f64()*1e3;
+                            phase_clock.at(if local_rank == 0 { Phase::Wait0 } else { Phase::Wait1 }, stage_end);
+                            if early_ple {
+                                queued_ngram_reads.report_ple(local_rank, rows, self.batch_count + 1)?;
+                            }
+                            if local_rank == 0 && trace_phase && early_retire::enabled() {
+                                phase_clock.early_skip = if !has_streamed_bank || has_conditioning
+                                    || launch_work != crate::operation::LaunchWork::Generation
+                                    || self.ranks.iter().any(|rank| rank.bar.is_some())
+                                {
+                                    Some(early_retire::Skip::Shape)
+                                } else if any_unfenced || !accepted_dma_pass_fences.is_empty()
+                                    || pending[0].is_some() || !pending_ngram_indices[0].is_empty()
+                                    || self.decode_pipe.as_ref().is_some_and(|pipe| pipe.started)
+                                {
+                                    Some(early_retire::Skip::Wait0)
+                                } else if !early_retire::ple_ready(&queued_ngram_reads) {
+                                    Some(early_retire::Skip::Ple)
+                                } else {
+                                    None
+                                };
+                                rank0_fenced = phase_clock.early_skip.is_none();
+                            }
+                            let now = Instant::now();
+                            phase_clock.at(Phase::Report, now);
+                            let other = 1-local_rank;
+                            // Low-rank HC uses the full stream tensor. Its width may be
+                            // several times the decoder hidden dimension. Never truncate
+                            // it, and never overwrite graph-owned leased output slots.
+                            let mut handoff = |src: &Tensor, save_width: Option<u64>, aux: bool| -> Result<Tensor,String> {
+                                let bytes = src.read_to_host().map_err(|e| format!("stage read: {e}"))?;
+                                if bytes.len() as u64 != src.byte_len() || bytes.len() > 64*1024*1024 {
+                                    return Err("invalid activation transfer size".into());
+                                }
+                                let dst = if let Some(lease) = &mut bridge_lease {
+                                    lease.upload(other, aux, &self.ranks[other].charges, src, &bytes)?
+                                } else {
+                                    Tensor::from_host(&self.ranks[other].charges,
+                                        Element::f32(), src.extents(), &bytes)
+                                        .map_err(|e| format!("stage activation upload: {e}"))?
+                                };
+                                bridge_bytes += bytes.len() as u64;
+                                conditioning_staging.push(dst.clone());
+                                if let Some(width) = save_width {
+                                    if src.belongs_to(&self.ranks[1].device) && dst.belongs_to(&self.ranks[0].device) {
+                                        bridge_residual = bridge_reuse::Residual::capture(src, &dst, rows, width, bytes);
+                                    }
+                                }
+                                Ok(dst)
+                            };
+                            // Save only the final rank-1 residual, after its producer
+                            // has drained and the rank-0 upload has succeeded. Neither
+                            // direction's auxiliary pre tensor is a feature source.
+                            let save_width = if local_rank == 1 && other == 0 { reuse_width } else { None };
+                            let mut copy = || -> Result<_, String> {
+                                let transfer = handoff(&residual_tensors[local_rank], save_width, false)?;
+                                let pre = pre_tensors[local_rank].as_ref().map(|t| handoff(t, None, true)).transpose()?;
+                                Ok((transfer, pre))
+                            };
+                            // Only an independent, unclaimed rank 1 bank can start during
+                            // Bridge0. The window is exclusive to standalone packed groups.
+                            // Do not move any rank's graph, PLE or device work onto the pool.
+                            let overlap = rank1_window_widths.as_ref().filter(|_| {
+                                local_rank == 0 && bank1_overlap::enabled() && bank1_overlap::admissible(
+                                    local_rank, trace_phase, stage_times[0],
+                                    self.ranks[0].bank.as_ref().zip(self.ranks[1].bank.as_ref())
+                                        .is_some_and(|(a,b)| !Arc::ptr_eq(a,b))
+                                        && self.ranks.iter().all(|r| r.device.backend() == seismic::BackendName::Cuda),
+                                    bank_steps[0].is_some() && bank_steps[1].is_none() && bank_servings[1].is_none(),
+                                    !any_unfenced && accepted_dma_pass_fences.is_empty() && drain_errs.is_empty()
+                                        && completions.is_empty() && pending.iter().all(Option::is_none)
+                                        && pending_ngram_indices.iter().all(Vec::is_empty)
+                                        && !self.decode_pipe.as_ref().is_some_and(|pipe| pipe.started)
+                                        && early_retire::ple_ready(&queued_ngram_reads),
+                                )
+                            });
+                            let ((transfer, pre), opened_bank1, copy_time) = if let Some(widths) = overlap {
+                                let plan = check_stage_bank(&self.ranks[1], launch_work, tokens, &advance, satellites, widths)?
+                                    .ok_or("missing rank 1 stage bank")?;
+                                let (activation, ticket, elapsed) = bank1_overlap::join(
+                                    tokens.len(), self.batch_count + 1, || plan.acquire(), copy,
+                                    |(step, _serving)| step.refuse().map_err(|err| err.to_string()),
+                                )?;
+                                (activation, Some(plan.bind(ticket)), Some(elapsed))
+                            } else {
+                                (copy()?, None, None)
+                            };
+                            residual_ptrs[other] = transfer.device_address();
+                            residual_tensors[other] = transfer;
+                            pre_tensors[other] = pre;
+                            // The bridge owns only the copy interval. Bank1 below accounts
+                            // for the remaining joined wall, never the two branches' sum.
+                            let bridge_end = copy_time.map_or_else(Instant::now, |elapsed| now + elapsed);
+                            handoff_times[local_rank] = bridge_end.duration_since(now).as_secs_f64()*1e3;
+                            phase_clock.at(if local_rank == 0 { Phase::Bridge0 } else { Phase::Bridge1 }, bridge_end);
+                            if local_rank == 0 {
+                                match &mut pipeline {
+                                    StageInterleave::Lead(run_b) => {
+                                        finish_stage_bank(&self.ranks[0], &mut bank_steps[0], &mut bank_servings[0])?;
+                                        let mut cursor = 0;
+                                        let mut tick = |exec: &mut ShardedMeshExecutor, layer_idx:usize,
+                                                        follower: Option<StageFollowerLayer<'_>>| -> Result<(),String> {
+                                            if layer_idx != cursor { return Err("pipeline tick order".into()); }
+                                            cursor += 1;
+                                            if layer_idx == num_layers {
+                                                flush_rank_sequences(&mut pending, &mut pending_ngram_indices,
+                                                    &mut completions, &mut queued_ngram_reads, &mut any_unfenced)?;
+                                                while let Some(done)=completions.pop() {
+                                                    if let Err(e)=done.wait(){
+                                                        any_unfenced=true;
+                                                        return Err(format!("pipeline A1 wait: {e}"));
+                                                    }
+                                                }
+                                                return finish_stage_bank(&exec.ranks[1], &mut bank_steps[1], &mut bank_servings[1]);
+                                            }
+                                            let owner=Some(1);
+                                            let local_rank=1;
+                                            if let Some(b0) = follower {
+                                                let a1 = StageDualLayer {
+                                                    key: class_key, bindings: advance.bindings(1),
+                                                    sequence: bank_steps[1].as_ref().map(|step| step.sequence()),
+                                                    pending: &mut pending[1], ngrams: &mut pending_ngram_indices[1],
+                                                    residual: &mut residual_tensors[1], address: &mut residual_ptrs[1],
+                                                    pre: &mut pre_tensors[1],
+                                                };
+                                                let mut delta = RankSubmitDelta::default();
+                                                let result = exec.submit_stage_dual_layer(layer_idx, b0, a1, &mut delta);
+                                                delta.merge_into(&mut completions, &mut queued_ngram_reads, &mut any_unfenced);
+                                                result?;
+                                            } else {
+                        let (mixer_needs_ar, ffn_sharded, ffn_grouped) = {
+                            let layer = &exec.ranks[local_rank]
+                                .graphs
+                                .get(&class_key)
+                                .expect("graphs ensured")
+                                .layers[layer_idx];
+                            let f = layer.ffn.as_ref();
+                            (
+                                layer.mixer.needs_all_reduce(),
+                                f.map(ShardedFfnGraph::sharded),
+                                f.is_some_and(ShardedFfnGraph::is_grouped_streamed),
+                            )
+                        };
+
+                            exec.run_fallback_sequential_layer(
+                                owner,
+                                class_key,
+                                layer_idx,
+                                rows,
+                                elem_count,
+                                is_hc,
+                                mixer_needs_ar,
+                                ffn_sharded,
+                                ffn_grouped,
+                                need_partial_tensor,
+                                &advance,
+                                &wanted_taps,
+                                &mut sublayer_taps,
+                                streams.as_deref(),
+                                use_copy_engine_ar,
+                                &mut copy_engine_used,
+                                &bank_steps,
+                                &bank_servings,
+                                router_probe.as_ref(),
+                                &mut probe_retained_tensors,
+                                &mut pending_router_captures,
+                                &mut pending,
+                                &mut pending_ngram_indices,
+                                &mut residual_tensors,
+                                &mut residual_ptrs,
+                                &mut pre_tensors,
+                                &mut partial_ptrs,
+                                &mut partial_tensors,
+                                &hc_red_ptrs,
+                                &mut completions,
+                                &mut accepted_dma_pass_fences,
+                                &mut queued_ngram_reads,
+                                &mut any_unfenced,
+                            )?;
+
+                                            }
+                        // Optional replicated NGramInput (Engram) on all ranks.
+                        exec.run_fallback_ngram_layer(
+                            owner,
+                            class_key,
+                            layer_idx,
+                            &advance,
+                            &ngram_preceding,
+                            &ngram_toks_u64,
+                            &satellite_history,
+                            lane_rows.as_ref(),
+                            &mut pending,
+                            &mut pending_ngram_indices,
+                            &mut residual_tensors,
+                            &mut residual_ptrs,
+                            &mut queued_ngram_reads,
+                        )?;
+
+                                            Ok(())
+                                        };
+                                        for r in self.ranks.iter_mut() { r.overlap_hold=Some(class_key); }
+                                        let result=run_b(self,&mut tick);
+                                        for r in self.ranks.iter_mut() { r.overlap_hold=None; }
+                                        result?;
+                                        if cursor != num_layers + 1 {return Err("pipeline follower skipped A1".into());}
+                                        if self.batch_count < 4 || self.batch_count % 64 == 0 {
+                                            eprintln!("mesh-waves complete interleaved_layers={num_layers} waves=A0,A1+B0,B1");
+                                        }
+                                    }
+                                    StageInterleave::Follow(tick,widths,_) => {
+                                        tick(self,num_layers,None)?;
+                                        if has_streamed_bank {
+                                            (bank_steps[1],bank_servings[1])=open_stage_bank(&self.ranks[1],
+                                                launch_work,tokens,&advance,satellites,widths)?;
+                                        }
+                                    }
+                                    StageInterleave::Alone => {
+                                        if let Some(widths) = rank1_window_widths.as_ref() {
+                                            // All producer work and both entry graphs are fenced.
+                                            // Retain both steps until stage 1's wait can consume
+                                            // the fenced producer or the usual drain handles both.
+                                            (bank_steps[1], bank_servings[1]) = match opened_bank1 {
+                                                Some(ready) => ready,
+                                                None => open_stage_bank(
+                                                    &self.ranks[1], launch_work, tokens, &advance, satellites, widths,
+                                                )?,
+                                            };
+                                            phase_clock.mark(Phase::Bank1);
+                                            if self.batch_count < 3 || self.batch_count % 64 == 0 {
+                                                eprintln!("mesh-rank1-window rows={rows} widths={widths:?} budget_ms=12");
+                                            }
+                                            if let (Some(before), Some(first)) = (reverse_before, self.ranks[0].bank.as_deref()) {
+                                                if !any_unfenced && accepted_dma_pass_fences.is_empty() {
+                                                    let opened = mesh_reverse_window_after_fence(first, before)
+                                                        .map_err(|e| {
+                                                            // A drain can consume a per-generation error.
+                                                            // Preserve it for the usual quarantine path.
+                                                            let message = format!("rank 0 decode reactor drain: {e}");
+                                                            drain_errs.push(message.clone());
+                                                            message
+                                                        })?;
+                                                    if self.batch_count < 3 || self.batch_count % 64 == 0 {
+                                                        eprintln!("mesh-reverse-window rows={rows} opened={} generation={opened:?} budget_ms=12", opened.is_some());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            stage_start = Instant::now();
+                            if local_rank == 0 {
+                                phase_clock.at(Phase::Reverse, stage_start);
+                            }
+                        }
+                    }
+                    if let Some(layout) = stages {
+                        if rows == 14 && satellites.len() == 4 {
+                            self.stage_dual.flow.rank = Some([stage_times[0], stage_times[1],
+                                handoff_times[0] + handoff_times[1]]);
+                        }
+                        if self.batch_count < 3 || self.batch_count % 64 == 0 {
+                            eprintln!("mesh-layer-stage layers_per_rank={} lanes={} rows={} transfer_bytes={} rank_ms={stage_times:?} handoff_ms={handoff_times:?} layer_reductions=0",
+                                layout.layers_per_rank(), satellites.len()+1, rows, bridge_bytes);
+                        }
                     }
 
                     // Optional HyperConnections exit collapse on all ranks.
@@ -19720,6 +20924,7 @@ impl ShardedMeshExecutor {
                 }
                 let _ = &mut hc_red_ptrs;
 
+                phase_clock.mark(Phase::Collapse);
                 let mut logit_tensors: Vec<Option<Tensor>> = Vec::with_capacity(p);
                 let mut logit_ptrs: Vec<Option<u64>> = Vec::with_capacity(p);
                 let mut logit_counts: Vec<usize> = Vec::with_capacity(p);
@@ -19758,6 +20963,7 @@ impl ShardedMeshExecutor {
                         logit_tensors.push(None);
                     }
                 }
+                phase_clock.mark(Phase::Readout);
                 flush_rank_sequences(
                     &mut pending,
                     &mut pending_ngram_indices,
@@ -19766,17 +20972,21 @@ impl ShardedMeshExecutor {
                     &mut any_unfenced,
                 )?;
 
-                if !collect_full_logits && out_rows == 1 {
+                phase_clock.mark(Phase::FlushExit);
+                if gpu_rows || (!collect_full_logits && out_rows == 1) {
                     if let Some(cuda_streams) = streams.as_deref() {
+                        // SAFETY: all participating readouts own packed [out_rows, local_vocab]
+                        // tensors on their rank's compute stream until completion is fenced.
                         unsafe {
-                            self.device_group
-                                .collectives()
-                                .enqueue_argmax_f32_on_streams(
-                                    &logit_ptrs,
-                                    &logit_counts,
-                                    cuda_streams,
-                                )
-                                .map_err(|e| format!("enqueue device argmax: {e}"))?;
+                            self.device_group.collectives().enqueue_argmax_rows_f32_on_streams(
+                                &logit_ptrs, &logit_counts, cuda_streams, out_rows,
+                            ).map_err(|e| {
+                                // A prior rank may have launched before this
+                                // launch or event failed. The earlier compute
+                                // completion does not cover that read.
+                                any_unfenced = true;
+                                format!("enqueue device argmax: {e}")
+                            })?;
                         }
                         argmax_enqueued = true;
                     }
@@ -19784,22 +20994,21 @@ impl ShardedMeshExecutor {
                 Ok(logit_tensors)
             })();
             let t2 = Instant::now();
+            phase_clock.at(Phase::LaunchArgmax, t2);
 
             let mut wait_err: Option<String> = None;
-            if copy_engine_used {
+            let pipe_started = self.decode_pipe.as_ref().is_some_and(|pipe| pipe.started);
+            if copy_engine_used || pipe_started {
+                let dma = self.device_group.collectives_mut();
                 if any_unfenced {
-                    self.device_group
-                        .collectives_mut()
-                        .quarantine_pipelined_prefill();
-                } else if let Some(cuda_streams) = streams.as_deref() {
-                    if let Err(e) = unsafe {
-                        self.device_group
-                            .collectives_mut()
-                            .pipelined_all_reduce_drain(cuda_streams)
-                    } {
-                        if wait_err.is_none() {
-                            wait_err = Some(format!("copy-engine AllReduce drain failed: {e}"));
-                        }
+                    dma.quarantine_pipelined_prefill();
+                } else if let Some(cuda) = streams.as_deref() {
+                    // SAFETY: both compute streams and the row-class buffers are
+                    // live until the final drain, including partial submissions.
+                    if let Err(err) = unsafe { dma.pipelined_all_reduce_drain(cuda) } {
+                        dma.quarantine_pipelined_prefill();
+                        any_unfenced = true;
+                        wait_err = Some(format!("copy-engine AllReduce drain failed: {err}"));
                     }
                 }
             }
@@ -19813,6 +21022,7 @@ impl ShardedMeshExecutor {
                         wait_err = Some(format!("device argmax wait failed: {e}"));
                     }
                 }
+                phase_clock.mark(Phase::WaitArgmax);
                 for comp in completions {
                     if let Err(e) = comp.wait() {
                         if wait_err.is_none() {
@@ -19835,41 +21045,77 @@ impl ShardedMeshExecutor {
                 }
             }
             let gpu_quiesced = !any_unfenced && wait_err.is_none();
+            phase_clock.mark(Phase::Completions);
             if let Err(e) = queued_ngram_reads.finish(gpu_quiesced, "mesh step unfenced") {
                 if step_result.is_ok() {
                     step_result = Err(e);
+                } else if phase_clock.early_retire.is_some() {
+                    drain_errs.push(e);
                 }
             }
+            phase_clock.mark(Phase::PleFinish);
             if has_streamed_bank {
-                let mut drain_errs = Vec::new();
                 for rank in self.ranks.iter() {
+                    // A failed B0 leaves rank 1 entirely owned by A1. The
+                    // outer call must fence, drain and refuse that step.
+                    if rank.rank == 1 && matches!(&pipeline, StageInterleave::Follow(_, _, true))
+                        && bank_steps[1].is_none()
+                    {
+                        continue;
+                    }
                     if let Some(bank) = &rank.bank {
                         if let Err(e) = bank.drain_decode_reactor() {
                             drain_errs.push(format!("rank {} decode reactor drain: {e}", rank.rank));
                         }
                     }
+                    phase_clock.mark(if rank.rank == 0 { Phase::Reactor0 } else { Phase::Reactor1 });
                 }
-                if !drain_errs.is_empty() && wait_err.is_none() {
+                if phase_clock.early_retire.is_some() {
+                    // A local completion failure requires quarantine even
+                    // when the GPU wait succeeded. Preserve both ranks'
+                    // errors and any PLE or reactor failure in that verdict.
+                    early_retire::merge_errors(&mut drain_errs, &mut wait_err,
+                        step_result.as_ref().err(), early_retire_failed);
+                } else if !drain_errs.is_empty() && wait_err.is_none() {
                     wait_err = Some(drain_errs.join("; "));
                 }
             }
             let step_ok = gpu_quiesced && step_result.is_ok() && wait_err.is_none();
-            for (r_idx, step_opt) in bank_steps.into_iter().enumerate() {
-                if let Some(step) = step_opt {
-                    if step_ok {
-                        if let Err(e) = step.complete() {
+            // An early worker consumes rank 0 exactly once. Only a pair
+            // of still-live steps can enter the ordinary parallel finish.
+            if let Some(pair) = stage_finish::try_finish(
+                step_ok, trace_phase, tokens.len(), &self.ranks,
+                self.launch_pool.as_ref(), &mut bank_steps,
+            ) {
+                phase_clock.finish_pair(pair.end, pair.rank_ms);
+                pair.report(tokens.len());
+                // Both steps were consumed and joined. A completion error or
+                // panic takes the same quarantine path as a serial failure.
+                wait_err = pair.error;
+            } else {
+                for (r_idx, step_opt) in bank_steps.into_iter().enumerate() {
+                    if let Some(step) = step_opt {
+                        if step_ok {
+                            if let Err(e) = step.complete() {
+                                if wait_err.is_none() {
+                                    wait_err = Some(format!("rank {r_idx} expert step complete: {e}"));
+                                }
+                            }
+                        } else if let Err(e) = step.refuse() {
                             if wait_err.is_none() {
-                                wait_err = Some(format!("rank {r_idx} expert step complete: {e}"));
+                                wait_err = Some(format!("rank {r_idx} expert step refuse: {e}"));
+                            } else if phase_clock.early_retire.is_some() {
+                                if let Some(error) = &mut wait_err {
+                                    error.push_str(&format!(", rank {r_idx} expert step refuse: {e}"));
+                                }
                             }
                         }
-                    } else if let Err(e) = step.refuse() {
-                        if wait_err.is_none() {
-                            wait_err = Some(format!("rank {r_idx} expert step refuse: {e}"));
-                        }
                     }
+                    phase_clock.mark(if r_idx == 0 { Phase::Complete0 } else { Phase::Complete1 });
                 }
             }
             let t3 = Instant::now();
+            phase_clock.at(Phase::EndDrain, t3);
 
             let logit_tensors = match (step_result, wait_err, any_unfenced) {
                 (Ok(tensors), None, false) => {
@@ -19907,6 +21153,10 @@ impl ShardedMeshExecutor {
                     std::mem::forget(pre_collapse_rank0_residual);
                     std::mem::forget(sublayer_taps);
                     std::mem::forget(residual_tensors);
+                    // The next layer can already have replaced a borrowed
+                    // activation. Keep its source alive until process teardown
+                    // on the same fatal path as all other unfenced graph inputs.
+                    std::mem::forget(conditioning_staging);
                     let seq_back = self.mesh_state.abort(advance);
                     return Err((seq_back, e));
                 }
@@ -19934,7 +21184,9 @@ impl ShardedMeshExecutor {
             };
             self.retry_with_vram_reclaim(feature_scope, |this| {
                 this.ranks[0]
-                    .extract_rank0_features(rows, &feature_exit, &sublayer_taps)
+                    .extract_rank0_features(
+                        rows, &feature_exit, &sublayer_taps, bridge_residual.take(), &mut this.bridge_reuse,
+                    )
                     .map(Some)
             })
         } else {
@@ -19947,7 +21199,83 @@ impl ShardedMeshExecutor {
                 Option<Vec<Vec<f32>>>,
             ),
             String,
-        > = if out_rows > 1 {
+        > = if gpu_rows {
+            (|| {
+                let mut winners = Vec::with_capacity(out_rows);
+                let mut shards = Vec::with_capacity(p);
+                for row in 0..out_rows {
+                    shards.clear();
+                    for (rank, &active) in argmax_participated.iter().enumerate() {
+                        if !active { continue; }
+                        let (value, local) = self.device_group.collectives()
+                            .read_argmax_row_f32(rank, row)
+                            .map_err(|e| format!("rank {rank} read argmax row {row}: {e}"))?;
+                        if u64::from(local) >= self.ranks[rank].vocab_len {
+                            return Err(format!("invalid argmax at rank {rank}, row {row}"));
+                        }
+                        // Dense selection permits a wholly excluded shard if
+                        // another shard contains at least one finite token.
+                        if collect_full_logits && value == f32::NEG_INFINITY {
+                            continue;
+                        }
+                        shards.push((rank, self.ranks[rank].vocab_start, value, local));
+                    }
+                    winners.push(reduce_shard_argmax(&shards)?);
+                }
+                // The rank outputs are fenced and still held. Combine adjacent
+                // misses into one D2H transfer per rank, keeping global row
+                // indices stable for each lane's speculative verifier.
+                let mut sparse = None;
+                let mut fallback = 0usize;
+                if collect_full_logits {
+                    let specs = selects.ok_or("missing mesh selection policy")?;
+                    let mut rows = vec![Vec::<f32>::new(); out_rows];
+                    let mut start = 0;
+                    while start < out_rows {
+                        if specs[start].accepts_mesh_winner(winners[start]) {
+                            start += 1;
+                            continue;
+                        }
+                        let mut end = start + 1;
+                        while end < out_rows && !specs[end].accepts_mesh_winner(winners[end]) {
+                            end += 1;
+                        }
+                        fallback += end - start;
+                        for row in &mut rows[start..end] {
+                            row.resize(self.vocab as usize, 0.0);
+                        }
+                        for (rank_id, tensor) in logit_tensors.iter().enumerate() {
+                            let Some(t) = tensor else { continue; };
+                            let rank = &self.ranks[rank_id];
+                            let width = rank.vocab_len as usize;
+                            let base = rank.vocab_start as usize;
+                            if width == 0 || base.checked_add(width).is_none_or(|v| v > self.vocab as usize) {
+                                return Err("invalid vocabulary partition for mesh sample".into());
+                            }
+                            let bytes = t.slice_leading(start as u64, end as u64)
+                                .and_then(|view| view.read_to_host())
+                                .map_err(|e| format!("rank {rank_id} read sample rows {start}..{end}: {e}"))?;
+                            if bytes.len() != (end - start) * width * 4 {
+                                return Err("unexpected sliced mesh logits shape".into());
+                            }
+                            for (row, part) in rows[start..end].iter_mut().zip(bytes.chunks_exact(width * 4)) {
+                                for (x, raw) in row[base..base + width].iter_mut().zip(part.chunks_exact(4)) {
+                                    *x = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                                }
+                            }
+                        }
+                        start = end;
+                    }
+                    sparse = Some(rows);
+                }
+                if lane_rows.is_some() && (self.batch_count < 3 || self.batch_count % 64 == 0) {
+                    let ranks = argmax_participated.iter().filter(|&&active| active).count();
+                    eprintln!("mesh-gpu-argmax rows={out_rows} ranks={ranks} result_bytes={} full_rows={fallback} full_bytes={}",
+                        out_rows * ranks * 8, fallback * self.vocab as usize * 4);
+                }
+                Ok((winners, None, sparse))
+            })()
+        } else if out_rows > 1 {
             (|| {
                 let mut rank_raw: Vec<Option<Vec<u8>>> = Vec::with_capacity(p);
                 for (r_idx, logit_opt) in logit_tensors.iter().enumerate() {
@@ -20117,7 +21445,20 @@ impl ShardedMeshExecutor {
         let readout_ms = (t5 - t4).as_secs_f64() * 1e3;
 
         if is_verify {
+            if let Some(lease) = bridge_lease {
+                lease.report((self.batch_count + 1) as u64);
+                self.bridge_slots = lease;
+            }
             let t6 = Instant::now();
+            if trace_phase {
+                if let Some(layout) = &lane_rows {
+                    phase_clock.at(Phase::Finalize, t4);
+                    phase_clock.at(Phase::HostReadout, t5);
+                    phase_clock.at(Phase::Finalize, t6);
+                    let widths = std::array::from_fn(|lane| layout.range(lane).len());
+                    self.stage_phases.record(self.batch_count + 1, t0, t6, widths, collect_full_logits, phase_clock);
+                }
+            }
             let other_host_ms = ((t1 - t0) + (t4 - t3) + (t6 - t5)).as_secs_f64() * 1e3;
             let wall_ms = (t6 - t0).as_secs_f64() * 1e3;
             return Ok(StepInternalOutput::Verify(
@@ -26299,6 +27640,209 @@ fn encode_attention_domain_controls(
     Ok((enc.dests, enc.visible, enc.fresh))
 }
 
+const MESH_DECODE_SLOTS: usize = 5;
+
+fn mesh_graph_slots(method: PlannedMethod, rows: u64) -> u64 {
+    let max_rows = match method {
+        PlannedMethod::Mtp { .. } if mesh_mtp_enabled() => magnitude_kernels::constants::VERIFY_ROWS,
+        PlannedMethod::Plain if mesh_batch_enabled() => MESH_DECODE_SLOTS as u64,
+        _ => 1,
+    };
+    if (2..=max_rows).contains(&rows) {
+        rows.min(MESH_DECODE_SLOTS as u64)
+    } else {
+        1
+    }
+}
+
+/// Validate every rank before any writes. A segment contains both the
+/// committed anchor(s) and this request's own tentative draft rows. The
+/// recurrent kernels silently clamp their tape writes to the planned depth,
+/// so a longer speculative tail must be refused here.
+fn mesh_slot_ranges(
+    primary: &magnitude_state::MeshOwnedAdvance,
+    satellites: &[magnitude_state::MeshOwnedAdvance],
+    store: &MeshStateStore,
+    method: PlannedMethod,
+    rows: usize,
+    ranks: usize,
+) -> Result<[[i32; 2]; MESH_DECODE_SLOTS], String> {
+    let capacity = mesh_graph_slots(method, rows as u64) as usize;
+    if ranks != 2 || !(2..=capacity).contains(&(1 + satellites.len())) {
+        return Err("unsupported mesh verification batch geometry".into());
+    }
+    let tape = method.draft_rows();
+    let mut ranges = [[rows as i32; 2]; MESH_DECODE_SLOTS];
+    let mut start = 0;
+    for (i, lane) in std::iter::once(primary).chain(satellites).enumerate() {
+        let lead = lane.rank(0).ok_or("missing primary mesh rank")?;
+        let width = lead.rows();
+        let control = lead.bindings();
+        if width > tape + 1 || !(1..=width).contains(&control.stop)
+            || control.previous_tape > tape || start + width > rows
+        {
+            return Err("mesh verification rows or tape exceed the planned slot".into());
+        }
+        for rank in 0..ranks {
+            let part = lane.rank(rank).ok_or("missing mesh verification rank")?;
+            let binding = part.bindings();
+            if !part.belongs_to(store.rank_store(rank))
+                || part.position() != lead.position()
+                || part.rows() != width
+                || binding.stop != control.stop
+                || binding.previous_tape != control.previous_tape
+            {
+                return Err("mesh slot history or tape differs across ranks".into());
+            }
+        }
+        let end = start + width;
+        ranges[i] = [start as i32, end as i32];
+        start = end;
+    }
+    if start != rows {
+        return Err("mesh verification slots do not cover the input rows".into());
+    }
+    Ok(ranges)
+}
+
+// Keep all control words on the stack. The native recurrent and n-gram
+// contracts take B entries in each bank table and B+1 segment pairs.
+type MeshSlotWords = [[u8; 4]; MESH_DECODE_SLOTS];
+
+struct MeshSlotControls {
+    slots: usize,
+    segments: [[u8; 4]; 2 * (MESH_DECODE_SLOTS + 1)],
+    stop: MeshSlotWords,
+    prev_bank: MeshSlotWords,
+    prev_tape: MeshSlotWords,
+    next_bank: MeshSlotWords,
+}
+
+impl MeshSlotControls {
+    fn single(rows: usize, slots: usize) -> Self {
+        debug_assert!((1..=MESH_DECODE_SLOTS).contains(&slots));
+        // A single traversal starts at zero. All padding and the sentinel
+        // are [rows, rows), so no kernel can look up a padded bank.
+        let mut segments = [(rows as i32).to_le_bytes(); 2 * (MESH_DECODE_SLOTS + 1)];
+        segments[0] = 0i32.to_le_bytes();
+        Self {
+            slots,
+            segments,
+            stop: [[0; 4]; MESH_DECODE_SLOTS],
+            prev_bank: [[0xff; 4]; MESH_DECODE_SLOTS],
+            prev_tape: [[0; 4]; MESH_DECODE_SLOTS],
+            next_bank: [[0xff; 4]; MESH_DECODE_SLOTS],
+        }
+    }
+
+    fn segment_bytes(&self) -> &[u8] {
+        self.segments[..2 * (self.slots + 1)].as_flattened()
+    }
+
+    fn bytes<'a>(&self, table: &'a MeshSlotWords) -> &'a [u8] {
+        table[..self.slots].as_flattened()
+    }
+
+    fn bind(
+        &mut self,
+        i: usize,
+        binding: magnitude_state::OwnedAdvanceBindings<'_>,
+        segment: Option<[i32; 2]>,
+    ) -> Result<(), String> {
+        let previous = (binding.previous_bank as i32).to_le_bytes();
+        let next = (binding.following_bank as i32).to_le_bytes();
+        if let Some([start, end]) = segment {
+            // Shared immutable prefix banks are legal. A successor is private
+            // and may never overwrite a sibling's input or its successor.
+            if binding.following_bank == 0
+                || previous == next
+                || self.next_bank[..i].contains(&previous)
+                || self.next_bank[..i].contains(&next)
+                || self.prev_bank[..i].contains(&next)
+            {
+                return Err("conflicting recurrent banks in independent mesh batch".into());
+            }
+            self.segments[2 * i] = start.to_le_bytes();
+            self.segments[2 * i + 1] = end.to_le_bytes();
+        }
+        self.stop[i] = (binding.stop as i32).to_le_bytes();
+        self.prev_bank[i] = previous;
+        self.prev_tape[i] = (binding.previous_tape as i32).to_le_bytes();
+        self.next_bank[i] = next;
+        Ok(())
+    }
+}
+
+/// Run the ordinary control encoder separately for each logical history.
+/// KV destinations and visible spans are rank-local physical addresses.
+/// QSA's complete counts and selected unit ordinals are also row-local.
+/// Only fresh indexes refer to rows in the merged launch.
+fn encode_mesh_domain(
+    primary: &magnitude_state::MeshOwnedAdvance,
+    satellites: &[magnitude_state::MeshOwnedAdvance],
+    rank: usize,
+    domain: magnitude_state::HistoryDomainId,
+    kind: magnitude_state::HistoryDomainKind,
+    mode: DomainControlMode,
+    segments: usize,
+) -> Result<EncodedDomainControl, String> {
+    let encode = |lane: &magnitude_state::MeshOwnedAdvance| {
+        let part = lane.rank(rank).ok_or("missing mesh history rank")?;
+        let bindings = part.bindings();
+        let dests = bindings
+            .destinations
+            .get(domain.0)
+            .ok_or_else(|| format!("missing history domain {} destinations", domain.0))?;
+        encode_attention_domain_controls_with_mode(
+            |from| part.visible_ranges(domain, from),
+            kind,
+            mode,
+            dests,
+            part.position(),
+            0,
+            part.rows(),
+            segments,
+        )
+    };
+    let mut packed = encode(primary)?;
+    for lane in satellites {
+        let run = encode(lane)?;
+        let width = lane.rank(rank).ok_or("missing mesh history rank")?.rows();
+        let base = (packed.dests.len() / 4) as i32;
+        // QSA incomplete units use the repeated sentinel -1. All real
+        // destinations, including completed pooled units, must be disjoint.
+        if run.dests.len() != width * 4 || run.fresh.len() != width * 8
+            || run.dests.chunks_exact(4).any(|dest| {
+                dest != (-1i32).to_le_bytes().as_slice()
+                    && packed.dests.chunks_exact(4).any(|prev| prev == dest)
+            })
+        {
+            return Err("invalid or shared mesh history destination".into());
+        }
+        packed.dests.extend_from_slice(&run.dests);
+        packed.visible.extend_from_slice(&run.visible);
+        // Preserve local causality: FreshCausal can read earlier rows of
+        // this slot, while CachedCausal and QSA read only the current one
+        // through fresh and name earlier rows via their physical spans.
+        for word in run.fresh.chunks_exact(4) {
+            let local = i32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            if !(0..=width as i32).contains(&local) {
+                return Err("mesh fresh range leaves its request".into());
+            }
+            packed.fresh.extend_from_slice(&(base + local).to_le_bytes());
+        }
+        match (&mut packed.complete, &mut packed.units, run.complete, run.units) {
+            (Some(counts), Some(ranges), Some(count), Some(range)) => {
+                counts.extend_from_slice(&count);
+                ranges.extend_from_slice(&range);
+            }
+            (None, None, None, None) => {}
+            _ => return Err("inconsistent mesh indexer control layout".into()),
+        }
+    }
+    Ok(packed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_attention_domain_controls_with_mode(
     rank_adv_visible: impl Fn(usize) -> Vec<(usize, usize)>,
@@ -28272,20 +29816,33 @@ pub fn default_sharded_limits_for_method_and_chain(
     chain_capacity: usize,
 ) -> ResourceLimits {
     let rows = max_rows as usize;
-    let max_selected = (method.draft_rows().saturating_add(1)).max(1).min(rows.max(1));
+    let packed = mesh_mtp_enabled()
+        && matches!(method, PlannedMethod::Mtp { .. } | PlannedMethod::Plain);
+    let slots = if packed || (mesh_batch_enabled() && !method.drafts()) {
+        rows.clamp(1, MESH_WIDTH)
+    } else { 1 };
+    let max_selected = if packed {
+        rows.clamp(1, MESH_VERIFY_ROWS)
+    } else {
+        (method.draft_rows().saturating_add(1)).max(slots).min(rows.max(1))
+    };
     ResourceLimits {
         max_launch_rows: rows,
         max_prefill_rows: rows,
-        max_launch_slots: 1,
+        max_launch_slots: slots,
         max_selected_rows: max_selected,
-        max_drafting_slots: 1,
-        exported_logits_rows: 1,
+        max_drafting_slots: if packed && matches!(method, PlannedMethod::Mtp { .. }) {
+            slots
+        } else {
+            1
+        },
+        exported_logits_rows: if packed { max_selected } else { slots },
         max_images_per_request: 1,
         max_image_cells: 1,
         lookahead: false,
         chain_capacity: std::num::NonZeroUsize::new(chain_capacity.max(1))
             .unwrap_or(std::num::NonZeroUsize::MIN),
-        conversations: std::num::NonZeroUsize::MIN,
+        conversations: stage_pipeline::history_conversations(),
     }
 }
 
@@ -28880,6 +30437,47 @@ mod tests {
             (path, Arc::new(table))
         };
 
+        // Exercise a real CPU-backed table before and after upload refusal,
+        // a partial queue, pre-submit guard drop and normal step handover.
+        {
+            let (path, table) = make_table("rank0-control-upload", 4);
+            for i in 0..3 {
+                let mut lead = ple_lead::Pending::default();
+                let mut timeline = None;
+                let result = lead.reserve(i + 1, true, |q| {
+                    q.prepare_ple(0, 0, &table, StepRows::Known(vec![vec![1, 2]]), true)?;
+                    let step = q.early[0].step.as_ref().unwrap();
+                    timeline = Some((step.read.clone(), step.value));
+                    if i == 0 { return Err("partial reservation".to_string()); }
+                    Ok(())
+                });
+                if i == 0 {
+                    assert_eq!(lead.refuse(result.unwrap_err()), "partial reservation");
+                } else if i == 1 {
+                    result.unwrap();
+                    assert_eq!(lead.refuse("upload refused".into()), "upload refused");
+                } else {
+                    result.unwrap();
+                    drop(lead);
+                }
+                let (line, value) = timeline.unwrap();
+                assert!(line.reached(value).unwrap(), "pending row was not retired");
+            }
+            let mut lead = ple_lead::Pending::default();
+            lead.reserve(4, true, |q| q.prepare_ple(0, 0, &table,
+                StepRows::Known(vec![vec![2, 3]]), true)).unwrap();
+            let mut reads = lead.deliver();
+            assert_eq!(reads.early_ranks, 1);
+            let (step, id) = reads.take_ple(0, 0, &table).unwrap();
+            assert!(reads.take_ple(0, 0, &table).is_err());
+            reads.mark_issued(&[id]);
+            assert!(step.gate.wait_signalled(step.value, Duration::from_secs(5)).unwrap());
+            step.read.reach(step.value).unwrap();
+            reads.finish(true, "valid upload handoff").unwrap();
+            drop(table);
+            let _ = std::fs::remove_file(path);
+        }
+
         // 1. Post-queue pre-submit refusal -> abandon -> clean retry (zero wedge!).
         {
             let (path, table) = make_table("abandon-retry", 4);
@@ -28908,6 +30506,41 @@ mod tests {
             step2.read.reach(step2.value).unwrap();
             retry_guard.finish(true, "unused").unwrap();
 
+            drop(table);
+            let _ = std::fs::remove_file(path);
+        }
+
+        // A rank's early PLE reservation belongs to one layer and one
+        // table. Neither an unrelated flush nor an entry failure issues it.
+        {
+            let (path, table) = make_table("early-ple", 4);
+            let mut guard = QueuedNGramReads::new();
+            guard.prepare_ple(0, 1, &table, StepRows::Known(vec![vec![1, 2]]), true).unwrap();
+            assert!(guard.prepare_ple(0, 1, &table, StepRows::Known(vec![vec![3]]), false).is_err());
+            assert!(guard.take_ple(1, 1, &table).is_err());
+            assert!(guard.take_ple(0, 0, &table).is_err());
+            guard.mark_issued(&[]);
+            assert_eq!(guard.entries.len(), 1);
+            assert_eq!(guard.entries[0].state, QueuedReadState::Pending);
+            assert!(guard.report_ple(0, 2, 1).is_err());
+            let abandoned = guard.early[0].step.as_ref().unwrap().read.clone();
+            let value = guard.entries[0].value;
+            guard.finish(true, "entry refused").unwrap();
+            assert!(abandoned.reached(value).unwrap());
+
+            let mut retry = QueuedNGramReads::new();
+            retry.prepare_ple(0, 1, &table, StepRows::Known(vec![vec![5], vec![6, 7, 8]]), true).unwrap();
+            let (step, idx) = retry.take_ple(0, 1, &table).unwrap();
+            assert_eq!(step.value, value + 1);
+            assert!(retry.take_ple(0, 1, &table).is_err());
+            assert_eq!(retry.entries[idx].state, QueuedReadState::Pending);
+            retry.mark_issued(&[idx]);
+            assert!(step.gate.wait_signalled(step.value, Duration::from_secs(5)).unwrap());
+            retry.observe_ple(0);
+            assert!(retry.early[0].sample.as_ref().unwrap().first_open_us.is_some());
+            step.read.reach(step.value).unwrap();
+            retry.report_ple(0, 4, 2).unwrap();
+            retry.finish(true, "unused").unwrap();
             drop(table);
             let _ = std::fs::remove_file(path);
         }
@@ -38419,3 +40052,13 @@ mod tests {
         run_case("sinkhorn-dflash-taps", sinkhorn, sinkhorn_manifest, false);
     }
 }
+
+include!("stage_dual.rs");
+include!("stage_overlap.rs");
+
+include!("stage_pairs.rs");
+
+include!("stage_bank.rs");
+
+include!("stage_rotation.rs");
+include!("stage_dispatch.rs");

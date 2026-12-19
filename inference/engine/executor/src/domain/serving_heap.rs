@@ -13,6 +13,17 @@ use crate::memory::ledger::{CacheKind, Cached, Claim, CommittedKind, Keeping, Va
 use magnitude_cost_model::WorkloadRates;
 use std::time::Instant;
 
+// Process-local. The stock policy remains available in the very same build.
+fn prefer_batch_throughput() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MAGNITUDE_BATCH_COVERAGE").as_deref() == Ok("1"))
+}
+
+fn protect_complete_host_tier() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("MAGNITUDE_KEEP_HOT_EXPERTS").as_deref() == Ok("1"))
+}
+
 /// What the form and depth of a decode launch's guessed rows are decided
 /// on ([`ExecutorDomain::two_row_pricing`]): the decode's passes as the
 /// bank's watcher measured them (none before one is timed), the load's
@@ -314,7 +325,15 @@ impl TwoRowPricing {
             paths,
             routes: verify_routes,
         };
-        let (depth, pass) = (regime.depth(), regime.pass());
+        let depth = regime.depth();
+        let pass = if requests > 1 && prefer_batch_throughput() {
+            regime.pass_with_coverage(|k| {
+                let grants = crate::two_row::fronted_requests(self.rows, requests, k).min(fronted);
+                grants as f64 / requests as f64
+            })
+        } else {
+            regime.pass()
+        };
         Ok(Some(FrontRegime {
             regime,
             running: measured.depth.min(deepest),
@@ -3488,6 +3507,30 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     fn yield_drafter_for_bank(&mut self, bindings: &mut StateBindings) -> Result<bool, DomainError> {
         if self.unchained(bindings).is_none() {
             return Ok(false);
+        }
+        // Only voluntary speed trades go through this path. Giving the
+        // device more expert slots can introduce file reads if parking the
+        // head evicts part of a complete host tier. Preserve the head when
+        // that trade would break cover and still leave a partial device bank.
+        // KV admission, explicit eviction and ledger pressure retain their
+        // normal authority to reclaim either component.
+        if let Some((bank, plan)) = protect_complete_host_tier()
+            .then(|| self.family.expert_bank().zip(self.expert_bank_plan()))
+            .flatten()
+        {
+            let ledgers = self.resources.ledgers();
+            let slots = bank.slots();
+            let required = plan.host_saturation_at(slots);
+            if required > 0 && ledgers.host().store() != ledgers.device().store()
+                && bank.host_slots() >= required
+            {
+                let bytes = self.head_component.own_bytes()?;
+                if ledgers.host().estimate().free() < bytes
+                    && !plan.whole_at(self.bank_slots_after_drafter_yield(plan, slots, bytes))
+                {
+                    return Ok(false);
+                }
+            }
         }
         self.conclude_chain()?;
         let changes = self.resources.ledgers().changes().clone();
