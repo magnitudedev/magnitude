@@ -15,13 +15,15 @@ use objc2_metal::{
     MTLCommonCounterSetTimestamp, MTLComputeCommandEncoder, MTLComputePassDescriptor,
     MTLCopyAllDevices, MTLCounterSamplingPoint, MTLCounterSet, MTLCreateSystemDefaultDevice,
     MTLDevice, MTLDispatchType, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
-    MTLResourceOptions, MTLResourceUsage,
+    MTLResourceOptions, MTLResourceUsage, MTLSharedEvent,
 };
 use seismic_compiler::errors::{ExecutionError, TargetError};
 use seismic_compiler::executable::DeviceService;
+use std::collections::VecDeque;
 use std::fmt;
 use seismic_memory::entry::{Backed, DropInChange, Entry, ScopedDrop, Store, Wiring};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{any::Any, ptr::NonNull};
@@ -794,6 +796,168 @@ struct CommandQueue {
 unsafe impl Send for CommandQueue {}
 unsafe impl Sync for CommandQueue {}
 
+/// One host gate a held Metal command buffer waits on before commit.
+pub(crate) struct HostGate {
+    pub(crate) event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    pub(crate) value: u64,
+}
+
+// `MTLSharedEvent` is a thread-safe Metal object.
+unsafe impl Send for HostGate {}
+
+/// Host timestamps `(before_commit, after_commit)` recorded at the exact
+/// instant a command buffer is committed to `MTLCommandQueue`.
+pub(crate) type HandedSlot = Arc<OnceLock<(f64, f64)>>;
+
+struct HeldCommand {
+    command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    gates: Vec<HostGate>,
+    handed: Option<HandedSlot>,
+    committed: Arc<AtomicBool>,
+}
+
+// `MTLCommandBuffer` and `MTLSharedEvent` are thread-safe Metal objects;
+// `HeldCommand` is accessed solely under `HoldQueue::held` before commit.
+unsafe impl Send for HeldCommand {}
+
+/// A command buffer handed to [`HoldQueue::submit`]: either already committed
+/// to `MTLCommandQueue`, or held on the host until every host gate ahead of it
+/// opens (`SharedEvent::signal` -> `HoldQueue::release`).
+pub(crate) struct CommittedCommand {
+    command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    committed: Arc<AtomicBool>,
+}
+
+// Waiting on and querying a command buffer (once committed) is thread-safe.
+unsafe impl Send for CommittedCommand {}
+unsafe impl Sync for CommittedCommand {}
+
+impl CommittedCommand {
+    pub(crate) fn is_committed(&self) -> bool {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLCommandBuffer> {
+        &self.command
+    }
+}
+
+/// Host-side FIFO commit queue for one [`MetalDevice`]'s `MTLCommandQueue`.
+///
+/// Committing a Metal command buffer parked on an unsignaled host
+/// `MTLSharedEvent` (`encodeWaitForEvent`) stalls Apple Silicon AGX queue
+/// scheduling for ~260–330 ms after the host raises the event. Holding any
+/// command buffer whose host gates are not yet raised — and every later
+/// command buffer behind it in FIFO commit order — until
+/// `SharedEvent::signal` raises the gate keeps unsignaled host waits off the
+/// GPU queue while preserving strict Metal commit order and host-write
+/// visibility (every host write before `signal` happens-before `commit()`).
+pub(crate) struct HoldQueue {
+    held: Mutex<VecDeque<HeldCommand>>,
+    changed: Condvar,
+}
+
+impl HoldQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            held: Mutex::new(VecDeque::new()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn gates_satisfied(gates: &[HostGate]) -> bool {
+        if gates.is_empty() {
+            return true;
+        }
+        crate::pooled(|| {
+            gates
+                .iter()
+                .all(|gate| gate.event.signaledValue() >= gate.value)
+        })
+    }
+
+    fn commit_now(
+        command: &ProtocolObject<dyn MTLCommandBuffer>,
+        handed: Option<&OnceLock<(f64, f64)>>,
+    ) {
+        std::sync::atomic::fence(Ordering::Acquire);
+        if let Some(slot) = handed {
+            let committed = crate::direct::host_seconds();
+            crate::pooled(|| command.commit());
+            let taken = crate::direct::host_seconds();
+            let _ = slot.set((committed, taken));
+        } else {
+            crate::pooled(|| command.commit());
+        }
+    }
+
+    /// Submit `command` in strict FIFO order once every gate in `gates` has
+    /// been raised by the host. When nothing is held ahead of it and every
+    /// gate is already raised, commits immediately without queuing.
+    pub(crate) fn submit(
+        &self,
+        command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        gates: Vec<HostGate>,
+        handed: Option<HandedSlot>,
+    ) -> CommittedCommand {
+        let committed = Arc::new(AtomicBool::new(false));
+        let mut held = self.held.lock().expect("Metal hold queue lock poisoned");
+        if held.is_empty() && Self::gates_satisfied(&gates) {
+            Self::commit_now(&command, handed.as_deref());
+            committed.store(true, Ordering::Release);
+        } else {
+            held.push_back(HeldCommand {
+                command: command.clone(),
+                gates,
+                handed,
+                committed: Arc::clone(&committed),
+            });
+        }
+        drop(held);
+        CommittedCommand { command, committed }
+    }
+
+    /// Commit every held command buffer from the front of the queue whose host
+    /// gates are now raised, in strict FIFO order.
+    pub(crate) fn release(&self) {
+        let mut held = self.held.lock().expect("Metal hold queue lock poisoned");
+        let mut released = false;
+        while let Some(front) = held.front() {
+            if !Self::gates_satisfied(&front.gates) {
+                break;
+            }
+            let ready = held.pop_front().expect("checked non-empty front");
+            Self::commit_now(&ready.command, ready.handed.as_deref());
+            ready.committed.store(true, Ordering::Release);
+            released = true;
+        }
+        drop(held);
+        if released {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Block until `command` has been committed to `MTLCommandQueue` (Metal
+    /// requires a command buffer to be committed before `waitUntilCompleted`).
+    pub(crate) fn wait_committed(&self, command: &CommittedCommand) {
+        if command.is_committed() {
+            return;
+        }
+        let mut held = self.held.lock().expect("Metal hold queue lock poisoned");
+        while !command.is_committed() {
+            held = self
+                .changed
+                .wait(held)
+                .expect("Metal hold queue lock poisoned");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_len(&self) -> usize {
+        self.held.lock().expect("Metal hold queue lock poisoned").len()
+    }
+}
+
 /// The host's way to a private buffer's bytes: a blit on the device's
 /// queue between it and a charged shared buffer of the bytes, completed before
 /// the access returns, so it follows every command buffer committed before it
@@ -801,6 +965,7 @@ unsafe impl Sync for CommandQueue {}
 struct Staging {
     handle: DeviceHandle,
     queue: Arc<RwLock<CommandQueue>>,
+    hold: Arc<HoldQueue>,
     entry: Arc<dyn Entry>,
 }
 
@@ -824,9 +989,10 @@ impl Staging {
                 .ok_or_else(|| ExecutionError::SubmissionFailed("Metal could not create a staging blit encoder".into()))?;
             copy(&blit);
             blit.endEncoding();
-            command.commit();
-            command.waitUntilCompleted();
-            match command.error() {
+            let submitted = self.hold.submit(command, Vec::new(), None);
+            self.hold.wait_committed(&submitted);
+            submitted.raw().waitUntilCompleted();
+            match submitted.raw().error() {
                 Some(error) => Err(self.handle.command_buffer_error(&error, ExecutionError::SynchronizationFailed)),
                 None => Ok(()),
             }
@@ -1083,6 +1249,9 @@ pub(crate) fn no_stage_boundary_timestamps(handle: &DeviceHandle) -> String {
 pub struct MetalDevice {
     handle: DeviceHandle,
     queue: Arc<RwLock<CommandQueue>>,
+    /// Host-side FIFO commit queue holding command buffers behind unsignaled
+    /// host `MTLSharedEvent` gates until the host raises them.
+    hold: Arc<HoldQueue>,
     /// What keeps every buffer this device allocates resident
     /// ([`Residency`]).
     residency: Arc<Residency>,
@@ -1155,14 +1324,17 @@ impl MetalDevice {
                 TargetError::DeviceUnavailable(format!("could not create the Metal order buffer: {error}"))
             })?;
         let queue = Arc::new(RwLock::new(CommandQueue { raw: raw_queue, capacity: None }));
+        let hold = Arc::new(HoldQueue::new());
         let staging = Arc::new(Staging {
             handle: handle.clone(),
             queue: queue.clone(),
+            hold: hold.clone(),
             entry: store.own(),
         });
         Ok(Self {
             handle,
             queue,
+            hold,
             residency,
             order: Arc::new(order),
             timestamps,
@@ -1264,6 +1436,27 @@ impl MetalDevice {
                 .raw
                 .commandBuffer()
         })
+    }
+
+    pub(crate) fn hold(&self) -> &Arc<HoldQueue> {
+        &self.hold
+    }
+
+    /// Submit `command` to the device's FIFO commit queue, holding it on the
+    /// host until every host gate in `gates` (and any earlier held command
+    /// buffer) is raised.
+    pub(crate) fn submit_command(
+        &self,
+        command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        gates: Vec<HostGate>,
+        handed: Option<HandedSlot>,
+    ) -> CommittedCommand {
+        self.hold.submit(command, gates, handed)
+    }
+
+    /// Block until `command` has been committed to `MTLCommandQueue`.
+    pub(crate) fn wait_command_committed(&self, command: &CommittedCommand) {
+        self.hold.wait_committed(command);
     }
 
     /// A new compute encoder of `command`, of `kind`, with every buffer the

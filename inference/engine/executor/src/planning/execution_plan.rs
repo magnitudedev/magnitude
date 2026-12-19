@@ -619,9 +619,10 @@ impl ExecutionPlanDraft {
         bound: Option<WeightBound>,
         budget: &super::MemoryBudget,
     ) -> Result<Unplaced<C>, PlanError> {
+        let draft = self.with_streamed_embedding(definition)?.unwrap_or(self);
         let capacity = budget.capacity();
-        match self.bank_ceiling(definition, HeldBound::of(bound, capacity), None)? {
-            Ok(ceiling) => Ok(Unplaced { draft: self, ceiling, bound, held: HeldCharges::default(), short: None }),
+        match draft.bank_ceiling(definition, HeldBound::of(bound, capacity), None)? {
+            Ok(ceiling) => Ok(Unplaced { draft, ceiling, bound, held: HeldCharges::default(), short: None }),
             Err(no) => Err(refusal(no)),
         }
     }
@@ -728,10 +729,24 @@ impl ExecutionPlanDraft {
                         Err(_) => {}
                     }
                 }
+                if matches!(outcome, Err(NoBank::Short { .. })) {
+                    if let Some(streamed) = self.with_streamed_embedding(definition)? {
+                        let retry = streamed.place(definition, bound, prices, held, budget, confirm)?;
+                        if matches!(retry.outcome, Placing::Whole { .. }) {
+                            return Ok(retry);
+                        }
+                    }
+                }
                 return match outcome {
                     Ok((draft, charge, found)) => placed(figures, Placing::Whole { draft, charge, found }),
                     Err(no) => placed(figures, Placing::None(no)),
                 };
+            }
+            Err(no @ NoBank::Bound { .. }) => {
+                if let Some(streamed) = self.with_streamed_embedding(definition)? {
+                    return streamed.place(definition, bound, prices, held, budget, confirm);
+                }
+                return placed(figures, Placing::None(no));
             }
             Err(no) => return placed(figures, Placing::None(no)),
         };
@@ -839,6 +854,12 @@ impl ExecutionPlanDraft {
                 }
             }
         }
+        if let Some(streamed) = self.with_streamed_embedding(definition)? {
+            let retry = streamed.place(definition, bound, prices, held, budget, confirm)?;
+            if matches!(retry.outcome, Placing::Whole { .. }) {
+                return Ok(retry);
+            }
+        }
         placed(figures, Placing::Short { ceiling, short: last_short })
     }
 
@@ -932,6 +953,18 @@ impl ExecutionPlanDraft {
         budget: &super::MemoryBudget,
         confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
     ) -> Result<Result<(Self, C, T), NoBank>, E> {
+        // Once experts stream from storage, reclaim any untied target
+        // embedding opportunistically held whole on Metal (`Layout::Rows32`):
+        // keeping a ~500 MB embedding table whole steals resident expert slots
+        // (~7 slots on Qwen4-35B-A3B), costing far more in expert SSD misses
+        // than streaming the embedding costs under Metal's host-held `HoldQueue`.
+        if let Some(streamed) = self.with_streamed_embedding(definition)? {
+            let streamed_ceiling = match streamed.bank_ceiling(definition, bound, Some(prices))? {
+                Ok(c) => c,
+                Err(no) => return Ok(Err(no)),
+            };
+            return streamed.streamed_in(streamed_ceiling, bound, definition, prices, held, budget, confirm);
+        }
         // `AdaptiveWidened` extends linear verify capacity (e.g. `M = 16` for
         // zero-cost PLD leaf-grafting) for resident/whole-bank loads where
         // wider verify rows carry zero streaming tax. Once experts stream from
@@ -1561,6 +1594,17 @@ impl ExecutionPlanDraft {
             policy: self.policy.clone(),
             forbid_drafter_parking: self.forbid_drafter_parking,
         }
+    }
+
+    /// Re-stream the target's untied embedding table when this draft carries a
+    /// streamed fallback (opportunistically whole on Metal `Layout::Rows32`),
+    /// rebuilding its target program plan to match.
+    fn with_streamed_embedding(&self, definition: &ModelDefinition) -> Result<Option<Self>, PlanError> {
+        let Some(load) = (*self.load).clone().with_streamed_embedding() else {
+            return Ok(None);
+        };
+        let programs = load.program_plan(definition, self.policy.codec)?;
+        Ok(Some(self.with_load_and_programs(load, programs)))
     }
 
     /// Clone this draft's metadata and programs with a replacement `load`,
@@ -3544,6 +3588,7 @@ struct BankChargeKey {
     pass_chunk_div: u64,
     pass_experts_shared: bool,
     has_draft_shortlist: bool,
+    streamed_embedding: bool,
     resident: bool,
     may_hold_homes: bool,
     places: u64,
@@ -3563,6 +3608,7 @@ struct WholeChargeKey {
     limits: ResourceLimits,
     method: PlannedMethod,
     device_available: u64,
+    streamed_embedding: bool,
 }
 
 /// The charge of each way [`ExecutionPlanDraft::with_held_experts`] holds
@@ -3621,6 +3667,7 @@ impl<C: HeldCharge> HeldCharges<C> {
                 limits: draft.policy.limits,
                 method: draft.policy.method,
                 device_available: budget.available(),
+                streamed_embedding: draft.load.has_streamed_embedding(),
             };
             return match &self.whole {
                 Some((of, whole)) if *of == structure => Ok(whole.clone()),
@@ -3633,6 +3680,7 @@ impl<C: HeldCharge> HeldCharges<C> {
             pass_chunk_div: bank.pass_chunk_div,
             pass_experts_shared: bank.pass_experts_shared,
             has_draft_shortlist: draft.load.has_draft_shortlist(),
+            streamed_embedding: draft.load.has_streamed_embedding(),
             resident: bank.resident,
             may_hold_homes: bank.may_hold_homes(),
             places: bank.places,

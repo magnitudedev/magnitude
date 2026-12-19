@@ -24,7 +24,7 @@
 //!
 //! | Backend | Timeline | Wait | Signal |
 //! |---|---|---|---|
-//! | Metal | two `MTLSharedEvent`s: the device's, which only command buffers signal, and the host's gate, which only the host signals | the command buffer after the node begins with `encodeWaitForEvent` on the gate | `encodeSignalEvent` on the device's |
+//! | Metal | two `MTLSharedEvent`s: the device's, which only command buffers signal, and the host's gate, which only the host signals | a gate already raised at encode time stays in the current command buffer; otherwise the work after the node is cut into a new command buffer held on the host until the host raises the gate (never committed to AGX parked on an unsignaled host `MTLSharedEvent`) and committed immediately once raised | `encodeSignalEvent` on the device's |
 //! | CUDA | two 32-bit words in mapped pinned host memory: the device's, which only the device's stream writes, and the host's gate, which only the host writes | `cuStreamWaitValue32` on the gate (cyclic `>=`) | `cuStreamWriteValue32` on the device's |
 //! | Vulkan | two timeline semaphores: the device's, which only the device raises, and the host's gate, which only the host raises | the queue submission after the node waits on the gate; the first one whose gate is not raised goes to the driver, which starts it as the host raises the gate, and every later one is held on the host until then (the driver holds one wait on the host, with nothing behind it) | the queue submission before the node signals the device's |
 //! | CPU | a value under a mutex | the run blocks before the node's launches | set when the launches before it return |

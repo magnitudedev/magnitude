@@ -2228,6 +2228,12 @@ pub struct ModelLoadPlan {
     /// them stand and their demand is derived, and not placed. A weight has
     /// one stored form.
     pub(super) unplaced_output: Vec<WeightPlan>,
+    /// The streamed (`DeviceTable`) fallback for an untied target embedding
+    /// opportunistically held whole on Metal (`Layout::Rows32`) for non-chained
+    /// loads: swapped back into `target` via [`Self::with_streamed_embedding`]
+    /// when a load streams experts from a partial bank (so embedding bytes
+    /// never steal resident expert slots) or needs the headroom to fit whole.
+    pub(super) streamed_embedding: Option<WeightPlan>,
     /// The expert bank of a load that streams its routed experts
     /// (`with_expert_bank`): the target's expert stacks are `Banked`.
     pub(super) bank: Option<super::ExpertBankPlan>,
@@ -2291,6 +2297,7 @@ impl ModelLoadPlan {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding: None,
             bank: Some(bank),
             record_ports: None,
             recorded_routes: false,
@@ -3025,6 +3032,7 @@ impl ModelLoadPlan {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding: None,
             bank: None,
             record_ports: None,
             recorded_routes: false,
@@ -3270,8 +3278,20 @@ impl ModelLoadPlan {
         // device-selected token on the next pass inside one device graph.
         // Holding the embedding table whole avoids a host timeline round trip
         // (`landed_read`) between every pair of consecutive draft steps.
-        let read_whole_embeddings =
+        // Metal (`Layout::Rows32`) executes on Apple Silicon UMA where any
+        // pipelined `EntryTokens::Selected` decode step (plain, DFlash, or
+        // MTP) would otherwise emit a zero-overlap `landed_read`
+        // (`selection_notice` -> signal -> wait) command-buffer cut and host
+        // timeline round trip inside `Entry`. For non-chained Metal loads we
+        // also keep the streamed `DeviceTable` plan as a fallback so partial
+        // streamed-MoE banks (or tight resident fits) can reclaim the whole
+        // embedding's bytes for expert slots instead of stealing them.
+        // Discrete layouts (`Mma16`, `Rows16`) keep large untied embeddings
+        // streamed on non-chained loads so tight-VRAM discrete GPUs still fit.
+        let require_whole_embeddings =
             selection.head && method.draft_form() == Some(crate::DraftForm::Chained);
+        let read_whole_embeddings = layout == Layout::Rows32 || require_whole_embeddings;
+        let mut streamed_embedding = None;
         let exit_output = operators::exit_output_descriptor(decoder)
             .map_err(|error| error.to_string())?;
         target_weights.push((target_role(WeightKind::Output), exit_output.as_ref()));
@@ -3283,6 +3303,8 @@ impl ModelLoadPlan {
             target_form,
             reads,
             read_whole_embeddings,
+            (layout == Layout::Rows32 && !require_whole_embeddings)
+                .then_some(&mut streamed_embedding),
         )?;
 
         // The executed definition carries at most one drafter.
@@ -3320,6 +3342,7 @@ impl ModelLoadPlan {
                 target_form,
                 reads,
                 read_whole_embeddings,
+                None,
             )
         };
         let head = match (selection.head, &definition.head, &definition.draft, draft) {
@@ -3497,6 +3520,7 @@ impl ModelLoadPlan {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding,
             bank: None,
             record_ports: None,
             recorded_routes: false,
@@ -3641,6 +3665,43 @@ impl ModelLoadPlan {
             }
         }
         self
+    }
+
+    /// Whether the target's embedding table is currently planned streamed
+    /// (`Holding::Streamed`).
+    pub(crate) fn has_streamed_embedding(&self) -> bool {
+        self.target.iter().any(|w| {
+            w.role
+                == WeightRole {
+                    scope: WeightScope::Target,
+                    kind: WeightKind::Embedding,
+                }
+                && w.streamed().is_some()
+        })
+    }
+
+    /// Whether this load holds a streamed (`DeviceTable`) fallback for a whole
+    /// target embedding table that can be reclaimed when streaming experts or
+    /// fitting under a tight memory budget.
+    pub(crate) fn has_streamed_embedding_fallback(&self) -> bool {
+        self.streamed_embedding.is_some()
+    }
+
+    /// Replace the target's opportunistically whole embedding weight with its
+    /// streamed (`DeviceTable`) fallback, reclaiming the whole table's bytes
+    /// (e.g. for resident expert slots in a partial streamed MoE bank). Returns
+    /// `None` when no fallback exists (already streamed, tied to output, small,
+    /// or required whole for chained MTP).
+    pub(crate) fn with_streamed_embedding(mut self) -> Option<Self> {
+        let streamed = self.streamed_embedding.take()?;
+        let slot = self
+            .target
+            .iter_mut()
+            .find(|w| w.role == streamed.role)
+            .expect("a streamed embedding fallback matches its planned target embedding");
+        *slot = streamed;
+        self.rebuild_role_index();
+        Some(self)
     }
 
     /// Resolve how target-prefill launches of `rows` rows submit under `limits`
@@ -4498,8 +4559,10 @@ fn gathered_table(kind: WeightKind) -> bool {
 /// Plan the weights of one component's roles. A gathered table whose stored
 /// tensor no other of these roles reads is planned streamed
 /// (`push_gathered_table`), unless `read_whole_embeddings` keeps embedding
-/// tables whole for zero-round-trip chained drafting or a tied output
-/// projection reads the whole table.
+/// tables whole (for zero-round-trip chained drafting or Metal `Layout::Rows32`
+/// where a zero-overlap `landed_read` would cut a micro command buffer inside
+/// `Entry`) or a tied output projection reads the whole table.
+#[allow(clippy::too_many_arguments)]
 fn push_weights(
     out: &mut Vec<WeightPlan>,
     inventory: &TensorIndex<'_>,
@@ -4508,16 +4571,36 @@ fn push_weights(
     form: ResidentForm,
     reads: TableReads,
     read_whole_embeddings: bool,
+    mut streamed_embedding_fallback: Option<&mut Option<WeightPlan>>,
 ) -> Result<(), String> {
     out.reserve(weights.len());
     for (role, descriptor) in &weights {
         if gathered_table(role.kind) {
-            let read_whole = (role.kind == WeightKind::Embedding && read_whole_embeddings)
-                || weights
-                    .iter()
-                    .any(|(other, stored)| other != role && stored.name == descriptor.name);
+            let shared_with_other = weights
+                .iter()
+                .any(|(other, stored)| other != role && stored.name == descriptor.name);
+            let read_whole =
+                (role.kind == WeightKind::Embedding && read_whole_embeddings) || shared_with_other;
+            let fallback = if !shared_with_other
+                && *role
+                    == (WeightRole {
+                        scope: WeightScope::Target,
+                        kind: WeightKind::Embedding,
+                    }) {
+                streamed_embedding_fallback.as_deref_mut()
+            } else {
+                None
+            };
             push_gathered_table(
-                out, inventory, component, *role, descriptor, form, read_whole, reads,
+                out,
+                inventory,
+                component,
+                *role,
+                descriptor,
+                form,
+                read_whole,
+                reads,
+                fallback,
             )?;
         } else {
             push_weight(
@@ -4552,6 +4635,7 @@ fn push_gathered_table(
     form: ResidentForm,
     read_whole: bool,
     reads: TableReads,
+    streamed_fallback: Option<&mut Option<WeightPlan>>,
 ) -> Result<(), String> {
     if role.kind == WeightKind::NGramTable {
         return push_stored_table(out, inventory, component, role, descriptor, form);
@@ -4576,14 +4660,13 @@ fn push_gathered_table(
     let tile = streamed.resident.tile_rows();
     let slots = STREAMED_TABLE_ROWS - STREAMED_TABLE_ROWS % tile;
     let table_rows = streamed.shape[0];
-    if read_whole
-        || slots == 0
-        || slots >= table_rows
-        || table_rows % tile != 0
-        || streamed.host_prepared()
-        || streamed.placed_on_host()
-        || streamed.scale.is_some()
-    {
+    let streamable = slots > 0
+        && slots < table_rows
+        && table_rows % tile == 0
+        && !streamed.host_prepared()
+        && !streamed.placed_on_host()
+        && streamed.scale.is_none();
+    if !streamable || (read_whole && streamed_fallback.is_none()) {
         out.push(plan(form)?);
         return Ok(());
     }
@@ -4605,6 +4688,13 @@ fn push_gathered_table(
         directory: DirectoryForm::of(table_rows, slots),
         fill: TableFill::Imported(reads.flights),
     });
+    if read_whole {
+        if let Some(slot) = streamed_fallback {
+            *slot = Some(streamed);
+        }
+        out.push(plan(form)?);
+        return Ok(());
+    }
     out.push(streamed);
     Ok(())
 }
@@ -5989,7 +6079,7 @@ mod stored_table_tests {
             ResidentForm { activation: DType::F16, layout: Layout::Rows16 }, false, TableReads {
                 flights: TableFlights { flights: limits.flights(), lanes: 1, fronts: false },
                 selected_rows: selected_read_rows(&definition, super::super::PlannedMethod::Plain, limits).unwrap(),
-            }).unwrap();
+            }, None).unwrap();
         load.rebuild_role_index();
         let load = load.with_record_ports(BackendName::Vulkan);
         let table = &load.target[0];
@@ -7138,9 +7228,12 @@ mod draft_path_floor_tests {
     use super::*;
     use magnitude_family_contracts::SublayerIndex;
 
-    /// Chained MTP drafting holds untied large-vocabulary embeddings whole so
-    /// chained draft passes never incur mid-graph `landed_read` host round
-    /// trips, while plain decode keeps large embeddings streamed.
+    /// Chained MTP drafting holds untied large-vocabulary embeddings whole on
+    /// every layout so chained draft passes never incur mid-graph `landed_read`
+    /// host round trips; Metal (`Layout::Rows32`) also holds untied embeddings
+    /// whole on plain decode to avoid zero-overlap `landed_read` micro
+    /// command-buffer cuts inside `Entry`, while discrete layouts (`Mma16`,
+    /// `Rows16`) keep large untied embeddings streamed on plain decode.
     #[test]
     fn chained_mtp_holds_embedding_whole_while_plain_streams_it() {
         let mut definition = crate::planning::fixtures::with_mtp_head(
@@ -7206,7 +7299,10 @@ mod draft_path_floor_tests {
             assert_eq!(draft_output.resident.representation(), "q2g64");
             assert_eq!(draft_output.resident.layout(), layout);
 
-            // Plain decode keeps large untied embeddings streamed.
+            // Plain decode holds untied embeddings whole on Metal (`Rows32`)
+            // to eliminate zero-overlap `landed_read` micro command-buffer cuts
+            // inside `Entry`, while keeping large untied embeddings streamed on
+            // discrete layouts (`Mma16`, `Rows16`) so tight-VRAM GPUs still fit.
             let plain_load = ModelLoadPlan::derive(
                 &manifest,
                 &definition,
@@ -7229,10 +7325,56 @@ mod draft_path_floor_tests {
                         }
                 })
                 .expect("plain target embedding planned");
-            assert!(
-                plain_embedding.streamed().is_some(),
-                "plain decode keeps large untied embedding streamed on {layout:?}"
-            );
+            if layout == Layout::Rows32 {
+                assert_eq!(
+                    plain_embedding.holding,
+                    Holding::Whole,
+                    "Metal plain decode must hold embedding whole on {layout:?}"
+                );
+                assert!(
+                    plain_embedding.streamed().is_none(),
+                    "Metal plain decode embedding must not be streamed on {layout:?}"
+                );
+                assert!(
+                    !plain_embedding.lands_selected_rows(),
+                    "Metal plain decode embedding must not require landed_read on {layout:?}"
+                );
+                let plain_resident_bytes = plain_embedding.resident_bytes;
+                assert!(
+                    !mtp_load.has_streamed_embedding_fallback(),
+                    "chained MTP must never offer a streamed embedding fallback"
+                );
+                assert!(
+                    plain_load.has_streamed_embedding_fallback(),
+                    "Metal plain decode must retain a streamed embedding fallback for partial streamed banks"
+                );
+                let streamed_load = plain_load
+                    .with_streamed_embedding()
+                    .expect("Metal plain decode swaps back to streamed embedding");
+                assert!(streamed_load.has_streamed_embedding());
+                assert!(!streamed_load.has_streamed_embedding_fallback());
+                let streamed_emb = streamed_load
+                    .weights()
+                    .find(|w| {
+                        w.role
+                            == WeightRole {
+                                scope: WeightScope::Target,
+                                kind: WeightKind::Embedding,
+                            }
+                    })
+                    .expect("streamed target embedding");
+                assert!(streamed_emb.resident_bytes < plain_resident_bytes);
+                assert!(streamed_emb.lands_selected_rows());
+            } else {
+                assert!(
+                    plain_embedding.streamed().is_some(),
+                    "discrete plain decode keeps large untied embedding streamed on {layout:?}"
+                );
+                assert!(
+                    plain_embedding.lands_selected_rows(),
+                    "discrete plain decode streamed embedding lands selected rows on {layout:?}"
+                );
+            }
         }
     }
 
@@ -7530,6 +7672,7 @@ mod draft_path_floor_tests {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding: None,
             bank: None,
             record_ports: None,
             recorded_routes: false,
