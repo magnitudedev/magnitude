@@ -201,6 +201,14 @@ impl EngineWorker {
             .text()
     }
 
+    fn format_loss(&self, error: &dyn std::fmt::Display, exit: Option<ExitStatus>) -> String {
+        let exit = exit.map_or_else(String::new, |status| format!("; worker {status}"));
+        match self.diagnostics() {
+            diagnostics if diagnostics.is_empty() => format!("{error}{exit}"),
+            diagnostics => format!("{error}{exit}; worker diagnostics: {diagnostics}"),
+        }
+    }
+
     /// Prove retired a worker that reported its outcome and is exiting on its own
     /// ([`reported_exit`]), stopping it only if it has not exited in time.
     fn retire_reported(&self) -> std::io::Result<ExitStatus> {
@@ -435,11 +443,17 @@ impl ResidencyWorker for EngineWorker {
     }
 
     fn loss(&self, error: &dyn std::fmt::Display) -> String {
-        let exit = self.ended_status().map_or_else(String::new, |status| format!("; worker {status}"));
-        match self.diagnostics() {
-            diagnostics if diagnostics.is_empty() => format!("{error}{exit}"),
-            diagnostics => format!("{error}{exit}; worker diagnostics: {diagnostics}"),
-        }
+        self.format_loss(error, self.ended_status())
+    }
+
+    fn loss_now(&self, error: &dyn std::fmt::Display) -> String {
+        self.format_loss(error, self.try_wait().ok().flatten())
+    }
+
+    fn connection_closed(&self) -> bool {
+        self.client
+            .get()
+            .is_some_and(|client| !client.unloaded() && client.check().is_err())
     }
 
     fn terminate(&self, code: &str, reason: &str) -> std::io::Result<()> {

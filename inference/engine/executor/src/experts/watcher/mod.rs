@@ -306,6 +306,7 @@ impl Shared {
         mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
         overflow: Arc<crate::experts::overflow::HostOverflow>,
     ) -> Arc<Self> {
+        transport.attach_events(Arc::clone(steps.events()));
         Arc::new(Self {
             steps,
             time,

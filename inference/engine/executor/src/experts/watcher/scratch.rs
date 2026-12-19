@@ -2395,7 +2395,7 @@ impl Scratch {
             self.mark(shared, layer, Mark::Landed);
         }
         let landed = self.settle_landings(core);
-        let ended = freed || settled.ended + landed > 0;
+        let mut ended = freed || settled.ended + landed > 0;
         self.land_conveyed(core, shared, settled.landed);
         // Each failed expert stays its tier's, failing the step that reads
         // it: at once, if its round is being served, else at its round 0.
@@ -2404,7 +2404,7 @@ impl Scratch {
                 tier.fail_read(expert, reason, shared);
             }
         }
-        self.lease(core, shared);
+        ended |= self.lease(core, shared);
         let knee = core.table.source().knee();
         for index in 0..self.tiers.len() {
             let layer = self.tiers[index].layer;
@@ -3247,10 +3247,16 @@ impl Scratch {
     /// it) is granted on a later pass, as what held it ends. Each expert the
     /// lease unmaps is unmapped for every step of the group on, which the
     /// device runs after every step that read its record, before any read
-    /// lands in it.
-    fn lease(&mut self, core: &mut Core, shared: &Shared) {
+    /// lands in it. Returns `true` whenever any lease state changed (host
+    /// records claimed/unmapped, lent staging drained, or bank records
+    /// leased/released/queued-unpromoted) so callers propagate progress and
+    /// wake `Residency::keep` / `LinkMover` for any newly queued write-backs.
+    fn lease(&mut self, core: &mut Core, shared: &Shared) -> bool {
         let serving = self.conveyor.serving.expect("the conveyor leases for the group it serves");
         let lender = self.conveyor.lending().group;
+        let was_leased = self.leased(core);
+        let host_claimed_before = core.directory.host(lender).claimed();
+        let backs_before = core.directory.backs_queued().len();
         // Evicting a colder kept record past the lent zone is safe only before
         // any tier of this group has taken a hit or a cut-in step has begun.
         let may_evict = self.tiers.is_empty();
@@ -3315,28 +3321,38 @@ impl Scratch {
             may_evict,
             copy,
         );
+        let unmapped_any = !unmapped.is_empty();
         for (owner_stack, expert) in unmapped {
             for &visit in core.visits_of(owner_stack) {
                 self.demote(visit, expert);
             }
         }
         // Detach hint ownership and free any landed speculative `Record::Staging`
-        // slots inside `0..lent` BEFORE snapshotting `with_slot_reuse` (no
-        // nested `transport.registry` lock). Speculative hints staged for a
+        // slots inside `0..lent` BEFORE snapshotting `with_slot_reuse_status_waiting`
+        // (no nested `transport.registry` lock). Speculative hints staged for a
         // future decode step that never ran (e.g. end of prior request) keep
         // `hint_owner_active == true` in `ExpertTransport`, which otherwise
         // makes `can_reuse` return `false` forever and deadlocks prefill.
-        core.directory.drain_lent_staging_with(|group, slot| {
+        let drained_staging = core.directory.drain_lent_staging_with(|group, slot| {
             shared.transport.try_release_hint_slot(DestSlot { group, slot })
         });
         // Snapshot bank slot reuse in O(lent) under a narrow `transport.registry`
-        // guard, then release the guard before exit/unmap/bank-lease work.
+        // guard (arming an unpin wakeup if any `0..lent` slot is currently
+        // `SlotReuse::Pinned`), then release the guard before exit/unmap/bank-lease
+        // work.
+        let mut bank_progressed = false;
         if let Some((group, records)) = core.directory.bank_lent_range() {
-            let reusable: Vec<bool> = shared.transport.with_slot_reuse(|can_reuse| {
-                (0..records).map(|slot| can_reuse(DestSlot { group, slot })).collect()
+            let reusable: Vec<bool> = shared.transport.with_slot_reuse_status_waiting(|status| {
+                (0..records)
+                    .map(|slot| status(DestSlot { group, slot }) == crate::experts::transport::SlotReuse::Reusable)
+                    .collect()
             });
-            core.directory.lease_bank_records(lender, serving.group, &reusable);
+            bank_progressed = core.directory.lease_bank_records(lender, serving.group, &reusable);
         }
+        let host_progressed = unmapped_any || core.directory.host(lender).claimed() != host_claimed_before;
+        let backs_grew = core.directory.backs_queued().len() != backs_before;
+        let now_leased = self.leased(core);
+        (now_leased && !was_leased) || host_progressed || drained_staging || bank_progressed || backs_grew
     }
 
     /// Whether the group served holds every record the scratch lies in (on
@@ -3358,7 +3374,8 @@ impl Scratch {
     /// scratch slot, slot `e % lw` of the scratch the lender lends the group,
     /// once the group holds every record it lies in: whether every one has
     /// its slot.
-    fn claim_scratch(&mut self, index: usize, set_idx: usize, window: u64, sequence: Step, opened: &mut Opened, core: &mut Core, shared: &Shared) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn claim_scratch(&mut self, index: usize, set_idx: usize, window: u64, sequence: Step, opened: &mut Opened, core: &mut Core, shared: &Shared, progressed: &mut bool) -> bool {
         let layer = self.tiers[index].layer;
         let lw = self.tiers[index].layer_window;
         let win_start = window as usize * lw;
@@ -3466,14 +3483,15 @@ impl Scratch {
                     target.sort_unstable();
                     target.dedup();
                 }
-                self.lease(core, shared);
+                *progressed |= self.lease(core, shared);
                 continue;
             }
             if !self.leased(core) {
-                self.lease(core, shared);
+                *progressed |= self.lease(core, shared);
                 if !self.leased(core) {
                     return false;
                 }
+                *progressed = true;
                 continue;
             }
             if !adopted {
@@ -3606,14 +3624,15 @@ impl Scratch {
                             }
                         }
                     }
+                    let mut claim_progressed = false;
                     match self.await_landings(layer, &opened.cold, core, prefetch, ledger, shared)
-                        && self.claim_scratch(index, set_index, window, at.point.sequence, &mut opened, core, shared)
+                        && self.claim_scratch(index, set_index, window, at.point.sequence, &mut opened, core, shared, &mut claim_progressed)
                     {
                         true => RequestStage::Rounds(self.fix_rounds(at, set_index, window, opened, core, shared)),
                         false => {
                             return (
                                 Some(Serve { at, place, set_index, window, set, next_set_start, arrived, stage: RequestStage::Awaiting(opened) }),
-                                moved,
+                                moved | claim_progressed,
                             )
                         }
                     }
@@ -3731,10 +3750,11 @@ impl Scratch {
         let _ = self.await_landings(layer, &opened.cold, core, prefetch, ledger, shared);
         progressed |= self.convey(core, shared);
         if !self.leased(core) {
-            self.lease(core, shared);
+            progressed |= self.lease(core, shared);
             if !self.leased(core) {
                 return AsyncServe::Waiting(progressed);
             }
+            progressed = true;
         }
 
         // Check for NVMe read failures on any cold expert.

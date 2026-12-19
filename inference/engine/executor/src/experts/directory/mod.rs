@@ -4033,6 +4033,54 @@ impl Directory {
         self.bank.drain_demand_landings(can_reuse)
     }
 
+    /// [`Self::drain_demand_landings`], classifying each deferred demand
+    /// landing with [`crate::experts::transport::SlotReuse`] so quarantined
+    /// slots transition to `Record::Quarantined` instead of blocking `moving()`.
+    pub fn drain_demand_landings_with_status(
+        &mut self,
+        slot_reuse: impl FnMut(usize, usize) -> crate::experts::transport::SlotReuse,
+    ) -> bool {
+        self.bank.drain_demand_landings_with_status(slot_reuse)
+    }
+
+    /// Exit decision for releasing `staged` from `(group, record)` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn exit_now_for_test(&mut self, group: usize, record: usize, staged: Staged) -> Exit {
+        self.exit_now(group, record, staged)
+    }
+
+    /// Hold `staged` directly in free bank `record` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn hold_at_home_for_test(&mut self, staged: Staged, record: usize) {
+        self.bank.hold_at_home(staged, record);
+    }
+
+    /// Release `record` of `group` with `exit` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn release_for_test(
+        &mut self,
+        group: usize,
+        record: BankRecord,
+        until: Step,
+        exit: Exit,
+    ) -> Staged {
+        let staged = self.bank.release(group, record, UnmapStep::at(until), exit);
+        self.left_bank(staged.0, staged.1, None);
+        staged
+    }
+
+    /// Claim exact bank `record` in `group` as a `Record::DemandLanding` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn claim_demand_landing_slot_for_test(
+        &mut self,
+        group: usize,
+        record: usize,
+        staged: Option<Staged>,
+    ) -> Option<usize> {
+        self.bank
+            .claim_demand_landing_preferred(group, staged, Some(record), false, |s| s == record)
+    }
+
     /// The map word of `layer`'s expert 0 in its group's map: the word the
     /// device reads it at (`policy[POLICY_HOME]`, `Residency::publish_policy`).
     pub fn home(&self, layer: usize) -> usize {
@@ -4260,21 +4308,26 @@ impl Directory {
     /// Grant scratch group `scratch_group` its lease of the bank's lent
     /// records using a pre-snapshotted `reusable[record]` mask (`O(1)` lookup
     /// per record, zero transport lock held during exit/unmap/eviction work).
+    /// Returns `true` whenever any lent bank slot changed state (cancelled a
+    /// queued promotion, queued a write-back release, vacated a held record,
+    /// reclaimed a landed staging slot, or acquired `Record::Lent`).
     pub fn lease_bank_records(
         &mut self,
         lender: usize,
         scratch_group: ScratchGroup,
         reusable: &[bool],
-    ) {
+    ) -> bool {
         let Some((lent_group, records)) = self.bank.lent() else {
-            return;
+            return false;
         };
         assert_eq!(reusable.len(), records, "reusable mask length must match bank lent range");
         let bank_before = self.bank.capacity(lender);
+        let mut progressed = false;
         for (group, record) in self.bank.lent_queued() {
             debug_assert_eq!(group, lent_group);
             if reusable[record.index()] {
                 self.unpromoted(group, record);
+                progressed = true;
             }
         }
         // Each decided after the exits before it took their tier records.
@@ -4288,15 +4341,18 @@ impl Directory {
             })
             .map(|(group, record, staged)| self.exit_now(group, record, staged))
             .collect();
-        for (layer, expert) in self.bank.lease_with(scratch_group, exits, |group, record| {
+        let (left, bank_progressed) = self.bank.lease_with(scratch_group, exits, |group, record| {
             debug_assert_eq!(group, lent_group);
             reusable[record]
-        }) {
+        });
+        progressed |= bank_progressed;
+        for (layer, expert) in left {
             self.left_bank(layer, expert, None);
         }
         if self.bank.capacity(lender) != bank_before {
             self.resize_pool(lender);
         }
+        progressed
     }
 
     /// Grant scratch group `scratch_group` its lease of `target_records` (or
