@@ -387,4 +387,87 @@ describe("Explore models", () => {
     expect(afterFilterChange.triggerMore).toBe(true)
     expect(afterFilterChange.state.steps).toBe(1)
   })
+
+  it("renders TooLarge browse models below fitting models under a quiet 'Needs more memory' divider and hides the divider when filtered", () => {
+    const rowOf = (key: string, name: string, overrides: Partial<QuantView>): ExploreRow => ({
+      _tag: "Offered",
+      prefetched: false,
+      model: { ...makePick(key, name, undefined, overrides).model, key, catalog: false },
+    })
+    const fitsRow = rowOf("unsloth/qwen4-4b", "Qwen4 4B", { fits: true, speed: 92, sizeBytes: 4.3e9 })
+    const tooLargeRow = rowOf("unsloth/qwen4-72b", "Qwen4 72B", { fits: false, speed: null, sizeBytes: 44e9 })
+
+    const defaultHtml = render("", {
+      _tag: "Idle",
+      popular: { _tag: "Ready", rows: [fitsRow], tooLargeRows: [tooLargeRow], checking: false, more: null },
+    })
+    expect(defaultHtml).toContain("Qwen4 4B")
+    expect(defaultHtml).toContain("Needs more memory")
+    expect(defaultHtml).toContain("Qwen4 72B")
+    expect(defaultHtml.indexOf("Qwen4 4B")).toBeLessThan(defaultHtml.indexOf("Needs more memory"))
+    expect(defaultHtml.indexOf("Needs more memory")).toBeLessThan(defaultHtml.indexOf("Qwen4 72B"))
+
+    // Active performance filter hides the 'Needs more memory' section cleanly.
+    const filteredHtml = render(
+      "",
+      {
+        _tag: "Idle",
+        popular: { _tag: "Ready", rows: [fitsRow], tooLargeRows: [tooLargeRow], checking: false, more: null },
+      },
+      [],
+      undefined,
+      new Set(),
+      { defaultFilter: { fitsOnly: true, minSpeed: null } },
+    )
+    expect(filteredHtml).toContain("Qwen4 4B")
+    expect(filteredHtml).not.toContain("Needs more memory")
+    expect(filteredHtml).not.toContain("Qwen4 72B")
+  })
+
+  it("keeps Popular sort/filter controls mounted (disabled when loading/empty, enabled with rows) and renders loading/checking inline in the header without pushing the skeleton down", () => {
+    const rowOf = (key: string, name: string): ExploreRow => ({
+      _tag: "Offered",
+      prefetched: false,
+      model: { ...makePick(key, name).model, key, catalog: false },
+    })
+
+    // Loading state: sort & filter stay rendered (disabled) so tabs never shift horizontally,
+    // and inline status sits inside the header row (no separate block above the skeleton).
+    const loadingHtml = render("", { _tag: "Idle", popular: { _tag: "Loading" } })
+    expect(loadingHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-sort"/)
+    expect(loadingHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-filter"/)
+    expect(loadingHtml).toContain("Popular on Hugging Face")
+    expect(loadingHtml).toContain("Loading…")
+    expect(loadingHtml).not.toContain("Loading Hugging Face models…")
+    expect(loadingHtml.indexOf("Loading…")).toBeLessThan(loadingHtml.indexOf('role="tablist"'))
+
+    // Initial checking state (0 rows yet, checking: true): controls disabled, inline "Checking…" in header.
+    const checkingHtml = render("", {
+      _tag: "Idle",
+      popular: { _tag: "Ready", rows: [], checking: true, more: { _tag: "Checking" } },
+    })
+    expect(checkingHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-sort"/)
+    expect(checkingHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-filter"/)
+    expect(checkingHtml).toContain("Checking…")
+    expect(checkingHtml).not.toContain("Checking Hugging Face models…")
+    expect(checkingHtml.indexOf("Checking…")).toBeLessThan(checkingHtml.indexOf('role="tablist"'))
+
+    // Empty settled state: controls stay mounted and disabled.
+    const emptyHtml = render("", {
+      _tag: "Idle",
+      popular: { _tag: "Ready", rows: [], checking: false, more: null },
+    })
+    expect(emptyHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-sort"/)
+    expect(emptyHtml).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-filter"/)
+
+    // Populated state: controls stay mounted and become enabled (no disabled attribute).
+    const readyHtml = render("", {
+      _tag: "Idle",
+      popular: { _tag: "Ready", rows: [rowOf("unsloth/qwen4-4b", "Qwen4 4B")], checking: false, more: null },
+    })
+    expect(readyHtml).toContain('data-testid="explore-sort"')
+    expect(readyHtml).toContain('data-testid="explore-filter"')
+    expect(readyHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-sort"/)
+    expect(readyHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-filter"/)
+  })
 })

@@ -314,6 +314,110 @@ describe("recommendations", () => {
     ])
     expect(models.map(({ base }) => base)).toEqual(["agentic"])
   })
+
+  it("marks picksComplete once the contiguous top-ECI settled prefix has 3 meetsTarget ladders while lower-ECI ladders are still measuring", () => {
+    const models = [
+      // Top ECI (90): doesn't fit, settled
+      rung({ id: "giant:gguf:q4", storageBytes: 100 * GB, fits: false, intelligence: 90 }),
+      // ECI 80, 70, 60: all settled and meet target (3 picks!)
+      rung({ id: "pick1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "pick2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 40, intelligence: 70 }),
+      rung({ id: "pick3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 50, intelligence: 60 }),
+      // Lower ECI (40, 30): still measuring / assessing
+      rung({ id: "tail1:gguf:q4", storageBytes: 4 * GB, assessing: true, intelligence: 40 }),
+      rung({ id: "tail2:gguf:q4", storageBytes: 2 * GB, intelligence: 30 }),
+    ]
+    const result = project(models)
+    expect(result.complete).toBe(false)
+    expect(result.picksComplete).toBe(true)
+    expect(result.measured).toBe(4)
+    expect(result.rungs).toBe(6)
+    expect(result.models.slice(0, 3).map(({ base }) => base)).toEqual(["pick1", "pick2", "pick3"])
+  })
+
+  it("withholds picksComplete if any higher-ECI ladder or equal-ECI tie-group peer is still unsettled", () => {
+    // Case 1: higher-ECI ladder (90) still measuring blocks picksComplete even with 3 lower-ECI picks settled.
+    const blockedByHigher = project([
+      rung({ id: "higher:gguf:q4", storageBytes: 10 * GB, intelligence: 90 }),
+      rung({ id: "p1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "p3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+    ])
+    expect(blockedByHigher.complete).toBe(false)
+    expect(blockedByHigher.picksComplete).toBe(false)
+
+    // Case 2: tie group at intelligence 60 has two ladders; one is settled (making 3 meetsTarget),
+    // but its tied peer is still assessing -> must wait until the entire tie group settles.
+    const blockedByTie = project([
+      rung({ id: "p1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "tieA:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+      rung({ id: "tieB:gguf:q4", storageBytes: 4 * GB, assessing: true, intelligence: 60 }),
+      rung({ id: "tail:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 20 }),
+    ])
+    expect(blockedByTie.complete).toBe(false)
+    expect(blockedByTie.picksComplete).toBe(false)
+
+    // Once tieB settles (even as slow / not meeting target), tie group 60 is settled -> picksComplete unlocks!
+    const tieSettled = project([
+      rung({ id: "p1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 6 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "tieA:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+      rung({ id: "tieB:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 5, intelligence: 60 }),
+      rung({ id: "tail:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 20 }),
+    ])
+    expect(tieSettled.complete).toBe(false)
+    expect(tieSettled.picksComplete).toBe(true)
+  })
+
+  it("computes picksComplete independently per developerCountry, keeps roomShortfall final, and falls back to complete on CPU-only machines (< 3 meetsTarget)", () => {
+    const mixed = [
+      rung({ id: "cn1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 80, country: "CN" }),
+      rung({ id: "cn2:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 75, country: "CN" }),
+      rung({ id: "cn3:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 70, country: "CN" }),
+      rung({ id: "us1:gguf:q4", storageBytes: 8 * GB, tokensPerSecond: 30, intelligence: 50, country: "US" }),
+      rung({ id: "us2:gguf:q4", storageBytes: 8 * GB, assessing: true, intelligence: 40, country: "US" }),
+    ]
+    // Global view has 3 settled CN picks -> picksComplete = true while us2 is still assessing.
+    expect(project(mixed)).toMatchObject({ complete: false, picksComplete: true })
+    // US-only view has only 1 settled US pick and us2 still assessing -> picksComplete = false.
+    expect(project(mixed, { country: "US" })).toMatchObject({ complete: false, picksComplete: false })
+
+    // roomShortfall leader is already inside the settled prefix when picksComplete triggers.
+    const withShortfall = project([
+      rung({ id: "big:gguf:q4", storageBytes: 100 * GB, tokensPerSecond: 30, intelligence: 90 }),
+      rung({ id: "p1:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 80 }),
+      rung({ id: "p2:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 70 }),
+      rung({ id: "p3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 30, intelligence: 60 }),
+      rung({ id: "tail:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 20 }),
+    ], { freeBytes: 16 * GB })
+    expect(withShortfall.complete).toBe(false)
+    expect(withShortfall.picksComplete).toBe(true)
+    expect(withShortfall.roomShortfall).toEqual(Option.some({
+      base: "big",
+      name: "big",
+      rung: hf("big:gguf:q4"),
+      missingBytes: 84 * GB,
+    }))
+
+    // CPU-only machine with < 3 meetsTarget models waits until complete.
+    const cpuPartial = project([
+      rung({ id: "m1:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 4, intelligence: 80 }),
+      rung({ id: "m2:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 5, intelligence: 70 }),
+      rung({ id: "m3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 6, intelligence: 60 }),
+      rung({ id: "m4:gguf:q4", storageBytes: 2 * GB, assessing: true, intelligence: 40 }),
+    ])
+    expect(cpuPartial.complete).toBe(false)
+    expect(cpuPartial.picksComplete).toBe(false)
+    const cpuDone = project([
+      rung({ id: "m1:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 4, intelligence: 80 }),
+      rung({ id: "m2:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 5, intelligence: 70 }),
+      rung({ id: "m3:gguf:q4", storageBytes: 4 * GB, tokensPerSecond: 6, intelligence: 60 }),
+      rung({ id: "m4:gguf:q4", storageBytes: 2 * GB, tokensPerSecond: 8, intelligence: 40 }),
+    ])
+    expect(cpuDone.complete).toBe(true)
+    expect(cpuDone.picksComplete).toBe(true)
+  })
 })
 
 describe("republishing recommendations", () => {

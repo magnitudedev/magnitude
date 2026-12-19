@@ -25,16 +25,23 @@ const retryLabel = (retryAt: number): string => {
   return `Could not benchmark hardware · retrying at ${formatted}`
 }
 
+/** Live catalog ranking progress once hardware measurement has finished (`measured` of `rungs`). */
+export interface RankingProgress {
+  readonly measured: number
+  readonly rungs: number
+}
+
 /**
  * Standardized benchmark state while recommendations are still settling. Returns `null` once recommendations are
- * complete.
+ * settled (`picksComplete` or full `complete`).
  */
 export const hardwareBenchmarkView = (
   measurement: MachineMeasurement | null,
-  complete: boolean,
+  settled: boolean,
   hasGpu = true,
+  ranking?: RankingProgress,
 ): HardwareBenchmarkView | null => {
-  if (complete) return null
+  if (settled) return null
   if (measurement === null) {
     return {
       title: HARDWARE_BENCHMARK_TITLE,
@@ -64,14 +71,20 @@ export const hardwareBenchmarkView = (
         failed: false,
       }
     }
-    case "Measured":
+    case "Measured": {
+      const hasCounts = ranking !== undefined && ranking.rungs > 0
+      const measured = hasCounts ? Math.min(ranking.rungs, Math.max(0, ranking.measured)) : 0
+      const fraction = hasCounts ? measured / ranking.rungs : 1
       return {
         title: HARDWARE_BENCHMARK_TITLE,
-        subtitle: "Ranking models for your machine",
-        percent: 100,
-        fraction: 1,
+        subtitle: hasCounts
+          ? `Ranking models for your machine · ${measured} / ${ranking.rungs}`
+          : "Ranking models for your machine",
+        percent: Math.round(fraction * 100),
+        fraction,
         failed: false,
       }
+    }
     case "Failed":
       return {
         title: HARDWARE_BENCHMARK_TITLE,

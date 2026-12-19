@@ -74,6 +74,7 @@ pub trait RecommendedVersions: Send + Sync {
         &self,
         repository: String,
         commit: String,
+        background: bool,
     ) -> BoxFuture<'_, SearchRecommendation>;
 }
 

@@ -129,6 +129,7 @@ export interface CustomModelCommandsApi {
     readonly commit: string
     readonly architecture: Option.Option<string>
     readonly restricted: boolean
+    readonly background?: boolean
   }) => Effect.Effect<HuggingFaceRepositoryCheck, ModelCandidateError>
   readonly inspectCandidate: (reference: string) => Stream.Stream<CandidateInspectionUpdate, ModelCandidateError>
   readonly inspectCandidateResult: (reference: string) => Effect.Effect<CandidateInspection, ModelCandidateError>
@@ -892,7 +893,13 @@ export const makeCustomModelCommandsLive = (
       })),
     ),
 
-    checkHuggingFace: ({ repository, commit, architecture, restricted }) => icn.check({ repository, commit, architecture, restricted }).pipe(
+    checkHuggingFace: ({ repository, commit, architecture, restricted, background }) => icn.check({
+      repository,
+      commit,
+      architecture,
+      restricted,
+      background: Option.fromNullable(background),
+    }).pipe(
       Effect.catchAll(candidateFailed(repository)),
       Effect.zip(assessmentsSnapshot),
       Effect.flatMap(([check, snapshot]) => check._tag === "NotAModel"

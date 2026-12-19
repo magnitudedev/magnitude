@@ -294,9 +294,11 @@ impl HuggingFaceDiscovery {
         &self,
         request: &HuggingFaceRepositoryCheckRequest,
     ) -> crate::search_shape::SearchRecommendation {
-        let inspect = self
-            .recommendations
-            .recommended_version(request.repository.clone(), request.commit.clone());
+        let inspect = self.recommendations.recommended_version(
+            request.repository.clone(),
+            request.commit.clone(),
+            request.background,
+        );
         tokio::time::timeout(RECOMMENDATION_TIMEOUT, inspect)
             .await
             .map_err(|_| {
@@ -4684,6 +4686,7 @@ mod tests {
                     commit: result.commit.clone(),
                     architecture: result.architecture.clone(),
                     restricted: result.gated || result.private,
+                    background: false,
                 })
                 .await
                 .unwrap();
@@ -4734,6 +4737,7 @@ mod tests {
             &self,
             _: String,
             _: String,
+            _: bool,
         ) -> BoxFuture<'_, crate::search_shape::SearchRecommendation> {
             Box::pin(async move { self.0.clone() })
         }

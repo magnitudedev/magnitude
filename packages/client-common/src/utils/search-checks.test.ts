@@ -155,4 +155,42 @@ describe("readSearchChecks", () => {
     expect(readQuick).toEqual(["repo-0", "repo-1"])
     expect(progress).toEqual({ frontier: 0, shown: 0, checking: true, exhausted: false })
   })
+
+  it("treats TooLarge inline during explicit Search (countTooLarge: true) and skips it toward target on browse tabs (countTooLarge: false)", () => {
+    const quick: Record<string, QuickSearchCheck> = {
+      "repo-0": "TooLarge",
+      "repo-1": "Runnable",
+      "repo-2": "TooLarge",
+      "repo-3": "Runnable",
+      "repo-4": "Runnable",
+    }
+
+    // Search mode (default countTooLarge = true): target 3 counts repo-0 (TooLarge), repo-1 (Runnable), repo-2 (TooLarge).
+    const searchQuick: string[] = []
+    const searchFull: string[] = []
+    const searchProgress = readSearchChecks({
+      listed: range(0, 5),
+      target: 3,
+      quick: (key) => { searchQuick.push(key); return quick[key]! },
+      full: (key) => { searchFull.push(key); return false },
+    })
+    expect(searchQuick).toEqual(["repo-0", "repo-1", "repo-2"])
+    expect(searchProgress).toEqual({ frontier: 3, shown: 3, checking: false, exhausted: false })
+    expect(searchFull).toEqual(["repo-0", "repo-1"])
+
+    // Browse mode (countTooLarge = false): target 3 keeps walking past TooLarge repos until 3 Runnable repos settle,
+    // advancing frontier past TooLarge without prefetching full inspections for TooLarge repos.
+    const browseQuick: string[] = []
+    const browseFull: string[] = []
+    const browseProgress = readSearchChecks({
+      listed: range(0, 5),
+      target: 3,
+      countTooLarge: false,
+      quick: (key) => { browseQuick.push(key); return quick[key]! },
+      full: (key) => { browseFull.push(key); return false },
+    })
+    expect(browseQuick).toEqual(["repo-0", "repo-1", "repo-2", "repo-3", "repo-4"])
+    expect(browseProgress).toEqual({ frontier: 5, shown: 3, checking: false, exhausted: false })
+    expect(browseFull).toEqual(["repo-1", "repo-3"])
+  })
 })

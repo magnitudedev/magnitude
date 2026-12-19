@@ -2010,14 +2010,16 @@ export const RoomShortfallSchema = Schema.Struct({
 export type RoomShortfall = typeof RoomShortfallSchema.Type
 
 /**
- * The tested models in recommendation order, and the families Magnitude runs. The order and chosen rungs are final
- * only once `complete`: every rung of a listed model has been measured on this machine (`measured` of `rungs`), so
- * none is still counted as not fitting. Catalog entries no recommendation lists never hold it back. A rung is chosen
+ * The tested models in recommendation order, and the families Magnitude runs. The full order and every chosen rung are
+ * final once `complete` (`measured` of `rungs`); the top 3 Picks (and `roomShortfall`) are provably final earlier once
+ * `picksComplete` (every tie group from highest intelligence downward through at least 3 `meetsTarget` ladders has all
+ * rungs measured, or `complete` is true). Catalog entries no recommendation lists never hold it back. A rung is chosen
  * only with room to download it; `roomShortfall` names the first model that reaches the onboarding floor that would
  * lead instead, given more free disk.
  */
 export const RecommendationsSchema = Schema.Struct({
   complete: Schema.Boolean,
+  picksComplete: Schema.Boolean,
   measured: Schema.NonNegativeInt,
   rungs: Schema.NonNegativeInt,
   models: Schema.Array(RecommendedModelSchema),

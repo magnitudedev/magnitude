@@ -1815,6 +1815,7 @@ export type HuggingFaceRepositoryCheckEncoded = S.Schema.Encoded<typeof HuggingF
 
 export const HuggingFaceRepositoryCheckRequest = S.Struct({
   architecture: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  background: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   commit: S.String,
   repository: S.String,
   restricted: S.Boolean,

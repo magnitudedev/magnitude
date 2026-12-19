@@ -3040,6 +3040,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
             &plain.profile,
             None,
             &crate::assessment::inspection_progress::InspectionProgress::silent(),
+            crate::assessment::assessor::AssessmentPriority::Interactive,
         )
         .await
         .expect("drafters next to the model");
@@ -5418,6 +5419,7 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
             ContextChoice::Auto,
             &dflash_ref,
             &[],
+            crate::assessment::assessor::AssessmentPriority::Interactive,
         )
         .await
         .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
@@ -5804,6 +5806,7 @@ impl magnitude_service_models::RecommendedVersions for NoCatalogFingerprints {
         &self,
         _: String,
         _: String,
+        _: bool,
     ) -> BoxFuture<'_, magnitude_service_models::SearchRecommendation> {
         Box::pin(async { magnitude_service_models::SearchRecommendation::Unknown })
     }
@@ -5892,6 +5895,7 @@ async fn a_check_refuses_a_repository_whose_header_the_engine_refuses() {
                 commit: result.commit,
                 architecture: result.architecture,
                 restricted: result.gated || result.private,
+                background: false,
             },
         )
         .await
@@ -6035,6 +6039,7 @@ async fn a_check_does_not_refuse_a_split_gguf_for_tensors_in_sibling_shards() {
                 commit: result.commit,
                 architecture: result.architecture,
                 restricted: result.gated || result.private,
+                background: false,
             },
         )
         .await
@@ -7943,9 +7948,10 @@ async fn hf_assessment_and_curated_drafter_pairing_write_zero_work_or_inspection
         .expect("assess virtual hf target + in-memory curated drafter");
     assert!(matches!(curated_drafted.profile, ModelAssessment::Fits { .. }));
 
-    // 4. `search_recommendation` (`recommended_version`) succeeds cleanly.
+    // 4. `search_recommendation` (`recommended_version`) succeeds cleanly in both foreground and
+    // background (`IdleDrip`) modes and shares the same recommendation cache.
     let recommended = candidates
-        .recommended_version(COMMUNITY.to_owned(), commit('c'))
+        .recommended_version(COMMUNITY.to_owned(), commit('c'), false)
         .await;
     assert!(
         matches!(
@@ -7954,6 +7960,10 @@ async fn hf_assessment_and_curated_drafter_pairing_write_zero_work_or_inspection
         ),
         "expected Version from search_recommendation, got {recommended:?}"
     );
+    let background_recommended = candidates
+        .recommended_version(COMMUNITY.to_owned(), commit('c'), true)
+        .await;
+    assert_eq!(background_recommended, recommended);
 
     // 5. `inspect_hugging_face` assesses all versions accurately.
     let inspection = candidates

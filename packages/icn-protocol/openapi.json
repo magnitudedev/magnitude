@@ -6719,7 +6719,7 @@
       },
       "HuggingFaceRepositoryCheckRequest": {
         "type": "object",
-        "description": "A listed repository to check: what the search listed it as. `architecture` is the Hub's,\nwhich decides only when the repository's model file can't be read; `restricted` is whether the\nlisting is gated or private, so its reads are kept for the credential that made them.",
+        "description": "A listed repository to check: what the search listed it as. `architecture` is the Hub's,\nwhich decides only when the repository's model file can't be read; `restricted` is whether the\nlisting is gated or private, so its reads are kept for the credential that made them;\n`background` marks idle prewarming checks that must yield to interactive and catalog work.",
         "required": [
           "repository",
           "commit",
@@ -6736,6 +6736,9 @@
             "type": "string"
           },
           "restricted": {
+            "type": "boolean"
+          },
+          "background": {
             "type": "boolean"
           }
         },

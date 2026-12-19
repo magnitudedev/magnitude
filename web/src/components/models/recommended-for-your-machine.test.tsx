@@ -76,6 +76,13 @@ describe("Recommended for your machine", () => {
     expect(hardwareBenchmarkView({ _tag: "Measuring", progress: Option.some({ completed: 80, total: 100, phase: "PromptProcessing" }) }, false)?.subtitle).toBe("Testing prompt processing speed")
     expect(hardwareBenchmarkView({ _tag: "Measuring", progress: Option.some({ completed: 95, total: 100, phase: "LongContextAttention" }) }, false)?.subtitle).toBe("Testing long-context attention")
     expect(hardwareBenchmarkView({ _tag: "Measured" }, false)).toMatchObject({ subtitle: "Ranking models for your machine", percent: 100, fraction: 1 })
+    expect(hardwareBenchmarkView({ _tag: "Measured" }, false, true, { measured: 18, rungs: 73 })).toMatchObject({
+      subtitle: "Ranking models for your machine · 18 / 73",
+      percent: 25,
+      fraction: 18 / 73,
+      failed: false,
+    })
+    expect(hardwareBenchmarkView({ _tag: "Measured" }, true, true, { measured: 18, rungs: 73 })).toBeNull()
     expect(hardwareBenchmarkView({ _tag: "Unmeasured" }, false, true)).toMatchObject({ subtitle: "Waiting for your GPU to be free", percent: null, fraction: null })
     expect(hardwareBenchmarkView({ _tag: "Unmeasured" }, false, false)).toMatchObject({ subtitle: "Waiting for your machine to be ready", percent: null, fraction: null })
     expect(hardwareBenchmarkView({ _tag: "Failed", retryAt: Date.now() + 60_000 }, false)?.failed).toBe(true)

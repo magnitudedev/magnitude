@@ -361,12 +361,25 @@ export type PopularHuggingFaceTab = "popular" | "uncensored" | "finetunes"
 export type PopularHuggingFaceState =
   | { readonly _tag: "Loading" }
   | { readonly _tag: "Failed"; readonly message: string }
-  | { readonly _tag: "Ready"; readonly rows: readonly ExploreRow[]; readonly checking: boolean; readonly more: ExploreMore }
+  | {
+      readonly _tag: "Ready"
+      readonly rows: readonly ExploreRow[]
+      readonly tooLargeRows?: readonly ExploreRow[]
+      readonly checking: boolean
+      readonly more: ExploreMore
+    }
 
 export type ExploreResults =
   | { readonly _tag: "Idle"; readonly picks?: readonly Recommendation[]; readonly loadingPicks?: boolean; readonly popular?: PopularHuggingFaceState }
   | { readonly _tag: "Searching"; readonly picks?: readonly Recommendation[] }
-  | { readonly _tag: "Results"; readonly picks?: readonly Recommendation[]; readonly rows: readonly ExploreRow[]; readonly unsupported?: readonly UnsupportedSearchResult[]; readonly more: ExploreMore }
+  | {
+      readonly _tag: "Results"
+      readonly picks?: readonly Recommendation[]
+      readonly rows: readonly ExploreRow[]
+      readonly tooLargeRows?: readonly ExploreRow[]
+      readonly unsupported?: readonly UnsupportedSearchResult[]
+      readonly more: ExploreMore
+    }
   | { readonly _tag: "Failed"; readonly picks?: readonly Recommendation[]; readonly message: string }
 
 /** The end of a batch of results: reaching it asks for the next batch. */
@@ -1061,16 +1074,43 @@ export function ExploreView({
       return <ExploreIdle withPicks={picks.length > 0} />
     }
     const readyRows = popular._tag === "Ready" ? popular.rows : []
-    const visiblePopular = popular._tag === "Ready" ? exploreRowsView(readyRows, performanceFilter, sort) : []
-    const showControls = popular._tag === "Ready" && readyRows.length > 0
+    const tooLargeRows = popular._tag === "Ready" ? (popular.tooLargeRows ?? []) : []
+    const hasPopularRows = popular._tag === "Ready" && (readyRows.length > 0 || tooLargeRows.length > 0)
+    const showTooLargeDivider = !hasActiveFilter && sort === "default" && tooLargeRows.length > 0
+    const allRows = !hasActiveFilter && sort !== "default" ? [...readyRows, ...tooLargeRows] : readyRows
+    const visiblePopular = popular._tag === "Ready" ? exploreRowsView(allRows, performanceFilter, sort) : []
     const popularBusy = popular._tag === "Ready" && (popular.more?._tag === "Loading" || popular.more?._tag === "Checking")
     const popularBackfilling = popular._tag === "Ready" && (popularBusy || willAutoBackfill(visiblePopular.length, popular.more))
+    const inlineStatusLabel = popular._tag === "Loading"
+      ? "Loading…"
+      : popular._tag === "Ready" && readyRows.length === 0 && popular.checking
+        ? "Checking…"
+        : null
+    const renderTooLargeSection = () => showTooLargeDivider ? (
+      <div className={readyRows.length > 0 || (popular._tag === "Ready" && popular.checking) ? "mt-5" : undefined}>
+        <div className="mb-2.5 flex items-center gap-3">
+          <span className="text-xs font-medium text-slate-500">Needs more memory</span>
+          <span aria-hidden="true" className="h-px flex-1 bg-slate-200 dark:bg-slate-750" />
+        </div>
+        {renderRows(tooLargeRows)}
+      </div>
+    ) : null
     return (
       <section aria-label="Popular on Hugging Face">
-        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-2 font-heading text-sm font-semibold text-slate-900 dark:text-slate-100">
-            <HuggingFaceLogo className="size-4" />
-            Popular on Hugging Face
+        <div className="mb-2.5 flex min-h-7 flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2 font-heading text-sm font-semibold leading-5 text-slate-900 dark:text-slate-100">
+            <HuggingFaceLogo className="size-4 shrink-0" />
+            <span>Popular on Hugging Face</span>
+            {inlineStatusLabel && (
+              <span
+                role="status"
+                aria-live="polite"
+                className="inline-flex items-center gap-1.5 font-sans text-xs font-normal text-slate-500"
+              >
+                <CircleNotchIcon aria-hidden="true" className="size-3.5 shrink-0 motion-safe:animate-spin" />
+                {inlineStatusLabel}
+              </span>
+            )}
           </span>
           <div className="flex items-center gap-1">
             <div role="tablist" aria-label="Popular on Hugging Face category" className="flex items-center gap-1">
@@ -1095,28 +1135,33 @@ export function ExploreView({
                 </button>
               ))}
             </div>
-            {showControls && (
-              <>
-                <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-slate-200 dark:bg-slate-750" />
-                <ModelSortMenu value={sort} onChange={setSort} options={EXPLORE_SORT_OPTIONS} label="Sort models" testId="explore-sort" />
-                <ExploreFilterMenu filter={performanceFilter} onChange={setPerformanceFilter} testId="explore-filter" />
-              </>
-            )}
+            <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-slate-200 dark:bg-slate-750" />
+            <ModelSortMenu
+              value={sort}
+              onChange={setSort}
+              options={EXPLORE_SORT_OPTIONS}
+              label="Sort models"
+              disabled={!hasPopularRows}
+              testId="explore-sort"
+            />
+            <ExploreFilterMenu
+              filter={performanceFilter}
+              onChange={setPerformanceFilter}
+              disabled={!hasPopularRows}
+              testId="explore-filter"
+            />
           </div>
         </div>
 
-        {showControls && (hasActiveFilter || sort !== "default") && (
-          <div className="mb-2.5">{renderOrderCaption(visiblePopular.length, readyRows.length, "model")}</div>
+        {hasPopularRows && (hasActiveFilter || sort !== "default") && (
+          <div className="mb-2.5">{renderOrderCaption(visiblePopular.length, allRows.length, "model")}</div>
         )}
 
         {popular._tag === "Loading" ? (
-          <>
-            <SearchStatus>Loading Hugging Face models…</SearchStatus>
-            <OfferedModelsSkeleton count={4} />
-          </>
+          <OfferedModelsSkeleton count={4} />
         ) : popular._tag === "Failed" ? (
           <p className="text-[13px] text-slate-500">{popular.message}</p>
-        ) : readyRows.length > 0 ? (
+        ) : allRows.length > 0 ? (
           <>
             {visiblePopular.length > 0
               ? renderRows(visiblePopular)
@@ -1139,11 +1184,23 @@ export function ExploreView({
                 </div>
               ) : null
             )}
+            {renderTooLargeSection()}
           </>
         ) : popular.checking ? (
           <>
-            <SearchStatus>Checking Hugging Face models…</SearchStatus>
-            <OfferedModelsSkeleton count={3} />
+            <OfferedModelsSkeleton count={4} />
+            {renderTooLargeSection()}
+          </>
+        ) : showTooLargeDivider ? (
+          <>
+            {renderTooLargeSection()}
+            {(popular.more?._tag === "Auto" || popular.more?._tag === "Manual") && (
+              <div className="mt-3 flex justify-center">
+                <Button variant="ghost" size="sm" onClick={popular.more.onMore}>
+                  More models
+                </Button>
+              </div>
+            )}
           </>
         ) : (
           <p className="text-[13px] text-slate-500">

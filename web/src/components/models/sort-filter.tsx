@@ -78,16 +78,21 @@ export function ModelSortMenu<T extends string>({
   onChange,
   options,
   label = "Sort models",
+  disabled = false,
   testId,
 }: {
   readonly value: T
   readonly onChange: (next: T) => void
   readonly options: readonly SortOption<T>[]
   readonly label?: string
+  readonly disabled?: boolean
   readonly testId?: string
 }) {
   const [open, setOpen] = useState(false)
   const ref = useMenuDismiss(open, () => setOpen(false))
+  useEffect(() => {
+    if (disabled && open) setOpen(false)
+  }, [disabled, open])
 
   const selected = options.find(option => option.value === value) ?? options[0]!
   const isCustom = value !== options[0]?.value
@@ -97,10 +102,11 @@ export function ModelSortMenu<T extends string>({
       <Button
         size="icon-sm"
         variant={isCustom ? "secondary" : "ghost"}
+        disabled={disabled}
         data-testid={testId}
         aria-label={`${label}: ${selected.label}`}
         aria-haspopup="menu"
-        aria-expanded={open}
+        aria-expanded={!disabled && open}
         title={`${label}: ${selected.label}`}
         onClick={() => setOpen(current => !current)}
         className="relative"
@@ -108,7 +114,7 @@ export function ModelSortMenu<T extends string>({
         <ArrowsDownUpIcon />
         {isCustom && <ActiveControlDot />}
       </Button>
-      {open && (
+      {!disabled && open && (
         <div
           role="menu"
           aria-label={label}
@@ -147,14 +153,19 @@ export function ModelSortMenu<T extends string>({
 export function ExploreFilterMenu({
   filter,
   onChange,
+  disabled = false,
   testId = "explore-filter",
 }: {
   readonly filter: ModelPerformanceFilter
   readonly onChange: (next: ModelPerformanceFilter) => void
+  readonly disabled?: boolean
   readonly testId?: string
 }) {
   const [open, setOpen] = useState(false)
   const ref = useMenuDismiss(open, () => setOpen(false))
+  useEffect(() => {
+    if (disabled && open) setOpen(false)
+  }, [disabled, open])
 
   const activeCount = (filter.fitsOnly ? 1 : 0) + (filter.minSpeed !== null ? 1 : 0)
   const active = isPerformanceFilterActive(filter)
@@ -164,10 +175,11 @@ export function ExploreFilterMenu({
       <Button
         size="icon-sm"
         variant={active ? "secondary" : "ghost"}
+        disabled={disabled}
         data-testid={testId}
         aria-label={activeCount > 0 ? `Filter (${activeCount} on)` : "Filter"}
         aria-haspopup="menu"
-        aria-expanded={open}
+        aria-expanded={!disabled && open}
         title={active ? `Filter: ${describePerformanceFilter(filter)}` : "Filter"}
         onClick={() => setOpen(current => !current)}
         className="relative"
@@ -175,7 +187,7 @@ export function ExploreFilterMenu({
         <FunnelSimpleIcon />
         {active && <ActiveControlDot />}
       </Button>
-      {open && (
+      {!disabled && open && (
         <div
           role="menu"
           aria-label="Filter results"

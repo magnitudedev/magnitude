@@ -1,6 +1,6 @@
 import { Effect, Schedule } from "effect";
 import { Models as Rpcs } from "@magnitudedev/sdk";
-import { Group, Mutation, QueryClient } from "@magnitudedev/effect-query";
+import { Group, Key, Mutation, QueryClient } from "@magnitudedev/effect-query";
 import { type CandidateInspectionUpdate, type SlotId } from "@magnitudedev/sdk";
 import { mutation, query, streamQuery } from "./bind";
 
@@ -169,11 +169,19 @@ const SearchHuggingFaceModels = query(
   { staleTime: "5 minutes", gcTime: "10 minutes" }
 );
 
-/** A listed repository's check, kept while its commit is the one listed: a commit's files never change. */
+/**
+ * A listed repository's check, kept while its commit is the one listed: a commit's files never change.
+ * Keyed without `background` so idle drip prewarming and foreground Explore hit the exact same cache entry.
+ */
 const CheckHuggingFaceRepository = query(
   Rpcs.checkHuggingFaceRepository,
   (client) => client.models.checkHuggingFaceRepository,
-  { staleTime: "10 minutes", gcTime: "15 minutes" }
+  {
+    staleTime: "10 minutes",
+    gcTime: "15 minutes",
+    key: ({ repository, commit, architecture, restricted }) =>
+      Key.canonical({ repository, commit, architecture, restricted }),
+  }
 );
 
 /**
