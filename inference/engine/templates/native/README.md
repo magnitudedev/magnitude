@@ -270,6 +270,14 @@ Patch 0050 lists `enable_thinking` among the Ministral 3 handler's context varia
 so reasoning inspection never probed the switch on a template such as Mistral 5's, and a request
 to disable reasoning was refused as unsupported.
 
+Patch 0051 implements `map` with a filter name, as upstream's `59695669f` (llama.cpp PR #24033)
+does: `types | map('upper')` applies the named filter to each item, with the arguments after the
+name as the filter's own. The extracted revision implemented only `map(attribute=...)` and refused
+the filter form (`map: filter-mapping not implemented`), so a template using it did not render.
+Gemma 4's writes the item types of an array parameter with `map('upper')` when a tool lists several
+(`"items": {"type": ["string", "null"]}`), and every request carrying such a tool failed. The
+keyword-argument validation the same upstream commit adds to other filters is not ported.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

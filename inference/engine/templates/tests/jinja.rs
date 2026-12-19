@@ -250,6 +250,23 @@ fn select_reject_tests_and_array_filters() {
     );
 }
 
+/// `map` with a filter name applies that filter to each item and passes it
+/// the arguments after the name.
+#[test]
+fn map_applies_a_filter_by_name_to_each_item() {
+    assert_eq!(
+        render(
+            "{{ ['string', 'null'] | map('upper') | list | tojson }} \
+             {{ [' a ', 'b '] | map('trim') | join('|') }} \
+             {{ ['a b', 'c d'] | map('replace', ' ', '_') | join(',') }} \
+             {{ ['1', '2'] | map('int') | sum }} \
+             {{ [[1, 2], [3]] | map('length') | join(',') }} \
+             {{ [{'a': 1}, {'a': 2}] | map(attribute='a') | map('string') | join('+') }}"
+        ),
+        "[\"STRING\", \"NULL\"] a|b a_b,c_d 3 2,1 1+2"
+    );
+}
+
 #[test]
 fn do_statement_and_mutating_dict_and_list_methods() {
     assert_eq!(
