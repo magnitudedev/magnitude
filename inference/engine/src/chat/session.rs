@@ -12,12 +12,13 @@ use magnitude_chat::{
     generation::{generation_options, ModelLimits},
     output::{
         tool_call_id, Completion, GenerationTimings, OutputEvent, Progress, Termination,
-        TimingSnapshot, TokenUsage,
+        TimingSnapshot, TokenLogprob, TokenLogprobs, TokenUsage,
     },
     request::PromptCache,
-    ChatError, Event, FinishReason, GenerationRequest, SpecialTokens, TerminalCause,
-    TokenChatStream,
+    ByteBpeTokenizer, ChatError, Event, FinishReason, GenerationRequest, SpecialTokens,
+    TerminalCause, TokenChatStream, TokenId,
 };
+use magnitude_generation::SelectionLogprobs;
 use magnitude_scheduler::prefix_cache::PrefixRetention;
 use std::{
     collections::BTreeMap,
@@ -131,6 +132,7 @@ async fn run(
         output_capacity: limits.output_capacity,
         forced_quantum: 0,
         method: ready.model.method.policy(),
+        logprobs: ready.logprobs,
     };
     let prompt_tokens = input.tokens().len();
     let prepared = generation_options(
@@ -248,6 +250,14 @@ async fn run(
                 let mut stopped = false;
                 for token in &tokens {
                     clock.generated += 1;
+                    if let (Some(top), Some(logprobs)) = (request.controls.logprobs, &token.logprobs) {
+                        if !host.tokenizer().stop_tokens().contains(&token.token) {
+                            match token_logprobs(host.tokenizer(), token.token, logprobs, top) {
+                                Ok(logprobs) => produced.push(OutputEvent::Logprobs(logprobs)),
+                                Err(error) => return fail_internal(events, error).await,
+                            }
+                        }
+                    }
                     let parsing = Instant::now();
                     let parsed = parser.feed(token);
                     clock.parser += parsing.elapsed();
@@ -284,6 +294,29 @@ async fn run(
             }
         }
     }
+}
+
+fn token_logprobs(
+    tokenizer: &ByteBpeTokenizer,
+    token: TokenId,
+    logprobs: &SelectionLogprobs,
+    top: usize,
+) -> Result<TokenLogprobs, String> {
+    let entry = |token, logprob| -> Result<TokenLogprob, String> {
+        Ok(TokenLogprob {
+            bytes: tokenizer.piece(token, false)?.to_vec(),
+            logprob,
+        })
+    };
+    Ok(TokenLogprobs {
+        selected: entry(token, logprobs.selected)?,
+        top: logprobs
+            .top
+            .iter()
+            .take(top)
+            .map(|&(token, logprob)| entry(token, logprob))
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 async fn fail_internal(events: &Events, reason: String) -> Result<(), Abandoned> {

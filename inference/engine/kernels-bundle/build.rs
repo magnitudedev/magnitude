@@ -79,6 +79,11 @@ const ENTRY_EXCEPTIONS: &[(&str, &[BackendName], &str)] = &[
         "unified device-classified 3-tier decode staging and host/device gate publication",
     ),
     (
+        "selection_logprobs",
+        &[BackendName::Cpu, BackendName::Cuda],
+        "the selections' log-probabilities a `logprobs` request reads; a load on the other backends serves no such request",
+    ),
+    (
         "select_unit_segments",
         &[BackendName::Cuda],
         "single-launch fused decode unit top-k, tail append, and visible-span segment emission for pooled-key attention",

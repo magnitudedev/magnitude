@@ -223,6 +223,7 @@ fn host_preparation_binds_before_generation_and_rejects_identity_mismatches() {
         },
         seed: 0,
         forced_quantum: 16,
+        logprobs: false,
         method: MethodChoice::Plain,
         end_of_generation: EndOfGeneration::Stop,
         reasoning_budget: None,

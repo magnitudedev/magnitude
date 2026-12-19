@@ -18,6 +18,7 @@ mod tokenizer;
 pub use error::ChatError;
 pub use magnitude_generation::{
     DetailedUsage, EndOfGeneration, FinishReason, Options, OutputToken, Sampling, TokenId,
+    TOP_LOGPROBS,
 };
 pub use magnitude_templates::{
     Event, PreparedDescription, PreparedRequest, Relaxation, RelaxationReason, RelaxationSubject,

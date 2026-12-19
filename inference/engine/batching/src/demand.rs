@@ -24,11 +24,18 @@ impl Demand {
     /// computes them on device, so combining both absorbs into [`Self::FEATURES`]
     /// and [`Self::from_bits`] rejects the dual-bit encoding.
     pub const DEVICE_FEATURES: Self = Self(1 << 4);
+    pub const LOGPROBS: Self = Self(1 << 5);
     /// Every representable bit combined (`FEATURES` subsumes `DEVICE_FEATURES`).
-    pub const ALL: Self = Self(Self::LOGITS.0 | Self::FEATURES.0 | Self::SELECT.0 | Self::TAPS.0);
+    pub const ALL: Self = Self(
+        Self::LOGITS.0 | Self::FEATURES.0 | Self::SELECT.0 | Self::TAPS.0 | Self::LOGPROBS.0,
+    );
 
-    const VALID_BITS: u32 =
-        Self::LOGITS.0 | Self::FEATURES.0 | Self::SELECT.0 | Self::TAPS.0 | Self::DEVICE_FEATURES.0;
+    const VALID_BITS: u32 = Self::LOGITS.0
+        | Self::FEATURES.0
+        | Self::SELECT.0
+        | Self::TAPS.0
+        | Self::DEVICE_FEATURES.0
+        | Self::LOGPROBS.0;
     const BOTH_FEATURES: u32 = Self::FEATURES.0 | Self::DEVICE_FEATURES.0;
 
     const fn normalize(bits: u32) -> u32 {
@@ -40,7 +47,10 @@ impl Demand {
     }
 
     pub const fn from_bits(bits: u32) -> Option<Self> {
-        if bits & !Self::VALID_BITS == 0 && (bits & Self::BOTH_FEATURES) != Self::BOTH_FEATURES {
+        if bits & !Self::VALID_BITS == 0
+            && (bits & Self::BOTH_FEATURES) != Self::BOTH_FEATURES
+            && (bits & Self::LOGPROBS.0 == 0 || bits & Self::SELECT.0 != 0)
+        {
             Some(Self(bits))
         } else {
             None
@@ -85,7 +95,7 @@ impl Demand {
 
     /// Drop logits and selection bits, keeping any feature and tap demand.
     pub const fn without_logits(self) -> Self {
-        Self(self.0 & !(Self::LOGITS.0 | Self::SELECT.0))
+        Self(self.0 & !(Self::LOGITS.0 | Self::SELECT.0 | Self::LOGPROBS.0))
     }
 }
 

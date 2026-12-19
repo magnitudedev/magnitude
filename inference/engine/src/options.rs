@@ -1034,6 +1034,8 @@ pub struct ReadyInfo {
     /// one GPU, a short user-facing explanation.
     #[serde(default)]
     pub single_gpu_reason: Option<String>,
+    #[serde(default)]
+    pub logprobs: bool,
     /// The backend of the opened device the native path executes on.
     pub backend: seismic::BackendName,
     /// The memory heap's standing when readiness was published.
