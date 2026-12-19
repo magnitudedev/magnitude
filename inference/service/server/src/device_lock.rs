@@ -277,6 +277,11 @@ impl DeviceJob {
         self.preemption.preempted().await;
     }
 
+    /// Whether the job has already been preempted without awaiting; marks preemption fired if so.
+    pub fn check_preempted(&mut self) -> bool {
+        self.preemption.check_preempted()
+    }
+
     /// The job ran to its end without being killed: a measurement's preemptions in a row end
     /// with its hold ([`Quiet::ended_job`]).
     pub fn finished(&mut self) {
@@ -328,6 +333,28 @@ pub struct Preemption {
 }
 
 impl Preemption {
+    /// Non-blocking check for whether preemption is already pending; marks `fired` if so.
+    pub fn check_preempted(&mut self) -> bool {
+        let (wanted_shares, wanted_epoch, idleness) = {
+            let sharing = self.sharing.borrow();
+            (sharing.wanted_shares, sharing.wanted_epoch, sharing.idleness)
+        };
+        let wanted = wanted_shares > 0 && self.seen_wanted != Some(wanted_epoch);
+        let idle_changed = self.idle_idleness.is_some_and(|seen| idleness != seen);
+        if wanted || idle_changed {
+            if wanted {
+                self.seen_wanted = Some(wanted_epoch);
+            }
+            if let Some(idle) = &mut self.idle_idleness {
+                *idle = idleness;
+            }
+            self.fired.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Return once a share is waiting (`wanted_shares > 0`), resolving immediately if one is
     /// already waiting, or, beside an idle resident model, once that model's idleness changed
     /// since the job took the device or since this last returned.

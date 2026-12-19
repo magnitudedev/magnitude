@@ -227,15 +227,19 @@ impl Stores {
         self.record_bytes[group].len()
     }
 
-    /// Permute backed slots of `group` at a quiet step boundary (`steps_idle()`).
-    pub(in crate::experts) fn permute_slots(
+    /// Permute backed slots of `group` at a quiet step boundary (`steps_idle()`),
+    /// polling `stop` between bounded copy waves and returning the exact
+    /// `(from_slot, to_slot)` moves physically completed on the device.
+    pub(in crate::experts) fn permute_slots_until(
         &self,
         group: usize,
         moves: &[(usize, usize)],
         scratch_slot: Option<usize>,
         charges: &seismic::Charges,
-    ) -> Result<(), TensorError> {
-        self.group(group).permute_slots(moves, scratch_slot, charges)
+        stop: &AtomicBool,
+    ) -> Result<Vec<(usize, usize)>, TensorError> {
+        self.group(group)
+            .permute_slots_until(moves, scratch_slot, charges, stop)
     }
 
     /// Alias `count` tail decode-stage scratch slots starting at `start_slot`

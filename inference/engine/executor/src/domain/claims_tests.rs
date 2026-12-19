@@ -1021,10 +1021,14 @@ fn open_group_releases_idle_class_on_places_upgrade_without_double_counting() {
             .saturating_add(on_device_3)
             .saturating_add(reserve_band);
         let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        ledger.read(
-            ledger.sampled(at),
-            Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
-        );
+        for tick in 0..2u64 {
+            let est = ledger.estimate();
+            let sample_at = at + std::time::Duration::from_millis(100 * tick);
+            ledger.read(
+                ledger.sampled(sample_at),
+                Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+            );
+        }
 
         let slots_before = domain.family.expert_bank().expect("banked fixture").slots();
         // 3. Upgrade 1 -> 3 places: must release 1-place IdleClass first, open 3 places

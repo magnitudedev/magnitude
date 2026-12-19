@@ -22,6 +22,7 @@ use magnitude_service_server::allocator;
 use magnitude_service_server::build_identity;
 use magnitude_service_server::configurations::LoadBounds;
 use magnitude_service_server::machine_budget::{Duty, MachineBudget};
+use magnitude_service_server::priority;
 use magnitude_service_server::residency::worker::run_inference_worker;
 use magnitude_service_server::store_runtime::{StoreRuntimeConfig, SwappableRuntime};
 use magnitude_service_server::worker_process::{self, WorkerLauncher};
@@ -68,6 +69,21 @@ impl std::str::FromStr for ModelIdleTimeoutArg {
             .parse::<std::num::NonZeroU16>()
             .map_err(|_| format!("expected 1..=65535, 0, or \"never\", got \"{raw}\""))?;
         Ok(Self(Some(parsed)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum WorkerDutyArg {
+    Serving,
+    Background,
+}
+
+impl From<WorkerDutyArg> for Duty {
+    fn from(value: WorkerDutyArg) -> Self {
+        match value {
+            WorkerDutyArg::Serving => Duty::Serving,
+            WorkerDutyArg::Background => Duty::Background,
+        }
     }
 }
 
@@ -130,6 +146,10 @@ enum Command {
         /// The threads the worker may run at once: its share of the machine.
         #[arg(long)]
         threads: std::num::NonZeroUsize,
+        /// Scheduling duty of this worker: serving runs at normal priority; background jobs run
+        /// at reduced priority.
+        #[arg(long, value_enum, default_value_t = WorkerDutyArg::Serving)]
+        duty: WorkerDutyArg,
     },
 }
 
@@ -142,6 +162,20 @@ fn main() -> anyhow::Result<()> {
             let cli = Cli::parse();
             if uses_service_heap_policy(&cli.command) {
                 allocator::configure();
+                // Cap third-party rayon global thread pools (e.g. `tokenizers`) inside `serve`
+                // so tokenizer/header processing never wakes `nproc` threads on high-core CPUs.
+                // SAFETY: setup runs on the OS main thread before any other thread starts.
+                unsafe {
+                    std::env::set_var(
+                        "RAYON_NUM_THREADS",
+                        MachineBudget::host()
+                            .service_split()
+                            .pool_share
+                            .get()
+                            .to_string(),
+                    );
+                }
+                priority::configure_service();
             }
             cli.command
         },
@@ -163,16 +197,22 @@ fn serve(command: Command) -> anyhow::Result<()> {
         // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
         // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
         // async runtime of the service's; diagnostics go to stderr, which the service records.
-        Command::InferenceWorker { threads } => {
+        Command::InferenceWorker { threads, duty } => {
+            priority::configure_worker(duty.into());
             worker_process::install_parent_watchdog()?;
             telemetry::init_worker()?;
             run_inference_worker(threads)
         }
         command => {
             if uses_service_heap_policy(&command) {
+                priority::apply_current_thread_background();
                 // The service's own pools (catalog assessment, inventory scans, the engine's
                 // auxiliary pools it opens) are background work beside a serving worker.
-                seismic::threads::set_share(MachineBudget::host().share(Duty::Background).get());
+                // Use `service_split().pool_share` so concurrent blocking assessments plus
+                // `seismic-pool` helpers stay strictly within `Duty::Background`.
+                seismic::threads::set_share(
+                    MachineBudget::host().service_split().pool_share.get(),
+                );
             }
             seismic_threads_tokio::runtime()
                 .context("failed to start the service runtime")?
@@ -570,8 +610,32 @@ mod tests {
             "--threads",
             "8",
         ])
-        .expect("inference-worker parses");
+        .expect("inference-worker parses with default serving duty");
         assert!(!uses_service_heap_policy(&worker.command));
+        assert!(matches!(
+            worker.command,
+            Command::InferenceWorker {
+                duty: WorkerDutyArg::Serving,
+                ..
+            }
+        ));
+
+        let bg_worker = Cli::try_parse_from([
+            env!("CARGO_BIN_NAME"),
+            "inference-worker",
+            "--threads",
+            "4",
+            "--duty",
+            "background",
+        ])
+        .expect("inference-worker parses with explicit background duty");
+        assert!(matches!(
+            bg_worker.command,
+            Command::InferenceWorker {
+                duty: WorkerDutyArg::Background,
+                ..
+            }
+        ));
 
         let doctor = Cli::try_parse_from([env!("CARGO_BIN_NAME"), "doctor"]).expect("doctor parses");
         assert!(!uses_service_heap_policy(&doctor.command));

@@ -36,9 +36,6 @@ use crate::device_lock::{DeviceLock, DeviceShare};
 /// Bounds one target's whole attempt: material resolution and the engine's arithmetic.
 const MODEL_ASSESSMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MODEL_ASSESSMENT_SOURCE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-/// Maximum concurrent background assessment tasks across catalog assessment, refinish,
-/// Explore drafter fits, and custom-model enrichment.
-const MAX_BACKGROUND_ASSESSMENT_CONCURRENCY: usize = 4;
 
 /// Serializes concurrent async work per key, dropping idle gates as soon as their last holder
 /// finishes.
@@ -1190,20 +1187,22 @@ fn log_dropped_models(dropped: Vec<(ModelId, DomainModelFailure)>) {
     }
 }
 
-/// Bounded concurrency for background model assessment and candidate/drafter fit loops:
-/// `(quota / 2).clamp(1, 4)`, leaving at least half of the machine's logical CPUs free for
-/// desktop responsiveness and foreground serving.
+/// Bounded concurrency for background model assessment and candidate/drafter fit loops, derived
+/// from [`crate::machine_budget::MachineBudget::service_split`] so concurrent blocking assessments
+/// plus `seismic-pool` helper threads never exceed `Duty::Background` (`(quota / 3).clamp(1, 4)`).
 pub(crate) fn background_assessment_concurrency_for(quota: usize) -> usize {
-    (quota / 2).clamp(1, MAX_BACKGROUND_ASSESSMENT_CONCURRENCY)
+    let quota = std::num::NonZeroUsize::new(quota).unwrap_or(std::num::NonZeroUsize::MIN);
+    crate::machine_budget::MachineBudget::for_quota(quota)
+        .service_split()
+        .assessment_concurrency
+        .get()
 }
 
 pub(crate) fn background_assessment_concurrency() -> usize {
-    background_assessment_concurrency_for(
-        crate::machine_budget::MachineBudget::host()
-            .share(crate::machine_budget::Duty::Serving)
-            .get()
-            .get(),
-    )
+    crate::machine_budget::MachineBudget::host()
+        .service_split()
+        .assessment_concurrency
+        .get()
 }
 
 #[cfg(test)]
@@ -1907,22 +1906,22 @@ mod tests {
         }
     }
 
-    /// Issue #507: background assessment concurrency must be tightly bounded to
-    /// `(quota / 2).clamp(1, 4)` rather than fanning `quota - 2` across unshared pools and
-    /// pegging desktop CPUs at 950%+.
+    /// Issues #507 & #694: background assessment concurrency derives from `service_split` so
+    /// concurrent assessments plus `seismic-pool` helpers never exceed `(quota / 3).clamp(1, 4)`.
     #[test]
     fn background_assessment_concurrency_is_bounded_to_prevent_cpu_saturation() {
         assert_eq!(background_assessment_concurrency_for(1), 1);
         assert_eq!(background_assessment_concurrency_for(2), 1);
-        assert_eq!(background_assessment_concurrency_for(4), 2);
-        assert_eq!(background_assessment_concurrency_for(6), 3);
-        assert_eq!(background_assessment_concurrency_for(8), 4);
-        assert_eq!(background_assessment_concurrency_for(12), 4);
-        assert_eq!(background_assessment_concurrency_for(16), 4);
-        assert_eq!(background_assessment_concurrency_for(64), 4);
+        assert_eq!(background_assessment_concurrency_for(4), 1);
+        assert_eq!(background_assessment_concurrency_for(6), 1);
+        assert_eq!(background_assessment_concurrency_for(8), 1);
+        assert_eq!(background_assessment_concurrency_for(9), 2);
+        assert_eq!(background_assessment_concurrency_for(12), 2);
+        assert_eq!(background_assessment_concurrency_for(16), 2);
+        assert_eq!(background_assessment_concurrency_for(64), 2);
         assert!(
-            background_assessment_concurrency() <= 4,
-            "background assessment concurrency ({}) must be <= 4 to avoid pegging desktop CPUs",
+            background_assessment_concurrency() <= 2,
+            "background assessment concurrency ({}) must be <= 2 so assessments + seismic-pool stay within background budget",
             background_assessment_concurrency()
         );
     }

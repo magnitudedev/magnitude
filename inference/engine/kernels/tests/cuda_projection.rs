@@ -1729,6 +1729,189 @@ fn short_conv_project_int8_blocks_admission() {
     assert!(values.iter().all(|v| v.is_finite()), "non-finite output from short_conv_project");
 }
 
+/// CUDA segmented GEMV with a mixed paired segment (`B = IQ3_XXS, X = Q8_0`)
+/// alongside an unpaired segment reusing the same grid (`C = IQ3_XXS`):
+/// `segments_use_op_points` must select raw `PointsOf` + `stage_points` for the
+/// entire block so both `(B, X)` (in `gemv_mma_group`) and `C` (in
+/// `gemv_entries_group`) read initialized `block_points` and match the host.
+#[test]
+fn cuda_short_conv_project_mixed_bx_reusing_iq3_matches_host() {
+    use magnitude_ggml::Encoding;
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let iq3 = Format::rounded(Encoding::Iq3Xxs);
+    let q8 = Format::Q8;
+    let (h, ch) = (512usize, 128usize);
+    let mut rng = Rng(83);
+    let bw = weight(&device, iq3, ch, h, &mut rng);
+    let xw = weight(&device, q8, ch, h, &mut rng);
+    let cw = weight(&device, iq3, ch, h, &mut rng);
+    let norm_vals: Vec<f32> = (0..h).map(|_| bf16_round(rng.uniform(0.5, 1.5))).collect();
+    let norm = bf16_tensor(&device, &[h as u64], &norm_vals);
+    let absent = f32_tensor(&device, &[0], &[]);
+    let entry = short_conv_project::native_entry_with(short_conv_project::Elements {
+        NW: Element::bf16(),
+        BW: iq3.resident(),
+        CW: iq3.resident(),
+        XW: q8.resident(),
+        A: Element::bf16(),
+    });
+    let spec = declared::declared(
+        &device,
+        &entry,
+        |dim| match dim {
+            "H" => h as u64,
+            "CH" => ch as u64,
+            "BS" | "CS" | "XS" => 0,
+            other => panic!("unexpected static {other}"),
+        },
+        &[("INT8", 0), ("K64", 0), ("OPERAND", 0), ("GEMM_SPLIT", 1)],
+    )
+    .unwrap();
+    let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+    let mapping = Mapping {
+        int8: 0,
+        k64: 0,
+        ksplit: 1,
+        staging: 0,
+        residency: 0,
+        split: 1,
+        rotate: 0,
+    };
+    for rows in [8usize, 16] {
+        let residual_vals: Vec<f32> = (0..rows * h).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let residual = f32_tensor(&device, &[rows as u64, h as u64], &residual_vals);
+        let (normed, flips) = normalized(&residual_vals, &norm_vals, rows, h);
+        let (xb, ob) = operand_rows(&normed, h, mapping, Some(iq3));
+        let (xx, ox) = operand_rows(&normed, h, mapping, Some(q8));
+        let (b_vals, b_sums) = project_with_slack(&xb, &sum_slack(&flips, &ob), &bw, rows, ch, h, mapping);
+        let (x_vals, x_sums) = project_with_slack(&xx, &sum_slack(&flips, &ox), &xw, rows, ch, h, mapping);
+        let (c_vals, c_sums) = project_with_slack(&xb, &sum_slack(&flips, &ob), &cw, rows, ch, h, mapping);
+        let out = kernel
+            .call(
+                &charges,
+                short_conv_project::Args {
+                    residual: &residual,
+                    norm: &norm,
+                    b_weight: &bw.tensor,
+                    c_weight: &cw.tensor,
+                    x_weight: &xw.tensor,
+                    eps: EPSILON,
+                    b_scale: &absent,
+                    c_scale: &absent,
+                    x_scale: &absent,
+                },
+            )
+            .unwrap()
+            .value;
+        let actual = read_f32(&out);
+        let mut expected = vec![0.0f64; rows * 2 * ch];
+        let mut tol = vec![0.0f64; rows * 2 * ch];
+        for r in 0..rows {
+            for j in 0..ch {
+                let idx = r * ch + j;
+                let prod = b_vals[idx] * x_vals[idx];
+                let prod_err = b_vals[idx].abs() * x_sums[idx]
+                    + x_vals[idx].abs() * b_sums[idx]
+                    + b_sums[idx] * x_sums[idx]
+                    + 1e-5 * prod.abs()
+                    + 1e-5;
+                expected[r * 2 * ch + j] = prod;
+                tol[r * 2 * ch + j] = prod_err;
+                expected[r * 2 * ch + ch + j] = c_vals[idx];
+                tol[r * 2 * ch + ch + j] = c_sums[idx] + 1e-5 * c_vals[idx].abs() + 1e-5;
+            }
+        }
+        assert_within(
+            &format!("cuda mixed short_conv_project B=IQ3 X=Q8 C=IQ3 M={rows}"),
+            &actual,
+            &expected,
+            &tol,
+        );
+    }
+}
+
+/// CUDA mixed paired `dense_expand` (`IQ3_XXS` + `Q8_0` in both orders):
+/// `gemv_group` falls back to `gemv_mma_group` because only one weight is
+/// `GemvEntries`, so staging must populate raw `block_points` (matching
+/// `gemv_uses_entries`) rather than `op_block_points`.
+#[test]
+fn cuda_mixed_paired_iq3_and_q8_matches_the_host() {
+    use magnitude_ggml::Encoding;
+    let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let iq3 = Format::rounded(Encoding::Iq3Xxs);
+    let q8 = Format::Q8;
+    let (h, f) = (512usize, 256usize);
+    let mapping = Mapping {
+        int8: 0,
+        k64: 0,
+        ksplit: 1,
+        staging: 0,
+        residency: 0,
+        split: 1,
+        rotate: 0,
+    };
+    for (gate_fmt, up_fmt) in [(iq3, q8), (q8, iq3)] {
+        let mut rng = Rng(411);
+        let gate = weight(&device, gate_fmt, f, h, &mut rng);
+        let up = weight(&device, up_fmt, f, h, &mut rng);
+        let entry = dense_expand::native_entry_with(dense_expand::Elements {
+            NW: Element::f32(),
+            GW: gate_fmt.resident(),
+            UW: up_fmt.resident(),
+            A: Element::bf16(),
+        });
+        let spec = declared::declared(
+            &device,
+            &entry,
+            |dim| match dim {
+                "H" | "NM" => h as u64,
+                "F" => f as u64,
+                "PT" => 1,
+                "GS" | "US" | "LB" => 0,
+                other => panic!("unexpected static {other}"),
+            },
+            &[("INT8", 0), ("K64", 0), ("OPERAND", 0)],
+        )
+        .unwrap();
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        for o in [1usize, 8, 16] {
+            let case = DenseCase::new(o, h, f, &mut rng);
+            let residual = f32_tensor(&device, &[case.m as u64, h as u64], &case.residual);
+            let norm = f32_tensor(&device, &[h as u64], &case.norm);
+            let out_rows = i32_tensor(&device, &[o as u64], &case.out_rows);
+            let (expected, tolerance) = case.expand(&gate, &up, None, mapping);
+            let product = kernel
+                .call(
+                    &charges,
+                    dense_expand::Args {
+                        residual: &residual,
+                        norm: &norm,
+                        gate_weight: &gate.tensor,
+                        up_weight: &up.tensor,
+                        out_rows: &out_rows,
+                        eps: EPSILON,
+                        activation: 0,
+                        glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                        gate_scale: &f32_tensor(&device, &[0], &[]),
+                        up_scale: &f32_tensor(&device, &[0], &[]),
+                        gate_bound: &f32_tensor(&device, &[0], &[]),
+                        up_bound: &f32_tensor(&device, &[0], &[]),
+                    },
+                )
+                .unwrap()
+                .value;
+            assert_within(
+                &format!("cuda mixed paired dense_expand ({gate_fmt:?}, {up_fmt:?}) O={o}"),
+                &read_bf16(&product),
+                &expected,
+                &tolerance,
+            );
+        }
+    }
+}
+
 /// The types the `dense_output` shape timings cover: every decode-axis class
 /// (direct, k-quant, table, float, grid and odd widths), and the grid
 /// formats again over uniform weights (every code 0, so every lookup reads

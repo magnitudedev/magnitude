@@ -265,7 +265,12 @@ that rejects `"none"`, so disabling reasoning on a template reading `reasoning_e
 `"low"` instead of `reasoning_strength="none"` while still opening ` to=user<|message|>` when no
 tools are callable.
 
-Patch 0050 implements `map` with a filter name, as upstream's `59695669f` (llama.cpp PR #24033)
+Patch 0050 lists `enable_thinking` among the Ministral 3 handler's context variables beside
+`reasoning_effort`. Patch 0047 handles `enable_thinking: false` in the handler, not in the template,
+so reasoning inspection never probed the switch on a template such as Mistral 5's, and a request
+to disable reasoning was refused as unsupported.
+
+Patch 0051 implements `map` with a filter name, as upstream's `59695669f` (llama.cpp PR #24033)
 does: `types | map('upper')` applies the named filter to each item, with the arguments after the
 name as the filter's own. The extracted revision implemented only `map(attribute=...)` and refused
 the filter form (`map: filter-mapping not implemented`), so a template using it did not render.

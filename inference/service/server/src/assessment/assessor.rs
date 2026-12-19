@@ -177,15 +177,30 @@ impl ModelAssessor {
         Arc::clone(&self.background_permits).acquire_owned().await.ok()
     }
 
-    /// Execute one synchronous model-preparation closure on the blocking pool under the
-    /// process-wide `preparation_permits` cap, trimming freed heap pages before releasing
-    /// the permit.
+    /// Execute one synchronous engine assessment closure (`prepare_model_assessment*`,
+    /// `finish_model_assessment_at_tiers`, `assess_tight_fit_context`) on the blocking pool under
+    /// the process-wide `preparation_permits` cap.
     pub(crate) async fn run_preparation<T, F>(&self, work: F) -> T
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
         run_with_preparation_permit(&self.preparation_permits, work).await
+    }
+
+    /// Execute one synchronous engine assessment closure under `preparation_permits`, aborting
+    /// immediately without consuming CPU if `cancelled` is set before acquiring the permit or
+    /// before the blocking closure begins.
+    pub(crate) async fn run_preparation_cancellable<T, F>(
+        &self,
+        cancelled: &Arc<std::sync::atomic::AtomicBool>,
+        work: F,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        run_with_preparation_permit_cancellable(&self.preparation_permits, cancelled, work).await
     }
 
     /// The environment new work is assessed in.
@@ -344,7 +359,7 @@ impl ModelAssessor {
                 message: failure.message,
                 retryable: failure.retryable,
             })?;
-        assess_rungs_prepared(prepared, environment).await
+        self.assess_rungs_prepared(prepared, environment).await
     }
 
     pub(crate) fn preparation_cell(
@@ -510,7 +525,14 @@ impl ModelAssessor {
             }
         };
         let assessed =
-            Box::pin(assess_prepared(prepared, &bundle_key, profile, environment)).await?;
+            Box::pin(assess_prepared(
+                &self.preparation_permits,
+                prepared,
+                &bundle_key,
+                profile,
+                environment,
+            ))
+            .await?;
         let assessed = Box::pin(self.write_cached_assessment(evidence, assessed)).await;
         Ok(AssessmentOutcome {
             key,
@@ -687,26 +709,30 @@ fn draft_weights(draft: &ResolvedModel) -> Result<PathBuf, InventoryError> {
     }
 }
 
-pub(crate) async fn assess_rungs_prepared(
-    prepared: Arc<PreparedModelAssessment>,
-    environment: Arc<AssessmentEnvironment>,
-) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
-    let context_limit = match prepared.as_ref() {
-        PreparedModelAssessment::Unsupported { .. } => return Ok(None),
-        PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
-    };
-    let depths = performance_depths(context_limit);
-    let engine_environment = Arc::clone(&environment);
-    let rungs = magnitude_service_utils::blocking::run(move || {
-        assess_context_rungs(&prepared, &engine_environment.setup, &depths, PROFILE_SEQUENCES)
-    })
-    .await
-    .map_err(|error| InventoryError::ModelOperation {
-        code: "assessment_failed".to_owned(),
-        message: error.to_string(),
-        retryable: true,
-    })?;
-    Ok(rungs.map(|rungs| (context_limit, rungs)))
+impl ModelAssessor {
+    pub(crate) async fn assess_rungs_prepared(
+        &self,
+        prepared: Arc<PreparedModelAssessment>,
+        environment: Arc<AssessmentEnvironment>,
+    ) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
+        let context_limit = match prepared.as_ref() {
+            PreparedModelAssessment::Unsupported { .. } => return Ok(None),
+            PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
+        };
+        let depths = performance_depths(context_limit);
+        let engine_environment = Arc::clone(&environment);
+        let rungs = self
+            .run_preparation(move || {
+                assess_context_rungs(&prepared, &engine_environment.setup, &depths, PROFILE_SEQUENCES)
+            })
+            .await
+            .map_err(|error| InventoryError::ModelOperation {
+                code: "assessment_failed".to_owned(),
+                message: error.to_string(),
+                retryable: true,
+            })?;
+        Ok(rungs.map(|rungs| (context_limit, rungs)))
+    }
 }
 
 pub(crate) fn tiers_for_choice(
@@ -754,6 +780,7 @@ pub(crate) fn tight_fit_from_execution(execution: Option<ModelExecution>) -> Opt
 }
 
 async fn assess_prepared(
+    preparation_permits: &Arc<tokio::sync::Semaphore>,
     prepared: Arc<PreparedModelAssessment>,
     bundle_key: &ServableModelBundleKey,
     profile: ModelAssessmentProfile,
@@ -764,7 +791,7 @@ async fn assess_prepared(
     let check_tight_fit = profile.context_choice.is_auto();
     let engine_environment = Arc::clone(&environment);
     let started = std::time::Instant::now();
-    let assessed = magnitude_service_utils::blocking::run(move || {
+    let assessed = run_with_preparation_permit(preparation_permits, move || {
         let setup = &engine_environment.setup;
         let outcome = finish_model_assessment_at_tiers(
             &prepared,
@@ -1749,6 +1776,36 @@ mod tests {
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         assert_eq!(permits.available_permits(), 1);
     }
+
+    #[tokio::test]
+    async fn cancelled_preparation_skips_blocking_work_after_waiting_for_permit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&permits).acquire_owned().await.unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicUsize::new(0));
+
+        let p = Arc::clone(&permits);
+        let c = Arc::clone(&cancelled);
+        let r = Arc::clone(&ran);
+        let waiter = tokio::spawn(async move {
+            run_with_preparation_permit_cancellable(&p, &c, move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancelled.store(true, Ordering::SeqCst);
+        drop(held);
+
+        let result = waiter.await.expect("waiter finished");
+        assert!(result.is_none(), "cancelled task must skip blocking work");
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(permits.available_permits(), 1);
+    }
 }
 
 async fn run_with_preparation_permit<T, F>(
@@ -1765,11 +1822,50 @@ where
         .expect("preparation semaphore is never closed");
     // Move the permit into the blocking closure so cancelling the caller future (e.g. a
     // search recommendation timeout) cannot release the permit before the blocking thread
-    // finishes and trims its heap.
+    // finishes. Throttled heap trimming runs at most once every 3s (never per-prep storm),
+    // alongside full release on settle (`release_caches`).
     magnitude_service_utils::blocking::run(move || {
-        let _permit = permit;
-        let output = work();
-        crate::allocator::release_now();
+        let output = {
+            let _permit = permit;
+            work()
+        };
+        crate::allocator::release_throttled();
+        output
+    })
+    .await
+}
+
+async fn run_with_preparation_permit_cancellable<T, F>(
+    permits: &Arc<tokio::sync::Semaphore>,
+    cancelled: &Arc<std::sync::atomic::AtomicBool>,
+    work: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let permit = Arc::clone(permits)
+        .acquire_owned()
+        .await
+        .expect("preparation semaphore is never closed");
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let cancelled = Arc::clone(cancelled);
+    magnitude_service_utils::blocking::run(move || {
+        let output = {
+            let _permit = permit;
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some(work())
+        };
+        crate::allocator::release_throttled();
         output
     })
     .await

@@ -497,6 +497,7 @@ fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T](hidden: &t
 native gated_delta_project_convolved for metal from "metal/gated_delta_project_convolved.metal":
     static (H, PT, NM, NK, NV, W, C)
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight)
+    restate arithmetic SMALL in [0] default 0
     restate gemv_rows ROWS in [2, 1, 4] default 2
     restate gemv_pair ROWS in [2, 1, 4] default 2
     scratch normalized bytes (M * H * 2) when M >= MATRIX_FROM
@@ -1414,6 +1415,7 @@ fn delta_product_project_convolved[M, B, S, H, PT, NM, NK, NV, DK, DV, P, C, T](
 native delta_product_project_convolved for metal from "metal/delta_product_project_convolved.metal":
     static (H, PT, NM, NK, NV, DK, DV, P, C)
     project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight)
+    restate arithmetic SMALL in [0] default 0
     restate gemv_rows ROWS in [2, 1, 4] default 2
     restate gemv_pair ROWS in [2, 1, 4] default 2
     scratch normalized bytes (M * H * 2) when M >= MATRIX_FROM

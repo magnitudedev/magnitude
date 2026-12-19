@@ -144,15 +144,12 @@ impl Inner {
             return;
         }
         let code = request_failure_code(&error);
-        // A worker lost is reported as a load's loss is (`ResidencyWorker::loss`): its exit
-        // status and what it said of its end, a panic's message and place among it.
+        // Report immediately without blocking on `EXIT_OBSERVATION` so residency
+        // leaves `Ready` at once and never hands out a dead worker client while
+        // waiting for the OS to reap the process (`release_worker_process` reaps
+        // and logs the final exit status).
         let reason = match error {
-            RequestError::WorkerLost { .. } => {
-                let worker = Arc::clone(&supervised.worker);
-                tokio::task::spawn_blocking(move || worker.loss(&error))
-                    .await
-                    .expect("a worker's loss is composed without a panic")
-            }
+            RequestError::WorkerLost { .. } => supervised.worker.loss_now(&error),
             error => error.to_string(),
         };
         self.notifier.send(ResidencyNotification::WorkerFailed {
@@ -206,7 +203,7 @@ impl Inner {
 }
 
 /// The residency failure code of an engine that stopped serving.
-fn request_failure_code(error: &RequestError) -> &'static str {
+pub(super) fn request_failure_code(error: &RequestError) -> &'static str {
     match error {
         RequestError::ModelUnloaded {
             cause: UnloadCause::DeviceLost { .. },
@@ -357,5 +354,61 @@ mod tests {
         ));
         fixture.inner.ended(&instance(), lost()).await;
         assert!(fixture.notifications.try_recv().is_err());
+    }
+
+    /// Issue #696 (Bug 2A): `MemorySupervisor::ended` must emit `WorkerFailed`
+    /// immediately via non-blocking `loss_now()` without awaiting blocking
+    /// `loss()` / `EXIT_OBSERVATION` when the worker process has not exited yet.
+    #[tokio::test]
+    async fn worker_loss_notifies_immediately_without_blocking_on_exit_observation() {
+        struct SlowLossWorker;
+        impl ResidencyWorker for SlowLossWorker {
+            fn pid(&self) -> Option<u32> {
+                Some(4242)
+            }
+            fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                Ok(None)
+            }
+            fn terminate(&self, _code: &str, _reason: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn shutdown(&self) {}
+            fn answered_shutdown(&self) -> bool {
+                false
+            }
+            fn loss(&self, _error: &dyn std::fmt::Display) -> String {
+                panic!("supervisor must NOT invoke blocking loss() on live supervision path");
+            }
+            fn loss_now(&self, error: &dyn std::fmt::Display) -> String {
+                format!("{error}; immediate diagnostics")
+            }
+        }
+
+        let mut fixture = fixture();
+        *fixture.inner.lock() = Some(Supervised {
+            instance_id: instance(),
+            worker: Arc::new(SlowLossWorker),
+            engine: Arc::new(ScriptedEngine),
+        });
+        let start = std::time::Instant::now();
+        fixture
+            .inner
+            .ended(
+                &instance(),
+                RequestError::WorkerLost {
+                    reason: "the worker ended".to_owned(),
+                },
+            )
+            .await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "WorkerFailed must be emitted immediately, took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(
+            fixture.notifications.try_recv().unwrap(),
+            ResidencyNotification::WorkerFailed { failure, .. }
+                if failure.code() == "worker_exited" && failure.message().contains("immediate diagnostics")
+        ));
     }
 }

@@ -165,13 +165,13 @@ impl EngineWorker {
             DeviceHold::Share(_) => Duty::Serving,
             DeviceHold::Job(_) => Duty::Background,
         };
-        let command = launcher.command(WorkerRole::Inference, MachineBudget::host().share(duty))?;
+        let command = launcher.command(WorkerRole::Inference, duty, MachineBudget::host().share(duty))?;
         let BlockingChild {
             process,
             stdin,
             ipc_read,
             stderr,
-        } = launcher.spawn_blocking_io(command)?;
+        } = launcher.spawn_blocking_io_with_duty(duty, command)?;
         let pid = process_id(&process);
         log_start(pid);
         let worker = Arc::new(Self {
@@ -199,6 +199,14 @@ impl EngineWorker {
             .lock()
             .expect("diagnostic tail lock")
             .text()
+    }
+
+    fn format_loss(&self, error: &dyn std::fmt::Display, exit: Option<ExitStatus>) -> String {
+        let exit = exit.map_or_else(String::new, |status| format!("; worker {status}"));
+        match self.diagnostics() {
+            diagnostics if diagnostics.is_empty() => format!("{error}{exit}"),
+            diagnostics => format!("{error}{exit}; worker diagnostics: {diagnostics}"),
+        }
     }
 
     /// Prove retired a worker that reported its outcome and is exiting on its own
@@ -351,13 +359,17 @@ impl JobWorker {
     /// Spawn an `inference-worker` process, as background work, with the host end of its
     /// transport.
     pub fn spawn(launcher: &WorkerLauncher) -> anyhow::Result<(Self, HostEnd)> {
-        let command = launcher.command(WorkerRole::Inference, MachineBudget::host().share(Duty::Background))?;
+        let command = launcher.command(
+            WorkerRole::Inference,
+            Duty::Background,
+            MachineBudget::host().share(Duty::Background),
+        )?;
         let BlockingChild {
             process,
             stdin,
             ipc_read,
             stderr,
-        } = launcher.spawn_blocking_io(command)?;
+        } = launcher.spawn_blocking_io_with_duty(Duty::Background, command)?;
         let pid = process_id(&process);
         log_start(pid);
         let worker = Self {
@@ -431,11 +443,17 @@ impl ResidencyWorker for EngineWorker {
     }
 
     fn loss(&self, error: &dyn std::fmt::Display) -> String {
-        let exit = self.ended_status().map_or_else(String::new, |status| format!("; worker {status}"));
-        match self.diagnostics() {
-            diagnostics if diagnostics.is_empty() => format!("{error}{exit}"),
-            diagnostics => format!("{error}{exit}; worker diagnostics: {diagnostics}"),
-        }
+        self.format_loss(error, self.ended_status())
+    }
+
+    fn loss_now(&self, error: &dyn std::fmt::Display) -> String {
+        self.format_loss(error, self.try_wait().ok().flatten())
+    }
+
+    fn connection_closed(&self) -> bool {
+        self.client
+            .get()
+            .is_some_and(|client| !client.unloaded() && client.check().is_err())
     }
 
     fn terminate(&self, code: &str, reason: &str) -> std::io::Result<()> {

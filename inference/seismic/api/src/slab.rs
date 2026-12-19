@@ -268,6 +268,20 @@ impl SlabTensor {
         self.store.permute_slots(moves, scratch_slot, charges.inner())
     }
 
+    /// Preemptible variant of [`Self::permute_slots`]: polls `stop` between
+    /// bounded copy waves and returns the exact `(from_slot, to_slot)` moves
+    /// physically completed on the device.
+    pub fn permute_slots_until(
+        &self,
+        moves: &[(usize, usize)],
+        scratch_slot: Option<usize>,
+        charges: &Charges,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<(usize, usize)>, TensorError> {
+        self.store
+            .permute_slots_until(moves, scratch_slot, charges.inner(), stop)
+    }
+
     /// Free slot `index`: its table entries name the pool's zero slab from
     /// now, and its granule returns to the pool once no view of it remains
     /// and the device work submitted by then completes, so work in flight

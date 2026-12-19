@@ -2814,3 +2814,566 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
         panic!("watchdog tripped during GPU prefill forced-wrap test:\n{report}");
     }
 }
+
+/// Regression for Issue #696 (Bugs 1A, 1B, 1C + unpin wakeup) under real
+/// `Placer::Tier` + `tier_copy_dma = true` watcher threads:
+/// 1. **Bug 1A**: `0..lent` slot 0 holds a VRAM-only expert (write-back priced)
+///    and is pinned by a `HitRecordLease` when `Scratch::publish` runs, so
+///    `backs_queued()` is initially empty and `Residency::keep` sleeps. When
+///    `HitRecordLease::release()` runs (with NO manual `events.notify()`),
+///    `Scratch::lease()` queues the write-back (`progressed = true`),
+///    `Requests::pass` posts it via `link.post_backs()`, `Copies` completes it,
+///    and `take_prefill_sync` succeeds with zero stall.
+/// 2. **Bug 1B**: `0..lent` slot 0 is a deferred `Record::DemandLanding` in
+///    `draining_demand` pinned by a `ConsumerLease` (with `promoting`,
+///    `releasing`, `staging` all empty). When `ConsumerLease` drops (with NO
+///    manual `events.notify()`), `directory.moving() == true` causes
+///    `Requests::pass` to drain it and acquire the lease, publishing
+///    `PrefillReady` with zero stall.
+/// 3. **Bug 1C**: `LinkMover::advance` posts `backs_queued()` even when
+///    `shared.copy` (`line(core, shared)`) is `None`.
+#[test]
+fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_deadlock() {
+    use crate::experts::conveyor::{Carrier, Lending, LentPool};
+    use crate::experts::directory::{BankRecord, HostRecord, WriteBack};
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::map::{LandingMap, StampedMap};
+    use crate::experts::source::{ExpertSource, Records};
+    use crate::experts::transport::{DestSlot, PassKey, PassReaderEvent, ReaderId};
+    use crate::experts::watcher::steps::StepRoute;
+    use crate::experts::watcher::{
+        Extents, Group, Layer, ListRecords, LoadWords, PlacedLayerWords, Pool, Steps, StoredPart, StoredTensor, Watcher, WatcherParts,
+    };
+    use crate::experts::{ExchangeTable, LandingList, ListBounds, Words};
+    use crate::planning::Placer;
+    use magnitude_kernels::constants;
+    use seismic::{Element, Tensor};
+    use std::sync::{Arc, Mutex};
+
+    const EXP: usize = 8;
+    const LENT: usize = 2;
+    const CONV_RECS: u64 = 2;
+    const STAGING: u32 = 2;
+    const BANK_RECS: u64 = 4;
+    const HOST_RECS: u32 = 5;
+
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let words = |count: u64, initial| cpu_words(&device, count, initial);
+    let file = std::env::temp_dir().join(format!("expert-watcher-issue-696-{}", std::process::id()));
+    let file_bytes = (0..3usize)
+        .flat_map(|kind| (0..EXP).flat_map(move |e| [(30 * kind + e + 1) as u8; RECORD as usize]))
+        .collect::<Vec<_>>();
+    std::fs::write(&file, file_bytes).unwrap();
+
+    let region_words = RegionWords {
+        flight: crate::FlightDepth::PIPELINED.steps(1),
+        choices: 2,
+        rounds: 1,
+        sites: crate::FlightDepth::PIPELINED.steps(1),
+    };
+    let steps = Arc::new(Steps::new(crate::FlightDepth::PIPELINED, 1, crate::experts::exchange::Pulse::driven()));
+    let transport = crate::experts::transport::ExpertTransport::new_registry_only();
+    let copies = crate::experts::copies::Copies::with_transport(
+        seismic::Transfer::new(&device).unwrap(),
+        steps.events().clone(),
+        Arc::downgrade(&transport),
+    );
+    let tier_total = HOST_RECS + LENT as u32;
+    let shared_rows = |n: u64| Tensor::shared(&charges, Element::i32(), &[n, RECORD / 4]).unwrap();
+    let host_tier_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(u64::from(tier_total))).collect();
+    let bank_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(BANK_RECS)).collect();
+    let scratch_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(EXP as u64)).collect();
+    let staging = Tensor::shared(&charges, Element::i32(), &[u64::from(STAGING) * 3 * (RECORD / 4)]).unwrap();
+    let conveyor_tensor = Tensor::shared(&charges, Element::i32(), &[CONV_RECS * 3 * (RECORD / 4)]).unwrap();
+    let view = |tensor: &Tensor, kind: u64, records: u64| {
+        let region = tensor.region(Element::i32(), &[records, RECORD / 4], kind * records * RECORD).unwrap();
+        Records::rows(&region, RECORD, records).unwrap()
+    };
+    let pools: Vec<Pool> = (0..3).map(|k| Pool { staging: view(&staging, k, u64::from(STAGING)) }).collect();
+    let conveyors: Vec<Records> = (0..3).map(|k| view(&conveyor_tensor, k, CONV_RECS)).collect();
+    let carrier = Carrier {
+        records: CONV_RECS as usize,
+        slots: 0,
+        lending: Lending {
+            group: 0,
+            pools: conveyors.iter().map(|p| LentPool { record: RECORD, offset: 0, conveyor: p.bytes() }).collect(),
+            scratch: Vec::new(),
+            seeded_from: None,
+        },
+        pools: conveyors,
+    };
+    let tier_tensors: Vec<TierTensor> = host_tier_backing
+        .iter()
+        .map(|t| TierTensor::new(Records::rows(t, RECORD, u64::from(tier_total)).unwrap(), Element::i32(), Element::i32(), [1, RECORD / 4], RECORD).unwrap())
+        .collect();
+    let bank_views: Vec<Records> = bank_backing
+        .iter()
+        .map(|t| Records::rows(t, RECORD, BANK_RECS).unwrap())
+        .collect();
+    let stored_tensor = |kind: usize| StoredTensor {
+        parts: vec![StoredPart { file: 0, base: kind as u64 * EXP as u64 * RECORD, pitch: RECORD, bytes: RECORD }],
+        pool: kind,
+    };
+    let map = StampedMap::new(words(EXP as u64 * constants::MAP_WORDS, 0));
+    let tier_map = words(EXP as u64, -1);
+    let scratch_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.scratch().words()), region_words.scratch(), steps.pulse()).unwrap();
+    let file_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.file().words()), region_words.file(), steps.pulse()).unwrap();
+    let window_table = words(EXP as u64, -2);
+    let flag_words = words(EXP as u64, 0);
+    let layer = Layer {
+        group: 0,
+        stack: 0,
+        next_visit: None,
+        draft: false,
+        direct_tier: false,
+        experts: EXP,
+        layer_window: EXP,
+        map: map.view().clone(),
+        file: file_table,
+        scratch: scratch_table.clone(),
+        routing: words(region_words.flight * region_words.routing_words(), 0),
+        keys: words(region_words.flight * constants::VERIFY_ROWS * EXP as u64, 0),
+        policy: words(constants::POLICY_WORDS, 0),
+        front: words(region_words.ring_words(), 0),
+        site: None,
+        stored: (0..3).map(stored_tensor).collect(),
+        slots: None,
+        scratch_tensors: Some(scratch_backing.clone()),
+        scratch_form: vec![0; 3],
+        landing: None,
+        rounds: vec![LandingList::new(
+            words(constants::LANDING_ENTRY(CONV_RECS), 0),
+            ListBounds { from: CONV_RECS, to: EXP as u64, lent: 0 },
+        )],
+        lists: ListRecords { bank: BANK_RECS, tier: u64::from(tier_total) },
+        tiered: words(constants::LIST_ENTRY(EXP as u64), 0),
+        seeds: words(constants::LIST_ENTRY(EXP as u64), 0),
+        windows: vec![window_table.clone()],
+    };
+    let tripped = Arc::new(Mutex::new(None::<String>));
+    let tripped_cb = tripped.clone();
+    let watcher = Watcher::start_with_bounds(
+        WatcherParts {
+            layers: vec![layer],
+            footprints: Vec::new(),
+            group_reads: vec![PlacedLayerWords { group_reads: words(crate::FlightDepth::PIPELINED.steps(1) * EXP as u64, 0), stride: EXP }],
+            groups: vec![Group {
+                commits: words(BANK_RECS, 0),
+                tier: Some(tier_tensors),
+                bank: bank_views,
+                records: BANK_RECS as usize,
+            }],
+            load: LoadWords { flags: vec![flag_words.clone()] },
+            pools,
+            extents: Extents {
+                widest: EXP,
+                windows: 1,
+                window_rounds: 1,
+                pass_launches: 1,
+                round_records: CONV_RECS as usize,
+                words: region_words,
+                selected: 2,
+                decode_rows: 1,
+                demand: region_words.choices as usize,
+                placer: Placer::Tier,
+                tier_copy_dma: true,
+                recording: false,
+            },
+            slots: Arc::new(std::sync::atomic::AtomicU64::new(BANK_RECS)),
+            target_vram_slots: None,
+            host_slots: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            whole: false,
+            staging: STAGING,
+            host: crate::experts::directory::HostTier {
+                records: vec![tier_total],
+                lent: vec![LENT as u32],
+                reserve: STAGING as usize,
+                placement: crate::experts::directory::Placement::Tier {
+                    bank_maps: vec![map],
+                    tier_maps: vec![LandingMap::Tier(tier_map)],
+                    lent: (0, LENT),
+                    stage_slots: vec![0],
+                },
+            },
+            carrier,
+            source: ExpertSource::open(std::slice::from_ref(&file), &seismic_io::Urgent { parts: vec![RECORD], records: 1 }).unwrap(),
+            compute: crate::experts::HostCompute::start(Vec::new(), &crate::experts::ComputeThreads::unplaced(vec![vec![0, 1]])).unwrap(),
+            copier: Some(super::Copier { copies: copies.clone() }),
+            steps: steps.clone(),
+            spans: false,
+            line: None,
+            transport: transport.clone(),
+            prefill_converter: None,
+            mirror: None,
+            trip: Box::new(move |report: String| {
+                *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+            }),
+        },
+        Box::new(|| crate::experts::exchange::Bounds {
+            lane: crate::experts::exchange::Bound {
+                limit: Duration::from_secs(3),
+                derivation: "issue #696 prefill lease deadlock test".into(),
+            },
+            volumes: crate::watched::VolumeBound(None),
+        }),
+    )
+    .unwrap();
+
+    // Populate HostTier with experts 0..4 so prefill needs zero NVMe wait, and
+    // price write-backs so evicting a VRAM-only expert from `0..lent` emits
+    // `Exit::written_back` -> `Back { batch: None }`. Notice `shared.copy` is
+    // deliberately left `None` here to simultaneously exercise Bug 1C!
+    let wb_price = WriteBack {
+        terms: magnitude_cost_model::Terms { compute: 0.01, drive: 0.05, link: 0.001, cpu: 0.0, memory: 0.001 },
+        drive: 1e-2,
+        link: 1e-6,
+        demand_stall: 0.01,
+    };
+    {
+        let mut state = residency::lock(&watcher.state);
+        for expert in 0..2usize {
+            let Claim::Taken(grant) = state.core.directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+                panic!("host tier has room for expert {expert}");
+            };
+            grant.map();
+            state.core.directory.landed(0, HostRecord(grant.record()), expert, Some(1));
+        }
+        // Record reuse for experts 4 and 5 so `WriteBack::pays` returns true when
+        // evicting VRAM-only experts 4 and 5 into a free HostTier slot.
+        {
+            let mut times = state.core.directory.time().lock();
+            for step in 1..=6u64 {
+                if times.clock.latest() < Some(step) {
+                    times.register(step, crate::experts::horizon::Advance::Known(crate::experts::horizon::Tokens::new(1.0)));
+                }
+            }
+            drop(times);
+            let mut reuse = state.core.directory.reuse_now();
+            for step in 1..=6u64 {
+                let read = crate::experts::directory::RoutedRead {
+                    sequence: step,
+                    layer: 0,
+                    experts: vec![4, 5],
+                    choices: 2,
+                };
+                reuse.read(&read, None, crate::experts::reuse::Evidence::Decode);
+            }
+        }
+        // Hold expert 5 directly in lent bank slot 0 as VRAM-only (not in HostTier),
+        // with write-backs priced so leasing slot 0 MUST queue a D2H write-back!
+        state.core.directory.price_write_backs(0, Some(wb_price));
+        state.core.directory.hold_at_home_for_test((0, 5), 0);
+        assert_eq!(
+            state.core.directory.located(0, 5),
+            crate::experts::host_records::Located::Lacked,
+            "expert 5 must start VRAM-only so leasing slot 0 emits a real write-back"
+        );
+    }
+
+    // --- Scenario 1 (Bug 1A + Bug 1C): HitRecordLease pins lent slot 0 during publish ---
+    let hit_pin = transport.pin_hit_record(DestSlot { group: 0, slot: 0 });
+    {
+        let group1 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq1 = group1[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, if e < 2 { 1 } else { 0 });
+        }
+        scratch_table.request(seq1, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+
+        // Wait until publish has run and parked awaiting_lease with backs_queued empty.
+        eventually("awaiting lease behind hit_pin", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.awaiting_lease(&state.core) && state.core.directory.backs_queued().is_empty()
+        });
+        // Give Residency::keep time to settle into events.wait(seen).
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Release HitRecordLease WITHOUT manually notifying events!
+        // Must wake watcher, queue write-back (with shared.copy == None!),
+        // post write-back via Requests::pass / LinkMover::advance, drain,
+        // acquire lease, and publish PrefillReady.
+        hit_pin.release();
+
+        let ready = transport.take_prefill_sync(0, seq1, 0).expect("Bug 1A/1C: prefill must not deadlock");
+        {
+            let state = residency::lock(&watcher.state);
+            assert!(
+                matches!(
+                    state.core.directory.located(0, 5),
+                    crate::experts::host_records::Located::Kept(_)
+                ),
+                "Bug 1A/1C: VRAM-only expert 5 evicted from lent slot 0 must have been written back to HostTier"
+            );
+        }
+        let key = PassKey { generation: ready.generation, group: seq1, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(1) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(1) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group1 {
+            step.complete().unwrap();
+        }
+        eventually("scenario 1 retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none() && copies.idle()
+        });
+    }
+
+    // --- Scenario 2 (Bug 1B): Deferred DemandLanding in 0..lent with empty promoting/releasing/staging ---
+    let consumer_lease = {
+        let mut state = residency::lock(&watcher.state);
+        // Ensure lent slot 0 is Free and claim it as DemandLanding, then defer release while pinned.
+        let (ids, _slots, mut leases) = transport.begin_demand_transfers(0, 0, &[(0, 0, Some((0, 0)))]);
+        transport.complete_dma(ids[0]);
+        let lease = leases.pop().unwrap();
+        let slot = state
+            .core
+            .directory
+            .claim_demand_landing_slot_for_test(0, 0, Some((0, 0)))
+            .expect("expected lent slot 0 free for demand landing");
+        assert_eq!(slot, 0);
+        state.core.directory.release_demand_landing(0, 0, false); // defers into draining_demand
+        assert!(state.core.directory.moving(), "Bug 1B: draining_demand must mark directory.moving() == true");
+        lease
+    };
+    {
+        let group2 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq2 = group2[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, if e < 2 { 1 } else { 0 });
+        }
+        scratch_table.request(seq2, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+
+        eventually("awaiting lease behind draining_demand", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.awaiting_lease(&state.core) && state.core.directory.moving()
+        });
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Drop ConsumerLease WITHOUT manual events.notify()!
+        drop(consumer_lease);
+
+        let ready = transport.take_prefill_sync(0, seq2, 0).expect("Bug 1B: draining_demand must drain and lease");
+        let key = PassKey { generation: ready.generation, group: seq2, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(2) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(2) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group2 {
+            step.complete().unwrap();
+        }
+        eventually("scenario 2 retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    // --- Scenario 3 (Bug 1C direct): LinkMover::advance posts backs_queued when shared.copy is None ---
+    {
+        let mut state = residency::lock(&watcher.state);
+        assert!(watcher.shared().copy.lock().unwrap().is_none(), "shared.copy must be None");
+        // Pick an expert that is currently VRAM-only (`Located::Lacked` in HostTier)
+        // and place it into a free bank slot so `exit_now` emits `Exit::written_back`.
+        let wb_expert = (4..EXP)
+            .find(|&e| {
+                state.core.directory.located(0, e) == crate::experts::host_records::Located::Lacked
+                    && state.core.directory.held(0, e).is_none()
+            })
+            .expect("expected a VRAM-only expert not yet covered into partial HostTier");
+        {
+            let mut times = state.core.directory.time().lock();
+            for step in 10..=16u64 {
+                if times.clock.latest() < Some(step) {
+                    times.register(step, crate::experts::horizon::Advance::Known(crate::experts::horizon::Tokens::new(1.0)));
+                }
+            }
+            drop(times);
+            let mut reuse = state.core.directory.reuse_now();
+            for step in 10..=16u64 {
+                let read = crate::experts::directory::RoutedRead {
+                    sequence: step,
+                    layer: 0,
+                    experts: vec![wb_expert],
+                    choices: 1,
+                };
+                reuse.read(&read, None, crate::experts::reuse::Evidence::Decode);
+            }
+        }
+        let free_slot = (0..BANK_RECS as usize)
+            .find(|&s| state.core.directory.bank_held_at(0, s).is_none())
+            .expect("at least one free bank slot after scenario 2 unlend");
+        state.core.directory.hold_at_home_for_test((0, wb_expert), free_slot);
+        let exit = state.core.directory.exit_now_for_test(0, free_slot, (0, wb_expert));
+        assert!(exit.back().is_some(), "expected write-back exit for VRAM-only expert {wb_expert}");
+        state
+            .core
+            .directory
+            .release_for_test(0, BankRecord(free_slot as u32), 100, exit);
+        assert_eq!(state.core.directory.backs_queued().len(), 1);
+        let copier = super::Copier { copies: copies.clone() };
+        let crate::experts::watcher::residency::Residency { link, core, ledger, shared, prefetch, .. } = &mut *state;
+        let moved = link.advance(core, ledger, shared, &copier, None, false, prefetch.reached(), 0);
+        assert!(moved, "Bug 1C: LinkMover::advance must post backs_queued even when line() is None");
+        assert!(core.directory.backs_queued().is_empty(), "queued write-back must be posted to Copies");
+    }
+    eventually("scenario 3 write-back settles", || {
+        let state = residency::lock(&watcher.state);
+        copies.idle() && state.core.directory.backing().is_empty()
+    });
+
+    drop(watcher);
+    let _ = std::fs::remove_file(&file);
+    let report = tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(report) = report {
+        panic!("watchdog tripped during issue #696 test:\n{report}");
+    }
+}
+
+/// Rapid 1,000-cycle stress test mixing `HitRecordLease` pins, `ConsumerLease` +
+/// deferred `DemandLanding` (`draining_demand`), `Exit::written_back` releases,
+/// and `Staging` slots across `0..lent` bank lease/unlease boundaries.
+#[test]
+fn issue_696_stress_1000_lease_unlease_hit_demand_writeback_cycles() {
+    use crate::experts::directory::{Directory, HostRecord, HostTier, Placement, Point, WriteBack};
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::map::{LandingMap, StampedMap};
+    use crate::experts::transport::{DestSlot, ExpertTransport, SlotReuse};
+    use crate::experts::watcher::{ScratchGroup, Steps};
+    use magnitude_kernels::constants;
+
+    let device = cpu();
+    let map = StampedMap::new(cpu_words(&device, 8 * constants::MAP_WORDS, 0));
+    let tier_map = LandingMap::Tier(cpu_words(&device, 8, -1));
+    let host = HostTier {
+        records: vec![12],
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Tier {
+            bank_maps: vec![map],
+            tier_maps: vec![tier_map],
+            lent: (0, 2),
+            stage_slots: vec![2],
+        },
+    };
+    let mut dir = Directory::new(&[6], &[0], &[8], host);
+    let wb_price = WriteBack {
+        terms: magnitude_cost_model::Terms { compute: 0.05, drive: 0.05, link: 0.001, cpu: 0.0, memory: 0.001 },
+        drive: 1e-6,
+        link: 1e-6,
+        demand_stall: 0.01,
+    };
+    dir.price_write_backs(0, Some(wb_price));
+    let steps = Steps::new(crate::FlightDepth::SERIAL, 1, crate::experts::exchange::Pulse::driven());
+    let transport = ExpertTransport::new_registry_only();
+    transport.attach_events(steps.events().clone());
+
+    for cycle in 0..1000u64 {
+        let base_step = cycle * 4 + 1;
+        let mode = cycle % 4;
+        let mut hit_pin = None;
+        let mut demand_lease = None;
+
+        match mode {
+            0 => {
+                // VRAM-only expert in lent slot 0 pinned by HitRecordLease -> write-back on unpin.
+                dir.hold_at_home_for_test((0, 7), 0);
+                hit_pin = Some(transport.pin_hit_record(DestSlot { group: 0, slot: 0 }));
+            }
+            1 => {
+                // Deferred DemandLanding in lent slot 0 pinned by ConsumerLease.
+                let (ids, _, mut leases) = transport.begin_demand_transfers(0, 0, &[(0, 0, Some((0, 0)))]);
+                transport.complete_dma(ids[0]);
+                demand_lease = leases.pop();
+                let slot = dir
+                    .claim_demand_landing_slot_for_test(0, 0, Some((0, 0)))
+                    .expect("expected lent slot 0 free");
+                assert_eq!(slot, 0);
+                dir.release_demand_landing(0, 0, false);
+                assert!(dir.moving(), "cycle {cycle}: draining_demand must set moving()");
+            }
+            2 => {
+                // Both lent slots occupied: slot 0 HitRecordLease + VRAM-only, slot 1 landed Staging.
+                dir.hold_at_home_for_test((0, 6), 0);
+                hit_pin = Some(transport.pin_hit_record(DestSlot { group: 0, slot: 0 }));
+                if dir.tier_record(0, 1).is_none() {
+                    if let Claim::Taken(grant) = dir.claim_landing(0, 1, 0, Taking::Out, (|_, _| (), |_, _| true)) {
+                        grant.map();
+                        dir.landed(0, HostRecord(grant.record()), 1, Some(base_step));
+                    }
+                }
+            }
+            _ => {
+                // Free slots -> immediate lease.
+            }
+        }
+
+        let group = ScratchGroup::at(base_step, 1);
+        let snapshot_reusable = |t: &ExpertTransport| -> Vec<bool> {
+            t.with_slot_reuse_status_waiting(|status| {
+                (0..2)
+                    .map(|slot| status(DestSlot { group: 0, slot }) == SlotReuse::Reusable)
+                    .collect()
+            })
+        };
+
+        // Initial lease attempt while pinned.
+        let r0 = snapshot_reusable(&transport);
+        let _ = dir.lease_bank_records(0, group, &r0);
+
+        // Release pins and assert unpin wakeup fires when pinned.
+        let seen = steps.events().seen();
+        let had_pin = hit_pin.is_some() || demand_lease.is_some();
+        if let Some(pin) = hit_pin.take() {
+            pin.release();
+        }
+        drop(demand_lease.take());
+        if had_pin {
+            assert_ne!(steps.events().seen(), seen, "cycle {cycle}: releasing blocking pin must notify events");
+        }
+
+        // Drain + settle write-backs + re-lease until leased().
+        for _ in 0..8 {
+            transport.with_slot_reuse_status_waiting(|status| {
+                let p = Point::whole(base_step, 0, base_step);
+                dir.drain_with_status(p, &steps, |g, s| status(DestSlot { group: g, slot: s }));
+                dir.drain_demand_landings_with_status(|g, s| status(DestSlot { group: g, slot: s }));
+            });
+            let r = snapshot_reusable(&transport);
+            let _ = dir.lease_bank_records(0, group, &r);
+            for (g, rec, _, _) in dir.backs_queued() {
+                dir.back_copy(g, rec, cycle);
+                dir.written_back(g, rec, true);
+            }
+            if dir.leased(0) {
+                break;
+            }
+        }
+        assert!(dir.leased(0), "cycle {cycle} (mode {mode}): failed to acquire bank lease");
+        dir.end_prompt_group(0);
+        // Clean up any written-back host copy of expert 6/7 so future cycles still trigger write-backs.
+        let p = Point::whole(base_step + 2, 0, base_step + 2);
+        dir.drain_with(p, &steps, |_, _| true);
+        assert!(!dir.moving(), "cycle {cycle}: directory must be idle after cycle");
+    }
+}

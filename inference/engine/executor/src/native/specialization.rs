@@ -1154,7 +1154,7 @@ mod tests {
                 "dense_output",
                 &[("A", bf16), ("DW", bf16)],
                 "A=bf16,DW=bf16",
-                &[("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0)],
+                &[("H", 2048), ("SN", 1), ("IN", 0), ("F", 5632), ("DS", 0), ("DB", 0)],
             )
             .unwrap_or_else(|e| panic!("dense_output domain_statics on {backend:?}: {e:?}"));
             dense_impl

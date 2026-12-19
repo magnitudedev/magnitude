@@ -345,18 +345,33 @@ impl Requests {
         let mut released = released_passes
             | residency.scratch.settle_prefill_copies(&mut residency.core, &self.shared);
         // If an active prompt group is waiting to acquire its lent records
-        // while promotions or write-backs are still recorded as moving, settle
-        // completed `LinkMover` copies here on the foreground thread so a
-        // prompt lease can never deadlock behind background `Residency::keep`
-        // starvation.
-        if let Some(copier) = &self.copier {
-            if residency.scratch.awaiting_lease(&residency.core) && residency.core.directory.moving() {
-                let progress = residency.prefetch.reached();
+        // while promotions, write-backs, or deferred demand landings are
+        // recorded as moving, settle completed `LinkMover` copies, cancel any
+        // unbegun copies targeting `0..lent`, and post queued write-backs here
+        // on the foreground thread so a prompt lease can never deadlock behind
+        // background `Residency::keep` starvation or lost wakeups.
+        if residency.scratch.awaiting_lease(&residency.core) && residency.core.directory.moving() {
+            let progress = residency.prefetch.reached();
+            if let Some(copier) = &self.copier {
                 released |= residency.link.settle(
                     &mut residency.core,
                     &mut residency.ledger,
                     &self.shared,
                     copier,
+                    progress,
+                );
+                if self.shared.life.ended().is_none() {
+                    released |= residency.link.cancel_unbegun_lent(&mut residency.core, copier);
+                    released |= residency.link.post_backs(
+                        &mut residency.core,
+                        &self.shared,
+                        copier,
+                    );
+                }
+            } else {
+                released |= super::link::LinkMover::drain_directory(
+                    &mut residency.core,
+                    &self.shared,
                     progress,
                 );
             }
@@ -383,7 +398,24 @@ impl Requests {
             posted,
             scratch_arrived,
         );
-        joined | released | refilled | resumed | conveyed | served
+        // Dispatch any write-backs newly queued by `Scratch::publish`,
+        // `convey`, `serve_async_dma`, or `claim_scratch` on this same
+        // foreground pass so a prompt lease never stalls waiting for
+        // `Residency::keep` to wake up and post `Back { batch: None }`.
+        let mut posted_backs = false;
+        if let Some(copier) = &self.copier {
+            if self.shared.life.ended().is_none()
+                && residency.scratch.awaiting_lease(&residency.core)
+                && !residency.core.directory.backs_queued().is_empty()
+            {
+                posted_backs = residency.link.post_backs(
+                    &mut residency.core,
+                    &self.shared,
+                    copier,
+                );
+            }
+        }
+        joined | released | refilled | resumed | conveyed | served | posted_backs
     }
 
     /// Each layer's decode and scratch requests, served in step order. What the

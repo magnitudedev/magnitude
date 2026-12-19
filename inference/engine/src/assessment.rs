@@ -301,23 +301,20 @@ impl AssessmentStructure {
     ///    (`Measured { pending: true }`).
     /// 3. Otherwise, `self.selected` (rank 0).
     pub fn next_measurement_device(&self, kernels: &Path, storage: &Path) -> &SelectedDevice {
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Pending(_)
-            )
-        }) {
-            return dev;
+        if self.devices.len() <= 1 {
+            return &self.selected;
         }
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Measured { pending: true, .. }
-            )
-        }) {
-            return dev;
+        let mut refining = None;
+        for dev in &self.devices {
+            match stored_measurements(&self.topology, &dev.info, kernels, storage) {
+                Measurements::Pending(_) => return dev,
+                Measurements::Measured { pending: true, .. } if refining.is_none() => {
+                    refining = Some(dev);
+                }
+                _ => {}
+            }
         }
-        &self.selected
+        refining.unwrap_or(&self.selected)
     }
 
     /// What this machine's stored records give assessment now: the selected
@@ -945,6 +942,8 @@ pub fn finish_model_assessment_at_tiers(
         } => (&**facts, &**execution, tiers),
     };
     let tiers = tiers_override.unwrap_or(prepared_tiers.as_slice());
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -988,6 +987,8 @@ pub fn assess_context_rungs(
             facts, execution, ..
         } => (&**facts, &**execution),
     };
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -1047,6 +1048,8 @@ pub fn assess_tight_fit_context(
     if below_floor.is_empty() {
         return Ok(None);
     }
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;

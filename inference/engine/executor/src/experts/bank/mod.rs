@@ -460,13 +460,33 @@ pub(super) fn execute_rehome(
                     loaded: Vec::new(),
                 });
                 let group_commit = committed.last_mut().expect("just pushed");
+                const REHOME_BATCH_BYTES: u64 = 16 * 1024 * 1024;
                 if !plan.moved.is_empty() {
                     let slot_moves: Vec<(usize, usize)> =
                         plan.moved.iter().map(|&(_, old, new)| (old, new)).collect();
-                    work.stores
-                        .permute_slots(group, &slot_moves, plan.free_slot, charges)
+                    let completed_moves = work
+                        .stores
+                        .permute_slots_until(group, &slot_moves, plan.free_slot, charges, stop)
                         .map_err(|error| format!("rehome permute_slots failed for group {group}: {error}"))?;
-                    group_commit.moved = plan.moved.clone();
+                    let planned_by_source: std::collections::HashMap<usize, (super::staging::Staged, usize)> = plan
+                        .moved
+                        .iter()
+                        .map(|&(staged, old, new)| (old, (staged, new)))
+                        .collect();
+                    let mut all_reached_home = completed_moves.len() == plan.moved.len();
+                    group_commit.moved.reserve(completed_moves.len());
+                    for &(old, new) in &completed_moves {
+                        let &(staged, planned_new) = planned_by_source
+                            .get(&old)
+                            .expect("permute_slots_until only reports planned source slots");
+                        if new != planned_new {
+                            all_reached_home = false;
+                        }
+                        group_commit.moved.push((staged, old, new));
+                    }
+                    if !all_reached_home || stop.load(Ordering::Acquire) {
+                        break 'plans;
+                    }
                 }
                 if !plan.from_host.is_empty() {
                     if let Some(host_stores) = &work.host_stores {
@@ -478,8 +498,9 @@ pub(super) fn execute_rehome(
                         }
                         let transfer = transfer.as_ref().expect("transfer initialized");
                         let region_count = work.stores.region_count(group);
-                        const BATCH_EXPERTS: usize = 64;
-                        for chunk in plan.from_host.chunks(BATCH_EXPERTS) {
+                        let expert_bytes: u64 = work.stores.region_bytes(group).iter().copied().sum::<u64>().max(1);
+                        let batch_experts = (REHOME_BATCH_BYTES / expert_bytes).max(1) as usize;
+                        for chunk in plan.from_host.chunks(batch_experts) {
                             if stop.load(Ordering::Acquire) {
                                 break 'plans;
                             }
@@ -532,7 +553,6 @@ pub(super) fn execute_rehome(
                         .homes
                         .as_ref()
                         .ok_or_else(|| format!("rehome disk import requested for group {group} without homes"))?;
-                    const REHOME_DISK_BATCH_BYTES: u64 = 16 * 1024 * 1024;
                     for (stack, experts) in &plan.from_disk {
                         if experts.is_empty() {
                             continue;
@@ -557,7 +577,7 @@ pub(super) fn execute_rehome(
                             })
                             .sum::<u64>()
                             .max(1);
-                        let batch_experts = (REHOME_DISK_BATCH_BYTES / expert_bytes).max(1) as usize;
+                        let batch_experts = (REHOME_BATCH_BYTES / expert_bytes).max(1) as usize;
                         let first = stack_import.home;
                         let first_usize = usize::try_from(first)
                             .map_err(|_| "an expert record exceeds the host".to_owned())?;

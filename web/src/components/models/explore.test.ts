@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest"
 import { Atom, Registry, Result } from "@effect-atom/atom-react"
 import { Option } from "effect"
 import type { AgentClient } from "@magnitudedev/client-common"
-import type { HuggingFaceRepositoryCheck, HuggingFaceSearchResult } from "@magnitudedev/sdk"
-import { dedupeResults, exploreFirst, inspectReference, listedFirst, matchingRecommendations, quickState, searchSchedule } from "./explore"
+import type { HuggingFaceRepositoryCheck, HuggingFaceSearchResult, LocalModelsState } from "@magnitudedev/sdk"
+import { POPULAR_PRELOAD_QUICK_CHECKS, dedupeResults, exploreFirst, inspectReference, listedFirst, matchingRecommendations, quickState, searchSchedule, shouldPreloadPopularModels } from "./explore"
 import type { OfferedModel } from "./expanding-model"
 import type { OfferedRecommendation } from "./recommendations"
 
@@ -21,7 +21,7 @@ const listed = makeResults(repositories)
 const setup = (
   initialTarget = 10,
   initialListed: readonly HuggingFaceSearchResult[] = listed,
-  scheduleOptions: { readonly skipFullPrefetch?: boolean; readonly hideUnchecked?: boolean } = {},
+  scheduleOptions: { readonly skipFullPrefetch?: boolean; readonly hideUnchecked?: boolean; readonly maxQuickChecks?: number } = {},
 ) => {
   const checks = new Map<string, Atom.Writable<CheckState>>(initialListed.map(item => [item.repository, Atom.make<CheckState>({ result: Result.initial(true), isStale: false })]))
   const inspected = new Map<string, Atom.Writable<{ readonly result: Result.Result<unknown, unknown> }>>(initialListed.map(item => [inspectReference(item.repository, item.commit), Atom.make({ result: Result.initial() as Result.Result<unknown, unknown> })]))
@@ -166,6 +166,58 @@ describe("Explore's search schedule", () => {
     const before = registry.get(schedule)
     registry.set(checks.get("owner/a")!, { result: Result.success(unsupported()), isStale: false })
     expect(registry.get(schedule)).not.toBe(before)
+  })
+
+  it("bounds concurrent quick checks to maxQuickChecks during gentle background preloading", () => {
+    const { registry, schedule } = setup(8, listed, {
+      skipFullPrefetch: true,
+      hideUnchecked: true,
+      maxQuickChecks: POPULAR_PRELOAD_QUICK_CHECKS,
+    })
+    const initial = registry.get(schedule)
+    expect(POPULAR_PRELOAD_QUICK_CHECKS).toBe(2)
+    expect([...initial.checks.keys()]).toEqual(["owner/a", "owner/b"])
+  })
+})
+
+describe("shouldPreloadPopularModels", () => {
+  const makeModels = (
+    residencyTag: "Unloaded" | "Loading" | "Ready" | "Stopping" | null,
+    measured = true,
+    assessed = true,
+  ): Result.Result<LocalModelsState, unknown> =>
+    Result.success({
+      models: residencyTag === null
+        ? []
+        : [{
+            modelId: "hf:test/m/m.gguf",
+            acquisitionState: {
+              _tag: "Installed",
+              residencyState: residencyTag === "Loading"
+                ? { _tag: "Loading", stage: "loading", fraction: 0.5 }
+                : { _tag: residencyTag },
+            },
+          }],
+      hidden: [],
+      preparation: {
+        measurement: measured ? { _tag: "Measured" } : { _tag: "Measuring" },
+        assessment: { complete: assessed },
+      },
+    } as unknown as LocalModelsState)
+
+  it("enables gentle preloading only when idle after measurement and catalog assessment complete", () => {
+    const hw = Result.success({})
+    expect(shouldPreloadPopularModels(hw, makeModels(null, true, true))).toBe(true)
+    expect(shouldPreloadPopularModels(hw, makeModels("Unloaded", true, true))).toBe(true)
+    expect(shouldPreloadPopularModels(hw, makeModels(null, false, true))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels(null, true, false))).toBe(false)
+  })
+
+  it("pauses hidden preloading while any local model is loading, loaded/serving, or stopping", () => {
+    const hw = Result.success({})
+    expect(shouldPreloadPopularModels(hw, makeModels("Loading"))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels("Ready"))).toBe(false)
+    expect(shouldPreloadPopularModels(hw, makeModels("Stopping"))).toBe(false)
   })
 })
 

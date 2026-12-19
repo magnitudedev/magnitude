@@ -433,8 +433,14 @@ impl HitRecordLease {
     pub(crate) fn release(mut self) {
         if self.active {
             self.active = false;
-            let mut reg = self.transport.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.release_hit_pin(self.dest, self.pin_id);
+            let wake = {
+                let mut reg = self.transport.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let unpinned = reg.release_hit_pin(self.dest, self.pin_id);
+                unpinned && std::mem::take(&mut reg.unpin_waiter)
+            };
+            if wake {
+                self.transport.notify_unpin();
+            }
         }
     }
 
@@ -452,12 +458,19 @@ impl HitRecordLease {
         if leases.is_empty() {
             return;
         }
-        let mut reg = transport.registry.lock().unwrap_or_else(|e| e.into_inner());
-        for mut lease in leases.drain(..) {
-            if lease.active {
-                lease.active = false;
-                reg.release_hit_pin(lease.dest, lease.pin_id);
+        let wake = {
+            let mut reg = transport.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_unpinned = false;
+            for mut lease in leases.drain(..) {
+                if lease.active {
+                    lease.active = false;
+                    any_unpinned |= reg.release_hit_pin(lease.dest, lease.pin_id);
+                }
             }
+            any_unpinned && std::mem::take(&mut reg.unpin_waiter)
+        };
+        if wake {
+            transport.notify_unpin();
         }
     }
 
@@ -2029,6 +2042,10 @@ struct Registry {
     /// fails after possible issue (`!refused_before_issue()`), kept pinned until
     /// device teardown so no host tier record is reused while D2H may still write it.
     quarantined_d2h_tickets: Vec<super::landing::D2hWarmTicket>,
+    /// Set under `self.registry` lock when a lease, release drain, or demand
+    /// drain observes `SlotReuse::Pinned`; cleared and notified on `events`
+    /// when a `HitRecordLease` or `ConsumerLease` subsequently unpins a slot.
+    unpin_waiter: bool,
 }
 
 impl Registry {
@@ -2082,13 +2099,16 @@ impl Registry {
         }
     }
 
-    fn release_hit_pin(&mut self, dest: DestSlot, pin_id: u64) {
+    /// Returns `true` when removing `pin_id` dropped the last hit pin on `dest`.
+    fn release_hit_pin(&mut self, dest: DestSlot, pin_id: u64) -> bool {
         if let Some(pins) = self.hit_pins.get_mut(&dest) {
             pins.remove(&pin_id);
             if pins.is_empty() {
                 self.hit_pins.remove(&dest);
+                return true;
             }
         }
+        false
     }
 
     fn slot_reuse(&self, dest: DestSlot) -> SlotReuse {
@@ -2235,6 +2255,11 @@ pub(crate) struct ExpertTransport {
     /// each generation only after its last registered GPU reader finishes.
     pass_tracker: Mutex<PassTracker>,
     decode: Option<DecodeDmaState>,
+    /// Watcher `Events` channel attached via [`Self::attach_events`] (falling
+    /// back to `decode.events`) so releasing a `HitRecordLease` or
+    /// `ConsumerLease` that blocked a prompt lease or drain wakes `Requests`
+    /// and `Residency::keep` immediately.
+    unpin_events: std::sync::OnceLock<Arc<super::events::Events>>,
     /// Background `"decode-dma-release"` worker sink registered by [`DecodeReactor`].
     /// `decode-dma-reactor` offloads all retired/aborted `Tensor` and `RawH2dHold`
     /// drops here so it never triggers synchronous CUDA `Allocation::drop`
@@ -2293,6 +2318,7 @@ impl ExpertTransport {
             prefill_ready: Condvar::new(),
             pass_tracker: Mutex::default(),
             decode: None,
+            unpin_events: std::sync::OnceLock::new(),
             decode_drop_sink: Mutex::new(None),
             decode_reactor_probe: Mutex::new(None),
             demand_in_flight: AtomicUsize::new(0),
@@ -2312,6 +2338,7 @@ impl ExpertTransport {
             prefill_ready: Condvar::new(),
             pass_tracker: Mutex::default(),
             decode,
+            unpin_events: std::sync::OnceLock::new(),
             decode_drop_sink: Mutex::new(None),
             decode_reactor_probe: Mutex::new(None),
             demand_in_flight: AtomicUsize::new(0),
@@ -2321,6 +2348,21 @@ impl ExpertTransport {
             prefill_dma_batches: AtomicU64::new(0),
             prefill_dma_skipped: AtomicU64::new(0),
         })
+    }
+
+    /// Attach the watcher's `Events` notifier so unpinning a slot that blocked
+    /// a prompt lease, release drain, or demand drain wakes `Requests::serve`
+    /// and `Residency::keep` even when `DecodeDmaState` is absent.
+    pub(in crate::experts) fn attach_events(&self, events: Arc<super::events::Events>) {
+        let _ = self.unpin_events.set(events);
+    }
+
+    fn notify_unpin(&self) {
+        if let Some(events) = self.unpin_events.get() {
+            events.notify();
+        } else if let Some(dma) = &self.decode {
+            dma.events.notify();
+        }
     }
 
     /// Update each streamed layer's [`magnitude_cost_model::TierServicePrices`]
@@ -3147,17 +3189,23 @@ impl ExpertTransport {
     /// `self.registry` lock (callers outside `Residency` call
     /// [`Self::drain_deferred_syncs`]).
     pub(crate) fn complete_dma(&self, id: TransferId) {
-        let mut reg = self.registry.lock().expect("transport registry");
-        let is_faulted = reg
-            .entries
-            .get(&id)
-            .is_none_or(|entry| matches!(entry.state, TransferState::Faulted));
-        if !is_faulted {
-            reg.set_entry_state(id, TransferState::Landed);
-        }
-        let retire = reg.entries.get(&id).is_some_and(TransferEntry::can_retire);
-        if retire {
-            reg.remove_entry(id);
+        let wake = {
+            let mut reg = self.registry.lock().expect("transport registry");
+            let is_faulted = reg
+                .entries
+                .get(&id)
+                .is_none_or(|entry| matches!(entry.state, TransferState::Faulted));
+            if !is_faulted {
+                reg.set_entry_state(id, TransferState::Landed);
+            }
+            let retire = reg.entries.get(&id).is_some_and(TransferEntry::can_retire);
+            if retire {
+                reg.remove_entry(id);
+            }
+            retire && std::mem::take(&mut reg.unpin_waiter)
+        };
+        if wake {
+            self.notify_unpin();
         }
     }
 
@@ -3184,26 +3232,34 @@ impl ExpertTransport {
         transfer_ids: &mut Vec<TransferId>,
         owner_leases: &mut Vec<ConsumerLease>,
     ) {
-        let mut reg = self.registry.lock().expect("transport registry");
-        for lease in owner_leases.drain(..) {
-            let (id, consumer_id) = (lease.transfer_id, lease.consumer_id);
-            if let Some(entry) = reg.entries.get_mut(&id) {
-                entry.consumers.remove(&consumer_id);
+        let wake = {
+            let mut reg = self.registry.lock().expect("transport registry");
+            for lease in owner_leases.drain(..) {
+                let (id, consumer_id) = (lease.transfer_id, lease.consumer_id);
+                if let Some(entry) = reg.entries.get_mut(&id) {
+                    entry.consumers.remove(&consumer_id);
+                }
+                lease.disarm();
             }
-            lease.disarm();
-        }
-        for id in transfer_ids.drain(..) {
-            if let Some(entry) = reg.entries.get(&id) {
-                assert!(
-                    matches!(entry.state, TransferState::InFlight { sync: None }),
-                    "cancel_unissued_dma called on non-unissued transfer {id:?}"
-                );
-                assert!(
-                    entry.consumers.is_empty(),
-                    "unissued transfer {id:?} (sync=None, non-joinable) must have no other consumers"
-                );
-                reg.remove_entry(id);
+            let mut removed_any = false;
+            for id in transfer_ids.drain(..) {
+                if let Some(entry) = reg.entries.get(&id) {
+                    assert!(
+                        matches!(entry.state, TransferState::InFlight { sync: None }),
+                        "cancel_unissued_dma called on non-unissued transfer {id:?}"
+                    );
+                    assert!(
+                        entry.consumers.is_empty(),
+                        "unissued transfer {id:?} (sync=None, non-joinable) must have no other consumers"
+                    );
+                    reg.remove_entry(id);
+                    removed_any = true;
+                }
             }
+            removed_any && std::mem::take(&mut reg.unpin_waiter)
+        };
+        if wake {
+            self.notify_unpin();
         }
     }
 
@@ -3524,6 +3580,33 @@ impl ExpertTransport {
         f(&mut check)
     }
 
+    /// Like [`Self::with_slot_reuse_status`], additionally arming a one-shot
+    /// wakeup on the watcher's `Events` channel under the same `registry`
+    /// mutex whenever any checked slot reports [`SlotReuse::Pinned`]. When the
+    /// blocking `HitRecordLease` or `ConsumerLease` subsequently releases, the
+    /// watcher wakes immediately with zero lost-wakeup window.
+    pub(crate) fn with_slot_reuse_status_waiting<R>(
+        &self,
+        f: impl FnOnce(&mut dyn FnMut(DestSlot) -> SlotReuse) -> R,
+    ) -> R {
+        let mut reg = self.registry.lock().expect("transport registry");
+        let mut pinned = false;
+        let out = {
+            let mut check = |dest: DestSlot| {
+                let status = reg.slot_reuse(dest);
+                if status == SlotReuse::Pinned {
+                    pinned = true;
+                }
+                status
+            };
+            f(&mut check)
+        };
+        if pinned {
+            reg.unpin_waiter = true;
+        }
+        out
+    }
+
     /// Whether [`Self::end_serving`] has been called (fatal fault or clean
     /// watcher stop).
     pub(crate) fn is_ended(&self) -> bool {
@@ -3533,15 +3616,22 @@ impl ExpertTransport {
     /// Detach a single demand consumer without cancelling pending DMA or
     /// disturbing any other consumer on the same transfer.
     fn detach_consumer(&self, id: TransferId, consumer_id: u64) {
-        let mut reg = self.registry.lock().expect("transport registry");
-        let retire = if let Some(entry) = reg.entries.get_mut(&id) {
-            entry.consumers.remove(&consumer_id);
-            entry.can_retire()
-        } else {
-            false
+        let wake = {
+            let mut reg = self.registry.lock().expect("transport registry");
+            let (unpinned, retire) = if let Some(entry) = reg.entries.get_mut(&id) {
+                let removed = entry.consumers.remove(&consumer_id);
+                let unpinned = removed && entry.consumers.is_empty();
+                (unpinned, entry.can_retire())
+            } else {
+                (false, false)
+            };
+            if retire {
+                reg.remove_entry(id);
+            }
+            (unpinned || retire) && std::mem::take(&mut reg.unpin_waiter)
         };
-        if retire {
-            reg.remove_entry(id);
+        if wake {
+            self.notify_unpin();
         }
     }
 
@@ -3694,7 +3784,7 @@ impl ExpertTransport {
 
     /// Batched [`Self::begin_demand_transfer`] for all freshly claimed demand
     /// slots in one layer in a single `self.registry` lock acquisition.
-    fn begin_demand_transfers(
+    pub(in crate::experts) fn begin_demand_transfers(
         self: &Arc<Self>,
         group: usize,
         layer: usize,

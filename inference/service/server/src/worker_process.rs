@@ -6,7 +6,8 @@ use std::process::Command;
 
 use anyhow::Context;
 
-use crate::machine_budget::ThreadShare;
+use crate::machine_budget::{Duty, ThreadShare};
+use crate::priority;
 
 /// The private subcommands the service executable runs as a contained child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,22 +120,29 @@ impl WorkerLauncher {
     }
 
     /// The role command, run on `threads` (the child's share of the machine, its
-    /// `--threads`), with parent-lifetime protection and child telemetry disabled; the caller
-    /// appends the role's own arguments.
-    pub fn command(&self, role: WorkerRole, threads: ThreadShare) -> anyhow::Result<Command> {
+    /// `--threads`) for `duty`, with parent-lifetime protection and child telemetry disabled;
+    /// the caller appends the role's own arguments.
+    pub fn command(&self, role: WorkerRole, duty: Duty, threads: ThreadShare) -> anyhow::Result<Command> {
         let mut command = Command::new(&self.executable);
         configure_parent_lifetime(&mut command)?;
+        let duty_arg = match duty {
+            Duty::Serving => "serving",
+            Duty::Background => "background",
+        };
         command
             .arg(role.subcommand())
             .arg("--threads")
             .arg(threads.get().to_string())
+            .arg("--duty")
+            .arg(duty_arg)
             .env("MAGNITUDE_OTEL", "0")
             // The engine's own reports stay on the stream the service keeps.
             .env("RUST_LOG", "error,magnitude_engine=info,magnitude_executor=info,magnitude_generation=info,magnitude_scheduler=info,seismic_vulkan=warn")
             .env_remove("MAGNITUDE_OTEL_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-            .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+            .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+            .env_remove("RAYON_NUM_THREADS");
         Ok(command)
     }
 
@@ -160,6 +168,16 @@ impl WorkerLauncher {
     /// Spawn `command` (from [`Self::command`]) contained, with a dedicated inherited IPC write
     /// pipe (blocking handles) and stdout redirected to the diagnostic `stderr` pipe.
     pub fn spawn_blocking_io(&self, command: Command) -> anyhow::Result<BlockingChild> {
+        self.spawn_blocking_io_with_duty(Duty::Serving, command)
+    }
+
+    /// Spawn `command` contained at the OS scheduling priority matching `duty` (normal priority
+    /// for [`Duty::Serving`], reduced priority for [`Duty::Background`]).
+    pub fn spawn_blocking_io_with_duty(
+        &self,
+        duty: Duty,
+        command: Command,
+    ) -> anyhow::Result<BlockingChild> {
         use magnitude_service_utils::worker_ipc::{
             SpawnedWorkerChild, WorkerDiagnostics, spawn_worker_child,
         };
@@ -168,8 +186,10 @@ impl WorkerLauncher {
             stdin,
             ipc_read,
             stderr,
-        } = spawn_worker_child(command, WorkerDiagnostics::Piped)
-            .context("failed to spawn the contained child")?;
+        } = priority::spawn_with_duty(duty, move || {
+            spawn_worker_child(command, WorkerDiagnostics::Piped)
+        })
+        .context("failed to spawn the contained child")?;
         let stderr = stderr.context("contained child stderr missing")?;
         Ok(BlockingChild {
             process,
@@ -465,13 +485,19 @@ mod tests {
         let launcher = WorkerLauncher::current().expect("service executable");
         let threads = MachineBudget::host().share(Duty::Background);
         for (role, expected_subcommand) in [(WorkerRole::Inference, "inference-worker")] {
-            let command = launcher.command(role, threads).expect("worker command");
+            let command = launcher.command(role, Duty::Background, threads).expect("worker command");
             assert_eq!(
                 command
                     .get_args()
                     .map(|argument| argument.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
-                vec![expected_subcommand.to_owned(), "--threads".to_owned(), threads.get().to_string()]
+                vec![
+                    expected_subcommand.to_owned(),
+                    "--threads".to_owned(),
+                    threads.get().to_string(),
+                    "--duty".to_owned(),
+                    "background".to_owned(),
+                ]
             );
             let parent = command
                 .get_envs()

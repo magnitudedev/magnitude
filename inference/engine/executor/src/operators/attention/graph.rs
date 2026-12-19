@@ -1917,9 +1917,11 @@ impl AttentionWeights {
                             .transpose()?,
                         indexer: (attends
                             && (read.scored
-                                || (!read.keys.gated
-                                    && !read.query_rank
-                                    && selection.indexer.query_pre_norm.is_none())))
+                                || crate::AttentionBinding::indexer_query_fusible_shape(
+                                    attends,
+                                    selection.indexer.query_pre_norm.is_some(),
+                                    !read.query_rank,
+                                )))
                             .then(|| {
                                 indexer_weights(
                                     graph,
@@ -2022,9 +2024,17 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             else {
                 return Err("fused selection entries without selection weights or block".into());
             };
-            let active_iq = fuse_iq
-                .then(|| sel_weights.indexer.as_ref().map(|i| &i.query))
-                .flatten();
+            let active_iq = if fuse_iq {
+                Some(
+                    &sel_weights
+                        .indexer
+                        .as_ref()
+                        .ok_or("fused indexer query without indexer weights")?
+                        .query,
+                )
+            } else {
+                None
+            };
             let active_ik = fuse_ik.then_some(&sel_weights.projection);
             if let Some(iq) = active_iq {
                 assert_eq!(

@@ -7571,3 +7571,242 @@ async fn model_assessor_release_caches_clears_preparations() {
     assessor.release_caches();
     assert_eq!(assessor.preparation_cache_len(), 0);
 }
+
+#[test]
+fn search_recommendation_early_exit_prunes_non_resident_and_probes_smallest_on_does_not_fit() {
+    use crate::assessment::candidates::{
+        prune_search_recommendation_queue, CancelOnDrop, ClassifiedGroup, SearchProgress,
+    };
+    use crate::assessment::CachedModelAssessment;
+    use magnitude_service_contracts::models::{
+        ColdExperts, MemoryBreakdown, ModelAssessmentId, ModelCapabilities, ModelPerformance,
+        ModelPlacement, ModelReasoningCapabilities, ModelResidency, PerformanceEvidence,
+        ProjectorVerdict, StreamedBank, StreamedBankParts,
+    };
+    use magnitude_service_models::candidate_files::{CandidateFileRole, CandidateGguf, GgufGroup};
+    use std::collections::{BTreeSet, VecDeque};
+    use std::num::NonZeroU64;
+
+    const GIB: u64 = 1 << 30;
+    const VRAM_12G: u64 = 12 * GIB;
+
+    let make_group = |name: &str, gib: u64| GgufGroup {
+        files: vec![CandidateGguf {
+            path: PathBuf::from(format!("model-{name}.gguf")),
+            size_bytes: gib * GIB,
+        }],
+    };
+    let make_classified = |name: &str, gib: u64| ClassifiedGroup {
+        group: make_group(name, gib),
+        role: CandidateFileRole::Target {
+            architecture: Some("qwen3moe".to_owned()),
+        },
+        header_digest: format!("digest-{name}"),
+        local_digest: None,
+        local_id: None,
+        quantization: Some(name.to_owned()),
+        embedded_mtp: false,
+        base_repositories: BTreeSet::new(),
+        unreadable: None,
+    };
+    let make_caps = || ModelCapabilities {
+        vision: false,
+        tools: false,
+        structured_output: false,
+        reasoning: ModelReasoningCapabilities {
+            supported: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+    };
+    let make_streamed = |tok_s: f64| CachedModelAssessment {
+        capabilities: make_caps(),
+        template_fingerprint: "tpl".to_owned(),
+        fingerprint: None,
+        profile: ModelAssessment::Fits {
+            profile: ServingProfile { context_length: 131_072 },
+            served: ServingProfile { context_length: 65_536 },
+            assessment_id: ModelAssessmentId("a".to_owned()),
+            memory: Vec::new(),
+            memory_breakdown: MemoryBreakdown {
+                weights_bytes: 20 * GIB,
+                context_bytes: GIB,
+                overhead_bytes: GIB,
+            },
+            placement: ModelPlacement {
+                device_bytes: 8 * GIB,
+                host_bytes: 12 * GIB,
+                disk_bytes: 0,
+                lookup_disk_bytes: 0,
+                mesh: None,
+            },
+            residency: ModelResidency::Streamed {
+                bank: StreamedBank::try_from(StreamedBankParts {
+                    experts: NonZeroU64::new(128).unwrap(),
+                    slots: 64,
+                    floor_slots: 16,
+                    cold_experts: ColdExperts::HostRam {
+                        cache_bytes: 12 * GIB,
+                    },
+                })
+                .unwrap(),
+                performance: ModelPerformance::Estimated {
+                    samples: vec![PerformanceEvidence {
+                        context_tokens: 50_000,
+                        estimated_tokens_per_second: tok_s,
+                    }],
+                },
+                floor_performance: ModelPerformance::Pending,
+            },
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::None,
+        },
+    };
+    let make_does_not_fit = || CachedModelAssessment {
+        capabilities: make_caps(),
+        template_fingerprint: "tpl".to_owned(),
+        fingerprint: None,
+        profile: ModelAssessment::DoesNotFit {
+            profile: ServingProfile { context_length: 131_072 },
+            shortfall: ServingProfile { context_length: 32_768 },
+            assessment_id: ModelAssessmentId("b".to_owned()),
+            memory: Vec::new(),
+            limiting_resource: "cuda:0".to_owned(),
+            deficit_bytes: 4 * GIB,
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::None,
+            tight_fit_context: None,
+        },
+    };
+
+    // Case 1: Fast Streamed MoE fit on 12 GB GPU where NO remaining quant fits < 12 GB VRAM
+    // must stop immediately instead of scanning all 20+ intermediate quants.
+    let assessed_streamed = vec![
+        (make_classified("Q8_0", 36), Some(make_streamed(22.0))),
+        (make_classified("Q6_K", 28), Some(make_streamed(24.0))),
+    ];
+    let mut remaining_large = VecDeque::from([
+        make_group("Q5_K_M", 24),
+        make_group("Q4_K_M", 20),
+        make_group("Q3_K_M", 16),
+        make_group("Q2_K", 13),
+    ]);
+    let mut probed = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_streamed,
+            &mut remaining_large,
+            &mut probed,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+    assert!(remaining_large.is_empty());
+
+    // Case 2: Fast Streamed fit on 12 GB GPU WITH a sub-12 GB quant available skips all
+    // intermediate >= 12 GB quants and checks ONLY the sub-12 GB quant(s) for Resident.
+    let mut remaining_mixed = VecDeque::from([
+        make_group("Q5_K_M", 24),
+        make_group("Q4_K_M", 20),
+        make_group("Q3_K_M", 15),
+        make_group("IQ2_XS", 10),
+        make_group("BF16", 70),
+    ]);
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_streamed,
+            &mut remaining_mixed,
+            &mut probed,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert_eq!(remaining_mixed.len(), 1);
+    assert_eq!(remaining_mixed[0].size_bytes(), 10 * GIB);
+
+    // Case 3: All-DoesNotFit probes the smallest quantized version immediately, then stops
+    // once the smallest quant also returns DoesNotFit (no 25-quant crawl).
+    let mut assessed_dnf = vec![
+        (make_classified("Q8_0", 72), Some(make_does_not_fit())),
+        (make_classified("Q6_K", 58), Some(make_does_not_fit())),
+    ];
+    let mut remaining_dnf = VecDeque::from([
+        make_group("Q5_K_M", 48),
+        make_group("Q4_K_M", 40),
+        make_group("Q3_K_M", 32),
+        make_group("Q2_K", 26),
+        make_group("BF16", 140),
+    ]);
+    let mut probed_smallest = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_dnf,
+            &mut remaining_dnf,
+            &mut probed_smallest,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert!(probed_smallest);
+    assert_eq!(
+        remaining_dnf.front().unwrap().size_bytes(),
+        26 * GIB,
+        "smallest quantized version must be promoted to front"
+    );
+    // Simulate evaluating that smallest quant as DoesNotFit -> stops immediately!
+    assessed_dnf.push((make_classified("Q2_K", 26), Some(make_does_not_fit())));
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_dnf,
+            &mut remaining_dnf,
+            &mut probed_smallest,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+
+    // Case 4: Slow Streamed fit (< 10 tok/s) on 12 GB GPU where no remaining quant fits < 12 GB
+    // probes only the smallest quant next and then stops (avoiding 8 slow giant-MoE assessments).
+    let mut assessed_slow = vec![
+        (make_classified("Q8_0", 200), Some(make_streamed(2.5))),
+        (make_classified("Q6_K", 160), Some(make_streamed(2.8))),
+    ];
+    let mut remaining_slow = VecDeque::from([
+        make_group("Q5_K_M", 135),
+        make_group("Q4_K_M", 110),
+        make_group("Q3_K_M", 85),
+        make_group("Q2_K", 60),
+    ]);
+    let mut probed_slow = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_slow,
+            &mut remaining_slow,
+            &mut probed_slow,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert!(probed_slow);
+    assert_eq!(remaining_slow.len(), 1);
+    assert_eq!(remaining_slow[0].size_bytes(), 60 * GIB);
+    assessed_slow.push((make_classified("Q2_K", 60), Some(make_streamed(4.0))));
+    remaining_slow.clear();
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_slow,
+            &mut remaining_slow,
+            &mut probed_slow,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+
+    // Case 5: CancelOnDrop flips cooperative cancellation flag on drop.
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let _guard = CancelOnDrop(Arc::clone(&flag));
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+}

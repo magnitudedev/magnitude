@@ -60,9 +60,12 @@ export const readSearchChecks = (input: {
   readonly urgent?: string | null
   /** User-intent repositories (e.g. hovered/focused) whose full quant inspection starts ahead of background work. */
   readonly priority?: readonly string[]
+  /** Maximum concurrent quick checks (defaults to `QUICK_SEARCH_CHECKS`). */
+  readonly maxQuickChecks?: number
   readonly quick: (key: string) => QuickSearchCheck
   readonly full: (key: string) => boolean
 }): SearchChecksProgress => {
+  const maxQuickChecks = Math.max(1, input.maxQuickChecks ?? QUICK_SEARCH_CHECKS)
   const listedSet = new Set(input.listed)
   const fullState = new Map<string, boolean>()
   let fullRunning = 0
@@ -92,7 +95,7 @@ export const readSearchChecks = (input: {
     const key = input.listed[index]!
     const alreadyRevealed = input.revealed?.has(key) ?? false
     if (alreadyRevealed) remainingRevealed -= 1
-    const capped = shownTotal >= input.target || running >= QUICK_SEARCH_CHECKS || urgentLoading
+    const capped = shownTotal >= input.target || running >= maxQuickChecks || urgentLoading
     if (!alreadyRevealed && capped) {
       reachedEnd = false
       if (urgentLoading && shownTotal < input.target) pausedByUrgent = true

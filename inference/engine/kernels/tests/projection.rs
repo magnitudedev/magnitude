@@ -4369,6 +4369,672 @@ fn metal_matrix_gemv_partial_k_block_matches_the_host() {
     }
 }
 
+/// Metal's MATRIX_RUNS GEMV for IQ grid weights: both carried local scales
+/// (`iq2xxs@rows32`, via `simd_shuffle_xor` carry collection) and plane local
+/// scales (`iq3xxs@rows32`, via direct bit-15 sign XOR) are admitted to
+/// `MATRIX_FROM = 2` and agree with the host reference for single
+/// (`dense_output`) and fused paired (`dense_expand`) across sub-tile, exact
+/// tile, tail, and 2-tile row counts (`M = 4, 8, 13, 16`), multi-block and
+/// split-superblock widths (`K = 256, 512, 768`), and `BATCH_PARTS = 1, 2, 4`.
+#[test]
+fn metal_matrix_runs_iq_grids_match_the_host() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let act = Act::Bf16;
+    let h = 67usize;
+    let grid_reprs = [
+        Repr::gguf(Encoding::Iq2Xxs),
+        Repr::gguf(Encoding::Iq3Xxs),
+    ];
+    for k in [256usize, 512usize, 768usize] {
+        for repr in grid_reprs {
+            let single_admitted = declared::prepared(
+                &device,
+                &dense_output::native_entry_with(dense_output::Elements {
+                    A: act.element(),
+                    DW: repr.resident(&device),
+                }),
+                &dense_output_specialization_on(
+                    &device,
+                    &[("H", h), ("F", k)],
+                    gemm_mapping(64, 64, 1),
+                )
+                .with_param("MATRIX_FROM", 2)
+                .with_param("SMALL", 0)
+                .with_launch_param(common::metal_launch::<dense_output::Entry>("batch"), "BATCH_ROWS", 1),
+            );
+            assert!(
+                single_admitted.is_ok(),
+                "MATRIX_RUNS must admit dense_output {repr:?} at K = {k}: {:?}",
+                single_admitted.err()
+            );
+            let paired_admitted = declared::prepared(
+                &device,
+                &dense_expand::native_entry_with(dense_expand::Elements {
+                    NW: Element::f32(),
+                    GW: repr.resident(&device),
+                    UW: repr.resident(&device),
+                    A: act.element(),
+                }),
+                &dense_expand_specialization_on(
+                    &device,
+                    &[("H", k), ("F", h)],
+                    gemm_mapping(64, 64, 1),
+                )
+                .with_param("MATRIX_FROM", 2)
+                .with_param("SMALL", 0)
+                .with_launch_param(common::metal_launch::<dense_expand::Entry>("batch"), "BATCH_ROWS", 1),
+            );
+            assert!(
+                paired_admitted.is_ok(),
+                "MATRIX_RUNS must admit paired dense_expand {repr:?} at K = {k}: {:?}",
+                paired_admitted.err()
+            );
+
+            let down = weight(repr, h, k, 211 + k as u64, 1.0);
+            let gate = weight(repr, h, k, 212 + k as u64, 1.0);
+            let up = weight(repr, h, k, 213 + k as u64, 1.0);
+            let norm = norm_values(k, 214 + k as u64);
+
+            // Prepare once per (k, repr, batch_parts) so we do not recompile
+            // identical Metal pipelines across every row count.
+            let prepared_parts: Vec<_> = [1u64, 2, 4]
+                .into_iter()
+                .map(|batch_parts| {
+                    let mapping = Mapping {
+                        batch_parts,
+                        ..gemm_mapping(64, 64, 1)
+                    };
+                    let out_spec = dense_output_specialization_on(
+                        &device,
+                        &[("H", h), ("F", k)],
+                        mapping,
+                    )
+                    .with_param("MATRIX_FROM", 2)
+                    .with_param("SMALL", 0);
+                    let out_kernel = declared::prepared(
+                        &device,
+                        &dense_output::native_entry_with(dense_output::Elements {
+                            A: act.element(),
+                            DW: repr.resident(&device),
+                        }),
+                        &out_spec,
+                    )
+                    .unwrap();
+                    let exp_spec = with_glu_limit(
+                        &device,
+                        dense_expand_specialization_on(&device, &[("H", k), ("F", h)], mapping),
+                        0,
+                    )
+                    .with_param("MATRIX_FROM", 2)
+                    .with_param("SMALL", 0);
+                    let exp_kernel = declared::prepared(
+                        &device,
+                        &dense_expand::native_entry_with(dense_expand::Elements {
+                            NW: Element::bf16(),
+                            GW: repr.resident(&device),
+                            UW: repr.resident(&device),
+                            A: act.element(),
+                        }),
+                        &exp_spec,
+                    )
+                    .unwrap();
+                    (batch_parts, out_kernel, exp_kernel)
+                })
+                .collect();
+
+            for rows in [1usize, 4, 8, 9, 13, 16] {
+                let mut rng = Rng::new(k as u64 + rows as u64 * 17 + 215);
+                let residual_out = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+                let product = (0..rows * k)
+                    .map(|_| act.round(rng.symmetric()))
+                    .collect::<Vec<_>>();
+                let residual_exp = uniform_values(rows * k, 216 + k as u64 + rows as u64, 1.0);
+                let out_rows = (0..rows as i32).collect::<Vec<_>>();
+
+                let (out_expected, out_bound) = dense_output_reference(
+                    device.backend(), act, &down, &residual_out, &product, &out_rows,
+                );
+                let (exp_expected, exp_bound) = dense_expand_reference(
+                    device.backend(), act, &gate, &up, &residual_exp, &norm, &out_rows, 1e-6, f32::INFINITY,
+                );
+
+                for (batch_parts, out_kernel, exp_kernel) in &prepared_parts {
+                    let out_charges = seismic::Charges::tally(&device);
+                    let out_actual = read_f32(
+                        &out_kernel
+                            .call(
+                                &out_charges,
+                                dense_output::Args {
+                                    residual: &f32_tensor(&device, &[rows, h], &residual_out),
+                                    inject: &f32_tensor(&device, &[out_rows.len(), 0], &[]),
+                                    product: &act_tensor(&device, act, &[rows, k], &product),
+                                    down_weight: &down.tensor(&device),
+                                    out_rows: &i32_tensor(&device, &[out_rows.len()], &out_rows),
+                                    down_scale: &f32_tensor(&device, &[0], &[]),
+                                    down_bound: &absent_bound(&device),
+                                },
+                            )
+                            .expect("matrix_runs dense_output failed")
+                            .value,
+                    );
+                    assert_within(
+                        &format!(
+                            "matrix_runs dense_output {repr:?} {h}x{k} rows {rows} parts {batch_parts}"
+                        ),
+                        &out_actual,
+                        &out_expected,
+                        &out_bound,
+                    );
+                    let exp_charges = seismic::Charges::tally(&device);
+                    let exp_actual = read_act(
+                        act,
+                        &exp_kernel
+                            .call(
+                                &exp_charges,
+                                dense_expand::Args {
+                                    residual: &f32_tensor(&device, &[rows, k], &residual_exp),
+                                    norm: &bf16_norm(&device, &norm),
+                                    gate_weight: &gate.tensor(&device),
+                                    up_weight: &up.tensor(&device),
+                                    out_rows: &i32_tensor(&device, &[out_rows.len()], &out_rows),
+                                    eps: 1e-6,
+                                    activation: 0,
+                                    glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                                    gate_scale: &f32_tensor(&device, &[0], &[]),
+                                    up_scale: &f32_tensor(&device, &[0], &[]),
+                                    gate_bound: &absent_bound(&device),
+                                    up_bound: &absent_bound(&device),
+                                },
+                            )
+                            .expect("matrix_runs dense_expand failed")
+                            .value,
+                    );
+                    assert_within(
+                        &format!(
+                            "matrix_runs dense_expand {repr:?} {h}x{k} rows {rows} parts {batch_parts}"
+                        ),
+                        &exp_actual,
+                        &exp_expected,
+                        &exp_bound,
+                    );
+                }
+            }
+        }
+    }
+
+    // Full-wave verify-GEMM (`SMALL = 1, SMALL_VERIFY = 1`) on Metal 4 tensor
+    // ops across M = 9, 13, 16 (TM=16, 64 threads, exact-scale F32) and M = 17
+    // (TM=32, 128 threads), derived from `device.units()`, plus explicit
+    // rejection on narrow shapes and on non-tensor-op GPUs.
+    let units = match device.properties() {
+        seismic::device::DeviceProperties::Metal(p) => p.units.get() as usize,
+        _ => unreachable!("metal_matrix_runs_iq_grids_match_the_host runs on Metal"),
+    };
+    let wide_h = ((units * 32).max(256) + 63) & !63;
+    let narrow_h = if units > 4 { 64usize } else { 0usize };
+    let wide_k = 256usize;
+    let tensor_ops = device.forms_tensor_operations();
+    for repr in [
+        Repr::gguf(Encoding::Iq2Xxs),
+        Repr::gguf(Encoding::Iq3Xxs),
+        Repr::gguf(Encoding::Q4K),
+    ] {
+        if narrow_h > 0 {
+            let narrow_spec = dense_output_specialization_on(
+                &device,
+                &[("H", narrow_h), ("F", wide_k)],
+                gemm_mapping(64, 64, 1),
+            )
+            .with_param("SMALL", 1)
+            .with_param("SMALL_VERIFY", 1);
+            assert!(
+                declared::prepared(
+                    &device,
+                    &dense_output::native_entry_with(dense_output::Elements {
+                        A: act.element(),
+                        DW: repr.resident(&device),
+                    }),
+                    &narrow_spec,
+                )
+                .is_err(),
+                "narrow N={narrow_h} (units={units}) must reject SMALL_VERIFY=1 for {repr:?}"
+            );
+        }
+
+        let vg_out_spec = dense_output_specialization_on(
+            &device,
+            &[("H", wide_h), ("F", wide_k)],
+            gemm_mapping(64, 64, 1),
+        )
+        .with_param("SMALL", 1)
+        .with_param("SMALL_VERIFY", 1);
+        let vg_out_prep = declared::prepared(
+            &device,
+            &dense_output::native_entry_with(dense_output::Elements {
+                A: act.element(),
+                DW: repr.resident(&device),
+            }),
+            &vg_out_spec,
+        );
+        if !tensor_ops {
+            assert!(
+                vg_out_prep.is_err(),
+                "non-tensor-op Metal GPU must reject SMALL_VERIFY=1 for {repr:?}"
+            );
+            continue;
+        }
+        let vg_out_kernel = vg_out_prep
+            .expect("tensor-op Metal GPU must admit full-wave SMALL_VERIFY=1 dense_output");
+
+        let vg_exp_spec = with_glu_limit(
+            &device,
+            dense_expand_specialization_on(
+                &device,
+                &[("H", wide_k), ("F", wide_h)],
+                gemm_mapping(64, 64, 1),
+            ),
+            0,
+        )
+        .with_param("SMALL", 1)
+        .with_param("SMALL_VERIFY", 1);
+        let vg_exp_kernel = declared::prepared(
+            &device,
+            &dense_expand::native_entry_with(dense_expand::Elements {
+                NW: Element::bf16(),
+                GW: repr.resident(&device),
+                UW: repr.resident(&device),
+                A: act.element(),
+            }),
+            &vg_exp_spec,
+        )
+        .expect("tensor-op Metal GPU must admit full-wave SMALL_VERIFY=1 dense_expand");
+
+        let down = weight(repr, wide_h, wide_k, 311, 1.0);
+        let gate = weight(repr, wide_h, wide_k, 312, 1.0);
+        let up = weight(repr, wide_h, wide_k, 313, 1.0);
+        let norm = norm_values(wide_k, 314);
+        for rows in [9usize, 13, 16, 17] {
+            let mut rng = Rng::new(rows as u64 * 23 + 315);
+            let residual_out = (0..rows * wide_h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let product = (0..rows * wide_k)
+                .map(|_| act.round(rng.symmetric()))
+                .collect::<Vec<_>>();
+            let residual_exp = uniform_values(rows * wide_k, 316 + rows as u64, 1.0);
+            let out_rows = (0..rows as i32).collect::<Vec<_>>();
+
+            let (out_expected, out_bound) = dense_output_reference(
+                device.backend(), act, &down, &residual_out, &product, &out_rows,
+            );
+            let out_charges = seismic::Charges::tally(&device);
+            let vg_out = read_f32(
+                &vg_out_kernel
+                    .call(
+                        &out_charges,
+                        dense_output::Args {
+                            residual: &f32_tensor(&device, &[rows, wide_h], &residual_out),
+                            inject: &f32_tensor(&device, &[out_rows.len(), 0], &[]),
+                            product: &act_tensor(&device, act, &[rows, wide_k], &product),
+                            down_weight: &down.tensor(&device),
+                            out_rows: &i32_tensor(&device, &[out_rows.len()], &out_rows),
+                            down_scale: &f32_tensor(&device, &[0], &[]),
+                            down_bound: &absent_bound(&device),
+                        },
+                    )
+                    .expect("small_verify dense_output failed")
+                    .value,
+            );
+            assert_within(
+                &format!("small_verify dense_output {repr:?} {wide_h}x{wide_k} rows {rows}"),
+                &vg_out,
+                &out_expected,
+                &out_bound,
+            );
+
+            let (exp_expected, exp_bound) = dense_expand_reference(
+                device.backend(), act, &gate, &up, &residual_exp, &norm, &out_rows, 1e-6, f32::INFINITY,
+            );
+            let vg_charges = seismic::Charges::tally(&device);
+            let vg_exp = vg_exp_kernel
+                .call(
+                    &vg_charges,
+                    dense_expand::Args {
+                        residual: &f32_tensor(&device, &[rows, wide_k], &residual_exp),
+                        norm: &bf16_norm(&device, &norm),
+                        gate_weight: &gate.tensor(&device),
+                        up_weight: &up.tensor(&device),
+                        out_rows: &i32_tensor(&device, &[out_rows.len()], &out_rows),
+                        eps: 1e-6,
+                        activation: 0,
+                        glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                        gate_scale: &f32_tensor(&device, &[0], &[]),
+                        up_scale: &f32_tensor(&device, &[0], &[]),
+                        gate_bound: &absent_bound(&device),
+                        up_bound: &absent_bound(&device),
+                    },
+                )
+                .expect("small_verify dense_expand failed")
+                .value;
+            let vg_exp_actual = read_act(act, &vg_exp);
+            assert_within(
+                &format!("small_verify dense_expand {repr:?} {wide_h}x{wide_k} rows {rows}"),
+                &vg_exp_actual,
+                &exp_expected,
+                &exp_bound,
+            );
+        }
+    }
+
+    // Non-aligned split-K (`SMALL_SPLITS = 4` on `K = 512` and `K = 768`
+    // crossing 256-column superblock boundaries) for superblock-folded
+    // `gemm_accumulate_exact` on Metal 4 (`IQ2_XXS` & `IQ3_XXS`, `M = 9, 16`).
+    if tensor_ops {
+        for repr in [Repr::gguf(Encoding::Iq2Xxs), Repr::gguf(Encoding::Iq3Xxs)] {
+            for sb_k in [512usize, 768] {
+                let sb_spec = dense_output_specialization_on(
+                    &device,
+                    &[("H", wide_h), ("F", sb_k)],
+                    gemm_mapping(64, 64, 1),
+                )
+                .with_param("SMALL", 1)
+                .with_param("SMALL_VERIFY", 1);
+                let sb_kernel = declared::prepared(
+                    &device,
+                    &dense_output::native_entry_with(dense_output::Elements {
+                        A: act.element(),
+                        DW: repr.resident(&device),
+                    }),
+                    &sb_spec,
+                )
+                .expect("tensor-op Metal GPU must admit split-K superblock SMALL_VERIFY=1");
+                let down = weight(repr, wide_h, sb_k, 401 + sb_k as u64, 1.0);
+                for rows in [9usize, 16] {
+                    let mut rng = Rng::new(rows as u64 * 31 + sb_k as u64);
+                    let residual_out = (0..rows * wide_h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+                    let product = (0..rows * sb_k)
+                        .map(|_| act.round(rng.symmetric()))
+                        .collect::<Vec<_>>();
+                    let out_rows = (0..rows as i32).collect::<Vec<_>>();
+                    let (out_expected, out_bound) = dense_output_reference(
+                        device.backend(), act, &down, &residual_out, &product, &out_rows,
+                    );
+                    let charges = seismic::Charges::tally(&device);
+                    let actual = read_f32(
+                        &sb_kernel
+                            .call(
+                                &charges,
+                                dense_output::Args {
+                                    residual: &f32_tensor(&device, &[rows, wide_h], &residual_out),
+                                    inject: &f32_tensor(&device, &[out_rows.len(), 0], &[]),
+                                    product: &act_tensor(&device, act, &[rows, sb_k], &product),
+                                    down_weight: &down.tensor(&device),
+                                    out_rows: &i32_tensor(&device, &[out_rows.len()], &out_rows),
+                                    down_scale: &f32_tensor(&device, &[0], &[]),
+                                    down_bound: &absent_bound(&device),
+                                },
+                            )
+                            .expect("split-K superblock SMALL_VERIFY=1 dense_output failed")
+                            .value,
+                    );
+                    assert_within(
+                        &format!("small_verify superblock split-K {repr:?} {wide_h}x{sb_k} rows {rows}"),
+                        &actual,
+                        &out_expected,
+                        &out_bound,
+                    );
+                }
+            }
+        }
+    }
+
+    // Subnormal binary16 execution + large-BF16-activation / small-d range test
+    // for `matrix_runs` (`IQ2_XXS` & `IQ3_XXS`, Metal 3 and Metal 4): ensures
+    // hardware does not flush binary16 subnormals (`mag * local_scale < 1024`)
+    // and `matrix_runs_restore` never overflows `acc * 2^24` when `X` is huge
+    // (~2^110) and `d` is small (~2^-10).
+    for repr in [Repr::gguf(Encoding::Iq2Xxs), Repr::gguf(Encoding::Iq3Xxs)] {
+        let rows = 8usize;
+        let k = 256usize;
+        let h = 64usize;
+        let down = weight(repr, h, k, 507, 1e-3);
+        let mut rng = Rng::new(509);
+        let residual = vec![0.0f32; rows * h];
+        let product = (0..rows * k)
+            .map(|_| act.round(rng.symmetric() * 1.0e32f32))
+            .collect::<Vec<_>>();
+        let out_rows = (0..rows as i32).collect::<Vec<_>>();
+        let (expected, bound) = dense_output_reference(
+            device.backend(), act, &down, &residual, &product, &out_rows,
+        );
+        let spec = dense_output_specialization_on(
+            &device,
+            &[("H", h), ("F", k)],
+            gemm_mapping(64, 64, 1),
+        )
+        .with_param("MATRIX_FROM", 3)
+        .with_launch_param(
+            common::metal_launch::<dense_output::Entry>("batch"),
+            "BATCH_PARTS",
+            2,
+        );
+        let kernel = declared::prepared(
+            &device,
+            &dense_output::native_entry_with(dense_output::Elements {
+                A: act.element(),
+                DW: repr.resident(&device),
+            }),
+            &spec,
+        )
+        .expect("matrix_runs large-X small-d dense_output prepare failed");
+        let charges = seismic::Charges::tally(&device);
+        let actual = read_f32(
+            &kernel
+                .call(
+                    &charges,
+                    dense_output::Args {
+                        residual: &f32_tensor(&device, &[rows, h], &residual),
+                        inject: &f32_tensor(&device, &[out_rows.len(), 0], &[]),
+                        product: &act_tensor(&device, act, &[rows, k], &product),
+                        down_weight: &down.tensor(&device),
+                        out_rows: &i32_tensor(&device, &[out_rows.len()], &out_rows),
+                        down_scale: &f32_tensor(&device, &[0], &[]),
+                        down_bound: &absent_bound(&device),
+                    },
+                )
+                .expect("matrix_runs large-X small-d dense_output failed")
+                .value,
+        );
+        assert!(
+            actual.iter().all(|v| v.is_finite()),
+            "matrix_runs large-X small-d {repr:?} overflowed to non-finite!"
+        );
+        assert_within(
+            &format!("matrix_runs large-X small-d {repr:?} {h}x{k}"),
+            &actual,
+            &expected,
+            &bound,
+        );
+    }
+
+    // Verify custom adapter `readout::ProgressiveExact` (`readout_planes_rows`)
+    // still forms cleanly on Metal 3 and Metal 4 (regression guard for
+    // `exact_step_traits` / `exact_superblock_traits` default-false traits).
+    {
+        let rp_entry = magnitude_kernels::readout_planes_rows::native_entry_with(
+            magnitude_kernels::readout_planes_rows::Elements {
+                NW: Element::bf16(),
+                A: Element::bf16(),
+            },
+        );
+        let rp_spec = declared::declared(
+            &device,
+            &rp_entry,
+            |dim| match dim {
+                "V" | "D" | "NM" => 256,
+                "PT" | "P" => 1,
+                other => panic!("unexpected readout_planes_rows static {other}"),
+            },
+            &[],
+        )
+        .expect("readout_planes_rows declaration must succeed");
+        declared::prepared(&device, &rp_entry, &rp_spec)
+            .expect("readout_planes_rows (ProgressiveExact) must compile cleanly on Metal");
+    }
+
+    // FP16-overflow-proof range test on Metal 4 tensor ops (`M = 9`, `Y = f32`):
+    // explicit raw GGUF blocks whose decoded weights exceed FP16 max (65504):
+    //   - Q8_0: d = 1024.0 (0x6400), code = 127 -> 130,048.0
+    //   - Q4_K: d = 128.0 (0x5800), dmin = 0, sc = 63, m = 0, q = 15 -> 120,960.0
+    // Must stay finite, exceed 65504 in expected output, and match `Form::F32`
+    // explicitly. Also verifies that mixed `(Q8_0, BF16)` paired segments in
+    // `short_conv_project` reject `SMALL_VERIFY = 1`.
+    if tensor_ops {
+        let rows = 9usize;
+        let k = 256usize;
+        let n = wide_h;
+        let mut x = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            x[r * k + (r * 7) % k] = 1.0;
+        }
+        let mut q8_ext = Vec::with_capacity(n * (k / 32) * 34);
+        for _ in 0..n * (k / 32) {
+            q8_ext.extend_from_slice(&0x6400u16.to_le_bytes()); // f16(1024.0)
+            q8_ext.extend_from_slice(&[127u8; 32]);
+        }
+        let mut q4k_ext = Vec::with_capacity(n * (k / 256) * 144);
+        for _ in 0..n * (k / 256) {
+            q4k_ext.extend_from_slice(&0x5800u16.to_le_bytes()); // d = f16(128.0)
+            q4k_ext.extend_from_slice(&0x0000u16.to_le_bytes()); // dmin = 0.0
+            // sc = 63, m = 0 for all 8 sub-blocks
+            q4k_ext.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x0F, 0x0F, 0x0F]);
+            q4k_ext.extend_from_slice(&[0xFFu8; 128]); // q = 15
+        }
+        for (format, ext, expected_weight) in [
+            (Format::rounded(Encoding::Q8_0), q8_ext, 130_048.0f32),
+            (Format::rounded(Encoding::Q4K), q4k_ext, 120_960.0f32),
+        ] {
+            let repr = Repr::Gguf(format);
+            let w = gguf_weight_of(format, n, k, &ext);
+            assert!(
+                w.row(0).iter().all(|&v| (v - expected_weight).abs() < 1.0),
+                "extreme {repr:?} decoded weight must equal {expected_weight}, got {}",
+                w.row(0)[0]
+            );
+            let mapping = gemm_mapping(64, 64, 1);
+            let spec = with_single_projection::<project_rows::Entry>(
+                &device,
+                scoped_projection_specialization_on::<project_rows::Entry>(
+                    &device,
+                    &[("G", 1), ("K", k), ("N", n)],
+                    mapping,
+                    true,
+                )
+                .with_static("WS", 0),
+                mapping,
+            );
+            let spec = with_absent_bounds(&device, spec, &["WB"]);
+            let spec = with_pack::<project_rows::Entry>(spec, PACK_DEFAULT)
+                .with_param("PACK", 0)
+                .with_param("SMALL", 1)
+                .with_param("SMALL_VERIFY", 1)
+                .with_launch_param(
+                    common::metal_launch::<project_rows::Entry>("batch"),
+                    "BATCH_PARTS",
+                    mapping.batch_parts,
+                );
+            let spec = with_matrix::<project_rows::Entry>(
+                &device,
+                spec,
+                &[
+                    ("A", act.element()),
+                    ("W", repr.resident(&device)),
+                    ("Y", Element::f32()),
+                ],
+            );
+            let kernel = declared::prepared(
+                &device,
+                &project_rows::native_entry_with(project_rows::Elements {
+                    A: act.element(),
+                    W: repr.resident(&device),
+                    Y: Element::f32(),
+                }),
+                &spec,
+            )
+            .expect("tensor-op Metal GPU must admit extreme-scale SMALL_VERIFY=1 project_rows");
+            let charges = seismic::Charges::tally(&device);
+            let out = read_f32(
+                &kernel
+                    .call(
+                        &charges,
+                        project_rows::Args {
+                            source: &act_tensor(&device, act, &[rows, k], &x),
+                            weight: &w.tensor(&device),
+                            weight_scale: &f32_tensor(&device, &[0], &[]),
+                            weight_bound: &absent_bound(&device),
+                        },
+                    )
+                    .expect("extreme-scale SMALL_VERIFY=1 project_rows failed")
+                    .value,
+            );
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "extreme-scale SMALL_VERIFY=1 {repr:?} overflowed to non-finite!"
+            );
+            let mut expected = Vec::with_capacity(rows * n);
+            let mut bound = Vec::with_capacity(rows * n);
+            for r in 0..rows {
+                let row_x = w.operand_rows(&x[r * k..(r + 1) * k]);
+                for col in 0..n {
+                    let (acc, products) = dot(&row_x, w.row(col));
+                    expected.push(acc as f32);
+                    bound.push(Float::F32.rounded(Form::F32.exact(&products), acc as f32));
+                }
+            }
+            assert!(
+                expected.iter().all(|v| v.abs() > 65_504.0),
+                "extreme-scale test must exceed FP16 max 65504"
+            );
+            assert_within(
+                &format!("extreme-scale SMALL_VERIFY=1 project_rows {repr:?} weight={expected_weight}"),
+                &out,
+                &expected,
+                &bound,
+            );
+        }
+
+        // Mixed paired segment in `short_conv_project` (B = Q8_0, X = BF16,
+        // C = Q8_0) must reject `SMALL_VERIFY = 1` so `gemm_paired` cannot fall
+        // back to `B = half`.
+        let sc_entry = magnitude_kernels::short_conv_project::native_entry_with(
+            magnitude_kernels::short_conv_project::Elements {
+            NW: Element::bf16(),
+            BW: Repr::gguf(Encoding::Q8_0).resident(&device),
+            CW: Repr::gguf(Encoding::Q8_0).resident(&device),
+            XW: Element::bf16(),
+            A: Element::bf16(),
+        });
+        assert!(
+            declared::declared(
+                &device,
+                &sc_entry,
+                |dim| match dim {
+                    "H" => 256,
+                    "CH" => (units * 64) as u64,
+                    "BS" | "CS" | "XS" => 0,
+                    other => panic!("unexpected short_conv_project static {other}"),
+                },
+                &[("SMALL", 1), ("SMALL_VERIFY", 1)],
+            )
+            .is_err(),
+            "mixed paired segment short_conv_project (B=Q8_0, X=BF16, C=Q8_0) must reject SMALL_VERIFY=1"
+        );
+    }
+}
+
 fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Device, repr: Repr) {
     let module = crate::common::kernels();
     let act = Act::Bf16;

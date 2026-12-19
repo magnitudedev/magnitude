@@ -271,10 +271,16 @@ mod m20_keeping_tests {
     #[test]
     fn keeping_adapts_spin_and_poll_to_measured_layer_duration() {
         let mut keeping = Keeping::new(Rested::fixed(IDLE));
-        // Unmeasured defaults to IDLE active spin.
+        // Unmeasured defaults to IDLE active spin (disabled on macOS).
+        #[cfg(target_os = "macos")]
+        assert_eq!(keeping.active_spin_budget(), Duration::ZERO);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(keeping.active_spin_budget(), IDLE);
-        // Fast 80 µs layer -> 20 µs active spin, 40 µs max poll.
+        // Fast 80 µs layer -> 20 µs active spin (0 on macOS), 40 µs max poll.
         keeping.measured_layer = Some(Duration::from_micros(80));
+        #[cfg(target_os = "macos")]
+        assert_eq!(keeping.active_spin_budget(), Duration::ZERO);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(keeping.active_spin_budget(), Duration::from_micros(20));
         assert_eq!(keeping.max_poll_bound(), Duration::from_micros(40));
         // Slow 2 ms prefill layer -> capped at 10 * IDLE (200 µs).

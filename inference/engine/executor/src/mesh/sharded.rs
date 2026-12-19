@@ -34223,8 +34223,19 @@ mod tests {
                 domain
                     .open_served(&mut bindings, req, None)
                     .expect("open served");
-                let (p1_logits, b1) =
-                    run_p1_step(domain, bindings, req, WorkKind::Prefill, toks, 0);
+                // Chunk P=1 prefill at `chunk_rows = 24` to match P=2's per-place
+                // GEMM row shape and avoid synthetic top-k router tie flips between
+                // 96/92-row and 24-row prefill passes.
+                let mut b1 = bindings;
+                let mut p1_logits = Vec::new();
+                let mut pos = 0usize;
+                for chunk in toks.chunks(chunk_rows as usize) {
+                    let (logits, b_next) =
+                        run_p1_step(domain, b1, req, WorkKind::Prefill, chunk, pos);
+                    b1 = b_next;
+                    p1_logits = logits;
+                    pos += chunk.len();
+                }
                 let (decode_logits, b2) = if follow_decode {
                     let next_tok = argmax(&p1_logits);
                     let (dlogits, b2) = run_p1_step(
@@ -34246,8 +34257,8 @@ mod tests {
                 run_case(&mut domain, bindings, RequestId(1), &exact_tokens, true);
             let (grouped_l, _, mut b2) =
                 run_case(&mut domain, b1, RequestId(2), &grouped_tail_tokens, false);
-            // For Case C (53 = 48 + 5), P=2 executes the 5-token tail via `StepRoute::Decode`
-            // (1-token decode steps), so match that route on P=1 (`48` prefill + `5 × 1` decode)
+            // For Case C (53 = 2 * 24 + 5), P=2 executes the 5-token tail via `StepRoute::Decode`
+            // (1-token decode steps), so match that route on P=1 (`2 * 24` prefill + `5 × 1` decode)
             // to avoid GEMM-vs-GEMV top-k router tie flips on synthetic weights.
             let decode_tail_l = {
                 let req = RequestId(3);
@@ -34257,14 +34268,20 @@ mod tests {
                 domain
                     .open_served(&mut b2, req, None)
                     .expect("open served C");
-                let (_, mut b_cur) = run_p1_step(
-                    &mut domain,
-                    b2,
-                    req,
-                    WorkKind::Prefill,
-                    &decode_tail_tokens[..48],
-                    0,
-                );
+                let mut b_cur = b2;
+                let mut pos = 0usize;
+                for chunk in decode_tail_tokens[..48].chunks(chunk_rows as usize) {
+                    let (_, b_next) = run_p1_step(
+                        &mut domain,
+                        b_cur,
+                        req,
+                        WorkKind::Prefill,
+                        chunk,
+                        pos,
+                    );
+                    b_cur = b_next;
+                    pos += chunk.len();
+                }
                 let mut last_logits = Vec::new();
                 for (i, &tok) in decode_tail_tokens[48..].iter().enumerate() {
                     let (dl, b_next) = run_p1_step(

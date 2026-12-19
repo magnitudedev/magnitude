@@ -1531,12 +1531,17 @@ pub(super) fn checked_block_graph_draft(
 struct PortAuditDraft {
     inner: NativeGraphMetadata,
     declared: std::collections::BTreeSet<u32>,
+    launches: Vec<(&'static str, Vec<(String, Dim)>)>,
 }
 
 #[cfg(test)]
 impl PortAuditDraft {
     fn new(backend: BackendName) -> Self {
-        Self { inner: NativeGraphMetadata::new(backend), declared: std::collections::BTreeSet::new() }
+        Self {
+            inner: NativeGraphMetadata::new(backend),
+            declared: std::collections::BTreeSet::new(),
+            launches: Vec::new(),
+        }
     }
 }
 
@@ -1601,6 +1606,11 @@ impl GraphDraft for PortAuditDraft {
         dimensions: &[(&str, impl Clone + Into<Dim>)],
         args: E::WorkflowArgs<'_>,
     ) -> Result<E::WorkflowResults, GraphError> {
+        let dims = dimensions
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone().into()))
+            .collect();
+        self.launches.push((E::NAME, dims));
         GraphDraft::enqueue::<E>(&mut self.inner, entry, dimensions, args)
     }
     fn enqueue_under<'a, E: seismic::EntryContract + 'a>(
@@ -1687,6 +1697,69 @@ pub(super) fn checked_block_graph_audit_ports(
     inputs: BlockGraphInputs<'_>,
 ) -> Result<NativeGraphMetadata, String> {
     checked_block_graph_audit_ports_and_parks(backend, slot, tap, inputs).map(|(draft, _)| draft)
+}
+
+/// Build the block graph for `inputs` and return its drafted launch names and
+/// dimension bindings (`(entry_name, [(dim_name, Dim)])`).
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(super) fn checked_block_graph_launches(
+    backend: BackendName,
+    slot: TargetBlockProgramSlot,
+    tap: Option<(u64, TapPositions)>,
+    inputs: BlockGraphInputs<'_>,
+) -> Result<Vec<(&'static str, Vec<(String, Dim)>)>, GraphError> {
+    let entries = CheckedBlockEntries::new(inputs.state, backend, slot)?;
+    let mut graph = PortAuditDraft::new(backend);
+    let (mut weights, mut constants, mut banks, mut parks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let use_unified = inputs.bank_unified_decode(backend);
+    let mut unified_decode = None;
+    let bank = layer_bank(
+        inputs.stage,
+        entries.bank.as_ref().map(CheckedBankEntries::entries::<PortAuditDraft>),
+        &mut banks,
+        &mut parks,
+        use_unified.then_some(&mut unified_decode),
+    );
+    let (shape, numbers) = inputs.constant_split(slot, &bank, tap, |_| Ok(()))?;
+    let planned = inputs.weights()?;
+    let rows = &numbers.sublayers.rows;
+    let hidden = numbers
+        .input
+        .clone()
+        .map(|carry| carry.try_map(|width| GraphDraft::port(&mut graph, Element::f32(), &[rows, &width])))
+        .transpose()?;
+    let tap_elements = [("A", shape.activation)];
+    let _ = block_graph(
+        &mut graph,
+        BlockEntries {
+            tap: shape.tap.map(|positions| TapEntry {
+                entry: &tap_elements[..],
+                collapse: numbers
+                    .sublayers
+                    .streams
+                    .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
+                    .map(|streams| (streams.streams, &[][..])),
+                positions,
+            }),
+            mixer: entries.mixer.entries()?,
+            feed_forward: FeedForwardGraph {
+                entries: entries.feed_forward.as_ref().map(block::CheckedFeedForwardEntries::entries::<PortAuditDraft>),
+                bank,
+            },
+            per_layer: entries.per_layer.as_ref().map(CheckedPerLayerEntries::entries::<PortAuditDraft>),
+            ngram: entries.ngram.as_ref().map(CheckedNGramEntries::entries::<PortAuditDraft>),
+            streams: entries.streams.as_ref().map(CheckedStreamsEntries::entries::<PortAuditDraft>),
+        },
+        hidden.as_ref().map(ResidualCarry::as_ref),
+        &shape,
+        &numbers,
+        &planned,
+        &mut weights,
+        &mut constants,
+    )?;
+    Ok(graph.launches)
 }
 
 /// Build the block graph for `inputs`, verifying every external/input port is

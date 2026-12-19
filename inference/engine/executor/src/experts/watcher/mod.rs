@@ -306,6 +306,7 @@ impl Shared {
         mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
         overflow: Arc<crate::experts::overflow::HostOverflow>,
     ) -> Arc<Self> {
+        transport.attach_events(Arc::clone(steps.events()));
         Arc::new(Self {
             steps,
             time,
@@ -1463,13 +1464,18 @@ impl Watcher {
         }
         held.core.owned_experts = owned_usize;
         held.shared.telemetry.set_owned_experts(owned_usize);
-        if let Some((start, end)) = owned_usize {
-            let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
-                .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)
-                .collect();
-            held.core
-                .directory
-                .restrict_owned_experts(|stack, expert| stack_draft[stack] || (start..end).contains(&expert));
+        match owned_usize {
+            Some((start, end)) => {
+                let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
+                    .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)
+                    .collect();
+                held.core
+                    .directory
+                    .restrict_owned_experts(|stack, expert| stack_draft[stack] || (start..end).contains(&expert));
+            }
+            None => {
+                held.core.directory.restrict_owned_experts(|_, _| true);
+            }
         }
         Ok(())
     }

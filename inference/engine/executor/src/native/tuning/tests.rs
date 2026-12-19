@@ -989,7 +989,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
         image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
-    let statics = [("H", 8), ("F", 16), ("DS", 0), ("DB", 0)]
+    let statics = [("H", 8), ("SN", 1), ("IN", 0), ("F", 16), ("DS", 0), ("DB", 0)]
         .into_iter()
         .fold(NativeSpecialization::new(), |spec, (name, value)| {
             spec.with_static(name, value)
@@ -1254,8 +1254,13 @@ impl EntryTuning for FakeCase {
             panic!("the engine holds candidates to fidelity margin, not {validation:?}")
         };
         assert_eq!(activation, Some(DType::BF16));
+        let mut case = self.clone();
+        for (name, value) in statics.params() {
+            case.defaults.params.insert(name.clone(), *value);
+            case.chosen.params.insert(name.clone(), *value);
+        }
         Ok(Box::new(FakeSearch {
-            case: self.clone(),
+            case,
             margin_bits,
             specs: Vec::new(),
             formed: false,
@@ -3358,25 +3363,36 @@ fn units_measure_baselines_before_search() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let first_candidate = pieces
-        .iter()
-        .position(|(_, stage)| *stage != seismic::Stage::Discovery)
-        .expect("a candidate is measured");
     assert!(
-        pieces[first_candidate..]
-            .iter()
-            .all(|(_, stage)| *stage != seismic::Stage::Discovery)
+        pieces.iter().any(|(_, stage)| *stage != seismic::Stage::Discovery),
+        "at least one candidate is measured: {pieces:?}"
     );
-    assert!(
-        pieces[..first_candidate]
+    for unit in ["small", "large"] {
+        let unit_stages: Vec<_> = pieces
             .iter()
-            .any(|(binding, _)| binding == "small")
-    );
-    assert!(
-        pieces[..first_candidate]
+            .filter(|(binding, _)| binding == unit)
+            .map(|(_, stage)| *stage)
+            .collect();
+        let first_discovery = unit_stages
             .iter()
-            .any(|(binding, _)| binding == "large")
-    );
+            .position(|stage| *stage == seismic::Stage::Discovery)
+            .unwrap_or_else(|| panic!("{unit} must measure a discovery baseline: {unit_stages:?}"));
+        if let Some(first_search) = unit_stages
+            .iter()
+            .position(|stage| *stage != seismic::Stage::Discovery)
+        {
+            assert!(
+                first_discovery < first_search,
+                "{unit} must measure discovery before candidate search: {unit_stages:?}"
+            );
+            assert!(
+                unit_stages[first_search..]
+                    .iter()
+                    .all(|stage| *stage != seismic::Stage::Discovery),
+                "{unit} must complete discovery before candidate search: {unit_stages:?}"
+            );
+        }
+    }
     let shares = tuner
         .conclude()
         .iter()
@@ -5890,20 +5906,21 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
     assert!(!down.bindings().contains(",E="));
 }
 
-/// Regression for Bug D (Wave-2 `recount()` budget starvation):
-/// `recount_reserve_for` reserves a bounded tail slice (`min(budget / 10, 6 s)`)
-/// so a Wave-2 `recount()` after Wave 1 exhausts its budget still gets positive
-/// optional-search budget to qualify stale `follows` dependants instead of
-/// falling back to unqualified `CanonicalFallback`.
+/// Regression for Wave-1 budget starvation vs Wave-2 `recount()` starvation:
+/// 1. Wave 1 keeps its full `settings.budget` even when provisional `follows`
+///    dependants exist (`!tuner.provisional.is_empty()`), so slow-compiling
+///    tail Wave-1 units are never starved into unqualified fallback.
+/// 2. When Wave 1 exhausts `settings.budget` and leaves stale `follows`
+///    dependants (`tuner.stale()`), Wave-2 `recount()` still receives its
+///    additive bounded grace window (`min(budget / 10, 6 s)`) and qualifies
+///    the recounted dependant.
 #[test]
-fn recount_reserve_preserves_wave2_budget_when_provisional() {
-    assert_eq!(recount_reserve_for(Duration::ZERO), Duration::ZERO);
-    assert_eq!(recount_reserve_for(Duration::from_secs(20)), Duration::from_secs(2));
-    assert_eq!(recount_reserve_for(Duration::from_secs(60)), Duration::from_secs(6));
-    assert_eq!(recount_reserve_for(Duration::from_secs(120)), Duration::from_secs(6));
+fn recount_grace_preserves_full_wave1_budget_and_qualifies_stale_wave2_dependants() {
+    assert_eq!(recount_grace_for(Duration::ZERO), Duration::ZERO);
+    assert_eq!(recount_grace_for(Duration::from_secs(20)), Duration::from_secs(2));
+    assert_eq!(recount_grace_for(Duration::from_secs(60)), Duration::from_secs(6));
+    assert_eq!(recount_grace_for(Duration::from_secs(120)), Duration::from_secs(6));
 
-    // Verify `Tuner::recount` raises an already-exhausted `deadline` to at least
-    // `started.elapsed() + recount_reserve_for(budget)` while respecting `cutoff`.
     let Some(device) = metal() else {
         return;
     };
@@ -5915,10 +5932,32 @@ fn recount_reserve_preserves_wave2_budget_when_provisional() {
         packing_bound: HashMap::new(),
     };
     let recorder = Recorder::default();
+    let budget = Duration::from_secs(30);
     let settings = TuningSettings {
-        budget: Duration::from_secs(30),
+        budget,
         ..TuningSettings::STANDARD
     };
+    let limits = TuningLimits {
+        max_rows: 64,
+        max_pass_rows: 64,
+        max_projected_rows: 8,
+        context_tokens: 256,
+        image_cells: 0,
+    };
+    let implementation = dense_output_implementation(&device);
+    let statics = [("H", 8), ("SN", 1), ("IN", 0), ("F", 16), ("DS", 0), ("DB", 0)]
+        .into_iter()
+        .fold(NativeSpecialization::new(), |spec, (name, value)| {
+            spec.with_static(name, value)
+        });
+    let mut prerequisite = FakeCase::new(&implementation, &statics, "prerequisite");
+    prerequisite.chosen.params.insert("LANES".into(), 32);
+    let mut dependant = FakeCase::new(&implementation, &statics, "dependant");
+    dependant.bindings = "dependant".into();
+    let mut invocations = fixture_invocations(&prerequisite, &statics, limits);
+    fixture_add(&mut invocations, &dependant, &statics, limits);
+    let key = unit_key("dense_output", prerequisite.bindings(), &statics);
+
     let mut tuner = Tuner::count(
         &charges,
         TuningContext {
@@ -5929,19 +5968,139 @@ fn recount_reserve_preserves_wave2_budget_when_provisional() {
             numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
             settings,
         },
-        LIMITS,
+        limits,
         TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
-        Default::default(),
+        invocations,
     );
-    tuner.phase = Phase::Searched;
-    // Simulate Wave 1 having already consumed the entire original deadline.
+    let walk = |tuner: &mut Tuner<'_>| {
+        tuner.tune(&prerequisite, &implementation, &statics).unwrap();
+        let fixed = tuner
+            .following(&key, &implementation, statics.clone())
+            .unwrap();
+        tuner.tune(&dependant, &implementation, &fixed).unwrap();
+        fixed
+    };
+
+    // Wave 1: dependant is provisional against prerequisite's canonical default.
+    walk(&mut tuner);
+    let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
+    walk(&mut tuner);
+    assert!(
+        !tuner.provisional.is_empty(),
+        "Wave 1 must record provisional follows dependants"
+    );
+    let mut tuner = tuner.search().unwrap();
+    let wave1_budget_seconds = tuner
+        .spent
+        .as_ref()
+        .expect("Wave 1 search records BudgetReport")
+        .budget_seconds;
+    assert!(
+        wave1_budget_seconds >= budget.as_secs_f64(),
+        "Wave 1 must keep its full budget (>= {:.1} s) even with provisional dependants, got {wave1_budget_seconds:.3} s",
+        budget.as_secs_f64()
+    );
+    assert!(tuner.stale(), "prerequisite promoting LANES must leave dependant stale");
+
+    // Simulate Wave 1 having consumed the entire original 30 s deadline.
     tuner.started = Instant::now() - Duration::from_secs(40);
+    tuner.deadline = budget;
+    let mut tuner = tuner.recount();
+    let wave2_budget = optional_search_budget(tuner.started, tuner.deadline, tuner.cutoff);
+    let wave2_remaining = wave2_budget.saturating_sub(tuner.started.elapsed());
+    assert!(
+        wave2_remaining >= Duration::from_secs(2)
+            && wave2_remaining <= recount_grace_for(budget) + Duration::from_millis(100),
+        "recount() must grant bounded ~3 s Wave-2 grace on a 30 s budget, got {wave2_remaining:?}"
+    );
+
+    // Wave 2: recounts and qualifies the stale dependant at LANES=32.
+    let recounted = walk(&mut tuner);
+    assert_eq!(recounted.param("LANES"), Some(32));
+    let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
+    walk(&mut tuner);
+    let tuner = tuner.search().unwrap();
+    assert!(!tuner.stale());
+    let concluded = tuner.conclude();
+    let wave2_dependant = concluded
+        .iter()
+        .rev()
+        .find(|entry| entry.bindings == "dependant")
+        .expect("Wave 2 must conclude the recounted dependant");
+    assert_eq!(wave2_dependant.overall.params.get("LANES"), Some(&32));
+    assert!(
+        wave2_dependant.qualified,
+        "stale dependant must qualify in Wave 2 recount grace window"
+    );
+    assert_eq!(wave2_dependant.stop, Some(SearchStop::Exhausted));
+}
+
+/// `recount()` only extends `deadline` when remaining budget fell below
+/// `recount_grace_for(budget)`, grants zero grace on a zero-budget run, and
+/// never overrides an expired explicit outer `cutoff`.
+#[test]
+fn recount_grace_does_not_inflate_remaining_budget_and_respects_cutoff() {
+    let Some(device) = metal() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let make_tuner = |budget: Duration| {
+        let mut tuner = Tuner::count(
+            &charges,
+            TuningContext {
+                definition: &definition,
+                weights: &ZeroTuningWeights,
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+                settings: TuningSettings {
+                    budget,
+                    ..TuningSettings::STANDARD
+                },
+            },
+            LIMITS,
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+            Default::default(),
+        );
+        tuner.phase = Phase::Searched;
+        tuner
+    };
+
+    // Plenty of budget left (20 s > 3 s grace): deadline must stay unchanged.
+    let mut tuner = make_tuner(Duration::from_secs(30));
+    tuner.started = Instant::now() - Duration::from_secs(10);
     tuner.deadline = Duration::from_secs(30);
     let recounted = tuner.recount();
-    let wave2_budget = optional_search_budget(recounted.started, recounted.deadline, recounted.cutoff);
-    let wave2_remaining = wave2_budget.saturating_sub(recounted.started.elapsed());
-    assert!(
-        wave2_remaining >= Duration::from_secs(2),
-        "recount() must preserve at least ~3 s Wave-2 reserve on a 30 s budget, got {wave2_remaining:?}"
+    assert_eq!(recounted.deadline, Duration::from_secs(30));
+
+    // Zero budget: zero grace added.
+    let mut zero = make_tuner(Duration::ZERO);
+    zero.started = Instant::now() - Duration::from_secs(5);
+    zero.deadline = Duration::ZERO;
+    let recounted_zero = zero.recount();
+    assert_eq!(recounted_zero.deadline, Duration::ZERO);
+
+    // Expired explicit outer cutoff still caps optional_search_budget to zero remaining.
+    let mut capped = make_tuner(Duration::from_secs(30));
+    let started = Instant::now() - Duration::from_secs(40);
+    capped.started = started;
+    capped.deadline = Duration::from_secs(30);
+    capped.cutoff = Some(started + Duration::from_secs(20));
+    let recounted_capped = capped.recount();
+    let capped_budget = optional_search_budget(
+        recounted_capped.started,
+        recounted_capped.deadline,
+        recounted_capped.cutoff,
+    );
+    assert_eq!(
+        capped_budget.saturating_sub(recounted_capped.started.elapsed()),
+        Duration::ZERO,
+        "expired outer cutoff must still cap Wave-2 optional search budget"
     );
 }
