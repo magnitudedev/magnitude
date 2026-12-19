@@ -42,7 +42,7 @@ function runVcs<A>(
  * Parse an HH:MM:SS string into a Date (using today's date in the given
  * timezone). Returns Option.none() if the format is invalid.
  */
-function parseTimeString(timeStr: string, timezone: string): Option.Option<Date> {
+export function parseTimeString(timeStr: string, timezone: string, now = new Date()): Option.Option<Date> {
   const match = timeStr.match(/^(\d{2}):(\d{2}):(\d{2})$/)
   if (!match) return Option.none()
 
@@ -54,7 +54,6 @@ function parseTimeString(timeStr: string, timezone: string): Option.Option<Date>
   if (hour > 23 || minute > 59 || second > 59) return Option.none()
 
   // Build a Date in the session timezone (or local if none)
-  const now = new Date()
   const datePart = new Intl.DateTimeFormat('sv-SE', {
     year: 'numeric',
     month: '2-digit',
@@ -65,24 +64,33 @@ function parseTimeString(timeStr: string, timezone: string): Option.Option<Date>
   // datePart is like "2026-05-28"
   const iso = `${datePart}T${hh}:${mm}:${ss}`
 
-  if (timezone) {
-    // Parse in the target timezone by appending the offset
-    const offsetMs = getTimezoneOffsetMs(iso, timezone)
-    if (Option.isNone(offsetMs)) return Option.none()
-    return Option.some(new Date(new Date(iso + 'Z').getTime() - offsetMs.value))
-  }
+  if (!timezone) return Option.some(new Date(iso))
 
-  return Option.some(new Date(iso))
+  // The wall clock read as UTC, then shifted by the zone's offset at that time.
+  const utc = new Date(iso + 'Z').getTime()
+  const first = getTimezoneOffsetMs(iso, timezone)
+  if (Option.isNone(first)) return Option.none()
+  // One more pass settles the offset when the first guess lands on the other
+  // side of a daylight-saving transition.
+  const offset = Option.getOrElse(
+    getTimezoneOffsetMs(new Date(utc - first.value).toISOString().slice(0, 19), timezone),
+    () => first.value,
+  )
+  return Option.some(new Date(utc - offset))
 }
 
 /**
- * Get the timezone offset in milliseconds for a given ISO-ish datetime string
- * in the specified timezone. Used to convert a local-time string to UTC.
+ * The offset of `timezone` from UTC in milliseconds at the instant whose wall
+ * clock there is `isoLocal` (e.g. -5h for New York in winter). Intl alone
+ * decides it, so the result does not depend on the timezone this process runs
+ * in.
  */
 function getTimezoneOffsetMs(isoLocal: string, timezone: string): Option.Option<number> {
   try {
-    const dt = new Date(isoLocal)
-    // Use Intl to format the same instant in the target timezone
+    // Read the wall clock as if it were UTC, then ask Intl which wall clock
+    // that instant shows in the target timezone: the difference is the offset.
+    const guess = new Date(isoLocal + 'Z')
+    if (Number.isNaN(guess.getTime())) return Option.none()
     const formatter = new Intl.DateTimeFormat('en-GB', {
       timeZone: timezone,
       year: 'numeric',
@@ -93,7 +101,7 @@ function getTimezoneOffsetMs(isoLocal: string, timezone: string): Option.Option<
       second: '2-digit',
       hour12: false,
     })
-    const parts = formatter.formatToParts(dt)
+    const parts = formatter.formatToParts(guess)
     const get = (type: string) => parts.find((p) => p.type === type)?.value
     const yyyy = get('year')
     const MM = get('month')
@@ -103,8 +111,8 @@ function getTimezoneOffsetMs(isoLocal: string, timezone: string): Option.Option<
     const ss = get('second')
     if (!yyyy || !MM || !dd || !hh || !mm || !ss) return Option.none()
 
-    const localInTz = new Date(`${yyyy}-${MM}-${dd}T${hh}:${mm}:${ss}`)
-    return Option.some(dt.getTime() - localInTz.getTime())
+    const wallClockAsUtc = Date.UTC(Number(yyyy), Number(MM) - 1, Number(dd), Number(hh), Number(mm), Number(ss))
+    return Option.some(wallClockAsUtc - guess.getTime())
   } catch {
     return Option.none()
   }
