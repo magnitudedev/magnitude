@@ -243,9 +243,13 @@ opt-level = 3
 [profile.release]
 debug = 1
 
-# CPU SIMD kernel crates contain tens of thousands of lines of generated intrinsics whose
-# debuginfo bloats .rlib files and triggers severe LLVM CodeView overhead on Windows.
-# Keep symbol names (.symtab) and stack unwinding (.eh_frame) without per-line debug tables.
+# Generated kernel dispatch wrappers and CPU SIMD kernel crates contain tens of thousands of lines
+# of generated code whose debuginfo bloats .rlib files, slows release compiles, and triggers severe
+# LLVM CodeView overhead on Windows. Keep symbol names (.symtab) and stack unwinding (.eh_frame)
+# without per-line debug tables.
+[profile.release.package.magnitude-kernels]
+debug = 0
+
 [profile.release.package.magnitude-kernels-cpu]
 debug = 0
 

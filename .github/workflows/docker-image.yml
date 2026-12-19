@@ -62,10 +62,10 @@ jobs:
         include:
           - arch: amd64
             host: linux-x64-gnu
-            runner: blacksmith-8vcpu-ubuntu-2404
+            runner: blacksmith-16vcpu-ubuntu-2404
           - arch: arm64
             host: linux-arm64-gnu
-            runner: blacksmith-8vcpu-ubuntu-2404-arm
+            runner: blacksmith-16vcpu-ubuntu-2404-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -82,21 +82,16 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
-      - name: Download the candidate's Linux artifacts
+      - name: Download the candidate's Linux Docker artifacts
         if: inputs.candidate
         uses: actions/download-artifact@v4
         with:
-          name: host-${{ matrix.host }}
+          name: docker-host-${{ matrix.host }}
           path: ${{ runner.temp }}/artifacts
-      - name: Install Linux packaging tools
-        if: inputs.candidate
-        uses: ./.github/actions/linux-build-tools
-        with:
-          packages: binutils rpm libarchive-tools
       - name: Assemble the candidate for this architecture
         if: inputs.candidate
         run: |
-          bun run packages/release/scripts/assemble.ts "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/candidate" --host "${{ matrix.host }}"
+          bun run packages/release/scripts/assemble.ts "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/candidate" --host "${{ matrix.host }}" --docker
           echo "CANDIDATE=$RUNNER_TEMP/candidate" >> "$GITHUB_ENV"
         env:
           MAGNITUDE_RELEASE_VERSION: ${{ inputs.version }}

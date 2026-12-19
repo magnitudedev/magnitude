@@ -59,7 +59,7 @@ jobs:
         run: echo "version=$(jq -r '.version' packages/launcher/package.json)" >> "$GITHUB_OUTPUT"
 
   catalog:
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,6 +83,7 @@ jobs:
         with:
           scope: catalog
           source_commit: ${{ inputs.source_commit }}
+          cache_size: "1G"
       - name: Restore Hugging Face catalog headers cache
         id: catalog-hf-headers
         if: steps.catalog-bundle.outputs.cache-hit != 'true'
@@ -214,6 +215,16 @@ jobs:
         with:
           name: host-${{ matrix.id }}
           path: release/${{ matrix.id }}/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.docker_repository != ''
+        with:
+          name: docker-host-${{ matrix.id }}
+          path: |
+            release/${{ matrix.id }}/magnitude-cli-only-${{ matrix.id }}.tar.gz
+            release/${{ matrix.id }}/cli-only-${{ matrix.id }}.artifact.json
+            release/${{ matrix.id }}/magnitude-icn-base-${{ matrix.id }}.tar.gz
+            release/${{ matrix.id }}/icn-base-${{ matrix.id }}.artifact.json
           if-no-files-found: error
 
   host-apple:
