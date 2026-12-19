@@ -9,6 +9,7 @@ import {
   BunCommandExecutor,
 } from "@effect/platform-bun"
 import { Error as PlatformError, FetchHttpClient, FileSystem, HttpServerResponse, Socket as PlatformSocket } from "@effect/platform"
+import { createPrivateKey, X509Certificate } from "node:crypto"
 import { connect, createServer } from "node:net"
 import { join } from "node:path"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
@@ -152,6 +153,10 @@ export class AcnServerBindError extends Data.TaggedError("AcnServerBindError")<{
   readonly code: Option.Option<string>
   readonly message: string
   readonly cause: unknown
+}> {}
+
+export class AcnNetworkTlsError extends Data.TaggedError("AcnNetworkTlsError")<{
+  readonly message: string
 }> {}
 
 const CORS_ALLOWED_HEADERS =
@@ -897,7 +902,32 @@ export const formatBindError = (
   return `Cannot bind to ${endpoint}: ${detail}`
 }
 
-export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scope, tls: Option.Option<NetworkTls> = Option.none()) =>
+export interface NetworkTlsPem {
+  readonly cert: string
+  readonly key: string
+}
+
+const readPem = <A>(field: keyof NetworkTls, path: string, parse: (pem: string) => A) =>
+  Effect.tryPromise({
+    try: () => Bun.file(path).text().then(pem => ({ pem, parsed: parse(pem) })),
+    catch: error => new AcnNetworkTlsError({
+      message: `Cannot use network.tls ${field} "${path}": ${error instanceof Error ? error.message : String(error)}`,
+    }),
+  })
+
+export const readNetworkTls = (tls: NetworkTls): Effect.Effect<NetworkTlsPem, AcnNetworkTlsError> =>
+  Effect.gen(function* () {
+    const certificate = yield* readPem("certificate", tls.certificate, pem => new X509Certificate(pem))
+    const key = yield* readPem("key", tls.key, pem => createPrivateKey(pem))
+    if (!certificate.parsed.checkPrivateKey(key.parsed)) {
+      return yield* new AcnNetworkTlsError({
+        message: `Cannot use network.tls: key "${tls.key}" does not belong to certificate "${tls.certificate}"`,
+      })
+    }
+    return { cert: certificate.pem, key: key.pem }
+  })
+
+export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scope, tls: Option.Option<NetworkTlsPem> = Option.none()) =>
   Layer.buildWithScope(
     BunHttpServer.layer({
       port,
@@ -905,7 +935,7 @@ export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scop
       idleTimeout: 0,
       ...Option.match(tls, {
         onNone: () => ({}),
-        onSome: ({ certificate, key }) => ({ tls: { cert: Bun.file(certificate), key: Bun.file(key) } }),
+        onSome: pem => ({ tls: pem }),
       }),
     }),
     scope,
@@ -933,6 +963,18 @@ export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scop
 
 const unavailableBindWarning = (bind: string) =>
   `Configured network.bind "${bind}" is not available on this computer. Listening on ${LOOPBACK_BIND} only until you choose an available address and restart.`
+
+const unusableTlsWarning = (error: AcnNetworkTlsError) =>
+  `${error.message}. Listening on ${LOOPBACK_BIND} only until you fix network.tls and restart.`
+
+export const loopbackFallback = (network: NetworkAccess, warning: string): NetworkAccess => ({
+  ...network,
+  enabled: false,
+  remoteApp: false,
+  bind: LOOPBACK_BIND,
+  tls: Option.none(),
+  warning: Option.some(warning),
+})
 
 export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerControl) =>
   Effect.scoped(Effect.gen(function* () {
@@ -1003,25 +1045,23 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     let activeNetwork: NetworkAccess = network
     let additionalHttp = Option.none<Context.Context<HttpServer.HttpServer>>()
     if (network.enabled && network.bind !== ALL_INTERFACES_BIND && network.bind !== primaryBind) {
-      const bound = yield* bindHttpServer(network.bind, boundPort, httpScope, network.tls).pipe(
+      const fallBackToLoopback = (warning: string) => {
+        activeNetwork = loopbackFallback(network, warning)
+        return Effect.logWarning(warning).pipe(
+          Effect.annotateLogs({ configuredBind: network.bind, fallbackBind: LOOPBACK_BIND, port: boundPort }),
+          Effect.as(Option.none<Context.Context<HttpServer.HttpServer>>()),
+        )
+      }
+      additionalHttp = yield* Effect.transposeMapOption(network.tls, readNetworkTls).pipe(
+        Effect.flatMap(tls => bindHttpServer(network.bind, boundPort, httpScope, tls)),
         Effect.map(Option.some),
-        Effect.catchTag("AcnServerBindError", error => {
-          if (!Option.contains(error.code, "EADDRNOTAVAIL")) return reportBindFailure(error)
-          const warning = unavailableBindWarning(network.bind)
-          activeNetwork = {
-            ...network,
-            enabled: false,
-            remoteApp: false,
-            bind: LOOPBACK_BIND,
-            warning: Option.some(warning),
-          }
-          return Effect.logWarning(warning).pipe(
-            Effect.annotateLogs({ configuredBind: network.bind, fallbackBind: LOOPBACK_BIND, port: boundPort }),
-            Effect.as(Option.none<Context.Context<HttpServer.HttpServer>>()),
-          )
+        Effect.catchTags({
+          AcnNetworkTlsError: error => fallBackToLoopback(unusableTlsWarning(error)),
+          AcnServerBindError: error => Option.contains(error.code, "EADDRNOTAVAIL")
+            ? fallBackToLoopback(unavailableBindWarning(network.bind))
+            : reportBindFailure(error),
         }),
       )
-      additionalHttp = bound
     }
     const allowRemoteApp = activeNetwork.remoteApp
     const sessions = allowRemoteApp

@@ -6,15 +6,15 @@ import type { MagnitudeHealthResponse } from "@magnitudedev/acn-protocol"
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpServer, HttpServerRequest, HttpServerResponse } from "@effect/platform"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
 import { Rpc, RpcClient, RpcGroup, RpcSerialization, RpcServer } from "@effect/rpc"
-import { Cause, Context, Deferred, Effect, Exit, Layer, Option, Queue, Schema, Scope, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Either, Exit, Layer, Option, Queue, Schema, Scope, Stream } from "effect"
 import { networkInterfaces } from "node:os"
-import { LOOPBACK_ONLY, type NetworkAccess } from "@magnitudedev/storage"
+import { LOOPBACK_ONLY, type NetworkAccess, type NetworkTls } from "@magnitudedev/storage"
 import { IcnBinaryNotFound } from "@magnitudedev/icn"
 import { describe, expect, it, vi } from "vitest"
 import { ACN_INSTANCE_ID } from "./identity"
 import { makeAcnServiceLifecycle } from "./service-lifecycle"
-import { makeRemoteAccess } from "./remote-access"
-import { ACN_PUBLIC_PORT, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, formatBindError, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
+import { installRemoteAccessRoutes, makeRemoteAccess } from "./remote-access"
+import { ACN_PUBLIC_PORT, AcnNetworkTlsError, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, formatBindError, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, loopbackFallback, readNetworkAccess, readNetworkTls } from "./server"
 
 describe("ACN startup failure presentation", () => {
   it("finishes a delayed stopping report after application acquisition fails", async () => {
@@ -549,19 +549,75 @@ describe("network access read at startup", () => {
     }))
 })
 
+const makeCertificate = async (dir: string, name: string, address: string): Promise<NetworkTls> => {
+  const config = join(dir, `${name}.cnf`)
+  await Bun.write(config, `[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = ext\n[dn]\nCN = ${address}\n[ext]\nsubjectAltName = IP:${address}\n`)
+  const tls = { certificate: join(dir, `${name}.crt`), key: join(dir, `${name}.key`) }
+  const openssl = Bun.spawnSync(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", config, "-keyout", tls.key, "-out", tls.certificate])
+  if (!openssl.success) throw new Error(openssl.stderr.toString())
+  return tls
+}
+
+describe.skipIf(Bun.which("openssl") === null)("network.tls", () => {
+  it("serves network.bind over HTTPS and marks the sign-in cookie Secure", async () => {
+    const external = externalAddress()
+    if (external === undefined) return
+    const dir = await mkdtemp(join(tmpdir(), "magnitude-tls-"))
+    try {
+      const tls = await makeCertificate(dir, "server", external)
+      const network: NetworkAccess = {
+        enabled: true, bind: external, apiKey: Option.some("mag-tls-key"), requireApiKey: true, remoteApp: true, allowedHosts: [], tls: Option.some(tls), warning: Option.none(),
+      }
+      const signedIn = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const router = yield* HttpLayerRouter.make
+        yield* installRemoteAccessRoutes(router, yield* makeRemoteAccess(network))
+        const bound = yield* bindHttpServer(external, 0, yield* Scope.Scope, Option.some(yield* readNetworkTls(tls)))
+        const server = Context.get(bound, HttpServer.HttpServer)
+        yield* server.serve(router.asHttpEffect()).pipe(Effect.provide(bound))
+        const origin = `https://${external}:${server.address._tag === "TcpAddress" ? server.address.port : 0}`
+        return yield* Effect.promise(() => fetch(`${origin}/auth/session`, {
+          method: "POST",
+          headers: { origin, "content-type": "application/json" },
+          body: JSON.stringify({ key: "mag-tls-key" }),
+          tls: { ca: Bun.file(tls.certificate) },
+        }))
+      })))
+      expect(signedIn.status).toBe(204)
+      expect(signedIn.headers.get("set-cookie")).toContain("Secure")
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("refuses a missing, malformed, or mismatched certificate or key with the file named", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "magnitude-tls-"))
+    try {
+      const server = await makeCertificate(dir, "server", "127.0.0.1")
+      const other = await makeCertificate(dir, "other", "127.0.0.1")
+      const malformed = join(dir, "malformed.crt")
+      await Bun.write(malformed, "not a certificate")
+      expect(Either.isRight(await Effect.runPromise(Effect.either(readNetworkTls(server))))).toBe(true)
+      for (const [tls, named] of [
+        [{ ...server, certificate: join(dir, "absent.crt") }, join(dir, "absent.crt")],
+        [{ ...server, certificate: malformed }, malformed],
+        [{ ...server, key: other.key }, other.key],
+      ] as const) {
+        const refused = await Effect.runPromise(Effect.flip(readNetworkTls(tls)))
+        expect(refused).toBeInstanceOf(AcnNetworkTlsError)
+        expect(refused.message).toContain(named)
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("HTTP bind error classification and stale bind fallback", () => {
-  it("serves HTTPS with the network.tls certificate and key", async () => {
-    const tls = { certificate: join(import.meta.dir, "fixtures", "loopback-tls.crt"), key: join(import.meta.dir, "fixtures", "loopback-tls.key") }
-    const body = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      const scope = yield* Scope.Scope
-      const bound = yield* bindHttpServer("127.0.0.1", 0, scope, Option.some(tls))
-      const server = Context.get(bound, HttpServer.HttpServer)
-      yield* server.serve(Effect.succeed(HttpServerResponse.text("served over TLS")))
-      const port = server.address._tag === "TcpAddress" ? server.address.port : 0
-      const response = yield* Effect.promise(() => fetch(`https://127.0.0.1:${port}/`, { tls: { ca: Bun.file(tls.certificate) } }))
-      return yield* Effect.promise(() => response.text())
-    })))
-    expect(body).toBe("served over TLS")
+  it("drops network.tls when network access falls back to loopback", () => {
+    const tls = { certificate: "/etc/magnitude/tls.crt", key: "/etc/magnitude/tls.key" }
+    const fallback = loopbackFallback({ ...LOOPBACK_ONLY, enabled: true, bind: "192.0.2.1", tls: Option.some(tls) }, "unavailable")
+    expect(fallback.bind).toBe("127.0.0.1")
+    expect(fallback.tls).toEqual(Option.none())
   })
 
   it("reports EADDRNOTAVAIL for an address not on any local interface instead of port-in-use", async () => {
@@ -607,7 +663,14 @@ describe("HTTP bind error classification and stale bind fallback", () => {
     }
   })
 
-  it("falls back to loopback when configured network.bind is unavailable instead of crash-looping", async () => {
+  const external = externalAddress()
+  it.each([
+    { unusable: "configured network.bind is unavailable", listener: (_root: string) => ({ bind: "192.0.2.1" }) },
+    ...(external === undefined ? [] : [{
+      unusable: "network.tls files cannot be read",
+      listener: (root: string) => ({ bind: external, tls: { certificate: join(root, "absent.crt"), key: join(root, "absent.key") } }),
+    }]),
+  ])("falls back to loopback when $unusable instead of crash-looping", async ({ listener }) => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-stale-bind-"))
     const delivered: MagnitudeHealthResponse[] = []
     vi.stubEnv("MAGNITUDE_ICN_PATH", join(root, "absent-installation.json"))
@@ -615,7 +678,7 @@ describe("HTTP bind error classification and stale bind fallback", () => {
       await Bun.write(join(root, "config.json"), JSON.stringify({
         network: {
           enabled: true,
-          bind: "192.0.2.1",
+          ...listener(root),
           requireApiKey: true,
           apiKey: "mag-stale-bind-test",
           allowedHosts: [],
@@ -654,6 +717,7 @@ describe("HTTP bind error classification and stale bind fallback", () => {
       if (terminal?._tag === "Stopping") {
         expect(terminal.reason).toBe("startup-failed")
         expect(Option.getOrElse(terminal.safeDetail, () => "")).not.toContain("in use")
+        expect(Option.getOrElse(terminal.safeDetail, () => "")).not.toContain("Cannot bind")
       }
     } finally {
       vi.unstubAllEnvs()

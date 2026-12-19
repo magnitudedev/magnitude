@@ -35,6 +35,7 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
 | `network.requireApiKey` | `false` lets other devices connect for inference without a key. Default `true`. Remote web sign-in still requires `network.apiKey`. | Next start |
 | `network.remoteApp` | `true` serves the browser web interface remotely when `network.enabled` is `true`, signed in with `network.apiKey`. Default `false` on native installs (always `true` in Docker). | Next start |
 | `network.allowedHosts` | Hostnames accepted in requests from other devices, in addition to IP addresses, `localhost`, `host.docker.internal`, and `.ts.net` names. | Next start |
+| `network.tls` | `{"certificate": "...", "key": "..."}`: paths of PEM files of the certificate (with its chain) and its private key. The `network.bind` address then serves HTTPS; loopback stays plain HTTP. Requires `network.bind` to be one non-loopback IP address. See [Network access](/api/network-access#https). | Next start |
 | `inference.enginePort` | Pin the internal inference engine's loopback port (`1`–`65535`). Absent picks a free port automatically. Overridden by `MAGNITUDE_ENGINE_PORT`. | Next start |
 | `devices` | GPUs used for inference: `{"mode": "automatic"}` or `{"mode": "custom", "deviceIds": [...]}`. Managed by **Models** and `magnitude devices set`. | Immediately from CLI/app (next start if hand-edited) |
 | `memoryLimits` | RAM/VRAM caps and reserves in bytes (`host`, `vram`, and per-GPU `devices` by physical device ID). Absent means automatic. Managed by **Models** and `magnitude memory`. | Immediately from CLI/app (next start if hand-edited) |
@@ -47,7 +48,7 @@ Magnitude reads `~/.magnitude/config.json`, or `%USERPROFILE%\.magnitude\config.
 | `pinnedVersion` | The version updates stay on. Set by `magnitude update pin` and `magnitude update install <version>`; `magnitude update unpin` removes it. | Immediately |
 | `onboarding` | `Completed` once first-run setup is done. Absent shows setup again. | Next app start |
 
-Invalid values are ignored and logged. A relative `modelsDirectory` or a `network.bind` that is not an IP address falls back to the default, and **Settings** shows the reason.
+Invalid values are ignored and logged. A relative `modelsDirectory` or a `network.bind` that is not an IP address falls back to the default, and **Settings** shows the reason. A `network.tls` without such a `network.bind`, or with files that cannot be read or do not match, keeps Magnitude on this computer only, also with the reason in **Settings**.
 
 ## Other files in `~/.magnitude`
 
