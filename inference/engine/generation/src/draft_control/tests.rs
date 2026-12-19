@@ -6750,3 +6750,101 @@ fn singleton_confirmation_pld_source_flip_proven_wider_and_shorter_context_cap()
         assert!(ctrl.choice().look);
     }
 }
+
+/// Regression for Qwen 4 block-0 cold-sample poisoning: when an unproven verify
+/// bucket (`count < COST_SAMPLES`) observes a cold first-ever round (19.76 ms)
+/// followed by a warm round (8.17 ms, ratio 0.413 — just above the proven 0.40
+/// threshold), the cold sample must be evicted immediately so a single transient
+/// graph-record blip (11.90 ms) cannot seal `proven() = true` at an inflated
+/// median and permanently cap `verified` below 7.
+#[test]
+fn unproven_verify_bucket_evicts_cold_first_sample_on_warm_drop() {
+    // 1. Direct `Durations` unit check on the exact Qwen 4 block-0 sequence:
+    //    Round 1: 19.76 ms (cold first-ever CUDA graph capture)
+    //    Round 2:  8.17 ms (ratio 0.413 < 0.65 unproven cliff -> evicts 19.76 ms!)
+    //    Round 6: 11.90 ms (single graph-record blip -> len == 2, unproven, cost == 8.17 ms)
+    //    Round 7:  8.20 ms (proves at median 8.20 ms, NOT 11.90 ms)
+    let mut d = super::Durations::default();
+    d.record(1, 0.01976, false);
+    assert!(!d.proven());
+    d.record(2, 0.00817, false);
+    assert!(!d.proven());
+    assert!(
+        (d.cost() - 0.00817).abs() < 1e-6,
+        "warm 8.17 ms must evict cold 19.76 ms; got {:.2} ms",
+        d.cost() * 1000.0
+    );
+    d.record(6, 0.01190, false);
+    assert!(
+        !d.proven(),
+        "after evicting cold 19.76 ms, a single 11.90 ms blip must leave len == 2 (unproven)"
+    );
+    assert!(
+        (d.cost() - 0.00817).abs() < 1e-6,
+        "2-sample lower median must stay at 8.17 ms, got {:.2} ms",
+        d.cost() * 1000.0
+    );
+    d.record(7, 0.00820, false);
+    assert!(d.proven());
+    assert!(
+        (d.cost() - 0.00820).abs() < 1e-6,
+        "proven verify{{8}} median must converge to 8.20 ms, got {:.2} ms",
+        d.cost() * 1000.0
+    );
+
+    // 2. End-to-end `DraftController` check: once proven at 8.20 ms (vs verify{6}
+    //    at 7.60 ms), strong code acceptance keeps `verified = 7` instead of capping at 5.
+    let load = Arc::new(DraftLoad::default());
+    let mut ctrl = DraftController::with_lookahead_tail(5, 7, load.clone());
+    let ctx = 4096usize;
+    let settled_us = |us: u64| Some(LaunchDuration::settled(Duration::from_micros(us)));
+    let block = [TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(6), TokenId(7)];
+    let accept_all = [
+        TokenId(1), TokenId(2), TokenId(3), TokenId(4),
+        TokenId(5), TokenId(6), TokenId(7), TokenId(99),
+    ];
+    // Establish warm verify{6} (7.60 ms) and strong acceptance, plus the
+    // cold->warm->blip->warm verify{8} sequence in the same `DraftLoad`.
+    {
+        let mut state = load.lock();
+        let target = state
+            .target_costs
+            .entry((TargetRegimeId(None), 4096, 1))
+            .or_default();
+        target.outcomes.insert(
+            TargetTimingKey::pure(6),
+            super::Durations::settled(&[(1, 0.00760), (2, 0.00760), (3, 0.00760)]),
+        );
+        target.outcomes.insert(TargetTimingKey::pure(8), d);
+        let drafts = state
+            .draft_costs
+            .entry((DraftRegimeId(None), 4096, 1))
+            .or_default();
+        drafts.insert(5, super::Durations::settled(&[(1, 0.00110), (2, 0.00110), (3, 0.00110)]));
+        drafts.insert(7, super::Durations::settled(&[(1, 0.00110), (2, 0.00110), (3, 0.00110)]));
+        state.rounds = 10;
+    }
+    let mut pos = ctx;
+    for _ in 0..8 {
+        let g = ctrl.generate(7, pos, true);
+        if g == 0 {
+            ctrl.timed(TimedLaunch::Target, settled_us(5_800), 1, 1);
+            ctrl.committed(&[TokenId(99)]);
+            pos += 1;
+            continue;
+        }
+        ctrl.timed(TimedLaunch::Draft, settled_us(1_100), 1, g + 1);
+        ctrl.drafted(g, &block[..g], None);
+        let v = ctrl.verify(g);
+        let rows = v + 1;
+        let us = if rows == 8 { 8_200 } else { 7_600 };
+        ctrl.timed(TimedLaunch::Target, settled_us(us), 1, rows);
+        ctrl.committed(&accept_all[..=v]);
+        pos += v + 1;
+    }
+    let g_final = ctrl.generate(7, pos, true);
+    assert_eq!(g_final, 7, "unpoisoned controller must generate 7 proposals");
+    ctrl.timed(TimedLaunch::Draft, settled_us(1_100), 1, 8);
+    ctrl.drafted(7, &block, None);
+    assert_eq!(ctrl.verify(7), 7, "unpoisoned controller must verify 7 proposals (not capped at 5)");
+}

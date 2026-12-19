@@ -568,7 +568,12 @@ projection routed for cuda:
     params (TPW in [1, 2] default 1 for choice | summed,
         arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or (most(W, WIDTH) < 4096 and ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 2 * device.units))) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 2 * device.units)) or KSPLIT == 4 for choice,
         arithmetic KSPLIT in [1, 2, 4] default least where (KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * (K + SHARED) >= 2 * device.units)) or (KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * (K + SHARED) >= 2 * device.units)) or KSPLIT == 4 for summed,
-        arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= 4 * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 4 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
+        # Match single-row `KSPLIT`'s `2 * device.units` occupancy bar: gathered
+        # multi-row CTAs (`NB >= 1`) are heavier in registers than single-row
+        # decode CTAs, so demanding `4 * device.units` needlessly forces
+        # `GATHER_KSPLIT = 2` (halving N per CTA and adding SMEM K-reduction,
+        # 2-4x slower on high-SM GPUs) when 2+ waves already saturate the SMs.
+        arithmetic GATHER_KSPLIT in [1, 2, 4] default least where (GATHER_KSPLIT == 1 and (most(W, WIDTH) / (64 * 2) < 8 or ceil_div(ceil_div(most(W, N), 16), 4) * 6 * (K + SHARED) >= 2 * device.units)) or (GATHER_KSPLIT == 2 and (most(W, WIDTH) / (64 * 4) < 8 or ceil_div(ceil_div(most(W, N), 16), 4 / 2) * 6 * (K + SHARED) >= 2 * device.units)) or GATHER_KSPLIT == 4 for choice | summed,
         GATHER_TPW in [1, 2] default 1 for choice | summed,
         form GATHERED in [0, 1] default 1 for choice,
         # On SM120/SM121 (`device.fp4_mma == 1`), stacked direct-operand-scale

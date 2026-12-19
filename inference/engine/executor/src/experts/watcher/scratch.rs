@@ -726,6 +726,9 @@ struct ColdSlot {
     /// Dynamic `ScratchRing` slot assigned to this expert on `tier_copy_dma`
     /// (`None` on `Placer::Bank` / direct-mapped scratch).
     ring_slot: Option<usize>,
+    /// Compact scratch slot assigned to this expert under a compact partial
+    /// lease on `Placer::Bank` (`None` uses direct-mapped `expert % lw`).
+    scratch_slot: Option<usize>,
 }
 
 impl ColdSlot {
@@ -803,6 +806,12 @@ impl SetSlot {
     fn ring_slot(&self) -> Option<usize> {
         self.cold().and_then(|cold| cold.ring_slot)
     }
+
+    fn scratch_slot(&self, expert: usize, lw: usize) -> usize {
+        self.cold()
+            .and_then(|cold| cold.scratch_slot)
+            .unwrap_or(expert % lw)
+    }
 }
 
 /// One pass set of a tier: its chain-place range and per-expert state.
@@ -826,6 +835,7 @@ impl PassSet {
             stage: ColdStage::Assigned,
             read: if carried { ColdRead::Active } else { ColdRead::Deferred },
             ring_slot: None,
+            scratch_slot: None,
         });
     }
 
@@ -834,6 +844,13 @@ impl PassSet {
             panic!("expert {expert} of layer {layer} assigned ring slot {slot} without a cold reader");
         };
         cold.ring_slot = Some(slot);
+    }
+
+    fn set_scratch_slot(&mut self, layer: usize, expert: usize, slot: usize) {
+        let SetSlot::Cold(cold) = &mut self.experts[expert] else {
+            panic!("expert {expert} of layer {layer} assigned scratch slot {slot} without a cold reader");
+        };
+        cold.scratch_slot = Some(slot);
     }
 
     fn claim_scratch(&mut self, layer: usize, expert: usize) {
@@ -1221,6 +1238,10 @@ pub(super) struct Scratch {
     /// Demand-derived subset of `0..lent` leased for the active prompt group on
     /// `Placer::Bank` (`None` = full `0..lent` lease).
     lease_records: Option<Vec<u32>>,
+    /// Whether the active `Placer::Bank` partial lease remaps cold experts into
+    /// compact scratch slots `0..k` instead of direct-mapped `expert % lw`
+    /// (preventing small misses across layers from colliding across all `0..lent`).
+    compact_scratch: bool,
     /// Per-`(group, layer)` bitmaps of experts already attempted by proactive
     /// cross-layer prefill lookahead in [`Self::convey`]: guarantees each
     /// expert is prefetched at most once per `(group, layer)` even if active
@@ -1423,6 +1444,7 @@ impl Scratch {
             in_flight_gpu_converts: Vec::new(),
             in_flight_d2h_warms: Vec::new(),
             lease_records: None,
+            compact_scratch: false,
             pillar_c_attempted: None,
             proactive_live: HashSet::new(),
             proactive_evicted_keys: HashSet::new(),
@@ -1445,6 +1467,16 @@ impl Scratch {
             underfed_ssd_ms: 0.0,
             conveyor,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lease_records_len_for_test(&self) -> Option<usize> {
+        self.lease_records.as_ref().map(Vec::len)
+    }
+
+    #[cfg(test)]
+    pub(super) fn compact_scratch_for_test(&self) -> bool {
+        self.compact_scratch
     }
 
     /// Take and reset the per-request generation-matched proactive prefill
@@ -2077,6 +2109,7 @@ impl Scratch {
         core.directory.end_prompt_group(self.conveyor.lending().group);
         self.conveyor.serving = None;
         self.lease_records = None;
+        self.compact_scratch = false;
         self.pillar_c_attempted = None;
         self.proactive_unused += self.proactive_live.len() as u64;
         self.proactive_live.clear();
@@ -2144,6 +2177,7 @@ impl Scratch {
         assert_eq!(scratch_group.first(), group, "the conveyor serves group {group} from its first step");
         self.conveyor.serving = Some(Serving { group: scratch_group, past: false });
         self.lease_records = None;
+        self.compact_scratch = false;
         self.pillar_c_attempted = None;
         self.proactive_unused += self.proactive_live.len() as u64;
         self.proactive_live.clear();
@@ -2756,6 +2790,9 @@ impl Scratch {
     /// [`Self::reclaim_slots`] holds a round whose slot's borrower could not
     /// be ordered first.
     fn lendable_slot(&self, core: &Core, index: usize, set_idx: usize, expert: usize) -> Option<usize> {
+        if self.compact_scratch {
+            return None;
+        }
         let tier = &self.tiers[index];
         let lw = tier.layer_window;
         let w = expert / lw;
@@ -2859,11 +2896,10 @@ impl Scratch {
     /// ([`Self::lendable_slot`], [`compose_rounds`]), but for a round
     /// that could not be filled otherwise, or a failed step's experts moved
     /// to later steps.
-    fn reclaim_slots(&mut self, chunk: &[usize], lw: usize) -> (bool, bool) {
+    fn reclaim_slots(&mut self, slots: &[usize]) -> (bool, bool) {
         let mut free = true;
         let mut yielded = false;
-        for &expert in chunk {
-            let slot = expert % lw;
+        for &slot in slots {
             let Some((layer, borrower)) = self.conveyor.borrower(slot) else {
                 continue;
             };
@@ -3093,12 +3129,15 @@ impl Scratch {
 
     /// Derive the minimal fixed-point subset of `0..lent` needed by the active
     /// prompt group on `Placer::Bank` (unified memory): only the conveyor
-    /// records and scratch slots actually required by currently absent experts
-    /// (closed under any expert evicted from a leased record), leaving all
-    /// other `0..lent` records resident. Returns `None` when a full `0..lent`
-    /// lease is required (discrete `Placer::Tier`, unknown scratch geometry, or
-    /// fixed point covering all `0..lent`).
-    fn compute_lease_records(&self, core: &Core) -> Option<Vec<u32>> {
+    /// records and compact scratch slots `0..max_missing` actually required by
+    /// currently absent experts (closed under any expert evicted from a leased
+    /// record), leaving all other `0..lent` records resident. Using compact
+    /// scratch slots `0..max_missing` instead of scattered `expert % lw`
+    /// prevents a small miss (e.g. `126/128` slots) from colliding across
+    /// `0..lent` and evicting 20%+ of the resident bank to SSD. Returns `None`
+    /// when a full `0..lent` lease is required (discrete `Placer::Tier`,
+    /// unknown scratch geometry, or fixed point covering all `0..lent`).
+    fn compute_lease_records(&self, core: &Core) -> Option<(Vec<u32>, bool)> {
         if core.extents.placer != crate::planning::Placer::Bank {
             return None;
         }
@@ -3124,23 +3163,27 @@ impl Scratch {
         if lease_cap == 0 {
             return None;
         }
-        let mut needed = std::collections::BTreeSet::<u32>::new();
         let mut stack_missing = vec![0usize; core.stack_visits.len()];
         let mut max_missing = 0usize;
+        let mut max_lw = 0usize;
         for stack in 0..core.stack_visits.len() {
             let layer = &core.layers[core.stack_rep(stack)];
-            let lw = layer.layer_window;
+            max_lw = max_lw.max(layer.layer_window);
             for expert in 0..layer.experts {
                 if !matches!(core.directory.located(stack, expert), crate::experts::host_records::Located::Kept(_)) {
                     stack_missing[stack] += 1;
-                    for r in lending.scratch_records(expert % lw) {
-                        if r < lease_cap {
-                            needed.insert(r as u32);
-                        }
-                    }
                 }
             }
             max_missing = max_missing.max(stack_missing[stack]);
+        }
+        let mut needed = std::collections::BTreeSet::<u32>::new();
+        let mut scratch_slots = max_missing.min(max_lw);
+        for slot in 0..scratch_slots {
+            for r in lending.scratch_records(slot) {
+                if r < lease_cap {
+                    needed.insert(r as u32);
+                }
+            }
         }
         let mut conveyor_count = max_missing.min(self.conveyor.records());
         for r in lending.conveyor_records(conveyor_count) {
@@ -3149,14 +3192,15 @@ impl Scratch {
             }
         }
         // Fixed-point closure: claiming `r` may evict the expert kept at `r`,
-        // which then also needs its scratch slot and a conveyor record.
+        // growing its stack's miss count; expand only the compact scratch/conveyor
+        // prefixes when `max_missing` rises.
         let mut inspected = std::collections::BTreeSet::<u32>::new();
         loop {
             if needed.len() >= lent {
                 return None;
             }
             if needed.len() >= lease_cap && lease_cap < lent {
-                return Some((0..lease_cap as u32).collect());
+                return Some(((0..lease_cap as u32).collect(), false));
             }
             let pending: Vec<u32> = needed.difference(&inspected).copied().collect();
             if pending.is_empty() {
@@ -3164,27 +3208,33 @@ impl Scratch {
             }
             for r in pending {
                 inspected.insert(r);
-                if let Some((stack, expert)) = core.directory.host_kept_at(lender, r) {
-                    let lw = core.layers[core.stack_rep(stack)].layer_window;
-                    for sr in lending.scratch_records(expert % lw) {
-                        if sr < lease_cap {
-                            needed.insert(sr as u32);
-                        }
-                    }
+                if let Some((stack, _expert)) = core.directory.host_kept_at(lender, r) {
                     stack_missing[stack] += 1;
-                    let next_conveyor = stack_missing[stack].min(self.conveyor.records());
-                    if next_conveyor > conveyor_count {
-                        conveyor_count = next_conveyor;
-                        for cr in lending.conveyor_records(conveyor_count) {
-                            if cr < lease_cap {
-                                needed.insert(cr as u32);
+                    if stack_missing[stack] > max_missing {
+                        max_missing = stack_missing[stack];
+                        let next_slots = max_missing.min(max_lw);
+                        for slot in scratch_slots..next_slots {
+                            for sr in lending.scratch_records(slot) {
+                                if sr < lease_cap {
+                                    needed.insert(sr as u32);
+                                }
                             }
+                        }
+                        scratch_slots = next_slots;
+                        let next_conveyor = max_missing.min(self.conveyor.records());
+                        if next_conveyor > conveyor_count {
+                            for cr in lending.conveyor_records(next_conveyor) {
+                                if cr < lease_cap {
+                                    needed.insert(cr as u32);
+                                }
+                            }
+                            conveyor_count = next_conveyor;
                         }
                     }
                 }
             }
         }
-        Some(needed.into_iter().collect())
+        Some((needed.into_iter().collect(), true))
     }
 
     /// Grant the group served its lease of what frees now
@@ -3205,7 +3255,10 @@ impl Scratch {
         // any tier of this group has taken a hit or a cut-in step has begun.
         let may_evict = self.tiers.is_empty();
         if self.lease_records.is_none() && may_evict {
-            self.lease_records = self.compute_lease_records(core);
+            if let Some((records, compact)) = self.compute_lease_records(core) {
+                self.lease_records = Some(records);
+                self.compact_scratch = compact;
+            }
         }
         let tier = core.groups[lender].tier.as_deref();
         let mut copy_fn = |src: u32, dst: u32| -> bool {
@@ -3348,12 +3401,40 @@ impl Scratch {
                 }
             }
 
+            if self.compact_scratch {
+                for &expert in &opened.cold {
+                    if self.tiers[index].sets[set_idx].experts[expert]
+                        .cold()
+                        .is_some_and(|cold| cold.scratch_slot.is_some())
+                    {
+                        continue;
+                    }
+                    let mut used = vec![false; lw];
+                    for other in win_start..win_end {
+                        if let Some(slot) = self.tiers[index].sets[set_idx].experts[other]
+                            .cold()
+                            .and_then(|cold| cold.scratch_slot)
+                        {
+                            if slot < lw {
+                                used[slot] = true;
+                            }
+                        }
+                    }
+                    let slot = used
+                        .iter()
+                        .position(|&taken| !taken)
+                        .expect("at most layer_window cold experts in one window");
+                    self.tiers[index].sets[set_idx].set_scratch_slot(layer, expert, slot);
+                }
+            }
+
             let mut extra = Vec::new();
             if let Some(target) = self.lease_records.as_ref() {
                 let lending = self.conveyor.lending();
                 let lent = core.directory.host_lent(lending.group) as usize;
                 for &expert in &opened.cold {
-                    for r in lending.scratch_records(expert % lw) {
+                    let slot = self.tiers[index].sets[set_idx].experts[expert].scratch_slot(expert, lw);
+                    for r in lending.scratch_records(slot) {
                         if r < lent && target.binary_search(&(r as u32)).is_err() {
                             extra.push(r as u32);
                         }
@@ -4184,12 +4265,12 @@ impl Scratch {
         let round_records = core.extents.round_records;
         let lw = core.layers[layer].layer_window;
         let index = self.tiers.iter().position(|tier| (tier.group, tier.layer) == (group, layer)).expect("a served request's tier");
-        // Every cold expert's scratch slot in this window (`expert % lw`),
-        // given while it awaited them, which the pass reads once its rounds
-        // are past.
+        // Every cold expert's scratch slot in this window (`scratch_slot` when
+        // compact partial leasing is active, else `expert % lw`), given while
+        // it awaited them, which the pass reads once its rounds are past.
         let scratch = |tier: &Tier, expert: usize| {
             assert!(tier.sets[set_index].experts[expert].has_scratch(), "a fixed request's cold experts hold scratch slots");
-            expert % lw
+            tier.sets[set_index].experts[expert].scratch_slot(expert, lw)
         };
         // Every expert the request routes in this window is read in place: a
         // hit in the record the map holds for its pass, or a cold one in its
@@ -4225,7 +4306,7 @@ impl Scratch {
             .filter(|&expert| {
                 let copied = copies_from_tier(core)
                     && self.conveyor.state(layer, expert).is_none()
-                    && self.conveyor.borrower(expert % lw).is_none();
+                    && self.conveyor.borrower(scratch(&self.tiers[index], expert)).is_none();
                 let record = copied.then(|| core.directory.hold_for_pass(stack, expert, last)).flatten();
                 if let Some(record) = record {
                     tiered.push(expert);
@@ -4243,7 +4324,7 @@ impl Scratch {
         });
         let borrowers = cold
             .iter()
-            .map(|&expert| match self.conveyor.borrower(expert % lw) {
+            .map(|&expert| match self.conveyor.borrower(scratch(&self.tiers[index], expert)) {
                 Some((of, other)) if of == layer && cold.contains(&other) => Some(other),
                 _ => None,
             })
@@ -4369,7 +4450,8 @@ impl Scratch {
                 })
                 .map(|&(expert, record)| {
                     let named = record.index().checked_sub(first).expect("a seed takes no lent record the group holds");
-                    ((expert % lw) as i32, i32::try_from(named).expect("bank records fit i32"))
+                    let slot = tier.sets[set_index].experts[expert].scratch_slot(expert, lw);
+                    (slot as i32, i32::try_from(named).expect("bank records fit i32"))
                 })
                 .collect::<Vec<_>>();
             let bounds = ListBounds { from: lw as u64, to: core.layers[layer].lists.bank - first as u64, lent: 0 };
@@ -4467,7 +4549,8 @@ impl Scratch {
             // rounds the device has converted free theirs (`convey`).
             let _ = prefetch.settle(&mut core.directory, ledger, shared);
             self.convey(core, shared);
-            let tier = self.tiers.iter().find(|tier| (tier.group, tier.layer) == (group, layer)).expect("a served request's tier");
+            let tier_index = self.tiers.iter().position(|tier| (tier.group, tier.layer) == (group, layer)).expect("a served request's tier");
+            let tier = &self.tiers[tier_index];
             if let Some(reason) = chunk.iter().find_map(|&expert| tier.sets[set_index].experts[expert].failure()) {
                 rounds.failure = Some(reason.to_owned());
                 break;
@@ -4480,7 +4563,11 @@ impl Scratch {
             // the round's first entry, which may convert into it; once one
             // is appended, its borrowers are listed, at an earlier round.
             if rounds.appended.is_empty() {
-                let (free, yielded) = self.reclaim_slots(&chunk, lw);
+                let slots: Vec<usize> = chunk
+                    .iter()
+                    .map(|&expert| tier.sets[set_index].experts[expert].scratch_slot(expert, lw))
+                    .collect();
+                let (free, yielded) = self.reclaim_slots(&slots);
                 if yielded {
                     self.convey(core, shared);
                 }
@@ -4494,8 +4581,9 @@ impl Scratch {
                 }
                 let record = self.conveyor.list(layer, expert);
                 let from = self.conveyor.listed_from(record);
+                let slot = self.tiers[tier_index].sets[set_index].experts[expert].scratch_slot(expert, lw);
                 core.layers[layer].rounds[(base + round) as usize]
-                    .append(sequence, from, (expert % lw) as i32)
+                    .append(sequence, from, slot as i32)
                     .expect("a round's landing list lists no later step while the step's rounds are served");
                 rounds.appended.push(expert);
                 // Its record frees once the device arrives at the round after
@@ -4625,7 +4713,8 @@ impl Scratch {
                     }
                 }
                 for &expert in cold.iter().chain(&tiered) {
-                    core.layers[layer].windows[window as usize].store(expert, (expert % lw) as i32);
+                    let slot = self.tiers[index].sets[set_index].experts[expert].scratch_slot(expert, lw);
+                    core.layers[layer].windows[window as usize].store(expert, slot as i32);
                 }
                 shared.telemetry.served_whole(Some((point, Instant::now(), last_window)));
                 if last_window {
@@ -5473,6 +5562,7 @@ mod tests {
             stage: super::ColdStage::Assigned,
             read: super::ColdRead::Deferred,
             ring_slot: None,
+            scratch_slot: None,
         });
         tier_spec_on.sets[0].experts[2] = super::SetSlot::Hit;
         tier_spec_on.sets[0].experts[3] = super::SetSlot::Cold(super::ColdSlot {
@@ -5480,6 +5570,7 @@ mod tests {
             stage: super::ColdStage::Assigned,
             read: super::ColdRead::Active,
             ring_slot: None,
+            scratch_slot: None,
         });
         let obs_off = super::count_initial_cold_routed(&tier_spec_off.initial_cold, &tier_spec_off.group_routes);
         let obs_on = super::count_initial_cold_routed(&tier_spec_on.initial_cold, &tier_spec_on.group_routes);

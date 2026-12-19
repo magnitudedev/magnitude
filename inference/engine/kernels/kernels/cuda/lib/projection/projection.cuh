@@ -1648,40 +1648,59 @@ __device__ __forceinline__ void gemv_mma_group(const Ready &ready, u32 M, u64 kb
         typename WB::Block ubb[TPW];
         if (kblock_begin < kblock_end) {
             unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, kblock_begin / 4, tile0, tiles, lane);
-            const u64 sb_first = kblock_begin / 4;
-            const u64 sb_last = (kblock_end - 1) / 4;
-            for (u64 superblock = sb_first; superblock <= sb_last; ++superblock) {
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const u64 kblock = 4 * superblock + (u64)q;
-                    if constexpr (KSPLIT > 1) {
-                        if (kblock < kblock_begin)
-                            continue;
+            auto step_kblock = [&](u64 kblock, u64 superblock, int q) {
+                const bool has_next = kblock + 1 < kblock_end;
+                if constexpr (DOUBLE_KBLOCK) {
+                    KStage next;
+                    if (has_next) {
+                        load_kblock(next, kblock + 1);
+                        if (q == 3)
+                            load_blocks(blocks, superblock + 1);
                     }
-                    if (kblock >= kblock_end)
-                        break;
-                    const bool has_next = kblock + 1 < kblock_end;
-                    if constexpr (DOUBLE_KBLOCK) {
-                        KStage next;
-                        if (has_next) {
-                            load_kblock(next, kblock + 1);
-                            if (q == 3)
-                                load_blocks(blocks, superblock + 1);
-                        }
-                        compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
-                        current = next;
-                        if (has_next && q == 3)
+                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                    current = next;
+                    if (has_next && q == 3)
+                        unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
+                } else {
+                    compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
+                    if (has_next) {
+                        load_kblock(current, kblock + 1);
+                        if (q == 3) {
+                            load_blocks(blocks, superblock + 1);
                             unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
-                    } else {
-                        compute_kblock(current.ra, current.rb, uba, ubb, kblock, q);
-                        if (has_next) {
-                            load_kblock(current, kblock + 1);
-                            if (q == 3) {
-                                load_blocks(blocks, superblock + 1);
-                                unpack_gemv_blocks<TPW, PAIR>(wa, wb, blocks, uba, ubb, superblock + 1, tile0, tiles, lane);
-                            }
                         }
                     }
+                }
+            };
+            // Unroll q = 0..3 inside KBlockPipe only on pre-Blackwell (!FP4_MMA)
+            // packed weights (SM86/89 local block-scale folding), where compile-time
+            // `q` avoids local-memory spills on `Block` scale arrays. On SM120
+            // (`FP4_MMA`) and on dense weights (which have no superblock scales),
+            // 4x unrolling explodes register pressure by +24..44 regs and regresses
+            // paired/narrow GEMV latency by 10-20%.
+            constexpr bool UNROLL_KBLOCK_Q =
+                !FP4_MMA && (!WA::DENSE || !(Same<WB, NoWeight>::value || WB::DENSE));
+            if constexpr (UNROLL_KBLOCK_Q) {
+                const u64 sb_first = kblock_begin / 4;
+                const u64 sb_last = (kblock_end - 1) / 4;
+                for (u64 superblock = sb_first; superblock <= sb_last; ++superblock) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const u64 kblock = 4 * superblock + (u64)q;
+                        if constexpr (KSPLIT > 1) {
+                            if (kblock < kblock_begin)
+                                continue;
+                        }
+                        if (kblock >= kblock_end)
+                            break;
+                        step_kblock(kblock, superblock, q);
+                    }
+                }
+            } else {
+                for (u64 kblock = kblock_begin; kblock < kblock_end; ++kblock) {
+                    const u64 superblock = kblock / 4;
+                    const int q = (int)(kblock % 4);
+                    step_kblock(kblock, superblock, q);
                 }
             }
         }

@@ -1907,7 +1907,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let mut places = chunks;
         let mut last_refused: Option<(ResourceKind, u64, u64)> = None;
         let mut partial_idle: Vec<crate::memory::ledger::Claim> = Vec::new();
-        let open_started = std::time::Instant::now();
         let outcome = 'try_places: {
             while places >= min_places {
                 let grown = std::num::NonZeroUsize::new(places).expect("a class of one place or more");
@@ -2098,7 +2097,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 }
                 // The class's allocations and their record are one change: the
                 // pools' slots and the group's buffers are made, each charged to
-                // the claim of its store.
+                // the claim of its store. Time only the allocation itself so
+                // synchronous bank-shrink latency or step-down retries inside
+                // `claim_units` are never charged into `IdleClass` rebuild cost.
+                let open_started = std::time::Instant::now();
                 let mut class = ledgers.holding(crate::memory::ledger::CommittedKind::GroupClass, claims);
                 let held = class.allocate(&device, |charges| {
                     self.resources

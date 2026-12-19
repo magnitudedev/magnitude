@@ -488,7 +488,7 @@ pub(super) struct Read {
     ceiling: Option<Ceiling>,
     /// Reconciled external GPU wired bytes (`others_wired`) at the reading;
     /// zero where no wired ceiling bounds the store.
-    wired_others: u64,
+    pub(super) wired_others: u64,
     /// What the process wires beyond the OS's wire count:
     /// [`Estimate::unwired_shortfall`].
     unwired: u64,
@@ -2232,7 +2232,7 @@ impl State {
         let mut wired_others = prev.and_then(|before| before.wired_others);
         let mut wired_rise = 0;
         let mut wired_others_now = None;
-        if let Some(HostGrant::Wired { ceiling, .. }) = reading.grant() {
+        if let Some(HostGrant::Wired { ceiling, left }) = reading.grant() {
             let pending_release =
                 self.journal
                     .pending_wired_release(at, wired_at, seismic::IOGPU_WIRE_RELEASE_LAG);
@@ -2248,8 +2248,21 @@ impl State {
             let phys_wired_cap = immediate_used
                 .saturating_sub(wired_own.saturating_sub(unwired))
                 .saturating_sub(stored);
+            // Reconcile our own live Metal allocations (`MTLDevice.currentAllocatedSize`
+            // = `ceiling.limit - left`) out of `ceiling.wired` (`AGXAccelerator`
+            // `"In use system memory"`) before attributing any excess to
+            // `others_wired`. Our uncharged Metal resources (pipelines, command
+            // buffers, driver heaps = `live_driver_delta`) are already reserved
+            // in `reserve = ceiling.execution_reserve().max(live_driver_delta)`
+            // below; subtracting only `wired_own` here would double-count our
+            // own Metal/AGX driver overhead in both `others_wired` and `reserve`.
+            let own_metal = left
+                .map(|l| ceiling.limit.saturating_sub(l))
+                .unwrap_or(0);
+            let own_metal_extra = own_metal.saturating_sub(wired_own);
             let (others_wired, rise) = match ceiling.wired.checked_sub(wired_own) {
-                Some(raw_others_wired) => {
+                Some(above_wired_own) => {
+                    let raw_others_wired = above_wired_own.saturating_sub(own_metal_extra);
                     // IOGPU deferred-release reconciliation: Metal buffer
                     // release returns pages to XNU immediately while
                     // `AGXAccelerator` `"In use system memory"` lags

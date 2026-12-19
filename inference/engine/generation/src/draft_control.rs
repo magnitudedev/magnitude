@@ -121,9 +121,12 @@ enum Switch {
 ///   0.5-sigma slack, threshold `4.0` — at least two consecutive shifted
 ///   samples) so neither a single upward OS stall nor a single lucky low-miss
 ///   MoE token wipes out the 3-sample median.
-/// - Immediate single-sample downward reset only on a genuine `>2.5x`
-///   cold-to-warm cliff (`value < prev_mean * 0.4 && z < -3.0`) or when a
-///   strictly narrower width already corroborated a warm-up re-probe
+/// - Immediate single-sample downward reset on a genuine cold-to-warm cliff:
+///   while the bucket is still unproven (`count < COST_SAMPLES`), any sharp
+///   `>1.54x` drop (`value < prev_mean * 0.65 && z < -3.0`) evicts a cold
+///   first-launch outlier immediately; once proven (`count >= COST_SAMPLES`),
+///   requires a `>2.5x` cliff (`value < prev_mean * 0.4 && z < -3.0`) or
+///   corroboration from a strictly narrower proven width
 ///   (`corroborated_warmup && z < -3.0`).
 #[derive(Clone, Copy, Debug, Default)]
 struct DriftDetector {
@@ -174,7 +177,14 @@ impl DriftDetector {
         let z_clamped = z.clamp(-3.0, 3.0);
         self.ph_pos = (self.ph_pos + z_clamped - 0.5).max(0.0);
         self.ph_neg = (self.ph_neg - z_clamped - 0.5).max(0.0);
-        let cold_to_warm_cliff = value < prev_mean * 0.4 && z < -3.0;
+        // While still unproven (no 3-sample median established yet), a sharp
+        // drop (< 0.65x of prior mean) identifies a cold first-launch outlier
+        // (e.g. cold L2 / first-touch / graph setup) so it cannot linger in
+        // the 3-sample ring and become a permanent median after one blip. Once
+        // proven (`count >= COST_SAMPLES`), keep the strict `< 0.4x` cliff so
+        // a single lucky low-miss MoE token never wipes an established median.
+        let cliff_ratio = if self.count < COST_SAMPLES as u64 { 0.65 } else { 0.4 };
+        let cold_to_warm_cliff = value < prev_mean * cliff_ratio && z < -3.0;
         let warmup_confirmed = corroborated_warmup && z < -3.0;
         let drifted_down = (self.count >= COST_SAMPLES as u64 && self.ph_neg > 4.0)
             || cold_to_warm_cliff

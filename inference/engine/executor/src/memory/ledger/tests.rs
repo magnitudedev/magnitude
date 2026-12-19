@@ -7572,3 +7572,119 @@ fn macos_wired_floor_short_requires_counter_windows_and_no_pending_wired_release
     ledger2.change(|_| w2.entry().freed(&w2.entry().change(), WEIGHTS, Wired));
     drop(w2);
 }
+
+/// Regression for M2 Pro 32 GiB `wired_grant` double-counting:
+/// when `MTLDevice.currentAllocatedSize` (`working_set - left`) includes our own
+/// uncharged Metal driver/pipeline/command-buffer allocations that are also wired
+/// in `AGXAccelerator` (`wire_count`), those own Metal bytes must be reconciled
+/// out of `others_wired` before subtracting `reserve = max(execution_reserve,
+/// live_driver_delta)`. External GPU competitors beyond `own_metal` must still
+/// be caught byte-for-byte, and `wired_own <= wire_count < own_metal` must clear
+/// prior `others_wired` without triggering the unwired-shortfall branch.
+#[test]
+fn metal_own_current_allocated_size_is_not_double_counted_as_others_wired() {
+    use seismic::memory::Wiring::Wired;
+
+    const TOTAL_32G: u64 = 32 * GB;
+    const WORKING_SET: u64 = 22_906_503_168; // M2 Pro 32 GiB recommendedMaxWorkingSetSize
+    const RESERVE: u64 = 692_518_912;        // M2 Pro 32 GiB reclaim_band (~660 MiB)
+    const HELD: u64 = 21_590_355_034;        // Inkling 2 Mini 128/128 resident bank + weights
+    const OWN_DRIVER: u64 = 600 << 20;       // Own uncharged Metal allocations inside currentAllocatedSize
+    const EXT_GPU: u64 = 512 << 20;          // External GPU process wiring
+
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, shape());
+    let mut clock = Clock::new();
+    let sample_at = |at: Instant, wire_count: u64, free: u64| seismic::HostSample {
+        at,
+        reclaim_band: RESERVE,
+        counted: seismic::Counted { at, lag: Duration::ZERO },
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::OsDefault,
+            wire_count,
+            at,
+        }),
+        ..host_sample(TOTAL_32G, free)
+    };
+
+    let t0 = clock.next();
+    ledger.read(
+        ledger.sampled(t0),
+        Reading::unified_with_left(&sample_at(t0, 0, 28 * GB), WORKING_SET, Some(WORKING_SET)),
+    );
+    let weights = ledger
+        .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, HELD))
+        .expect("HELD fits below WORKING_SET - RESERVE");
+    ledger
+        .change(|_| weights.entry().take(&weights.entry().change(), HELD, Wired))
+        .expect("HELD wired");
+
+    // 1. Steady-state M2 Pro: AGX `wire_count == currentAllocatedSize == HELD + OWN_DRIVER`.
+    //    `OWN_DRIVER < RESERVE`, so `others_wired` must be 0 and `budget == WORKING_SET - RESERVE`
+    //    (NOT `WORKING_SET - RESERVE - OWN_DRIVER`, which previously forced 128 -> 126 bank shrink).
+    let left_own = WORKING_SET - (HELD + OWN_DRIVER);
+    let t1 = clock.next();
+    let est1 = ledger.read(
+        ledger.sampled(t1),
+        Reading::unified_with_left(
+            &sample_at(t1, HELD + OWN_DRIVER, 8 * GB),
+            WORKING_SET,
+            Some(left_own),
+        ),
+    );
+    assert_eq!(
+        est1.read.wired_others,
+        0,
+        "own Metal allocations in currentAllocatedSize must never be counted as others_wired"
+    );
+    assert_eq!(
+        est1.budget(),
+        WORKING_SET - RESERVE,
+        "budget must subtract execution_reserve once without double-counting own Metal driver bytes"
+    );
+    assert!(
+        est1.budget() > HELD,
+        "128/128 resident bank ({HELD}) must stay comfortably within budget ({})",
+        est1.budget()
+    );
+
+    // 2. External GPU competitor adds `EXT_GPU` wired bytes beyond `currentAllocatedSize`:
+    //    caught byte-for-byte in `others_wired` and subtracted from `budget`.
+    let t2 = clock.next();
+    let est2 = ledger.read(
+        ledger.sampled(t2),
+        Reading::unified_with_left(
+            &sample_at(t2, HELD + OWN_DRIVER + EXT_GPU, 7 * GB),
+            WORKING_SET,
+            Some(left_own),
+        ),
+    );
+    assert_eq!(
+        est2.read.wired_others,
+        EXT_GPU,
+        "external GPU wiring beyond own currentAllocatedSize must be caught byte-for-byte"
+    );
+    assert_eq!(est2.budget(), WORKING_SET - RESERVE - EXT_GPU);
+
+    // 3. External GPU exits and AGX reports `HELD <= wire_count < HELD + OWN_DRIVER`
+    //    (some own Metal resources unwired): must clear `others_wired` back to 0 rather
+    //    than entering the unwired-shortfall branch and freezing stale `EXT_GPU`.
+    let t3 = clock.next();
+    let est3 = ledger.read(
+        ledger.sampled(t3),
+        Reading::unified_with_left(
+            &sample_at(t3, HELD + (OWN_DRIVER / 2), 8 * GB),
+            WORKING_SET,
+            Some(left_own),
+        ),
+    );
+    assert_eq!(
+        est3.read.wired_others,
+        0,
+        "clearing external GPU wiring when wired_own <= wire_count < own_metal must reset others_wired to 0"
+    );
+    assert_eq!(est3.budget(), WORKING_SET - RESERVE);
+
+    ledger.change(|_| weights.entry().freed(&weights.entry().change(), HELD, Wired));
+    drop(weights);
+}

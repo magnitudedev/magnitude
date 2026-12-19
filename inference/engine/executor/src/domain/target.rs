@@ -1336,6 +1336,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         if self.measures.is_some() {
+            let decode_rows: u64 = pending
+                .iter()
+                .filter(|item| {
+                    matches!(item.kind, WorkKind::Decode | WorkKind::Verify)
+                        && item.request != RequestId(u64::MAX)
+                })
+                .map(|item| item.rows as u64)
+                .sum();
+            if decode_rows > 0 {
+                self.served.borrow_mut().record_decode_rows(decode_rows);
+            }
             let prefill_rows: u64 = pending
                 .iter()
                 .filter(|item| matches!(item.outcome, Outcome::Forward { .. }) && item.committed_rows > 1)

@@ -5889,3 +5889,59 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
     assert!(!up.bindings().contains(",E="));
     assert!(!down.bindings().contains(",E="));
 }
+
+/// Regression for Bug D (Wave-2 `recount()` budget starvation):
+/// `recount_reserve_for` reserves a bounded tail slice (`min(budget / 10, 6 s)`)
+/// so a Wave-2 `recount()` after Wave 1 exhausts its budget still gets positive
+/// optional-search budget to qualify stale `follows` dependants instead of
+/// falling back to unqualified `CanonicalFallback`.
+#[test]
+fn recount_reserve_preserves_wave2_budget_when_provisional() {
+    assert_eq!(recount_reserve_for(Duration::ZERO), Duration::ZERO);
+    assert_eq!(recount_reserve_for(Duration::from_secs(20)), Duration::from_secs(2));
+    assert_eq!(recount_reserve_for(Duration::from_secs(60)), Duration::from_secs(6));
+    assert_eq!(recount_reserve_for(Duration::from_secs(120)), Duration::from_secs(6));
+
+    // Verify `Tuner::recount` raises an already-exhausted `deadline` to at least
+    // `started.elapsed() + recount_reserve_for(budget)` while respecting `cutoff`.
+    let Some(device) = metal() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let recorder = Recorder::default();
+    let settings = TuningSettings {
+        budget: Duration::from_secs(30),
+        ..TuningSettings::STANDARD
+    };
+    let mut tuner = Tuner::count(
+        &charges,
+        TuningContext {
+            definition: &definition,
+            weights: &ZeroTuningWeights,
+            observer: &recorder,
+            cache: None,
+            numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+            settings,
+        },
+        LIMITS,
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+        Default::default(),
+    );
+    tuner.phase = Phase::Searched;
+    // Simulate Wave 1 having already consumed the entire original deadline.
+    tuner.started = Instant::now() - Duration::from_secs(40);
+    tuner.deadline = Duration::from_secs(30);
+    let recounted = tuner.recount();
+    let wave2_budget = optional_search_budget(recounted.started, recounted.deadline, recounted.cutoff);
+    let wave2_remaining = wave2_budget.saturating_sub(recounted.started.elapsed());
+    assert!(
+        wave2_remaining >= Duration::from_secs(2),
+        "recount() must preserve at least ~3 s Wave-2 reserve on a 30 s budget, got {wave2_remaining:?}"
+    );
+}

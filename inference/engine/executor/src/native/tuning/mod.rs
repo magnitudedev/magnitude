@@ -4383,11 +4383,21 @@ impl<'a> Tuner<'a> {
     /// Another round of the search, after a search that left a dependant
     /// stale ([`Self::stale`]): on the same tuning clock and budget, a count
     /// that opens only the units no round has decided, with every choice
-    /// published so far.
+    /// published so far. Ensures a small bounded grace floor (`min(budget/10, 6 s)`)
+    /// remains on `self.deadline` when `self.budget() > 0` so an overrun in
+    /// Wave 1 never starves stale dependants into unqualified `CanonicalFallback`
+    /// (any explicit outer `self.cutoff` still bounds `optional_search_budget`).
     pub fn recount(mut self) -> Self {
         let Phase::Searched = self.phase else {
             unreachable!("a round follows a search");
         };
+        let min_recount = recount_reserve_for(self.budget());
+        if !min_recount.is_zero() {
+            let floor = self.started.elapsed() + min_recount;
+            if self.deadline < floor {
+                self.deadline = floor;
+            }
+        }
         self.phase = Phase::Count {
             launches: HashMap::new(),
             searching: Vec::new(),
@@ -4940,7 +4950,18 @@ impl<'a> Tuner<'a> {
             unreachable!("a search follows the census");
         };
         let clock = Elapsed(self.started);
-        let budget = optional_search_budget(self.started, self.deadline, self.cutoff);
+        let full_budget = optional_search_budget(self.started, self.deadline, self.cutoff);
+        // When this round counted dependants against provisional prerequisite
+        // arithmetic (`!self.provisional.is_empty()`), reserve a small tail
+        // slice of the remaining budget so a follow-up `recount()` round can
+        // measure and qualify stale dependants inside the original budget
+        // instead of starving into unqualified `CanonicalFallback`.
+        let budget = if !self.provisional.is_empty() {
+            let remaining = full_budget.saturating_sub(self.started.elapsed());
+            full_budget.saturating_sub(recount_reserve_for(remaining))
+        } else {
+            full_budget
+        };
         let indices = units
             .iter()
             .enumerate()
@@ -6725,6 +6746,12 @@ fn advance_budgets_by_census(
     if let Some(cutoff) = cutoff {
         *cutoff += census_elapsed;
     }
+}
+
+/// Tail slice reserved for a follow-up `recount()` wave when provisional
+/// `follows` dependants exist (at most 10% of the budget, capped at 6 s).
+fn recount_reserve_for(budget: Duration) -> Duration {
+    (budget / 10).min(Duration::from_secs(6))
 }
 
 /// Effective optional-search budget on `started`'s clock: takes the earlier of
