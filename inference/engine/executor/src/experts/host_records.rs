@@ -1855,10 +1855,10 @@ impl HostRecords {
         self
     }
 
-    /// First ready record in this group (used as a cycle-breaking scratch slot
-    /// during idle-boundary rehoming).
-    pub fn first_ready(&self) -> Option<usize> {
-        self.ready.first().map(|&r| r as usize)
+    /// Ready records in this group (used to pick a non-destination cycle-breaking
+    /// scratch slot during idle-boundary rehoming).
+    pub fn ready_records(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ready.iter().map(|&r| r as usize)
     }
 
     /// Whether every home record in `0..total_experts` is backed and strictly

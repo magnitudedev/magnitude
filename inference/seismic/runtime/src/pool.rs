@@ -2565,9 +2565,41 @@ impl SlabStore {
         scratch_slot: Option<usize>,
         charges: &Charges,
     ) -> Result<(), TensorError> {
+        let never_stop = AtomicBool::new(false);
+        let _ = self.permute_slots_until(moves, scratch_slot, charges, &never_stop)?;
+        Ok(())
+    }
+
+    /// Preemptible variant of [`Self::permute_slots`]: polls `stop` before
+    /// starting, between `<= 16 MiB` copy-chain waves, and between copy-cycle
+    /// steps, waiting for each submitted wave to complete before returning the
+    /// exact `(from_slot, to_slot)` moves physically completed on the device.
+    ///
+    /// When a `< lent` closed cycle is preempted mid-way and `scratch_slot` is
+    /// a free backed slot not in `moves`, the cycle's tail occupant is left
+    /// parked in `scratch_slot` and reported as `(tail, scratch_slot)` alongside
+    /// the completed backwards shifts so the caller's slot map stays 100%
+    /// consistent and resumes as an open chain on the next idle pass.
+    pub fn permute_slots_until(
+        &self,
+        moves: &[(usize, usize)],
+        scratch_slot: Option<usize>,
+        charges: &Charges,
+        stop: &AtomicBool,
+    ) -> Result<Vec<(usize, usize)>, TensorError> {
+        self.permute_slots_with_stop(moves, scratch_slot, charges, || stop.load(Ordering::Acquire))
+    }
+
+    fn permute_slots_with_stop(
+        &self,
+        moves: &[(usize, usize)],
+        scratch_slot: Option<usize>,
+        charges: &Charges,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> Result<Vec<(usize, usize)>, TensorError> {
         let filtered: Vec<(usize, usize)> = moves.iter().copied().filter(|&(from, to)| from != to).collect();
         if filtered.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let slots = &self.slots;
         let mut forward: BTreeMap<usize, usize> = BTreeMap::new();
@@ -2585,6 +2617,9 @@ impl SlabStore {
             if !incoming.insert(to) {
                 return Err(TensorError::SlabLayout(format!("duplicate permute_slots destination {to}")));
             }
+        }
+        if should_stop() {
+            return Ok(Vec::new());
         }
         // Decompose into disjoint open chains (from not in incoming) and closed cycles.
         let mut visited: BTreeSet<usize> = BTreeSet::new();
@@ -2641,11 +2676,19 @@ impl SlabStore {
                 .collect()
         };
         for fence in adopt_fences {
+            if should_stop() {
+                return Ok(Vec::new());
+            }
             fence.wait()?;
         }
 
+        let mut completed: Vec<(usize, usize)> = Vec::with_capacity(filtered.len());
+
         // Phase 1: Zero-copy pointer-table swaps for all pure `>= lent` cycles.
         if !pointer_cycles.is_empty() {
+            if should_stop() {
+                return Ok(completed);
+            }
             let pool = slots.pool.as_ref().expect("pointer_cycles require a pool");
             let mut rebinds: Vec<(GranuleId, usize)> = Vec::new();
             let mut updates: Vec<(usize, u64)> = Vec::new();
@@ -2702,10 +2745,19 @@ impl SlabStore {
                 slots.generation.fetch_add(1, Ordering::AcqRel);
             }
             slots.point_many(&updates)?;
+            for cycle in &pointer_cycles {
+                for (i, &from) in cycle.iter().enumerate() {
+                    let to = cycle[(i + 1) % cycle.len()];
+                    if forward.get(&from) == Some(&to) {
+                        completed.push((from, to));
+                    }
+                }
+            }
         }
 
-        // Phase 2: Hazard-free wave copies for any chains/cycles touching `0..lent`.
+        // Phase 2: Hazard-free, `<= 16 MiB` preemptible wave copies for any chains/cycles touching `0..lent`.
         if !copy_chains.is_empty() || !copy_cycles.is_empty() {
+            const MAX_COPY_WAVE_BYTES: u64 = 16 * 1024 * 1024;
             let region_bytes: Vec<u64> = self
                 .geometry
                 .regions
@@ -2717,6 +2769,8 @@ impl SlabStore {
                     crate::layout::canonical(*rep, &extents).map(|layout| layout.byte_len)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let slot_copy_bytes = region_bytes.iter().copied().sum::<u64>().max(1);
+            let max_pairs_per_wave = (MAX_COPY_WAVE_BYTES / slot_copy_bytes).max(1) as usize;
 
             let usable_scratch = scratch_slot.filter(|&s| s < slots.capacity && !visited.contains(&s));
             let mut slot_regions: BTreeMap<usize, Vec<(Arc<Allocation>, u64)>> = BTreeMap::new();
@@ -2737,19 +2791,7 @@ impl SlabStore {
                     }
                 }
             }
-            let transient_scratch: Option<Vec<(Arc<Allocation>, u64)>> = if !copy_cycles.is_empty()
-                && usable_scratch.is_none_or(|s| !slot_regions.contains_key(&s))
-            {
-                let alloc = charges.allocate_contract(
-                    Contract::DeviceOnly,
-                    slots.slab_bytes,
-                    self.geometry.slab_alignment,
-                    None,
-                )?;
-                Some(slots.offsets.iter().map(|&offset| (alloc.clone(), offset)).collect())
-            } else {
-                None
-            };
+            let scratch_is_slot = usable_scratch.is_some_and(|s| slot_regions.contains_key(&s));
 
             let submit_copy_wave = |pairs: &[(&[(Arc<Allocation>, u64)], &[(Arc<Allocation>, u64)])]| -> Result<Option<Arc<dyn DeviceCompletion>>, TensorError> {
                 let mut domains: Vec<&Arc<Allocation>> = Vec::new();
@@ -2773,47 +2815,99 @@ impl SlabStore {
                 Ok(moves::submit_multi_domain(&slots.device, &domains, &steps)?)
             };
 
-            let mut last_completion: Option<Arc<dyn DeviceCompletion>> = None;
-            // Open chains: copy backwards in waves (all chains advance in lockstep, disjoint slots).
+            let mut stopped = false;
+            // Open chains: copy backwards in bounded `<= 16 MiB` waves, waiting on each
+            // wave before recording its edges and polling `should_stop`.
             let max_chain_steps = copy_chains.iter().map(|c| c.len().saturating_sub(1)).max().unwrap_or(0);
-            for step in 0..max_chain_steps {
-                let mut wave: Vec<(&[(Arc<Allocation>, u64)], &[(Arc<Allocation>, u64)])> = Vec::new();
+            'chains: for step in 0..max_chain_steps {
+                let mut step_edges: Vec<(usize, usize)> = Vec::new();
                 for chain in &copy_chains {
                     let edges = chain.len() - 1;
                     if step < edges {
                         let idx = edges - 1 - step;
-                        let src = &slot_regions[&chain[idx]];
-                        let dst = &slot_regions[&chain[idx + 1]];
-                        wave.push((src.as_slice(), dst.as_slice()));
+                        step_edges.push((chain[idx], chain[idx + 1]));
                     }
                 }
-                if !wave.is_empty() {
-                    last_completion = submit_copy_wave(&wave)?;
+                for chunk in step_edges.chunks(max_pairs_per_wave) {
+                    if should_stop() {
+                        stopped = true;
+                        break 'chains;
+                    }
+                    let wave: Vec<(&[(Arc<Allocation>, u64)], &[(Arc<Allocation>, u64)])> = chunk
+                        .iter()
+                        .map(|&(src, dst)| (slot_regions[&src].as_slice(), slot_regions[&dst].as_slice()))
+                        .collect();
+                    if let Some(completion) = submit_copy_wave(&wave)? {
+                        completion.ended()?;
+                    }
+                    completed.extend_from_slice(chunk);
                 }
             }
             // Closed cycles touching `< lent`: save last -> scratch, shift backwards, restore scratch -> first.
-            if !copy_cycles.is_empty() {
+            // When `scratch_is_slot`, preemption can stop after any single slab copy by leaving `last`
+            // parked in `usable_scratch` and reporting `(last, scratch)` + the completed shifts.
+            if !stopped && !copy_cycles.is_empty() {
+                let transient_scratch: Option<Vec<(Arc<Allocation>, u64)>> = if !scratch_is_slot {
+                    if should_stop() {
+                        return Ok(completed);
+                    }
+                    let alloc = charges.allocate_contract(
+                        Contract::DeviceOnly,
+                        slots.slab_bytes,
+                        self.geometry.slab_alignment,
+                        None,
+                    )?;
+                    Some(slots.offsets.iter().map(|&offset| (alloc.clone(), offset)).collect())
+                } else {
+                    None
+                };
                 let scratch_regions: &[(Arc<Allocation>, u64)] = match &transient_scratch {
                     Some(regs) => regs.as_slice(),
                     None => slot_regions[&usable_scratch.expect("validated above")].as_slice(),
                 };
-                for cycle in &copy_cycles {
-                    let last = cycle[cycle.len() - 1];
-                    last_completion = submit_copy_wave(&[(slot_regions[&last].as_slice(), scratch_regions)])?;
-                    for idx in (0..cycle.len() - 1).rev() {
-                        last_completion = submit_copy_wave(&[(
-                            slot_regions[&cycle[idx]].as_slice(),
-                            slot_regions[&cycle[idx + 1]].as_slice(),
-                        )])?;
+                'cycles: for cycle in &copy_cycles {
+                    if should_stop() {
+                        break 'cycles;
                     }
-                    last_completion = submit_copy_wave(&[(scratch_regions, slot_regions[&cycle[0]].as_slice())])?;
+                    let last = cycle[cycle.len() - 1];
+                    if let Some(completion) =
+                        submit_copy_wave(&[(slot_regions[&last].as_slice(), scratch_regions)])?
+                    {
+                        completion.ended()?;
+                    }
+                    let mut shifted: Vec<(usize, usize)> = Vec::with_capacity(cycle.len() - 1);
+                    let mut cycle_preempted = false;
+                    for idx in (0..cycle.len() - 1).rev() {
+                        if scratch_is_slot && should_stop() {
+                            cycle_preempted = true;
+                            break;
+                        }
+                        let src = cycle[idx];
+                        let dst = cycle[idx + 1];
+                        if let Some(completion) =
+                            submit_copy_wave(&[(slot_regions[&src].as_slice(), slot_regions[&dst].as_slice())])?
+                        {
+                            completion.ended()?;
+                        }
+                        shifted.push((src, dst));
+                    }
+                    if cycle_preempted || (scratch_is_slot && should_stop()) {
+                        let scratch = usable_scratch.expect("scratch_is_slot implies usable_scratch");
+                        completed.push((last, scratch));
+                        completed.extend(shifted);
+                        break 'cycles;
+                    }
+                    if let Some(completion) =
+                        submit_copy_wave(&[(scratch_regions, slot_regions[&cycle[0]].as_slice())])?
+                    {
+                        completion.ended()?;
+                    }
+                    completed.push((last, cycle[0]));
+                    completed.extend(shifted);
                 }
             }
-            if let Some(completion) = last_completion {
-                completion.ended()?;
-            }
         }
-        Ok(())
+        Ok(completed)
     }
 
     /// Free slot `slot`: its entries name the absent slab from now, and its
@@ -4110,6 +4204,141 @@ mod tests {
             for region in 0..2 {
                 let expected: Vec<i32> = (0..8).map(|i| orig_tag * 100 + (region as i32) * 10 + i).collect();
                 assert_eq!(read_tag(dst, region), expected, "case3 slot {dst} region {region}");
+            }
+        }
+    }
+
+    #[test]
+    fn permute_slots_until_preempts_cleanly_at_every_step_and_resumes_to_target() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 19).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let lent0 = Arc::new(TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap());
+        let lent1 = Arc::new(TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap());
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 36,
+            capacity: 9,
+            slab_bytes: 2 * BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0), (i32s, vec![2], BLOCK_ALIGNMENT)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[lent0, lent1]).unwrap();
+        assert_eq!(slabs.add_slabs(7, SlabFill::Zeroed).unwrap(), vec![2, 3, 4, 5, 6, 7, 8]);
+
+        let write_tag = |slot: usize, tag: i32| {
+            for region in 0..2 {
+                let view = slabs.slab_region(slot, region).unwrap().unwrap();
+                let vals: Vec<i32> = (0..8).map(|i| tag * 100 + (region as i32) * 10 + i).collect();
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                view.write_from_host(&bytes).unwrap();
+            }
+        };
+        let read_tag = |slot: usize, region: usize| -> Vec<i32> {
+            let view = slabs.slab_region(slot, region).unwrap().unwrap();
+            let bytes = view.read_to_host().unwrap();
+            bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+
+        // Pre-set stop returns immediately with zero moves and untouched slots.
+        for slot in 0..9 {
+            write_tag(slot, (slot as i32) + 1);
+        }
+        let stopped = AtomicBool::new(true);
+        let done = slabs
+            .permute_slots_until(&[(0, 3), (3, 1), (1, 0)], Some(8), &charges, &stopped)
+            .unwrap();
+        assert!(done.is_empty());
+        for slot in 0..9 {
+            let expected: Vec<i32> = (0..8).map(|i| ((slot as i32) + 1) * 100 + i).collect();
+            assert_eq!(read_tag(slot, 0), expected);
+        }
+
+        // Test stopping after every poll count `stop_after` across a mixed plan:
+        // - pure `>= lent` pointer cycle: 5 -> 6 -> 5
+        // - `< lent` open chain: 1 -> 2 -> 7 (7 free)
+        // - `< lent` closed cycle: 0 -> 3 -> 4 -> 0 (with scratch_slot = Some(8) and None)
+        for use_free_scratch in [true, false] {
+            for stop_after in 0..=10usize {
+                // Logical occupancy: `occupant[slot] = Some((item_id, home_slot))`.
+                let mut occupant: Vec<Option<(i32, usize)>> = vec![None; 9];
+                let initial: &[(usize, i32, usize)] = &[
+                    (0, 10, 3),
+                    (3, 11, 4),
+                    (4, 12, 0),
+                    (1, 13, 2),
+                    (2, 14, 7),
+                    (5, 15, 6),
+                    (6, 16, 5),
+                ];
+                for &(slot, id, home) in initial {
+                    occupant[slot] = Some((id, home));
+                    write_tag(slot, id);
+                }
+                // Resume in passes until every item is at its home slot.
+                let mut saw_partial = false;
+                for pass in 0..16 {
+                    let moves: Vec<(usize, usize)> = occupant
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, item)| item.and_then(|(_, home)| (slot != home).then_some((slot, home))))
+                        .collect();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let used: BTreeSet<usize> = moves.iter().flat_map(|&(a, b)| [a, b]).collect();
+                    let scratch = use_free_scratch
+                        .then(|| (0..9).find(|s| occupant[*s].is_none() && !used.contains(s)))
+                        .flatten();
+                    let mut polls = 0usize;
+                    let completed = slabs
+                        .permute_slots_with_stop(&moves, scratch, &charges, || {
+                            let hit = pass == 0 && polls >= stop_after;
+                            polls += 1;
+                            hit
+                        })
+                        .unwrap();
+                    if pass == 0 && completed.len() < moves.len() {
+                        saw_partial = true;
+                    }
+                    // Apply `completed` atomically (two-pass, identical to `Directory::rehome_group`).
+                    let mut extracted: Vec<((i32, usize), usize)> = Vec::with_capacity(completed.len());
+                    for &(from, to) in &completed {
+                        let item = occupant[from].take().expect("completed source must be occupied");
+                        extracted.push((item, to));
+                    }
+                    for (item, to) in extracted {
+                        assert!(occupant[to].is_none(), "completed destination {to} must be free");
+                        occupant[to] = Some(item);
+                    }
+                    // Every occupied slot's physical bytes MUST match its logical occupant after EVERY pass!
+                    for (slot, item) in occupant.iter().enumerate() {
+                        if let Some((id, _)) = item {
+                            for region in 0..2 {
+                                let expected: Vec<i32> = (0..8).map(|i| id * 100 + (region as i32) * 10 + i).collect();
+                                assert_eq!(
+                                    read_tag(slot, region),
+                                    expected,
+                                    "use_free_scratch={use_free_scratch} stop_after={stop_after} pass={pass} slot={slot} region={region}"
+                                );
+                            }
+                        }
+                    }
+                }
+                if stop_after == 2 {
+                    assert!(saw_partial, "use_free_scratch={use_free_scratch} should observe partial preemption");
+                }
+                // Final state: every item is at its exact home slot with intact bytes.
+                for &(_, id, home) in initial {
+                    assert_eq!(occupant[home], Some((id, home)));
+                    for region in 0..2 {
+                        let expected: Vec<i32> = (0..8).map(|i| id * 100 + (region as i32) * 10 + i).collect();
+                        assert_eq!(read_tag(home, region), expected);
+                    }
+                }
             }
         }
     }

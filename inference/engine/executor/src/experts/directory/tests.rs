@@ -5391,6 +5391,54 @@ fn directory_rehome_plan_and_commit_reaches_all_groups_at_home_on_tier_and_uma()
     assert!(!uma.any_group_needs_rehome());
 }
 
+#[test]
+fn plan_group_rehome_picks_non_destination_free_slot_and_commits_partial_cycle_preemption() {
+    // 1 group, 1 layer, 6 experts; slots 0..6 backed (`Placer::Bank` UMA).
+    // Occupy: (0,0)@1, (0,1)@2, (0,2)@0 (a 3-cycle 1->0->2->1), (0,3)@4 (chain 4->3),
+    // leaving slots 3 (destination of 4->3!) and 5 (disjoint free!) ready.
+    let steps = std::sync::Arc::new(steps());
+    let maps = vec![LandingMap::Bank {
+        map: std::sync::Arc::new(crate::experts::map::StampedMap::new(cpu_words(&[6, 6], 0))),
+        steps: steps.clone(),
+    }];
+    let mut uma = Directory::new(
+        &[6],
+        &[0],
+        &[6],
+        HostTier {
+            records: vec![6],
+            lent: vec![0],
+            reserve: 0,
+            placement: Placement::Bank { landing_maps: maps },
+        },
+    );
+    uma.commit_group_home_experts(0, &[((0, 0), 1), ((0, 1), 2), ((0, 2), 0), ((0, 3), 4)]);
+
+    let plan = uma.plan_group_rehome(0).expect("full idle group yields a rehome plan");
+    // Slot 3 is the destination of `(0,3): 4 -> 3`; `plan.free_slot` MUST prefer disjoint slot 5!
+    assert_eq!(plan.free_slot, Some(5));
+
+    // Simulate mid-cycle preemption after parking (0,2) from slot 0 -> scratch slot 5
+    // and shifting (0,0) from slot 1 -> slot 0, leaving slot 1 free.
+    uma.commit_group_rehome(0, &[((0, 2), 0, 5), ((0, 0), 1, 0)]);
+    assert!(!uma.group_at_home(0));
+
+    // Next idle pass plans the remaining open chain (5 -> 2 -> 1) and (4 -> 3) with zero cycles!
+    let resumed = uma.plan_group_rehome(0).expect("resumed rehome plan");
+    assert!(resumed.moved.contains(&((0, 2), 5, 2)));
+    assert!(resumed.moved.contains(&((0, 1), 2, 1)));
+    assert!(resumed.moved.contains(&((0, 3), 4, 3)));
+    assert_eq!(resumed.moved.len(), 3);
+
+    uma.commit_group_rehome(0, &resumed.moved);
+    for (stack, experts) in &resumed.from_disk {
+        let base = uma.home(*stack);
+        let loaded: Vec<_> = experts.iter().map(|&e| ((*stack, e as usize), base + e as usize)).collect();
+        uma.commit_group_home_experts(0, &loaded);
+    }
+    assert!(uma.all_groups_at_home());
+}
+
 /// Regression for issue #382: on `Placer::Tier` when `host.covers()` is false
 /// (`host < total_experts`) yet `vram + host >= total_experts` (e.g. 12 GB VRAM
 /// + 32 GB RAM holding 256 experts disjointly), background cover MUST cover all

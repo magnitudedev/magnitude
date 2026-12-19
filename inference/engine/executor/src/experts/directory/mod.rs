@@ -2084,9 +2084,22 @@ impl Directory {
                 from_disk.push((stack, disk_experts));
             }
         }
+        // Prefer a free/ready slot not touched by `moved` so `permute_slots_until`
+        // can break `< lent` cycles without allocating transient scratch and can
+        // park the tail occupant in `free_slot` if preempted mid-cycle.
+        let moved_destinations: std::collections::HashSet<usize> =
+            moved.iter().map(|&(_, _, dst)| dst).collect();
         let free_slot = match self.placer {
-            crate::planning::Placer::Tier => self.bank.free(group).next(),
-            crate::planning::Placer::Bank => self.host[group].first_ready(),
+            crate::planning::Placer::Tier => self
+                .bank
+                .free(group)
+                .find(|s| !moved_destinations.contains(s))
+                .or_else(|| self.bank.free(group).next()),
+            crate::planning::Placer::Bank => self
+                .host[group]
+                .ready_records()
+                .find(|s| !moved_destinations.contains(s))
+                .or_else(|| self.host[group].ready_records().next()),
         };
         Some(GroupRehomePlan { group, moved, free_slot, from_host, from_disk })
     }
