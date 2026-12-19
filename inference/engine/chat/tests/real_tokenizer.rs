@@ -456,6 +456,7 @@ impl Generated {
             events.extend(stream.feed(&OutputToken {
                 index,
                 token: *token,
+                logprobs: None,
             })?);
         }
         events.extend(stream.finish(FinishReason::Stop)?);

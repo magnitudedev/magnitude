@@ -72,8 +72,8 @@ use magnitude_kernels::{
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
     routed_down_norm_combine, routed_expert_norm,
-    select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows,
-    stream_collapse, stream_group_rms, stream_join, stream_mix_activate, stream_mix_sinkhorn,
+    select_compact_rows, selection_logprobs, selection_notice, shortlist_token_rows, guess_chain,
+    stored_rows, stream_collapse, stream_group_rms, stream_join, stream_mix_activate, stream_mix_sinkhorn,
     stream_mix_up_collapse, stream_read_static, tap_rows,
     token_confidence, widen_rows,
 };
@@ -1010,6 +1010,18 @@ impl<'a> Preparation<'a> {
                     vocabulary: self.vocabulary,
                 },
             )?,
+            logprobs: match crate::programs::graph::readout::reads_logprobs(self.spec.backend()) {
+                true => fixed!(self.spec, draft_top_k, "logprobs")
+                    .zip(fixed!(self.spec, selection_logprobs, "fixed"))
+                    .zip(fixed!(
+                        self.spec,
+                        feature_copy,
+                        "logits",
+                        feature_copy::Elements { A: Element::f32() }
+                    ))
+                    .map(|((top, logprobs), copy)| super::glue::LogprobsKernels { top, logprobs, copy }),
+                false => None,
+            },
             // Every drafter's proposals, a fronting load's head's among
             // them: it drafts a verify pass's (§7.1).
             token_confidence: match plan.drafter().is_some() {

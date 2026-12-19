@@ -3336,6 +3336,9 @@
           "message": {
             "$ref": "#/components/schemas/ChatCompletionMessage"
           },
+          "logprobs": {
+            "$ref": "#/components/schemas/ChoiceLogprobs"
+          },
           "finish_reason": {
             "type": "string"
           }
@@ -3658,6 +3661,15 @@
           "timings_per_token": {
             "type": "boolean",
             "default": false
+          },
+          "logprobs": {
+            "type": "boolean",
+            "default": false
+          },
+          "top_logprobs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -3960,6 +3972,21 @@
         },
         "additionalProperties": false
       },
+      "ChoiceLogprobs": {
+        "type": "object",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenLogprobResponse"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "ChunkChoice": {
         "type": "object",
         "required": [
@@ -3974,6 +4001,9 @@
           },
           "delta": {
             "$ref": "#/components/schemas/ChunkDelta"
+          },
+          "logprobs": {
+            "$ref": "#/components/schemas/ChoiceLogprobs"
           },
           "finish_reason": {
             "type": "string"
@@ -10865,6 +10895,14 @@
               "type": "string"
             }
           },
+          "top_logprobs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
           "client_metadata": {
             "type": [
               "object",
@@ -11363,6 +11401,12 @@
           "annotations": {
             "type": "array",
             "items": {}
+          },
+          "logprobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenLogprobResponse"
+            }
           }
         }
       },
@@ -12512,6 +12556,39 @@
         },
         "additionalProperties": false
       },
+      "TokenLogprobResponse": {
+        "type": "object",
+        "required": [
+          "token",
+          "logprob",
+          "bytes",
+          "top_logprobs"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "logprob": {
+            "type": "number",
+            "format": "float"
+          },
+          "bytes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          "top_logprobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TopLogprobResponse"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "Tool": {
         "anyOf": [
           {
@@ -12597,6 +12674,32 @@
             }
           }
         ]
+      },
+      "TopLogprobResponse": {
+        "type": "object",
+        "required": [
+          "token",
+          "logprob",
+          "bytes"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "logprob": {
+            "type": "number",
+            "format": "float"
+          },
+          "bytes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "UnrecognizedUnsupportedReason": {
         "type": "object",

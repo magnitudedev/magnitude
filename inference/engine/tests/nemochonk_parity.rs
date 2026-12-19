@@ -1594,6 +1594,7 @@ fn nemochonk_2gpu_auto_mesh_e2e() {
                 reasoning_budget: None,
                 suppressed_tokens: Default::default(),
                 prompt_cache: PromptCache::Disabled,
+                logprobs: None,
             },
         };
         let inv = Invocation {

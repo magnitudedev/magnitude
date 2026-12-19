@@ -894,6 +894,7 @@ fn contract_node_shape_presence_matches_native_implementation_all_entries() {
         mass_boundary,
         tie_cutoff,
         shape_rows,
+        selection_logprobs,
         short_conv_rows,
         short_conv_project,
         copy_rows,

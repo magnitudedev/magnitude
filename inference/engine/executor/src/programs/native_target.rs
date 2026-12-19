@@ -9,7 +9,7 @@
 use super::{
     Branded, Chain, DeviceSubmission, TargetProgram,
     graph::readout::{
-        BoundTargetReadoutGraphs, PreparedFeatureInputs, ReadoutClass, ReadoutKind, certifies,
+        BoundTargetReadoutGraphs, PreparedFeatureInputs, ReadoutClass, ReadoutKind, SelectionForm, certifies,
         shapes, write_selection,
     },
     native_target_graph::{
@@ -1040,6 +1040,7 @@ pub struct TargetReadoutGraphResult {
     /// window, of a selecting readout of a fronting load
     /// (`TokenRowPorts`): the token row each selection was made on.
     pub token_rows: Option<GraphOutputTensor>,
+    pub logprobs: Option<(GraphOutputTensor, GraphOutputTensor)>,
     /// The batch row the readout's window starts at (`RowWindow`): batch
     /// row `r` is row `r - window` of `token_rows`.
     pub window: usize,
@@ -1739,6 +1740,7 @@ impl NativeTargetProgram {
         let mut projected_output_rows = Vec::new();
         // Whether a selected row also reads its logits on the host.
         let mut selection_reads_logits = false;
+        let mut selection_reads_logprobs = false;
         // Whether a row demands features: only then does a tapped load's
         // readout fuse its draft's taps (`BoundTargetReadoutGraphs::class`).
         let mut features = false;
@@ -1757,6 +1759,7 @@ impl NativeTargetProgram {
                 .ok_or_else(|| invalid("readout demand is absent or invalid"))?;
             let selected = projected_output_rows[..actual_selected].contains(&output_index);
             selection_reads_logits |= selected && demand.contains(Demand::LOGITS);
+            selection_reads_logprobs |= selected && demand.contains(Demand::LOGPROBS);
             features |= demand.computes_features();
             if demand.computes_logits() && !selected {
                 projected_output_rows.push(output_index);
@@ -1787,10 +1790,20 @@ impl NativeTargetProgram {
                 .certifies(projected_class as u64)
             && !selection_reads_logits
             && batch.shaping[..actual_selected].iter().all(certifies);
+        if selection_reads_logprobs && !self.readout_graphs.prepared.reads_logprobs() {
+            return Err(invalid("the readout reads no selection log-probabilities"));
+        }
+        let form = if selection_reads_logprobs {
+            SelectionForm::Logprobs
+        } else if certified {
+            SelectionForm::Certified
+        } else {
+            SelectionForm::Exact
+        };
         let kind = if actual_selected > 0 {
             ReadoutKind::Selection {
                 shaped: batch.shaping[..actual_selected].iter().any(shapes),
-                certified,
+                form,
             }
         } else if actual_projected > 0 {
             ReadoutKind::Logits
@@ -1885,8 +1898,8 @@ impl NativeTargetProgram {
         let features = owner
             .tensor(&graph.features)
             .ok_or_else(|| invalid("readout features were not exported"))?;
-        let (logits, selected, token_rows) = match &graph.projection {
-            None => (None, None, None),
+        let (logits, selected, token_rows, logprobs) = match &graph.projection {
+            None => (None, None, None, None),
             Some(projection) => {
                 let logits = projection
                     .logits
@@ -1897,8 +1910,8 @@ impl NativeTargetProgram {
                             .ok_or_else(|| invalid("readout logits were not exported"))
                     })
                     .transpose()?;
-                let (selected, token_rows) = match &projection.selection {
-                    None => (None, None),
+                let (selected, token_rows, logprobs) = match &projection.selection {
+                    None => (None, None, None),
                     Some(selection) => (
                         Some(
                             owner
@@ -1914,9 +1927,24 @@ impl NativeTargetProgram {
                                     .ok_or_else(|| invalid("readout token rows were not exported"))
                             })
                             .transpose()?,
+                        selection
+                            .logprobs
+                            .as_ref()
+                            .map(|outputs| {
+                                let exported = |edge| {
+                                    owner.tensor(edge).ok_or_else(|| {
+                                        invalid("readout selection log-probabilities were not exported")
+                                    })
+                                };
+                                Ok::<_, SubmitError>((
+                                    exported(&outputs.tokens)?,
+                                    exported(&outputs.logprobs)?,
+                                ))
+                            })
+                            .transpose()?,
                     ),
                 };
-                (logits, selected, token_rows)
+                (logits, selected, token_rows, logprobs)
             }
         };
         Ok(Some(TargetReadoutGraphResult {
@@ -1924,6 +1952,7 @@ impl NativeTargetProgram {
             logits,
             selected,
             token_rows,
+            logprobs,
             window: usize::try_from(window.first).map_err(|_| invalid("readout window exceeds usize"))?,
             projected_output_rows,
         }))

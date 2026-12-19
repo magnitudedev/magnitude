@@ -278,6 +278,31 @@ native shape_rows for cpu from "cpu/shape_rows.rs":
         threadgroups (Sx, 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
+fn selection_logprobs[M, V, K](logits: &tensor[M, V] f32, selection: &tensor[M, 2] i32,
+    top: &tensor[M, K] f32, logprobs: &mut tensor[M, K + 1] f32):
+    for row in 0..M:
+        let maximum = reduce(logits[row], 0, max)
+        let normalizer = maximum + log(reduce(exp(logits[row] - maximum), 0, sum))
+        logprobs[row, 0] = -inf
+        if selection[row, 1] == 0:
+            logprobs[row, 0] = logits[row, selection[row, 0]] - normalizer
+        for rank in 0..K:
+            logprobs[row, rank + 1] = top[row, rank] - normalizer
+
+native selection_logprobs for cuda from "cuda/selection_logprobs.cu":
+    scratch partials bytes (M * 64 * 8)
+    launch selection_logprobs_partition:
+        threadgroups (64, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch selection_logprobs_merge:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+native selection_logprobs for cpu from "cpu/selection_logprobs.rs":
+    launch selection_logprobs:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
 # `sample_rows` (portable body in seismic-std).
 # Native Metal: L1 scans PARTS contiguous vocabulary slices per row and keeps
 # (score bits, token, invalid); L2 merges them per row. The maximum score

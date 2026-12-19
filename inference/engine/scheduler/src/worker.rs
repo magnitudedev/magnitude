@@ -778,6 +778,7 @@ mod tests {
                 },
                 seed: 1,
                 forced_quantum: 1,
+                logprobs: false,
                 method: MethodChoice::Plain,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
