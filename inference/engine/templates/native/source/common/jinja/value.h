@@ -204,6 +204,9 @@ protected:
 
 const func_builtins & global_builtins();
 
+// apply the filter of that name to a value, as `value | name(args)` does
+value apply_filter_by_name(context & ctx, std::string filter_id, value input, const func_args & args);
+
 std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ", bool sort_keys = false, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES);
 
 // Note: only used for debugging purposes

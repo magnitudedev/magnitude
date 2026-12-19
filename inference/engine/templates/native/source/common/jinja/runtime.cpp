@@ -404,6 +404,10 @@ static value apply_filter_node(context & ctx, value input, const statement_ptr &
         throw std::runtime_error("Invalid filter expression");
     }
 
+    return apply_filter_by_name(ctx, std::move(filter_id), std::move(input), args);
+}
+
+value apply_filter_by_name(context & ctx, std::string filter_id, value input, const func_args & args) {
     if (filter_id == "count") {
         filter_id = "length";
     } else if (filter_id == "d") {

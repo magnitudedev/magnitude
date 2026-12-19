@@ -320,6 +320,29 @@ fn historical_tool_call_arguments_keep_their_float_digits() {
     );
 }
 
+/// Gemma 4 declares a tool whose array parameter lists several item types:
+/// its template uppercases each of them with `map('upper')`.
+#[test]
+fn gemma4_declares_a_tool_whose_array_items_list_several_types() {
+    let template = Template::new(GEMMA4, &Default::default()).unwrap();
+    let mut request = request();
+    request.tools = vec![json!({"type":"function","function":{
+        "name":"tag_notes","description":"Tag notes","parameters":{
+            "type":"object","properties":{"labels":{
+                "type":"array","description":"Labels to set","items":{"type":["string","null"]}
+            }},
+            "required":["labels"]
+        }
+    }})];
+    let prompt = template.prepare(&request).unwrap().description().prompt.clone();
+    assert!(
+        prompt.contains(
+            r#"labels:{description:<|"|>Labels to set<|"|>,items:{type:[<|"|>STRING<|"|>,<|"|>NULL<|"|>]},type:<|"|>ARRAY<|"|>}"#
+        ),
+        "{prompt}"
+    );
+}
+
 #[test]
 fn templates_reading_preserve_thinking_keep_prompts_append_only_across_user_messages() {
     let (first, second) = two_task_prompts(QWEN36, json!({}));
