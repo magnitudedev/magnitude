@@ -1,0 +1,134 @@
+// gated_post_norm_residual: a gated sandwich-norm tail over the `out_rows` rows,
+// residual * gate + rms(projected) * norm, all F32. One workgroup per
+// output row: the square sum of the projected row, then the gated update. The
+// Vulkan form of `metal/gated_post_norm_residual.metal`.
+#include <seismic/element.glsl>
+#include "lib/core/reduce.glsl"
+
+#define RESIDUAL_NORM ELEMENT_OF(SEISMIC_NORM)
+#define RESIDUAL_GATE ELEMENT_OF(SEISMIC_GATE)
+
+vec4 gated_post_norm_residual_fma4(vec4 a, vec4 b, vec4 c) {
+    return vec4(seismic_fma_rn(a.x, b.x, c.x), seismic_fma_rn(a.y, b.y, c.y),
+        seismic_fma_rn(a.z, b.z, c.z), seismic_fma_rn(a.w, b.w, c.w));
+}
+
+float gated_post_norm_residual_sum4(vec4 v) {
+    return (v.x + v.y) + (v.z + v.w);
+}
+
+float gated_post_norm_residual_combine(float r, float p, float n, float g, float inverse) {
+    return r * g + p * inverse * n;
+}
+
+vec4 gated_post_norm_residual_combine4(vec4 r, vec4 p, vec4 n, vec4 g, float inverse) {
+    return r * g + (p * inverse) * n;
+}
+
+// Shared: one partial per subgroup (reduce_group_sum at float 0).
+void gated_post_norm_residual() {
+    const uint64_t width = SEISMIC_DIM_D;
+    const uint64_t width8 = width & ~7ul;
+    const uint64_t row = gl_WorkGroupID.x;
+    const uint thread = SEISMIC_THREAD;
+    const uint64_t threads = uint64_t(gl_WorkGroupSize.x);
+    const uint64_t step8 = threads * 8ul;
+    const uint64_t base_i = uint64_t(thread) * 8ul;
+    const float epsilon = element_word_f32(SEISMIC_PARAM_EPSILON);
+    const uint64_t projected = SEISMIC_PTR(SEISMIC_BUFFER_PROJECTED) + row * SEISMIC_PROJECTED_STRIDE_0 * 4ul;
+    const bool p_vec8 = SEISMIC_PROJECTED_STRIDE_1 == 1ul && (projected & 15ul) == 0ul;
+    // Cache up to 4 × 8 = 32 floats per thread (width8 <= 8192 for 256 threads)
+    // in VGPRs so `projected` is read once from DRAM across both passes.
+    const bool cache_p = p_vec8 && width8 <= step8 * 4ul;
+    vec4 p_even[4];
+    vec4 p_odd[4];
+    float squares = 0.0;
+    if (cache_p) {
+        vec4 sq4 = vec4(0.0);
+        [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
+            const uint64_t i = base_i + uint64_t(slot) * step8;
+            if (i < width8) {
+                vec4 even, odd;
+                element_load8(ELEMENT_F32, projected, i, even, odd);
+                p_even[slot] = even;
+                p_odd[slot] = odd;
+                sq4 = gated_post_norm_residual_fma4(even, even, sq4);
+                sq4 = gated_post_norm_residual_fma4(odd, odd, sq4);
+            }
+        }
+        squares = gated_post_norm_residual_sum4(sq4);
+        seismic_strided_from(uint64_t, i, width8, uint64_t(thread), width, threads) {
+            const float v = element_f32_at(projected + i * 4ul);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    } else if (p_vec8) {
+        vec4 sq4 = vec4(0.0);
+        seismic_strided(uint64_t, i, base_i, width8, step8) {
+            vec4 even, odd;
+            element_load8(ELEMENT_F32, projected, i, even, odd);
+            sq4 = gated_post_norm_residual_fma4(even, even, sq4);
+            sq4 = gated_post_norm_residual_fma4(odd, odd, sq4);
+        }
+        squares = gated_post_norm_residual_sum4(sq4);
+        seismic_strided_from(uint64_t, i, width8, uint64_t(thread), width, threads) {
+            const float v = element_f32_at(projected + i * 4ul);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    } else {
+        seismic_strided(uint64_t, i, uint64_t(thread), width, threads) {
+            const float v = element_f32_at(projected + i * SEISMIC_PROJECTED_STRIDE_1 * 4ul);
+            squares = seismic_fma_rn(v, v, squares);
+        }
+    }
+    squares = reduce_group_sum(squares, 0u);
+    const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);
+    const uint64_t source = uint64_t(element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS), row * SEISMIC_OUT_ROWS_STRIDE_0));
+    const uint64_t residual = SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL) + source * SEISMIC_RESIDUAL_STRIDE_0 * 4ul;
+    const uint64_t norm = SEISMIC_PTR(SEISMIC_BUFFER_NORM);
+    const uint64_t gate = SEISMIC_PTR(SEISMIC_BUFFER_GATE);
+    const Out result = out_offset(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0);
+    const bool update_vec8 = p_vec8 && SEISMIC_RESIDUAL_STRIDE_1 == 1ul && SEISMIC_NORM_STRIDE_0 == 1ul
+        && SEISMIC_GATE_STRIDE_0 == 1ul && SEISMIC_RESULT_0_STRIDE_1 == 1ul
+        && ((residual | norm | gate) & 15ul) == 0ul
+        && stored_aligned16(out_stored(result, 0ul));
+    if (update_vec8) {
+        if (cache_p) {
+            [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
+                const uint64_t i = base_i + uint64_t(slot) * step8;
+                if (i < width8) {
+                    vec4 n_even, n_odd, g_even, g_odd, r_even, r_odd;
+                    element_load8(RESIDUAL_NORM, norm, i, n_even, n_odd);
+                    element_load8(RESIDUAL_GATE, gate, i, g_even, g_odd);
+                    element_load8(ELEMENT_F32, residual, i, r_even, r_odd);
+                    out_put8(result, i,
+                        gated_post_norm_residual_combine4(r_even, p_even[slot], n_even, g_even, inverse),
+                        gated_post_norm_residual_combine4(r_odd, p_odd[slot], n_odd, g_odd, inverse));
+                }
+            }
+        } else {
+            for (uint64_t i = base_i; i < width8; i += step8) {
+                vec4 p_ev, p_od, n_even, n_odd, g_even, g_odd, r_even, r_odd;
+                element_load8(ELEMENT_F32, projected, i, p_ev, p_od);
+                element_load8(RESIDUAL_NORM, norm, i, n_even, n_odd);
+                element_load8(RESIDUAL_GATE, gate, i, g_even, g_odd);
+                element_load8(ELEMENT_F32, residual, i, r_even, r_odd);
+                out_put8(result, i,
+                    gated_post_norm_residual_combine4(r_even, p_ev, n_even, g_even, inverse),
+                    gated_post_norm_residual_combine4(r_odd, p_od, n_odd, g_odd, inverse));
+            }
+        }
+        for (uint64_t i = width8 + uint64_t(thread); i < width; i += threads) {
+            out_put(result, i, gated_post_norm_residual_combine(
+                element_f32_at(residual + i * 4ul), element_f32_at(projected + i * 4ul),
+                element_at(RESIDUAL_NORM, norm, i), element_at(RESIDUAL_GATE, gate, i), inverse));
+        }
+    } else {
+        for (uint64_t i = uint64_t(thread); i < width; i += threads) {
+            out_put(result, i * SEISMIC_RESULT_0_STRIDE_1, gated_post_norm_residual_combine(
+                element_f32_at(residual + i * SEISMIC_RESIDUAL_STRIDE_1 * 4ul),
+                element_f32_at(projected + i * SEISMIC_PROJECTED_STRIDE_1 * 4ul),
+                element_at(RESIDUAL_NORM, norm, i * SEISMIC_NORM_STRIDE_0),
+                element_at(RESIDUAL_GATE, gate, i * SEISMIC_GATE_STRIDE_0), inverse));
+        }
+    }
+}

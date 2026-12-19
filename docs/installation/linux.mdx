@@ -1,0 +1,71 @@
+---
+title: "Linux"
+description: "Choose and install the Linux package for your distribution."
+---
+
+## Requirements
+
+Magnitude requires **glibc 2.34 or later**. Ubuntu 22.04, Debian 12 and RHEL 9 (and its rebuilds) meet the glibc requirement. The desktop window needs a graphical session; `magnitude serve` can run without one, including over SSH.
+
+Your package manager installs required desktop libraries. GPU inference also needs a supported driver; see [Hardware](/hardware). Alpine/musl packages are not available.
+
+## Download the installer
+
+Visit [Download Magnitude](https://magnitude.dev/download?os=linux#downloads) and choose:
+
+| Distribution family | Package |
+| --- | --- |
+| Ubuntu / Debian | `.deb` |
+| Fedora / Red Hat | `.rpm` |
+| Arch Linux / Omarchy and other Arch-based distributions | `.pkg.tar.zst` |
+
+Choose **Intel / AMD (x64)** for an x86-64 processor or **ARM64** for an ARM64 processor. The Arch package is available for x64 only. If you need to check, run `uname -m`: `x86_64` means x64; `aarch64` means ARM64.
+
+Open the downloaded package in your distribution's software installer, or install it from the terminal. Replace the filename below with the file you downloaded.
+
+<Tabs>
+<Tab title="Ubuntu / Debian">
+```sh
+sudo apt update
+sudo apt install ./magnitude-desktop.deb
+```
+</Tab>
+<Tab title="Fedora">
+```sh
+sudo dnf install ./magnitude-desktop.rpm
+```
+</Tab>
+<Tab title="Arch / Omarchy">
+```sh
+sudo pacman -U ./magnitude-desktop.pkg.tar.zst
+```
+</Tab>
+</Tabs>
+
+Open **Magnitude** from your applications menu and follow [Quick start](/get-started).
+
+## Install from the terminal
+
+To install the desktop app from a terminal:
+
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh -s -- --desktop
+```
+
+The script detects your architecture, selects the package for `apt`, `dnf`, or `pacman`, verifies the download, and installs it with its dependencies. It requires `curl` and `openssl`, and asks for administrator authorization when needed. Open **Magnitude** from your applications menu and follow [Quick start](/get-started).
+
+## Install the CLI only
+
+For a server, or any machine that serves without the desktop app:
+
+```sh
+curl -fsSL https://magnitude.dev/install.sh | sh
+```
+
+This installs only the CLI, into `~/.magnitude/cli`, with the `magnitude` command in `~/.magnitude/bin`. It needs no `sudo`, no package manager and no graphical session, and updates itself while `magnitude serve` runs. Open a new shell, then run `magnitude serve`. To keep it running in the background, see [CLI only](/installation/cli-only#keep-it-running-in-the-background).
+
+## Updates and removal
+
+App updates use your system package manager. Click **Restart to update** to install a downloaded update; at your desktop it installs without a password, while over SSH it asks for administrator authentication. Use **Settings → About** to check for updates, pin the current version, or select another release (stored as `"pinnedVersion"` in `~/.magnitude/config.json`). Downgrading the Linux desktop package requires administrator authorization in a terminal: stop Magnitude and run `magnitude update install <version>`, or run `curl -fsSL https://magnitude.dev/install.sh | sh -s -- --desktop --version <version>`. A CLI-only install updates and switches versions in place; see [CLI only](/installation/cli-only#updates).
+
+Remove Magnitude through your distribution's software manager. Downloaded models and settings live in `~/.magnitude` and are separate from the installed application package. To remove a CLI-only install, see [CLI only](/installation/cli-only#uninstall).

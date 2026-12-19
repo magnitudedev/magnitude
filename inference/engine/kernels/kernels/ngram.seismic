@@ -1,0 +1,355 @@
+# The n-gram input (Qwen4's per-layer input, DeepSeek V4.1's Engram): rows
+# of a hashed n-gram table, gathered per position, gated into each
+# hyper-connection stream and, under a convolution, convolved. With e the
+# position's gathered rows (one row of heads * width):
+#   k[s]  = rms(key(e)[s])                         (key(e): [S * H])
+#   q[s]  = rms(X[s])
+#   g[s]  = sum_c k[s, c] q[s, c] w[s, c] / sqrt(H), then sign(g) sqrt(max(|g|, 1e-6))
+#   v[s]  = sigmoid(g[s]) * value(e)               (value(e): [H])
+# w is key_norm * query_norm, or one stored product (`NGramGate`). Without a
+# convolution `X += v` (`ngram_add`); with one
+#   u     = rms(v[s]) * conv_norm[s], over S * H channels
+#   X    += v + silu(conv(u))                      (`ngram_inject`)
+# conv is depthwise and causal with taps K and dilation D:
+#   conv(u)[t, c] = sum_k w[c, k] u[t - D (K - 1 - k), c]
+# The table rows of each position are `ngram_rows`; the gathered rows, their
+# key and value projections are `embedding_rows` and `project_rows`; the
+# gate is `ngram_gate`; `ngram_inject`'s window is the layer's bank.
+
+# The table rows of each launch row (`NGramHash::rows`, the host's form of
+# the same rule). A token t hashes as map[t], or as t when V = 0. With c[0]
+# the row's hashed token and c[d] its d-th predecessor's, a predecessor
+# before the sequence, or at or before the latest boundary token (NB = 1:
+# `boundary[0]`) preceding the row, reads as `fill`. Order o = d + 1 (d in
+# 1..=C) hashes m[o] = XOR_{e <= d} u64(c[e]) * multipliers[e] (wrapping in
+# u64), and its P heads h = (d - 1) P + p read row
+# offsets[h] + m[o] mod sizes[h].
+#
+# Token contract: `tokens` has the `sample_rows` result layout (token,
+# status), so a step reads host tokens or the previous step's selection.
+# `rows[m * C * P + h]` is (row, status of m's token): the (row, status)
+# layout `gathered_row` reads. Rows outside every slot are (-1, 0): they name
+# no table row, and read zeros.
+#
+# State contract: the token window `window[N, C + T, 1] u32` holds raw
+# token + 1, 0 for no token (the zero seed: no token precedes a new
+# sequence), under the short-convolution contract (short_conv.seismic) with
+# C rows before a bank's state: slot `b` reads version (`previous_bank[b]`,
+# `previous_tape[b]`) and publishes to bank `following_bank[b]` the C tokens
+# before its first `stop[b]` rows' end, then the tokens of the next
+# t = min(T, rows - stop) rows.
+fn ngram_rows[M, B, N, C, P, T, V, NB, NM](tokens: &tensor[M, 2] i32,
+    media_mask: &tensor[NM * M] i32,
+    multipliers: &tensor[C + 1] u64, sizes: &tensor[C * P] u64, offsets: &tensor[C * P] u64,
+    map: &tensor[V] u32, boundary: &tensor[NB] i32,
+    segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
+    previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
+    window: &slab mut tensor[N, C + T, 1] u32,
+    fill: i32, slab_banks: u32) -> tensor[M * C * P, 2] i32 where C >= 1 and P >= 1 and T >= 0 and V >= 0 and NB >= 0 and NB <= 1 and NM >= 0 and NM <= 1:
+    let mut rows = tensor[M * C * P, 2] i32
+    for row in 0..M:
+        for head in 0..C * P:
+            rows[row * C * P + head, 0] = -1
+            rows[row * C * P + head, 1] = 0
+    let absent = u32(0)
+    for slot in 0..B:
+        let lo = segments[slot, 0]
+        let hi = segments[slot, 1]
+        let source = previous_bank[slot]
+        let taped = previous_tape[slot]
+        let target = following_bank[slot]
+        let publish = lo + stop[slot]
+        for row in 0..M:
+            if row >= lo and row < hi:
+                let mut blocked_row = false
+                if NM == 1:
+                    if media_mask[row] != 0:
+                        blocked_row = true
+                if not blocked_row:
+                    let local = row - lo
+                    let mut hashed = u64(tokens[row, 0])
+                    if V > 0:
+                        hashed = u64(map[tokens[row, 0]])
+                    let mut mixed = hashed * multipliers[0]
+                    let mut cut = false
+                    for distance in 1..C + 1:
+                        let mut stored = absent
+                        # Slots start at rows >= 0, so the second clause only
+                        # states what the first implies.
+                        if local >= distance and row >= distance:
+                            let mut prev_blocked = false
+                            if NM == 1:
+                                if media_mask[row - distance] != 0:
+                                    prev_blocked = true
+                            if not prev_blocked:
+                                stored = u32(tokens[row - distance, 0] + 1)
+                        else:
+                            stored = window[source, taped + C + local - distance, 0]
+                        if stored == absent:
+                            cut = true
+                        if NB == 1:
+                            if stored == u32(boundary[0] + 1):
+                                cut = true
+                        let mut token = u64(fill)
+                        if not cut:
+                            token = u64(stored - u32(1))
+                            if V > 0:
+                                token = u64(map[i32(stored - u32(1))])
+                        mixed = mixed ^ (token * multipliers[distance])
+                        for p in 0..P:
+                            let head = (distance - 1) * P + p
+                            rows[row * C * P + head, 0] = i32(offsets[head] + mixed % sizes[head])
+                            rows[row * C * P + head, 1] = tokens[row, 1]
+        if lo < hi:
+            for tap in 0..C + T:
+                if tap < C or publish + tap - C < hi:
+                    if stop[slot] + tap < C:
+                        window[target, tap, 0] = window[source, taped + stop[slot] + tap, 0]
+                    else:
+                        let src_row = publish + tap - C
+                        let mut value = u32(tokens[src_row, 0] + 1)
+                        if NM == 1:
+                            if media_mask[src_row] != 0:
+                                value = absent
+                        window[target, tap, 0] = value
+    return rows
+
+# Each row's per-stream gate sigmoid(g[s]) and the inverse of the RMS of
+# v[s] = sigmoid(g[s]) * value: `scales[m] = gates | inverses`, F32. The
+# gate's weight is key_norm * query_norm (PR = 0), or key_norm alone, the
+# stored product (PR = 1: `query_norm` has no rows). The form carries PR.
+# When NM == 1 and `media_mask[row] != 0`, the row's gate is 0 (`scales[row, s] = 0`,
+# `scales[row, S + s] = rsqrt(epsilon)`).
+fn ngram_gate[M, H, S, PR, NM](hidden: &tensor[M, S, H] f32, key: &tensor[M, S, H] f32,
+    value: &tensor[M, H] f32, key_norm: &tensor[S, H] NW, query_norm: &tensor[S * (1 - PR), H] NW,
+    form: &tensor[0, PR] i32, media_mask: &tensor[NM * M] i32, epsilon: f32) -> tensor[M, 2 * S] f32 where S >= 1 and PR >= 0 and PR <= 1 and NM >= 0 and NM <= 1:
+    let mut scales = tensor[M, 2 * S] f32
+    parallel for row in 0..M:
+        let mut blocked_row = false
+        if NM == 1:
+            if media_mask[row] != 0:
+                blocked_row = true
+        let v = value[row]
+        let values = sum_any_order(v * v) / f32(H)
+        parallel for stream in 0..S:
+            if blocked_row:
+                scales[row, stream] = f32(0.0)
+                scales[row, S + stream] = rsqrt(epsilon)
+            else:
+                let mut keys = f32(0.0)
+                let mut queries = f32(0.0)
+                let mut dot = f32(0.0)
+                for column in 0..H:
+                    let k = key[row, stream, column]
+                    let x = hidden[row, stream, column]
+                    keys = keys + k * k
+                    queries = queries + x * x
+                    let mut term = k * f32(key_norm[stream, column]) * x
+                    if PR == 0:
+                        term = term * f32(query_norm[stream, column])
+                    dot = dot + term
+                let key_inverse = rsqrt(keys / f32(H) + epsilon)
+                let query_inverse = rsqrt(queries / f32(H) + epsilon)
+                let g = dot * key_inverse * query_inverse / sqrt(f32(H))
+                let root = sqrt(max(abs(g), 1e-6))
+                let mut signed = f32(0.0)
+                if g > 0.0:
+                    signed = root
+                if g < 0.0:
+                    signed = -root
+                let gate = 1.0 / (1.0 + exp(-signed))
+                scales[row, stream] = gate
+                scales[row, S + stream] = rsqrt(gate * gate * values + epsilon)
+    return scales
+
+# Output contract: `result[m, s * H + c] = hidden[m, s * H + c] +
+# scales[m, s] * value[m, c]`, in F32: the gated value added to each stream,
+# with no convolution.
+fn ngram_add[M, S, H](hidden: &tensor[M, S * H] f32, scales: &tensor[M, 2 * S] f32,
+    value: &tensor[M, H] f32) -> tensor[M, S * H] f32 where S >= 1:
+    let mut result = tensor[M, S * H] f32
+    parallel for row in 0..M:
+        parallel for stream in 0..S:
+            parallel for column in 0..H:
+                let channel = stream * H + column
+                result[row, channel] = hidden[row, channel] + scales[row, stream] * value[row, column]
+    return result
+
+# State contract: the layer owns one arena, `window[N, R, S * H] f32` of u
+# rows, R = D (K - 1) + T (T >= 0, the planned speculative width; the
+# dilation D is an argument), under the short-convolution contract
+# (short_conv.seismic) with D (K - 1) rows before a bank's state: slot `b`
+# reads version (`previous_bank[b]`, `previous_tape[b]`) and publishes to
+# bank `following_bank[b]` the D (K - 1) rows before its first `stop[b]`
+# rows' end, then the rows of the next t = min(T, rows - stop) rows.
+#
+# Output contract: `result[m, c] = hidden[m, c] + (v + silu(conv))[m, c]`,
+# the tap sum ascending in F32; rows outside every slot copy `hidden`.
+fn ngram_inject[M, B, N, R, S, H, K](hidden: &tensor[M, S * H] f32,
+    scales: &tensor[M, 2 * S] f32, value: &tensor[M, H] f32, norm: &tensor[S, H] NW,
+    convolution: &tensor[S * H, K] f32,
+    segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
+    previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
+    window: &slab mut tensor[N, R, S * H] f32,
+    dilation: i32, slab_banks: u32) -> tensor[M, S * H] f32 where S >= 1 and K >= 2:
+    let reach = dilation * (K - 1)
+    let mut u = tensor[M, S * H] f32
+    parallel for row in 0..M:
+        parallel for stream in 0..S:
+            parallel for column in 0..H:
+                let gated = scales[row, stream] * value[row, column]
+                u[row, stream * H + column] = gated * scales[row, S + stream] * f32(norm[stream, column])
+    let mut result = tensor[M, S * H] f32
+    for row in 0..M:
+        for channel in 0..S * H:
+            result[row, channel] = hidden[row, channel]
+    for slot in 0..B:
+        let lo = segments[slot, 0]
+        let hi = segments[slot, 1]
+        let source = previous_bank[slot]
+        let taped = previous_tape[slot]
+        let target = following_bank[slot]
+        let publish = lo + stop[slot]
+        for row in 0..M:
+            if row >= lo and row < hi:
+                let local = row - lo
+                for stream in 0..S:
+                    for column in 0..H:
+                        let channel = stream * H + column
+                        let mut sum = f32(0.0)
+                        for tap in 0..K:
+                            let mut input = f32(0.0)
+                            if local + dilation * tap < reach:
+                                input = window[source, taped + local + dilation * tap, channel]
+                            else:
+                                input = u[lo + local + dilation * tap - reach, channel]
+                            sum = fma(convolution[channel, tap], input, sum)
+                        let added = scales[row, stream] * value[row, column] + sum / (1.0 + exp(-sum))
+                        result[row, channel] = hidden[row, channel] + added
+        if lo < hi:
+            for tap in 0..R:
+                if tap < reach or publish + tap - reach < hi:
+                    for channel in 0..S * H:
+                        if stop[slot] + tap < reach:
+                            window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
+                        else:
+                            window[target, tap, channel] = u[publish + tap - reach, channel]
+    return result
+
+# Every backend: a thread per item, item y < M forming row y's C * P rows,
+# item M + b publishing slot b's successor window. The successor window is
+# no slot's source, so the publishing threads run beside the row threads.
+native ngram_rows for metal from "metal/ngram_rows.metal":
+    static (C, P, V, NB, NM)
+    launch ngram_rows:
+        threadgroups (ceil_div(M + B, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native ngram_rows for cuda from "cuda/ngram_rows.cu":
+    static (C, P, NM)
+    launch ngram_rows:
+        threadgroups (ceil_div(M + B, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native ngram_rows for vulkan from "vulkan/ngram_rows.comp":
+    static (C, P, NM)
+    launch ngram_rows:
+        threadgroups (ceil_div(M + B, 64), 1, 1)
+        threads_per_threadgroup (64, 1, 1)
+
+native ngram_rows for cpu from "cpu/ngram_rows.rs":
+    launch ngram_rows:
+        threadgroups (M + B, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+# Metal: a threadgroup per (stream, row) reduces the stream's three sums and
+# the value row's square sum.
+native ngram_gate for metal from "metal/ngram_gate.metal":
+    static (H, S, PR, NM)
+    launch ngram_gate:
+        threadgroups (S, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# CUDA: the Metal items, the y grid visiting the rows with a stride.
+native ngram_gate for cuda from "cuda/ngram_gate.cu":
+    static (H, S, PR, NM)
+    launch ngram_gate:
+        threadgroups (S, min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# Vulkan: CUDA's items.
+native ngram_gate for vulkan from "vulkan/ngram_gate.comp":
+    static (H, S, PR, NM)
+    launch ngram_gate:
+        threadgroups (S, min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+# CPU: one work item per row, the norms decoded into its shared bytes.
+native ngram_gate for cpu from "cpu/ngram_gate.rs":
+    launch ngram_gate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (S * H * 8)
+
+# Metal: a thread per (4-column chunk, row, stream) for grid y < M, each
+# forming its taps' u values from the scales, value and hoisted norm; grid
+# y = M + b publishes slot b's successor window. The successor window is no
+# slot's source, so the publishing threads run beside the row threads.
+native ngram_inject for metal from "metal/ngram_inject.metal":
+    static (H, S, K)
+    launch ngram_inject:
+        threadgroups (ceil_div(ceil_div(H, 4), 128), M + B, S)
+        threads_per_threadgroup (128, 1, 1)
+
+# CUDA: the Metal items, visited by a grid-stride loop over y because CUDA
+# caps the y grid at 65535 groups.
+native ngram_inject for cuda from "cuda/ngram_inject.cu":
+    static (H, S, K)
+    launch ngram_inject:
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M + B, device.max_grid_y), S)
+        threads_per_threadgroup (128, 1, 1)
+
+# Vulkan: CUDA's items.
+native ngram_inject for vulkan from "vulkan/ngram_inject.comp":
+    static (H, S, K)
+    launch ngram_inject:
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M + B, device.max_grid_y), S)
+        threads_per_threadgroup (128, 1, 1)
+
+# CPU: work item r < M computes every channel of row r; work item M + b
+# publishes slot b's successor window. Shared: the decoded norm.
+native ngram_inject for cpu from "cpu/ngram_inject.rs":
+    launch ngram_inject:
+        threadgroups (M + B, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (S * H * 4)
+
+# Metal: a thread per (4-column chunk, row), looping over all S streams so
+# each value chunk is read once.
+native ngram_add for metal from "metal/ngram_add.metal":
+    static (H, S)
+    launch ngram_add:
+        threadgroups (ceil_div(ceil_div(H, 4), 128), M, 1)
+        threads_per_threadgroup (128, 1, 1)
+
+# CUDA: the Metal threads, visiting the rows by a grid-stride loop over y
+# because CUDA caps the y grid at 65535 groups.
+native ngram_add for cuda from "cuda/ngram_add.cu":
+    static (H, S)
+    launch ngram_add:
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (128, 1, 1)
+
+# Vulkan: CUDA's threads.
+native ngram_add for vulkan from "vulkan/ngram_add.comp":
+    static (H, S)
+    launch ngram_add:
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (128, 1, 1)
+
+# CPU: one work item per row.
+native ngram_add for cpu from "cpu/ngram_add.rs":
+    launch ngram_add:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)

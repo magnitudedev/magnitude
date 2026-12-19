@@ -1,0 +1,119 @@
+// indexer_keys on Vulkan (contract and portable body in indexer.seismic), as
+// CUDA's (`cuda/indexer_keys.cu`):
+//
+// A logical subgroup per row (8 a workgroup), lane l holding columns
+// [l E, (l + 1) E) of the row's projected key (E = W / 32): a row that
+// completes a unit (latent_rows[row] >= 0) widens its key to F32,
+// RMS-normalizes it with the key norm, rotates its pairs at the row's
+// coordinates (the unit's first token's; `rotary_lane_rotate`), rounds it
+// with the indexer's trained rounding (`rounding_lanes`) and stores it in the
+// F32 key plane at latent_rows[row].
+#define KERNEL_A SEISMIC_ELEMENT_A
+#include <seismic/element.glsl>
+#include <seismic/slab.glsl>
+#include "lib/core/activation.glsl"
+
+#define KEYS_W uint(2ul * SEISMIC_DIM_P + SEISMIC_DIM_S)
+#define LANE_E (KEYS_W / 32u)
+
+#include "lib/core/head.glsl"
+#include "lib/core/rotary.glsl"
+#include "lib/core/rounding.glsl"
+
+// The rotated pairs: P of them over the leading columns, or the trailing ones
+// (RT = 1, from S); half-split, or adjacent (RA = 1).
+#define KEYS_ROTARY \
+    rotary_layout(uint(SEISMIC_DIM_P), SEISMIC_DIM_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_DIM_RA != 0)
+
+void indexer_keys() {
+    const uint lane = SEISMIC_LANE;
+    // On 64-lane hardware two rows share a hardware subgroup, so a row past M
+    // (which reads row M - 1) or with no destination runs the subgroup
+    // operations alongside the other unless neither stores, and stores
+    // nothing; on 32-lane hardware it is the row's own return.
+    const uint64_t slot = uint64_t(gl_WorkGroupID.x) * 8ul + SEISMIC_SUBGROUP;
+    bool held;
+    if (!seismic_steer(held, slot < SEISMIC_DIM_M))
+        return;
+    const uint64_t row = held ? slot : SEISMIC_DIM_M - 1ul;
+    const int destination =
+        element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_LATENT_ROWS) + row * SEISMIC_LATENT_ROWS_STRIDE_0 * 4ul);
+    bool live;
+    if (!seismic_steer(live, held && destination >= 0))
+        return;
+    const uint64_t key = SEISMIC_PTR(SEISMIC_BUFFER_KEY);
+    const uint64_t key_row_offset = row * SEISMIC_KEY_STRIDE_0;
+    const uint64_t key_row = key + key_row_offset * uint64_t(ELEMENT_BYTES(ACTIVATION_A));
+    float x[LANE_E];
+    if (LANE_E % 8u == 0u && SEISMIC_KEY_STRIDE_1 == 1ul && (key_row & 15ul) == 0ul) {
+        [[unroll]] for (uint c = 0u; c + 8u <= LANE_E; c += 8u) {
+            vec4 even, odd;
+            element_load8(ACTIVATION_A, key_row, uint64_t(lane * LANE_E + c), even, odd);
+            x[c + 0u] = even.x;
+            x[c + 1u] = odd.x;
+            x[c + 2u] = even.y;
+            x[c + 3u] = odd.y;
+            x[c + 4u] = even.z;
+            x[c + 5u] = odd.z;
+            x[c + 6u] = even.w;
+            x[c + 7u] = odd.w;
+        }
+    } else if (LANE_E % 4u == 0u && SEISMIC_KEY_STRIDE_1 == 1ul
+        && (key_row & (4ul * uint64_t(ELEMENT_BYTES(ACTIVATION_A)) - 1ul)) == 0ul) {
+        if (ACTIVATION_A == ELEMENT_F32) {
+            [[unroll]] for (uint c = 0u; c + 4u <= LANE_E; c += 4u) {
+                const vec4 v = element_vec4_at(key_row + uint64_t(lane * LANE_E + c) * 4ul);
+                x[c + 0u] = v.x;
+                x[c + 1u] = v.y;
+                x[c + 2u] = v.z;
+                x[c + 3u] = v.w;
+            }
+        } else {
+            [[unroll]] for (uint c = 0u; c + 4u <= LANE_E; c += 4u) {
+                const uvec2 w = element_uvec2_at(key_row + uint64_t(lane * LANE_E + c) * 2ul);
+                const vec2 lo = element_unpack2(ACTIVATION_A, w.x);
+                const vec2 hi = element_unpack2(ACTIVATION_A, w.y);
+                x[c + 0u] = lo.x;
+                x[c + 1u] = lo.y;
+                x[c + 2u] = hi.x;
+                x[c + 3u] = hi.y;
+            }
+        }
+    } else {
+        [[unroll]] for (uint i = 0u; i < LANE_E; ++i)
+            x[i] = element_at(ACTIVATION_A, key, key_row_offset + uint64_t(lane * LANE_E + i) * SEISMIC_KEY_STRIDE_1);
+    }
+    // A rounded key is rounded from its norm and rotation held in A.
+    const rounding_t trained =
+        rounding_of(SEISMIC_PARAM_BLOCK, SEISMIC_PARAM_ELEMENT, SEISMIC_PARAM_SCALE, SEISMIC_PARAM_AMAX_FLOOR);
+    head_rms_norm(x, SEISMIC_PTR(SEISMIC_BUFFER_KEY_NORM), SEISMIC_KEY_NORM_STRIDE_1,
+        element_word_f32(SEISMIC_PARAM_EPSILON), lane);
+    rounding_hold_lanes(x, trained);
+    const rotary_turns turns = rotary_lane_turns(
+        SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES) + row * SEISMIC_COORDINATES_STRIDE_0 * 4ul, SEISMIC_COORDINATES_STRIDE_1,
+        SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_COMPONENTS), SEISMIC_ROTARY_COMPONENTS_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_FREQUENCIES),
+        SEISMIC_ROTARY_FREQUENCIES_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_AMPLITUDES),
+        SEISMIC_ROTARY_AMPLITUDES_STRIDE_0, KEYS_ROTARY, lane);
+    rotary_lane_rotate(x, turns, KEYS_ROTARY, lane);
+    rounding_hold_lanes(x, trained);
+    rounding_lanes(x, trained);
+    if (live) {
+        const Out target = slab_out_row(SEISMIC_OUT_KEYS, uint(destination), uint(SEISMIC_PARAM_SLAB_ROWS),
+            uint64_t(KEYS_W));
+        if (LANE_E % 8u == 0u && stored_aligned16(out_stored(target, 0ul))) {
+            [[unroll]] for (uint c = 0u; c + 8u <= LANE_E; c += 8u) {
+                out_put8(target, uint64_t(lane * LANE_E + c),
+                    vec4(x[c + 0u], x[c + 2u], x[c + 4u], x[c + 6u]),
+                    vec4(x[c + 1u], x[c + 3u], x[c + 5u], x[c + 7u]));
+            }
+        } else if (LANE_E % 4u == 0u) {
+            [[unroll]] for (uint c = 0u; c + 4u <= LANE_E; c += 4u) {
+                out_put2(target, uint64_t(lane * LANE_E + c), x[c + 0u], x[c + 1u]);
+                out_put2(target, uint64_t(lane * LANE_E + c + 2u), x[c + 2u], x[c + 3u]);
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < LANE_E; ++i)
+                out_put(target, uint64_t(lane * LANE_E + i), x[i]);
+        }
+    }
+}

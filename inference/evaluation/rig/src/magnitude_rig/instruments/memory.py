@@ -1,0 +1,135 @@
+"""`memory`: what does a load of this model hold, by the terms assessment prices? The host
+package's `memory` measurement (`host/memory.py`, which also runs alone on a machine outside the
+rig, and fits the costs across loads) on the checkout's binaries.
+
+Which measurement a load takes is whose memory its device is, as the engine's topology in the
+placed host's latest `mrig device` run states it (`device.memory`; a host with none recorded is
+refused), never its backend: a unified CUDA device (GB10's) measures as Metal does.
+
+On a dedicated GPU (its own memory), with the engine and assessment: a first load prepares an
+isolated kernel cache, then a measured load samples the device's memory while it opens, prepares
+its programs and loads, and splits what the device lost into the context, the programs (per
+native kernel of the load's inventory) and the residual beyond what the engine holds
+(`DeviceProcessCosts`). Device-wide memory is sampled, so the run holds the device alone.
+
+In unified memory (the host's), with `magnitude-harness memory`: the target loads plain in a worker
+process, and its own memory (its footprint at load end less what its plan holds then) is set
+against its charge's runtime, vocabulary and program terms (`HostProcessCosts`). Under
+`--weight-cap BYTES` the load is planned under the cap and reads its routed experts from storage
+(a `fresh` job), and the answer is that streamed load's own memory against everything its plan
+charges, term by term: what it charges must equal what it is observed to hold. `--context TOKENS`
+loads at that context; `--residency TOKENS` (under `--weight-cap`, with `--template`) instead loads
+at the template's context plus TOKENS, decodes TOKENS tokens after the template (its lane 0), and
+also reads the pages of the expert stacks the file cache holds once loaded and once decoded (it
+must hold none). `--pressure-store STORE` (under `--residency`)
+is the forced-pressure gate: a sibling process takes what that physical store gives past the
+guarantee the load's ledger keeps free there (read from the load's own memory readings), then
+everything the store still gives, from a quarter of that decode to three quarters of it, and the
+answer is the owner's resizes and releases in order (the bank's slots after each step, each step's
+stall, what the process held on each side), then the same decode on a resident load: the streamed
+tokens must equal its tokens.
+
+Re-measuring `HostProcessCosts`: one `mrig memory --model M` on a unified-memory device per load the
+constants' comment names, then the fit over those runs' loads:
+
+    uv run --project inference/evaluation python -m magnitude_rig.host.memory \\
+        --fit inference/evaluation/results/<run>/memory/host-costs.json ...
+"""
+
+import argparse
+import json
+
+from .. import templates
+from ..engine import Step, Weights
+from ..host import memory
+from ..host.agent import PLAN
+from ..host.memory import RESULTS
+from . import Answer, Instrument, JobResult, Plan, device, harness
+from .assess import priced
+from .binaries import SERVED_BUILD
+
+
+def configure(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--weight-cap", type=int, metavar="BYTES",
+                        help="unified memory: the load streamed under this weight cap, its experts read from storage")
+    parser.add_argument("--context", type=int, metavar="TOKENS",
+                        help="unified memory: load at this context (default: the model's declared one)")
+    parser.add_argument("--residency", type=int, metavar="TOKENS",
+                        help="under --weight-cap, with --template: load at the template's context plus TOKENS, decode "
+                             "TOKENS tokens after the template and read the pages of the expert stacks the file cache "
+                             "holds once loaded and once decoded (it must hold none)")
+    parser.add_argument("--template", type=templates.name,
+                        help="the request --residency decodes after, <fixture>-<responsekind>:<context>")
+    parser.add_argument("--pressure-store", choices=("host", "device"),
+                        help="under --residency: another process takes what this physical store gives past the "
+                             "load's guarantee from a quarter of the decode to three quarters of it; report the "
+                             "owner's resizes and releases in order (the bank's slots, each step's stall, what the "
+                             "process held on each side) and the tokens against a resident decode's (the "
+                             "forced-pressure gate)")
+    parser.add_argument("--pressure-prompt", action="store_true",
+                        help="under --pressure-store: the pressure starts once the request is admitted, so its "
+                             "prompt's groups run under it (the gate with a prompt group in flight)")
+
+
+def _measurement(options: tuple[str, ...], fresh: bool) -> Step:
+    """The host's measurement with `options`, judged as the host judges them (`refusal`)."""
+    refused = memory.refusal(memory.parser().parse_args(options))
+    if refused is not None:
+        raise SystemExit(f"memory: {refused}")
+    return Step("memory", ("{python}", "-m", "magnitude_rig.host.memory", *options), fresh=fresh)
+
+
+def plan(arguments, source, host) -> Plan:
+    kind = device.memory(host, arguments.backend)
+    cap =("--weight-cap", str(arguments.weight_cap)) if arguments.weight_cap else ()
+    # Every option as given: the host's judge (`refusal`) refuses a pair it cannot measure.
+    pressure = (*(("--pressure-store", arguments.pressure_store) if arguments.pressure_store else ()),
+                *(("--pressure-prompt",) if arguments.pressure_prompt else ()))
+    if (arguments.residency is None) != (arguments.template is None):
+        raise SystemExit("memory: --residency decodes after a template: give both --residency and --template")
+    template = templates.file(arguments.template, 1) if arguments.template else None
+    context = ("--context", str(arguments.context)) if arguments.context else ()
+    residency = (("--residency", templates.argument(template), str(arguments.residency))
+                 if template else ())
+    given = ("--bin", "{target}/release", "--backend", arguments.backend, "--memory", kind, "--scratch", "{run_dir}",
+             *cap, *context, *residency, *pressure)
+    # A streamed load prepares from the host's kernel cache, as a served load does, after the
+    # measurement job has stored the executor's costs there: its bank's growth is priced on them.
+    kernels = ("--kernels", "{engine_cache}/kernels") if cap else ()
+    job = _measurement((*given, "--artifacts", "{artifacts}", *kernels), fresh=bool(cap))
+    if kind == "dedicated" and not arguments.pressure_store:
+        return priced(Plan(builds=(SERVED_BUILD,), jobs=(("memory", job),), device="timed",
+                           acquires=Weights(arguments.model)), bool(cap), arguments.backend)
+    # The load's own footprint, not the device's: the device is held so no other load runs.
+    return priced(Plan(builds=(harness.BUILD,), jobs=(("memory", job),),
+                       device="device", acquires=Weights(arguments.model),
+                       files=(template,) if template else ()), bool(cap), arguments.backend)
+
+
+def planned_memory(result: JobResult) -> str:
+    """The device's memory the run's plan measured it as (`--memory`, which `plan` read on its
+    host), from the run's own plan, fetched beside its jobs."""
+    plan = json.loads((result.directory.parent / PLAN).read_text())
+    (argv,) = [op["argv"] for op in plan["ops"] if op.get("job") == "memory"]
+    return argv[argv.index("--memory") + 1]
+
+
+def answer(arguments, results: dict[str, JobResult]) -> Answer:
+    result = results["memory"]
+    output = [line for line in result.output() if not line.startswith("[stderr]")]
+    written = RESULTS[planned_memory(result)]
+    if result.code != 0 or not (result.directory / written).exists():
+        return Answer((f"memory exited {result.code}", *result.output()[-15:]), False)
+    return Answer(tuple(output), True)
+
+
+INSTRUMENT = Instrument(
+    name="memory",
+    kind="memory",
+    question="What does a load of this model hold, by the terms assessment prices?",
+    observable="memory a load holds, by term",
+    selectors=("backend", "host", "build", "model", "purpose", "estimate"),
+    configure=configure,
+    plan=plan,
+    answer=answer,
+)

@@ -1,0 +1,52 @@
+---
+title: "FAQ"
+description: "Common questions about running Magnitude."
+---
+
+## What is Magnitude?
+
+An open source inference engine that spreads models across your GPU, RAM, and SSD and optimizes each model for your exact hardware. It ships as a desktop app, headless CLI, and Docker image, and connects to the agent you already use.
+
+## How does it run models bigger than my memory?
+
+Most large open models today are ultra sparse MoEs: they are split into hundreds of small parts called experts, and only ~5% activate for each token. Magnitude spreads the model into tiers (GPU VRAM holds the shared layers and most used experts, system RAM holds the next tier of frequently used experts, and your NVMe SSD holds the rest). On every token, Magnitude predicts and prefetches upcoming experts up from SSD to RAM to VRAM before the GPU needs them.
+
+## Why is it faster than other local engines?
+
+Other engines ship one-size-fits-all kernels, because tuning each model for each chip by hand would take forever. Magnitude tunes kernels automatically on your actual chip when you download a model, pairs each model with its best speculative decoding drafter, and predicts and prefetches streamed experts off RAM and SSD ahead of time. [See the full benchmarks.](https://magnitude.dev/benchmarks)
+
+## Will streaming wear out my SSD or slow down my computer?
+
+No. Streaming model weights from your SSD is strictly read-only, so it causes zero flash wear. Magnitude also uses direct uncached reads instead of OS disk swap, and dynamically shrinks KV memory when sessions go idle so your computer stays responsive.
+
+## What hardware do I need?
+
+Any Apple Silicon, NVIDIA, AMD, or Intel GPU, or nothing but a CPU. There is no fixed minimum. Smaller machines run smaller models, and more memory lets you run larger ones.
+
+## What operating systems does it support?
+
+macOS, Linux, and Windows.
+
+## Which models does it support?
+
+Models built on the families Magnitude supports, including any quant or fine-tune of them on Hugging Face. In the app, **Models → Explore models → What runs in Magnitude** lists the families; in a terminal, run `magnitude models families`. We write optimized kernels for the most popular open-weight families, which is how we beat generalist engines.
+
+## Which agents work with it?
+
+One click connects Pi, OpenCode, Hermes, OpenClaw, Codex, Claude Code, Oh My Pi, and Cline. Anything else works through the OpenAI-compatible API.
+
+## Is it private?
+
+Yes. Prompts, files, and models stay on your machine. No internet needed once a model is downloaded.
+
+## Can I use Magnitude from another computer, a container, or WSL?
+
+Yes. Enable **Network access** for direct connections and use the server address and API key. SSH tunnels and mirrored WSL networking can use the local endpoint without enabling it. After signing in with the API key, a browser on another device can use the full app. See [Network access](/api/network-access) and [Windows and WSL](/api/windows-wsl).
+
+## Can I keep models on another drive?
+
+Yes. Choose another folder under **Settings → Storage → Model storage**, then quit Magnitude and move your existing models with the command it shows.
+
+## Why is the first response slow and later ones fast?
+
+Models load on demand and unload after an hour without requests (change **Unload idle models** under **Settings → General**, or set `modelIdleTimeoutMinutes` — including `null` for **Never** — in the [configuration file](/reference/configuration-file)), or when the system runs short of memory, so the first request after that includes loading the model. Later turns reuse cached context, and models use speculative decoding. Click **Load** on **Models** to load a model ahead of time.

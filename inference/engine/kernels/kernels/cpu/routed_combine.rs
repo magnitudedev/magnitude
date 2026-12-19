@@ -1,0 +1,148 @@
+// routed_combine on CPU (contract and portable body in routed.seismic).
+// The operator's form launch forms the normalized rows as F32 and their Q8
+// blocks. `routed_combine_shared` gives each work item ROWS shared features,
+// which it expands against every row (from a row of its own, so the items
+// finish rows apart) into the shared down weight's rows `sdw_rows` [M, S]
+// (the SiLU `glu` of gate and up, as F32); a row's last stored feature
+// forms the down projection's operand of it (`routed::product_arrival`,
+// on the sync counters `product_arrivals`). `routed_combine` gives each
+// work item ROWS output channels: per row it projects the shared expert's
+// down rows, gathers the row's grouped expert outputs (`inverse`) weighted by
+// their scores in slot order, and publishes
+//     residual + selected + A(shared) * coefficient.
+
+use lib::core::{activation, functions};
+use lib::projection::projection;
+use lib::routed::routed;
+
+#[inline(always)]
+fn routed_combine_shared<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let (m, h, s) = (
+        cx.dim_m() as usize,
+        cx.dim_h() as usize,
+        cx.dim_s() as usize,
+    );
+    let rows = projection::item_rows(group[0], cx.param_rows(), s);
+    let (gate, up) = (cx.arg_shared_gate(), cx.arg_shared_up());
+    // SAFETY: the form launch (or the rows' producer) wrote every row before
+    // this launch.
+    let staged = unsafe { cx.scratch_rows().slice::<f32>(0, m * h) };
+    let blocks = seismic::cpu::quant::blocks(h);
+    let quantized = (cx.param_int8() == 1).then(|| unsafe {
+        cx.scratch_quantized()
+            .slice::<seismic::cpu::quant::Q8Block>(0, m * blocks)
+    });
+    let (products, down_q8, recipe) = (
+        cx.scratch_sdw_rows(),
+        (cx.param_int8() == 1).then(|| cx.scratch_sdw_quantized()),
+        cx.arg_shared_down().operand_recipe(),
+    );
+    for step in 0..m {
+        let row = (group[0] as usize + step) % m;
+        // SAFETY: each work item writes its own features of every row.
+        let out = unsafe { products.slice_mut::<f32>(4 * (row * s + rows.start), rows.len()) };
+        let q8 = quantized.map(|q8| &q8[row * blocks..(row + 1) * blocks]);
+        routed::expand::<E::A>(
+            &gate,
+            &up,
+            rows.start,
+            &staged[row * h..(row + 1) * h],
+            q8,
+            functions::SILU,
+            None,
+            // The shared expert binds no per-expert scale.
+            (1.0, 1.0),
+            out,
+        );
+        // SAFETY: the counters are sync scratch, zero between calls; these
+        // features are this item's, stored above.
+        unsafe { routed::product_arrival(products, down_q8, recipe, cx.scratch_product_arrivals(), s, row, rows.len()) };
+    }
+}
+
+#[inline(always)]
+fn routed_combine<L: Isa, E: Elements>(
+    _l: L,
+    cx: &Context<'_, E>,
+    group: [u64; 3],
+    _shared: &mut [u8],
+) {
+    let (m, h, k) = (
+        cx.dim_m() as usize,
+        cx.dim_h() as usize,
+        cx.dim_k() as usize,
+    );
+    let (s, t) = (cx.dim_s() as usize, cx.dim_t() as usize);
+    let (inject, streams, injected) = (cx.arg_inject(), cx.dim_sn() as usize, cx.dim_in() != 0);
+    let columns = projection::item_rows(group[0], cx.param_rows(), h);
+    let (down, residual, expert_output) = (
+        cx.arg_shared_down(),
+        cx.arg_residual(),
+        cx.arg_expert_output(),
+    );
+    let (inverse, scores, coefficient, result) = (
+        cx.arg_inverse(),
+        cx.arg_scores(),
+        cx.arg_coefficient(),
+        cx.result_0(),
+    );
+    // SAFETY: the shared launch wrote and formed every row before this launch.
+    let shared = unsafe { cx.scratch_sdw_rows().slice::<f32>(0, m * s) };
+    let blocks = seismic::cpu::quant::blocks(s);
+    let quantized = (cx.param_int8() == 1).then(|| unsafe {
+        cx.scratch_sdw_quantized()
+            .slice::<seismic::cpu::quant::Q8Block>(0, m * blocks)
+    });
+    let mut projected = [0.0f32; projection::MAX_ROWS];
+    let projected = &mut projected[..columns.len()];
+    for row in 0..m {
+        let q8 = quantized.map(|q8| &q8[row * blocks..(row + 1) * blocks]);
+        projection::project_arithmetic(
+            &down,
+            columns.start,
+            &shared[row * s..(row + 1) * s],
+            q8,
+            projected,
+        );
+        let mut selected = [0.0f32; projection::MAX_ROWS];
+        let selected = &mut selected[..columns.len()];
+        for slot in 0..k {
+            let pos = inverse.get([row, slot]);
+            if pos < 0 {
+                continue;
+            }
+            let position = pos as usize;
+            let score = scores.get([row, slot]);
+            let published =
+                expert_output.span([position / t, position % t, columns.start], columns.len());
+            for (selected, published) in selected.iter_mut().zip(published) {
+                *selected = score.mul_add(<E::A as Dense>::widen(*published), *selected);
+            }
+        }
+        let coefficient = coefficient.get([row]);
+        for stream in 0..streams {
+            let first = stream * h + columns.start;
+            let factor = injected.then(|| inject.get([row, stream]));
+            let source = residual.span([row, first], columns.len());
+            // SAFETY: each work item writes its own channels of every row.
+            let mut out = unsafe { result.span_mut([row, first], columns.len()) };
+            for (((target, residual), selected), projected) in out
+                .iter_mut()
+                .zip(source)
+                .zip(selected.iter())
+                .zip(projected.iter())
+            {
+                let shared = activation::publish::<E::A>(*projected) * coefficient;
+                target.set(match factor {
+                    None => residual + selected + shared,
+                    Some(factor) => residual + (selected + shared) * factor,
+                });
+            }
+        }
+    }
+}

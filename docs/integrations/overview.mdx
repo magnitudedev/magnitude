@@ -1,0 +1,48 @@
+---
+title: "Overview"
+description: "Use Magnitude models with your agent."
+---
+
+Download a model in Magnitude, then open **Connections** to configure your agent. Magnitude supports Pi, OpenCode, Hermes, OpenClaw, Codex, Claude Code, Oh My Pi, and Cline.
+
+For apps and agents that are not listed, see [Other agents](/integrations/other-agents). For an agent inside WSL, in a container, or on another computer, see [Network access](/api/network-access).
+
+## Connect an agent
+
+1. Install the agent using its official instructions.
+2. Find it in **Connections** and click **Connect**.
+3. Select a downloaded model on the connected card.
+4. Click the displayed command to copy it, then paste it into your terminal from your project folder. On Windows, use PowerShell.
+
+From a terminal, `magnitude connections connect HARNESS` connects an agent, with `--set-model MODEL_ID` to choose its model. In a browser, such as with the [CLI only](/installation/cli-only), **Connections** shows **Copy setup prompt** instead of **Connect**: paste it into your agent and it configures itself.
+
+Connecting configures the agent; it does not launch it. The copied command starts the agent with your selected model. OpenClaw uses a separate `/model` command inside its TUI; its card shows both commands. Keep Magnitude running while you use its local models.
+
+## Connection states
+
+| State | What to do |
+| --- | --- |
+| Not installed | Follow the installation link, install the agent, and return to Connections. |
+| Not connected | Click Connect. |
+| Connected | Select a model, copy the command, and run it in your terminal. |
+| Connection needs repair | Click Repair connection, then reload the agent. |
+| Status unavailable | Check the reported problem, such as an inaccessible configuration file, before trying again. |
+
+Connected means the configuration is present and valid. It does not mean a model is currently loaded or that an inference request has succeeded.
+
+## Refresh or disconnect
+
+Use the **Refresh connection** icon to refresh a connected agent's Magnitude configuration. Use **Disconnect** to remove the Magnitude connection. Restart the agent if it still has the old settings loaded.
+
+The connected card lists its configuration files. Prefer the app's actions over deleting the agent's configuration: those files may also contain unrelated settings.
+
+## Choose your agent
+
+- [Pi](/integrations/pi)
+- [OpenCode](/integrations/opencode)
+- [Hermes](/integrations/hermes)
+- [OpenClaw](/integrations/openclaw)
+- [Codex](/integrations/codex)
+- [Claude Code](/integrations/claude-code)
+- [Oh My Pi](/integrations/oh-my-pi)
+- [Cline](/integrations/cline)

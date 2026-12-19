@@ -1,0 +1,330 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/launcher/package.json"
+      - "packages/release/release-plan.json"
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Exact main commit to release when retrying the current unpublished version
+        required: false
+        type: string
+
+concurrency:
+  group: magnitude-production-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+env:
+  BUN_VERSION: "1.4.2"
+  RUST_VERSION: "1.91.1"
+
+jobs:
+  preflight:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    outputs:
+      action: ${{ steps.source.outputs.is_release == 'true' && steps.preflight.outputs.action || 'skip' }}
+      version: ${{ steps.preflight.outputs.version }}
+      source_commit: ${{ steps.source.outputs.commit }}
+      release_commit: ${{ steps.source.outputs.release_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          fetch-depth: 0
+      - name: Resolve the Changesets release commit
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_COMMIT_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || '' }}
+        run: |
+          test "$GITHUB_REF" = "refs/heads/main"
+          if [ "$EVENT_NAME" = "push" ]; then
+            pulls="[]"
+            for attempt in 1 2 3; do
+              pulls="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")"
+              if [ "$(jq 'length' <<< "$pulls")" -gt 0 ]; then
+                break
+              fi
+              sleep 3
+            done
+            release_commit="$(
+              jq -r \
+                --arg repo "$GITHUB_REPOSITORY" \
+                --arg sha "$GITHUB_SHA" \
+                'map(select(
+                  .merged_at != null and
+                  .base.ref == "main" and
+                  .head.ref == "changeset-release/main" and
+                  .head.repo.full_name == $repo and
+                  .merge_commit_sha == $sha
+                )) | first | .merge_commit_sha // empty' <<< "$pulls"
+            )"
+            if [ -z "$release_commit" ]; then
+              echo "Commit ${GITHUB_SHA} is not a merged changeset-release/main PR; skipping release."
+              echo "is_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            owner="${GITHUB_REPOSITORY%%/*}"
+            release_commit="$(
+              gh pr list \
+                --repo "$GITHUB_REPOSITORY" \
+                --state merged \
+                --base main \
+                --head changeset-release/main \
+                --limit 100 \
+                --json headRepositoryOwner,mergeCommit,mergedAt |
+                jq -r \
+                  --arg owner "$owner" \
+                  'map(select(.headRepositoryOwner.login == $owner)) |
+                    sort_by(.mergedAt) | last | .mergeCommit.oid // empty'
+            )"
+            test -n "$release_commit"
+            current_version="$(jq -r '.version // empty' packages/launcher/package.json)"
+            release_version="$(
+              git show "${release_commit}:packages/launcher/package.json" |
+                jq -r '.version // empty'
+            )"
+            test -n "$current_version"
+            test "$release_version" = "$current_version"
+          fi
+          commit="${SOURCE_COMMIT_OVERRIDE:-$release_commit}"
+          [[ "$release_commit" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$release_commit" "$commit"
+          git merge-base --is-ancestor "$commit" origin/main
+          source_version="$(
+            git show "${commit}:packages/launcher/package.json" |
+              jq -r '.version // empty'
+          )"
+          test -n "$source_version"
+          test "$source_version" = "$(
+            git show "${release_commit}:packages/launcher/package.json" |
+              jq -r '.version // empty'
+          )"
+          echo "is_release=true" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "release_commit=$release_commit" >> "$GITHUB_OUTPUT"
+      - name: Validate the release commit
+        if: steps.source.outputs.is_release == 'true'
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          test "${{ github.ref }}" = "refs/heads/main"
+          [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          git fetch origin main
+          git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
+      - if: steps.source.outputs.is_release == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - if: steps.source.outputs.is_release == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - if: steps.source.outputs.is_release == 'true'
+        run: bun install --frozen-lockfile
+      - if: steps.source.outputs.is_release == 'true'
+        id: preflight
+        run: bun run packages/release/scripts/preflight.ts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAGNITUDE_RELEASE_COMMIT: ${{ steps.source.outputs.release_commit }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+      - name: Validate the preflight action
+        if: steps.source.outputs.is_release == 'true'
+        shell: bash
+        env:
+          ACTION: ${{ steps.preflight.outputs.action }}
+        run: |
+          case "$ACTION" in
+            release|register-metadata) ;;
+            *) echo "::error::Invalid preflight action: '${ACTION}'"; exit 1 ;;
+          esac
+  build:
+    permissions:
+      contents: read
+      id-token: write
+    needs: preflight
+    if: needs.preflight.outputs.action == 'release'
+    uses: ./.github/workflows/release-build.yml
+    with:
+      source_commit: ${{ needs.preflight.outputs.source_commit }}
+      validate_candidate: false
+      apple_distribution: true
+      windows_distribution: true
+      docker_repository: magnitudedev/magnitude
+    secrets: inherit
+
+  # Clippy over the inference workspace, beside the build, on each system and
+  # architecture whose code differs (Metal builds only on macOS). Publishing
+  # waits for it; it denies the workspace's lint table (inference/Cargo.toml).
+  clippy:
+    permissions:
+      contents: read
+    needs: preflight
+    if: needs.preflight.outputs.action == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: blacksmith-16vcpu-ubuntu-2404
+          - os: linux
+            runner: blacksmith-16vcpu-ubuntu-2404-arm
+          - os: macos
+            runner: blacksmith-12vcpu-macos-15
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: inference
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_commit }}
+      # The toolchain and components inference/rust-toolchain.toml names.
+      - name: Install the toolchain
+        run: rustup toolchain install
+      - uses: ./.github/actions/build-cache
+        with:
+          scope: inference-clippy
+          source_commit: ${{ needs.preflight.outputs.source_commit }}
+          cache_size: "1G"
+      - if: matrix.os == 'linux'
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: build-essential cmake clang
+      - name: Clippy
+        run: cargo clippy --locked --keep-going --workspace --all-targets
+
+  publish:
+    environment: apple-release
+    env:
+      MAGNITUDE_APPLE_RECEIPTS: release-artifacts
+      MAGNITUDE_SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
+    needs: [preflight, build, clippy]
+    if: needs.preflight.outputs.action == 'release'
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_commit }}
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: bun install --frozen-lockfile
+      - name: Install Linux packaging tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: host-*
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: apple-consumer-*
+          path: release-artifacts
+      - run: bun run packages/release/scripts/assemble.ts release-artifacts release-candidate
+        env:
+          MAGNITUDE_RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
+      - name: Accept release candidate with diagnostic log
+        shell: bash
+        env:
+          MAGNITUDE_CANDIDATE_DIAGNOSTICS: ${{ runner.temp }}/release-candidate-diagnostics
+        run: |
+          mkdir -p "$MAGNITUDE_CANDIDATE_DIAGNOSTICS" || echo "::warning::Cannot create candidate diagnostics directory"
+          set +e
+          set +o pipefail
+          bun run scripts/accept-release-candidate.ts release-candidate --manifest-only 2>&1 | tee "$MAGNITUDE_CANDIDATE_DIAGNOSTICS/acceptance.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Retain failed candidate diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-diagnostics
+          path: |
+            ${{ runner.temp }}/release-candidate-diagnostics/acceptance.log
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.json
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.txt
+          if-no-files-found: warn
+      - name: Commit-point recheck
+        run: bun run packages/release/scripts/preflight.ts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAGNITUDE_RELEASE_COMMIT: ${{ needs.preflight.outputs.release_commit }}
+          MAGNITUDE_RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
+          MAGNITUDE_REQUIRE_RELEASE: "true"
+      - name: Verify the complete Apple distribution before any publication
+        run: bun packages/release/scripts/apple/verify-receipts.ts release-artifacts release-candidate
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      - run: bun run packages/release/scripts/publish.ts release-candidate
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
+      - name: Register accepted GitHub desktop release metadata
+        run: bun packages/release/scripts/publish-hosted.ts
+        env:
+          MAGNITUDE_RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ needs.preflight.outputs.source_commit }}
+          DISTRIBUTION_PUBLISHER_PRIVATE_KEY: ${{ secrets.DISTRIBUTION_PUBLISHER_PRIVATE_KEY }}
+          DISTRIBUTION_PUBLISHER_DATABASE_URL: ${{ secrets.DISTRIBUTION_PUBLISHER_DATABASE_URL }}
+          DISTRIBUTION_DATABASE_CA: ${{ secrets.DISTRIBUTION_DATABASE_CA }}
+          GH_TOKEN: ${{ github.token }}
+  # The build pushed the candidate's image untagged and smoke-tested it before anything was
+  # published; tagging it is all that is left. If this fails, re-run this job.
+  docker:
+    permissions:
+      contents: read
+    needs: [preflight, publish]
+    if: needs.preflight.outputs.action == 'release'
+    uses: ./.github/workflows/docker-tags.yml
+    with:
+      version: ${{ needs.preflight.outputs.version }}
+      ref: ${{ needs.preflight.outputs.source_commit }}
+      repository: magnitudedev/magnitude
+      channel_tag: true
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+  # Renders install.sh and install.ps1 from the released commit and syncs them to
+  # magnitudedev/magnitude-dev-landing on stable releases. Re-running it is safe.
+  install-scripts:
+    permissions:
+      contents: read
+      id-token: write
+    needs: [preflight, publish]
+    if: needs.preflight.outputs.action == 'release' && !contains(needs.preflight.outputs.version, '-')
+    uses: ./.github/workflows/sync-install-scripts.yml
+    with:
+      version: ${{ needs.preflight.outputs.version }}
+      ref: ${{ needs.preflight.outputs.source_commit }}
+    secrets:
+      LANDING_REPO_DEPLOY_KEY: ${{ secrets.LANDING_REPO_DEPLOY_KEY }}
+  register-metadata:
+    needs: preflight
+    if: needs.preflight.outputs.action == 'register-metadata'
+    uses: ./.github/workflows/register-release.yml
+    with:
+      version: ${{ needs.preflight.outputs.version }}
+      within_release: true
+    secrets: inherit

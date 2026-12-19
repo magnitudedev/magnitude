@@ -1,0 +1,56 @@
+// block_fwht_256: exact 256-lane block-diagonal randomized Walsh-Hadamard transform.
+// Workgroup of 64 invocations = two 32-lane halves, each transforming one 256-element block
+// in registers (8 floats/lane, 0 shared memory; whole 64-lane hardware subgroup on AMD RDNA).
+#include <seismic/element.glsl>
+#include "lib/core/rht.glsl"
+
+#define RHT_INPUT ELEMENT_OF(SEISMIC_INPUT)
+
+void block_fwht_256() {
+    const uint thread = SEISMIC_THREAD;
+    const uint half_id = thread >> 5u;
+    const uint lane = thread & 31u;
+    const uint block = gl_WorkGroupID.x * 2u + half_id;
+    const uint n_blocks = uint(SEISMIC_DIM_W) >> 8u;
+    const bool live = block < n_blocks;
+    const uint64_t row = uint64_t(gl_WorkGroupID.y);
+    const uint64_t col = uint64_t(block) * 256ul + uint64_t(lane) * 8ul;
+    const uint64_t in_row = row * SEISMIC_INPUT_STRIDE_0;
+    const uint64_t in_base = SEISMIC_PTR(SEISMIC_BUFFER_INPUT) + in_row * uint64_t(ELEMENT_BYTES(RHT_INPUT));
+
+    float v[8];
+    if (live) {
+        if (SEISMIC_INPUT_STRIDE_1 == 1ul && (in_base & 15ul) == 0ul) {
+            vec4 even, odd;
+            element_load8(RHT_INPUT, in_base, col, even, odd);
+            v[0] = even.x; v[1] = odd.x; v[2] = even.y; v[3] = odd.y;
+            v[4] = even.z; v[5] = odd.z; v[6] = even.w; v[7] = odd.w;
+        } else {
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                v[j] = element_at(RHT_INPUT, SEISMIC_PTR(SEISMIC_BUFFER_INPUT),
+                    in_row + (col + uint64_t(j)) * SEISMIC_INPUT_STRIDE_1);
+            }
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            v[j] = 0.0;
+        }
+    }
+
+    const uint64_t seed = SEISMIC_PARAM_SEED;
+    const uint layer = uint(SEISMIC_PARAM_LAYER);
+    const uint role = uint(SEISMIC_PARAM_ROLE);
+    const uint block_idx = uint(SEISMIC_PARAM_BLOCK_OFFSET) + block;
+    rht_fwht_256_warp(v, seed, layer, role, block_idx, lane);
+
+    if (live) {
+        const Out result = out_offset(SEISMIC_OUT_RESULT, row * SEISMIC_RESULT_STRIDE_0);
+        if (SEISMIC_RESULT_STRIDE_1 == 1ul && stored_aligned16(out_stored(result, 0ul))) {
+            out_put8(result, col, vec4(v[0], v[2], v[4], v[6]), vec4(v[1], v[3], v[5], v[7]));
+        } else {
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                out_put(result, (col + uint64_t(j)) * SEISMIC_RESULT_STRIDE_1, v[j]);
+            }
+        }
+    }
+}

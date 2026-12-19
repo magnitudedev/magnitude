@@ -1,0 +1,18 @@
+[package]
+name = "magnitude-generation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+magnitude-artifacts = { path = "../artifacts" }
+magnitude-cost-model = { path = "../cost-model" }
+magnitude-executor = { path = "../executor" }
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+seismic-measure = { path = "../../seismic/measure" }
+
+[lints]
+workspace = true

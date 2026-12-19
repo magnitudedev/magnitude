@@ -1,0 +1,21 @@
+// stream_collapse (contract and portable body in streams.seismic): one
+// workgroup per row, each invocation summing its columns' streams in stream
+// order, by the row's pre (P = 1, `streams_collapse`) or at weight 1 and
+// divided by S (P = 0, the mean, `streams_mean`). As CUDA's.
+#include <seismic/element.glsl>
+#include "lib/core/streams.glsl"
+
+void stream_collapse() {
+    const uint64_t row = gl_WorkGroupID.x;
+    const uint64_t hidden = SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN) + row * SEISMIC_HIDDEN_STRIDE_0 * 4ul;
+    const Out result = out_offset(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0);
+    if (SEISMIC_DIM_P == 1) {
+        streams_collapse(hidden, SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2,
+            SEISMIC_PTR(SEISMIC_BUFFER_PRE) + row * SEISMIC_PRE_STRIDE_0 * 4ul, SEISMIC_PRE_STRIDE_1, result,
+            SEISMIC_RESULT_0_STRIDE_1, uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H), gl_LocalInvocationIndex,
+            gl_WorkGroupSize.x);
+    } else {
+        streams_mean(hidden, SEISMIC_HIDDEN_STRIDE_1, SEISMIC_HIDDEN_STRIDE_2, result, SEISMIC_RESULT_0_STRIDE_1,
+            uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H), gl_LocalInvocationIndex, gl_WorkGroupSize.x);
+    }
+}

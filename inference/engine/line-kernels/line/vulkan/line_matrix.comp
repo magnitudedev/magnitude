@@ -1,0 +1,39 @@
+// line_matrix: 16x16x16 f16 cooperative-matrix multiply-adds into f32 (a
+// device that has them, `SEISMIC_HAS_MATRIX_HARDWARE`: the hardware's, whether or
+// not the projection GEMMs choose the path), the product of the
+// projection GEMMs' fragments: S multiply-adds an invocation (a product is
+// 4096 / SEISMIC_SUBGROUP_LANES an invocation), in UNROLL independent
+// accumulators seeded apart, the operands each subgroup's first `x` in f16;
+// it writes `x` back (line.seismic). A subgroup runs whole or not at all.
+#include <seismic/element.glsl>
+
+void line_matrix() {
+#if SEISMIC_HAS_MATRIX_HARDWARE
+    const uint UNROLL = SEISMIC_TUNE_UNROLL;
+    const uint PRODUCTS = SEISMIC_STATIC_S / (4096u / SEISMIC_SUBGROUP_LANES);
+    // The global index of the hardware subgroup's first invocation, and of this one.
+    const uint64_t first = uint64_t(gl_WorkGroupID.x) * gl_WorkGroupSize.x + SEISMIC_HARDWARE_SUBGROUP * 32u;
+    const uint64_t lane = first + (SEISMIC_LANE_BASE + SEISMIC_LANE);
+    if (first >= SEISMIC_DIM_N)
+        return;
+    seismic_f32 xs = seismic_f32(SEISMIC_PTR(SEISMIC_BUFFER_X));
+    const float16_t value = float16_t(xs[uint(first * SEISMIC_X_STRIDE_0)].v);
+    const coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a =
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>(value);
+    const coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b =
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>(value);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> d[UNROLL];
+    [[unroll]] for (uint k = 0u; k < UNROLL; ++k)
+        d[k] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(float(k));
+    for (uint step = 0u; step < PRODUCTS / UNROLL; ++step) {
+        [[unroll]] for (uint k = 0u; k < UNROLL; ++k)
+            d[k] = coopMatMulAdd(a, b, d[k]);
+    }
+    float total = 0.0;
+    [[unroll]] for (uint k = 0u; k < UNROLL; ++k)
+        total += d[k][0];
+    if (lane < SEISMIC_DIM_N)
+        out_put(SEISMIC_OUT_OUT, lane * SEISMIC_OUT_STRIDE_0,
+            xs[uint(lane * SEISMIC_X_STRIDE_0)].v + (floatBitsToUint(total) == 0xFFFFFFFFu ? 1.0 : 0.0));
+#endif
+}

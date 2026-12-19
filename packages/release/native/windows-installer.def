@@ -1,0 +1,25 @@
+EXPORTS
+  HoldOwnership=_HoldOwnership@0
+  CreateStage=_CreateStage@12
+  CleanupStage=_CleanupStage@0
+  RequireAbsentPath=_RequireAbsentPath@4
+  RequireUnusedRegistration=_RequireUnusedRegistration@8
+  ReadInstallationVersion=_ReadInstallationVersion@16
+  FlushInstallationRegistration=_FlushInstallationRegistration@4
+  PrepareInstallationDirectory=_PrepareInstallationDirectory@4
+  ValidateOwnedInstallation=_ValidateOwnedInstallation@8
+  BeginReplacement=_BeginReplacement@12
+  RollbackReplacement=_RollbackReplacement@0
+  FinishReplacement=_FinishReplacement@4
+  RecoverReplacement=_RecoverReplacement@8
+  RetirePreviousForRemoval=_RetirePreviousForRemoval@4
+  AcquireRemovalExecutable=_AcquireRemovalExecutable@4
+  RemovePayload=_RemovePayload@8
+  RemoveOwnedStartup=_RemoveOwnedStartup@4
+  RemoveRegistration=_RemoveRegistration@4
+  RemoveRemovalExecutable=_RemoveRemovalExecutable@0
+  RemoveCliLauncher=_RemoveCliLauncher@4
+  InstallCliLauncher=_InstallCliLauncher@8
+  ConfigureCliPath=_ConfigureCliPath@12
+  ValidateCliDestination=_ValidateCliDestination@8
+  RemovePreviousCliCommands=_RemovePreviousCliCommands@20

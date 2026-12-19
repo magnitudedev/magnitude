@@ -1,0 +1,375 @@
+//! Gemma 4 projectors: `gemma4v` (a ViT with RMS sandwich blocks, E2B/E4B
+//! and 26B/31B) and `gemma4uv` (the encoder-free patch projection of the
+//! unified 12B). Audio components that share the projector file are not
+//! interpreted; every vision tensor is bound once.
+
+use crate::{invalid, product, Error};
+use magnitude_artifacts::gguf::Directory;
+use magnitude_family_common::{HeaderError, ProjectorMetadata, Tensors, projector_type};
+use magnitude_family_contracts::{
+    CellReduction, ImportTransform, LinearClamp, MergerStage, PositionSampling, RmsNorm,
+    Standardize, UnweightedRms, VisionActivation, VisionAttention, VisionAttentionScale,
+    VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeedForward, VisionLinear,
+    VisionRotary,
+    VisionMerger, VisionNorm, VisionOperator, VisionPositions, VisionPreprocessing,
+    VisionResampling, VisionResize, VisionStem, VisionUp, WeightDescriptor, ActivationDType,
+};
+
+/// The released vision configuration's facts the header does not record:
+/// the pooling kernel (`pooling_kernel_size`), the rotary base
+/// (`rope_parameters.rope_theta`), the soft-token budget of the image
+/// processor (`max_soft_tokens`) and the feed-forward activation
+/// (`hidden_activation = gelu_pytorch_tanh`; llama.cpp resolves GELU_QUICK
+/// because the header has no `clip.use_gelu`, and departs from the model).
+const POOLING: u64 = 3;
+const ROTARY_BASE: f64 = 100.0;
+const SOFT_TOKENS: u64 = 280;
+const ACTIVATION: VisionActivation = VisionActivation::GeluTanh;
+
+/// The unified embedder's layer norms are PyTorch's default (eps 1e-5); the
+/// header's epsilon is the RMS norms'.
+const LAYER_NORM_EPSILON: f64 = 1e-5;
+
+struct Reader<'a> {
+    directory: &'a Directory,
+    meta: ProjectorMetadata<'a>,
+    tensors: Tensors<'a>,
+}
+
+impl Reader<'_> {
+    fn tensor(&mut self, name: &str, shape: &[u64]) -> Result<WeightDescriptor, Error> {
+        Ok(self.tensors.bind(name, shape)?)
+    }
+
+    fn present(&self, name: &str) -> bool {
+        self.tensors.contains(name)
+    }
+
+    /// A bias-free linear `[outputs, inputs]`, clippable when its four
+    /// bounds are stored.
+    fn linear(&mut self, stem: &str, outputs: u64, inputs: u64) -> Result<VisionLinear, Error> {
+        let weight = self.tensor(&format!("{stem}.weight"), &[outputs, inputs])?;
+        let clamp = if self.present(&format!("{stem}.input_min")) {
+            Some(LinearClamp {
+                input_minimum: self.tensor(&format!("{stem}.input_min"), &[1])?,
+                input_maximum: self.tensor(&format!("{stem}.input_max"), &[1])?,
+                output_minimum: self.tensor(&format!("{stem}.output_min"), &[1])?,
+                output_maximum: self.tensor(&format!("{stem}.output_max"), &[1])?,
+            })
+        } else {
+            None
+        };
+        Ok(VisionLinear {
+            weight,
+            bias: None,
+            clamp,
+        })
+    }
+
+    /// Every vision tensor (`v.`, `mm.` except the audio embedder's
+    /// `mm.a.`) is bound and every `clip.*` metadata key is accounted for.
+    fn finish(self) -> Result<(), Error> {
+        self.meta.finish()?;
+        let vision =
+            |name: &&str| name.starts_with("v.") || (name.starts_with("mm.") && !name.starts_with("mm.a."));
+        if let Some(name) = self.tensors.unbound().find(vision) {
+            return Err(HeaderError::UnboundWeights(vec![name.to_owned()]).into());
+        }
+        Ok(())
+    }
+}
+
+/// The two-axis rotary head rows of Gemma 4 (HF's axial rope: columns
+/// `[0, 2P)` rotate by the patch column, `[2P, 4P)` by the patch row, each
+/// half as `rotate_half` pairs `(f, f + P)`) in the vision contract's
+/// layout (column `i < 2P` pairs with `i + 2P`, axis `i / P`): logical row
+/// `a · P + f` is stored row `a · 2P + f`, and `2P + a · P + f` is
+/// `a · 2P + P + f`.
+fn axial_order(width: u64) -> Vec<u64> {
+    let quarter = width / 4;
+    let half = (0..2)
+        .flat_map(|axis| (0..quarter).map(move |frequency| axis * 2 * quarter + frequency));
+    half.clone()
+        .chain(half.map(|stored| stored + quarter))
+        .collect()
+}
+
+fn permuted(mut weight: WeightDescriptor, order: &[u64]) -> WeightDescriptor {
+    weight.transforms.push(ImportTransform::PermuteRows {
+        order: order.to_vec(),
+    });
+    weight
+}
+
+/// Interpret a Gemma 4 projector.
+pub fn describe_projector(
+    directory: &Directory,
+    output_hidden: u64,
+) -> Result<Box<VisionDescription>, Error> {
+    #[derive(Clone, Copy)]
+    enum Form {
+        /// `gemma4v`.
+        Encoder,
+        /// `gemma4uv`.
+        Unified,
+    }
+    let form = projector_type(
+        directory,
+        &[("gemma4v", Form::Encoder), ("gemma4uv", Form::Unified)],
+        output_hidden,
+    )?;
+    let meta = ProjectorMetadata::open(directory);
+    meta.ignore("clip.vision.image_size");
+    // The audio encoder's keys describe a component that is not interpreted.
+    meta.ignore("clip.has_audio_encoder");
+    meta.ignore_prefix("clip.audio.");
+    meta.invariant_flag("clip.use_gelu", true, "true (GELU feed-forward)")?;
+    // Declared, and the target's (`projector_type`).
+    meta.integer("clip.vision.projection_dim")?;
+    let tensors = meta.tensors()?;
+    let mut reader = Reader {
+        directory,
+        meta,
+        tensors,
+    };
+    let description = match form {
+        Form::Encoder => encoder(&mut reader, output_hidden)?,
+        Form::Unified => unified(&mut reader, output_hidden)?,
+    };
+    reader.finish()?;
+    description
+        .validate()
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(description)
+}
+
+/// `gemma4v`: patch convolution plus per-axis position tables, RMS sandwich
+/// blocks, 3×3 average pooling × √C, an optional standardization, an
+/// unweighted RMS and one linear.
+fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescription>, Error> {
+    reader.meta.ignore("clip.vision.image_mean");
+    reader.meta.ignore("clip.vision.image_std");
+    let hidden = reader.meta.integer("clip.vision.embedding_length")?;
+    let intermediate = reader.meta.integer("clip.vision.feed_forward_length")?;
+    let depth = reader.meta.bounded_block_count("clip.vision.block_count")?;
+    let heads = reader.meta.integer("clip.vision.attention.head_count")?;
+    let patch = reader.meta.integer("clip.vision.patch_size")?;
+    let epsilon = reader
+        .meta
+        .positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    if hidden % heads != 0 || (hidden / heads) % 4 != 0 {
+        return Err(invalid("projector heads do not split into 2-D rotary heads"));
+    }
+    let width = hidden / heads;
+    let order = axial_order(width);
+    let table = directory_table(reader, hidden)?;
+    let rms = |weight: WeightDescriptor| VisionNorm::Rms {
+        weight: Some(weight),
+        epsilon,
+    };
+    let mut blocks = Vec::with_capacity(depth as usize);
+    for index in 0..depth {
+        let p = format!("v.blk.{index}.");
+        let query = reader.linear(&format!("{p}attn_q"), hidden, hidden)?;
+        let key = reader.linear(&format!("{p}attn_k"), hidden, hidden)?;
+        blocks.push(VisionBlock {
+            operator_norm: rms(reader.tensor(&format!("{p}ln1.weight"), &[hidden])?),
+            operator: VisionOperator::Attention(VisionAttention {
+                heads,
+                kv_heads: heads,
+                width,
+                query: VisionLinear {
+                    weight: permuted(query.weight, &order),
+                    ..query
+                },
+                key: VisionLinear {
+                    weight: permuted(key.weight, &order),
+                    ..key
+                },
+                value: reader.linear(&format!("{p}attn_v"), hidden, hidden)?,
+                query_norm: Some(RmsNorm {
+                    weight: permuted(
+                        reader.tensor(&format!("{p}attn_q_norm.weight"), &[width])?,
+                        &order,
+                    ),
+                    epsilon,
+                }),
+                key_norm: Some(RmsNorm {
+                    weight: permuted(
+                        reader.tensor(&format!("{p}attn_k_norm.weight"), &[width])?,
+                        &order,
+                    ),
+                    epsilon,
+                }),
+                value_norm: Some(UnweightedRms { epsilon }),
+                rotary: Some(VisionRotary::standard(ROTARY_BASE)),
+                scale: VisionAttentionScale::Unit,
+                span: VisionAttentionSpan::Full,
+                output: reader.linear(&format!("{p}attn_out"), hidden, hidden)?,
+            }),
+            operator_post_norm: Some(rms(
+                reader.tensor(&format!("{p}attn_post_norm.weight"), &[hidden])?
+            )),
+            feedforward_norm: rms(reader.tensor(&format!("{p}ln2.weight"), &[hidden])?),
+            feedforward: VisionFeedForward {
+                up: VisionUp::Gated {
+                    limit: None,
+                    gate: reader.linear(&format!("{p}ffn_gate"), intermediate, hidden)?,
+                    up: reader.linear(&format!("{p}ffn_up"), intermediate, hidden)?,
+                },
+                activation: ACTIVATION,
+                down: reader.linear(&format!("{p}ffn_down"), hidden, intermediate)?,
+            },
+            feedforward_post_norm: Some(rms(
+                reader.tensor(&format!("{p}ffn_post_norm.weight"), &[hidden])?
+            )),
+            ls1: None,
+            ls2: None,
+        });
+    }
+    let standardize = if reader.present("v.std_bias") {
+        Some(Standardize {
+            bias: reader.tensor("v.std_bias", &[hidden])?,
+            scale: reader.tensor("v.std_scale", &[hidden])?,
+        })
+    } else {
+        None
+    };
+    Ok(Box::new(VisionDescription {
+        activation_dtype: ActivationDType::BF16,
+        hidden,
+        output_hidden,
+        preprocessing: VisionPreprocessing {
+            resize: VisionResize::PatchBudget {
+                max_patches: SOFT_TOKENS * POOLING * POOLING,
+            },
+            resampling: VisionResampling::Bicubic,
+            // The header records the processor's identity normalization;
+            // the model's embedder maps pixels to 2 (p − ½).
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            channels: 3,
+            patch,
+            merge: POOLING,
+        },
+        stem: VisionStem::Patch {
+            frames: vec![reader.tensor("v.patch_embd.weight", &[hidden, 3, patch, patch])?],
+            bias: None,
+            positions: Some(table),
+            norm: None,
+            registers: None,
+            register_positions: None,
+        },
+        window: None,
+        blocks,
+        merger: VisionMerger {
+            norm: None,
+            reduction: CellReduction::Average {
+                scale: (hidden as f64).sqrt(),
+            },
+            padding: Default::default(),
+            standardize,
+            projection_norm: Some(VisionNorm::Rms {
+                weight: None,
+                epsilon,
+            }),
+            stages: vec![MergerStage {
+                norm: None,
+                linear: reader.linear("mm.input_projection", output_hidden, hidden)?,
+                activation: None,
+            }],
+            feed_forward: None,
+            output_norm: None,
+            framing: None,
+        },
+    }))
+}
+
+/// `gemma4uv`: layer norm of the flattened 48-pixel patch (channel-major, as
+/// the converter stores its columns), a linear with bias, a layer norm, the
+/// per-axis position tables, a layer norm, an unweighted RMS and one linear.
+fn unified(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescription>, Error> {
+    reader.meta.ignore("clip.vision.feed_forward_length");
+    reader.meta.ignore("clip.vision.attention.head_count");
+    let hidden = reader.meta.integer("clip.vision.embedding_length")?;
+    let epsilon = reader
+        .meta
+        .positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    if reader.meta.count("clip.vision.block_count")? != 0 {
+        return Err(invalid("a unified Gemma projector has no encoder blocks"));
+    }
+    let patch = reader.meta.integer("clip.vision.patch_size")? * POOLING;
+    let pixels = product(&[3, patch, patch])?;
+    let layer_norm = |reader: &mut Reader, stem: &str, width| -> Result<VisionNorm, Error> {
+        Ok(VisionNorm::Layer {
+            weight: reader.tensor(&format!("{stem}.weight"), &[width])?,
+            bias: reader.tensor(&format!("{stem}.bias"), &[width])?,
+            epsilon: LAYER_NORM_EPSILON,
+        })
+    };
+    let input_norm = layer_norm(reader, "v.patch_norm.1", pixels)?;
+    let projection = VisionLinear {
+        weight: reader.tensor("v.patch_embd.weight", &[hidden, pixels])?,
+        bias: Some(reader.tensor("v.patch_embd.bias", &[hidden])?),
+        clamp: None,
+    };
+    let projection_norm = layer_norm(reader, "v.patch_norm.2", hidden)?;
+    let positions = directory_table(reader, hidden)?;
+    let position_norm = layer_norm(reader, "v.patch_norm.3", hidden)?;
+    Ok(Box::new(VisionDescription {
+        activation_dtype: ActivationDType::BF16,
+        hidden,
+        output_hidden,
+        preprocessing: VisionPreprocessing {
+            resize: VisionResize::PatchBudget {
+                max_patches: SOFT_TOKENS,
+            },
+            resampling: VisionResampling::Bicubic,
+            mean: reader.meta.f64_array("clip.vision.image_mean")?,
+            std: reader.meta.f64_array("clip.vision.image_std")?,
+            channels: 3,
+            patch,
+            merge: 1,
+        },
+        stem: VisionStem::NormalizedPatch {
+            input_norm,
+            projection,
+            projection_norm,
+            positions,
+            position_norm,
+        },
+        window: None,
+        blocks: Vec::new(),
+        merger: VisionMerger {
+            norm: None,
+            reduction: CellReduction::Concatenate,
+            padding: Default::default(),
+            standardize: None,
+            projection_norm: Some(VisionNorm::Rms {
+                weight: None,
+                epsilon,
+            }),
+            stages: vec![MergerStage {
+                norm: None,
+                linear: reader.linear("mm.input_projection", output_hidden, hidden)?,
+                activation: None,
+            }],
+            feed_forward: None,
+            output_norm: None,
+            framing: None,
+        },
+    }))
+}
+
+/// The per-axis position tables `[2, length, H]`.
+fn directory_table(reader: &mut Reader, hidden: u64) -> Result<VisionPositions, Error> {
+    let name = "v.position_embd.weight";
+    let length = match reader.directory.tensor(name).map(|tensor| tensor.shape.as_slice()) {
+        Some(&[2, length, width]) if width == hidden && length > 0 => length,
+        _ => return Err(invalid("invalid projector position tables")),
+    };
+    Ok(VisionPositions {
+        table: reader.tensor(name, &[2, length, hidden])?,
+        sampling: PositionSampling::Axes { length },
+    })
+}

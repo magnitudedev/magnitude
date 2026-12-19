@@ -1,0 +1,127 @@
+name: Linux build tools
+description: Install Ubuntu build dependencies with cached package downloads
+inputs:
+  packages:
+    description: Space-separated Ubuntu package names
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Resolve build-tool packages
+      id: packages
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+        RUNNER_ARCH: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+        if [ "$RUNNER_ARCH" = "X64" ]; then
+          mirrors=(
+            http://archive.ubuntu.com/ubuntu
+            http://azure.archive.ubuntu.com/ubuntu
+            http://mirrors.edge.kernel.org/ubuntu
+            http://us.archive.ubuntu.com/ubuntu
+          )
+        else
+          mirrors=(
+            http://ports.ubuntu.com/ubuntu-ports
+            http://mirrors.edge.kernel.org/ubuntu-ports
+          )
+        fi
+        backup_dir="$RUNNER_TEMP/apt-sources-orig"
+        mkdir -p "$backup_dir"
+        for sources in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+          if [ -f "$sources" ]; then
+            cp "$sources" "$backup_dir/$(basename "$sources")"
+          fi
+        done
+        set_mirror() {
+          local mirror="$1"
+          for sources in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            local orig="$backup_dir/$(basename "$sources")"
+            if [ -f "$orig" ]; then
+              sed -E "s#http://([a-z0-9.-]+\.)?(archive\.ubuntu\.com/ubuntu|ports\.ubuntu\.com/ubuntu-ports|mirrors\.edge\.kernel\.org/ubuntu(-ports)?)#${mirror}#g" \
+                "$orig" | sudo tee "$sources" >/dev/null
+            fi
+          done
+        }
+        read -r -a packages <<< "$PACKAGES"
+        resolved=0
+        for mirror in "${mirrors[@]}"; do
+          set_mirror "$mirror"
+          sudo rm -rf /var/lib/apt/lists/*
+          if sudo apt-get "${apt_opts[@]}" update && \
+             sudo apt-get --print-uris --download-only --yes install "${packages[@]}" > "$RUNNER_TEMP/build-tools-plan"; then
+            resolved=1
+            break
+          fi
+          echo "::warning::apt-get update failed using mirror ${mirror}; failing over to next mirror"
+        done
+        if [ "$resolved" -ne 1 ]; then
+          echo "::error::apt-get update failed across all Ubuntu mirrors (${mirrors[*]})"
+          exit 1
+        fi
+        . /etc/os-release
+        digest="$(sha256sum "$RUNNER_TEMP/build-tools-plan" | cut -d ' ' -f 1)"
+        echo "key=apt-build-tools-v1-${ID}-${VERSION_ID}-${{ runner.arch }}-${digest}" >> "$GITHUB_OUTPUT"
+        mkdir -p "$RUNNER_TEMP/apt-build-tools"
+    - if: github.ref == 'refs/heads/main'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/apt-build-tools/*.deb
+        key: ${{ steps.packages.outputs.key }}
+    - if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/apt-build-tools/*.deb
+        key: ${{ steps.packages.outputs.key }}
+    - name: Install build-tool packages
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+        RUNNER_ARCH: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+        read -r -a packages <<< "$PACKAGES"
+        install_cmd() {
+          sudo DEBIAN_FRONTEND=noninteractive apt-get --yes \
+            "${apt_opts[@]}" \
+            -o "Dir::Cache::archives=$RUNNER_TEMP/apt-build-tools" \
+            -o APT::Keep-Downloaded-Packages=true \
+            install "${packages[@]}"
+        }
+        if install_cmd; then
+          exit 0
+        fi
+        if [ "$RUNNER_ARCH" = "X64" ]; then
+          mirrors=(
+            http://archive.ubuntu.com/ubuntu
+            http://azure.archive.ubuntu.com/ubuntu
+            http://mirrors.edge.kernel.org/ubuntu
+            http://us.archive.ubuntu.com/ubuntu
+          )
+        else
+          mirrors=(
+            http://ports.ubuntu.com/ubuntu-ports
+            http://mirrors.edge.kernel.org/ubuntu-ports
+          )
+        fi
+        backup_dir="$RUNNER_TEMP/apt-sources-orig"
+        for mirror in "${mirrors[@]}"; do
+          echo "::warning::apt-get install failed; retrying with mirror ${mirror}"
+          for sources in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            orig="$backup_dir/$(basename "$sources")"
+            if [ -f "$orig" ]; then
+              sed -E "s#http://([a-z0-9.-]+\.)?(archive\.ubuntu\.com/ubuntu|ports\.ubuntu\.com/ubuntu-ports|mirrors\.edge\.kernel\.org/ubuntu(-ports)?)#${mirror}#g" \
+                "$orig" | sudo tee "$sources" >/dev/null
+            fi
+          done
+          sudo rm -rf /var/lib/apt/lists/*
+          if sudo apt-get "${apt_opts[@]}" update && install_cmd; then
+            exit 0
+          fi
+        done
+        echo "::error::apt-get install failed across all Ubuntu mirrors (${mirrors[*]})"
+        exit 1

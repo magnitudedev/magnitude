@@ -1,0 +1,34 @@
+// Decode expansion of up-only experts (M <= VERIFY_ROWS): a K1 GEMV over the
+// feature tile `x` of a chosen expert's up rows with the Activated epilogue
+// A(act(A(us * up))). The Vulkan form of `metal/routed_up.metal`.
+#if SEISMIC_STATIC_US != 0
+#define PROJECTION_SCALED
+#endif
+#define KERNEL_A SEISMIC_ELEMENT_A
+#define KERNEL_W0 SEISMIC_EXPERT_UP
+#include "lib/core/activation.glsl"
+#include "lib/routed/routed.glsl"
+
+#define ROUTED_UP_PRODUCT SEISMIC_RESULT_0_OUT
+#define ROUTED_UP_PRODUCT_STRIDE_0 SEISMIC_RESULT_0_STRIDE_0
+#define ROUTED_UP_PRODUCT_STRIDE_1 SEISMIC_RESULT_0_STRIDE_1
+#define ROUTED_UP_PRODUCT_STRIDE_2 SEISMIC_RESULT_0_STRIDE_2
+#define ROUTED_UP_SOURCE_ROWS SEISMIC_DIM_XS
+#include "lib/routed/up.glsl"
+
+void routed_up_choice() { routed_up_rows(gl_WorkGroupID.y, 0ul, 0ul, 1u, 1u); }
+
+void routed_up_gather() {
+    const uint per_group = SEISMIC_TUNE_SIMDGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
+    const uint x_groups = (uint(SEISMIC_DIM_F) + per_group - 1u) / per_group;
+    routed_build_worklist(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,
+        SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_DIM_XS,
+        SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2,
+        uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_K), ROUTED_UP_PRODUCT_STRIDE_0, ROUTED_UP_PRODUCT_STRIDE_1,
+        0u, x_groups, 0u, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST),
+        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_GRID));
+}
+
+void routed_up_gathered2() { routed_up_gathered_bounded(2u); }
+void routed_up_gathered4() { routed_up_gathered_bounded(4u); }
+void routed_up_gathered8() { routed_up_gathered_bounded(8u); }

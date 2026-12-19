@@ -1,0 +1,23 @@
+[package]
+name = "magnitude-service-catalog-tool"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+magnitude-artifacts = { path = "../../engine/artifacts" }
+magnitude-service-contracts.workspace = true
+magnitude-service-models.workspace = true
+seismic-io.workspace = true
+seismic-threads.workspace = true
+seismic-threads-tokio.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

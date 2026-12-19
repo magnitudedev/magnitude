@@ -1,0 +1,113 @@
+name: Sync install scripts
+
+# Renders install.sh and install.ps1 from the released commit and commits any changes to
+# magnitudedev/magnitude-dev-landing so https://magnitude.dev stays in lockstep with stable
+# releases. Safe to re-run: identical files are a clean no-op.
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      ref:
+        description: Released commit whose install scripts are rendered
+        required: true
+        type: string
+      dry_run:
+        description: Render and commit locally without pushing to the landing repository
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      LANDING_REPO_DEPLOY_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit or branch in magnitudedev/magnitude to render install scripts from
+        required: false
+        default: main
+        type: string
+      dry_run:
+        description: Render and commit locally without pushing to the landing repository
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  BUN_VERSION: "1.4.2"
+
+jobs:
+  sync:
+    runs-on: blacksmith-8vcpu-windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/checkout@v4
+        with:
+          repository: magnitudedev/magnitude-dev-landing
+          ref: main
+          ssh-key: ${{ secrets.LANDING_REPO_DEPLOY_KEY }}
+          path: landing
+          persist-credentials: true
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Install Windows signing runtime
+        if: ${{ vars.AZURE_CLIENT_ID != '' }}
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Authenticate Windows Artifact Signing
+        if: ${{ vars.AZURE_CLIENT_ID != '' }}
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Resolve release version and commit
+        id: release
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $sourceCommit = (git rev-parse HEAD).Trim()
+          $pkgVersion = (Get-Content -Raw packages/launcher/package.json | ConvertFrom-Json).version
+          $version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { $pkgVersion }
+          if ([string]::IsNullOrWhiteSpace($version)) { throw 'Missing release version' }
+          if ($sourceCommit -notmatch '^[a-f0-9]{40}$') { throw "Invalid source commit: $sourceCommit" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source_commit=$sourceCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Render, sign install.ps1, and sync install scripts
+        shell: pwsh
+        env:
+          MAGNITUDE_LANDING_REPO: ${{ github.workspace }}\landing
+          MAGNITUDE_RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ steps.release.outputs.source_commit }}
+          MAGNITUDE_SYNC_DRY_RUN: ${{ inputs.dry_run }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          MAGNITUDE_WINDOWS_DISTRIBUTION: ${{ vars.AZURE_CLIENT_ID != '' && 'artifact-signing' || 'unsigned' }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_SIGNING_CERTIFICATE_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signingDir = Join-Path ([IO.Path]::GetTempPath()) ('magnitude-install-signing-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory $signingDir | Out-Null
+          try {
+            if ($env:MAGNITUDE_WINDOWS_DISTRIBUTION -eq 'artifact-signing') {
+              . ./packages/daemon-management/scripts/windows-toolchain.ps1 -TargetArchitecture amd64
+              . ./packages/release/scripts/build/windows-signing-setup.ps1 -Directory $signingDir
+            }
+            & bun run packages/release/scripts/sync-installation-scripts.ts
+            if ($LASTEXITCODE -ne 0) { throw "sync-installation-scripts exited $LASTEXITCODE" }
+          } finally {
+            Remove-Item -LiteralPath $signingDir -Recurse -Force -ErrorAction SilentlyContinue
+          }

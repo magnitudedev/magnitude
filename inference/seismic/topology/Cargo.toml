@@ -1,0 +1,19 @@
+[package]
+name = "seismic-topology"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# What the machine is: the device topology as data, and the rules that build
+# it from what the backends and the OS report.
+[dependencies]
+seismic-lang.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+# The recorded machines (`fixtures::recorded`), for other crates' tests.
+fixtures = []
+
+[lints]
+workspace = true

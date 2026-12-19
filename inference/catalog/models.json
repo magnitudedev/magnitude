@@ -1,0 +1,1331 @@
+{
+  "intelligenceFrontier": {
+    "model": "GPT-6.3 Astra",
+    "eci": 174.7,
+    "asOfDate": "2026-12-18",
+    "benchmarksSince": "2024-12-18",
+    "url": "https://epoch.ai/benchmarks/eci"
+  },
+  "labs": [
+    {
+      "id": "alibaba",
+      "name": "Alibaba",
+      "country": "CN",
+      "huggingFaceOrganizations": [
+        "Qwen"
+      ]
+    },
+    {
+      "id": "google",
+      "name": "Google",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "google"
+      ]
+    },
+    {
+      "id": "liquid",
+      "name": "Liquid AI",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "LiquidAI"
+      ]
+    },
+    {
+      "id": "nvidia",
+      "name": "NVIDIA",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "nvidia"
+      ]
+    },
+    {
+      "id": "meta",
+      "name": "Meta",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "meta-llama",
+        "facebook",
+        "meta-models"
+      ]
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "country": "CN",
+      "huggingFaceOrganizations": [
+        "deepseek-ai"
+      ]
+    },
+    {
+      "id": "poolside",
+      "name": "Poolside",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "poolside"
+      ]
+    },
+    {
+      "id": "zai",
+      "name": "Z.ai",
+      "country": "CN",
+      "huggingFaceOrganizations": [
+        "zai-org"
+      ]
+    },
+    {
+      "id": "prismml",
+      "name": "PrismML",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "prism-ml"
+      ]
+    },
+    {
+      "id": "thinkingmachines",
+      "name": "Thinking Machines Lab",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "thinkingmachines"
+      ]
+    },
+    {
+      "id": "amazon",
+      "name": "Amazon",
+      "country": "US",
+      "huggingFaceOrganizations": [
+        "Amazon-FMR"
+      ]
+    },
+    {
+      "id": "mistral",
+      "name": "Mistral AI",
+      "country": "FR",
+      "huggingFaceOrganizations": [
+        "mistralai"
+      ]
+    }
+  ],
+  "families": [
+    {
+      "name": "Qwen 3.5–4",
+      "lab": "alibaba",
+      "architectures": [
+        "qwen35",
+        "qwen35moe",
+        "qwen4exp"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Gemma 4",
+      "lab": "google",
+      "architectures": [
+        "gemma4"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "LFM 2.5 and 3",
+      "lab": "liquid",
+      "architectures": [
+        "lfm2",
+        "lfm2moe",
+        "lfm3"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Nemotron 3 and 3.5",
+      "lab": "nvidia",
+      "architectures": [
+        "nemotron_h_moe"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Muse Glimmer",
+      "lab": "meta",
+      "architectures": [
+        "muse-glimmer"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Inkling 2",
+      "lab": "thinkingmachines",
+      "architectures": [
+        "inkling2",
+        "inkling2_loop"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "DeepSeek V4.1",
+      "lab": "deepseek",
+      "architectures": [
+        "deepseek41"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "GLM-5.3 Flash",
+      "lab": "zai",
+      "architectures": [
+        "glm5-next"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Amazon Ergo",
+      "lab": "amazon",
+      "architectures": [
+        "ergo"
+      ],
+      "status": "supported"
+    },
+    {
+      "name": "Mistral 5",
+      "lab": "mistral",
+      "architectures": [
+        "nemochonk",
+        "mistral5"
+      ],
+      "status": "supported"
+    }
+  ],
+  "models": [
+    {
+      "id": "qwen3.5-4b",
+      "displayName": "Qwen3.5 4B",
+      "lab": "alibaba",
+      "description": "Compact dense model for machines where responsiveness and footprint matter most.",
+      "releaseDate": "2026-03-02",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 4000000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/Qwen3.5-4B-MTP-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q5",
+              "format": "UD-Q5_K_XL",
+              "variantLabel": "Q5",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "UD-Q8_K_XL",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Qwen3.5-4B-DFlash-GGUF",
+          "path": "Qwen3.5-4B-DFlash-Q8_0.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 137.9,
+        "percent": 20,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Predicted from Artificial Analysis's GPQA Diamond and Terminal-Bench Hard results by a least-squares fit of ECI across the 15 models both Artificial Analysis and Epoch rate; held-out error ±1.4 ECI.",
+          "evidenceUrls": [
+            "https://artificialanalysis.ai/models/qwen3-5-4b",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "qwen3.8-27b",
+      "displayName": "Qwen3.8 27B",
+      "lab": "alibaba",
+      "description": "Large dense multimodal model with frontier-class agentic coding capability for its size.",
+      "releaseDate": "2026-08-13",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 27000000000
+      },
+      "sources": [
+        {
+          "repository": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_S",
+              "path": "Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_S",
+              "path": "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Qwen3.8-27B-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "unsloth/Qwen3.8-27B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Qwen3.8-27B-DFlash2-GGUF",
+          "path": "Qwen3.8-27B-DFlash2-Q8_0.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 151.43,
+        "percent": 44,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    },
+    {
+      "id": "qwen3.8-flash-next",
+      "displayName": "Qwen3.8 Flash Next",
+      "lab": "alibaba",
+      "description": "Large multimodal MoE preview of Qwen's next-generation architecture with strong agentic reasoning and low active compute.",
+      "releaseDate": "2026-08-26",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 180000000000,
+        "activeParameters": 6000000000
+      },
+      "sources": [
+        {
+          "repository": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "Q2_0",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_S",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "qwen-community-1.0"
+        },
+        {
+          "repository": "magnitudedev/Qwen3.8-Flash-Next-NVFP4-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "Qwen3.8-Flash-Next-NVFP4-00001-of-00003.gguf",
+              "variantLabel": "NVFP4",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Qwen3.8-Flash-Next-NVFP4-BF16.gguf"
+          },
+          "license": "nvidia-open-model-license"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "file",
+          "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
+          "path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 154.1,
+        "percent": 51,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Predicted from Artificial Analysis's GPQA Diamond, SciCode, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.2 ECI.",
+          "evidenceUrls": [
+            "https://artificialanalysis.ai/models/qwen3-8-flash-next",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "displayName": "Qwen4 35B-A3B",
+      "lab": "alibaba",
+      "description": "Multimodal MoE model with hyper-connections, block-pooled sparse attention, n-gram memory, and low active compute.",
+      "releaseDate": "2026-12-03",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 35000000000,
+        "activeParameters": 3000000000
+      },
+      "sources": [
+        {
+          "repository": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_S",
+              "path": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "sharedShards": [
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+          ],
+          "projector": {
+            "path": "mmproj-Qwen4-35B-A3B-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "magnitudedev/Qwen4-35B-A3B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf",
+              "variantLabel": "NVFP4",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "UD-Q8_K_XL",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Qwen4-35B-A3B-GGUF",
+          "path": "Qwen4-35B-A3B-DFlash2-BF16.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 151.28,
+        "percent": 43,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    },
+    {
+      "id": "qwen3.6-35b-a3b",
+      "displayName": "Qwen3.6 35B-A3B",
+      "lab": "alibaba",
+      "description": "Efficient MoE coding model with a large knowledge footprint and low active compute.",
+      "releaseDate": "2026-04-15",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 35000000000,
+        "activeParameters": 3000000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "UD-Q2_K_XL",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q3",
+              "format": "UD-Q3_K_XL",
+              "variantLabel": "Q3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF",
+          "path": "Qwen3.6-35B-A3B-DFlash-Q8_0.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 144.24,
+        "percent": 29,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    },
+    {
+      "id": "muse-glimmer-30b",
+      "displayName": "Muse Glimmer 30B",
+      "lab": "meta",
+      "description": "Dense multimodal model purpose-built for autonomous agentic tasks on consumer hardware.",
+      "releaseDate": "2026-08-10",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 29600000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/Muse-Glimmer-30B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q5",
+              "format": "UD-Q5_K_XL",
+              "variantLabel": "Q5",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "UD-Q8_K_XL",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Muse-Glimmer-30B-Q8_0.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Muse-Glimmer-30B-DFlash-GGUF",
+          "path": "dflash-kquant.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 146.4,
+        "percent": 33,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Predicted from Artificial Analysis's GPQA Diamond, SciCode, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.2 ECI.",
+          "evidenceUrls": [
+            "https://artificialanalysis.ai/models/muse-glimmer",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "displayName": "Muse Glimmer 1.5 30B",
+      "lab": "meta",
+      "description": "Dense multimodal agentic and coding model with 1M context, quantization-aware distilled Q4, and DFlash2 speculative decoding.",
+      "releaseDate": "2026-12-18",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 29600000000
+      },
+      "sources": [
+        {
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4-qat",
+              "format": "INT4-Q4_K",
+              "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+              "variantLabel": "Q4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 157.4,
+        "percent": 60,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate from a least-squares fit of Artificial Analysis Intelligence Index v5.0.2 (34) against published Epoch ECI anchors Qwen4 35B-A3B (24.7 / 151.28), Inkling 2 Small (30.7 / 159.02), GLM-5.3 (31.3 / 157.06), Amazon Ergo (38.0 / 157.17), and Mistral 5 Flash Preview (40.4 / 160.37), pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "lfm3-1.7b",
+      "displayName": "Liquid LFM3 1.7B",
+      "lab": "liquid",
+      "description": "Compact hybrid Liquid model for fast on-device agents and tool use, with a quantization-aware distilled (QAD) Q4.",
+      "releaseDate": "2026-10-27",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 1728801536
+      },
+      "sources": [
+        {
+          "repository": "LiquidAI/LFM3-1.7B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4-qat",
+              "format": "QAD-Q4_0",
+              "variantLabel": "Q4 QAT",
+              "quantizationAware": true
+            },
+            {
+              "variantId": "gguf:q8",
+              "format": "Q8_0",
+              "variantLabel": "Q8",
+              "quantizationAware": false
+            }
+          ],
+          "license": "lfm1.0"
+        }
+      ],
+      "intelligence": {
+        "eci": 137.0,
+        "percent": 18,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Interpolated from Liquid AI's same-setup results (SWE-bench Verified, Terminal-Bench 2.1, LiveCodeBench v6 and GPQA Diamond) for this model, Gemma 4 E4B, Qwen3.5 4B and Qwen3.5 9B, whose ECI is known.",
+          "evidenceUrls": [
+            "https://huggingface.co/LiquidAI/LFM3-1.7B",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "gemma-4-12b-it-qat",
+      "displayName": "Gemma 4 12B",
+      "lab": "google",
+      "description": "Mid-size dense model with native tool use, reasoning, and multimodal capability.",
+      "releaseDate": "2026-06-03",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 11950000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/gemma-4-12B-it-qat-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/gemma-4-12B-it-qat-MTP-GGUF",
+          "path": "gemma-4-12B-it-qat-MTP-Q4_0.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 139.1,
+        "percent": 21,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Predicted from Artificial Analysis's GPQA Diamond, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.4 ECI.",
+          "evidenceUrls": [
+            "https://artificialanalysis.ai/models/gemma-4-12b",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "nemotron-3.5-bolt-e4b",
+      "displayName": "Nemotron 3.5 Bolt E4B",
+      "lab": "nvidia",
+      "description": "Compact dense model built on Gemma 4 E4B and tuned by NVIDIA, sized for 8GB machines.",
+      "releaseDate": "2026-10-23",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 7520000000
+      },
+      "sources": [
+        {
+          "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+          "variants": [
+            {
+              "variantId": "gguf:q4",
+              "format": "Q4_K_M",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            }
+          ],
+          "license": "openmdw-1.1"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash",
+        "draft": {
+          "type": "file",
+          "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash",
+          "path": "Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 133.4,
+        "percent": 15,
+        "provenance": {
+          "kind": "bridged",
+          "method": "NVIDIA has published only instruction-following results for this model (IFBench and InverseIFEval), where it matches or beats Qwen3.5 4B and its base model, Gemma 4 E4B. Placed midway between those two models' ECI (129.0 and 137.9) until reasoning results are published.",
+          "evidenceUrls": [
+            "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+            "https://artificialanalysis.ai/models/nemotron-3-5-bolt-e4b-4gb",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "nemotron-3.5-bolt-74b-a9b",
+      "displayName": "Nemotron 3.5 Bolt 74B-A9B",
+      "lab": "nvidia",
+      "description": "Compressed hybrid MoE vision model with 2-bit expert weights, sized for 24GB machines.",
+      "releaseDate": "2026-10-15",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 74000000000,
+        "activeParameters": 9000000000
+      },
+      "sources": [
+        {
+          "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2-qat",
+              "format": "IQ2_XXS",
+              "path": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+              "variantLabel": "IQ2 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+          },
+          "license": "openmdw-1.1"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "lilicorr",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr-GGUF",
+          "path": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 144.7,
+        "percent": 30,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Predicted from Artificial Analysis's Humanity's Last Exam, SciCode, long-context reasoning and CritPt results by a least-squares fit of ECI across the 32 models both Artificial Analysis and Epoch rate; held-out error ±2.1 ECI.",
+          "evidenceUrls": [
+            "https://artificialanalysis.ai/models/nemotron-3-5-bolt-74b-a9b",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "nemotron-3.5-super-vl-120b-a12b",
+      "displayName": "Nemotron 3.5 Super VL 120B-A12B",
+      "lab": "nvidia",
+      "description": "Workstation-class hybrid MoE vision model for reasoning, coding, and agentic workflows.",
+      "releaseDate": "2026-10-15",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 120000000000,
+        "activeParameters": 12000000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "UD-Q2_K_XL",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q3",
+              "format": "UD-Q3_K_XL",
+              "variantLabel": "Q3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q4",
+              "format": "UD-Q4_K_XL",
+              "variantLabel": "Q4",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q6",
+              "format": "UD-Q6_K_XL",
+              "variantLabel": "Q6",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "openmdw-1.1"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "lilicorr",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr-GGUF",
+          "path": "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 149.0,
+        "percent": 38,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Predicted from Artificial Analysis's Humanity's Last Exam, SciCode, long-context reasoning and CritPt results by a least-squares fit of ECI across the 32 models both Artificial Analysis and Epoch rate; held-out error ±2.1 ECI.",
+          "evidenceUrls": [
+            "https://artificialanalysis.ai/models/nemotron-3-5-super-vl",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "displayName": "DeepSeek V4.1 Flash",
+      "lab": "deepseek",
+      "description": "Multimodal MoE model with a causal encoder-decoder, Engram memory and low active compute.",
+      "releaseDate": "2026-12-14",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 552000000000,
+        "activeParameters": 16000000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-IQ2_XXS-00001-of-00006.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/DeepSeek-V4.1-Flash-1214-IQ3_XXS-00001-of-00007.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4",
+              "path": "MXFP4/DeepSeek-V4.1-Flash-1214-MXFP4-00001-of-00008.gguf",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+          },
+          "license": "mit"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dspark",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF",
+          "path": "DeepSeek-V4.1-Flash-1214-DSpark.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 161.0,
+        "percent": 70,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate for the 1214 checkpoint anchored between Mistral 5 Flash Preview (160.37 published ECI; 40.4 AA v5.0.2, 43.1 Coding Agent Index) and Kimi K3.1 Pro (161.10 published ECI) based on DeepSeek V4.1 Flash 1214's AA Intelligence Index v5.0.2 (40.6), AA Coding Agent Index v2.1 (49.0), and DeepSeek's shared agentic/math evals (Terminal-Bench 4.1 61.1, TB-Science 46.5, SWE-sweep 13.1, OSWorld V2.1 83.3, THU-ResearchMath 65.7), pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "glm-5.3-flash",
+      "displayName": "GLM-5.3 Flash",
+      "lab": "zai",
+      "description": "Multimodal MoE model with hybrid linear and latent attention, hyper-connections and low active compute.",
+      "releaseDate": "2026-08-25",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 321300000000,
+        "activeParameters": 18000000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/GLM-5.3-Flash-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "UD-IQ2_XXS",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "UD-IQ3_XXS",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "mit"
+        },
+        {
+          "repository": "magnitudedev/GLM-5.3-Flash-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "NVFP4/GLM-5.3-Flash-NVFP4-00001-of-00004.gguf",
+              "variantLabel": "NVFP4",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "mit"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
+      "intelligence": {
+        "eci": 153.66,
+        "percent": 49,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    },
+    {
+      "id": "inkling-2-mini",
+      "displayName": "Inkling 2 Mini",
+      "lab": "thinkingmachines",
+      "description": "Compact multimodal MoE model with looped core layers, block attention residuals, and low active compute.",
+      "releaseDate": "2026-11-20",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 26400000000,
+        "activeParameters": 5400000000
+      },
+      "sources": [
+        {
+          "repository": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q2",
+              "format": "Q2_K_XL",
+              "path": "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf",
+              "variantLabel": "Q2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_S",
+              "path": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Inkling-2-Mini-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "magnitudedev/Inkling-2-Mini-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "Inkling-2-Mini-NVFP4.gguf",
+              "variantLabel": "NVFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Inkling-2-Mini-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Inkling-2-Mini-DFlash2-GGUF",
+          "path": "Inkling-2-Mini-DFlash2-BF16.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 151.51,
+        "percent": 44,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    },
+    {
+      "id": "inkling-2-small",
+      "displayName": "Inkling 2 Small",
+      "lab": "thinkingmachines",
+      "description": "Large multimodal MoE model with block attention residuals, dynamic short convolutions, and 17B active parameters.",
+      "releaseDate": "2026-11-20",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 594000000000,
+        "activeParameters": 17000000000
+      },
+      "sources": [
+        {
+          "repository": "unsloth/Inkling-2-Small-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "UD-IQ2_XXS",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:q3",
+              "format": "UD-Q3_K_XL",
+              "variantLabel": "Q3",
+              "quantizationAware": false
+            }
+          ],
+          "projector": {
+            "path": "mmproj-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "magnitudedev/Inkling-2-Small-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:nvfp4",
+              "format": "NVFP4",
+              "path": "Inkling-2-Small-NVFP4-00001-of-00010.gguf",
+              "variantLabel": "NVFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Inkling-2-Small-BF16.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dspark",
+        "draft": {
+          "type": "file",
+          "repository": "magnitudedev/Inkling-2-Small-GGUF",
+          "path": "Inkling-2-Small-DSpark.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 159.02,
+        "percent": 64,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    },
+    {
+      "id": "mistral-5-nano-95b",
+      "displayName": "Mistral 5 Nano 95B",
+      "lab": "mistral",
+      "description": "Multimodal hybrid MoE model with Gated DeltaProduct linear attention, Sparse MQA, 1M context, and low active compute.",
+      "releaseDate": "2026-12-17",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 95200000000,
+        "activeParameters": 6700000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4",
+              "path": "MXFP4/NemoChonk-Nano-95B-A7B-Preview-MXFP4-00001-of-00002.gguf",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
+          },
+          "license": "mistral-5-ecosystem-open-weight-license"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
+      "intelligence": {
+        "eci": 158.2,
+        "percent": 62,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate from a least-squares fit of Artificial Analysis Intelligence Index v5.0.2 (35.7) against published Epoch ECI anchors Qwen4 35B-A3B (24.7 / 151.28), Inkling 2 Small (30.7 / 159.02), GLM-5.3 (31.3 / 157.06), Amazon Ergo (38.0 / 157.17), and Mistral 5 Flash Preview (40.4 / 160.37), pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "mistral-5-flash-422b",
+      "displayName": "Mistral 5 Flash 422B",
+      "lab": "mistral",
+      "description": "Frontier multimodal hybrid MoE model with Gated DeltaProduct linear attention, Sparse MQA, 1M context, and strong coding and agentic performance.",
+      "releaseDate": "2026-12-17",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 422100000000,
+        "activeParameters": 24100000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4",
+              "path": "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00006.gguf",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"
+          },
+          "license": "mistral-5-ecosystem-open-weight-license"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
+      "intelligence": {
+        "eci": 160.37,
+        "percent": 68,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    }
+  ]
+}

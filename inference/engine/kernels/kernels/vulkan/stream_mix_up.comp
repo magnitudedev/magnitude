@@ -1,0 +1,85 @@
+// stream_mix_up: the low-rank rows through `up`, each output column the gate
+// of its stream's column, publishing the per-stream partials (`Mix`). The
+// Vulkan form of `metal/stream_mix_up.metal` on the `dense` projection
+// (`lib/projection/operator.glsl`).
+#define KERNEL_A SEISMIC_ELEMENT_A
+#define KERNEL_W0 SEISMIC_UP_WEIGHT
+// The projection's decoding launches stage their weights' tables (`packets.glsl`).
+#define PACKETS_CONFIG_STAGED_TABLES 1
+#include "lib/core/activation.glsl"
+
+#if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
+#error "stream_mix_up requires a bf16 or f16 activation"
+#endif
+#define MIX_ACT ACTIVATION_A
+#define MIX_NORM ELEMENT_OF(SEISMIC_NORM)
+
+
+#include "lib/projection/projection.glsl"
+
+#define PROJECTION_SINGLE
+#define PROJECTION_M uint(SEISMIC_DIM_M)
+#define PROJECTION_N uint(SEISMIC_DIM_S * SEISMIC_DIM_H)
+#define PROJECTION_K uint(SEISMIC_DIM_LR)
+#define PROJECTION_G 1
+#define PROJECTION_NORM PROJECTION_NORM_NONE
+#define PROJECTION_STAGED SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STAGED)
+#define PROJECTION_SPLIT SEISMIC_TUNE_SPLIT
+#define PROJECTION_PARTIALS SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS)
+
+// The low-rank rows, read in place (the up weight takes no NVFP4 operands).
+projection_prologue projected_input(uint g) {
+    return projection_plain(MIX_ACT, SEISMIC_PTR(SEISMIC_BUFFER_LOW), SEISMIC_LOW_STRIDE_0, SEISMIC_LOW_STRIDE_1,
+        PROJECTION_K, 0ul);
+}
+
+projection_prologue projected_rows(uint g) { return projected_input(g); }
+
+projection_epilogue projected_output(uint g) {
+#ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
+    return projection_mix(
+        out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PER_STREAM)),
+        uint64_t(SEISMIC_DIM_S) * uint64_t(SEISMIC_DIM_H),
+        1ul,
+        SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,
+        SEISMIC_PTR(SEISMIC_BUFFER_INVERSE), SEISMIC_INVERSE_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_NORM), MIX_NORM,
+        uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H));
+#else
+    return projection_mix(
+        SEISMIC_RESULT_0_OUT,
+        SEISMIC_RESULT_0_STRIDE_0,
+        SEISMIC_RESULT_0_STRIDE_1,
+        SEISMIC_PTR(SEISMIC_BUFFER_HIDDEN), SEISMIC_HIDDEN_STRIDE_0, SEISMIC_HIDDEN_STRIDE_2,
+        SEISMIC_PTR(SEISMIC_BUFFER_INVERSE), SEISMIC_INVERSE_STRIDE_0, SEISMIC_PTR(SEISMIC_BUFFER_NORM), MIX_NORM,
+        uint(SEISMIC_DIM_S), uint(SEISMIC_DIM_H));
+#endif
+}
+
+projection_weights projected_weight(uint g) {
+    return projection_weights(SEISMIC_PTR(SEISMIC_BUFFER_UP_WEIGHT), PACKETS_W0_ROWS, PROJECTION_K, 0ul, 1ul, 0u);
+}
+
+#include "lib/projection/operator.glsl"
+#include "lib/core/streams.glsl"
+
+void stream_mix_up_collapse() {
+#ifdef SEISMIC_BUFFER_SCRATCH_PER_STREAM
+    const uint64_t h = SEISMIC_DIM_H;
+    const uint64_t s = SEISMIC_DIM_S;
+    for (uint64_t row = gl_WorkGroupID.y; row < SEISMIC_DIM_M; row += gl_NumWorkGroups.y) {
+        const Out result = out_offset(SEISMIC_RESULT_0_OUT, row * SEISMIC_RESULT_0_STRIDE_0);
+        streams_sum(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PER_STREAM) + row * s * h * 4ul, h, 1ul, result,
+            SEISMIC_RESULT_0_STRIDE_1, uint(s), uint(h), gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex,
+            gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    }
+#endif
+}
+
+// The `dense` projection's launches (`lib/projection/operator.glsl`).
+void stream_mix_up_stage() { projection_dense_stage(); }
+void stream_mix_up_gemv1() { projection_single_gemv(1u); }
+void stream_mix_up_gemv2() { projection_single_gemv(2u); }
+void stream_mix_up_gemv4() { projection_single_gemv(4u); }
+void stream_mix_up_gemv8() { projection_single_gemv(8u); }
+void stream_mix_up_gemm() { projection_single_gemm(); }
+void stream_mix_up_finalize() { projection_single_finalize(); }

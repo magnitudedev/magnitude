@@ -1,0 +1,1465 @@
+// Offline SPIR-V formation of streaming's distinct native source paths.
+// No device or model is opened: this checks ABI and shader compilation.
+use seismic::coverage::{form_requests, InProcess, Progress, Toolchain};
+use seismic::{BackendName, Element, KernelRequest};
+
+fn request(
+    entry: &'static str,
+    elements: &[(&str, Element)],
+    statics: &[(&str, u64)],
+) -> KernelRequest {
+    KernelRequest {
+        backend: BackendName::Vulkan,
+        entry,
+        elements: elements.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        statics: statics.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+    }
+}
+
+#[test]
+fn vulkan_streaming_forms() {
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let g = Element::named("gguf_q4_k").unwrap();
+    let w = Element::named("q4k@rows16").unwrap();
+    let (b, h) = (Element::bf16(), Element::f16());
+    let (hd, f) = (2048, 768);
+    let mut requests = vec![
+        request("repack_weight", &[("E", g), ("U", w)], &[]),
+        request("routed_copy", &[("U", w)], &[]),
+        request("routed_copy", &[("U", b)], &[]),
+        request("routed_list_grid", &[], &[]),
+        request("routed_step", &[], &[]),
+        request("routed_scratch_grids", &[], &[]),
+        request("routed_round", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w)], &[]),
+        request("routed_round", &[("SG", b), ("SU", b), ("SD", b), ("UG", h), ("UU", h), ("UD", h)], &[]),
+        request("routed_land", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w), ("A", b)], &[("K", 8)]),
+        request("routed_stage_host", &[("UG", w), ("UU", w), ("UD", w)], &[("K", 8)]),
+        request("routed_stage_host", &[("UG", b), ("UU", b), ("UD", b)], &[("K", 8)]),
+    ];
+    // The decode entries over bank and host tier records.
+    for weight in [w, b] {
+        let decode = [("H", hd), ("K", 8), ("F", f)];
+        requests.push(request(
+            "routed_gate_up",
+            &[("A", b), ("EGW", weight), ("EUW", weight)],
+            &decode.iter().copied().chain([("GS", 0), ("US", 0), ("LB", 0)]).collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_up",
+            &[("A", b), ("EUW", weight)],
+            &decode.iter().copied().chain([("US", 0)]).collect::<Vec<_>>(),
+        ));
+        requests.push(request("routed_down", &[("A", b), ("R", Element::f32()), ("EDW", weight)], &decode));
+        requests.push(request("routed_down_project", &[("A", b), ("EDW", weight)], &decode));
+        requests.push(request(
+            "routed_output_project",
+            &[("A", b), ("EDW", weight), ("SDW", w)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_output",
+            &[("A", b), ("EDW", weight), ("SDW", w), ("NW", b)],
+            &decode.iter().copied().chain([("SN", 1), ("IN", 0), ("S", 512)]).collect::<Vec<_>>(),
+        ));
+    }
+    // The request to the CPU, and the combines that wait for its answer.
+    requests.push(request("routed_site_request", &[("A", b)], &[("H", hd), ("K", 8)]));
+    requests.push(request("routed_down_sited", &[("A", b), ("R", Element::f32())], &[("H", hd), ("K", 8)]));
+    requests.push(request("routed_output_sited", &[("A", b)], &[("H", hd), ("SN", 1), ("IN", 0), ("K", 8)]));
+    let route = [
+        ("H", 2048),
+        ("PT", 1),
+        ("NM", 2048),
+        ("E", 256),
+        ("K", 8),
+        ("S", 512),
+        ("ES", 0),
+    ];
+    let f = Element::f32();
+    let route_elements = [("A", b), ("NW", b), ("RW", b), ("SRW", f), ("SGW", w), ("SUW", w)];
+    requests.push(request(
+        "routed_route",
+        &route_elements[..4],
+        &route
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name != "S")
+            .collect::<Vec<_>>(),
+    ));
+    requests.push(request("routed_route_shared", &route_elements, &route));
+    let mut route_without_shared = route;
+    route_without_shared.iter_mut().find(|(name, _)| *name == "S").unwrap().1 = 0;
+    requests.push(request("routed_route_shared", &route_elements, &route_without_shared));
+    let select = [("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)];
+    let select_elements = [("A", b), ("NW", b), ("RNW", b), ("RW", b)];
+    requests.push(request("routed_select", &select_elements, &select));
+    // Across a link (a tier, TM = E) and on unified memory (none).
+    for linked in [true, false] {
+        let tm = |experts: u64| [("TM", if linked { experts } else { 0 })];
+        requests.push(request(
+            "routed_route_streamed",
+            &route_elements,
+            &route.iter().copied().chain(tm(256)).collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_select_streamed",
+            &select_elements,
+            &select.iter().copied().chain(tm(64)).collect::<Vec<_>>(),
+        ));
+    }
+    // Packed current and next routers bind separate rows16 geometries.
+    // NM=0 additionally selects the unnormalized PT-part input recipe.
+    let mut packed_route = route_elements;
+    packed_route.iter_mut().find(|(name, _)| *name == "RW").unwrap().1 = w;
+    let mut packed_select = select_elements;
+    packed_select.iter_mut().find(|(name, _)| *name == "RW").unwrap().1 = w;
+    requests.push(request(
+        "routed_route_streamed",
+        &packed_route,
+        &route.into_iter().chain([("TM", 256)]).collect::<Vec<_>>(),
+    ));
+    requests.push(request(
+        "routed_select_streamed",
+        &packed_select,
+        &select.into_iter().chain([("TM", 64)]).collect::<Vec<_>>(),
+    ));
+    let mut unnormalized_route = route;
+    unnormalized_route.iter_mut().find(|(name, _)| *name == "NM").unwrap().1 = 0;
+    unnormalized_route.iter_mut().find(|(name, _)| *name == "PT").unwrap().1 = 2;
+    requests.push(request(
+        "routed_route_streamed",
+        &route_elements,
+        &unnormalized_route.into_iter().chain([("TM", 256)]).collect::<Vec<_>>(),
+    ));
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &InProcess,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(failed.is_empty(), "{} of {} requests fail to form: {failed:#?}", failed.len(), requests.len());
+}
+
+/// Regression check: WorkList (`B > 0`) enables `attention_prefill_list` and
+/// `attention_prefill_k8v4_list`, which call `reduce_group_exclusive_add`
+/// immediately after lane-varying loops in `prefill_list`. Both must form
+/// cleanly without `VK_KHR_shader_maximal_reconvergence` (e.g. Pascal GPUs).
+#[test]
+fn vulkan_attention_worklist_forms_without_maximal_reconvergence() {
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let requests = vec![
+        request(
+            "attention_prefill",
+            &[("A", Element::bf16())],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 1025), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_prefill_k8v4",
+            &[("A", Element::bf16())],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 1025), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0),
+            ],
+        ),
+    ];
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &InProcess,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(failed.is_empty(), "{} of {} requests fail to form: {failed:#?}", failed.len(), requests.len());
+}
+
+/// Regression check for Issues #355, #469, #473:
+/// 1. Every Vulkan shader opts into `#pragma use_vulkan_memory_model`.
+/// 2. `streaming_atomic_load` uses device-scope buffer-storage acquire
+///    semantics (never `gl_StorageSemanticsNone, gl_SemanticsRelaxed`).
+/// 3. `routed_output`, `routed_round`, `routed_land`, and `routed_copy` form
+///    cleanly under both `AMD_PROPRIETARY`
+///    (`merge_maximal_reconvergence_returns: true`, `inline_calls: false`) and
+///    `MESA_RADV` (`inline_calls: true`).
+/// 4. On Vulkan (`SEISMIC_PARKS_IN_KERNELS == 0`), `routed_round` and
+///    `routed_land` convert packed records directly via `NAME_place` (identical
+///    to `repack_weight.comp`) with zero Workgroup shared memory, zero
+///    `OpControlBarrier`, zero `OpMemoryBarrier`, zero `OpAtomic*`, zero
+///    `OpCapability Int64Atomics`, zero `OpSpecConstantOp` (`UDiv` on duplicate
+///    `SpecId 0`), and — along with `routed_copy` — read their indirect
+///    dispatch dimensions from `SEISMIC_BUFFER_GRID` rather than
+///    `BuiltIn NumWorkgroups`. Meanwhile `routed_output` keeps
+///    `inline_calls: false` under `AMD_PROPRIETARY` and macro-inlines its
+///    arrival barrier.
+#[test]
+fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
+    use seismic::coverage::{Formation, Forming, Target, Verdict};
+
+    // Static contract on Vulkan streaming control shim and shared landing loop.
+    let control = include_str!("../kernels/vulkan/lib/streaming/control.glsl");
+    assert!(
+        control.contains(
+            "int streaming_atomic_load(uint64_t word) {\n    \
+             return atomicLoad(streaming_word_t(word).v, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);\n}"
+        ),
+        "vulkan/lib/streaming/control.glsl: streaming_atomic_load must use gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire"
+    );
+    assert!(
+        !control.contains("gl_StorageSemanticsNone, gl_SemanticsRelaxed"),
+        "vulkan/lib/streaming/control.glsl must not use relaxed StorageSemanticsNone atomics"
+    );
+    let window = include_str!("../kernels/vulkan/lib/streaming/window.glsl");
+    let routed_output = include_str!("../kernels/vulkan/routed_output.comp");
+    for (file, source) in [
+        ("vulkan/lib/streaming/control.glsl", control),
+        ("vulkan/lib/streaming/window.glsl", window),
+        ("vulkan/routed_output.comp", routed_output),
+    ] {
+        assert!(
+            !source.contains("memoryBarrierShared(") && !source.contains("memoryBarrierBuffer("),
+            "{file} must use explicit VMM controlBarrier/memoryBarrier with MakeAvailable|MakeVisible instead of legacy memoryBarrierShared/memoryBarrierBuffer"
+        );
+    }
+    assert!(
+        routed_output.contains("gl_SemanticsRelease | gl_SemanticsMakeAvailable")
+            && routed_output.contains("gl_SemanticsAcquire | gl_SemanticsMakeVisible"),
+        "vulkan/routed_output.comp must emit explicit MakeAvailable/MakeVisible barriers"
+    );
+
+    struct DriverModeVerifier;
+    impl Forming for DriverModeVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(base) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            if !formation.program.text.contains("#pragma use_vulkan_memory_model") {
+                return Verdict::Failed("missing `#pragma use_vulkan_memory_model` in generated Vulkan prefix".into());
+            }
+            let is_landing = formation
+                .program
+                .entries
+                .iter()
+                .any(|entry| entry.symbol == "routed_round" || entry.symbol == "routed_land");
+            let is_indirect_streaming = is_landing
+                || formation
+                    .program
+                    .entries
+                    .iter()
+                    .any(|entry| entry.symbol == "routed_copy");
+            if is_landing {
+                if !formation.program.text.contains("#define SEISMIC_PARKS_IN_KERNELS 0") {
+                    return Verdict::Failed("expected `#define SEISMIC_PARKS_IN_KERNELS 0` on Vulkan".into());
+                }
+                for entry in &formation.program.entries {
+                    // Verify preprocessed GLSL for Vulkan landing kernels drops
+                    // the cross-WG spin-wait (`streaming_land_await` /
+                    // `streaming_land_poll` / `LAND_LEAD` / `LAND_HEARD`), the
+                    // 20 KiB LDS window (`streaming_window_copy` /
+                    // `_place_shared`), and per-item `LAND_ITEMS` atomics.
+                    let preprocessed = match seismic_vulkan::formation::preprocess(
+                        &formation.program.text,
+                        &entry.symbol,
+                    ) {
+                        Ok(text) => text,
+                        Err(error) => return Verdict::Failed(format!("preprocess {}: {error}", entry.symbol)),
+                    };
+                    for forbidden in [
+                        "streaming_land_await",
+                        "streaming_land_poll",
+                        "streaming_land_cache_entries",
+                        "streaming_land_entry_cached",
+                        "streaming_window_copy",
+                        "seismic_inline_calls",
+                    ] {
+                        if preprocessed.contains(forbidden) {
+                            return Verdict::Failed(format!(
+                                "Vulkan `{}` unexpectedly contains `{forbidden}`",
+                                entry.symbol
+                            ));
+                        }
+                    }
+                    if !preprocessed.contains("streaming_land_final_count") {
+                        return Verdict::Failed(format!(
+                            "Vulkan `{}` missing direct non-spinning landing path",
+                            entry.symbol
+                        ));
+                    }
+                }
+            }
+            let mut amd_proprietary = base;
+            amd_proprietary.maximal_reconvergence = true;
+            amd_proprietary.merge_maximal_reconvergence_returns = true;
+            amd_proprietary.inline_calls = false;
+
+            let mut mesa_radv = base;
+            mesa_radv.maximal_reconvergence = true;
+            mesa_radv.merge_maximal_reconvergence_returns = false;
+            mesa_radv.inline_calls = true;
+
+            for (label, target) in [
+                ("default", base),
+                ("AMD_PROPRIETARY", amd_proprietary),
+                ("MESA_RADV", mesa_radv),
+            ] {
+                const OP_NAME: u32 = 5;
+                const OP_MEMORY_MODEL: u32 = 14;
+                const OP_ENTRY_POINT: u32 = 15;
+                const OP_CAPABILITY: u32 = 17;
+                const OP_TYPE_INT: u32 = 21;
+                const OP_TYPE_POINTER: u32 = 32;
+                const OP_CONSTANT: u32 = 43;
+                const OP_SPEC_CONSTANT_OP: u32 = 52;
+                const OP_FUNCTION: u32 = 54;
+                const OP_FUNCTION_END: u32 = 56;
+                const OP_FUNCTION_CALL: u32 = 57;
+                const OP_VARIABLE: u32 = 59;
+                const OP_LOAD: u32 = 61;
+                const OP_STORE: u32 = 62;
+                const OP_ACCESS_CHAIN: u32 = 65;
+                const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+                const OP_PTR_ACCESS_CHAIN: u32 = 67;
+                const OP_DECORATE: u32 = 71;
+                const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+                const SCOPE_DEVICE: u32 = 1;
+                const MEM_ALIGNED: u32 = 0x02;
+                const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
+                const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
+                const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
+                const OP_CONTROL_BARRIER: u32 = 224;
+                const OP_MEMORY_BARRIER: u32 = 225;
+                const OP_ATOMIC_LOAD: u32 = 227;
+                const OP_ATOMIC_STORE: u32 = 228;
+                const OP_ATOMIC_EXCHANGE: u32 = 229;
+                const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+                const OP_ATOMIC_IINCREMENT: u32 = 232;
+                const OP_ATOMIC_IDECREMENT: u32 = 233;
+                const OP_ATOMIC_IADD: u32 = 234;
+                const OP_ATOMIC_ISUB: u32 = 235;
+                const OP_ATOMIC_SMIN: u32 = 236;
+                const OP_ATOMIC_UMIN: u32 = 237;
+                const OP_ATOMIC_SMAX: u32 = 238;
+                const OP_ATOMIC_UMAX: u32 = 239;
+                const CAPABILITY_INT64_ATOMICS: u32 = 12;
+                const DECORATION_BUILT_IN: u32 = 11;
+                const BUILT_IN_NUM_WORKGROUPS: u32 = 24;
+                const MEMORY_MODEL_VULKAN: u32 = 3;
+                const STORAGE_WORKGROUP: u32 = 4;
+                const SCOPE_QUEUE_FAMILY: u32 = 5;
+                const SEM_UNIFORM_MEMORY: u32 = 0x40;
+                const SEM_WORKGROUP_MEMORY: u32 = 0x100;
+                const SEM_MAKE_AVAILABLE: u32 = 0x2000;
+                const SEM_MAKE_VISIBLE: u32 = 0x4000;
+                let decode_spv_str = |words: &[u32]| -> String {
+                    let bytes: Vec<u8> = words
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                for entry in &formation.program.entries {
+                    let module = match seismic_vulkan::formation::form(
+                        &formation.program.text,
+                        entry,
+                        target.environment(),
+                    ) {
+                        Ok(module) => module,
+                        Err(error) => {
+                            return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                        }
+                    };
+                    if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} failed spirv-val: {error}",
+                            entry.symbol
+                        ));
+                    }
+                    let mut names = std::collections::HashMap::<u32, String>::new();
+                    let mut entry_interfaces = std::collections::HashSet::<u32>::new();
+                    let mut ptr_types = std::collections::HashMap::<u32, (u32, u32)>::new();
+                    let mut workgroup_vars = Vec::<(u32, u32)>::new();
+                    let mut int32_types = std::collections::HashSet::new();
+                    let mut u32_constants = std::collections::HashMap::new();
+                    let mut psb_ptr_types = std::collections::HashSet::<u32>::new();
+                    let mut psb_ptrs = std::collections::HashSet::<u32>::new();
+                    let mut device_coherent_loads = 0usize;
+                    let mut device_coherent_stores = 0usize;
+                    let mut non_private_loads = 0usize;
+                    let mut non_private_stores = 0usize;
+                    let mut qf_loads = 0usize;
+                    let mut qf_stores = 0usize;
+                    let mut at = 5;
+                    let mut saw_vmm = false;
+                    let mut saw_num_workgroups = false;
+                    let mut saw_int64_atomics = false;
+                    let mut spec_constant_ops = 0usize;
+                    let mut control_barriers = 0usize;
+                    let mut memory_barriers = 0usize;
+                    let mut atomics = 0usize;
+                    let mut function_calls = 0usize;
+                    while at < module.len() {
+                        let words = (module[at] >> 16) as usize;
+                        let opcode = module[at] & 0xffff;
+                        match opcode {
+                            OP_NAME if words >= 3 => {
+                                let id = module[at + 1];
+                                let name = decode_spv_str(&module[at + 2..at + words]);
+                                names.insert(id, name);
+                            }
+                            OP_CAPABILITY if words >= 2 && module[at + 1] == CAPABILITY_INT64_ATOMICS => {
+                                saw_int64_atomics = true;
+                            }
+                            OP_ENTRY_POINT if words >= 4 => {
+                                // Skip execution model, entry id, and NUL-terminated name string.
+                                let mut idx = 3;
+                                while idx < words && (module[at + idx] & 0xff00_0000) != 0
+                                    && (module[at + idx] & 0x00ff_0000) != 0
+                                    && (module[at + idx] & 0x0000_ff00) != 0
+                                    && (module[at + idx] & 0x0000_00ff) != 0
+                                {
+                                    idx += 1;
+                                }
+                                idx += 1;
+                                while idx < words {
+                                    entry_interfaces.insert(module[at + idx]);
+                                    idx += 1;
+                                }
+                            }
+                            OP_MEMORY_MODEL if words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN => {
+                                saw_vmm = true;
+                            }
+                            OP_TYPE_INT if words >= 4 && module[at + 2] == 32 => {
+                                int32_types.insert(module[at + 1]);
+                            }
+                            OP_TYPE_POINTER if words >= 4 => {
+                                ptr_types.insert(module[at + 1], (module[at + 2], module[at + 3]));
+                                if module[at + 2] == STORAGE_PHYSICAL_STORAGE_BUFFER {
+                                    psb_ptr_types.insert(module[at + 1]);
+                                }
+                            }
+                            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
+                                if words >= 4 && psb_ptr_types.contains(&module[at + 1]) =>
+                            {
+                                psb_ptrs.insert(module[at + 2]);
+                            }
+                            OP_LOAD if words >= 5 && psb_ptrs.contains(&module[at + 3]) => {
+                                let mem_operands = module[at + 4];
+                                if (mem_operands & MEM_NON_PRIVATE_POINTER) != 0 {
+                                    non_private_loads += 1;
+                                    if (mem_operands & MEM_MAKE_POINTER_VISIBLE) != 0 {
+                                        let mut op_idx = at + 5;
+                                        if (mem_operands & MEM_ALIGNED) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if op_idx < at + words {
+                                            match u32_constants.get(&module[op_idx]).copied() {
+                                                Some(SCOPE_DEVICE) => device_coherent_loads += 1,
+                                                Some(SCOPE_QUEUE_FAMILY) => qf_loads += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            OP_STORE if words >= 4 && psb_ptrs.contains(&module[at + 1]) => {
+                                let mem_operands = module[at + 3];
+                                if (mem_operands & MEM_NON_PRIVATE_POINTER) != 0 {
+                                    non_private_stores += 1;
+                                    if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                        let mut op_idx = at + 4;
+                                        if (mem_operands & MEM_ALIGNED) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if op_idx < at + words {
+                                            match u32_constants.get(&module[op_idx]).copied() {
+                                                Some(SCOPE_DEVICE) => device_coherent_stores += 1,
+                                                Some(SCOPE_QUEUE_FAMILY) => qf_stores += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
+                                u32_constants.insert(module[at + 2], module[at + 3]);
+                            }
+                            OP_SPEC_CONSTANT_OP => {
+                                spec_constant_ops += 1;
+                            }
+                            OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
+                                workgroup_vars.push((module[at + 2], module[at + 1]));
+                            }
+                            OP_FUNCTION if words >= 5 => {
+                                let fn_id = module[at + 2];
+                                let fn_name = names.get(&fn_id).map(String::as_str);
+                                if let Some(name) = fn_name {
+                                    if is_landing
+                                        && (name.starts_with("streaming_barrier(")
+                                            || name.starts_with("streaming_device_barrier(")
+                                            || name.starts_with("streaming_publish_barrier("))
+                                    {
+                                        return Verdict::Failed(format!(
+                                            "[{label}] {} emits non-inlined barrier wrapper `{name}`",
+                                            entry.symbol
+                                        ));
+                                    }
+                                    if !is_landing && name.starts_with("routed_output_arrive_last(") {
+                                        return Verdict::Failed(format!(
+                                            "[{label}] {} emits non-inlined `routed_output_arrive_last` wrapper `{name}`",
+                                            entry.symbol
+                                        ));
+                                    }
+                                    if is_landing
+                                        && (name.starts_with("streaming_window_copy(")
+                                            || name.starts_with("land_gate_place_shared(")
+                                            || name.starts_with("land_up_place_shared(")
+                                            || name.starts_with("land_down_place_shared("))
+                                    {
+                                        return Verdict::Failed(format!(
+                                            "[{label}] {} unexpectedly retains LDS window helper `{name}`",
+                                            entry.symbol
+                                        ));
+                                    }
+                                }
+                            }
+                            OP_FUNCTION_CALL => {
+                                function_calls += 1;
+                            }
+                            OP_FUNCTION_END => {}
+                            OP_DECORATE
+                                if words >= 4
+                                    && module[at + 2] == DECORATION_BUILT_IN
+                                    && module[at + 3] == BUILT_IN_NUM_WORKGROUPS =>
+                            {
+                                saw_num_workgroups = true;
+                            }
+                            OP_MEMORY_BARRIER if words >= 3 => {
+                                memory_barriers += 1;
+                                let scope = u32_constants.get(&module[at + 1]).copied();
+                                let sem = u32_constants.get(&module[at + 2]).copied();
+                                if scope == Some(SCOPE_QUEUE_FAMILY)
+                                    && sem.is_some_and(|s| (s & SEM_WORKGROUP_MEMORY) != 0)
+                                {
+                                    return Verdict::Failed(format!(
+                                        "[{label}] {} emits legacy OpMemoryBarrier QueueFamily WorkgroupMemory (sem={sem:?})",
+                                        entry.symbol
+                                    ));
+                                }
+                                if sem.is_some_and(|s| {
+                                    (s & SEM_UNIFORM_MEMORY) != 0
+                                        && (s & (SEM_MAKE_AVAILABLE | SEM_MAKE_VISIBLE)) == 0
+                                }) {
+                                    return Verdict::Failed(format!(
+                                        "[{label}] {} emits OpMemoryBarrier UniformMemory without MakeAvailable/MakeVisible (sem={sem:?})",
+                                        entry.symbol
+                                    ));
+                                }
+                            }
+                            OP_CONTROL_BARRIER if words >= 4 && is_landing => {
+                                control_barriers += 1;
+                            }
+                            OP_ATOMIC_LOAD
+                            | OP_ATOMIC_STORE
+                            | OP_ATOMIC_EXCHANGE
+                            | OP_ATOMIC_COMPARE_EXCHANGE
+                            | OP_ATOMIC_IINCREMENT
+                            | OP_ATOMIC_IDECREMENT
+                            | OP_ATOMIC_IADD
+                            | OP_ATOMIC_ISUB
+                            | OP_ATOMIC_SMIN
+                            | OP_ATOMIC_UMIN
+                            | OP_ATOMIC_SMAX
+                            | OP_ATOMIC_UMAX => {
+                                atomics += 1;
+                            }
+                            _ => {}
+                        }
+                        at += words;
+                    }
+                    if !saw_vmm {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} missing OpMemoryModel ... Vulkan",
+                            entry.symbol
+                        ));
+                    }
+                    if is_indirect_streaming && saw_num_workgroups {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} unexpectedly reads BuiltIn NumWorkgroups on vkCmdDispatchIndirect instead of SEISMIC_BUFFER_GRID",
+                            entry.symbol
+                        ));
+                    }
+                    if is_landing {
+                        let active_workgroup_vars: Vec<_> = workgroup_vars
+                            .iter()
+                            .copied()
+                            .filter(|(var_id, _)| entry_interfaces.contains(var_id))
+                            .collect();
+                        if !active_workgroup_vars.is_empty() {
+                            let ty_names: Vec<_> = active_workgroup_vars
+                                .iter()
+                                .map(|(_, ptr_ty)| {
+                                    ptr_types
+                                        .get(ptr_ty)
+                                        .and_then(|&(_, pointee)| names.get(&pointee).cloned())
+                                        .unwrap_or_else(|| format!("type#{ptr_ty}"))
+                                })
+                                .collect();
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected 0 active Workgroup variables on boundary-parked Vulkan, found {}: {ty_names:?}",
+                                entry.symbol,
+                                active_workgroup_vars.len()
+                            ));
+                        }
+                        if control_barriers != 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected 0 OpControlBarrier instructions on boundary-parked Vulkan, found {control_barriers}",
+                                entry.symbol
+                            ));
+                        }
+                        if memory_barriers != 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected 0 OpMemoryBarrier instructions on boundary-parked Vulkan, found {memory_barriers}",
+                                entry.symbol
+                            ));
+                        }
+                        if atomics != 0 || saw_int64_atomics {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected 0 OpAtomic* instructions and no Int64Atomics on boundary-parked Vulkan (atomics={atomics}, int64_atomics={saw_int64_atomics})",
+                                entry.symbol
+                            ));
+                        }
+                        if spec_constant_ops != 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected 0 OpSpecConstantOp instructions (no gl_WorkGroupSize UDiv on duplicate SpecId 0), found {spec_constant_ops}",
+                                entry.symbol
+                            ));
+                        }
+                        if let Some(bad) = names.values().find(|name| {
+                            name.starts_with("land_")
+                                && (name.contains("_store(")
+                                    || name.contains("_place_unit(")
+                                    || name.contains("_place_fixed("))
+                        }) {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} unexpectedly emitted non-inlined by-value array repack helper `{bad}`",
+                                entry.symbol
+                            ));
+                        }
+                    }
+                    if (entry.symbol == "routed_output_project"
+                        || entry.symbol.starts_with("routed_output_gathered"))
+                        && (device_coherent_loads == 0 || device_coherent_stores == 0)
+                    {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} coherent scratch operands: non_private_loads={non_private_loads} device_loads={device_coherent_loads} qf_loads={qf_loads} non_private_stores={non_private_stores} device_stores={device_coherent_stores} qf_stores={qf_stores}",
+                            entry.symbol
+                        ));
+                    }
+                    if !target.inline_calls && function_calls == 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} unexpectedly ran InlineExhaustive when target.inline_calls is false",
+                            entry.symbol
+                        ));
+                    }
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let g = Element::named("gguf_q4_k").unwrap();
+    let w = Element::named("q4k@rows16").unwrap();
+    let q2_s = Element::named("gguf_q2_0").unwrap();
+    let q2_u = Element::named("q2g64@rows16").unwrap();
+    let nv_s = Element::named("gguf_nvfp4").unwrap();
+    let nv_u = Element::named("nvfp4g16a4@rows16").unwrap();
+    let iq1s_s = Element::named("gguf_iq1_s").unwrap();
+    let iq1s_u = Element::named("iq1s@rows16").unwrap();
+    let iq1m_s = Element::named("gguf_iq1_m").unwrap();
+    let iq1m_u = Element::named("iq1m@rows16").unwrap();
+    let iq2s_s = Element::named("gguf_iq2_s").unwrap();
+    let iq2s_u = Element::named("iq2s@rows16").unwrap();
+    let iq3xxs_s = Element::named("gguf_iq3_xxs").unwrap();
+    let iq3xxs_u = Element::named("iq3xxs@rows16").unwrap();
+    let b = Element::bf16();
+    let requests = vec![
+        request(
+            "routed_output",
+            &[("A", b), ("EDW", w), ("SDW", w), ("NW", b)],
+            &[("H", 2048), ("K", 8), ("F", 768), ("SN", 1), ("IN", 0), ("S", 512)],
+        ),
+        request(
+            "routed_round",
+            &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", q2_s), ("SU", q2_s), ("SD", q2_s), ("UG", q2_u), ("UU", q2_u), ("UD", q2_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", nv_s), ("SU", nv_s), ("SD", nv_s), ("UG", nv_u), ("UU", nv_u), ("UD", nv_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", iq1s_s), ("SU", iq1s_s), ("SD", iq1s_s), ("UG", iq1s_u), ("UU", iq1s_u), ("UD", iq1s_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", iq1m_s), ("SU", iq1m_s), ("SD", iq1m_s), ("UG", iq1m_u), ("UU", iq1m_u), ("UD", iq1m_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", iq2s_s), ("SU", iq2s_s), ("SD", iq2s_s), ("UG", iq2s_u), ("UU", iq2s_u), ("UD", iq2s_u)],
+            &[],
+        ),
+        request(
+            "routed_round",
+            &[("SG", iq3xxs_s), ("SU", iq3xxs_s), ("SD", iq3xxs_s), ("UG", iq3xxs_u), ("UU", iq3xxs_u), ("UD", iq3xxs_u)],
+            &[],
+        ),
+        request(
+            "routed_land",
+            &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w), ("A", b)],
+            &[("K", 8)],
+        ),
+        request("routed_copy", &[("U", w)], &[]),
+    ];
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &DriverModeVerifier,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed VMM / driver-mode verification: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}
+
+/// Regression check for Issue #371: Qwen4 BF16 vision projector kernels
+/// (`vision_patch_stem` across all 3 launches, `vision_linear`) and `Q3_K`
+/// routed / attention / stream-mix kernels form cleanly with Vulkan Memory
+/// Model enabled under `AMD_PROPRIETARY` (`merge_maximal_reconvergence_returns`).
+#[test]
+fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
+    use seismic::coverage::{Formation, Forming, Target, Verdict};
+    use std::time::Instant;
+
+    struct AmdProprietaryVerifier;
+    impl Forming for AmdProprietaryVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(base) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let mut amd_proprietary = base;
+            amd_proprietary.maximal_reconvergence = true;
+            amd_proprietary.merge_maximal_reconvergence_returns = true;
+            amd_proprietary.inline_calls = false;
+
+            const OP_MEMORY_MODEL: u32 = 14;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const MEMORY_MODEL_VULKAN: u32 = 3;
+            for entry in &formation.program.entries {
+                let began = Instant::now();
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    amd_proprietary.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[AMD_PROPRIETARY] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[AMD_PROPRIETARY] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut at = 5;
+                let mut saw_vmm = false;
+                let mut function_calls = 0usize;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    if opcode == OP_MEMORY_MODEL && words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN {
+                        saw_vmm = true;
+                    } else if opcode == OP_FUNCTION_CALL {
+                        function_calls += 1;
+                    }
+                    at += words;
+                }
+                if !saw_vmm {
+                    return Verdict::Failed(format!(
+                        "[AMD_PROPRIETARY] {} missing OpMemoryModel ... Vulkan",
+                        entry.symbol
+                    ));
+                }
+                if function_calls == 0 {
+                    return Verdict::Failed(format!(
+                        "[AMD_PROPRIETARY] {} unexpectedly ran InlineExhaustive when inline_calls is false (Issues #355/#469/#473)",
+                        entry.symbol
+                    ));
+                }
+                eprintln!(
+                    "[AMD_PROPRIETARY] formed `{}`: {} words in {:.1} ms",
+                    entry.symbol,
+                    module.len(),
+                    began.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let g3 = Element::named("gguf_q3_k").unwrap();
+    let w3 = Element::named("q3k@rows16").unwrap();
+    let b = Element::bf16();
+    let h = Element::f16();
+    let f = Element::f32();
+
+    let requests = vec![
+        request(
+            "vision_patch_stem",
+            &[("W0", b), ("W1", b), ("B", f), ("PE", f)],
+            &[("C", 3), ("S", 1), ("P", 16), ("H", 1152), ("NB", 1), ("NT", 1)],
+        ),
+        request(
+            "vision_patch_stem",
+            &[("W0", b), ("W1", b), ("B", f), ("PE", f)],
+            &[("C", 3), ("S", 0), ("P", 16), ("H", 1152), ("NB", 1), ("NT", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", h), ("W", b), ("B", f), ("Y", h)],
+            &[("N", 3456), ("K", 1152), ("NB", 1), ("NR", 0), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", h), ("W", b), ("B", f), ("Y", f)],
+            &[("N", 1152), ("K", 1152), ("NB", 1), ("NR", 1), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "routed_route_shared",
+            &[("A", b), ("NW", b), ("RW", b), ("SRW", f), ("SGW", w3), ("SUW", w3)],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("E", 256), ("K", 8), ("S", 512), ("ES", 0)],
+        ),
+        request(
+            "routed_route_streamed",
+            &[("A", b), ("NW", b), ("RW", b), ("SRW", f), ("SGW", w3), ("SUW", w3)],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("E", 256), ("K", 8), ("S", 512), ("ES", 0), ("TM", 256)],
+        ),
+        request(
+            "routed_output",
+            &[("A", b), ("EDW", w3), ("SDW", w3), ("NW", b)],
+            &[("H", 2048), ("K", 8), ("F", 512), ("SN", 1), ("IN", 0), ("S", 512)],
+        ),
+        request(
+            "routed_gate_up_part",
+            &[("A", b), ("EGW", w3), ("EUW", w3)],
+            &[("H", 2048), ("K", 8), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "routed_experts",
+            &[("A", b), ("EGW", w3), ("EUW", w3), ("EDW", w3)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "attention_project",
+            &[
+                ("A", b), ("NW", b), ("QW", w3), ("GW", w3), ("KW", w3), ("VW", w3),
+                ("IQW", w3), ("IKW", w3), ("Y", b), ("IY", b),
+            ],
+            &[
+                ("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 4096), ("GR", 4096),
+                ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", 0), ("GS", 0),
+                ("KS", 0), ("VS", 0),
+            ],
+        ),
+        request(
+            "stream_mix_down",
+            &[("A", b), ("NW", b), ("DW", w3), ("IW", b)],
+            &[("H", 2048), ("S", 4), ("LR", 32), ("C", 0)],
+        ),
+        request(
+            "routed_round",
+            &[("SG", g3), ("SU", g3), ("SD", g3), ("UG", w3), ("UU", w3), ("UD", w3)],
+            &[],
+        ),
+        request(
+            "routed_land",
+            &[("SG", g3), ("SU", g3), ("SD", g3), ("UG", w3), ("UU", w3), ("UD", w3), ("A", b)],
+            &[("K", 8)],
+        ),
+    ];
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &AmdProprietaryVerifier,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed AMD_PROPRIETARY VMM formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}
+
+/// Regression check for Issue #458: Vulkan `readout_project_rows` with `I = 1`
+/// (`readout_project_rows_gather_choice`) must honor `SEISMIC_TUNE_GATHER_LANES`
+/// (never hardcode 32 lanes) and form valid SPIR-V under default,
+/// `AMD_PROPRIETARY`, and `MESA_RADV` formation targets.
+#[test]
+fn vulkan_readout_project_rows_gather_choice_forms_with_gather_lanes() {
+    let source = include_str!("../kernels/vulkan/readout_project_rows.comp");
+    assert!(
+        source.contains("SEISMIC_TUNE_GATHER_LANES")
+            && !source.contains("projection_gemv_first_row(r_rows, 32u"),
+        "vulkan/readout_project_rows.comp must use SEISMIC_TUNE_GATHER_LANES in gather_choice"
+    );
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let b = Element::bf16();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let requests = vec![
+        request(
+            "readout_project_rows",
+            &[("A", b), ("OW", b)],
+            &[("V", 32000), ("D", 2048), ("S", 512), ("I", 1), ("WS", 0)],
+        ),
+        request(
+            "readout_project_rows",
+            &[("A", b), ("OW", q4k)],
+            &[("V", 32000), ("D", 2048), ("S", 512), ("I", 1), ("WS", 1)],
+        ),
+    ];
+    let results = form_requests(
+        &module,
+        &toolchain,
+        &InProcess,
+        &requests,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} readout_project_rows requests failed Vulkan SPIR-V formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}
+
+/// Regression check for Issue #395 (Polaris / GCN4 Wave64 RADV, `!float16`,
+/// `!matrix`, `inline_calls: true`) and streamed CPU-sited decode coherency:
+/// 1. `vulkan/lib/routed/sited.glsl` reads recycled host-shared `site_output`
+///    (`Contract::Shared`) through `devicecoherent` (`streaming_coherent_u32_t` /
+///    `streaming_coherent_uvec4_t`) after an invocation-wide
+///    `streaming_acquire_fence()`, matching `control.glsl`, Metal `SYSTEM`, and
+///    CUDA `volatile`.
+/// 2. `routed_output_sited`, `routed_down_sited`, `routed_copy`, and the
+///    representative Qwen4 `IQ3_XXS` streamed MoE / HyperConnections / QSA
+///    kernels form cleanly under the Polaris RADV `FormationTarget`
+///    (`subgroup_lanes = 64`, `float16 = false`, `matrix = false`,
+///    `wide_accumulators = false`, `mixed_dot = false`, `inline_calls = true`,
+///    `maximal_reconvergence = true`), pass `spirv-val`, emit zero
+///    `OpCapability Float16`, and emit Device-scope `MakePointerVisible |
+///    NonPrivatePointer` loads in `routed_output_combine` and
+///    `routed_down_sited`.
+#[test]
+fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    let sited = include_str!("../kernels/vulkan/lib/routed/sited.glsl");
+    assert!(
+        sited.contains("streaming_acquire_fence();"),
+        "vulkan/lib/routed/sited.glsl must issue streaming_acquire_fence() on every invocation when answered"
+    );
+    assert!(
+        sited.contains("streaming_coherent_u32_t(") && sited.contains("streaming_coherent_uvec4_t("),
+        "vulkan/lib/routed/sited.glsl must read site_output through devicecoherent streaming_coherent_* references"
+    );
+    assert!(
+        !sited.contains("element_f32_at(") && !sited.contains("element_vec4_at("),
+        "vulkan/lib/routed/sited.glsl must not read host-shared site_output through non-coherent element_* loads"
+    );
+    let routed_copy = include_str!("../kernels/vulkan/routed_copy.comp");
+    assert!(
+        routed_copy.contains("streaming_load(SEISMIC_PTR(SEISMIC_BUFFER_STEP))"),
+        "vulkan/routed_copy.comp must read SEISMIC_BUFFER_STEP through streaming_load"
+    );
+
+    const POLARIS_RADV: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 2 * seismic_vulkan::SUBGROUP_WIDTH,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct PolarisRadvVerifier;
+    impl Forming for PolarisRadvVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_MEMORY_MODEL: u32 = 14;
+            const OP_CAPABILITY: u32 = 17;
+            const OP_TYPE_INT: u32 = 21;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_LOAD: u32 = 61;
+            const OP_STORE: u32 = 62;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_PTR_ACCESS_CHAIN: u32 = 67;
+            const MEMORY_MODEL_VULKAN: u32 = 3;
+            const CAP_FLOAT16: u32 = 9;
+            const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+            const SCOPE_DEVICE: u32 = 1;
+            const SCOPE_QUEUE_FAMILY: u32 = 5;
+            const MEM_ALIGNED: u32 = 0x02;
+            const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
+            const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
+            const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
+            const COHERENT_LOAD_OPERANDS: u32 = MEM_MAKE_POINTER_VISIBLE | MEM_NON_PRIVATE_POINTER;
+            const COHERENT_STORE_OPERANDS: u32 = MEM_MAKE_POINTER_AVAILABLE | MEM_NON_PRIVATE_POINTER;
+
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[POLARIS_RADV] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut at = 5;
+                let mut saw_vmm = false;
+                let mut int32_types = HashSet::<u32>::new();
+                let mut u32_constants = HashMap::<u32, u32>::new();
+                let mut psb_ptr_types = HashSet::<u32>::new();
+                let mut psb_ptrs = HashSet::<u32>::new();
+                let mut device_coherent_loads = 0usize;
+                let mut device_coherent_stores = 0usize;
+                let mut queue_family_coherent_ops = 0usize;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_MEMORY_MODEL if words >= 3 && module[at + 2] == MEMORY_MODEL_VULKAN => {
+                            saw_vmm = true;
+                        }
+                        OP_CAPABILITY if words >= 2 && module[at + 1] == CAP_FLOAT16 => {
+                            return Verdict::Failed(format!(
+                                "[POLARIS_RADV] {} emitted OpCapability Float16 with float16=false",
+                                entry.symbol
+                            ));
+                        }
+                        OP_TYPE_INT if words >= 4 && module[at + 2] == 32 => {
+                            int32_types.insert(module[at + 1]);
+                        }
+                        OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
+                            u32_constants.insert(module[at + 2], module[at + 3]);
+                        }
+                        OP_TYPE_POINTER
+                            if words >= 4 && module[at + 2] == STORAGE_PHYSICAL_STORAGE_BUFFER =>
+                        {
+                            psb_ptr_types.insert(module[at + 1]);
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
+                            if words >= 4 && psb_ptr_types.contains(&module[at + 1]) =>
+                        {
+                            psb_ptrs.insert(module[at + 2]);
+                        }
+                        OP_LOAD if words >= 5 && psb_ptrs.contains(&module[at + 3]) => {
+                            let mem_operands = module[at + 4];
+                            if (mem_operands & COHERENT_LOAD_OPERANDS) == COHERENT_LOAD_OPERANDS {
+                                let mut op_idx = at + 5;
+                                if (mem_operands & MEM_ALIGNED) != 0 {
+                                    op_idx += 1;
+                                }
+                                if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                    op_idx += 1;
+                                }
+                                if op_idx < at + words {
+                                    match u32_constants.get(&module[op_idx]).copied() {
+                                        Some(SCOPE_DEVICE) => device_coherent_loads += 1,
+                                        Some(SCOPE_QUEUE_FAMILY) => queue_family_coherent_ops += 1,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        OP_STORE if words >= 4 && psb_ptrs.contains(&module[at + 1]) => {
+                            let mem_operands = module[at + 3];
+                            if (mem_operands & COHERENT_STORE_OPERANDS) == COHERENT_STORE_OPERANDS {
+                                let mut op_idx = at + 4;
+                                if (mem_operands & MEM_ALIGNED) != 0 {
+                                    op_idx += 1;
+                                }
+                                if op_idx < at + words {
+                                    match u32_constants.get(&module[op_idx]).copied() {
+                                        Some(SCOPE_DEVICE) => device_coherent_stores += 1,
+                                        Some(SCOPE_QUEUE_FAMILY) => queue_family_coherent_ops += 1,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+                if !saw_vmm {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing OpMemoryModel ... Vulkan",
+                        entry.symbol
+                    ));
+                }
+                if queue_family_coherent_ops > 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} emitted {queue_family_coherent_ops} QueueFamily-scope coherent PhysicalStorageBuffer ops (use member `devicecoherent` instead of block-level `coherent`)",
+                        entry.symbol
+                    ));
+                }
+                let needs_device_coherent_loads = matches!(
+                    entry.symbol.as_str(),
+                    "routed_output_combine"
+                        | "routed_down_sited"
+                        | "routed_stage_host"
+                        | "routed_round"
+                        | "routed_land"
+                        | "routed_copy"
+                        | "routed_pass_map"
+                        | "routed_seed_commit"
+                        | "attention_prefill_list"
+                );
+                if needs_device_coherent_loads && device_coherent_loads == 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad",
+                        entry.symbol
+                    ));
+                }
+                let needs_device_coherent_stores = matches!(
+                    entry.symbol.as_str(),
+                    "routed_stage_host" | "routed_pass_map" | "routed_seed_commit" | "attention_prefill_list"
+                );
+                if needs_device_coherent_stores && device_coherent_stores == 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing Device-scope MakePointerAvailable|NonPrivatePointer OpStore",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let g = Element::named("gguf_iq3_xxs").unwrap();
+    let w = Element::named("iq3xxs@rows16").unwrap();
+    let b = Element::bf16();
+    let f = Element::f32();
+    let requests = vec![
+        request("routed_output_sited", &[("A", b)], &[("H", 2560), ("SN", 4), ("IN", 4), ("K", 8)]),
+        request("routed_down_sited", &[("A", b), ("R", f)], &[("H", 2560), ("K", 8)]),
+        request("routed_copy", &[("U", w)], &[]),
+        request("routed_pass_map", &[], &[]),
+        request("routed_seed_commit", &[], &[("X", 64)]),
+        request("routed_stage_host", &[("UG", w), ("UU", w), ("UD", w)], &[("K", 8)]),
+        request("routed_round", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w)], &[]),
+        request("routed_land", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w), ("A", b)], &[("K", 8)]),
+        request(
+            "routed_route_streamed",
+            &[("A", b), ("NW", b), ("RW", b), ("SRW", f), ("SGW", w), ("SUW", w)],
+            &[("H", 2560), ("PT", 1), ("NM", 2560), ("E", 256), ("K", 8), ("S", 640), ("ES", 0), ("TM", 256)],
+        ),
+        request(
+            "routed_output",
+            &[("A", b), ("EDW", w), ("SDW", w), ("NW", b)],
+            &[("H", 2560), ("K", 8), ("F", 640), ("SN", 4), ("IN", 4), ("S", 640)],
+        ),
+        request("stream_mix_down", &[("A", b), ("NW", b), ("DW", w), ("IW", b)], &[("H", 2560), ("S", 4), ("LR", 32), ("C", 1)]),
+        request("stream_mix_up", &[("A", b), ("NW", b), ("UW", w)], &[("H", 2560), ("S", 4), ("LR", 32)]),
+        request("pool_rows", &[("A", b), ("Y", f)], &[("P", 32), ("S", 64), ("GT", 0), ("PR", 0), ("TN", 0), ("RA", 0), ("RT", 0), ("RATE", 16)]),
+        request("indexer_score", &[("A", b)], &[("H", 4), ("P", 32), ("S", 64), ("RA", 0), ("RT", 0), ("NQ", 1), ("HW", 0)]),
+        request(
+            "attention_prefill",
+            &[("A", b)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 1025), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_decode",
+            &[("A", b)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+    ];
+    let configs = [Configuration::Vulkan(POLARIS_RADV)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &PolarisRadvVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed Polaris RADV formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}
+
+/// Regression for Issue #688: Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`,
+/// fixed Wave64 `subgroup_lanes = 64`, `float16 = false`, `matrix = false`,
+/// `maximal_reconvergence = true`, `inline_calls = true`,
+/// `merge_maximal_reconvergence_returns = true`) — plus Wave64 without
+/// `maximal_reconvergence` and Wave32 with `maximal_reconvergence` — forms
+/// `dense_expand` (including `dense_expand_gemv4`) and `gated_delta_step`
+/// cleanly to `spirv-val`-valid SPIR-V with zero `OpFunctionCall`
+/// instructions, zero `OpCapability Float16`, and at most one return per
+/// function when `maximal_reconvergence` is enabled.
+#[test]
+fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+
+    const ADRENO_X2_90_WAVE64_BASE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_X2_90_WAVE64_MAX_RECONV: seismic_vulkan::FormationTarget =
+        seismic_vulkan::FormationTarget {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            ..ADRENO_X2_90_WAVE64_BASE
+        };
+    const ADRENO_X2_90_WAVE32_MAX_RECONV: seismic_vulkan::FormationTarget =
+        seismic_vulkan::FormationTarget {
+            subgroup_lanes: 32,
+            ..ADRENO_X2_90_WAVE64_MAX_RECONV
+        };
+
+    struct AdrenoVerifier;
+    impl Forming for AdrenoVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_CAPABILITY: u32 = 17;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_RETURN: u32 = 253;
+            const OP_RETURN_VALUE: u32 = 254;
+            const CAP_FLOAT16: u32 = 9;
+
+            let label = format!(
+                "ADRENO_X2_90_W{}{}",
+                facts.subgroup_lanes,
+                if facts.maximal_reconvergence { "+MR" } else { "" }
+            );
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut at = 5;
+                let mut inst_count = 0usize;
+                let mut function_calls = 0usize;
+                let mut current_returns = 0usize;
+                let mut max_returns = 0usize;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    inst_count += 1;
+                    match opcode {
+                        OP_CAPABILITY if words >= 2 && module[at + 1] == CAP_FLOAT16 => {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} emitted OpCapability Float16 with float16=false",
+                                entry.symbol
+                            ));
+                        }
+                        OP_FUNCTION => current_returns = 0,
+                        OP_RETURN | OP_RETURN_VALUE => current_returns += 1,
+                        OP_FUNCTION_END => max_returns = max_returns.max(current_returns),
+                        OP_FUNCTION_CALL => function_calls += 1,
+                        _ => {}
+                    }
+                    at += words;
+                }
+                eprintln!(
+                    "[{label}] {}: words={} insts={} calls={} max_returns={}",
+                    entry.symbol,
+                    module.len(),
+                    inst_count,
+                    function_calls,
+                    max_returns
+                );
+                if function_calls != 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} left {function_calls} OpFunctionCall instructions (expected 0)",
+                        entry.symbol
+                    ));
+                }
+                if facts.maximal_reconvergence && max_returns > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} has {max_returns} returns in a function (expected <= 1 under merge_maximal_reconvergence_returns)",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let q4 = Element::named("q4g32s@rows16").unwrap();
+    let requests = vec![
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q4), ("UW", q4), ("A", bf16)],
+            &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        request(
+            "gated_delta_step",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 48), ("W", 128)],
+        ),
+    ];
+    let configs = [
+        Configuration::Vulkan(ADRENO_X2_90_WAVE64_BASE),
+        Configuration::Vulkan(ADRENO_X2_90_WAVE64_MAX_RECONV),
+        Configuration::Vulkan(ADRENO_X2_90_WAVE32_MAX_RECONV),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &AdrenoVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed Adreno X2-90 formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}

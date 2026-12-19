@@ -1,0 +1,107 @@
+---
+title: "CLI reference"
+description: "Run Magnitude, manage models, and install updates from your terminal."
+---
+
+The desktop app includes the `magnitude` CLI, and the CLI-only install provides it alone for servers and headless use (see [CLI only](/installation/cli-only)). In a new terminal, run:
+
+```sh
+magnitude --help
+```
+
+Running `magnitude` without a subcommand prints help. No npm installation is required.
+
+## Run Magnitude
+
+| Command | Purpose |
+| --- | --- |
+| `magnitude app open` | Show the desktop window, or with the CLI only, open the app in a browser. |
+| `magnitude serve` | Run the service in the foreground without opening Desktop. |
+| `magnitude status` | Check whether Magnitude is running and inspect service and model status. |
+
+Model, hardware, and connection setup commands require a running Desktop or `magnitude serve`.
+Stop a foreground server with Ctrl+C. While Desktop is open it serves, and `serve` waits until Desktop quits, then resumes.
+Only one `serve` can run under the same user account. To keep `serve` running in the background, see [CLI only](/installation/cli-only#keep-it-running-in-the-background).
+
+Use **Launch at login** in Desktop Settings for login startup, and **Quit Magnitude** to stop Desktop.
+
+## Find and download models
+
+Assessment and downloads run in the background. Use status commands to check progress.
+
+| Command | Purpose |
+| --- | --- |
+| `hardware` | Inspect detected hardware and memory. |
+| `devices list` | List detected GPUs, their memory, and which ones Magnitude uses. |
+| `devices set <selection...>` | Use specific GPUs by their numbers from `devices list`, or `auto` to let Magnitude choose. |
+| `memory show` | Show RAM and VRAM limits alongside physical capacity. |
+| `memory set` | Cap or reserve RAM/VRAM (`--ram-max`, `--ram-reserve`, `--vram-max`, `--vram-reserve`) with a size like `44G` or `auto`. Add `--device` to target one GPU. |
+| `memory reset` | Return every RAM and VRAM limit to automatic. |
+| `models list` | List the models on this computer with their quant, size, speed, context, source and status, and assessment progress. `--all` adds models that can't run and hidden ones. |
+| `models recommend` | Show the models recommended for this computer, each at the quant chosen for it with its ladder of quants; a limit of 10 by default. |
+| `models search <query>` | Search Hugging Face, with each result's base model and how its recommended quant runs here. |
+| `models show <model>` | For a model ID, Hugging Face link or `owner/repo[:QUANT]`, show every quant with its size, speed, context and placement, and for the chosen quant where its bytes go and its speed at each context depth. |
+| `models pull <model>` | Download or update a model by ID, or add one from Hugging Face by link or `owner/repo[:QUANT]`. |
+| `models cancel <model-id>` | Cancel a download or model update. |
+| `models load <model-id>` | Load a downloaded model into memory. |
+| `models stop [model-id]` | Stop a model, or the active one, without deleting it. |
+| `models rm <model-id>` | Remove a model Magnitude downloaded; a model found in another app's folder is hidden instead. |
+| `models context <model-id> [context]` | Show the context sizes a model can serve on this computer, or set one: `auto` or a size such as `48k`. |
+| `models drafter <model-id> <drafter>` | Add, change or turn off the drafter of a model that isn't recommended: `auto`, `none`, or a drafter reference. |
+| `models hide <model-id>` / `models unhide <model-id>` | Hide a model found in another app's folder, or show it again; its files are untouched. |
+| `models folders list` | List where Magnitude looks for GGUF files. `add <path>` and `remove <path>` manage your folders; `enable` and `disable` turn an automatic location (`huggingface-cache`, `lm-studio`, `llama-cpp`, `ollama`) on or off. |
+| `models families` | List the model families Magnitude runs. |
+
+Prefix each command with `magnitude`. Use `--country US` with `models recommend` to recommend only models from developers in one country, and `--limit` to show fewer. `models search` takes `--limit` and `--more` for the next page. `models pull` takes `--drafter` to choose a drafter, `--context` to choose a context size, and `--force` to download a quant that needs more memory than this computer has. Every hardware, device, memory, and model command takes `--json` for machine-readable output.
+
+## Hugging Face
+
+| Command | Purpose |
+| --- | --- |
+| `magnitude hf login` | Sign in with a code you enter on any device, for gated models, private repositories and higher download limits. Works over SSH. |
+| `magnitude hf status` | Show which Hugging Face account Magnitude is signed in to. |
+| `magnitude hf logout` | Sign out and remove the saved sign-in. |
+
+## Connections
+
+| Command | Purpose |
+| --- | --- |
+| `magnitude connections list` | Inspect installed agents and connection state. |
+| `magnitude connections connect <harness>` | Configure an agent on this computer, for you. |
+| `magnitude connections sync [harness]` | Refresh one or all configured integrations. |
+| `magnitude connections remove <harness>` | Disconnect an agent. |
+
+`connections connect` accepts `--set-model <model-id>` to select a model and `--install-skill` to install or refresh its Magnitude skill. Connecting from the app's **Connections** always installs the skill.
+
+Harness IDs: `pi`, `opencode`, `hermes`, `openclaw`, `codex`, `claude-code`, `oh-my-pi`, and `cline`. See [Integrations](/integrations/overview) for agent-specific instructions.
+
+## Updates
+
+| Command | Purpose |
+| --- | --- |
+| `magnitude update` | Check for, download, and install the latest Magnitude release (stops inference and restarts Desktop if running). |
+| `magnitude update <version>` | Switch to and pin a specific version. |
+| `magnitude update check` | Check for a newer Magnitude release without installing. |
+| `magnitude update status` | Read update state without starting the app. |
+| `magnitude update download` | Download an available update without installing yet. |
+| `magnitude update discard` | Remove a retained update download. |
+| `magnitude update pin [version]` | Pin the current (or specified) version to pause automatic updates. |
+| `magnitude update unpin` | Unpin and resume normal channel updates. |
+
+These commands update Desktop and its CLI together, or the CLI-only install. Checking, downloading, inspecting, or discarding an update does not open Desktop.
+
+A CLI-only install updates itself while `magnitude serve` runs: it downloads updates, waits until no inference request is running, then installs and restarts in place. With `autoDownloadUpdates` set to `false`, run `magnitude update` to install one. Failed attempts require an explicit `magnitude update` retry. Desktop installation on Linux may require administrator authorization.
+
+## Shell completion
+
+| Command | Purpose |
+| --- | --- |
+| `magnitude completion <bash\|zsh\|fish\|powershell>` | Generate a shell completion script for bash, zsh, fish, or PowerShell. |
+
+## Help
+
+Use `--help` after any command to see its options. `magnitude --version` prints the installed CLI version. `magnitude docs` lists documentation bundled with the CLI, and `magnitude docs cli` prints its command guide.
+
+## Configuration
+
+Settings are stored in `~/.magnitude/config.json`. See [Configuration file](/reference/configuration-file).

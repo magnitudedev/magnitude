@@ -1,0 +1,28 @@
+[package]
+name = "seismic-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seismic-topology.workspace = true
+seismic-ir.workspace = true
+seismic-estimator.workspace = true
+seismic-lang.workspace = true
+seismic-native-target.workspace = true
+seismic-compiler.workspace = true
+seismic-memory.workspace = true
+tracing.workspace = true
+libloading = "0.8.9"
+sha2 = "=0.11.0"
+
+[dev-dependencies]
+# The recorded machines, whose kinds the backend's are held to.
+seismic-topology = { workspace = true, features = ["fixtures"] }
+
+[build-dependencies]
+# The formation build identity (`toolchain::FORMATION_BUILD`).
+magnitude-source-identity = { path = "../../../engine/source-identity" }
+
+[lints]
+workspace = true

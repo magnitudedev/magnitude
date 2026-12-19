@@ -1,0 +1,26 @@
+[package]
+name = "magnitude-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+magnitude-artifacts = { path = "../artifacts" }
+magnitude-generation = { path = "../generation" }
+magnitude-grammar = { path = "../grammar" }
+magnitude-templates = { path = "../templates" }
+seismic-threads.workspace = true
+getrandom.workspace = true
+jsonschema = { version = "=0.58.2", default-features = false }
+serde.workspace = true
+serde_json = "=1.0.151"
+sha2 = "=0.11.0"
+tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"] }
+
+[dev-dependencies]
+# Equality of header values, for the tests that compare them.
+magnitude-artifacts = { path = "../artifacts", features = ["equality"] }
+flate2.workspace = true
+
+[lints]
+workspace = true

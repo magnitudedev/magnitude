@@ -1,0 +1,14 @@
+[package]
+name = "seismic-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+seismic-cpu-tiers.workspace = true
+seismic-lang.workspace = true
+seismic-std.workspace = true
+sha2 = "=0.11.0"
+
+[lints]
+workspace = true

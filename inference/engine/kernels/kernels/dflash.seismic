@@ -1,0 +1,627 @@
+# Separate draft models (DFlash, DSpark). The draft's layers, its readout and
+# its selection reuse the decoder's attention, feed-forward, readout and
+# sampling entries; these entries own the only draft-specific equations.
+
+# One tap of the target residual stream: the residual rows entering a tapped
+# block (or leaving the last one), rounded to A, into the tap's column block
+# `index[0]` of the concatenated draft input rows `[M, T·D]`. The readout
+# fuses those rows with one projection (`project_rows`). The tap index is a
+# run input, so tapped blocks of one shape share their sealed graphs.
+fn tap_rows[M, D, T](residual: &tensor[M, D] f32, index: &tensor[1] i32,
+    taps: &mut tensor[M, T * D] A):
+    parallel for row in 0..M:
+        for column in 0..D:
+            taps[row, index[0] * D + column] = residual[row, column]
+
+# Metal, CUDA: four elements per thread on a (column, row) grid; no thread
+# divides and contiguous rows move in 4-element vectors.
+native tap_rows for metal from "metal/tap_rows.metal":
+    launch tap_rows:
+        threadgroups (ceil_div(D, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native tap_rows for cuda from "cuda/tap_rows.cu":
+    launch tap_rows:
+        threadgroups (ceil_div(D, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# Vulkan: four elements per thread on a (column, row) grid; the y grid is
+# capped at the 65535-group floor (Vulkan spec §5.3) and strides rows.
+native tap_rows for vulkan from "vulkan/tap_rows.comp":
+    launch tap_rows:
+        threadgroups (ceil_div(D, 1024), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# CPU: one work item per row.
+native tap_rows for cpu from "cpu/tap_rows.rs":
+    launch tap_rows:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+
+# The fused taps of the rows the readout publishes (`out_rows`), rounded to
+# A: a separate draft's conditioning features. The draft normalizes them
+# itself (its context projections read RMS(features) * fusion norm).
+fn feature_rows[M, O, D](fused: &tensor[M, D] f32, out_rows: &tensor[O] i32) -> tensor[O, D] A:
+    let mut features = tensor[O, D] A
+    parallel for row in 0..O:
+        parallel for column in 0..D:
+            features[row, column] = fused[out_rows[row], column]
+    return features
+
+# Metal, CUDA: four elements per thread on a (column, row) grid (see
+# `tap_rows`).
+native feature_rows for metal from "metal/feature_rows.metal":
+    launch feature_rows:
+        threadgroups (ceil_div(D, 1024), O, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native feature_rows for cuda from "cuda/feature_rows.cu":
+    launch feature_rows:
+        threadgroups (ceil_div(D, 1024), O, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# Vulkan: four elements per thread on a (column, row) grid; the y grid is
+# capped at the 65535-group floor (Vulkan spec §5.3) and strides rows.
+native feature_rows for vulkan from "vulkan/feature_rows.comp":
+    launch feature_rows:
+        threadgroups (ceil_div(D, 1024), min(O, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# CPU: one work item per output row.
+native feature_rows for cpu from "cpu/feature_rows.rs":
+    launch feature_rows:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+
+# Activation rows widened to F32: a prompt chunk's conditioning features,
+# read on the device by the drafter entry drafted behind the chunk (the host
+# path widens the same rounded rows).
+fn widen_rows[M, D](rows: &tensor[M, D] A) -> tensor[M, D] f32:
+    let mut widened = tensor[M, D] f32
+    parallel for row in 0..M:
+        parallel for column in 0..D:
+            widened[row, column] = f32(rows[row, column])
+    return widened
+
+# Metal, CUDA: four elements per thread on a (column, row) grid (see
+# `tap_rows`).
+native widen_rows for metal from "metal/widen_rows.metal":
+    launch widen_rows:
+        threadgroups (ceil_div(D, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native widen_rows for cuda from "cuda/widen_rows.cu":
+    launch widen_rows:
+        threadgroups (ceil_div(D, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# Vulkan: a grid-stride loop over every element; the x grid is capped at the
+# 65535-group floor (Vulkan spec §5.3).
+native widen_rows for vulkan from "vulkan/widen_rows.comp":
+    launch widen_rows:
+        threadgroups (min(ceil_div(M * D, 256), device.max_grid_x), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# CPU: one work item per row.
+native widen_rows for cpu from "cpu/widen_rows.rs":
+    launch widen_rows:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+
+# DSpark's confidence of one drafted slot per row:
+# sigmoid(weight · [features ; memory] + bias), where `features` is the
+# slot's output-normed row and `memory` the Markov embedding of the token the
+# slot conditions on. A row whose confidence is below `threshold` declines
+# its proposal: its selection status becomes 3 (its token stays, so a chained
+# step still embeds it; the host keeps proposals up to the first nonzero
+# status).
+fn draft_confidence[S, D, R](features: &tensor[S, D] A, memory: &tensor[S, R] A,
+    weight: &tensor[D + R] f32, bias: &tensor[1] f32, threshold: f32,
+    selection: &mut tensor[S, 2] i32):
+    parallel for row in 0..S:
+        let hidden = sum_any_order(f32(features[row]) * weight[0 : D])
+        let markov = sum_any_order(f32(memory[row]) * weight[D : D + R])
+        let score = hidden + markov + bias[0]
+        if 1.0 / (1.0 + exp(-score)) < threshold:
+            selection[row, 1] = 3
+
+# Metal, CUDA, Vulkan: one threadgroup of 256 threads per row reduces the
+# dot product.
+native draft_confidence for metal from "metal/draft_confidence.metal":
+    launch draft_confidence:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_confidence for cuda from "cuda/draft_confidence.cu":
+    launch draft_confidence:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_confidence for vulkan from "vulkan/draft_confidence.comp":
+    launch draft_confidence:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+# CPU: one work item per row.
+native draft_confidence for cpu from "cpu/draft_confidence.rs":
+    launch draft_confidence:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes ((D + R) * 4)
+
+
+# A drafter's confidence in each of its M selected proposals: the proposal's
+# probability under the softmax of its readout logits, row `rows[m]` of the
+# N projected rows, and 0 for a selection that failed (nonzero status).
+# Written in place, so a chained head's passes fill one step-major tensor as
+# their selections do.
+fn token_confidence[M, N, V](logits: &tensor[N, V] f32, rows: &tensor[M] i32,
+    selection: &tensor[M, 2] i32, confidence: &mut tensor[M] f32):
+    parallel for row in 0..M:
+        let line = rows[row]
+        let maximum = reduce(logits[line], 0, max)
+        let total = reduce(exp(logits[line] - maximum), 0, sum)
+        confidence[row] = 0.0
+        if selection[row, 1] == 0:
+            confidence[row] = exp(logits[line, selection[row, 0]] - maximum) / total
+
+# Every backend: two launches. The partition reduces each of 64 contiguous
+# vocabulary slices of a selection's row to its maximum and its sum of
+# exp(logit - maximum), so a draft's few selections still spread over the
+# device; the merge combines them (one warp/simdgroup per selection on Metal
+# and CUDA, one thread per selection on Vulkan and CPU).
+native token_confidence for metal from "metal/token_confidence.metal":
+    scratch partials bytes (M * 64 * 8)
+    launch token_confidence_partition:
+        threadgroups (64, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch token_confidence_merge:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+native token_confidence for cuda from "cuda/token_confidence.cu":
+    scratch partials bytes (M * 64 * 8)
+    launch token_confidence_partition:
+        threadgroups (64, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch token_confidence_merge:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+native token_confidence for vulkan from "vulkan/token_confidence.comp":
+    scratch partials bytes (M * 64 * 8)
+    launch token_confidence_partition:
+        threadgroups (64, M, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+    launch token_confidence_merge:
+        threadgroups (ceil_div(M, 32), 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+native token_confidence for cpu from "cpu/token_confidence.rs":
+    scratch partials bytes (M * 64 * 8)
+    launch token_confidence_partition:
+        threadgroups (64, M, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch token_confidence_merge:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+
+# DFlash2's grouped dynamic causal convolution over the rows of each draft
+# block (`block` rows; a row's block position is `row % block`). The hidden
+# width is G coefficient groups of C channels; a row's coefficient
+# projection is viewed [2, K, G]. Half 0 convolves a sublayer's normed input
+# rows:
+#   out[r, g·C + c] = sum over o < K, o <= r % block of
+#                     (base[0, o, g·C + c] + dynamic[r, 0, o, g]) · input[r − o, g·C + c]
+fn draft_convolve_input[M, G, C, K](input: &tensor[M, G * C] A,
+    dynamic: &tensor[M, 2, K, G] f32, base: &tensor[2, K, G * C] f32,
+    block: u32) -> tensor[M, G * C] Y:
+    # The input rows are dense activations: staging them in A states that domain.
+    let mut rows = tensor[M, G * C] A
+    parallel for row in 0..M:
+        rows[row] = input[row]
+    let mut result = tensor[M, G * C] Y
+    parallel for row in 0..M:
+        parallel for group in 0..G:
+            for lane in 0..C:
+                let column = group * C + lane
+                let position = row % block
+                let mut sum = f32(0.0)
+                for offset in 0..K:
+                    if offset <= position and offset <= row:
+                        let coefficient = base[0, offset, column] + dynamic[row, 0, offset, group]
+                        sum = fma(coefficient, f32(rows[row - offset, column]), sum)
+                result[row, column] = sum
+    return result
+
+# Half 1 convolves the sublayer's F32 output rows with the same rows'
+# second-half coefficients and adds the residual:
+#   out[r, g·C + c] = residual[r, g·C + c] + sum over o < K, o <= r % block of
+#                     (base[1, o, g·C + c] + dynamic[r, 1, o, g]) · output[r − o, g·C + c]
+fn draft_convolve_residual[M, G, C, K](residual: &tensor[M, G * C] f32,
+    output: &tensor[M, G * C] f32, dynamic: &tensor[M, 2, K, G] f32,
+    base: &tensor[2, K, G * C] f32, block: u32) -> tensor[M, G * C] f32:
+    let mut result = tensor[M, G * C] f32
+    parallel for row in 0..M:
+        parallel for group in 0..G:
+            for lane in 0..C:
+                let column = group * C + lane
+                let position = row % block
+                let mut sum = f32(0.0)
+                for offset in 0..K:
+                    if offset <= position and offset <= row:
+                        let coefficient = base[1, offset, column] + dynamic[row, 1, offset, group]
+                        sum = fma(coefficient, output[row - offset, column], sum)
+                result[row, column] = residual[row, column] + sum
+    return result
+
+# Half 1 residual convolution fused with the next sublayer's RMSNorm:
+# computes `next = residual + convolve(output)` in F32 and publishes both
+# `next` and `A(rms(next) * norm)` in one pass without reloading `next`.
+fn draft_convolve_residual_norm[M, G, C, K](residual: &tensor[M, G * C] f32,
+    output: &tensor[M, G * C] f32, dynamic: &tensor[M, 2, K, G] f32,
+    base: &tensor[2, K, G * C] f32, norm: &tensor[G * C] NW,
+    block: u32, epsilon: f32) -> (tensor[M, G * C] f32, tensor[M, G * C] A):
+    let mut next = tensor[M, G * C] f32
+    let mut normed = tensor[M, G * C] A
+    parallel for row in 0..M:
+        let position = row % block
+        let mut squares = f32(0.0)
+        for group in 0..G:
+            for lane in 0..C:
+                let column = group * C + lane
+                let mut sum = f32(0.0)
+                for offset in 0..K:
+                    if offset <= position and offset <= row:
+                        let coefficient = base[1, offset, column] + dynamic[row, 1, offset, group]
+                        sum = fma(coefficient, output[row - offset, column], sum)
+                let v = residual[row, column] + sum
+                next[row, column] = v
+                squares = fma(v, v, squares)
+        let scale = rsqrt(squares / f32(G * C) + epsilon)
+        for column in 0..G * C:
+            normed[row, column] = (next[row, column] * scale) * f32(norm[column])
+    return next, normed
+
+# A draft feed-forward's gated product silu(gate) · up of its projected rows,
+# rounded once to A.
+fn draft_gated_rows[M, F](gate: &tensor[M, F] A, up: &tensor[M, F] A) -> tensor[M, F] A:
+    let mut result = tensor[M, F] A
+    parallel for row in 0..M:
+        parallel for column in 0..F:
+            let a = f32(gate[row, column])
+            result[row, column] = a / (1.0 + exp(-a)) * f32(up[row, column])
+    return result
+
+# DFlash2's candidates: each row's K highest logits in descending order (a tie
+# keeps the lower token first), as (token, 0) rows `[M · K, 2]` an embedding
+# gather reads directly, and their logits.
+fn draft_top_k[M, V, K](logits: &tensor[M, V] f32, candidates: &mut tensor[M * K, 2] i32,
+    unary: &mut tensor[M, K] f32):
+    for row in 0..M:
+        let mut remaining = tensor[V] f32
+        for token in 0..V:
+            remaining[token] = logits[row, token]
+        for rank in 0..K:
+            let best = reduce(remaining, 0, max)
+            let mut chosen = i32(0)
+            let mut found = i32(0)
+            for token in 0..V:
+                if found == 0 and remaining[token] == best:
+                    chosen = i32(token)
+                    found = 1
+            candidates[row * K + rank, 0] = chosen
+            candidates[row * K + rank, 1] = 0
+            unary[row, rank] = best
+            remaining[chosen] = -inf
+
+# One ordered step of DFlash2's candidate path over S rows: each row selects
+# the candidate k maximizing
+#   unary[s, k] + sum_r predecessor[s, r] · hidden[s, r] · successor[s·K + k, r]
+# (the first on ties), where `predecessor` embeds the token the row follows
+# and `hidden` is the row's selector projection. The selection (token, 0)
+# becomes the next step's predecessor.
+fn draft_path_step[S, K, R](candidates: &tensor[S * K, 2] i32, unary: &tensor[S, K] f32,
+    hidden: &tensor[S, R] A, predecessor: &tensor[S, R] A, successor: &tensor[S * K, R] A,
+    selection: &mut tensor[S, 2] i32):
+    parallel for row in 0..S:
+        let mut best = -inf
+        let mut chosen = candidates[row * K, 0]
+        for candidate in 0..K:
+            let mut score = f32(0.0)
+            for rank in 0..R:
+                let joint = f32(predecessor[row, rank]) * f32(hidden[row, rank])
+                score = fma(joint, f32(successor[row * K + candidate, rank]), score)
+            score = score + unary[row, candidate]
+            if score > best:
+                best = score
+                chosen = candidates[row * K + candidate, 0]
+        selection[row, 0] = chosen
+        selection[row, 1] = 0
+
+# DFlash2's full ordered candidate chain over P steps and S slots: for each
+# slot s and step p in 0..P, gathers the predecessor code of `prev` (the slot's
+# anchor at step 0, then its step p - 1 selection) from `table` (rounded to A,
+# or zeros when `prev < 0`), forms `joint[r] = predecessor[r] · hidden[row, r]`
+# at `row = p · S + s`, and selects the first candidate k maximizing
+#   unary[row, k] + sum_r joint[r] · successor[row · K + k, r].
+# Writes `(chosen, 0)` to `selection[row]` and feeds `chosen` into step p + 1,
+# or `(0, 2)` (`Selected::NonFinite`) with `prev = -1` when the selected token
+# is out of vocabulary (such as a sentinel from all-NaN logits).
+fn draft_select_chain[P, S, K, R, V](table: &tensor[V, R] EW, anchors: &tensor[S, 2] i32,
+    candidates: &tensor[P * S * K, 2] i32, unary: &tensor[P * S, K] f32,
+    hidden: &tensor[P * S, R] A, successor: &tensor[P * S * K, R] A,
+    selection: &mut tensor[P * S, 2] i32):
+    for slot in 0..S:
+        let mut prev = anchors[slot, 0]
+        for step in 0..P:
+            let row = step * S + slot
+            let mut pred = tensor[R] A
+            if prev >= 0 and prev < i32(V):
+                for rank in 0..R:
+                    pred[rank] = f32(table[prev, rank])
+            else:
+                for rank in 0..R:
+                    pred[rank] = 0.0
+            let mut best = -inf
+            let mut chosen = candidates[row * K, 0]
+            for candidate in 0..K:
+                let mut score = f32(0.0)
+                for rank in 0..R:
+                    let joint = f32(pred[rank]) * f32(hidden[row, rank])
+                    score = fma(joint, f32(successor[row * K + candidate, rank]), score)
+                score = score + unary[row, candidate]
+                if score > best:
+                    best = score
+                    chosen = candidates[row * K + candidate, 0]
+            if chosen >= 0 and chosen < i32(V):
+                selection[row, 0] = chosen
+                selection[row, 1] = 0
+                prev = chosen
+            else:
+                selection[row, 0] = 0
+                selection[row, 1] = 2
+                prev = -1
+
+# Metal, CUDA: 4 columns per thread on a (column, row) grid (CUDA caps y at
+# 65535 and strides rows). Vulkan: a grid-stride loop over every element, the
+# x grid capped at the 65535-group floor. CPU: one work item per row.
+native draft_convolve_input for metal from "metal/draft_convolve_input.metal":
+    launch draft_convolve_input:
+        threadgroups (ceil_div(G * C, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_input for cuda from "cuda/draft_convolve_input.cu":
+    launch draft_convolve_input:
+        threadgroups (ceil_div(G * C, 1024), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_input for vulkan from "vulkan/draft_convolve_input.comp":
+    launch draft_convolve_input:
+        threadgroups (min(ceil_div(M * G * C, 256), device.max_grid_x), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_input for cpu from "cpu/draft_convolve_input.rs":
+    launch draft_convolve_input:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (G * C * 8)
+
+native draft_convolve_residual for metal from "metal/draft_convolve_residual.metal":
+    launch draft_convolve_residual:
+        threadgroups (ceil_div(G * C, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_residual for cuda from "cuda/draft_convolve_residual.cu":
+    launch draft_convolve_residual:
+        threadgroups (ceil_div(G * C, 1024), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_residual for vulkan from "vulkan/draft_convolve_residual.comp":
+    launch draft_convolve_residual:
+        threadgroups (min(ceil_div(M * G * C, 256), device.max_grid_x), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_residual for cpu from "cpu/draft_convolve_residual.rs":
+    launch draft_convolve_residual:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+native draft_convolve_residual_norm for metal from "metal/draft_convolve_residual_norm.metal":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_residual_norm for cuda from "cuda/draft_convolve_residual_norm.cu":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_convolve_residual_norm for vulkan from "vulkan/draft_convolve_residual_norm.comp":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native draft_convolve_residual_norm for cpu from "cpu/draft_convolve_residual_norm.rs":
+    launch draft_convolve_residual_norm:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (G * C * 12)
+
+native draft_gated_rows for metal from "metal/draft_gated_rows.metal":
+    launch draft_gated_rows:
+        threadgroups (ceil_div(F, 1024), M, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_gated_rows for cuda from "cuda/draft_gated_rows.cu":
+    launch draft_gated_rows:
+        threadgroups (ceil_div(F, 1024), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_gated_rows for vulkan from "vulkan/draft_gated_rows.comp":
+    launch draft_gated_rows:
+        threadgroups (min(ceil_div(M * F, 256), device.max_grid_x), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_gated_rows for cpu from "cpu/draft_gated_rows.rs":
+    launch draft_gated_rows:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (F * 8)
+
+# Large Metal and CUDA vocabularies select K per partition, then merge that exact
+# candidate union. Small rows use one workgroup without scratch or a merge.
+# Vulkan uses one workgroup per row; CPU uses one work item per row.
+native draft_top_k for metal from "metal/draft_top_k.metal":
+    scratch partial_tokens bytes (M * ceil_div(V, 4096) * K * 4) when V > 8192
+    scratch partial_values bytes (M * ceil_div(V, 4096) * K * 4) when V > 8192
+    launch draft_top_k when V <= 8192:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch draft_top_k_parts when V > 8192:
+        threadgroups (M, ceil_div(V, 4096), 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch draft_top_k_merge when V > 8192:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_top_k for cuda from "cuda/draft_top_k.cu":
+    scratch partial_tokens bytes (M * ceil_div(V, 4096) * K * 4) when V > 8192
+    scratch partial_values bytes (M * ceil_div(V, 4096) * K * 4) when V > 8192
+    launch draft_top_k when V <= 8192:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch draft_top_k_parts when V > 8192:
+        threadgroups (M, ceil_div(V, 4096), 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch draft_top_k_merge when V > 8192:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native draft_top_k for vulkan from "vulkan/draft_top_k.comp":
+    launch draft_top_k:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native draft_top_k for cpu from "cpu/draft_top_k.rs":
+    launch draft_top_k:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+# Metal, CUDA, Vulkan: one threadgroup of 256 threads per row reduces each
+# candidate's rank-R score. Metal and CUDA cache `predecessor * hidden` once
+# per row in dynamic shared memory (up to 4096 floats, streaming above that)
+# and evaluate candidates one warp/simdgroup each. CPU: one work item per row.
+native draft_path_step for metal from "metal/draft_path_step.metal":
+    launch draft_path_step:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (max(1, min(R, 4096)) * 4)
+
+native draft_path_step for cuda from "cuda/draft_path_step.cu":
+    launch draft_path_step:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (max(1, min(R, 4096)) * 4)
+
+native draft_path_step for vulkan from "vulkan/draft_path_step.comp":
+    launch draft_path_step:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128)
+
+native draft_path_step for cpu from "cpu/draft_path_step.rs":
+    launch draft_path_step:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (R * 12)
+
+# Metal, CUDA, Vulkan: one threadgroup of 256 threads per slot loops over all
+# P steps, gathering the predecessor row directly from `table` into shared
+# `joint[r] = A(table[prev, r]) * hidden[row, r]` and reducing candidates with
+# warp/simdgroup reductions. CPU: one work item per slot.
+native draft_select_chain for metal from "metal/draft_select_chain.metal":
+    static (R)
+    where R <= 4096
+    launch draft_select_chain:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (max(1, R) * 4)
+
+native draft_select_chain for cuda from "cuda/draft_select_chain.cu":
+    static (R)
+    where R <= 4096
+    launch draft_select_chain:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (max(1, R) * 4)
+
+native draft_select_chain for vulkan from "vulkan/draft_select_chain.comp":
+    static (R)
+    where form(EW, DECODED) == 1 and R <= 4096
+    launch draft_select_chain:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes (128 + max(1, R) * 4)
+
+native draft_select_chain for cpu from "cpu/draft_select_chain.rs":
+    launch draft_select_chain:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (R * 12)
+
+
+# One recurrent gate step of Inkling 2 DSpark's `MarkovHead::RnnHidden`:
+# combines the four pre-projected `[S, 3 * R]` gate contributions
+# (`base_frnn`, `base_x`, `he_h`, `he_e`), updates the F32 recurrent state
+# `h_next = sigmoid(g0) * h_prev + (1 - sigmoid(g0)) * tanh(g1)`, and
+# publishes `(h_next, A(h_next), A(tanh(g2)))` using the stable identity
+# `tanh(x) = 2 / (1 + exp(-2x)) - 1`, so the entire multi-step Markov chain
+# stays device-resident inside one sealed graph.
+fn rnn_markov_gate[S, R](h_prev: &tensor[S, R] f32,
+    base_frnn: &tensor[S, 3 * R] f32, base_x: &tensor[S, 3 * R] f32,
+    he_h: &tensor[S, 3 * R] f32, he_e: &tensor[S, 3 * R] f32)
+    -> (tensor[S, R] f32, tensor[S, R] A, tensor[S, R] A):
+    let mut h_next = tensor[S, R] f32
+    let mut h_next_a = tensor[S, R] A
+    let mut latent = tensor[S, R] A
+    parallel for s in 0..S:
+        parallel for r in 0..R:
+            let g0 = base_frnn[s, r] + base_x[s, r] + he_h[s, r] + he_e[s, r]
+            let g1 = base_frnn[s, R + r] + base_x[s, R + r] + he_h[s, R + r] + he_e[s, R + r]
+            let g2 = base_frnn[s, 2 * R + r] + base_x[s, 2 * R + r] + he_h[s, 2 * R + r] + he_e[s, 2 * R + r]
+            let gate = 1.0 / (1.0 + exp(-g0))
+            let cand = 2.0 / (1.0 + exp(-2.0 * g1)) - 1.0
+            let next = gate * h_prev[s, r] + (1.0 - gate) * cand
+            h_next[s, r] = next
+            h_next_a[s, r] = next
+            latent[s, r] = 2.0 / (1.0 + exp(-2.0 * g2)) - 1.0
+    return h_next, h_next_a, latent
+
+native rnn_markov_gate for metal from "metal/rnn_markov_gate.metal":
+    launch rnn_markov_gate:
+        threadgroups (ceil_div(S * R, 256), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native rnn_markov_gate for cuda from "cuda/rnn_markov_gate.cu":
+    launch rnn_markov_gate:
+        threadgroups (ceil_div(S * R, 256), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native rnn_markov_gate for vulkan from "vulkan/rnn_markov_gate.comp":
+    launch rnn_markov_gate:
+        threadgroups (ceil_div(R, 256), min(S, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native rnn_markov_gate for cpu from "cpu/rnn_markov_gate.rs":
+    launch rnn_markov_gate:
+        threadgroups (S, 1, 1)
+        threads_per_threadgroup (1, 1, 1)

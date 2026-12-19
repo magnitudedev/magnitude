@@ -1,0 +1,18 @@
+[package]
+name = "magnitude-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+magnitude-family-contracts = { path = "../families/contracts" }
+# The KV codecs' geometry, which the kernels define (`constants`).
+magnitude-kernels = { path = "../kernels" }
+seismic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+seismic = { workspace = true, features = ["fixtures"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,120 @@
+// Expert streaming's decode general selection (`routed_select_streamed`) on the
+// `dense` projection operator, single over `router`, followed by selection and
+// resolve.
+#define KERNEL_A SEISMIC_ELEMENT_A
+#define KERNEL_W0 SEISMIC_ROUTER
+#include "lib/core/activation.glsl"
+#include "lib/projection/projection.glsl"
+#include "lib/routed/streamed.glsl"
+#define SELECT_E uint(SEISMIC_DIM_E)
+#include "lib/routed/selection.glsl"
+
+#define SELECT_NORM ELEMENT_OF(SEISMIC_NORM)
+#define SELECT_ROUTER_NORM ELEMENT_OF(SEISMIC_ROUTER_NORM)
+
+#define SELECT_H uint(SEISMIC_DIM_H)
+
+projection_prologue projected_input(uint g) {
+    return projection_ordered_rms(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL),
+        SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_ROUTER_NORM),
+        SEISMIC_ROUTER_NORM_STRIDE_0, SELECT_ROUTER_NORM, element_word_f32(SEISMIC_PARAM_EPSILON), SELECT_H, 0ul);
+}
+
+projection_prologue select_norm_input() {
+    return projection_ordered_rms(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL),
+        SEISMIC_RESIDUAL_STRIDE_0, SEISMIC_RESIDUAL_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_NORM),
+        SEISMIC_NORM_STRIDE_0, SELECT_NORM, element_word_f32(SEISMIC_PARAM_EPSILON), SELECT_H, 0ul);
+}
+
+projection_prologue projected_rows(uint g) { return projected_input(g); }
+
+projection_weights projected_weight(uint g) {
+    return projection_weights(SEISMIC_PTR(SEISMIC_BUFFER_ROUTER), PACKETS_W0_ROWS, SELECT_H, 0ul, 1ul, 0u);
+}
+
+projection_epilogue projected_output(uint g) {
+    return projection_store(out_over_scratch(ELEMENT_F32, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS)),
+        SEISMIC_DIM_E, 1ul, 0ul);
+}
+
+vec4 select_load_norm4(const int kind, uint64_t base, uint col) {
+    if (kind == ELEMENT_F32)
+        return element_vec4_at(base + uint64_t(col) * 4ul);
+    const uvec2 w = element_uvec2_at(base + uint64_t(col) * 2ul);
+    return vec4(element_unpack2(kind, w.x), element_unpack2(kind, w.y));
+}
+
+bool select_norm4_aligned(const int kind, uint64_t base) {
+    return kind == ELEMENT_F32 ? (base & 15ul) == 0ul : (base & 7ul) == 0ul;
+}
+
+void select_publish_decode_rows() {
+    const projection_prologue norm_in = select_norm_input();
+    const uint m = uint(SEISMIC_DIM_M);
+    const uint h = SELECT_H;
+    const uint h4 = h & ~3u;
+    const bool vec_fast = norm_in.x1 == 1ul
+        && ((norm_in.x0 & 3ul) == 0ul || m == 1u)
+        && stored_aligned16(norm_in.x)
+        && norm_in.norm_stride == 1ul
+        && select_norm4_aligned(norm_in.norm_kind, norm_in.norm)
+        && SEISMIC_RESULT_0_STRIDE_1 == 1ul;
+    if (vec_fast) {
+        const uint vecs = h >> 2u;
+        for (uint idx = SEISMIC_THREAD; idx < m * vecs; idx += PROJECTION_THREADS) {
+            const uint r = m == 1u ? 0u : (idx / vecs);
+            const uint c = (m == 1u ? idx : (idx - r * vecs)) << 2u;
+            const vec4 x = stored_vec4_at(norm_in.x, uint64_t(r) * norm_in.x0 + uint64_t(c));
+            const vec4 nw = select_load_norm4(norm_in.norm_kind, norm_in.norm, c);
+            const vec4 y = (x * seismic_shared_f32[r]) * nw;
+            const uint64_t dst = uint64_t(r) * SEISMIC_RESULT_0_STRIDE_0 + uint64_t(c);
+            out_put2(SEISMIC_RESULT_0_OUT, dst, y.x, y.y);
+            out_put2(SEISMIC_RESULT_0_OUT, dst + 2ul, y.z, y.w);
+        }
+        const uint tail = h - h4;
+        if (tail != 0u) {
+            for (uint idx = SEISMIC_THREAD; idx < m * tail; idx += PROJECTION_THREADS) {
+                const uint r = m == 1u ? 0u : (idx / tail);
+                const uint c = h4 + (m == 1u ? idx : (idx - r * tail));
+                out_put(SEISMIC_RESULT_0_OUT,
+                    uint64_t(r) * SEISMIC_RESULT_0_STRIDE_0 + uint64_t(c),
+                    projection_ordered_at(norm_in, r, c, seismic_shared_f32[r]));
+            }
+        }
+    } else {
+        for (uint idx = SEISMIC_THREAD; idx < m * h; idx += PROJECTION_THREADS) {
+            const uint r = m == 1u ? 0u : (idx / h);
+            const uint c = m == 1u ? idx : (idx - r * h);
+            out_put(SEISMIC_RESULT_0_OUT,
+                uint64_t(r) * SEISMIC_RESULT_0_STRIDE_0 + uint64_t(c) * SEISMIC_RESULT_0_STRIDE_1,
+                projection_ordered_at(norm_in, r, c, seismic_shared_f32[r]));
+        }
+    }
+}
+
+#define PROJECTION_SINGLE
+#define PROJECTION_M uint(SEISMIC_DIM_M)
+#define PROJECTION_N SELECT_E
+#define PROJECTION_K SELECT_H
+#define PROJECTION_NORM PROJECTION_NORM_SHARED
+#define PROJECTION_ORDERED_FIRST_TILE() select_publish_decode_rows();
+#include "lib/projection/ordered.glsl"
+
+void routed_select_streamed_ordered_gemv() { projection_single_ordered_gemv(); }
+
+void routed_select_finish(const bool whole) {
+    routed_open_keys();
+    // Rounds of SEISMIC_SUBGROUPS rows, steered while a logical subgroup holds
+    // a row: a logical subgroup past the rows on a 64-lane hardware subgroup
+    // ranks the last row again and stores nothing.
+    bool live;
+    for (uint64_t base = 0ul; seismic_steer(live, base + uint64_t(SEISMIC_SUBGROUP) < SEISMIC_DIM_M);
+         base += SEISMIC_SUBGROUPS) {
+        const uint64_t placed = base + uint64_t(SEISMIC_SUBGROUP);
+        select_select_row(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS), live ? placed : SEISMIC_DIM_M - 1ul, live);
+    }
+    routed_resolve(whole, out_stored(SEISMIC_OUT_WEIGHTS, 0ul), SEISMIC_WEIGHTS_STRIDE_0, SEISMIC_WEIGHTS_STRIDE_1);
+}
+
+void routed_select_streamed_select() { routed_select_finish(false); }
+void routed_select_whole_select() { routed_select_finish(true); }

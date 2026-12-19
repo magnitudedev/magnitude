@@ -1,0 +1,16 @@
+{
+  "name": "@magnitudedev/ripgrep",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "scripts": {
+    "prepare": "bun run src/prepare.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.14"
+  }
+}

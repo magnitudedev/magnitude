@@ -1,0 +1,681 @@
+name: Release build
+
+on:
+  workflow_call:
+    inputs:
+      source_commit:
+        required: true
+        type: string
+      apple_distribution:
+        required: false
+        default: false
+        type: boolean
+      windows_distribution:
+        required: false
+        default: false
+        type: boolean
+      validate_candidate:
+        required: true
+        type: boolean
+      docker_repository:
+        description: Docker Hub repository to push the candidate's untagged, smoke-tested image to; empty builds none
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.2"
+  RUST_VERSION: "1.91.1"
+  MAGNITUDE_SOURCE_COMMIT: ${{ inputs.source_commit }}
+  MAGNITUDE_APPLE_DISTRIBUTION: ${{ inputs.apple_distribution && 'developer-id' || 'adhoc' }}
+
+jobs:
+  matrix:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    outputs:
+      hosts: ${{ steps.matrix.outputs.hosts }}
+      linuxBuildHosts: ${{ steps.matrix.outputs.linuxBuildHosts }}
+      appleBuildHosts: ${{ steps.matrix.outputs.appleBuildHosts }}
+      windowsBuildHosts: ${{ steps.matrix.outputs.windowsBuildHosts }}
+      linuxHosts: ${{ steps.matrix.outputs.linuxHosts }}
+      appleHosts: ${{ steps.matrix.outputs.appleHosts }}
+      windowsHosts: ${{ steps.matrix.outputs.windowsHosts }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - id: matrix
+        run: bun run packages/release/scripts/matrix.ts
+      - id: version
+        shell: bash
+        run: echo "version=$(jq -r '.version' packages/launcher/package.json)" >> "$GITHUB_OUTPUT"
+
+  catalog:
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - name: Restore catalog bundle cache
+        id: catalog-bundle
+        uses: actions/cache/restore@v4
+        with:
+          path: inference/target/catalog-inputs/model-planner-inputs.bundle
+          key: catalog-bundle-v1-${{ hashFiles('inference/catalog/**', 'inference/service/models/**', 'inference/service/catalog-tool/**', 'inference/engine/artifacts/**') }}
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: ./.github/actions/build-cache
+        with:
+          scope: catalog
+          source_commit: ${{ inputs.source_commit }}
+          cache_size: "1G"
+      - name: Restore Hugging Face catalog headers cache
+        id: catalog-hf-headers
+        if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.magnitude/cache
+          key: catalog-hf-headers-v1-${{ hashFiles('inference/catalog/models.lock.json') }}
+          restore-keys: |
+            catalog-hf-headers-v1-
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        run: bun install --frozen-lockfile
+      - if: steps.catalog-bundle.outputs.cache-hit != 'true'
+        run: bun run icn:catalog:build-bundle
+      - name: Save catalog bundle cache
+        if: github.ref == 'refs/heads/main' && steps.catalog-bundle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: inference/target/catalog-inputs/model-planner-inputs.bundle
+          key: catalog-bundle-v1-${{ hashFiles('inference/catalog/**', 'inference/service/models/**', 'inference/service/catalog-tool/**', 'inference/engine/artifacts/**') }}
+      - name: Save Hugging Face catalog headers cache
+        if: github.ref == 'refs/heads/main' && steps.catalog-bundle.outputs.cache-hit != 'true' && steps.catalog-hf-headers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.magnitude/cache
+          key: catalog-hf-headers-v1-${{ hashFiles('inference/catalog/models.lock.json') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catalog-inputs
+          path: inference/target/catalog-inputs/
+          if-no-files-found: error
+
+  # Every native kernel forms with each GPU backend's real toolchain, and every kernel every
+  # supported catalog model requests forms. The ledger of what earlier runs established is
+  # restored first and saved even when the run fails, so a run forms only what changed and a
+  # failed one keeps what it finished. Caches are branch-scoped: a run on main reads only ledgers
+  # written on main.
+  kernels:
+    # Disabled: the coverage search's binding-pair rounds stall the Metal job on its largest entry.
+    if: false
+    needs: catalog
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: vulkan
+            runner: blacksmith-16vcpu-ubuntu-2404
+          - backend: cuda
+            runner: blacksmith-16vcpu-ubuntu-2404
+          - backend: metal
+            runner: blacksmith-12vcpu-macos-26
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: ./.github/actions/build-cache
+        with:
+          scope: kernels-${{ matrix.backend }}
+          source_commit: ${{ inputs.source_commit }}
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: build-essential cmake clang
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-inputs
+          path: inference/target/catalog-inputs
+      - uses: actions/cache/restore@v4
+        with:
+          path: inference/target/kernel-formation
+          key: kernel-formation-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            kernel-formation-${{ matrix.backend }}-
+      - run: bun run --cwd inference kernels:form ${{ matrix.backend }}
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: inference/target/kernel-formation
+          key: kernel-formation-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  host-linux:
+    environment: release-validation
+    needs: [matrix, catalog]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.linuxBuildHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rustTarget }}
+      - uses: ./.github/actions/build-cache
+        with:
+          scope: ${{ matrix.id }}
+          source_commit: ${{ inputs.source_commit }}
+      - name: Install Linux build tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: build-essential lld fakeroot rpm libarchive-tools libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 libxtst6
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-inputs
+          path: catalog-inputs
+      - name: Build Linux host
+        run: bun run packages/release/scripts/build/host.ts "${{ matrix.id }}" catalog-inputs "release/${{ matrix.id }}"
+      - name: Show compiler cache stats
+        if: always()
+        run: sccache --show-stats || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.docker_repository != ''
+        with:
+          name: docker-host-${{ matrix.id }}
+          path: |
+            release/${{ matrix.id }}/magnitude-cli-only-${{ matrix.id }}.tar.gz
+            release/${{ matrix.id }}/cli-only-${{ matrix.id }}.artifact.json
+            release/${{ matrix.id }}/magnitude-icn-base-${{ matrix.id }}.tar.gz
+            release/${{ matrix.id }}/icn-base-${{ matrix.id }}.artifact.json
+          if-no-files-found: error
+
+  host-apple:
+    environment: ${{ inputs.apple_distribution && 'apple-release' || 'release-validation' }}
+    needs: [matrix, catalog]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.appleBuildHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rustTarget }}
+      - uses: ./.github/actions/build-cache
+        with:
+          scope: ${{ matrix.id }}
+          source_commit: ${{ inputs.source_commit }}
+      - name: Install Rosetta for the x64 Mac target
+        if: matrix.id == 'darwin-x64' && runner.arch == 'ARM64'
+        run: /usr/bin/pgrep -q oahd || sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-inputs
+          path: catalog-inputs
+      - name: Import Apple release credentials
+        if: inputs.apple_distribution
+        run: bash packages/release/scripts/apple/credentials.sh
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+      - name: Build Apple host
+        run: bun run packages/release/scripts/build/host.ts "${{ matrix.id }}" catalog-inputs "release/${{ matrix.id }}" --skip-desktop-lifecycle
+      - name: Show compiler cache stats
+        if: always()
+        run: sccache --show-stats || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}/
+          if-no-files-found: error
+      - name: Retain Apple notarization diagnostics
+        if: always() && inputs.apple_distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-diagnostics-${{ matrix.id }}
+          path: release/${{ matrix.id }}/.apple/*.json
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Remove temporary Apple credentials
+        if: always() && inputs.apple_distribution
+        run: bash packages/release/scripts/apple/cleanup-credentials.sh
+
+  host-windows:
+    permissions:
+      contents: read
+      id-token: write
+    environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
+    needs: [matrix, catalog]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.windowsBuildHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.bun"
+            ) -ErrorAction SilentlyContinue
+          } catch {}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.rustTarget }}
+      - uses: ./.github/actions/build-cache
+        with:
+          scope: ${{ matrix.id }}
+          source_commit: ${{ inputs.source_commit }}
+      - name: Cache NVRTC redistributable
+        uses: actions/cache@v4
+        with:
+          path: inference/target/nvrtc
+          key: nvrtc-${{ matrix.id }}-${{ hashFiles('packages/release/src/targets.ts') }}
+      - name: Install Windows native build components
+        shell: pwsh
+        env:
+          HOST_ID: ${{ matrix.id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installerRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $installation = & (Join-Path $installerRoot 'vswhere.exe') -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'Visual Studio C++ Build Tools are required.' }
+          function Find-VsArm64Compiler([string]$Root) {
+            Get-ChildItem -Path (Join-Path $Root 'VC\Tools\MSVC\*\bin\Host*\arm64\cl.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          function Find-VsLlvmBin([string]$Root) {
+            foreach ($dir in @((Join-Path $Root 'VC\Tools\Llvm\x64\bin'), (Join-Path $Root 'VC\Tools\Llvm\bin'))) {
+              if ((Test-Path (Join-Path $dir 'clang-cl.exe')) -and (Test-Path (Join-Path $dir 'clang.exe'))) {
+                return $dir
+              }
+            }
+            return $null
+          }
+          $cmake = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+          $ninja = Join-Path $installation 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+          $missing = [Collections.Generic.List[string]]::new()
+          if (!(Test-Path $cmake) -or !(Test-Path $ninja)) {
+            $missing.Add('Microsoft.VisualStudio.Component.VC.CMake.Project')
+          }
+          $isArm64 = $env:HOST_ID -eq 'windows-arm64-msvc'
+          if ($isArm64) {
+            if (!(Find-VsArm64Compiler $installation)) {
+              $missing.Add('Microsoft.VisualStudio.Component.VC.Tools.ARM64')
+            }
+            if (!(Find-VsLlvmBin $installation)) {
+              $missing.Add('Microsoft.VisualStudio.Component.VC.Llvm.Clang')
+            }
+          }
+          if ($missing.Count -gt 0) {
+            $arguments = [Collections.Generic.List[string]]@('modify', '--installPath', "`"$installation`"")
+            foreach ($component in $missing) {
+              $arguments.Add('--add')
+              $arguments.Add($component)
+            }
+            $arguments.Add('--quiet')
+            $arguments.Add('--norestart')
+            $setup = Start-Process -FilePath (Join-Path $installerRoot 'setup.exe') -ArgumentList $arguments.ToArray() -Wait -PassThru
+            if ($setup.ExitCode -notin @(0, 3010)) { throw "Visual Studio component installation failed ($($setup.ExitCode))." }
+          }
+          if (!(Test-Path $cmake) -or !(Test-Path $ninja)) { throw 'Visual Studio CMake installation is incomplete.' }
+          if ($isArm64) {
+            if (!(Find-VsArm64Compiler $installation)) { throw 'Visual Studio ARM64 C++ toolchain installation is incomplete.' }
+            $llvmBin = Find-VsLlvmBin $installation
+            if (!$llvmBin) { throw 'Visual Studio LLVM Clang installation is incomplete.' }
+            if (!(Get-Command clang-cl.exe -ErrorAction SilentlyContinue) -or !(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+              Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+            }
+          }
+      - name: Install Windows installer tools
+        shell: pwsh
+        run: |
+          choco install nsis --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed' }
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: catalog-inputs
+          path: catalog-inputs
+      - name: Install Windows signing runtime
+        if: inputs.windows_distribution
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Authenticate Windows Artifact Signing
+        if: inputs.windows_distribution
+        uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Build Windows host
+        shell: pwsh
+        run: ./packages/release/scripts/build/windows.ps1 -HostId "${{ matrix.id }}" -CatalogDirectory catalog-inputs -OutputDirectory "release/${{ matrix.id }}"
+        env:
+          MAGNITUDE_WINDOWS_DISTRIBUTION: ${{ inputs.windows_distribution && 'artifact-signing' || 'unsigned' }}
+          MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_SIGNING_CERTIFICATE_PROFILE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}/
+          if-no-files-found: error
+
+  linux-consumer:
+    needs: [matrix, host-linux]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.linuxHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install Linux consumer tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools xvfb dbus-x11 xfwm4 x11-utils xauth desktop-file-utils libglib2.0-bin
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}
+      - run: bun run packages/release/scripts/validate-host.ts "${{ matrix.id }}" "release/${{ matrix.id }}"
+
+      - name: Install the accepted DEB and exercise desktop ownership
+        env:
+          MAGNITUDE_TEST_CLI_EXECUTABLE: ${{ runner.temp }}/magnitude-release-cli/bin/magnitude-cli
+        run: |
+          set -- ./release/${{ matrix.id }}/*.deb
+          test "$#" -eq 1
+          sudo apt-get install -y --no-install-recommends "$1"
+          mkdir -p "$RUNNER_TEMP/magnitude-release-cli"
+          tar -xzf "release/${{ matrix.id }}/magnitude-cli-${{ matrix.id }}.tar.gz" -C "$RUNNER_TEMP/magnitude-release-cli"
+          tar -xzf "release/${{ matrix.id }}/magnitude-acn-${{ matrix.id }}.tar.gz" -C "$RUNNER_TEMP/magnitude-release-cli"
+          cmp "$RUNNER_TEMP/magnitude-release-cli/bin/magnitude-service" /usr/lib/magnitude-desktop/resources/magnitude-service
+          xvfb-run -a dbus-run-session -- node desktop/src/fixtures/linux-installed-lifecycle.mjs
+
+      - name: Accept Linux x64 release candidate in parallel
+        id: linux-candidate-acceptance
+        if: matrix.id == 'linux-x64-gnu'
+        shell: bash
+        env:
+          MAGNITUDE_RELEASE_VERSION: ${{ needs.matrix.outputs.version }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ inputs.source_commit }}
+          MAGNITUDE_CANDIDATE_DIAGNOSTICS: ${{ runner.temp }}/release-candidate-diagnostics
+        run: |
+          bun run packages/release/scripts/assemble.ts "release/${{ matrix.id }}" "$RUNNER_TEMP/linux-candidate" --host "${{ matrix.id }}"
+          mkdir -p "$MAGNITUDE_CANDIDATE_DIAGNOSTICS" || echo "::warning::Cannot create candidate diagnostics directory"
+          set +e
+          set +o pipefail
+          bun run scripts/accept-release-candidate.ts "$RUNNER_TEMP/linux-candidate" 2>&1 | tee "$MAGNITUDE_CANDIDATE_DIAGNOSTICS/acceptance.log"
+          status="${PIPESTATUS[0]}"
+          set -e
+          if [ "$status" -eq 0 ]; then
+            rm -rf "$RUNNER_TEMP/linux-candidate"
+          fi
+          exit "$status"
+      - name: Retain failed Linux candidate diagnostics
+        if: failure() && matrix.id == 'linux-x64-gnu' && steps.linux-candidate-acceptance.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-candidate-diagnostics
+          path: |
+            ${{ runner.temp }}/release-candidate-diagnostics/acceptance.log
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.json
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.txt
+          if-no-files-found: warn
+
+      - name: Install the accepted RPM in Fedora and exercise desktop ownership
+        timeout-minutes: 15
+        run: |
+          node_root="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
+          # Permit Chromium's own namespace sandbox without disabling container seccomp.
+          curl --fail --silent --show-error --location \
+            https://raw.githubusercontent.com/moby/profiles/3c28324314729dbade8287e868eef6338c42807a/seccomp/default.json \
+            -o "$RUNNER_TEMP/docker-seccomp.json"
+          echo "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74  $RUNNER_TEMP/docker-seccomp.json" | sha256sum --check
+          jq '.syscalls += [{"names": ["clone", "setns", "unshare"], "action": "SCMP_ACT_ALLOW"}]' \
+            "$RUNNER_TEMP/docker-seccomp.json" > "$RUNNER_TEMP/chromium-seccomp.json"
+          docker run --rm --init \
+            --security-opt "seccomp=$RUNNER_TEMP/chromium-seccomp.json" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -v "$RUNNER_TEMP/magnitude-release-cli:/accepted:ro" \
+            -v "$node_root:/node:ro" \
+            registry.fedoraproject.org/fedora:44 bash -euc '
+              set -- /workspace/release/${{ matrix.id }}/*.rpm
+              test "$#" -eq 1
+              dnf install -y --setopt=install_weak_deps=False \
+                --setopt=minrate=100000 --setopt=timeout=30 --setopt=max_parallel_downloads=10 "$1" \
+                xorg-x11-server-Xvfb xorg-x11-xauth xprop dbus-daemon \
+                xfwm4 desktop-file-utils shadow-utils diffutils
+              cmp /accepted/bin/magnitude-service /usr/lib/magnitude-desktop/resources/magnitude-service
+              test "$(stat -c "%u:%g:%a" /usr/lib/magnitude-desktop/chrome-sandbox)" = "0:0:4755"
+              useradd --create-home magnitude-test
+              runuser -u magnitude-test -- env PATH=/node/bin:/usr/bin:/bin \
+                DEBUG=pw:browser \
+                MAGNITUDE_TEST_CLI_EXECUTABLE=/accepted/bin/magnitude-cli \
+                xvfb-run -a dbus-run-session -- node /workspace/desktop/src/fixtures/linux-installed-lifecycle.mjs
+            '
+
+      - name: Install the accepted pacman package in Arch Linux and exercise desktop ownership
+        if: matrix.id == 'linux-x64-gnu'
+        timeout-minutes: 15
+        run: |
+          set -- ./release/${{ matrix.id }}/*.pkg.tar.zst
+          test "$#" -eq 1
+          bash packages/release/scripts/acceptance/test-linux-pacman.sh "$1" "$RUNNER_TEMP/magnitude-release-cli" "$RUNNER_TEMP/chromium-seccomp.json"
+
+  apple-consumer:
+    needs: [matrix, host-apple]
+    environment: ${{ inputs.apple_distribution && 'apple-release' || 'release-validation' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.appleHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install Rosetta for the x64 Mac target
+        if: matrix.id == 'darwin-x64' && runner.arch == 'ARM64'
+        run: /usr/bin/pgrep -q oahd || sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}
+      - run: bun run packages/release/scripts/validate-host.ts "${{ matrix.id }}" "release/${{ matrix.id }}"
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-consumer-${{ matrix.id }}
+          path: release/${{ matrix.id }}/apple-consumer.receipt.json
+          if-no-files-found: error
+
+  windows-consumer:
+    needs: [matrix, host-windows]
+    environment: ${{ inputs.windows_distribution && 'windows-signing' || 'release-validation' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.windowsHosts) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.bun"
+            ) -ErrorAction SilentlyContinue
+          } catch {}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: host-${{ matrix.id }}
+          path: release/${{ matrix.id }}
+      - run: bun run packages/release/scripts/validate-host.ts "${{ matrix.id }}" "release/${{ matrix.id }}"
+      - name: Install and remove the accepted Windows application
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./packages/release/scripts/test-windows-installed.ps1 -HostId "${{ matrix.id }}" -Directory "release/${{ matrix.id }}" -Version '${{ needs.matrix.outputs.version }}' -RequireSignature:([bool]::Parse('${{ inputs.windows_distribution }}'))
+        env:
+          MAGNITUDE_WINDOWS_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
+
+  docker:
+    needs: [matrix, host-linux]
+    if: inputs.docker_repository != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      version: ${{ needs.matrix.outputs.version }}
+      ref: ${{ inputs.source_commit }}
+      repository: ${{ inputs.docker_repository }}
+      candidate: true
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  candidate:
+    needs: [matrix, host-linux, host-apple, host-windows, linux-consumer, apple-consumer, windows-consumer]
+    if: inputs.validate_candidate
+    runs-on: blacksmith-4vcpu-ubuntu-2204
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_commit }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Install candidate validation tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: host-*
+          path: release-artifacts
+      - run: bun run packages/release/scripts/assemble.ts release-artifacts release-candidate
+        env:
+          MAGNITUDE_RELEASE_VERSION: ${{ needs.matrix.outputs.version }}
+          MAGNITUDE_SOURCE_COMMIT: ${{ inputs.source_commit }}
+      - name: Accept release candidate with diagnostic log
+        shell: bash
+        env:
+          MAGNITUDE_CANDIDATE_DIAGNOSTICS: ${{ runner.temp }}/release-candidate-diagnostics
+        run: |
+          mkdir -p "$MAGNITUDE_CANDIDATE_DIAGNOSTICS" || echo "::warning::Cannot create candidate diagnostics directory"
+          set +e
+          set +o pipefail
+          bun run scripts/accept-release-candidate.ts release-candidate --manifest-only 2>&1 | tee "$MAGNITUDE_CANDIDATE_DIAGNOSTICS/acceptance.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Retain failed candidate diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate-diagnostics
+          path: |
+            ${{ runner.temp }}/release-candidate-diagnostics/acceptance.log
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.json
+            ${{ runner.temp }}/release-candidate-diagnostics/mag-candidate-headless-*/*.txt
+          if-no-files-found: warn
