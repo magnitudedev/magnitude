@@ -56,6 +56,49 @@ pub(crate) fn decode_dma_enabled(backend: seismic::BackendName) -> bool {
         && std::env::var_os("MAGNITUDE_DECODE_DMA").is_none_or(|v| v != "0")
 }
 
+/// One decision for graph construction, the DMA reactor and sampled routing.
+/// No environment reads on a decode's per-layer hot path.
+pub(crate) fn mesh_expert_group_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("MAGNITUDE_MESH_BATCH").is_some_and(|v| v == "1")
+            && std::env::var_os("MAGNITUDE_MESH_EXPERT_GROUP").is_some_and(|v| v == "1")
+    })
+}
+
+/// Opt-in residency policy independent of the grouped DMA implementation.
+/// Read once, when the first live ranking is constructed.
+fn mesh_hot_experts_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("MAGNITUDE_MESH_BATCH").is_some_and(|v| v == "1")
+            && std::env::var_os("MAGNITUDE_MESH_HOT_EXPERTS").is_some_and(|v| v == "1")
+    })
+}
+
+/// Process-wide, monotone observations for multi-row flights. No new device
+/// readback. Prepared routes include self-gated layers, while landing counters
+/// cover only flights serviced by the host reactor. They must not be added.
+#[derive(Default)]
+struct MeshExpertTotals {
+    direct_prepared: std::sync::atomic::AtomicU64,
+    staged_prepared: std::sync::atomic::AtomicU64,
+    reactor_landings: std::sync::atomic::AtomicU64,
+    dma_fresh: std::sync::atomic::AtomicU64,
+    joined: std::sync::atomic::AtomicU64,
+    overflow: std::sync::atomic::AtomicU64,
+    host_ns: std::sync::atomic::AtomicU64,
+    target_reads: std::sync::atomic::AtomicU64,
+    hot_reads: std::sync::atomic::AtomicU64,
+    hot_swap_kept: std::sync::atomic::AtomicU64,
+    demand_promoted: std::sync::atomic::AtomicU64,
+}
+
+fn mesh_expert_totals() -> &'static MeshExpertTotals {
+    static TOTALS: std::sync::OnceLock<MeshExpertTotals> = std::sync::OnceLock::new();
+    TOTALS.get_or_init(MeshExpertTotals::default)
+}
+
 mod bank;
 pub(crate) use bank::{HomeImporter, HomeRegionImport, HomeStackImport, UnifiedDecodeFlight};
 mod compute;

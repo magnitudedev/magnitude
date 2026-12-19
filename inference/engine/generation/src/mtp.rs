@@ -352,11 +352,12 @@ impl HeadTransaction {
         proposals: Vec<SelectSpec>,
         form: DraftForm,
     ) -> Result<Self, String> {
+        let (tokens, features) = pairs.into_parts()?;
         Self::with_conditioning(
             request,
             phase,
-            pairs.tokens,
-            HeadFeatures::Host(pairs.features),
+            tokens,
+            HeadFeatures::Host(features),
             position,
             proposals,
             form,
@@ -470,10 +471,7 @@ impl AnchorRow {
     }
 
     fn into_pending(self) -> PendingRows {
-        PendingRows {
-            tokens: vec![self.token],
-            features: self.feature,
-        }
+        PendingRows::joined(None, vec![self.token], self.feature).expect("single anchor feature")
     }
 }
 
@@ -521,9 +519,9 @@ impl OwnHistoryTail {
     fn pending_len(&self) -> usize {
         match self {
             Self::Empty | Self::Entered(_) => 0,
-            Self::Unanchored(rows) | Self::Anchored(rows) => rows.tokens.len(),
+            Self::Unanchored(rows) | Self::Anchored(rows) => rows.len(),
             Self::AnchoredDevice { tokens, .. } => tokens.len(),
-            Self::Open { pending, .. } => pending.as_ref().map_or(0, |rows| rows.tokens.len()),
+            Self::Open { pending, .. } => pending.as_ref().map_or(0, PendingRows::len),
         }
     }
 
@@ -534,12 +532,12 @@ impl OwnHistoryTail {
     fn host_bytes(&self) -> usize {
         match self {
             Self::Empty | Self::AnchoredDevice { .. } | Self::Entered(_) => 0,
-            Self::Unanchored(rows) | Self::Anchored(rows) => rows.features.bytes().len(),
+            Self::Unanchored(rows) | Self::Anchored(rows) => rows.host_bytes(),
             Self::Open { pending, open } => {
                 pending
                     .as_ref()
-                    .map_or(0, |rows| rows.features.bytes().len())
-                    + open.host_bytes()
+                    .map_or(0, PendingRows::host_bytes)
+                    .saturating_add(open.host_bytes())
             }
         }
     }
@@ -566,22 +564,11 @@ impl OwnHistoryTail {
                     return Ok(None);
                 };
                 let entered = max_rows.map_or(available, |max| available.min(max));
-                let kept_len = tokens.len() - entered;
                 let all = features
                     .read_rows_to_host(tokens.len())
                     .map_err(|error| error.to_string())?;
-                let to_enter = PendingRows {
-                    tokens: tokens[..entered].to_vec(),
-                    features: all.slice(0, entered).map_err(|error| error.to_string())?,
-                };
-                let kept = (kept_len > 0)
-                    .then(|| {
-                        Ok::<_, String>(PendingRows {
-                            tokens: tokens[entered..].to_vec(),
-                            features: all.slice(entered, kept_len).map_err(|error| error.to_string())?,
-                        })
-                    })
-                    .transpose()?;
+                let (to_enter, kept) = PendingRows::joined(None, tokens.clone(), all)?
+                    .split_prefix(entered)?;
                 return Ok(Some((to_enter, kept.map_or(Self::Empty, Self::Anchored))));
             }
             Self::Open {
@@ -589,29 +576,13 @@ impl OwnHistoryTail {
                 open,
             } => (rows, Kind::Open(open)),
         };
-        let Some(available) = rows.tokens.len().checked_sub(keep).filter(|&n| n > 0) else {
+        let Some(available) = rows.len().checked_sub(keep).filter(|&n| n > 0) else {
             return Ok(None);
         };
         let entered = max_rows.map_or(available, |max| available.min(max));
-        let kept_len = rows.tokens.len() - entered;
-        let to_enter = PendingRows {
-            tokens: rows.tokens[..entered].to_vec(),
-            features: rows
-                .features
-                .slice(0, entered)
-                .map_err(|error| error.to_string())?,
-        };
-        let kept = (kept_len > 0)
-            .then(|| {
-                Ok::<_, String>(PendingRows {
-                    tokens: rows.tokens[entered..].to_vec(),
-                    features: rows
-                        .features
-                        .slice(entered, kept_len)
-                        .map_err(|error| error.to_string())?,
-                })
-            })
-            .transpose()?;
+        // The contiguous head API consumes only the admitted leading rows.
+        // Keep the unentered suffix as an immutable forest across retries.
+        let (to_enter, kept) = rows.clone().split_prefix(entered)?;
         let next_tail = match kind {
             Kind::Unanchored => kept.map_or(Self::Empty, Self::Unanchored),
             Kind::Anchored => kept.map_or(Self::Empty, Self::Anchored),
@@ -935,6 +906,16 @@ impl DrafterState {
 }
 
 impl MethodState for DrafterState {
+    fn fresh_host_draft(&self) -> bool {
+        matches!(self.round, RoundStage::Idle)
+            && matches!(&self.history, HistoryState::OwnHistory {
+                tail: OwnHistoryTail::Anchored(_), ..
+            })
+            && matches!(&self.width, WidthPolicy::Fixed(_))
+            && !self.is_drafter_yielded()
+    }
+
+
     fn fork_transition(&self) -> Box<dyn MethodState> {
         Box::new(self.clone())
     }
@@ -1021,7 +1002,7 @@ impl MethodState for DrafterState {
                 pending,
                 open: OpenFeature::Host(_),
             } => {
-                let pending_len = pending.as_ref().map_or(0, |rows| rows.tokens.len());
+                let pending_len = pending.as_ref().map_or(0, PendingRows::len);
                 if self.max_entry_rows.is_some_and(|cap| pending_len >= cap) {
                     let Some(split) = tail.split_flush(0, self.max_entry_rows)? else {
                         return Ok(MethodEffects::default());
@@ -1194,6 +1175,13 @@ impl MethodState for DrafterState {
                     return Err(format!("{name} cannot prime an empty target chunk"));
                 };
                 let rows = Self::read(reader, features, 0, tokens.len())?;
+                // R40 changes storage only. Keep ordinary decode, DFlash and
+                // non-deferred heads on their original contiguous representation.
+                let join = if self.defer_prefill_priming && self.drafter == Drafter::Mtp {
+                    PendingRows::joined_for_prefill
+                } else {
+                    PendingRows::joined
+                };
                 // The open feature selected this chunk's first token; each chunk
                 // row's feature selected the token after it.
                 let (mut pending, open_feature) =
@@ -1210,19 +1198,19 @@ impl MethodState for DrafterState {
                         }
                         OwnHistoryTail::AnchoredDevice { tokens, features } => {
                             let rows = Self::read(reader, features, 0, tokens.len())?;
-                            (Some(PendingRows::joined(None, tokens, rows)?), None)
+                            (Some(join(None, tokens, rows)?), None)
                         }
                         OwnHistoryTail::Open { pending, open } => (pending, Some(open)),
                     };
                 if let Some(open_feature) = open_feature {
-                    pending = Some(PendingRows::joined(
+                    pending = Some(join(
                         pending,
                         vec![first],
                         Self::open_rows(reader, open_feature)?,
                     )?);
                 }
                 if !rest.is_empty() {
-                    pending = Some(PendingRows::joined(
+                    pending = Some(join(
                         pending,
                         rest.to_vec(),
                         rows.slice(0, rest.len())
@@ -1234,7 +1222,7 @@ impl MethodState for DrafterState {
                     .map_err(|error| error.to_string())?;
                 match next {
                     Some(next) => {
-                        *tail = OwnHistoryTail::Anchored(PendingRows::joined(
+                        *tail = OwnHistoryTail::Anchored(join(
                             pending,
                             vec![next],
                             last,
@@ -1462,7 +1450,7 @@ impl MethodState for DrafterState {
             } => {
                 // Rounds that drafted nothing left their pairs pending: the drafter
                 // enters them now, then this round drafts from its anchor.
-                if rows.tokens.len() > draft_entry_bound {
+                if rows.len() > draft_entry_bound {
                     let phase = self
                         .priming_draft_from
                         .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
@@ -1631,7 +1619,6 @@ impl MethodState for DrafterState {
                 match &*tail {
                     OwnHistoryTail::Anchored(rows)
                         if rows
-                            .tokens
                             .last()
                             .is_some_and(|anchor| *anchor != verification.inputs[0]) =>
                     {
@@ -1685,7 +1672,7 @@ impl MethodState for DrafterState {
                     DraftHistory::Own,
                     entry_bound,
                     *position,
-                    pending.as_ref().map_or(0, |pending| pending.tokens.len()),
+                    pending.as_ref().map_or(0, PendingRows::len),
                     false,
                 )
                 .observed(accepted)?;
@@ -1707,7 +1694,7 @@ impl MethodState for DrafterState {
                 } else {
                     let rows = Self::read(reader, features, 0, accepted)?;
                     let joined = PendingRows::joined(pending, tokens, rows)?;
-                    let joined_len = joined.tokens.len();
+                    let joined_len = joined.len();
                     *tail = OwnHistoryTail::Anchored(joined);
                     debug_assert_eq!(
                         round_state_of(DraftHistory::Own, entry_bound, *position, joined_len, false),

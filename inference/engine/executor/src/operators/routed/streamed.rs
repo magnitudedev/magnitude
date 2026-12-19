@@ -723,6 +723,9 @@ pub(crate) struct BankTopology {
     /// via zero-copy (`ExpertBankPlan::direct_tier_for_group`) instead of
     /// routing through `DecodeReactor` CE DMA + zero-recopy VRAM admission.
     pub direct_tier: bool,
+    /// Largest multi-row CUDA mesh decode admitted to unique-record staging.
+    /// A graph key field so a direct graph cannot alias this one.
+    pub mesh_stage_rows: u64,
     pub record: RecordTensors<Element>,
     pub stored: RecordTensors<Element>,
 }
@@ -806,6 +809,62 @@ impl<D> Numbers<D> for BankNumbers<D> {
     }
 }
 
+/// Opt in once at graph construction. No process lock or device flag read
+/// on the per-layer submission path.
+fn mesh_stage_reuse_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MAGNITUDE_MESH_BATCH").as_deref() == Ok("1")
+            && std::env::var("MAGNITUDE_MESH_STAGE_REUSE").as_deref() == Ok("1")
+    })
+}
+
+/// Restore the planner's native direct-tier decision for packed CUDA mesh
+/// rows. Read at graph construction so all passes agree on gate ownership.
+pub(crate) fn mesh_direct_wide_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("MAGNITUDE_MESH_BATCH").is_some_and(|v| v == "1")
+            && std::env::var_os("MAGNITUDE_MESH_DIRECT_WIDE").is_some_and(|v| v == "1")
+    })
+}
+
+fn mesh_direct_for_rows(native_direct: bool, stage_rows: u64, rows: u64, wide: bool) -> bool {
+    // Only a non-draft CUDA mesh target has a nonzero stage_rows override.
+    // Never switch an inherently staged layer or bypass split-hit eligibility.
+    native_direct && (wide || !(2..=stage_rows).contains(&rows))
+}
+
+/// The physical tail must cover the entire slice bound by enqueue_stage_host.
+/// Tight VRAM can cap its backing below the logical slab extent. Keep the
+/// original direct path there, even if this particular burst happens to fit.
+fn mesh_stage_row_limit(decode_rows: u64, selected: u64, backed: u64, logical: u64, packed: bool) -> u64 {
+    if backed != logical || backed > u64::from(magnitude_cost_model::DECODE_STAGE_SLOTS_MAX) {
+        return 0;
+    }
+    // A speculative row is not a separate request. Admit the complete
+    // verification tile only when its existing physical tail is sufficient.
+    let cap = if packed { magnitude_kernels::constants::VERIFY_ROWS } else { 5 };
+    let limit = backed.checked_div(selected).unwrap_or(0).min(decode_rows).min(cap);
+    if limit >= 2 { limit } else { 0 }
+}
+
+/// CUDA routed_stage_host deduplicates the M*K choices by physical host
+/// record. Only GPU-bound misses count. It switches to CE_DMA when the
+/// actual union exceeds E. The reactor can admit, join, or leave excess
+/// records mapped, without a second allocation. Never resize the tail or
+/// bind a logical extent whose physical backing was capped by the planner.
+fn mesh_group_row_limit(decode_rows: u64, selected: u64, backed: u64, logical: u64, packed: bool) -> u64 {
+    if selected == 0 || backed < selected || backed != logical
+        || backed > u64::from(magnitude_cost_model::DECODE_STAGE_SLOTS_MAX)
+    {
+        return 0;
+    }
+    let cap = if packed { magnitude_kernels::constants::VERIFY_ROWS } else { 5 };
+    let limit = decode_rows.min(cap);
+    if limit >= 2 { limit } else { 0 }
+}
+
 /// The form and numbers of the routed layer of `scope` whose graph reads
 /// its experts as `bank` does: the only reading of the load's bank plan.
 pub(crate) fn split<G: GraphDraft>(
@@ -823,6 +882,26 @@ pub(crate) fn split<G: GraphDraft>(
     let layer = &plan.layers()[index];
     let (words, file, site, scratch) =
         (binding.words, binding.words.file(), binding.words.site(), binding.words.scratch());
+    let direct_tier = plan.direct_tier_for_group(layer.group);
+    let group = crate::experts::mesh_expert_group_enabled();
+    let mesh_stage_rows = if direct_tier
+        && !layer.is_draft()
+        && load.has_sharded_target_readout()
+        && plan.backend() == seismic::BackendName::Cuda
+        && (group || mesh_stage_reuse_enabled())
+        && plan.shared_decode_stage_spec().is_some()
+    {
+        let decide = if group { mesh_group_row_limit } else { mesh_stage_row_limit };
+        decide(
+            plan.decode_rows(),
+            binding.selected,
+            plan.decode_stage_slots(layer.group),
+            plan.max_decode_stage_slots(layer.group),
+            crate::mesh::sharded::mesh_mtp_enabled(),
+        )
+    } else {
+        0
+    };
     let topology = BankTopology {
         sited: plan.sited(index),
         sets_step: plan.sets_step(index),
@@ -832,7 +911,8 @@ pub(crate) fn split<G: GraphDraft>(
         fronts: load.fronts_target() && !layer.is_draft(),
         placer: binding.placer,
         tier_copy_dma: plan.tier_copy_dma(),
-        direct_tier: plan.direct_tier_for_group(layer.group),
+        direct_tier,
+        mesh_stage_rows,
         record: binding.record.map(|_, tensor| tensor.resident),
         stored: binding.record.map(|_, tensor| tensor.source),
     };
@@ -2318,14 +2398,21 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
         Ok((down_input_late, published.tensor().clone()))
     }
 
-    /// The layer's combine with the CPU's answer and the dimensions of its
-    /// site table (`FLIGHT`, `SW`), where the layer has a site: its
-    /// projections, then its sum, which waits for the answer when a choice
-    /// of the step is the CPU's.
-    pub(crate) fn direct_tier(&self) -> bool {
-        self.topology.direct_tier
+    /// Make this decision before building either branch. The same decision
+    /// controls DecodeHits, DecodeBack, ready-ring ownership and reactor gates.
+    /// The staged path coalesces repeated host tier records across all M*K
+    /// choices within this rank and layer. Never carry slot IDs across flights.
+    pub(crate) fn direct_tier_for_rows(&self, rows: &Dim) -> bool {
+        mesh_direct_for_rows(
+            self.topology.direct_tier,
+            self.topology.mesh_stage_rows,
+            rows.fixed(),
+            mesh_direct_wide_enabled(),
+        )
     }
 
+    /// The layer's combine with the CPU's answer and the dimensions of its
+    /// site table (`FLIGHT`, `SW`), where the layer has a site.
     pub(crate) fn site_combine(&self) -> Option<(BankCombineEntry<'a, G>, [(&'static str, Dim); 2])> {
         self.entries.site?;
         let combine = self.entries.combine?;
@@ -2930,9 +3017,59 @@ impl<'p, 'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized> StreamedLayer<'p, '
 
 #[cfg(test)]
 mod tests {
-    use super::UnifiedDecodePorts;
+    use super::{UnifiedDecodePorts, mesh_direct_for_rows, mesh_group_row_limit, mesh_stage_row_limit};
+
+    #[test]
+    fn mesh_wide_only_undoes_the_multiline_staging_override() {
+        for rows in 1..=16 {
+            for limit in [0, 5, 16] {
+                assert_eq!(mesh_direct_for_rows(true, limit, rows, false), rows == 1 || rows > limit);
+                assert!(mesh_direct_for_rows(true, limit, rows, true));
+                for wide in [false, true] {
+                    assert!(!mesh_direct_for_rows(false, limit, rows, wide));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_group_uses_actual_miss_union_without_extending_the_physical_tail() {
+        assert_eq!(mesh_group_row_limit(16, 10, 64, 64, true), 16);
+        assert_eq!(mesh_group_row_limit(17, 10, 64, 64, true), 16);
+        assert_eq!(mesh_group_row_limit(16, 10, 64, 64, false), 5);
+        assert_eq!(mesh_group_row_limit(12, 10, 64, 64, true), 12);
+        assert_eq!(mesh_group_row_limit(16, 10, 63, 64, true), 0);
+        assert_eq!(mesh_group_row_limit(16, 10, 9, 9, true), 0);
+        assert_eq!(mesh_group_row_limit(16, 10, 65, 65, true), 0);
+        assert_eq!(mesh_group_row_limit(16, 0, 64, 64, true), 0);
+        assert_eq!(mesh_group_row_limit(1, 10, 64, 64, true), 0);
+    }
     use crate::experts::UnifiedDecodeFlight;
     use seismic::{Charges, Element, Tensor, Timeline};
+
+    #[test]
+    fn mesh_stage_only_with_complete_reserved_tail_and_row_admission() {
+        let mesh_stage_row_limit = |d, s, b, l| mesh_stage_row_limit(d, s, b, l, false);
+        assert_eq!(mesh_stage_row_limit(8, 10, 64, 64), 5);
+        assert_eq!(mesh_stage_row_limit(5, 10, 50, 50), 5);
+        assert_eq!(mesh_stage_row_limit(5, 10, 49, 49), 4);
+        assert_eq!(mesh_stage_row_limit(5, 10, 49, 50), 0);
+        assert_eq!(mesh_stage_row_limit(2, 10, 50, 50), 2);
+        assert_eq!(mesh_stage_row_limit(1, 10, 50, 50), 0);
+        assert_eq!(mesh_stage_row_limit(5, 10, 0, 0), 0);
+        assert_eq!(mesh_stage_row_limit(5, 0, 50, 50), 0);
+    }
+
+    #[test]
+    fn mesh_r3_speculation_uses_only_physically_backed_stage_rows() {
+        assert_eq!(mesh_stage_row_limit(16, 4, 64, 64, true), 16);
+        assert_eq!(mesh_stage_row_limit(16, 4, 63, 63, true), 15);
+        assert_eq!(mesh_stage_row_limit(16, 4, 63, 64, true), 0);
+        assert_eq!(mesh_stage_row_limit(32, 2, 64, 64, true), 16);
+        assert_eq!(mesh_stage_row_limit(16, 10, 64, 64, true), 6);
+        assert_eq!(mesh_stage_row_limit(16, 10, 64, 64, false), 5);
+        assert_eq!(mesh_stage_row_limit(16, 10, 160, 160, true), 0);
+    }
 
     #[test]
     fn unified_decode_ports_bind_flight_binds_every_port_and_timeline() {

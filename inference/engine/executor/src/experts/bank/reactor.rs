@@ -35,7 +35,7 @@ use magnitude_kernels::constants::{
     READY_FLAG_CE_DMA, READY_FLAG_CPU_SITED, READY_FLAG_FILE_PENDING, READY_RING_FILE_GATE_ADDR,
     READY_RING_FLAGS, READY_RING_GATE_ADDR, READY_RING_GEN, READY_RING_LAYER, READY_RING_MASK_HITS,
     READY_RING_READY_GEN, READY_RING_ROWS, READY_RING_SEQUENCE, READY_RING_SLOT,
-    READY_RING_STAGE_BASE,
+    READY_RING_STAGE_BASE, READY_RING_MESH_STAGE, READY_RING_MESH_ACK,
 };
 use seismic::Device;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -254,7 +254,92 @@ impl ReactorShared {
     }
 }
 
+/// Sample all layers of a step together, without phase-locking to one layer
+/// or issuing additional timeline queries. Totals are per bank and grouped
+/// by the incoming flight. A gate wait is always for its predecessor.
+#[derive(Default)]
+struct PrepareTimes {
+    calls: AtomicU64,
+    waited: AtomicU64,
+    total_ns: AtomicU64,
+    gate_ns: AtomicU64,
+    slot_ns: AtomicU64,
+}
+
+struct PrepareStats {
+    device: String,
+    times: [PrepareTimes; 4],
+}
+
+impl PrepareStats {
+    fn for_device(device: &Device) -> Option<Box<Self>> {
+        if device.info().backend() != seismic::BackendName::Cuda
+            || !std::env::var_os("MAGNITUDE_MESH_BATCH").is_some_and(|v| v == "1")
+            || !(crate::operators::routed::streamed::mesh_direct_wide_enabled()
+                || std::env::var_os("MAGNITUDE_MESH_PREPARE_STATS").is_some_and(|v| v == "1"))
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            device: device.info().selector().to_string(),
+            times: Default::default(),
+        }))
+    }
+
+    fn sample(rows: u64, sequence: u64) -> bool {
+        rows > 1 && (sequence <= 2 || sequence.is_multiple_of(8))
+    }
+
+    fn bucket(&self, direct: bool, resolved: bool) -> &PrepareTimes {
+        &self.times[usize::from(direct) * 2 + usize::from(resolved)]
+    }
+
+    fn record(&self, sequence: u64, direct: bool, resolved: bool, total: Duration, gate: Duration, slot: Duration) {
+        let bucket = self.bucket(direct, resolved);
+        let add = |counter: &AtomicU64, duration: Duration| {
+            let ns = duration.as_nanos() as u64;
+            counter.fetch_add(ns, Ordering::Relaxed).wrapping_add(ns)
+        };
+        let total_ns = add(&bucket.total_ns, total);
+        let gate_ns = add(&bucket.gate_ns, gate);
+        let slot_ns = add(&bucket.slot_ns, slot);
+        if !gate.is_zero() || !slot.is_zero() {
+            bucket.waited.fetch_add(1, Ordering::Relaxed);
+        }
+        let calls = bucket.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if calls == 1 || calls == 24 || calls.is_multiple_of(192) {
+            let waited = bucket.waited.load(Ordering::Relaxed);
+            let wait_pct = 100.0 * (gate_ns as f64 + slot_ns as f64) / total_ns.max(1) as f64;
+            tracing::info!(
+                "mesh-prepare-flight device={} sequence={sequence} direct={direct} resolved={resolved} samples={calls} waited={waited} prepare_us={} prior_gate_us={} slot_reuse_us={} wait_pct={wait_pct:.2}",
+                self.device, total_ns / 1000, gate_ns / 1000, slot_ns / 1000,
+            );
+        }
+    }
+}
+
+// Nonzero only for a generation the CUDA kernel may service without DMA.
+// ACK is cleared on every slot reuse. It is *never* a substitute for the
+// completed-gen fence, which protects both the slot and the staging tail.
+fn mesh_stage_stamp(generation: u64) -> i32 {
+    0x5140_0000 | ((generation as i32) & 0x000f_ffff)
+}
+
+fn mesh_stage_capable(
+    enabled: bool, rows: u64, direct: bool, resolved: bool,
+    land_addr: u64, split: bool, file_addr: u64,
+) -> bool {
+    enabled && (2..=16).contains(&rows) && !direct && resolved
+        && land_addr != 0 && (!split || file_addr != 0)
+}
+
+fn mesh_stage_confirmed(prev: u64, request: i32, ack: i32, same_shape: bool) -> bool {
+    prev != 0 && same_shape && request == mesh_stage_stamp(prev) && ack == request
+}
+
 pub(crate) struct DecodeReactor {
+    resident_stage: bool,
+    prepare_stats: Option<Box<PrepareStats>>,
     gates: FlightGates,
     shared: Arc<ReactorShared>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -347,6 +432,10 @@ impl DecodeReactor {
             }));
         }
         Ok(Self {
+            resident_stage: device.info().backend() == seismic::BackendName::Cuda
+                && std::env::var_os("MAGNITUDE_MESH_BATCH").is_some_and(|v| v == "1")
+                && std::env::var_os("MAGNITUDE_MESH_RESIDENT_STAGE").is_some_and(|v| v == "1"),
+            prepare_stats: PrepareStats::for_device(device),
             gates,
             shared,
             worker: Some(worker),
@@ -382,6 +471,11 @@ impl DecodeReactor {
         direct_tier: bool,
         layer_resolved: bool,
     ) -> Result<UnifiedDecodeFlight, String> {
+        let sample = self.prepare_stats.as_deref()
+            .filter(|_| PrepareStats::sample(rows, sequence))
+            .map(|stats| (stats, Instant::now()));
+        let mut gate_wait = Duration::ZERO;
+        let mut slot_wait = Duration::ZERO;
         let stage_base = self.shared.transport.stage_base(group)?;
         if self.shared.closed.load(Ordering::Acquire) {
             return Err("decode reactor closed after terminal fault".to_string());
@@ -395,7 +489,8 @@ impl DecodeReactor {
         // `!prev_needs_pace`), it never invokes `dma.transfer` and cannot
         // Hyper-Q deadlock, so layers pipeline freely into the CUDA pushbuffer
         // without per-layer CPU-GPU synchronization stalls.
-        let needs_pace = !direct_tier || !layer_resolved;
+        // Always test the preceding flight's own committed policy below.
+        // Only decide *this* flight's policy after safe ring-slot reuse.
         if self.gates.land_gate_dev_addr != 0 {
             let (prev_submitted, prev_mask_hits, prev_needs_pace) =
                 self.shared.ring.submitted_with_flags(Ordering::Acquire);
@@ -413,13 +508,14 @@ impl DecodeReactor {
                     let prev_mode = FlightMode::from_mask_hits_back(prev_mask_hits);
                     let prev_gate = prev_mode.final_gate(&self.gates);
                     let started = Instant::now();
+                    let mut blocked = false;
                     let spin_budget = self.shared.spin_budget();
                     let mut yields = 0u32;
                     let mut warned = false;
                     loop {
                         match prev_gate.signalled(prev_submitted) {
                             Ok(true) => break,
-                            Ok(false) => {}
+                            Ok(false) => blocked = true,
                             Err(err) => {
                                 return Err(format!(
                                     "final gate query failed while pacing flight behind gen {prev_submitted}: {err}"
@@ -471,6 +567,9 @@ impl DecodeReactor {
                             }
                         }
                     }
+                    if blocked && sample.is_some() {
+                        gate_wait = started.elapsed();
+                    }
                 }
             }
         }
@@ -502,13 +601,14 @@ impl DecodeReactor {
         let prev_gen = self.shared.ring.prev_gen_in_slot(slot);
         if prev_gen > 0 {
             let started = Instant::now();
+            let mut blocked = false;
             let spin_budget = self.shared.spin_budget();
             let mut yields = 0u32;
             let mut warned = false;
             loop {
                 match self.shared.ring.slot_reusable(slot, &self.gates.completed_gen) {
                     Ok(true) => break,
-                    Ok(false) => {}
+                    Ok(false) => blocked = true,
                     Err(err) => return Err(err),
                 }
                 if self.shared.closed.load(Ordering::Acquire) {
@@ -572,6 +672,9 @@ impl DecodeReactor {
                     }
                 }
             }
+            if blocked && sample.is_some() {
+                slot_wait = started.elapsed();
+            }
         }
 
         // Complete all fallible lookups BEFORE publishing `slot` or writing
@@ -584,9 +687,31 @@ impl DecodeReactor {
             .transport
             .mark_unified_decode_sequence(layer, sequence)?;
 
-        self.shared
-            .ring
-            .publish_slot(slot, gen, direct_tier, mask_hits_back, needs_pace);
+        let mesh_stage = mesh_stage_capable(
+            self.resident_stage, rows, direct_tier, layer_resolved,
+            self.gates.land_gate_dev_addr, mask_hits_back, mode.file_gate_dev_addr(&self.gates),
+        );
+        // No pacing exemption on unresolved layers. In the additional
+        // resolved variant, the same GPU classification either SM-stages
+        // the entire unique set or leaves it mapped. Neither result queues
+        // a DMA. Require a successful device handshake of matching shape on
+        // this very slot before submitting the NEXT layer without a CPU wait.
+        let confirmed = mesh_stage && prev_gen > 0 && mesh_stage_confirmed(
+            prev_gen,
+            ready_words.load(READY_RING_MESH_STAGE as usize),
+            ready_words.load(READY_RING_MESH_ACK as usize),
+            ready_words.load(READY_RING_ROWS as usize) == rows as i32
+                && ready_words.load(READY_RING_MASK_HITS as usize) == mode.mask_hits_word(),
+        );
+        let needs_pace = !layer_resolved || (!direct_tier && !confirmed);
+        self.shared.ring.publish_slot(slot, gen, direct_tier, mask_hits_back, needs_pace);
+        ready_words.store(READY_RING_MESH_ACK as usize, 0);
+        ready_words.store(READY_RING_MESH_STAGE as usize, if mesh_stage { mesh_stage_stamp(gen) } else { 0 });
+        if rows > 1 && crate::experts::mesh_expert_group_enabled() {
+            let totals = crate::experts::mesh_expert_totals();
+            let prepared = if direct_tier { &totals.direct_prepared } else { &totals.staged_prepared };
+            prepared.fetch_add(1, Ordering::Relaxed);
+        }
         ready_words.store_u64(READY_RING_READY_GEN as usize, 0);
         ready_words.store_u64(READY_RING_GEN as usize, gen);
         ready_words.store(READY_RING_LAYER as usize, layer as i32);
@@ -602,6 +727,13 @@ impl DecodeReactor {
         ready_words.store(READY_RING_STAGE_BASE as usize, stage_base as i32);
         ready_words.store(READY_RING_MASK_HITS as usize, mode.mask_hits_word());
         std::sync::atomic::fence(Ordering::Release);
+        if let Some((stats, started)) = sample {
+            if mesh_stage && layer.is_multiple_of(24) && sequence.is_multiple_of(64) {
+                tracing::info!(device = %stats.device, sequence, layer, rows, confirmed, mask_hits_back, needs_pace,
+                    "mesh-resident-stage");
+            }
+            stats.record(sequence, direct_tier, layer_resolved, started.elapsed(), gate_wait, slot_wait);
+        }
 
         // From here to return is infallible; caller assumes ownership of `gen`
         // via `UnifiedDecodeFlight` (`commit_flight` / `cancel_flight`).
@@ -1205,6 +1337,16 @@ fn reactor_loop_with_retire(
             let needs_dma_or_file = (flags
                 & ((READY_FLAG_FILE_PENDING | READY_FLAG_CE_DMA) as i32))
                 != 0;
+            if needs_dma_or_file && shared.ring.unpaced_stage(slot, cursor) {
+                // Fail closed if the resident-map or kernel contract was
+                // violated. A later compute graph might already be queued.
+                // Never enqueue a DMA behind an unpaced WAIT_VALUE_32.
+                record_terminal_progress_fault(
+                    &shared, &gates, cursor, submitted_now,
+                    format!("mesh-resident-stage unexpected DMA/file work: layer={layer}, gen={cursor}, flags={flags}"),
+                );
+                break;
+            }
             if !needs_dma_or_file {
                 // Fast path when `routed_stage_host` already classified all
                 // GPU-executed misses as VRAM hits or SM-staged: wake the CPU
@@ -1359,6 +1501,15 @@ fn reactor_loop_with_retire(
             let mut state = shared.state.lock().expect("decode reactor state");
             match outcome {
                 Ok(landing) => {
+                    if rows > 1 && crate::experts::mesh_expert_group_enabled() {
+                        let totals = crate::experts::mesh_expert_totals();
+                        let elapsed = wait_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        totals.reactor_landings.fetch_add(1, Ordering::Relaxed);
+                        totals.dma_fresh.fetch_add(landing.census.dma_landed, Ordering::Relaxed);
+                        totals.joined.fetch_add(landing.census.dma_joined, Ordering::Relaxed);
+                        totals.overflow.fetch_add(landing.census.dma_overflow, Ordering::Relaxed);
+                        totals.host_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    }
                     state.pending_landings.push_back((cursor, landing));
                 }
                 Err(err) => {
@@ -1456,6 +1607,70 @@ fn reactor_loop_with_retire(
 mod tests {
     use super::*;
 
+    #[test]
+    fn mesh_r10_resident_requires_complete_map_staged_cuda_and_all_gates() {
+        for n in 0..=17 {
+            for bits in 0..64 {
+                let flag = |k: u32| (bits & (1_i32 << k)) != 0;
+                let got = mesh_stage_capable(flag(0), n, flag(1), flag(2),
+                    flag(3) as u64, flag(4), flag(5) as u64);
+                assert_eq!(got, (2..=16).contains(&n) && bits & 15 == 13 && bits & 48 != 16);
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_r10_resident_guard_tracks_owner_and_excludes_direct_or_paced() {
+        let ring = FlightSlotRing::new(1);
+        assert!(!ring.unpaced_stage(0, 0));
+        for generation in 1..=8 {
+            let (g, s) = ring.allocate_generation();
+            assert_eq!(g, generation);
+            let direct = g % 2 == 1;
+            let paced = g % 4 >= 2;
+            ring.publish_slot(s, g, direct, g > 4, paced);
+            assert_eq!(ring.unpaced_stage(s, g), !direct && !paced);
+            assert!(!ring.unpaced_stage(s, g - 1));
+            assert!(ring.release_cancelled_slot(g));
+            assert!(!ring.unpaced_stage(s, g));
+        }
+    }
+
+    #[test]
+    fn mesh_r10_resident_ack_is_specific_to_previous_completed_slot() {
+        for g in [1, 2, 255, 1 << 20, 1 << 32, u64::MAX] {
+            let tag = mesh_stage_stamp(g);
+            assert_ne!(tag, 0);
+            assert!(mesh_stage_confirmed(g, tag, tag, true));
+            assert!(!mesh_stage_confirmed(g, tag, 0, true));
+            assert!(!mesh_stage_confirmed(g, tag, tag, false));
+            assert!(!mesh_stage_confirmed(g, tag, mesh_stage_stamp(g-1), true));
+            assert!(!mesh_stage_confirmed(g, 0, tag, true));
+            assert!(!mesh_stage_confirmed(0, tag, tag, true));
+        }
+    }
+
+    #[test]
+    fn mesh_prepare_stats_separate_policy_states_and_waits() {
+        let stats = PrepareStats { device: "test".to_owned(), times: Default::default() };
+        assert!(!PrepareStats::sample(1, 8));
+        assert!(!PrepareStats::sample(16, 7));
+        assert!(PrepareStats::sample(16, 8));
+        let us = Duration::from_micros;
+        stats.record(8, true, false, us(18), us(11), us(2));
+        stats.record(8, true, false, us(6), us(0), us(0));
+        stats.record(8, false, true, us(9), us(0), us(8));
+        let unresolved = stats.bucket(true, false);
+        assert_eq!(unresolved.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(unresolved.waited.load(Ordering::Relaxed), 1);
+        assert_eq!(unresolved.total_ns.load(Ordering::Relaxed), 24_000);
+        assert_eq!(unresolved.gate_ns.load(Ordering::Relaxed), 11_000);
+        assert_eq!(unresolved.slot_ns.load(Ordering::Relaxed), 2_000);
+        assert_eq!(stats.bucket(false, true).slot_ns.load(Ordering::Relaxed), 8_000);
+        assert_eq!(stats.bucket(true, true).calls.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.bucket(false, false).calls.load(Ordering::Relaxed), 0);
+    }
+
     fn test_reactor(
         name: &str,
         slot_count: usize,
@@ -1505,6 +1720,8 @@ mod tests {
             gates: gates.clone(),
             shared,
             worker,
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         };
         (reactor, gates)
@@ -1839,6 +2056,8 @@ mod tests {
             gates,
             shared,
             worker: Some(worker),
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         });
 
@@ -2026,6 +2245,8 @@ mod tests {
                 gates,
                 shared,
                 worker: Some(worker),
+                resident_stage: false,
+                prepare_stats: None,
                 release_worker: None,
             };
             let drop_start = Instant::now();
@@ -2293,6 +2514,8 @@ mod tests {
             gates,
             shared,
             worker: Some(worker),
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         });
 
@@ -2372,6 +2595,8 @@ mod tests {
             gates,
             shared,
             worker: None,
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         });
 
@@ -2555,6 +2780,8 @@ mod tests {
             gates,
             shared,
             worker: None,
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         };
 
@@ -2733,6 +2960,8 @@ mod tests {
             gates,
             shared,
             worker: None,
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         };
 
@@ -2757,6 +2986,8 @@ mod tests {
             gates: device_gates,
             shared: Arc::clone(&reactor.shared),
             worker: None,
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         };
         let f3 = device_reactor
@@ -2867,6 +3098,8 @@ mod tests {
             gates,
             shared,
             worker: None,
+            resident_stage: false,
+            prepare_stats: None,
             release_worker: None,
         };
 

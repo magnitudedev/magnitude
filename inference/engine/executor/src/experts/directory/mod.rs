@@ -34,6 +34,9 @@
 
 #[cfg(any(test, feature = "expert-routing"))]
 mod replay;
+mod mesh_r11;
+mod stage_credit;
+pub(in crate::experts) use stage_credit::HintCheck;
 mod stack;
 
 use super::host_records::{admitted, Admit, Claim, Demand, Grant, HostRecords, InboundTable, Kept, Located, Resolution, Taking};
@@ -474,6 +477,8 @@ pub(super) struct Directory {
     /// a want for its copy (`Self::earning`), none where they withheld
     /// none: a read since may earn it, and asks again.
     withheld: Option<u64>,
+    /// Opt-in, bounded turnover when all reusable slots are transient headroom.
+    mesh_swap: Option<mesh_r11::Swap>,
     /// Per group, the records it keeps free or releasing beyond its wants,
     /// so a promotion takes a record no step reads and copies at once
     /// ([`Self::reserve`]); the ranking's pools are the capacity less it.
@@ -1098,6 +1103,7 @@ impl Directory {
             unwanted: vec![BTreeSet::new(); layers.len()],
             stirred: false,
             withheld: None,
+            mesh_swap: mesh_r11::Swap::configured(records.len()),
             reserve: vec![0; records.len()],
             decode_budget: vec![DecodeTransientBudget::default(); records.len()],
             group_splits: vec![true; records.len()],
@@ -2505,6 +2511,27 @@ impl Directory {
             .any(|(group, host)| self.group_surrenders_banked(group) && host.surrenders())
     }
 
+    /// A fresh promotions_with may also repair a reserve or surrender
+    /// records. Never defer it in either case. Check every group *before*
+    /// assigning any promotion. With no assignments, the only releases
+    /// above the reserve would be for optional new wants. Outside Steps
+    /// exclude potentially lent slots as a prompt could race us. Inside
+    /// use the exact same lending snapshot as promotions_with. Demand
+    /// replenishment runs separately and is never gated.
+    pub(in crate::experts) fn only_optional_promotions(&self, budget: usize, at: Option<&Unbegun>) -> bool {
+        budget > 0
+            && self.placer == crate::planning::Placer::Tier
+            && !at.is_some_and(Unbegun::lending)
+            && self.prompt_reads.is_empty()
+            && self.seeding.is_empty()
+            && !self.bank.lent().is_some_and(|(group, count)| count > 0 && !self.bank.usable(group, 0))
+            && !self.has_surrenders()
+            && (0..self.homes.len()).all(|group| {
+                self.group_tier_settled(group)
+                    && self.bank.covering_when(group, at.is_none()) >= self.reserve[group].max(self.demand_free_floor(group))
+            })
+    }
+
     /// Whether the ranking logged a read since promotions last withheld a
     /// want ([`Self::withheld`]).
     fn read_since_withheld(&self) -> bool {
@@ -2588,6 +2615,10 @@ impl Directory {
         }
         let lending = at.lending();
         let mut budget_left = budget;
+        let mut swaps = Vec::new();
+        if let Some(swap) = &mut self.mesh_swap {
+            swap.observe(at.next(), budget);
+        }
         let mut capped = false;
         let mut withheld = false;
         for group in 0..self.homes.len() {
@@ -2692,6 +2723,15 @@ impl Directory {
             capped |= short > budget_left;
             let releases = (self.reserve[group] + want_releases).saturating_sub(covering);
             if releases == 0 {
+                // Leave every ordinary assignment and reserve repair first
+                // claim on the budget. A deficit is diagnostic only: it can
+                // defer a new speculative hint but never displace a holding.
+                if self.mesh_swap.is_some() && promoted == 0 && want_releases > 0
+                    && demand_reserve > self.reserve[group] && total_free <= demand_reserve
+                    && covering == total_free
+                {
+                    swaps.push(mesh_r11::Proposal { group, free: total_free, candidate: wanted[0], victims });
+                }
                 continue;
             }
             let to_release: Vec<(usize, Leaving)> = {
@@ -2713,6 +2753,26 @@ impl Directory {
                 self.bank.release(group, record, at.into(), exit);
                 self.left_bank(layer, expert, None);
                 asked.releases.push(Release { group, record, layer, expert });
+            }
+        }
+        if !swaps.is_empty() {
+            // Rotate only the extra turnover. Earlier groups cannot monopolize
+            // the four credits, and normal promotion order stays unchanged.
+            let offset = (at.next() % swaps.len() as u64) as usize;
+            swaps.rotate_left(offset);
+            for proposal in swaps {
+                if budget_left == 0 {
+                    capped = true;
+                    break;
+                }
+                if let Some(release) = self.mesh_r12_release(at, proposal, &mut can_reuse) {
+                    asked.releases.push(release);
+                    budget_left -= 1;
+                } else {
+                    // A throttled want can stay in_top unchanged. Revisit it
+                    // on new evidence, never by spinning in the current turn.
+                    withheld = true;
+                }
             }
         }
         // What it took is asked for: only what changes after asks again,
@@ -2994,6 +3054,10 @@ impl Directory {
 
     /// The promotions every group has asked since the load.
     pub fn asked(&self) -> u64 {
+        // LinkMover reads this after dropping both the steps and transport locks.
+        if let Some(swap) = &self.mesh_swap {
+            swap.report(self.asked);
+        }
         self.asked
     }
 
@@ -3071,7 +3135,18 @@ impl Directory {
         target_step: Step,
         can_reuse: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        self.bank.free_stage_slot_with(group, target_step, can_reuse)
+        // The live mover also checks before ranking carryovers / checking
+        // served steps. Keep the slot API safe for any other optional caller.
+        if self.defer_optional_stage(group, target_step, HintCheck::Slot) {
+            return None;
+        }
+        let slot = self.bank.free_stage_slot_with(group, target_step, can_reuse)?;
+        // Only a new optional hint is skippable. Existing owners and the
+        // separate NVMe wait path below keep their normal lifetimes.
+        if self.mesh_swap.as_ref().is_some_and(|swap| swap.defer_hint(group, target_step)) {
+            return None;
+        }
+        Some(slot)
     }
 
     /// [`Self::free_stage_slot_with`], falling back to borrowing an unpinned,
@@ -3208,6 +3283,9 @@ impl Directory {
         let bank = &mut self.bank;
         let last_visits = &self.last_visits;
         let promoted = steps.unresolved(progress, |unresolved| bank.promoted(completed, |stack| unresolved.from(last_visits[stack])));
+        if let Some(swap) = &mut self.mesh_swap {
+            swap.completed += promoted.len() as u64;
+        }
         promoted
             .into_iter()
             .map(|((layer, expert), record, tier)| {
@@ -3226,6 +3304,9 @@ impl Directory {
     /// the record is free, as nothing maps it.
     pub fn unpromoted(&mut self, group: usize, record: BankRecord) {
         let ((layer, expert), tier) = self.bank.unpromoted(group, record);
+        if let Some(swap) = &mut self.mesh_swap {
+            swap.cancelled += 1;
+        }
         if let Some(tier) = tier {
             self.tier(layer).unhold(tier.0);
         }
@@ -3865,6 +3946,14 @@ impl Directory {
                             || staged_uses > victim_uses
                             || (staged_uses >= victim_uses && victim_unwanted);
                         if beats_victim {
+                            // The demand already ran. A marginal swap can be
+                            // skipped by the normal deferred release path,
+                            // preserving pins, free-floor progress and the
+                            // victim for a stronger challenger in this batch.
+                            if self.prompt_reads.is_empty() && reuse.retain_hot(victim, victim_uses, staged_uses) {
+                                super::mesh_expert_totals().hot_swap_kept.fetch_add(1, Ordering::Relaxed);
+                                return Decision::Release;
+                            }
                             victims.pop_front();
                             return Decision::PromoteAndEvict { victim, victim_record };
                         }
@@ -3878,7 +3967,7 @@ impl Directory {
         };
 
         // Phase 2: apply promotions, victim swaps, and releases outside `reuse_now()`.
-        let mut promoted_any = false;
+        let mut promoted_count = 0u64;
         for (&(group, record, staged, can_reuse), decision) in batch.iter().zip(decisions) {
             match decision {
                 Decision::PromoteOnly => {
@@ -3894,7 +3983,7 @@ impl Directory {
                             self.time.lock().moved(group, Tier::COMPUTE);
                             self.tier(layer).banked(staged);
                             self.resettle(layer, expert);
-                            promoted_any = true;
+                            promoted_count += 1;
                             continue;
                         }
                     }
@@ -3950,7 +4039,7 @@ impl Directory {
                                 if let Some(slot_a) = reclaimed_slot {
                                     reclaimed_host_slots.push((group, slot_a as usize));
                                 }
-                                promoted_any = true;
+                                promoted_count += 1;
                                 continue;
                             }
                             // If `staged` came from NVMe (not in HostTier), `V + H + 1`
@@ -3974,7 +4063,7 @@ impl Directory {
                                     self.time.lock().moved(group, Tier::COMPUTE);
                                     self.tier(layer).banked(staged);
                                     self.resettle(layer, expert);
-                                    promoted_any = true;
+                                    promoted_count += 1;
                                     continue;
                                 }
                             }
@@ -3993,7 +4082,7 @@ impl Directory {
                                 self.time.lock().moved(group, Tier::COMPUTE);
                                 self.tier(layer).banked(staged);
                                 self.resettle(layer, expert);
-                                promoted_any = true;
+                                promoted_count += 1;
                                 continue;
                             }
                         }
@@ -4005,7 +4094,10 @@ impl Directory {
                 }
             }
         }
-        promoted_any
+        if promoted_count > 0 && super::mesh_hot_experts_enabled() {
+            super::mesh_expert_totals().demand_promoted.fetch_add(promoted_count, Ordering::Relaxed);
+        }
+        promoted_count > 0
     }
 
     /// Release an unpromoted or aborted `Record::DemandLanding` slot: returns

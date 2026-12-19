@@ -3,6 +3,30 @@ use std::sync::Arc;
 
 pub const HISTORY_WIDTH: usize = 64;
 
+/// Keep the public mask snapshots and non-greedy paths unchanged. Only the
+/// CUDA mesh sampling experiment can omit a provably redundant mask.
+pub(crate) fn mask_for_spec(
+    constraint: Option<&dyn Constraint>,
+    sampling: Sampling,
+    shaping: Shaping,
+) -> Result<Option<Arc<[u32]>>, String> {
+    let Some(constraint) = constraint else {
+        return Ok(None);
+    };
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if sampling == Sampling::Greedy
+        && shaping.temperature == 0.0
+        && !shaping.uses_history()
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("MAGNITUDE_MESH_GPU_SAMPLE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        })
+    {
+        constraint.selection_mask()
+    } else {
+        constraint.mask().map(Some)
+    }
+}
+
 pub fn selection_history(
     accepted: &[TokenId],
     proposal_prefix: &[TokenId],
@@ -36,10 +60,7 @@ pub fn verification_selects(
     let mut poisoned = false;
     let mut selects = Vec::with_capacity(proposal.len() + 1);
     for row in 0..=proposal.len() {
-        let mask = preview
-            .as_ref()
-            .map(|constraint| constraint.mask())
-            .transpose()?;
+        let mask = mask_for_spec(preview.as_deref(), sampling, shaping)?;
         selects.push(SelectSpec {
             sampling,
             seed,

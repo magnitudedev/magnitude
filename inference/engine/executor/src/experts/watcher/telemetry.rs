@@ -1150,6 +1150,9 @@ impl GroupFacts {
 /// and its group reads of the places a group holds, the layer's `experts`
 /// words each.
 struct Routing {
+    // Resident record pitches from the tier allocation, including padding.
+    // These estimate the payload of the selected records, not PCIe traffic.
+    mesh_tier_pitches: Option<Vec<u64>>,
     maps: Vec<(usize, crate::experts::map::MapView)>,
     stacks: Vec<usize>,
     records: Vec<Words>,
@@ -2443,6 +2446,8 @@ impl RouteStats {
 /// What serving and steps record of the load, and the routing they read.
 pub(super) struct Telemetry {
     routing: Routing,
+    /// Per-bank cadence, independent of single-request and prompt traffic.
+    mesh_group_samples: AtomicU64,
     /// Every streamed layer's key records ([`KeyRecords`](super::routes::KeyRecords)),
     /// and the trace of a load recording its routes.
     keys: super::routes::KeyRecords,
@@ -2528,6 +2533,8 @@ pub(super) struct Telemetry {
     own_masked: AtomicBool,
     own_start: AtomicUsize,
     own_end: AtomicUsize,
+    hot_stacks: AtomicUsize,
+    hot_records: AtomicUsize,
     /// Whether a block's span is the device's cost of its work: its backend
     /// times spans of a graph run (`seismic::BackendName::times_spans`) and
     /// its parks wait inside kernels (`parks_in_kernels`). Where parks are
@@ -2754,6 +2761,7 @@ impl Telemetry {
             stands,
             ranking,
             routing: Routing {
+                mesh_tier_pitches: resident.clone(),
                 maps: layers.iter().map(|layer| (layer.group, layer.map.clone())).collect(),
                 stacks: layers.iter().map(|layer| layer.stack).collect(),
                 records: layers.iter().map(|layer| layer.routing.clone()).collect(),
@@ -2818,6 +2826,7 @@ impl Telemetry {
             target_vram_slots,
             host_slots,
             live_steps: AtomicU64::new(0),
+            mesh_group_samples: AtomicU64::new(0),
             stack: Mutex::new(stack),
             shadows,
             shadows_needed,
@@ -2836,6 +2845,8 @@ impl Telemetry {
             own_masked: AtomicBool::new(false),
             own_start: AtomicUsize::new(0),
             own_end: AtomicUsize::new(0),
+            hot_stacks: AtomicUsize::new(0),
+            hot_records: AtomicUsize::new(0),
             spans,
             sampled: Mutex::new(BTreeMap::new()),
             engagement: DriveEngagement::default(),
@@ -2869,6 +2880,11 @@ impl Telemetry {
         }
     }
 
+    pub(super) fn set_hot_experts(&self, stacks: usize, records: usize) {
+        self.hot_records.store(records, Ordering::Relaxed);
+        self.hot_stacks.store(stacks, Ordering::Release);
+    }
+
     #[inline]
     fn owns_expert(&self, layer: usize, expert: usize) -> bool {
         if !self.own_masked.load(Ordering::Acquire) || self.routing.draft[layer] {
@@ -2877,6 +2893,100 @@ impl Telemetry {
         let start = self.own_start.load(Ordering::Relaxed);
         let end = self.own_end.load(Ordering::Relaxed);
         (start..end).contains(&expert)
+    }
+
+    /// Sample the already-owned routing mirror before exact() removes front
+    /// rows. A shared route is an opportunity, not proof of transferred bytes.
+    /// Source -1 (missing) has no physical record and is never a shared group.
+    fn sample_mesh_groups(
+        &self,
+        sequence: Step,
+        placed: &[(crate::operation::RequestId, u64)],
+        records: &[RoutingRecord],
+    ) {
+        let selected = self.routing.selected;
+        if selected == 0 || placed.len() < 2 || placed.len() > 32
+            || placed.iter().all(|row| row.0 == placed[0].0)
+        {
+            return;
+        }
+        let sample = self.mesh_group_samples.fetch_add(1, Ordering::Relaxed);
+        if sample >= 2 && sample % 128 != 0 {
+            return;
+        }
+        let mut lane_bits = [0u32; 32];
+        for (row, &(id, _)) in placed.iter().enumerate() {
+            let first = placed[..row].iter().position(|p| p.0 == id).unwrap_or(row);
+            lane_bits[row] = 1u32 << first;
+        }
+        let lanes = lane_bits.iter().fold(0u32, |m, &bit| m | bit).count_ones();
+        let (mut layers, mut choices, mut unresolved, mut unique) = (0usize, 0usize, 0usize, 0usize);
+        let (mut host_choices, mut host_unique, mut cross, mut cross_host) = (0usize, 0usize, 0usize, 0usize);
+        let (mut host_bytes, mut repeated_bytes, mut max_misses) = (0u64, 0u64, 0usize);
+        let mut groups = std::collections::HashMap::<(i32, i32), u32>::new();
+        for (layer, record) in records.iter().enumerate() {
+            if self.routing.draft[layer] || record.count() != placed.len() * selected {
+                continue;
+            }
+            layers += 1;
+            groups.clear();
+            let before = (host_choices, host_unique);
+            for (idx, (expert, source)) in record.choices().enumerate() {
+                if expert < 0 || !self.owns_expert(layer, expert as usize) {
+                    continue;
+                }
+                if source == -1 {
+                    unresolved += 1;
+                    continue;
+                }
+                choices += 1;
+                host_choices += usize::from(source <= -2);
+                *groups.entry((expert, source)).or_default() |= lane_bits[idx / selected];
+            }
+            unique += groups.len();
+            for (&(_, source), &mask) in &groups {
+                let extra = mask.count_ones() as usize - 1;
+                cross += extra;
+                if source <= -2 {
+                    host_unique += 1;
+                    cross_host += extra;
+                }
+            }
+            let misses = host_unique - before.1;
+            max_misses = max_misses.max(misses);
+            if let Some(pitches) = self.routing.mesh_tier_pitches.as_ref() {
+                host_bytes += misses as u64 * pitches[layer];
+                repeated_bytes += (host_choices - before.0 - misses) as u64 * pitches[layer];
+            }
+        }
+        eprintln!("mesh-tier-payload step={sequence} lanes={lanes} rows={} known={} unique_bytes={host_bytes} repeated_bytes={repeated_bytes} max_layer_unique={max_misses}",
+            placed.len(), self.routing.mesh_tier_pitches.is_some());
+        let hot_stacks = self.hot_stacks.load(Ordering::Acquire);
+        let hot_records = self.hot_records.load(Ordering::Relaxed);
+        let own_start = self.own_start.load(Ordering::Relaxed);
+        let own_end = if hot_stacks > 0 && !self.own_masked.load(Ordering::Acquire) {
+            self.routing.experts.iter().zip(&self.routing.draft)
+                .filter_map(|(&experts, &draft)| (!draft).then_some(experts)).max().unwrap_or(0)
+        } else {
+            self.own_end.load(Ordering::Relaxed)
+        };
+        let totals = crate::experts::mesh_expert_totals();
+        eprintln!(
+            "mesh-expert-routes step={sequence} owned={own_start}..{own_end} lanes={lanes} rows={} layers={layers} sourced={choices} unique={unique} cross_request={cross} host_choices={host_choices} host_unique={host_unique} host_cross_request={cross_host} unresolved={unresolved} process_direct_prepared={} process_staged_prepared={} process_reactor_landings={} process_dma_fresh={} process_dma_joined={} process_dma_overflow={} process_host_us={} hot_experts={} hot_stacks={hot_stacks} hot_records={hot_records} process_target_reads={} process_hot_reads={} process_hot_swap_kept={} process_demand_promoted={}",
+            placed.len(),
+            totals.direct_prepared.load(Ordering::Relaxed),
+            totals.staged_prepared.load(Ordering::Relaxed),
+            totals.reactor_landings.load(Ordering::Relaxed),
+            totals.dma_fresh.load(Ordering::Relaxed),
+            totals.joined.load(Ordering::Relaxed),
+            totals.overflow.load(Ordering::Relaxed),
+            totals.host_ns.load(Ordering::Relaxed) / 1000,
+            hot_stacks > 0,
+            totals.target_reads.load(Ordering::Relaxed),
+            totals.hot_reads.load(Ordering::Relaxed),
+            totals.hot_swap_kept.load(Ordering::Relaxed),
+            totals.demand_promoted.load(Ordering::Relaxed),
+        );
     }
 
     fn layer_owned_ranges(&self) -> Option<Arc<[Option<(usize, usize)>]>> {
@@ -3425,6 +3535,11 @@ impl Telemetry {
                 }
                 let selected = self.routing.selected;
                 let records = self.records(steps, sequence, draft);
+                if !draft && (crate::experts::mesh_expert_group_enabled() || crate::experts::mesh_hot_experts_enabled()) {
+                    if let Some(launch) = decoded.launch {
+                        self.sample_mesh_groups(sequence, launch.placed(), &records);
+                    }
+                }
                 // Actual physical row count dispatched for this step (including
                 // front rows), used to train the matching narrow/wide DMA gate lane.
                 let physical_rows = decoded

@@ -79,6 +79,13 @@ pub trait Constraint: Send {
     fn stage(&self, tokens: &[TokenId]) -> Result<Box<dyn Constraint>, String>;
     fn forced(&self, limit: usize) -> Result<Vec<TokenId>, String>;
     fn mask(&self) -> Result<std::sync::Arc<[u32]>, String>;
+
+    /// Selection-only representation. None means every in-vocabulary token
+    /// is selectable at this position. Grammar matchers keep their exact mask
+    /// (including an empty set), and errors propagate unchanged.
+    fn selection_mask(&self) -> Result<Option<Arc<[u32]>>, String> {
+        self.mask().map(Some)
+    }
 }
 
 /// Accepted token counts, including EOS and tokens suppressed by host stops.
@@ -577,6 +584,76 @@ impl Generation {
 
     fn reusable_prefixes(&self) -> bool {
         matches!(self.prefix_reuse, PrefixReuse::Reusable { .. })
+    }
+
+    /// Adopt a live peer's numerical prefix between plain-text prefill rounds.
+    /// The owner installs a fork of the matching physical checkpoint on success.
+    /// Never skip a final prompt row, replay, forced run or draft state.
+    pub fn adopt_mesh_prefix(&mut self, peer: &Self) -> bool {
+        let pos = peer.resident_position;
+        let ready = |g: &Self| {
+            g.resident && g.reusable_prefixes() && g.options.method == MethodChoice::Plain
+                // After the first prompt chunk the logical path already
+                // includes the full prompt. KV residency still trails it.
+                && (g.resident_position..=g.prompt.len()).contains(&g.accepted_position)
+                && g.resident_position >= g.reconciliation_target
+                && g.resident_position < g.prompt.len()
+                && g.generated.is_empty() && g.finish.is_none()
+                && g.active_pass.is_none() && g.layout.spans().is_empty()
+        };
+        if !ready(self) || !ready(peer)
+            || pos <= self.resident_position || pos >= self.prompt.len()
+            || !self.layout.boundary(pos) || !peer.layout.boundary(pos)
+            || self.prefix_partition() != peer.prefix_partition()
+            || self.prompt[..pos] != peer.prompt[..pos]
+            || self.coordinates.len() < pos || peer.coordinates.len() < pos
+            || self.coordinates.coordinates()[..pos] != peer.coordinates.coordinates()[..pos]
+        {
+            return false;
+        }
+        let Ok(MethodCheckpoint::Plain) = peer.method_checkpoint() else { return false; };
+        let Ok(restored) = self.method_at(pos, &MethodCheckpoint::Plain) else { return false; };
+        // Account only the rows this request actually avoided computing.
+        self.cached_tokens += pos - self.resident_position;
+        self.method = restored;
+        self.reconciliation_target = pos;
+        self.resident_position = pos;
+        self.accepted_position = self.accepted_position.max(pos);
+        true
+    }
+
+    /// Adopt only a live MTP peer's exact state. The worker must also fork
+    /// the matching target and head leases before publishing this change.
+    /// Never transplant the peer's output, RNG or sampler into this request.
+    pub fn adopt_mesh_mtp_prefix(&mut self, peer: &Self, checkpoint: &MethodCheckpoint) -> bool {
+        let pos = peer.resident_position;
+        let ready = |g: &Self| g.resident && g.reusable_prefixes()
+            && matches!(g.options.method, MethodChoice::Mtp { .. })
+            && (g.resident_position..=g.prompt.len()).contains(&g.accepted_position)
+            && g.resident_position >= g.reconciliation_target
+            && g.resident_position < g.prompt.len()
+            && g.generated.is_empty() && g.finish.is_none() && g.active_pass.is_none()
+            && g.layout.spans().is_empty() && !g.chains();
+        if !ready(self) || !ready(peer)
+            || self.options.method != peer.options.method
+            || self.method_identity() != peer.method_identity()
+            || !matches!(checkpoint,MethodCheckpoint::Mtp(_))
+            || pos <= self.resident_position || pos >= self.prompt.len()
+            || !self.layout.boundary(pos) || !peer.layout.boundary(pos)
+            || self.prefix_partition() != peer.prefix_partition()
+            || self.prompt[..pos] != peer.prompt[..pos]
+            || self.coordinates.len() < pos || peer.coordinates.len() < pos
+            || self.coordinates.coordinates()[..pos] != peer.coordinates.coordinates()[..pos]
+            || !checkpoint.resumes(peer.options.method,pos,peer.prompt.get(pos).copied())
+            || !peer.method_checkpoint().is_ok_and(|c| &c == checkpoint)
+        { return false; }
+        let Ok(restored) = self.method_at(pos,checkpoint) else { return false; };
+        self.cached_tokens += pos - self.resident_position;
+        self.method = restored;
+        self.reconciliation_target = pos;
+        self.resident_position = pos;
+        self.accepted_position = self.accepted_position.max(pos);
+        true
     }
 
     fn priming_horizon(&self, boundary: usize) -> usize {
@@ -1471,11 +1548,11 @@ impl Generation {
             .uses_history()
             .then(|| selection_history(&self.generated, &[]))
             .transpose()?;
-        let first_mask = self
-            .constraint
-            .as_ref()
-            .map(|constraint| constraint.mask())
-            .transpose()?;
+        let first_mask = shaping::mask_for_spec(
+            self.constraint.as_deref(),
+            self.options.sampling,
+            self.options.shaping,
+        )?;
         (0..count)
             .map(|index| {
                 Ok(SelectSpec {
@@ -1704,6 +1781,13 @@ impl Generation {
     /// Live adaptive drafting snapshot for runtime drafter memory yield.
     pub fn draft_runtime_stats(&self) -> Option<DraftRuntimeStats> {
         self.method_factory.draft_runtime_stats()
+    }
+
+    /// A fused head needs an unconsumed anchor, no pending proposal and
+    /// a proposal round. A forced run of four is not a four-row draft.
+    pub fn can_start_fresh_host_draft(&self, allowance: usize) -> bool {
+        self.method.fresh_host_draft() && matches!(self.plan_round(allowance),
+            Ok(RoundPlan::Propose { limit }) if limit.checked_add(1) == Some(allowance))
     }
 
     /// Whether this generation uses runtime adaptive drafting control.
@@ -2406,6 +2490,99 @@ mod method_choice_tests {
 mod seal_front_pass_real_pricing_tests {
     use super::*;
     use magnitude_executor::StreamedVerifyPrior;
+
+    #[test]
+    fn mesh_prefix_identity_and_accounting() {
+        let new = |last, pos| {
+            let mut g = Generation::new(
+                vec![TokenId(1),TokenId(2),TokenId(3),TokenId(last)],
+                InputLayout::new(4, vec![]).unwrap(),
+                Options {
+                    max_tokens: 32, output_capacity: 32, context_limit: 128, vocabulary: 1024,
+                    stop_tokens: BTreeSet::new(), suppressed_tokens: BTreeSet::new(),
+                    sampling: Sampling::Greedy, shaping: Shaping { temperature: 0.0, ..Shaping::default() }, seed: 0,
+                    forced_quantum: 0, method: MethodChoice::Plain,
+                    end_of_generation: EndOfGeneration::Stop, reasoning_budget: None,
+                }, None,
+            ).unwrap();
+            g.resident = true;
+            g.resident_position = pos;
+            g.accepted_position = pos;
+            g
+        };
+        struct NoFeatures;
+        impl FeatureReader for NoFeatures {
+            fn read(&mut self, _: &magnitude_executor::FeatureSpan)
+                -> Result<magnitude_executor::FeatureRows, String> {
+                Err("plain text must not require hidden states".into())
+            }
+        }
+        let prefill = |g: Generation, rows| {
+            let Ok(RoundStart::Target(step)) = g.start_round(RequestId(1), rows, FrontGrant::Plain)
+                else { panic!("plain prefill round expected"); };
+            let tr = step.prepare_round_transition(RequestId(1), &[], Vec::new(), None,
+                &mut NoFeatures).unwrap();
+            step.commit(tr).0
+        };
+        let peer = prefill(new(4, 0), 3);
+        let mut g = prefill(new(5, 0), 1);
+        assert!(g.adopt_mesh_prefix(&peer));
+        assert_eq!(g.accepted_position(), 4);
+        assert_eq!((g.resident_position(), g.detailed_usage().cached_tokens), (3, 2));
+        assert!(!g.adopt_mesh_prefix(&peer));
+        let Ok(RoundStart::Target(last)) = g.start_round(RequestId(2), 4, FrontGrant::Plain)
+            else { panic!("missing final prompt row"); };
+        assert_eq!(&last.round_forward().tokens[..], &[TokenId(5)]);
+        assert_eq!(last.round_forward().selects.len(), 1);
+        assert!(!new(5, 0).adopt_mesh_prefix(&new(5, 4)));
+        let mut other = new(5, 0);
+        other.prefix_reuse = PrefixReuse::Transient;
+        assert!(!other.adopt_mesh_prefix(&peer));
+        other.prefix_reuse = PrefixReuse::Reusable { partition: Some(Arc::from("other")) };
+        assert!(!other.adopt_mesh_prefix(&peer));
+        other.prefix_reuse = PrefixReuse::Reusable { partition: None };
+        other.prompt[1] = TokenId(8);
+        assert!(!other.adopt_mesh_prefix(&peer));
+        other.prompt[1] = TokenId(2);
+        other.coordinates = PromptCoordinates::new(vec![[9;3];4],10).unwrap();
+        assert!(!other.adopt_mesh_prefix(&peer));
+        assert_eq!((other.resident_position(), other.detailed_usage().cached_tokens), (0, 0));
+    }
+
+    #[test]
+    fn mesh_r24_adopt_live_mtp_counts_only_new_rows_and_refuses_mismatch() {
+        let make = |pos: usize, partition: &str, second: u32, next: u32| {
+            let options = Options {
+                max_tokens: 32, output_capacity: 32, context_limit: 128, vocabulary: 1024,
+                stop_tokens: BTreeSet::new(), suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy, shaping: Shaping { temperature: 0.0, ..Shaping::default() },
+                seed: 0, forced_quantum: 0, method: MethodChoice::Mtp {proposals: 3},
+                end_of_generation: EndOfGeneration::Stop, reasoning_budget: None,
+            };
+            let mut g = Generation::new_with_method(
+                vec![TokenId(1), TokenId(second), TokenId(3), TokenId(next)],
+                InputLayout::new(4, vec![]).unwrap(), options, None,
+                Arc::new(Mtp::new("test-mesh-mtp",3).unwrap().with_deferred_prefill_priming(16))
+            ).unwrap();
+            g.set_prefix_reuse(PrefixReuse::Reusable {partition:Some(Arc::from(partition))}).unwrap();
+            let state=MethodCheckpoint::Mtp(crate::method::DraftCheckpoint::trailing_at(pos));
+            g.resume_at(Some((pos,&state))).unwrap();
+            g.cached_tokens = 0;
+            g
+        };
+        let peer=make(3,"shared",2,4);
+        let checkpoint=peer.method_checkpoint().unwrap();
+        let mut g=make(1,"shared",2,5);
+        assert!(!g.adopt_mesh_mtp_prefix(&peer,&MethodCheckpoint::Plain));
+        assert!(!g.adopt_mesh_mtp_prefix(&peer,&MethodCheckpoint::Mtp(crate::method::DraftCheckpoint::trailing_at(2))));
+        assert!(!g.adopt_mesh_mtp_prefix(&make(3,"other",2,4),&checkpoint));
+        assert!(!g.adopt_mesh_mtp_prefix(&make(3,"shared",7,4),&checkpoint));
+        assert_eq!((g.resident_position(),g.detailed_usage().cached_tokens),(1,0));
+        assert!(g.adopt_mesh_mtp_prefix(&peer,&checkpoint));
+        assert!(!g.adopt_mesh_mtp_prefix(&peer,&checkpoint));
+        assert_eq!((g.resident_position(),g.detailed_usage().cached_tokens),(3,2));
+        assert_eq!(g.method_checkpoint().unwrap(),checkpoint);
+    }
 
     fn fronting_generation(proposals: usize, chain: Vec<Guess>) -> Generation {
         let options = Options {

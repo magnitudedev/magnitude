@@ -140,6 +140,8 @@ pub enum CachePolicy {
 pub struct Reader {
     pub(crate) file: Arc<SourceFile>,
     pub(crate) volume: VolumeReads,
+    /// Selected by open file identity once at construction, shared by clones.
+    ple_pages: bool,
     /// Its claim on the pool's workers, while any clone of it or any
     /// request it made lives ([`scheduler::Need`]).
     need: Arc<scheduler::Need>,
@@ -187,6 +189,7 @@ impl Reader {
         let volume = VolumeReads::of(file, urgent)?;
         Ok(Self {
             file: Arc::new(SourceFile { path, size: source.size(), through }),
+            ple_pages: crate::ple_pages::select(file, source.size(), policy, urgent.is_some()),
             need: scheduler::need(&volume),
             volume,
             outstanding: Arc::default(),
@@ -336,7 +339,7 @@ impl Reader {
     /// wait for those in flight.
     pub unsafe fn request(&self, ranges: Vec<Range>, want: Want) -> Result<Handle, Error> {
         // SAFETY: the caller's.
-        unsafe { scheduler::request(&self.file, &self.volume, &self.need, &self.outstanding, ranges, want) }
+        unsafe { scheduler::request(&self.file, &self.volume, &self.need, &self.outstanding, ranges, want, self.ple_pages) }
     }
 }
 

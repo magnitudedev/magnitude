@@ -2242,6 +2242,11 @@ impl ModelLoadPlan {
         self
     }
 
+    /// Only mesh ranks receive a rank-local target readout at preparation.
+    pub(crate) fn has_sharded_target_readout(&self) -> bool {
+        self.target_readout_vocabulary.is_some()
+    }
+
     /// The vocabulary width of the target's readout and token selection:
     /// this rank's sharded readout slice when set, otherwise the model's
     /// full active vocabulary.

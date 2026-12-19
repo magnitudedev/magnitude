@@ -1535,6 +1535,59 @@ pub(crate) fn merge_set_seeded_tiered(plans: &[PrefillPlan]) -> Vec<(i32, i32)> 
         .collect()
 }
 
+/// Small index into Phase A's existing first-seen arrays. Physical host
+/// records are unique only within this layer and flight. The multiplicative
+/// hash is an index hint, never an identity. Collisions compare full keys.
+/// At most 192 choices occupy 256 slots. Wider shapes use the stock path.
+struct MeshTierIndex([u8; 256]);
+
+impl MeshTierIndex {
+    fn new(count: usize) -> Option<Self> {
+        (16..=192).contains(&count).then(|| Self([0; 256]))
+    }
+
+    #[inline]
+    fn add(&mut self, records: &mut Vec<usize>, hits: &mut Vec<(usize, usize)>, record: usize) {
+        let mut pos = ((record as u32).wrapping_mul(0x9e37_79b1) >> 24) as usize;
+        loop {
+            let index = self.0[pos] as usize;
+            if index == 0 {
+                records.push(record);
+                hits.push((record, 1));
+                self.0[pos] = records.len() as u8;
+                return;
+            }
+            if records[index - 1] == record {
+                hits[index - 1].1 += 1;
+                return;
+            }
+            pos = (pos + 1) & 255;
+        }
+    }
+}
+
+#[test]
+fn mesh_tier_index_keeps_first_seen_order_full_keys_and_counts() {
+    assert!(MeshTierIndex::new(193).is_none());
+    assert!(MeshTierIndex::new(15).is_none());
+    for count in [16, 50, 64, 100, 160, 192] {
+        let mut index = MeshTierIndex::new(count).unwrap();
+        let (mut keys, mut hits) = (Vec::new(), Vec::new());
+        let mut expected = Vec::<(usize, usize)>::new();
+        for c in 0..count {
+            let key = if c % 5 == 0 { 0 } else { c * 256 };
+            index.add(&mut keys, &mut hits, key);
+            if let Some(item) = expected.iter_mut().find(|item| item.0 == key) {
+                item.1 += 1;
+            } else {
+                expected.push((key, 1));
+            }
+        }
+        assert_eq!(keys, expected.iter().map(|pair| pair.0).collect::<Vec<_>>());
+        assert_eq!(hits, expected);
+    }
+}
+
 /// Single-authority route census for one `(step, layer)` decode execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DecodeLayerCensus {
@@ -4037,6 +4090,14 @@ impl ExpertTransport {
         let mut dma_sources = Vec::with_capacity(count);
         let mut unique_a: Vec<(usize, usize)> = Vec::new(); // (tier_record, hit_count)
         let mut unique_gpu_tiers: Vec<usize> = Vec::new();
+        // Group before slot claims. One lookup replaces two independent
+        // linear scans per activated choice. The serving order and leases
+        // remain those of issue_batch, including joins, overflow and file I/O.
+        let mut mesh_index = if rows > 1 && !direct_tier && super::mesh_expert_group_enabled() {
+            MeshTierIndex::new(count)
+        } else {
+            None
+        };
         let mut unique_cpu_sites: Vec<i32> = Vec::new();
         let is_resident_slot = |w: i32| -> Option<usize> {
             if w < 0 {
@@ -4084,14 +4145,18 @@ impl ExpertTransport {
             dma_sources.push(effective_word);
             if effective_word <= -2 {
                 let tier_record = (-2i64 - i64::from(effective_word)) as usize;
-                if !unique_gpu_tiers.contains(&tier_record) {
-                    unique_gpu_tiers.push(tier_record);
-                }
-                if !direct_tier {
-                    if let Some(entry) = unique_a.iter_mut().find(|(tr, _)| *tr == tier_record) {
-                        entry.1 += 1;
-                    } else {
-                        unique_a.push((tier_record, 1));
+                if let Some(index) = &mut mesh_index {
+                    index.add(&mut unique_gpu_tiers, &mut unique_a, tier_record);
+                } else {
+                    if !unique_gpu_tiers.contains(&tier_record) {
+                        unique_gpu_tiers.push(tier_record);
+                    }
+                    if !direct_tier {
+                        if let Some(entry) = unique_a.iter_mut().find(|(tr, _)| *tr == tier_record) {
+                            entry.1 += 1;
+                        } else {
+                            unique_a.push((tier_record, 1));
+                        }
                     }
                 }
             }

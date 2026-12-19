@@ -11,7 +11,7 @@ use magnitude_executor::{
 };
 use magnitude_generation::{
     FinishReason, FrontGrant, Generation, Method, MethodCheckpoint, MethodEffects, OutputToken,
-    PrefixReuse, RoundStart, StartedRound,
+    PrefixReuse, PreparedGenerationTransition, RoundStart, StartedRound,
 };
 use magnitude_scheduler::{
     owner::{AdmissionError, Owner, Ran, Status},
@@ -28,7 +28,10 @@ use magnitude_scheduler::{
     worker::{Driven, Event, Reread, Wakes},
     ServiceLimits,
 };
-use magnitude_state::{MeshCheckpoint, MeshSequenceState};
+use magnitude_state::MeshSequenceState;
+#[path = "head_prefix.rs"]
+mod head_prefix;
+use head_prefix::Checkpoint as MeshCheckpoint;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
@@ -489,18 +492,6 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
                 }
             }
         };
-        if let magnitude_executor::Outcome::Head { proposals, .. } = &outcome {
-            let drafted: Vec<TokenId> = proposals
-                .iter()
-                .filter_map(|sel| match sel {
-                    magnitude_executor::Selected::Token(tok) => Some(*tok),
-                    _ => None,
-                })
-                .collect();
-            if !drafted.is_empty() {
-                executor.notify_draft_tokens(request_id, &drafted);
-            }
-        }
         let transition = match generation.prepare_method_transition(&op, &outcome) {
             Ok(t) => t,
             Err(err) => {
@@ -510,8 +501,36 @@ fn run_sharded_head_operations<E: ShardedExecutorOps>(
         };
         generation.commit_method_transition(transition);
         *head_seq_slot = Some(next_head_seq);
+        notify_head_tokens(executor, request_id, &outcome);
     }
     Ok(())
+}
+
+fn notify_head_tokens<E: ShardedExecutorOps>(executor: &E, id: RequestId, outcome: &magnitude_executor::Outcome) {
+    if let magnitude_executor::Outcome::Head { proposals, .. } = outcome {
+        let drafted: Vec<TokenId> = proposals.iter().filter_map(|sel| match sel {
+            magnitude_executor::Selected::Token(tok) => Some(*tok),
+            _ => None,
+        }).collect();
+        if !drafted.is_empty() {
+            executor.notify_draft_tokens(id, &drafted);
+        }
+    }
+}
+
+/// Group by the actual controller grant. Multiple operations may depend on
+/// earlier head entries in the same request, so keep their serial ordering.
+fn mesh_head_width(request: RequestId, position: usize, ops: &[Operation]) -> Option<usize> {
+    match ops {
+        [Operation::Head {
+            request: id,
+            phase: magnitude_executor::HeadPhase::Generation,
+            form: magnitude_executor::DraftForm::Chained,
+            conditioning: magnitude_executor::HeadFeatures::Host(_),
+            position: pos, proposals, ..
+        }] if *id == request && *pos == position && !proposals.is_empty() => Some(proposals.len()),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -589,9 +608,118 @@ impl ShardedOutputBuffer {
     }
 }
 
+#[path = "mesh_policy.rs"]
+mod mesh_policy;
+#[path = "mesh_depth.rs"]
+mod mesh_depth;
+
+/// Owned by a single call to try_mesh_decode. Only a successfully committed
+/// five-slot head may fill it. A rejected batch, split, serial retry, stale
+/// target or declined proposal must use the original pre-draft grants.
+struct K3Wave {
+    ids: [RequestId; 5],
+    target_rows: usize,
+    deferred_routes: bool,
+    confidence: [Option<[f32; 3]>; 5],
+}
+
+impl K3Wave {
+    fn can_open<'a>(mut lanes: impl ExactSizeIterator<Item = &'a Generation>) -> bool {
+        lanes.len() == 5 && lanes.all(|g| !g.is_adaptive_draft() && g.can_start_fresh_host_draft(4))
+    }
+
+    fn valid_anchor(round: &StartedRound) -> bool {
+        let f = round.round_forward();
+        f.kind == magnitude_executor::WorkKind::Decode
+            && f.tokens.len() == 1 && f.selects.len() == 1 && f.committed == 1
+            && f.demand.computes_features()
+            && f.prime.is_none() && f.front.is_empty() && f.chain.is_none()
+    }
+
+    /// Only after all five full K3 heads reconciled, before starting any
+    /// other target. An allowance of one asks the fixed drafter to offer an
+    /// empty prefix. Keep ordinary grants on refusal. A future method which
+    /// asks for more work must have that work drained by the owner.
+    fn try_anchor(
+        id: RequestId,
+        slot: &mut Option<Generation>,
+    ) -> Result<Option<StartedRound>, Vec<Operation>> {
+        let Some(g) = slot.as_ref() else { return Ok(None) };
+        if g.is_adaptive_draft()
+            || g.method_choice() != (magnitude_generation::MethodChoice::Mtp { proposals: 3 })
+            || g.can_start_fresh_host_draft(4)
+            || g.publication_bound(4) != Ok(4)
+            || g.publication_bound(1) != Ok(1)
+        {
+            return Ok(None);
+        }
+        let generation = slot.take().expect("checked generation");
+        match generation.start_round(id, 1, FrontGrant::Plain) {
+            Ok(RoundStart::Target(round)) if Self::valid_anchor(&round) => Ok(Some(round)),
+            Ok(RoundStart::Target(round)) => {
+                *slot = Some(round.abandon());
+                Ok(None)
+            }
+            Ok(RoundStart::Method(generation, ops)) => {
+                *slot = Some(generation);
+                Err(ops)
+            }
+            Err((generation, _)) => {
+                *slot = Some(generation);
+                Ok(None)
+            }
+        }
+    }
+
+    // Route predictions are optional. Never patch a head result, a sealed
+    // verification or a request history just to improve a prefetch estimate.
+    fn routes_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("MAGNITUDE_MESH_HINT_PREFIX")
+            .is_some_and(|v| v == "1"))
+    }
+
+    fn publish_prefixes<'a>(
+        &self,
+        rows: impl Iterator<Item = (RequestId, &'a [TokenId])>,
+        mut publish: impl FnMut(RequestId, &[TokenId]),
+    ) -> usize {
+        if !self.deferred_routes {
+            return 0;
+        }
+        let mut sent = 0;
+        for (&expected, (id, row)) in self.ids.iter().zip(rows) {
+            // There is exactly one anchor in an independent decode lane.
+            // The actual verified prefix may be shorter than the grant.
+            if id == expected && (2..=4).contains(&row.len()) {
+                publish(id, &row[1..]);
+                sent += row.len() - 1;
+            }
+        }
+        sent
+    }
+
+    fn capture(&mut self, slot: usize, id: RequestId, outcome: &magnitude_executor::Outcome) {
+        use magnitude_executor::{Outcome, Selected};
+        if self.ids.get(slot) != Some(&id) {
+            return;
+        }
+        self.confidence[slot] = match outcome {
+            Outcome::Head { proposals, confidence: Some(p) }
+                if proposals.len() == 3 && proposals.iter().all(|s| matches!(s, Selected::Token(_))) =>
+            {
+                p.as_slice().try_into().ok()
+            }
+            _ => None,
+        };
+    }
+}
+
 struct ShardedRequest {
     id: RequestId,
-    generation: Generation,
+    depth_history: mesh_depth::History,
+    // Owned by StartedRound while this request participates in a target step.
+    generation: Option<Generation>,
     input: magnitude_family_contracts::PreparedModelInput,
     encoded_vision: HashMap<String, Arc<Vec<u8>>>,
     seq: Option<MeshSequenceState>,
@@ -604,13 +732,165 @@ struct ShardedRequest {
     first_token_at: Option<Instant>,
     retain: bool,
     source: Option<u64>,
+    // Only MTP may be parked, and only until the agreed numerical boundary.
+    follow: Option<head_prefix::Follow>,
+    last_head_checkpoint: std::cell::Cell<Option<u64>>,
     branches: Vec<usize>,
     user_branch: Option<usize>,
     prompt_boundary_retained: bool,
 }
 
+impl ShardedRequest {
+    fn generation(&self) -> &Generation {
+        self.generation.as_ref().expect("request outside a target step")
+    }
+
+    fn can_batch_decode(&self) -> bool {
+        self.head_seq.is_none()
+            && self.generation().method_choice() == magnitude_generation::MethodChoice::Plain
+            && self.ready_for_mesh_target()
+    }
+
+    fn can_batch_mtp(&self) -> bool {
+        self.head_seq.is_some()
+            && (!self.retain || head_prefix::enabled())
+            && matches!(self.generation().method_choice(), magnitude_generation::MethodChoice::Mtp { .. })
+            && self.ready_for_mesh_target()
+            && !self.generation().chains()
+    }
+
+    fn ready_for_mesh_target(&self) -> bool {
+        let generation = self.generation();
+        self.seq.as_ref().is_some_and(|seq| {
+            seq.rank_count() == 2 && seq.position() == generation.resident_position()
+        })
+            && generation.finish_reason().is_none()
+            && generation.resident_position() >= generation.prompt().len()
+            && !generation.generated().is_empty()
+            && self.input.layout().spans().is_empty()
+            && self.output.is_empty()
+            && !self.output.has_pending_finish()
+            && self.sender.receiver_open()
+    }
+}
+
+type MeshBatchResult = Result<
+    (
+        Vec<magnitude_executor::mesh::sharded::MeshVerifyAdvance>,
+        magnitude_executor::MeshVerifyOutput,
+    ),
+    (Vec<MeshSequenceState>, String),
+>;
+
+/// Reserve one anchor and one possible proposal for every selected request.
+/// Spend spare capacity one ladder rung at a time. Rotation breaks ties
+/// without reordering the queue. The controller can still decline a
+/// proposal or shorten the pass. Never trim an already drafted chain.
+fn mesh_mtp_budgets(
+    bank_rows: usize,
+    decode_tokens: usize,
+    head_proposals: usize,
+    request_proposals: &[usize],
+    round: u64,
+    history: Option<&[&mesh_depth::History]>,
+    fair_depth: bool,
+) -> Option<Vec<usize>> {
+    let capacity = bank_rows.min(decode_tokens).min(16);
+    let n = request_proposals.len();
+    if !(2..=5).contains(&n) || 2 * n > capacity
+        || head_proposals == 0 || request_proposals.contains(&0)
+        || history.is_some_and(|h| h.len() != n)
+    {
+        return None;
+    }
+    // Derive the ladder from the prepared head, before applying each
+    // request's cap. draft_ladder(2) would invent a K=2 rung for a head
+    // prepared for K in [1, 3, 7, 15].
+    let mut grants = vec![2; n];
+    let mut spare = capacity - 2 * n;
+    let first = (round % n as u64) as usize;
+    let fair_mean = history.filter(|_| fair_depth && n == 5)
+        .map(|h| h.iter().map(|lane| lane.recent()).sum::<u32>() / 5);
+    let mut previous = 1;
+    for proposals in magnitude_executor::draft_ladder(head_proposals) {
+        if proposals <= previous {
+            continue;
+        }
+        if proposals >= capacity || proposals - previous > spare {
+            break;
+        }
+        let rows = 1 + proposals;
+        let mut order: [usize; 5] = std::array::from_fn(|offset| (first + offset) % n);
+        if let Some(h) = history {
+            // Stable sort retains the rotating tie break for cold requests.
+            order[..n].sort_by_key(|&i| std::cmp::Reverse(h[i].priority(previous, proposals, fair_mean)));
+        }
+        for &i in &order[..n] {
+            if proposals > request_proposals[i] || rows <= grants[i] {
+                continue;
+            }
+            let extra = rows - grants[i];
+            if extra <= spare {
+                grants[i] = rows;
+                spare -= extra;
+            }
+        }
+        if spare == 0 {
+            break;
+        }
+        previous = proposals;
+    }
+    Some(grants)
+}
+
+struct DecodeLane {
+    index: usize,
+    sequence_id: u64,
+    allowance: usize,
+    round: StartedRound,
+    coords: Vec<[i32; 3]>,
+}
+
+impl DecodeLane {
+    fn start(req: &mut ShardedRequest, index: usize, allowance: usize) -> Option<Self> {
+        let seq = req.seq.as_ref()?;
+        let pos = seq.position();
+        let sequence_id = seq.request_id();
+        let coords = coordinates_for(&req.input, pos, 1).ok()?;
+        let generation = req.generation.take()?;
+        let round = match generation.start_round(req.id, allowance, FrontGrant::Plain) {
+            Ok(RoundStart::Target(round)) => round,
+            Ok(RoundStart::Method(generation, _)) | Err((generation, _)) => {
+                req.generation = Some(generation);
+                return None;
+            }
+        };
+        let forward = round.round_forward();
+        // Forced runs, replay, speculative verification and feature consumers
+        // need their original scheduler and cannot be folded into a plain row.
+        if forward.kind != magnitude_executor::WorkKind::Decode
+            || forward.tokens.len() != 1
+            || forward.committed != 1
+            || forward.selects.len() != 1
+            || forward.demand.computes_features()
+            || forward.prime.is_some()
+            || !forward.front.is_empty()
+            || forward.chain.is_some()
+        {
+            req.generation = Some(round.abandon());
+            return None;
+        }
+        Some(Self { index, sequence_id, allowance, round, coords })
+    }
+
+    fn width(&self) -> usize {
+        self.round.round_forward().tokens.len()
+    }
+}
+
 struct ShardedPrefixPlan {
     seq: MeshSequenceState,
+    head: Option<magnitude_state::SequenceState>,
     retain: bool,
     source: Option<u64>,
     branches: Vec<usize>,
@@ -707,21 +987,17 @@ fn admit_sharded_prefix(
         }
     };
 
+    let mut head = None;
     let (seq, source, resumed_pos) = if retain {
         let hit = prefix_cache.lookup(path, generation.resume_bound())?;
         if let Some(hit) = hit {
             let hit_id = hit.id();
             let hit_pos = hit.position();
-            let method_ckpt = prefix_cache.entry(hit)?.method().clone();
-            let seq = loop {
+            let restored = loop {
                 let entry = prefix_cache.entry(hit)?;
-                let res = if hit_pos == entry.state().position() {
-                    Ok(entry.state().fork())
-                } else {
-                    entry.state().fork_at(hit_pos)
-                };
+                let res = entry.state().restore(hit_pos, entry.method(), generation);
                 match res {
-                    Ok(seq) => break seq,
+                    Ok(pair) => break Some(pair),
                     Err(err) => {
                         if is_sharded_state_pressure_error(&err) {
                             let mut held_set = held(prefix_cache);
@@ -730,15 +1006,24 @@ fn admit_sharded_prefix(
                                 continue;
                             }
                         }
+                        if matches!(generation.method_choice(), magnitude_generation::MethodChoice::Mtp { .. }) {
+                            // No physical lease or logical generation was committed.
+                            // An incompatible retained state is never a partial hit.
+                            prefix_cache.invalidate(hit_id);
+                            tracing::warn!(action = "invalidated", rows = hit_pos, error = %err, "mesh-head-prefix");
+                            break None;
+                        }
                         return Err(err);
                     }
                 }
             };
-            if let Err(err) = generation.resume_at(Some((hit_pos, &method_ckpt))) {
-                drop(seq);
-                return Err(err);
+            if let Some((seq, restored_head)) = restored {
+                head = restored_head;
+                (seq, Some(hit_id), hit_pos)
+            } else {
+                generation.resume_at(None)?;
+                (create_fresh_with_eviction(prefix_cache)?, None, 0)
             }
-            (seq, Some(hit_id), hit_pos)
         } else {
             generation.resume_at(None)?;
             (create_fresh_with_eviction(prefix_cache)?, None, 0)
@@ -759,12 +1044,24 @@ fn admit_sharded_prefix(
 
     Ok(ShardedPrefixPlan {
         seq,
+        head,
         retain,
         source,
         branches: cache_points,
         user_branch,
         prompt_boundary_retained: resumed_pos >= prompt_boundary,
     })
+}
+
+/// The grouped expert path for wider target graphs requires tensor parallel
+/// ranks. Layer stages use the bounded graph even for plain prompt chunks.
+/// A zero MTP row count means independent MTP batches are unavailable.
+fn mesh_stage_target_cap(staged_mtp_rows: Option<usize>) -> usize {
+    match staged_mtp_rows {
+        None => usize::MAX,
+        Some(0) => 16,
+        Some(rows) => rows.min(16),
+    }
 }
 
 /// Compute the round token allowance for `generation`:
@@ -827,7 +1124,7 @@ fn retain_sharded_checkpoint(
         path,
         position,
         point,
-        seq.checkpoint(),
+        MeshCheckpoint::plain(seq.checkpoint()),
         MethodCheckpoint::Plain,
     )?;
     let evicted = if outcome.inserted() {
@@ -1203,6 +1500,37 @@ pub(crate) fn select_token_from_spec_owned(
 /// Execution surface driven by [`ShardedExecutionOwner`]. Implemented on
 /// [`ShardedMeshExecutor`] and thin test wrappers simulating executor faults.
 pub(crate) trait ShardedExecutorOps {
+    fn uses_layer_stages(&self) -> bool {
+        false
+    }
+
+    // Executors without independent per-row state keep the single-request path.
+    fn decode_batch_capacity(&self) -> usize {
+        1
+    }
+    fn mtp_batch_rows(&self) -> usize {
+        0
+    }
+    fn step_mtp_batch(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        _tokens: &[i32],
+        _coords: &[[i32; 3]],
+        _widths: &[usize],
+        _selects: &[&SelectSpec],
+    ) -> MeshBatchResult {
+        Err((sequences, "independent mesh MTP rows unavailable".into()))
+    }
+    fn step_decode_batch(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        _tokens: &[i32],
+        _coords: &[[i32; 3]],
+        _selects: &[&SelectSpec],
+        _launch_work: magnitude_executor::LaunchWork,
+    ) -> MeshBatchResult {
+        Err((sequences, "independent mesh decode rows unavailable".into()))
+    }
     fn is_quarantined(&self) -> bool;
     fn hidden(&self) -> u64;
     fn supports_vision(&self) -> bool;
@@ -1242,6 +1570,13 @@ pub(crate) trait ShardedExecutorOps {
     }
     fn create_sequence(&mut self) -> Result<MeshSequenceState, String>;
     fn create_head_sequence(&self) -> Result<magnitude_state::SequenceState, String>;
+    fn step_drafter_batch(
+        &mut self,
+        _heads: Vec<magnitude_state::SequenceState>,
+        _operations: &[&Operation],
+    ) -> Result<Vec<(magnitude_state::SequenceState, magnitude_executor::Outcome)>, String> {
+        Err("fused mesh MTP head unavailable".into())
+    }
     fn step_drafter(
         &mut self,
         head_seq: magnitude_state::SequenceState,
@@ -1299,6 +1634,46 @@ pub(crate) trait ShardedExecutorOps {
 }
 
 impl ShardedExecutorOps for ShardedMeshExecutor {
+    fn uses_layer_stages(&self) -> bool {
+        ShardedMeshExecutor::uses_layer_stages(self)
+    }
+
+    fn mtp_batch_rows(&self) -> usize {
+        ShardedMeshExecutor::mtp_batch_rows(self)
+    }
+
+    fn step_mtp_batch(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        tokens: &[i32],
+        coords: &[[i32; 3]],
+        widths: &[usize],
+        selects: &[&SelectSpec],
+    ) -> MeshBatchResult {
+        ShardedMeshExecutor::step_selected_batch(self, sequences, tokens, coords, widths, selects, true)
+    }
+
+    fn decode_batch_capacity(&self) -> usize {
+        ShardedMeshExecutor::decode_batch_capacity(self)
+    }
+
+    fn step_decode_batch(
+        &mut self,
+        sequences: Vec<MeshSequenceState>,
+        tokens: &[i32],
+        coords: &[[i32; 3]],
+        selects: &[&SelectSpec],
+        launch_work: magnitude_executor::LaunchWork,
+    ) -> MeshBatchResult {
+        if !matches!(launch_work, magnitude_executor::LaunchWork::Generation) {
+            return Err((sequences, "invalid mesh decode work kind".into()));
+        }
+        let widths = vec![1; sequences.len()];
+        ShardedMeshExecutor::step_selected_batch(
+            self, sequences, tokens, coords, &widths, selects, false,
+        )
+    }
+
     fn is_quarantined(&self) -> bool {
         ShardedMeshExecutor::is_quarantined(self)
     }
@@ -1393,6 +1768,14 @@ impl ShardedExecutorOps for ShardedMeshExecutor {
         ShardedMeshExecutor::step_drafter(self, head_seq, operation)
     }
 
+    fn step_drafter_batch(
+        &mut self,
+        heads: Vec<magnitude_state::SequenceState>,
+        operations: &[&Operation],
+    ) -> Result<Vec<(magnitude_state::SequenceState, magnitude_executor::Outcome)>, String> {
+        ShardedMeshExecutor::step_drafter_batch(self, heads, operations)
+    }
+
     fn reconcile_head_sequence(
         &self,
         head_seq: magnitude_state::SequenceState,
@@ -1485,6 +1868,7 @@ pub(crate) struct ShardedExecutionOwner<E: ShardedExecutorOps = ShardedMeshExecu
     /// `executor` so Rust drops all checkpoints before `ShardedMeshExecutor`
     /// drops its `ManuallyDrop<MeshStateStore>`.
     prefix_cache: PrefixCache<MeshCheckpoint>,
+    head_budget: head_prefix::Budget,
     executor: Option<Box<E>>,
     method: Arc<dyn Method>,
     service: ServiceLimits,
@@ -1504,6 +1888,21 @@ pub(crate) struct ShardedExecutionOwner<E: ShardedExecutorOps = ShardedMeshExecu
     /// EMA of rank-0 head/drafter round duration (seconds) so streamed banks
     /// across all ranks open idle `DraftWindow` carryover during drafting.
     mean_head_round_s: Option<f64>,
+    // Read the opt-in once when the worker is built. A rejected launch falls
+    // back to the normal round in the same run, without delaying the queue.
+    batch_decode: bool,
+    batch_mtp: bool,
+    dynamic_depth: bool,
+    fair_depth: bool,
+    five_rows: mesh_depth::FiveRows,
+    confident_k3: Option<mesh_depth::K3Stats>,
+    fused_head: bool,
+    fused_head_launches: u64,
+    fused_head_slots: u64,
+    fused_head_elapsed: Duration,
+    fused_head_retries: u64,
+    batch_launches: u64,
+    batch_backoff: usize,
 }
 
 fn sharded_request_timings(req: &ShardedRequest) -> RequestTimings {
@@ -1538,6 +1937,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 max_entries: retention_entries,
                 workload_state_bytes: target_kv_budget_bytes,
             }),
+            head_budget: head_prefix::Budget::default(),
             executor: Some(executor),
             method,
             service,
@@ -1550,7 +1950,46 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             bank_standing: magnitude_executor::MemoryStanding::Settled,
             pricings: Vec::new(),
             mean_head_round_s: None,
+            batch_decode: std::env::var("MAGNITUDE_MESH_BATCH").as_deref() == Ok("1"),
+            batch_mtp: std::env::var("MAGNITUDE_MESH_MTP").as_deref() == Ok("1"),
+            dynamic_depth: std::env::var("MAGNITUDE_MESH_DYNAMIC_DEPTH").as_deref() == Ok("1"),
+            fair_depth: std::env::var("MAGNITUDE_MESH_FAIR_DEPTH").as_deref() == Ok("1"),
+            five_rows: mesh_depth::FiveRows::new(std::env::var("MAGNITUDE_MESH_FIVE_ROWS").ok().as_deref()),
+            confident_k3: None,
+            fused_head: std::env::var("MAGNITUDE_MESH_FUSED_HEAD").as_deref() == Ok("1"),
+            fused_head_launches: 0,
+            fused_head_slots: 0,
+            fused_head_elapsed: Duration::ZERO,
+            fused_head_retries: 0,
+            batch_launches: 0,
+            batch_backoff: 0,
         }
+    }
+
+    /// Only the loader knows that the *actual* fixed budget is 3/3.
+    /// The method's reported proposal limit alone is just a capacity.
+    pub(super) fn with_confident_k3(mut self, fixed_k3_active: bool) -> Self {
+        let enabled = fixed_k3_active
+            && std::env::var("MAGNITUDE_MESH_CONFIDENT_K3").as_deref() == Ok("1")
+            && self.batch_mtp && self.fused_head && !self.five_rows.adaptive()
+            && self.method.capability() == (magnitude_generation::MethodChoice::Mtp { proposals: 3 })
+            && self.method.proposals() == 3 && self.method.max_verify_proposals() == 3
+            && !self.method.is_adaptive_draft() && !self.method.decodes_two_rows()
+            && self.executor.as_deref().is_some_and(|e| e.uses_layer_stages() && e.supports_drafter());
+        self.confident_k3 = enabled.then(|| {
+            let mut stats = mesh_depth::K3Stats::new(
+                std::env::var("MAGNITUDE_MESH_K3_WIDE").as_deref() == Ok("1"),
+                std::env::var("MAGNITUDE_MESH_K3_BALANCE").as_deref() == Ok("1"),
+            );
+            stats.zero = std::env::var("MAGNITUDE_MESH_K3_ZERO").as_deref() == Ok("1");
+            stats.enable_comparison(
+                &self.five_rows,
+                std::env::var("MAGNITUDE_MESH_K3_ADAPT").as_deref() == Ok("1"),
+                std::env::var("MAGNITUDE_MESH_PACKED_16").as_deref() == Ok("1"),
+            );
+            stats
+        });
+        self
     }
 
     /// Attach per-rank [`crate::execution::LoadPricing`] handles so
@@ -1622,15 +2061,30 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             .iter()
             .map(Box::as_ref)
             .chain(current)
-            .filter(|req| req.retain && req.seq.is_some())
+            .filter(|req| req.retain)
             .flat_map(|req| {
-                prefix_cache.held(
-                    req.source,
-                    PrefixPath::of(&req.generation),
-                    req.generation.resident_position(),
-                )
+                // A fused head retry can own this or another lane's
+                // Generation. Its retained claims remain protected.
+                match (&req.generation, &req.seq) {
+                    (Some(g), Some(_)) => prefix_cache.held(
+                        req.source, PrefixPath::of(g), g.resident_position(),
+                    ).collect::<Vec<_>>(),
+                    _ => req.source.into_iter().chain(req.last_head_checkpoint.get()).collect(),
+                }
             })
             .collect()
+    }
+
+    fn current_holds(&self, req: &ShardedRequest) -> BTreeSet<u64> {
+        if !req.retain {
+            BTreeSet::new()
+        } else if req.head_seq.is_some() {
+            // Avoid scanning long cached keys for every 16-row prompt step.
+            req.source.into_iter().chain(req.last_head_checkpoint.get()).collect()
+        } else {
+            self.prefix_cache.held(req.source, PrefixPath::of(req.generation()),
+                req.generation().resident_position()).collect()
+        }
     }
 
     fn retain_request_checkpoint(&mut self, req: &ShardedRequest, point: CachePoint) {
@@ -1643,17 +2097,25 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         let Some(executor) = self.executor.as_mut() else {
             return;
         };
-        // Drafter-enabled executors require matching `head_seq` checkpoints;
-        // never retain `MethodCheckpoint::Plain` into `prefix_cache`.
-        if executor.supports_drafter() {
-            return;
-        }
         let active = &self.active;
-        let evicted = {
+        let evicted = if executor.supports_drafter() {
+            if !head_prefix::enabled() { return; }
+            match head_prefix::retain(
+                &mut self.prefix_cache, &self.head_budget, req, point,
+                |cache| Self::held_entries_with(cache, active, Some(req)),
+                || executor.mesh_state_occupied_bytes(),
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::warn!(action = "skip", request = req.id.0, error = %err, "mesh-head-prefix");
+                    0
+                }
+            }
+        } else {
             let occupied = || executor.mesh_state_occupied_bytes();
             retain_sharded_checkpoint(
                 &mut self.prefix_cache,
-                &req.generation,
+                req.generation(),
                 seq,
                 point,
                 |cache| Self::held_entries_with(cache, active, Some(req)),
@@ -1683,10 +2145,11 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 }
             }
             if let Some((finish, timings)) = req.output.take_ready_finish() {
+                let generation = req.generation.as_ref().expect("ready to finish");
                 req.sender.complete(
                     finish,
-                    req.generation.detailed_usage(),
-                    req.generation.method_identity().to_owned(),
+                    generation.detailed_usage(),
+                    generation.method_identity().to_owned(),
                     timings,
                 );
                 retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
@@ -1985,29 +2448,903 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         Ok((seq_after, generation, effects))
     }
 
+    /// The oldest runnable request always gets its turn. Never wait to fill
+    /// the batch. A skipped prefill or unbatchable decode keeps its queue
+    /// position while all rows that made progress rotate to the back.
+    fn plan_mesh_decode(&self, first: usize, capacity: usize) -> Vec<usize> {
+        if capacity < 2 || !self.active[first].can_batch_decode() {
+            return Vec::new();
+        }
+        self.active
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter_map(|(i, req)| req.can_batch_decode().then_some(i))
+            .take(capacity.min(5))
+            .collect()
+    }
+
+    fn prepare_mesh_transitions(
+        active: &VecDeque<Box<ShardedRequest>>,
+        lanes: &[DecodeLane],
+        mut output: magnitude_executor::MeshVerifyOutput,
+        domain: Option<ResourceDomainId>,
+    ) -> Result<Vec<PreparedGenerationTransition>, String> {
+        let total: usize = lanes.iter().map(DecodeLane::width).sum();
+        if output.argmax_tokens.len() != total
+            || output.full_logits.as_ref().is_some_and(|rows| rows.len() != total)
+            || output.features.as_ref().is_some_and(|rows| rows.rows() != total)
+        {
+            return Err("mesh target returned an inconsistent number of logit or feature rows".into());
+        }
+        let mut transitions = Vec::with_capacity(lanes.len());
+        let mut offset = 0;
+        for lane in lanes {
+            let forward = lane.round.round_forward();
+            let mut samples = Vec::with_capacity(lane.width());
+            for (within, spec) in forward.selects.iter().enumerate() {
+                let row = offset + within;
+                let winner = output.argmax_tokens[row];
+                let token = if spec.is_raw_greedy() {
+                    TokenId(winner)
+                } else {
+                    let logits = output.full_logits.as_mut().ok_or("missing mesh decode logits")?;
+                    if logits[row].is_empty() && spec.accepts_mesh_winner(winner) {
+                        TokenId(winner)
+                    } else {
+                        select_token_from_spec_owned(std::mem::take(&mut logits[row]), spec)?
+                    }
+                };
+                samples.push(token);
+            }
+            // Each MTP head reads only its own target rows. The boundary must
+            // point to this lane's last row, never the end of the global batch.
+            let (features, reference, boundary) = if forward.demand.computes_features() {
+                let rows = output.features.as_ref().ok_or("missing mesh MTP features")?
+                    .slice(offset, lane.width()).map_err(|e| e.to_string())?;
+                let device = domain.clone().unwrap_or_else(|| {
+                    ResourceDomainId::new("sharded-rank-0").expect("valid domain id")
+                });
+                let (reference, boundary) = sharded_feature_ref(device, &rows)
+                    .map_err(|e| e.to_string())?;
+                (Some(rows), Some(reference), Some(boundary))
+            } else {
+                (None, None, None)
+            };
+            let mut reader = HostFeatureReader::new(features.as_ref(), boundary);
+            let transition = lane.round.prepare_round_transition(
+                active[lane.index].id,
+                &samples,
+                Vec::new(),
+                reference,
+                &mut reader,
+            )?;
+            if !(1..=lane.width()).contains(&transition.decision().accepted_rows) {
+                return Err("mesh target accepted outside its lane's tentative rows".into());
+            }
+            offset += lane.width();
+            transitions.push(transition);
+        }
+        Ok(transitions)
+    }
+
+    /// Keep the original requests in the queue until every physical advance
+    /// has committed. Frozen checkpoints protect against a partial commit
+    /// without making the common path relocate live sibling KV tails.
+    #[inline(never)]
+    fn execute_mesh_decode(
+        &mut self,
+        lanes: &[DecodeLane],
+        mtp: bool,
+    ) -> Result<Vec<PreparedGenerationTransition>, String> {
+        let executor = self.executor.as_deref_mut().ok_or("mesh executor closed")?;
+        let mut sequences = Vec::with_capacity(lanes.len());
+        let mut checkpoints = Vec::with_capacity(lanes.len());
+        let widths: Vec<_> = lanes.iter().map(DecodeLane::width).collect();
+        let total: usize = widths.iter().sum();
+        let mut tokens = Vec::with_capacity(total);
+        let mut coords = Vec::with_capacity(total);
+        for lane in lanes {
+            let seq = self.active[lane.index].seq.take().expect("active decode sequence");
+            checkpoints.push(seq.checkpoint());
+            sequences.push(seq);
+            tokens.extend(lane.round.round_forward().tokens.iter().map(|t| t.0 as i32));
+            coords.extend_from_slice(&lane.coords);
+        }
+        let selects: Vec<_> = lanes.iter()
+            .flat_map(|lane| lane.round.round_forward().selects.iter())
+            .collect();
+        let result = if mtp {
+            executor.step_mtp_batch(sequences, &tokens, &coords, &widths, &selects)
+        } else {
+            executor.step_decode_batch(
+                sequences, &tokens, &coords, &selects, magnitude_executor::LaunchWork::Generation,
+            )
+        };
+        let (advances, output) = match result {
+            Ok(ok) => ok,
+            Err((sequences, err)) => {
+                // Never zip a short or reordered result into the live queue.
+                if sequences.len() == lanes.len()
+                    && sequences.iter().zip(&checkpoints).zip(lanes).all(|((seq, original), lane)| {
+                        seq.position() == original.position() && seq.request_id() == lane.sequence_id
+                    })
+                {
+                    for (lane, seq) in lanes.iter().zip(sequences) {
+                        self.active[lane.index].seq = Some(seq);
+                    }
+                } else {
+                    drop(sequences);
+                    for (lane, original) in lanes.iter().zip(&checkpoints) {
+                        self.active[lane.index].seq = Some(original.fork());
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if advances.len() != lanes.len() {
+            for advance in advances {
+                drop(executor.abort_verify(advance));
+            }
+            for (lane, original) in lanes.iter().zip(&checkpoints) {
+                self.active[lane.index].seq = Some(original.fork());
+            }
+            return Err("mesh decode returned an inconsistent number of advances".into());
+        }
+        let domain = if mtp { executor.drafter_domain_id() } else { None };
+        let transitions = match Self::prepare_mesh_transitions(&self.active, lanes, output, domain) {
+            Ok(transitions) => transitions,
+            Err(err) => {
+                for (lane, advance) in lanes.iter().zip(advances) {
+                    self.active[lane.index].seq = Some(executor.abort_verify(advance));
+                }
+                return Err(err);
+            }
+        };
+        let mut pending = advances.into_iter();
+        for (i, lane) in lanes.iter().enumerate() {
+            let advance = pending.next().expect("checked one advance per lane");
+            let accepted = transitions[i].decision().accepted_rows;
+            match executor.commit_verify(advance, accepted) {
+                Ok(seq) if seq.position() == checkpoints[i].position() + accepted
+                    && seq.request_id() == lane.sequence_id => {
+                    self.active[lane.index].seq = Some(seq);
+                }
+                failed => {
+                    for (remaining, advance) in lanes[i + 1..].iter().zip(pending) {
+                        self.active[remaining.index].seq = Some(executor.abort_verify(advance));
+                    }
+                    for (prior, original) in lanes[..=i].iter().zip(&checkpoints) {
+                        self.active[prior.index].seq = Some(original.fork());
+                    }
+                    return Err(failed.err().unwrap_or_else(|| "mesh decode row identity or position mismatch".into()));
+                }
+            }
+        }
+        Ok(transitions)
+    }
+
+    /// A frozen checkpoint keeps the original rows but does not compete for
+    /// the live sequence's partially filled page. Two live forks would block
+    /// each other's tails. Restore only after all tentative states have died.
+    #[inline(never)]
+    fn commit_mesh_heads(
+        &mut self,
+        work: &[(usize, Vec<Operation>)],
+        group: &[(usize, usize)], // (work index, controller-granted K)
+        mut wave: Option<&mut K3Wave>,
+    ) -> Result<(), String> {
+        let executor = self.executor.as_deref_mut().ok_or("mesh executor closed")?;
+        let ops: Vec<_> = group.iter().map(|&(i, _)| &work[i].1[0]).collect();
+        let started = Instant::now();
+        let mut heads = Vec::with_capacity(group.len());
+        let mut originals = Vec::with_capacity(group.len());
+        for &(i, _) in group {
+            let head = self.active[work[i].0].head_seq.take().expect("eligible MTP head");
+            originals.push((head.checkpoint(), head.expected_end()));
+            heads.push(head);
+        }
+        if let Some(seconds) = self.mean_head_round_s.filter(|&s| s > 0.0) {
+            executor.notify_draft_window(seconds);
+        }
+        let result = (|| -> Result<(), String> {
+            let results = executor.step_drafter_batch(heads, &ops)?;
+            if results.len() != group.len() || executor.is_quarantined() {
+                return Err("invalid MTP head completion".into());
+            }
+            // No generation may publish its result until every member has a
+            // valid transition. The rest of the commit is infallible.
+            let mut transitions = Vec::with_capacity(group.len());
+            for (slot, (head, outcome)) in results.iter().enumerate() {
+                let (i, width) = group[slot];
+                let req = &self.active[work[i].0];
+                let (original, _) = &originals[slot];
+                let op = ops[slot];
+                if !head.belongs_to(original.store())
+                    || original.position().checked_add(op.committed_rows()) != Some(head.position())
+                    || !matches!(outcome, magnitude_executor::Outcome::Head { proposals, .. }
+                        if proposals.len() == width)
+                {
+                    return Err("MTP head result store, position or width mismatch".into());
+                }
+                let transition = req.generation().prepare_method_transition(op, outcome)?;
+                if transition.request() != req.id || transition.decision().accepted_rows != op.committed_rows() {
+                    return Err("MTP head request or commit mismatch".into());
+                }
+                transitions.push(transition);
+            }
+            for ((&(i, _), (head, outcome)), transition) in group.iter().zip(results).zip(transitions) {
+                let req = &mut self.active[work[i].0];
+                req.generation.as_mut().expect("live MTP generation").commit_method_transition(transition);
+                req.head_seq = Some(head);
+                if let Some(wave) = wave.as_deref_mut() {
+                    wave.capture(i, req.id, &outcome);
+                    // Only the complete admitted 5 x K3 transaction has a
+                    // wave. Split/serial retries never defer their hints.
+                    if K3Wave::routes_enabled() {
+                        wave.deferred_routes = true;
+                        continue;
+                    }
+                }
+                notify_head_tokens(executor, req.id, &outcome);
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            for (&(i, _), (original, expected_end)) in group.iter().zip(originals) {
+                let mut restored = original.fork();
+                restored.anticipate(expected_end).expect("original head context unchanged");
+                self.active[work[i].0].head_seq = Some(restored);
+            }
+            self.fused_head_retries += 1;
+            if self.fused_head_retries.is_power_of_two() {
+                tracing::warn!(slots = group.len(), retries = self.fused_head_retries, error = %err,
+                    "mesh MTP head group rolled back");
+            }
+            return Err(err);
+        }
+        let elapsed = started.elapsed();
+        self.mean_head_round_s = Some(self.mean_head_round_s
+            .map_or(elapsed.as_secs_f64(), |prev| 0.75 * prev + 0.25 * elapsed.as_secs_f64()));
+        self.fused_head_launches += 1;
+        self.fused_head_slots += group.len() as u64;
+        self.fused_head_elapsed += elapsed;
+        if self.fused_head_launches <= 3 || self.fused_head_launches % 64 == 0 {
+            let widths: Vec<_> = group.iter().map(|&(_, k)| k).collect();
+            tracing::info!(slots = group.len(), widths = ?widths, launches = self.fused_head_launches,
+                total_slots = self.fused_head_slots, retries = self.fused_head_retries,
+                head_ms = elapsed.as_secs_f64() * 1e3,
+                total_head_ms = self.fused_head_elapsed.as_secs_f64() * 1e3,
+                "mesh MTP head batch committed");
+        }
+        Ok(())
+    }
+
+    /// Prefer one padded graph. Only an admission refusal can split a group,
+    /// first by K and then by lane count for plans with fewer head slots.
+    /// Every successful subgroup clears its own work immediately. Singleton
+    /// and recoverably failed groups retain their operations for serial retry.
+    fn dispatch_mesh_heads(
+        &mut self,
+        work: &mut [(usize, Vec<Operation>)],
+        group: &[(usize, usize)],
+        wave: Option<&mut K3Wave>,
+    ) -> Result<(), (usize, String)> {
+        if group.len() < 2 {
+            return Ok(());
+        }
+        match self.commit_mesh_heads(work, group, wave) {
+            Ok(()) => {
+                for &(i, _) in group {
+                    work[i].1.clear();
+                }
+            }
+            Err(err) if self.is_executor_quarantined() => return Err((work[group[0].0].0, err)),
+            Err(err) if group.len() > 2 && err.starts_with("MTP head class not admitted") => {
+                let widths: BTreeSet<_> = group.iter().map(|&(_, k)| k).collect();
+                if widths.len() > 1 {
+                    for k in widths {
+                        let bucket: Vec<_> = group.iter().copied().filter(|&(_, n)| n == k).collect();
+                        self.dispatch_mesh_heads(work, &bucket, None)?;
+                    }
+                } else {
+                    let (left, right) = group.split_at(group.len().div_ceil(2));
+                    self.dispatch_mesh_heads(work, left, None)?;
+                    self.dispatch_mesh_heads(work, right, None)?;
+                }
+            }
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Preserve the original single-lane pressure handling and bank hints
+    /// both for ungroupable operations and for a rejected group.
+    fn run_mesh_single_head(&mut self, index: usize, operations: Vec<Operation>) -> Result<(), String> {
+        let executor = self.executor.as_deref_mut().ok_or("mesh executor closed")?;
+        if let Some(seconds) = self.mean_head_round_s.filter(|&s| s > 0.0) {
+            executor.notify_draft_window(seconds);
+        }
+        let started = Instant::now();
+        let req = &mut self.active[index];
+        let id = req.id;
+        let mut generation = req.generation.take().expect("open MTP method");
+        let mut head = req.head_seq.take();
+        let result = run_sharded_head_operations(
+            executor, &mut self.prefix_cache, &self.active, &BTreeSet::new(),
+            id, &mut head, &mut generation, operations,
+        );
+        self.active[index].head_seq = head;
+        self.active[index].generation = Some(generation);
+        result?;
+        let elapsed = started.elapsed().as_secs_f64();
+        self.mean_head_round_s = Some(self.mean_head_round_s
+            .map_or(elapsed, |prev| 0.75 * prev + 0.25 * elapsed));
+        Ok(())
+    }
+
+    /// Consume exactly one controller decision per lane. Preserve targets that
+    /// already need no draft. Drain every open Method before returning, even
+    /// when another lane has failed and will be retired by the caller.
+    #[inline(never)]
+    fn prepare_mesh_head_wave(
+        &mut self,
+        indices: &[usize],
+        grants: &[usize],
+        wave: Option<&mut K3Wave>,
+    ) -> Result<HashMap<usize, StartedRound>, Vec<(usize, String)>> {
+        let mut targets = HashMap::with_capacity(indices.len());
+        let mut work = Vec::with_capacity(indices.len());
+        let mut eligible = Vec::with_capacity(indices.len());
+        let mut errors = Vec::new();
+        for (&index, &allowance) in indices.iter().zip(grants) {
+            let req = &mut self.active[index];
+            let generation = req.generation.take().expect("live MTP generation");
+            // The first decision requests a complete K3 head. Its original
+            // operation, outcome and committed entry rows stay intact.
+            let allowance = if wave.is_some() { 4 } else { allowance };
+            match generation.start_round(req.id, allowance, FrontGrant::Plain) {
+                Ok(RoundStart::Target(round)) => {
+                    targets.insert(index, round);
+                }
+                Ok(RoundStart::Method(generation, ops)) => {
+                    req.generation = Some(generation);
+                    if let Some(k) = req.head_seq.as_ref()
+                        .and_then(|seq| mesh_head_width(req.id, seq.position(), &ops))
+                    {
+                        eligible.push((work.len(), k));
+                    }
+                    work.push((index, ops));
+                }
+                Err((generation, err)) => {
+                    req.generation = Some(generation);
+                    errors.push((index, err));
+                    break;
+                }
+            }
+        }
+        let wave = wave.filter(|_| targets.is_empty() && eligible.len() == 5
+            && eligible.iter().all(|&(_, k)| k == 3));
+        if let Err(error) = self.dispatch_mesh_heads(&mut work, &eligible, wave) {
+            errors.push(error);
+        }
+        for (index, operations) in work {
+            if self.is_executor_quarantined() {
+                break;
+            }
+            if operations.is_empty() {
+                continue;
+            }
+            if let Err(err) = self.run_mesh_single_head(index, operations) {
+                errors.push((index, err));
+            }
+        }
+        if errors.is_empty() {
+            Ok(targets)
+        } else {
+            for (index, round) in targets {
+                self.active[index].generation = Some(round.abandon());
+            }
+            Err(errors)
+        }
+    }
+
+    /// Hold a started target for joint verification. A fused wave has already
+    /// consumed the first of the two bounded controller decisions.
+    #[inline(never)]
+    fn start_mesh_mtp_lane(
+        &mut self,
+        index: usize,
+        row_budget: usize,
+        mut prepared: Option<StartedRound>,
+    ) -> Result<Option<DecodeLane>, String> {
+        let req = &self.active[index];
+        let id = req.id;
+        let Some(seq) = req.seq.as_ref() else {
+            if let Some(round) = prepared {
+                self.active[index].generation = Some(round.abandon());
+            }
+            return Err("missing MTP target sequence".into());
+        };
+        let pos = seq.position();
+        let sequence_id = seq.request_id();
+        // Clamp before proposing. Trimming a started verification would
+        // invalidate the drafter's acceptance accounting and grammar state.
+        let allowance = if self.fused_head {
+            // Already clamped by mesh_mtp_budgets before starting the wave.
+            row_budget
+        } else {
+            row_budget.min(self.service.decode_tokens)
+                .min(1 + req.generation().method_choice().proposals())
+        };
+        // A one-row lane must already own a checked, selecting target.
+        // A fresh controller decision still requires an anchor and K1.
+        if allowance < 2 && !(allowance == 1 && self.fused_head
+            && self.confident_k3.as_ref().is_some_and(|stats| stats.zero)
+            && prepared.as_ref().is_some_and(K3Wave::valid_anchor))
+        {
+            if let Some(round) = prepared {
+                self.active[index].generation = Some(round.abandon());
+            }
+            return Ok(None);
+        }
+        // The normal path is one head call followed by one target round.
+        // Bound deferred head priming here so other requests keep their turns.
+        let attempts = if self.fused_head { 1 } else { 2 };
+        for _ in 0..attempts {
+            let start = if let Some(round) = prepared.take() {
+                Ok(RoundStart::Target(round))
+            } else {
+                let generation = self.active[index].generation.take().expect("live MTP generation");
+                generation.start_round(id, allowance, FrontGrant::Plain)
+            };
+            match start {
+                Ok(RoundStart::Method(generation, operations)) => {
+                    self.active[index].generation = Some(generation);
+                    self.run_mesh_single_head(index, operations)?;
+                }
+                Ok(RoundStart::Target(round)) => {
+                    let forward = round.round_forward();
+                    let width = forward.tokens.len();
+                    let eligible = matches!(
+                        forward.kind,
+                        magnitude_executor::WorkKind::Decode | magnitude_executor::WorkKind::Verify
+                    ) && (1..=allowance).contains(&width)
+                        && forward.committed == 1
+                        && forward.selects.len() == width
+                        && forward.prime.is_none()
+                        && forward.front.is_empty()
+                        && forward.chain.is_none();
+                    if !eligible {
+                        self.active[index].generation = Some(round.abandon());
+                        return Ok(None);
+                    }
+                    let coords = match coordinates_for(&self.active[index].input, pos, width) {
+                        Ok(coords) => coords,
+                        Err(err) => {
+                            self.active[index].generation = Some(round.abandon());
+                            return Err(err);
+                        }
+                    };
+                    return Ok(Some(DecodeLane { index, sequence_id, allowance, round, coords }));
+                }
+                Err((generation, err)) => {
+                    self.active[index].generation = Some(generation);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn try_mesh_decode(&mut self, first: usize) -> Result<Option<Reread>, UnloadCause> {
+        if self.batch_backoff > 0 {
+            self.batch_backoff -= 1;
+            return Ok(None);
+        }
+        let Some(executor) = self.executor.as_deref() else {
+            return Ok(None);
+        };
+        let mtp = executor.supports_drafter();
+        let mut k3_wave = None;
+        let (indices, mut budgets) = if mtp {
+            if !self.batch_mtp || !self.active[first].can_batch_mtp() {
+                return Ok(None);
+            }
+            let bank_rows = executor.mtp_batch_rows();
+            let capacity = bank_rows.min(self.service.decode_tokens).min(16);
+            let indices: Vec<_> = self.active.iter().enumerate().skip(first)
+                .filter_map(|(index, req)| req.can_batch_mtp().then_some(index))
+                .take((capacity / 2).min(5))
+                .collect();
+            let caps: Vec<_> = indices.iter().map(|&index| {
+                self.active[index].generation().method_choice().proposals()
+            }).collect();
+            // Choose only after admission. A five-lane cap must not change
+            // how many requests enter this wave, or limit smaller batches.
+            let budget = if indices.len() == 5 {
+                let ids = std::array::from_fn(|i| self.active[indices[i]].id.0);
+                self.five_rows.budget(capacity, ids)
+            } else {
+                capacity
+            };
+            // Check both the physical target budget and all five request
+            // horizons before asking for wider heads. publication_bound is
+            // only a preflight: a forced run or an abandoned target can
+            // still go directly to RoundStart::Target below.
+            let target_rows = self.confident_k3.as_ref()
+                .and_then(|stats| self.five_rows.k3_rows(budget, stats.wide));
+            let budget = if let Some(rows) = target_rows.filter(|_| {
+                caps == [3; 5] && K3Wave::can_open(indices.iter().map(|&i| self.active[i].generation()))
+            }) {
+                k3_wave = Some(K3Wave {
+                    ids: std::array::from_fn(|i| self.active[indices[i]].id),
+                    target_rows: rows,
+                    confidence: [None; 5], deferred_routes: false,
+                });
+                rows
+            } else {
+                budget
+            };
+            let fair = self.fair_depth && indices.len() == 5;
+            let history = (self.dynamic_depth || fair).then(|| {
+                indices.iter().map(|&i| &self.active[i].depth_history).collect::<Vec<_>>()
+            });
+            let Some(grants) = mesh_mtp_budgets(
+                bank_rows, budget, self.method.proposals(),
+                &caps, self.batch_launches, history.as_deref(), fair,
+            ) else {
+                return Ok(None);
+            };
+            (indices, Some(grants))
+        } else {
+            (self.plan_mesh_decode(first, executor.decode_batch_capacity()), None)
+        };
+        if indices.len() < 2 || indices.first().copied() != Some(first) {
+            return Ok(None);
+        }
+        let mut lanes: Vec<DecodeLane> = Vec::with_capacity(indices.len());
+        let prepared_at = Instant::now();
+        let mut prepared = HashMap::new();
+        let mut k3_plan = None;
+        let mut k3_shape = None;
+        if let Some(grants) = budgets.as_mut().filter(|_| self.fused_head) {
+            match self.prepare_mesh_head_wave(&indices, grants, k3_wave.as_mut()) {
+                Ok(targets) => prepared = targets,
+                Err(mut errors) => {
+                    errors.sort_unstable_by_key(|e| e.0);
+                    let mut reread = Reread::Settled;
+                    for (index, err) in errors.into_iter().rev() {
+                        let req = self.active.remove(index).expect("failed MTP method lane");
+                        reread = self.fail_active_request(req, err)?;
+                    }
+                    return Ok(Some(reread));
+                }
+            }
+            if let Some(wave) = &k3_wave {
+                if prepared.is_empty() {
+                    let history = std::array::from_fn(|i| &self.active[indices[i]].depth_history);
+                    let recent = self.confident_k3.as_ref()
+                        .and_then(|stats| stats.balance_input(wave.ids.map(|id| id.0)));
+                    k3_plan = mesh_depth::plan_k3(
+                        wave.confidence, history, self.batch_launches, wave.target_rows, recent,
+                    );
+                }
+                if let Some(plan) = &mut k3_plan {
+                    // No target has started and every draft is reconciled.
+                    // Stage and validate the donor first. Only a sealed
+                    // anchor can release its row to the slowest request.
+                    let offer = self.confident_k3.as_ref().and_then(|stats| {
+                        stats.zero_candidate(
+                            plan, wave.ids.map(|id| id.0),
+                            std::array::from_fn(|i| &self.active[indices[i]].depth_history),
+                            self.batch_launches,
+                        )
+                    });
+                    if let Some(offer) = offer {
+                        let index = indices[offer.from];
+                        let req = &mut self.active[index];
+                        if req.id == wave.ids[offer.from] && req.seq.as_ref().is_some_and(|seq| {
+                            seq.position() == req.generation().resident_position()
+                                && coordinates_for(&req.input, seq.position(), 1).is_ok()
+                        }) {
+                            match K3Wave::try_anchor(req.id, &mut req.generation) {
+                                Ok(Some(round)) => {
+                                    prepared.insert(index, round);
+                                    plan.move_to_anchor(offer);
+                                }
+                                Ok(None) => {}
+                                Err(ops) => {
+                                    if let Err(err) = self.run_mesh_single_head(index, ops) {
+                                        let failed = self.active.remove(index).expect("failed method lane");
+                                        return self.fail_active_request(failed, err).map(Some);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Keep the original head, admission and fallback budgets.
+                    // Only shorten unstarted, unprotected target prefixes.
+                    k3_shape = self.confident_k3.as_ref().and_then(|stats| {
+                        stats.shape_target(
+                            plan, wave.ids.map(|id| id.0), wave.target_rows, self.batch_launches,
+                        )
+                    });
+                    grants.copy_from_slice(&plan.grants);
+                } else {
+                    let stats = self.confident_k3.as_mut().expect("enabled K3 wave");
+                    stats.fallbacks += 1;
+                    if stats.fallbacks.is_power_of_two() {
+                        tracing::info!(fallbacks = stats.fallbacks, prepared = prepared.len(),
+                            complete_heads = wave.confidence.iter().flatten().count(),
+                            "mesh MTP confident K3 unavailable");
+                    }
+                    // Reuse ordinary ladder grants only if every sealed
+                    // target fits intact. Otherwise unwind all targets and
+                    // let the ordinary single-lane path make progress.
+                    if indices.iter().zip(grants.iter()).any(|(i, &grant)| {
+                        prepared.get(i).is_some_and(|r| r.round_forward().tokens.len() > grant)
+                    }) {
+                        for (idx, round) in prepared {
+                            self.active[idx].generation = Some(round.abandon());
+                        }
+                        // Never restart 5 x K3 on four pending target rows.
+                        // Preserve every sealed round for the regular worker.
+                        self.batch_backoff = self.active.len();
+                        tracing::warn!(backoff = self.batch_backoff,
+                            "mesh MTP oversized retry draining");
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        for (slot, index) in indices.into_iter().enumerate() {
+            let next = if let Some(grants) = &budgets {
+                match self.start_mesh_mtp_lane(index, grants[slot], prepared.remove(&index)) {
+                    Ok(lane) => lane,
+                    Err(err) => {
+                        for lane in lanes {
+                            self.active[lane.index].generation = Some(lane.round.abandon());
+                        }
+                        for (idx, round) in prepared {
+                            self.active[idx].generation = Some(round.abandon());
+                        }
+                        let failed = self.active.remove(index).expect("preparing MTP lane");
+                        return self.fail_active_request(failed, err).map(Some);
+                    }
+                }
+            } else {
+                DecodeLane::start(&mut self.active[index], index, self.service.decode_tokens.max(1))
+            };
+            match next {
+                Some(lane) => lanes.push(lane),
+                None if index == first => {
+                    for (idx, round) in prepared {
+                        self.active[idx].generation = Some(round.abandon());
+                    }
+                    return Ok(None);
+                }
+                None => {}
+            }
+        }
+        if lanes.len() < 2 {
+            for lane in lanes {
+                self.active[lane.index].generation = Some(lane.round.abandon());
+            }
+            return Ok(None);
+        }
+        let count = lanes.len();
+        if let (Some(wave), Some(target)) = (&k3_wave, self.executor.as_deref()) {
+            if wave.deferred_routes && count == 5 {
+                let rows = lanes.iter().map(|lane| (
+                    self.active[lane.index].id,
+                    lane.round.round_forward().tokens.as_slice(),
+                ));
+                let sent = wave.publish_prefixes(rows, |id, prefix| target.notify_draft_tokens(id, prefix));
+                if self.batch_launches < 3 || self.batch_launches % 64 == 0 {
+                    tracing::info!(generated = 15, sent, pending_launch = self.batch_launches + 1,
+                        "mesh MTP bounded route hints");
+                }
+            }
+        }
+        let launch_at = Instant::now();
+        let transitions = match self.execute_mesh_decode(&lanes, mtp) {
+            Ok(transitions) => transitions,
+            Err(err) => {
+                for lane in lanes {
+                    self.active[lane.index].generation = Some(lane.round.abandon());
+                }
+                if self.is_executor_quarantined() {
+                    return Err(self.quarantine_unload(None, err));
+                }
+                // Avoid retry storms on resource pressure. Run the oldest
+                // request now, including its normal reclaim/retry policy.
+                self.batch_backoff = self.active.len();
+                tracing::warn!(lanes = count, mtp = mtp, error = %err, "mesh decode rolled back to single rows");
+                return Ok(None);
+            }
+        };
+        self.batch_launches += 1;
+        let fair = mtp && count == 5 && (self.fair_depth || k3_plan.is_some());
+        if mtp && (self.batch_launches <= 3 || self.batch_launches % 64 == 0) {
+            let widths: Vec<_> = lanes.iter().map(DecodeLane::width).collect();
+            let accepted: Vec<_> = transitions.iter().map(|t| t.decision().accepted_rows).collect();
+            tracing::info!(
+                lanes = count, rows = widths.iter().sum::<usize>(),
+                widths = ?widths, accepted_rows = ?accepted, launches = self.batch_launches,
+                prepare_ms = launch_at.duration_since(prepared_at).as_secs_f64() * 1e3,
+                verify_and_commit_ms = launch_at.elapsed().as_secs_f64() * 1e3,
+                "mesh MTP target batch committed"
+            );
+            if self.dynamic_depth || fair {
+                let ids: Vec<_> = lanes.iter().map(|l| self.active[l.index].id.0).collect();
+                let grants: Vec<_> = lanes.iter().map(|l| l.allowance).collect();
+                let prior: Vec<_> = lanes.iter()
+                    .map(|l| self.active[l.index].depth_history.snapshot()).collect();
+                tracing::info!(launches = self.batch_launches, request_ids = ?ids,
+                    granted_rows = ?grants, prior_survival_1024_and_k3_wait = ?prior,
+                    "mesh MTP dynamic depth");
+                if fair {
+                    let returns: Vec<_> = lanes.iter()
+                        .map(|l| self.active[l.index].depth_history.fair_snapshot()).collect();
+                    tracing::info!(launches = self.batch_launches, request_ids = ?ids,
+                        prior_delivered_and_recent_1024 = ?returns, "mesh MTP fair depth");
+                }
+            }
+        } else if !mtp && self.batch_launches.is_power_of_two() {
+            tracing::info!(rows = count, launches = self.batch_launches, "mesh decode batch committed");
+        }
+        // Finish and publish only after every generation is back in its
+        // request. Prefix retention and stream backpressure see the full queue.
+        let five_sample = (mtp && count == 5 && self.five_rows.adaptive()).then(|| {
+            let rows = lanes.iter().map(DecodeLane::width).sum::<usize>();
+            let accepted = std::array::from_fn(|i| {
+                (self.active[lanes[i].index].id.0, transitions[i].decision().accepted_rows)
+            });
+            (rows, accepted)
+        });
+        let mut k3_rows = [(0, 0); 5];
+        let mut completed = Vec::with_capacity(count);
+        for (lane, transition) in lanes.into_iter().zip(transitions) {
+            let width = lane.width();
+            let accepted = transition.decision().accepted_rows;
+            let (generation, effects) = lane.round.commit(transition);
+            let req = &mut self.active[lane.index];
+            req.generation = Some(generation);
+            if self.confident_k3.is_some() && count == 5 {
+                k3_rows[completed.len()] = (width, accepted);
+            }
+            if mtp && (self.dynamic_depth || fair) {
+                // Unverified K3 tails (including a stop-shortened prefix)
+                // are neither rejections nor completed probes.
+                let grant = if k3_wave.is_some() { width } else { lane.allowance };
+                req.depth_history.commit(grant, width, accepted);
+                if fair {
+                    req.depth_history.commit_fair(grant, accepted);
+                }
+            }
+            completed.push((lane.index, effects));
+        }
+        if let (Some(plan), Some(stats)) = (&k3_plan, &mut self.confident_k3) {
+            if count == 5 {
+                stats.record(plan, k3_rows, prepared_at.elapsed());
+                if stats.rounds <= 3 || stats.rounds % 64 == 0 {
+                    tracing::info!(launches = self.batch_launches, rounds = stats.rounds,
+                        fallbacks = stats.fallbacks, probes = stats.probes,
+                        grant = ?plan.grants, prefix_1024 = ?plan.prefix_1024,
+                        transfer_slots = ?plan.transfer, zero_slots = ?plan.zero,
+                        width_accepted = ?k3_rows, verified_by_depth = ?stats.verified,
+                        accepted_by_depth = ?stats.accepted,
+                        accepted_per_wave = 5.0 + stats.accepted.iter().sum::<u64>() as f64 / stats.rounds as f64,
+                        mean_compute_ms = stats.elapsed.as_secs_f64() * 1e3 / stats.rounds as f64,
+                        "mesh MTP confident K3 committed");
+                }
+            }
+        }
+        if let Some(stats) = &mut self.confident_k3 {
+            if mtp && count == 5 {
+                let ids = std::array::from_fn(|i| self.active[completed[i].0].id.0);
+                if k3_shape.as_ref().is_some_and(|shape| shape.ids != ids) {
+                    k3_shape = None;
+                }
+                if let Some(report) = stats.observe_five(ids, k3_rows, k3_plan.as_ref(), prepared_at) {
+                    tracing::info!(launches = self.batch_launches, cohort_rounds = report.rounds,
+                        samples = report.samples, request_ids = ?report.ids,
+                        accepted_by_request = ?report.accepted, target_rows_by_request = ?report.widths,
+                        rows16 = report.rows16, rows16_total = stats.rows16_total,
+                        k3_waves = report.controlled, k3_rows16 = report.controlled16,
+                        balance = stats.balance, transfers = report.transfers,
+                        zero = stats.zero, zero_moves = report.zero_moves,
+                        zero_verified = report.zero_verified, zero_accepted = report.zero_accepted,
+                        wall_ms = report.elapsed.as_secs_f64() * 1e3,
+                        "mesh MTP five-lane rolling commits");
+                }
+            } else {
+                k3_shape = None;
+                stats.interrupt();
+            }
+        }
+        let mut reread = Reread::Settled;
+        for (removed, (index, effects)) in completed.into_iter().enumerate() {
+            let req = self.active.remove(index - removed).expect("queued mesh decode");
+            reread = self.finish_sharded_round(req, effects)?;
+        }
+        if let Some(stats) = &mut self.confident_k3 {
+            stats.observe_shape(k3_shape, k3_rows, prepared_at);
+        }
+        if let Some((rows, accepted)) = five_sample {
+            if let Some((slowest_14, slowest_16, selected_rows)) =
+                self.five_rows.observe(rows, accepted, prepared_at.elapsed())
+            {
+                tracing::info!(slowest_14, slowest_16, selected_rows, launches = self.batch_launches,
+                    "mesh MTP five-lane slowest accepted tokens per second");
+            }
+        }
+        Ok(Some(reread))
+    }
+
+    /// Requests arriving together all miss the ordinary prefix cache at
+    /// admission. Share each completed numerical boundary with eligible peers
+    /// before the scheduler gives those peers another prefill turn.
+    fn publish_mesh_prefill(&mut self, req: &ShardedRequest) {
+        if req.head_seq.is_some() && req.retain && head_prefix::enabled() {
+            head_prefix::publish(req, &mut self.active);
+            return;
+        }
+        if !self.batch_decode || !req.retain || req.head_seq.is_some() || self.active.is_empty() {
+            return;
+        }
+        let Some(source) = req.seq.as_ref() else { return; };
+        let pos = source.position();
+        if source.rank_count() != 2 || pos != req.generation().resident_position()
+            || pos >= req.generation().prompt().len()
+            || pos < self.prefix_cache.thresholds().min_prefix_hit
+            || self.executor.as_ref().is_none_or(|e| e.supports_drafter())
+        {
+            return;
+        }
+        let mut checkpoint = None;
+        for other in self.active.iter_mut().take(4) {
+            if !other.retain || other.head_seq.is_some() || !other.sender.receiver_open()
+                || !other.output.is_empty() || other.output.has_pending_finish()
+                // Do not consume a peer's own requested retention event.
+                || other.branches.iter().any(|&point| point <= pos)
+                || (pos + 1 == other.generation().prompt().len()
+                    && (!req.prompt_boundary_retained || pos + 1 != req.generation().prompt().len()))
+            {
+                continue;
+            }
+            let Some(old) = other.seq.as_ref() else { continue; };
+            let Some(g) = other.generation.as_mut() else { continue; };
+            let before = old.position();
+            if before != g.resident_position() || before >= pos
+                || !g.adopt_mesh_prefix(req.generation())
+            {
+                continue;
+            }
+            // fork() keeps the numerical pages immutable and assigns a new
+            // independent route lease. No data or logits cross the host bus.
+            other.seq = Some(checkpoint.get_or_insert_with(|| source.checkpoint()).fork());
+            other.source = None;
+            other.prompt_boundary_retained = pos + 1 == g.prompt().len();
+            tracing::debug!(rows = pos - before, "mesh prefill shared with waiting request");
+        }
+    }
+
     #[inline(never)]
     fn finish_sharded_round(
         &mut self,
         mut req: Box<ShardedRequest>,
         effects: MethodEffects,
     ) -> Result<Reread, UnloadCause> {
+        let req_held_ids = (!effects.operations.is_empty()).then(|| self.current_holds(&req));
         let Some(executor) = self.executor.as_mut() else {
             req.sender.fail(RequestError::WorkerClosed);
             retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
             return Err(UnloadCause::Shutdown);
         };
-        if !effects.operations.is_empty() {
-            let req_held_ids: BTreeSet<u64> = if req.retain {
-                self.prefix_cache
-                    .held(
-                        req.source,
-                        PrefixPath::of(&req.generation),
-                        req.generation.resident_position(),
-                    )
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
+        if let Some(req_held_ids) = req_held_ids {
             if let Some(est_s) = self.mean_head_round_s.filter(|&s| s > 0.0) {
                 executor.notify_draft_window(est_s);
             }
@@ -2019,7 +3356,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 &req_held_ids,
                 req.id,
                 &mut req.head_seq,
-                &mut req.generation,
+                req.generation.as_mut().expect("completed round"),
                 effects.operations,
             );
             let elapsed_s = head_started.elapsed().as_secs_f64();
@@ -2034,7 +3371,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             }
         }
         if let Some(hs) = req.head_seq.take() {
-            match executor.reconcile_head_sequence(hs, req.generation.resident_position()) {
+            match executor.reconcile_head_sequence(hs, req.generation().resident_position()) {
                 Ok(reconciled) => req.head_seq = Some(reconciled),
                 Err(err) => {
                     return self.fail_active_request(req, err);
@@ -2042,12 +3379,13 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             }
         }
 
-        if req.retain && req.generation.finish_reason().is_none() {
-            let resident = req.generation.resident_position();
+        if req.retain && req.generation().finish_reason().is_none() {
+            let resident = req.generation().resident_position();
             let hit_branch = req.branches.contains(&resident);
             req.branches.retain(|&b| b > resident);
-            if hit_branch {
-                let point = if req.user_branch == Some(resident) {
+            let peer = head_prefix::branch(&req, &self.active, resident);
+            if hit_branch || peer.is_some() {
+                let point = if req.user_branch == Some(resident) || peer == Some(CachePoint::UserBranch) {
                     CachePoint::UserBranch
                 } else {
                     CachePoint::Branch
@@ -2055,18 +3393,22 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
                 self.retain_request_checkpoint(&req, point);
             }
             if !req.prompt_boundary_retained
-                && req.generation.prompt().len().checked_sub(1) == Some(resident)
+                && req.generation().prompt().len().checked_sub(1) == Some(resident)
             {
-                self.retain_request_checkpoint(&req, CachePoint::PromptBoundary);
+                if peer.is_none() {
+                    self.retain_request_checkpoint(&req, CachePoint::PromptBoundary);
+                }
                 req.prompt_boundary_retained = true;
             }
         }
 
-        if req.generation.output_len() > 0 {
+        self.publish_mesh_prefill(&req);
+        let generation = req.generation.as_mut().expect("completed round");
+        if generation.output_len() > 0 {
             if req.first_token_at.is_none() {
                 req.first_token_at = Some(Instant::now());
             }
-            if let Ok(out_tokens) = req.generation.take(req.generation.output_len()) {
+            if let Ok(out_tokens) = generation.take(generation.output_len()) {
                 req.output.push_output(out_tokens);
             }
         }
@@ -2083,7 +3425,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             return Ok(self.bank_reread());
         }
 
-        if let Some(finish) = req.generation.finish_reason() {
+        if let Some(finish) = req.generation().finish_reason() {
             let timings = sharded_request_timings(&req);
             // Retain terminal prefix checkpoint BEFORE dropping `req.seq`.
             self.retain_request_checkpoint(&req, CachePoint::Terminal);
@@ -2091,10 +3433,11 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             drop(req.seq.take());
             req.output.set_finish(finish, timings);
             if let Some((ready_finish, ready_timings)) = req.output.take_ready_finish() {
+                let generation = req.generation.as_ref().expect("ready to finish");
                 req.sender.complete(
                     ready_finish,
-                    req.generation.detailed_usage(),
-                    req.generation.method_identity().to_owned(),
+                    generation.detailed_usage(),
+                    generation.method_identity().to_owned(),
                     ready_timings,
                 );
                 retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
@@ -2176,11 +3519,13 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     )));
                 }
                 let mut generation = seed.into_generation(self.method.clone())?;
-                // Skip prefix cache lookup/retention when a drafter is active:
-                // `prefix_cache` currently stores `MethodCheckpoint::Plain` without
-                // `head_seq` checkpoints, so resuming a drafter request from it would
-                // fail method restoration or desync `head_seq` at position 0.
-                let effective_retention = if supports_drafter {
+                // A target-only checkpoint cannot restore a drafter. Opt in
+                // only for text MTP with a matching head and method history.
+                let use_head_prefix = supports_drafter && !has_vision && head_prefix::enabled()
+                    && head_prefix::long_text(generation.prompt().len())
+                    && matches!(generation.method_choice(), magnitude_generation::MethodChoice::Mtp { .. })
+                    && self.prefix_cache.max_entries() != 0;
+                let effective_retention = if supports_drafter && !use_head_prefix {
                     PrefixRetention::Transient
                 } else {
                     retention
@@ -2200,7 +3545,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                         || executor.create_sequence(),
                     )
                 };
-                let plan = match plan_res {
+                let mut plan = match plan_res {
                     Ok(plan) => plan,
                     Err(err) => {
                         if self.is_executor_quarantined() {
@@ -2212,12 +3557,21 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                         )));
                     }
                 };
-                let head_seq = if supports_drafter {
-                    let head_res = self
-                        .executor
-                        .as_ref()
-                        .expect("executor checked present")
-                        .create_head_sequence();
+                let head_seq = if let Some(restored) = plan.head.take() {
+                    Some(restored)
+                } else if supports_drafter {
+                    let executor = self.executor.as_mut().expect("executor checked present");
+                    let head_res = loop {
+                        match executor.create_head_sequence() {
+                            Err(err) if use_head_prefix && !executor.is_quarantined()
+                                && is_sharded_state_pressure_error(&err) => {
+                                let held = Self::held_entries_with(&self.prefix_cache, &self.active, None);
+                                if !self.prefix_cache.evict_one(&held) { break Err(err); }
+                                executor.reclaim_state_pools();
+                            }
+                            result => break result,
+                        }
+                    };
                     match head_res {
                         Ok(hs) => Some(hs),
                         Err(err) => {
@@ -2251,9 +3605,10 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 {
                     self.bank_poll_owed = true;
                 }
-                self.active.push_back(Box::new(ShardedRequest {
+                let mut new_request = Box::new(ShardedRequest {
                     id: request,
-                    generation,
+                    depth_history: mesh_depth::History::default(),
+                    generation: Some(generation),
                     input,
                     encoded_vision: HashMap::new(),
                     seq: Some(plan.seq),
@@ -2265,10 +3620,16 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                     first_token_at: None,
                     retain: plan.retain,
                     source: plan.source,
+                    follow: None,
+                    last_head_checkpoint: std::cell::Cell::new(None),
                     branches: plan.branches,
                     user_branch: plan.user_branch,
                     prompt_boundary_retained: plan.prompt_boundary_retained,
-                }));
+                });
+                if use_head_prefix && plan.retain {
+                    head_prefix::admit(&mut new_request, &self.active, head_prefix::minimum_shared(self.prefix_cache.thresholds().min_prefix_hit));
+                }
+                self.active.push_back(new_request);
                 self.wakes.completion().complete();
                 Ok(WorkerReply::Admitted { request, receiver })
             }
@@ -2286,7 +3647,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                             }
                             FlushOutcome::Full => {
                                 let finish = req
-                                    .generation
+                                    .generation()
                                     .finish_reason()
                                     .unwrap_or(FinishReason::Cancelled);
                                 req.output.set_finish(finish, timings);
@@ -2298,16 +3659,17 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                                     .take_ready_finish()
                                     .unwrap_or_else(|| {
                                         (
-                                            req.generation
+                                            req.generation()
                                                 .finish_reason()
                                                 .unwrap_or(FinishReason::Cancelled),
                                             timings,
                                         )
                                     });
+                                let generation = req.generation.as_ref().expect("ready to finish");
                                 req.sender.complete(
                                     finish,
-                                    req.generation.detailed_usage(),
-                                    req.generation.method_identity().to_owned(),
+                                    generation.detailed_usage(),
+                                    generation.method_identity().to_owned(),
                                     ready_timings,
                                 );
                                 retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
@@ -2321,17 +3683,17 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 let snap = self.active.iter().find(|r| r.id == request).map(|r| {
                     let status = if !r.output.is_empty() || r.output.has_pending_finish() {
                         Status::OutputBlocked
-                    } else if let Some(finish) = r.generation.finish_reason() {
+                    } else if let Some(finish) = r.generation().finish_reason() {
                         Status::Terminal(finish)
                     } else {
                         Status::Runnable
                     };
                     RequestSnapshot {
                         status,
-                        prompt_tokens: r.generation.prompt().len(),
-                        cached_tokens: r.generation.detailed_usage().cached_tokens,
-                        resident_position: r.generation.resident_position(),
-                        output_tokens: r.generation.output_len(),
+                        prompt_tokens: r.generation().prompt().len(),
+                        cached_tokens: r.generation().detailed_usage().cached_tokens,
+                        resident_position: r.generation().resident_position(),
+                        output_tokens: r.generation().output_len(),
                     }
                 });
                 Ok(WorkerReply::Status(snap))
@@ -2518,11 +3880,34 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         let Some(runnable_pos) = self
             .active
             .iter()
-            .position(|r| r.output.is_empty() && !r.output.has_pending_finish())
+            .position(|r| r.output.is_empty() && !r.output.has_pending_finish()
+                && !head_prefix::waiting(r, &self.active))
         else {
+            if let Some(stats) = &mut self.confident_k3 {
+                stats.interrupt_comparison();
+            }
             return Ok(self.bank_reread());
         };
+        if self.batch_decode && self.active.len() > 1 {
+            let before = self.batch_launches;
+            if let Some(reread) = self.try_mesh_decode(runnable_pos)? {
+                // A request can fail during preparation and return early
+                // without taking the usual single-request fallback below.
+                if self.batch_launches == before {
+                    if let Some(stats) = &mut self.confident_k3 {
+                        stats.interrupt_comparison();
+                    }
+                }
+                return Ok(reread);
+            }
+        }
+        // A single-lane turn breaks a common five-lane measurement window.
+        if let Some(stats) = &mut self.confident_k3 {
+            stats.interrupt();
+        }
         let mut req = self.active.remove(runnable_pos).expect("runnable request");
+        // A dead, cancelled or no-longer-compatible leader cannot stall us.
+        req.follow = None;
         if !req.sender.receiver_open() {
             self.retain_request_checkpoint(&req, CachePoint::Terminal);
             retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
@@ -2534,7 +3919,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             return Ok(self.bank_reread());
         }
         let allowance = clamped_sharded_round_allowance(
-            &req.generation,
+            req.generation(),
             req.retain,
             &req.branches,
             req.prompt_boundary_retained,
@@ -2542,24 +3927,35 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             self.service.prefill_tokens(),
             self.service.decode_tokens,
         );
-        let req_held_ids: BTreeSet<u64> = if req.retain {
-            self.prefix_cache
-                .held(
-                    req.source,
-                    PrefixPath::of(&req.generation),
-                    req.generation.resident_position(),
-                )
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        // The mixed-load policy is experimental. A lower stall score alone
+        // does not justify trading away cold TTFT for all callers.
+        let allowance = if self.batch_decode && req.head_seq.is_none()
+            && req.input.layout().spans().is_empty()
+            && req.generation().resident_position() < req.generation().prompt().len()
+            && std::env::var("MAGNITUDE_MESH_MIXED_POLICY").as_deref() == Ok("65")
+        {
+            let g = req.generation();
+            let pending = self.active.iter().filter(|r| r.can_batch_decode()).count();
+            let remaining = g.prompt().len() - g.resident_position();
+            mesh_policy::mesh_prompt_cap(remaining, allowance, pending)
+        } else { allowance };
+        let allowance = head_prefix::cap(&req, &self.active, allowance);
+        let req_held_ids = self.current_holds(&req);
         let Some(executor) = self.executor.as_mut() else {
             req.sender.fail(RequestError::WorkerClosed);
             retire_request(&mut req.seq, &mut req.head_seq, &mut req.retirement);
             return Err(UnloadCause::Shutdown);
         };
+        // Apply to every single-request path, including fallback after a
+        // rejected batch. The batched MTP path already caps all lanes jointly.
+        let target_cap = mesh_stage_target_cap(
+            executor.uses_layer_stages().then(|| executor.mtp_batch_rows()),
+        );
+        let allowance = allowance.min(target_cap);
         let started = match req
             .generation
+            .take()
+            .expect("active request outside a target step")
             .start_round(req.id, allowance, FrontGrant::Plain)
         {
             Ok(RoundStart::Target(started)) => started,
@@ -2585,7 +3981,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                         None => elapsed_s,
                     });
                 }
-                req.generation = generation;
+                req.generation = Some(generation);
                 if let Err(err) = head_res {
                     return self.fail_active_request(req, err);
                 }
@@ -2597,14 +3993,21 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 return Ok(self.bank_reread());
             }
             Err((generation, err)) => {
-                req.generation = generation;
+                req.generation = Some(generation);
                 return self.fail_active_request(req, err);
             }
         };
 
         let forward = started.round_forward();
+        if forward.tokens.len() > target_cap {
+            req.generation = Some(started.abandon());
+            return self.fail_active_request(
+                req,
+                format!("mesh staged target exceeds {target_cap}-row graph capacity"),
+            );
+        }
         if forward.prime.is_some() {
-            req.generation = started.abandon();
+            req.generation = Some(started.abandon());
             return self.fail_active_request(
                 req,
                 "sharded execution requires deferred prefill priming; inline device priming is unsupported"
@@ -2632,7 +4035,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             Ok(coords) => coords,
             Err(err) => {
                 drop(seq);
-                req.generation = started.abandon();
+                req.generation = Some(started.abandon());
                 return self.fail_active_request(req, err);
             }
         };
@@ -2719,7 +4122,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         }
         if let Some(err) = vision_err {
             drop(seq);
-            req.generation = started.abandon();
+            req.generation = Some(started.abandon());
             return self.fail_active_request(req, err);
         }
         let conditioning = (!overlays.is_empty()).then_some(overlays.as_slice());
@@ -2768,7 +4171,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         let (seq_after, generation, effects) = match step_result {
             Ok(ok) => ok,
             Err((generation, err)) => {
-                req.generation = generation;
+                req.generation = Some(generation);
                 return self.fail_active_request(req, err);
             }
         };
@@ -2776,7 +4179,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             req.encoded_vision.clear();
         }
         req.seq = Some(seq_after);
-        req.generation = generation;
+        req.generation = Some(generation);
         self.finish_sharded_round(req, effects)
     }
 }
@@ -2789,6 +4192,388 @@ mod tests {
     use magnitude_executor::BankResize;
     use magnitude_scheduler::{publication::PublicationWake, worker::Wakes, ServiceLimits};
     use seismic::measure::Attempt;
+
+    #[test]
+    fn mesh_r17_k3_anchor_preserves_target_selection_retry_stop_and_512_budget() {
+        use magnitude_executor::{Outcome, Selected};
+        use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Mtp, Options,
+            ReasoningBudget, Shaping};
+        let id = RequestId(17);
+        let start = |g: Generation| match g.start_round(id, 4, FrontGrant::Plain) {
+            Ok(round) => round,
+            Err((_, err)) => panic!("start failed: {err}"),
+        };
+        let commit = |round: StartedRound, token: TokenId| {
+            let features = FeatureRows::new(vec![0u8; 4].into(), 1).unwrap();
+            let domain = ResourceDomainId::new("test-zero").unwrap();
+            let (reference, boundary) = sharded_feature_ref(domain, &features).unwrap();
+            let mut reader = HostFeatureReader::new(Some(&features), Some(boundary));
+            let tr = round.prepare_round_transition(id, &[token], Vec::new(), Some(reference), &mut reader).unwrap();
+            assert_eq!(tr.decision().accepted_rows, 1);
+            let (mut g, effects) = round.commit(tr);
+            assert!(effects.operations.is_empty());
+            let _ = g.take(1).unwrap();
+            g
+        };
+        let options = Options {
+            vocabulary: 256, max_tokens: 530, context_limit: 1024, output_capacity: 8,
+            sampling: Sampling::Greedy,
+            shaping: Shaping { temperature: 0.0, ..Shaping::default() },
+            suppressed_tokens: BTreeSet::new(), stop_tokens: BTreeSet::from([TokenId(99)]),
+            seed: 0, forced_quantum: 0, method: MethodChoice::Mtp { proposals: 3 },
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: Some(ReasoningBudget {
+                tokens: 512, start: vec![TokenId(199)], end: vec![TokenId(200)], open: true,
+            }),
+        };
+        let mut g = Generation::new_with_method(
+            vec![TokenId(1)], InputLayout::new(1, vec![]).unwrap(), options, None,
+            Arc::new(Mtp::new("test-zero", 3).unwrap().with_deferred_prefill_priming(16)),
+        ).unwrap();
+        g.resume_at(None).unwrap();
+        let RoundStart::Target(prompt) = start(g) else { panic!("expected prefill") };
+        let mut g = commit(prompt, TokenId(10));
+        for n in 1..=513 {
+            assert!(g.can_start_fresh_host_draft(4));
+            let mut slot = Some(g);
+            assert!(matches!(K3Wave::try_anchor(id, &mut slot), Ok(None)));
+            let RoundStart::Method(mut pending, ops) = start(slot.take().unwrap()) else {
+                panic!("expected head")
+            };
+            assert_eq!(mesh_head_width(id, n - 1, &ops), Some(3));
+            let outcome = Outcome::Head {
+                proposals: vec![Selected::Token(TokenId(if n == 512 { 200 } else { 11 })); 3],
+                confidence: Some(vec![0.1; 3]),
+            };
+            let tr = pending.prepare_method_transition(&ops[0], &outcome).unwrap();
+            pending.commit_method_transition(tr);
+            slot = Some(pending);
+            let Ok(Some(mut anchor)) = K3Wave::try_anchor(id, &mut slot) else {
+                panic!("expected a selecting anchor")
+            };
+            assert!(slot.is_none());
+            if n == 1 {
+                let RoundStart::Target(retry) = start(anchor.abandon()) else {
+                    panic!("expected anchor retry")
+                };
+                anchor = retry;
+            }
+            assert!(K3Wave::valid_anchor(&anchor));
+            let token = match n {
+                512 => {
+                    let spec = &anchor.round_forward().selects[0];
+                    assert!(!spec.accepts_mesh_winner(11));
+                    assert!(spec.accepts_mesh_winner(200));
+                    TokenId(200)
+                }
+                513 => TokenId(99),
+                _ => TokenId(11),
+            };
+            g = commit(anchor, token);
+            assert_eq!(g.detailed_usage().draft_n, 0);
+            assert_eq!(g.detailed_usage().draft_n_accepted, 0);
+            assert_eq!(g.finish_reason().is_some(), n == 513);
+        }
+        assert_eq!(g.generated()[512], TokenId(200));
+        assert_eq!(g.generated()[513], TokenId(99));
+    }
+
+    #[test]
+    fn mesh_r15_k3_wide_route_hints_use_only_real_target_prefixes() {
+        let ids = [1, 2, 3, 4, 5].map(RequestId);
+        let wave = K3Wave {
+            ids, target_rows: 16, deferred_routes: true,
+            confidence: [Some([1.0, 0.9, 0.8]); 5],
+        };
+        let h = [mesh_depth::History::default(); 5];
+        let plan = mesh_depth::plan_k3(wave.confidence, h.each_ref(), 0, wave.target_rows, None).unwrap();
+        assert_eq!(plan.grants, [4, 3, 3, 3, 3]);
+        let tokens = [100, 101, 102, 103].map(TokenId);
+        let rows = |widths: [usize; 5]| ids.into_iter().zip(widths.map(|w| &tokens[..w]));
+        let mut hints = Vec::new();
+        let sent = wave.publish_prefixes(rows(plan.grants), |id, t| hints.push((id, t.to_vec())));
+        assert_eq!(sent, 11);
+        assert_eq!(hints[0], (ids[0], tokens[1..4].to_vec()));
+        assert_eq!(hints[4], (ids[4], tokens[1..3].to_vec()));
+        // A stop-shortened round has no speculative tail on the last lane.
+        hints.clear();
+        let sent = wave.publish_prefixes(rows([4, 3, 3, 3, 1]), |id, t| hints.push((id, t.to_vec())));
+        assert_eq!(sent, 9);
+        assert_eq!(hints.len(), 4);
+        assert!(hints.iter().all(|(id, _)| *id != ids[4]));
+    }
+
+    #[test]
+    fn mesh_r14_prefetch_uses_the_actual_prefix_and_ignores_anchors() {
+        let mut wave = K3Wave {
+            ids: [1, 2, 3, 4, 5].map(RequestId),
+            target_rows: 14,
+            confidence: [None; 5], deferred_routes: true,
+        };
+        let tokens = [7, 8, 9, 10, 11].map(TokenId);
+        let inputs = [1, 2, 3, 4, 5].map(RequestId);
+        let rows = |widths: [usize; 5]| inputs.into_iter().zip(widths.map(|w| &tokens[..w]));
+        let mut observed = Vec::new();
+        let sent = wave.publish_prefixes(rows([4, 3, 2, 3, 2]), |id, v| observed.push((id, v.to_vec())));
+        assert_eq!(sent, 9);
+        assert_eq!(observed.len(), 5);
+        assert_eq!(observed[0], (inputs[0], tokens[1..4].to_vec()));
+        assert_eq!(observed[4], (inputs[4], vec![TokenId(8)]));
+        wave.ids[2] = RequestId(99);
+        assert_eq!(wave.publish_prefixes(rows([0, 1, 4, 5, 1]), |_, _| panic!()), 0);
+        wave.deferred_routes = false;
+        assert_eq!(wave.publish_prefixes(rows([4; 5]), |_, _| panic!()), 0);
+    }
+
+    #[test]
+    fn mesh_r13_k3_confidence_is_local_to_one_complete_head_wave() {
+        use magnitude_executor::{Outcome, Selected};
+        let mut wave = K3Wave {
+            ids: [1, 2, 3, 4, 5].map(RequestId),
+            target_rows: 14,
+            confidence: [None; 5], deferred_routes: false,
+        };
+        let sample = |second, confidence| Outcome::Head {
+            proposals: vec![Selected::Token(TokenId(1)), second, Selected::Token(TokenId(3))],
+            confidence,
+        };
+        let token = Selected::Token(TokenId(2));
+        let good = sample(token, Some(vec![0.9, 0.8, 0.7]));
+        wave.capture(0, RequestId(5), &good);
+        wave.capture(1, RequestId(2), &sample(Selected::Declined, Some(vec![1.0; 3])));
+        wave.capture(2, RequestId(3), &sample(Selected::Empty, Some(vec![1.0; 3])));
+        wave.capture(3, RequestId(4), &sample(token, None));
+        wave.capture(4, RequestId(5), &sample(token, Some(vec![1.0; 2])));
+        assert_eq!(wave.confidence, [None; 5]);
+        wave.capture(4, RequestId(5), &good);
+        assert_eq!(wave.confidence[4], Some([0.9, 0.8, 0.7]));
+        let h = [mesh_depth::History::default(); 5];
+        assert!(mesh_depth::confident_k3(wave.confidence, h.each_ref(), 0).is_none());
+    }
+
+    #[test]
+    fn mesh_r13_k3_full_head_verifies_only_the_granted_prefix_after_retry() {
+        use magnitude_executor::{Outcome, Selected};
+        use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Mtp, Options, Shaping};
+        let id = RequestId(9);
+        let start = |g: Generation, allowance| match g.start_round(id, allowance, FrontGrant::Plain) {
+            Ok(round) => round,
+            Err((_, err)) => panic!("start round failed: {err}"),
+        };
+        let commit = |round: StartedRound, selected: &[TokenId]| {
+            let n = round.round_forward().tokens.len();
+            let features = FeatureRows::new(vec![0u8; 4 * n].into(), n).unwrap();
+            let domain = ResourceDomainId::new("test-k3").unwrap();
+            let (reference, boundary) = sharded_feature_ref(domain, &features).unwrap();
+            let mut reader = HostFeatureReader::new(Some(&features), Some(boundary));
+            let transition = round.prepare_round_transition(
+                id, selected, Vec::new(), Some(reference), &mut reader,
+            ).unwrap();
+            let (g, effects) = round.commit(transition);
+            assert!(effects.operations.is_empty());
+            g
+        };
+        for grant in 2..=4 {
+            let options = Options {
+                vocabulary: 256, max_tokens: 16, context_limit: 64, output_capacity: 16,
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Shaping::default() },
+                suppressed_tokens: BTreeSet::new(), stop_tokens: BTreeSet::new(),
+                seed: 0, forced_quantum: 0, method: MethodChoice::Mtp { proposals: 3 },
+                end_of_generation: EndOfGeneration::Stop, reasoning_budget: None,
+            };
+            let mut g = Generation::new_with_method(
+                vec![TokenId(1)], InputLayout::new(1, vec![]).unwrap(), options, None,
+                Arc::new(Mtp::new("test-k3", 3).unwrap().with_deferred_prefill_priming(16)),
+            ).unwrap();
+            g.resume_at(None).unwrap();
+            let RoundStart::Target(prompt) = start(g, 4) else { panic!("expected prefill") };
+            let g = commit(prompt, &[TokenId(10)]);
+            assert_eq!(g.publication_bound(4), Ok(4));
+            assert!(g.can_start_fresh_host_draft(4));
+            let RoundStart::Method(mut g, ops) = start(g, 4) else { panic!("expected K3 draft") };
+            assert_eq!(mesh_head_width(id, 0, &ops), Some(3));
+            let outcome = Outcome::Head {
+                proposals: [11, 12, 13].map(|i| Selected::Token(TokenId(i))).to_vec(),
+                confidence: Some(vec![0.9, 0.8, 0.7]),
+            };
+            let tr = g.prepare_method_transition(&ops[0], &outcome).unwrap();
+            g.commit_method_transition(tr);
+            assert!(!g.can_start_fresh_host_draft(4));
+            let RoundStart::Target(round) = start(g, grant) else { panic!("expected target") };
+            let expected = [10, 11, 12, 13].map(TokenId);
+            assert_eq!(round.round_forward().tokens.as_slice(), &expected[..grant]);
+            let g = round.abandon();
+            assert!(g.publication_bound(4) == Ok(4));
+            assert!(!g.can_start_fresh_host_draft(4));
+            assert_eq!(g.detailed_usage().draft_n, 0);
+            let RoundStart::Target(retry) = start(g, 4) else { panic!("expected sealed retry") };
+            assert_eq!(retry.round_forward().tokens.as_slice(), &expected[..grant]);
+            let mut selected = expected[1..grant].to_vec();
+            selected.push(TokenId(42));
+            let g = commit(retry, &selected);
+            let usage = g.detailed_usage();
+            assert_eq!((usage.draft_n, usage.draft_n_accepted), (grant - 1, grant - 1));
+            assert!(g.can_start_fresh_host_draft(4));
+            let RoundStart::Method(_, next) = start(g, 4) else { panic!("expected next K3 draft") };
+            let [Operation::Head { tokens, position, .. }] = next.as_slice() else { panic!("expected head") };
+            assert_eq!(*position, 1);
+            assert_eq!(*tokens, selected);
+        }
+    }
+
+    #[test]
+    fn mesh_r14_mixed_pending_heads_use_the_narrow_wave_then_resume_joint_k3() {
+        use magnitude_executor::{Outcome, Selected};
+        use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Mtp, Options, Shaping};
+        let id = RequestId(9);
+        let start = |g: Generation, allowance| match g.start_round(id, allowance, FrontGrant::Plain) {
+            Ok(round) => round,
+            Err((_, err)) => panic!("start round failed: {err}"),
+        };
+        let commit = |round: StartedRound, selected: &[TokenId]| {
+            let n = round.round_forward().tokens.len();
+            let features = FeatureRows::new(vec![0u8; 4 * n].into(), n).unwrap();
+            let domain = ResourceDomainId::new("test-k3").unwrap();
+            let (reference, boundary) = sharded_feature_ref(domain, &features).unwrap();
+            let mut reader = HostFeatureReader::new(Some(&features), Some(boundary));
+            let transition = round.prepare_round_transition(
+                id, selected, Vec::new(), Some(reference), &mut reader,
+            ).unwrap();
+            let (g, effects) = round.commit(transition);
+            assert!(effects.operations.is_empty());
+            g
+        };
+        let fresh = || {
+            let options = Options {
+                vocabulary: 256, max_tokens: 16, context_limit: 64, output_capacity: 16,
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Shaping::default() },
+                suppressed_tokens: BTreeSet::new(), stop_tokens: BTreeSet::new(),
+                seed: 0, forced_quantum: 0, method: MethodChoice::Mtp { proposals: 3 },
+                end_of_generation: EndOfGeneration::Stop, reasoning_budget: None,
+            };
+            let mut g = Generation::new_with_method(
+                vec![TokenId(1)], InputLayout::new(1, vec![]).unwrap(), options, None,
+                Arc::new(Mtp::new("test-k3", 3).unwrap().with_deferred_prefill_priming(16)),
+            ).unwrap();
+            g.resume_at(None).unwrap();
+            let RoundStart::Target(prompt) = start(g, 4) else { panic!("expected prefill") };
+            commit(prompt, &[TokenId(10)])
+        };
+        let pending = || {
+            let RoundStart::Method(mut g, ops) = start(fresh(), 4) else { panic!("expected K3 draft") };
+            assert_eq!(mesh_head_width(id, 0, &ops), Some(3));
+            let outcome = Outcome::Head {
+                proposals: [11, 12, 13].map(|i| Selected::Token(TokenId(i))).to_vec(),
+                confidence: Some(vec![0.9, 0.8, 0.7]),
+            };
+            let tr = g.prepare_method_transition(&ops[0], &outcome).unwrap();
+            g.commit_method_transition(tr);
+            assert!(!g.can_start_fresh_host_draft(4));
+            let RoundStart::Target(target) = start(g, 4) else { panic!("expected prepared target") };
+            target.abandon()
+        };
+        for keep in 0..5 {
+            let lanes: [Generation; 5] = std::array::from_fn(|i| if i == keep { fresh() } else { pending() });
+            assert!(lanes.iter().all(|g| g.publication_bound(4) == Ok(4)));
+            assert!(!K3Wave::can_open(lanes.iter()));
+            let grants = [4, 4, 2, 2, 2];
+            let mut recovered = Vec::new();
+            for (g, width) in lanes.into_iter().zip(grants) {
+                let target = match start(g, width) {
+                    RoundStart::Target(r) => r,
+                    RoundStart::Method(mut g, ops) => {
+                        let outcome = Outcome::Head {
+                            proposals: (1..width).map(|i| Selected::Token(TokenId(10+i as u32))).collect(),
+                            confidence: Some(vec![0.8; width-1]),
+                        };
+                        let transition = g.prepare_method_transition(&ops[0], &outcome).unwrap();
+                        g.commit_method_transition(transition);
+                        let RoundStart::Target(r) = start(g, width) else { panic!("narrow draft stalled") };
+                        r
+                    }
+                };
+                let n = target.round_forward().tokens.len();
+                assert_eq!(n, width);
+                let mut selected = target.round_forward().tokens[1..].to_vec();
+                selected.push(TokenId(72));
+                recovered.push(commit(target, &selected));
+            }
+            assert!(K3Wave::can_open(recovered.iter()));
+        }
+    }
+
+    #[test]
+    fn mesh_r3_winner_certificate_matches_dense_sampler() {
+        // Tie at ids 1 and 33 covers a mask word boundary. Exercise both
+        // penalties and masks, including cases where the fast path must fail.
+        let mut logits = vec![-3.0; 35];
+        logits[1] = 4.0;
+        logits[33] = 4.0;
+        for mask in [None, Some([2u32, 0]), Some([0, 2]), Some([2, 2])] {
+            for seen in [1i32, 2, 33] {
+                for penalty in [0.5f32, 1.0, 1.2] {
+                    let mut spec = SelectSpec {
+                        sampling: Sampling::Greedy, seed: 0, position: 1, domain: 0,
+                        mask: mask.map(std::sync::Arc::<[u32]>::from),
+                        shaping: magnitude_executor::Shaping {
+                            temperature: 0.0, repetition_penalty: penalty,
+                            ..Default::default()
+                        },
+                        history: Some(std::sync::Arc::from([seen, -1])),
+                    };
+                    let expected = select_token_from_spec(&logits, &spec).unwrap();
+                    let valid = mask.is_none_or(|m| m[0] & 2 != 0)
+                        && penalty >= 1.0 && (penalty == 1.0 || seen != 1);
+                    assert_eq!(spec.accepts_mesh_winner(1), valid);
+                    if valid { assert_eq!(expected, TokenId(1)); }
+                    spec.shaping.presence_penalty = -0.1;
+                    assert!(!spec.accepts_mesh_winner(1));
+                    spec.shaping = magnitude_executor::Shaping::default();
+                    spec.sampling = Sampling::Categorical;
+                    assert!(!spec.accepts_mesh_winner(1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_r5_stage_cap_covers_prefill_verify_and_single_request_fallback() {
+        // No staging keeps the ordinary TP allowances, including wide prefill.
+        assert_eq!(512.min(mesh_stage_target_cap(None)), 512);
+        // A missing MTP batch path still permits a 16-row staged prefill.
+        assert_eq!(512.min(mesh_stage_target_cap(Some(0))), 16);
+        assert_eq!(32.min(mesh_stage_target_cap(Some(64))), 16);
+        assert_eq!(32.min(mesh_stage_target_cap(Some(9))), 9);
+        assert_eq!(7.min(mesh_stage_target_cap(Some(9))), 7);
+        assert_eq!(32.min(mesh_stage_target_cap(Some(1))), 1);
+    }
+
+    #[test]
+    fn mesh_r3_mtp_rotates_ladder_upgrades_without_reordering() {
+        let mut totals = [0; 5];
+        for round in 0..5 {
+            let grants = mesh_mtp_budgets(16, 32, 15, &[15; 5], round, None, false).unwrap();
+            let mut expected = vec![4, 4, 4, 2, 2];
+            expected.rotate_right(round as usize);
+            assert_eq!(grants, expected);
+            for (total, rows) in totals.iter_mut().zip(grants) {
+                *total += rows;
+            }
+        }
+        assert_eq!(totals, [16; 5]);
+    }
+
+    #[test]
+    fn mesh_r3_mtp_obeys_head_request_service_and_bank_limits() {
+        let caps = [1, 15, 15, 15, 15];
+        assert_eq!(mesh_mtp_budgets(16, 12, 15, &caps, 0, None, false).unwrap(), [2, 4, 2, 2, 2]);
+        assert_eq!(mesh_mtp_budgets(12, 32, 2, &[2; 5], 0, None, false).unwrap(), [3, 3, 2, 2, 2]);
+        assert_eq!(mesh_mtp_budgets(32, 32, 15, &[15; 2], 0, None, false).unwrap(), [8, 8]);
+        assert!(mesh_mtp_budgets(9, 32, 15, &caps, 0, None, false).is_none());
+        assert!(mesh_mtp_budgets(16, 32, 15, &[15; 6], 0, None, false).is_none());
+    }
 
     /// The owner's wakes, which a test that runs it itself needs none of.
     struct Unwoken;
@@ -3811,7 +5596,7 @@ mod tests {
                 PrefixPath::of(&turn1_gen),
                 prompt.len(),
                 CachePoint::Terminal,
-                seq.checkpoint(),
+                MeshCheckpoint::plain(seq.checkpoint()),
                 MethodCheckpoint::Plain,
             )
             .unwrap();

@@ -197,6 +197,10 @@ const READY_RING_STAGE_BASE = 10
 const READY_RING_MASK_HITS = 11
 const READY_RING_READY_GEN = 12
 const READY_RING_FILE_GATE_ADDR = 14
+# Mesh host staging protocol. Two previously reserved words, same 128B slot.
+# Keep the request immutable for all CTAs. Only CTA 0 writes the acknowledgement.
+const READY_RING_MESH_STAGE = 16
+const READY_RING_MESH_ACK = 17
 const READY_RING_WORDS = 32
 
 const READY_FLAG_FILE_PENDING = 1

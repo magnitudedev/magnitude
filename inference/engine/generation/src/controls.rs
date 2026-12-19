@@ -278,6 +278,19 @@ impl Constraint for Controlled {
         Ok(forced)
     }
 
+    fn selection_mask(&self) -> Result<Option<Arc<[u32]>>, String> {
+        // A budget continues tracking accepted tokens even when it currently
+        // allows the entire projection. Check again for every preview row:
+        // a speculative step can cross into or out of forced closure.
+        if self.inner.is_none()
+            && self.suppressed.is_none()
+            && self.budget.as_ref().and_then(Budget::forced_token).is_none()
+        {
+            return Ok(None);
+        }
+        self.mask().map(Some)
+    }
+
     fn mask(&self) -> Result<Arc<[u32]>, String> {
         if let Some(token) = self.budget.as_ref().and_then(Budget::forced_token) {
             if let Some(inner) = &self.inner {
@@ -344,6 +357,65 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn mesh_selection_mask_tracks_512_budget_and_forced_closure() {
+        let state = controlled(EndOfGeneration::Stop, Some(budget(512, true)));
+        let state = state.stage(&[TokenId(1); 511]).unwrap();
+        assert!(state.selection_mask().unwrap().is_none());
+        assert_eq!(allowed(&state.mask().unwrap()).len(), 14);
+
+        // One MTP proposal straddles both forced end tokens.
+        let rows = crate::verification_selects(
+            511, &[], &[TokenId(1), TokenId(11), TokenId(12)], Some(state.as_ref()),
+            crate::Sampling::Greedy,
+            crate::Shaping { temperature: 0.0, top_k: 40, top_p: 0.95, ..Default::default() },
+            42,
+        ).unwrap();
+        let enabled = std::env::var_os("MAGNITUDE_MESH_GPU_SAMPLE").as_deref() == Some(std::ffi::OsStr::new("1"));
+        assert_eq!(rows[0].is_raw_greedy(), enabled);
+        assert_eq!(allowed(rows[1].mask.as_deref().unwrap()), vec![11]);
+        assert_eq!(allowed(rows[2].mask.as_deref().unwrap()), vec![12]);
+        assert_eq!(rows[3].is_raw_greedy(), enabled);
+        assert_eq!(state.position(), 511);
+        let closing = state.stage(&[TokenId(1)]).unwrap();
+        assert!(closing.stage(&[TokenId(2)]).is_err());
+        let after = closing.stage(&[TokenId(11), TokenId(12)]).unwrap();
+        assert!(after.selection_mask().unwrap().is_none());
+    }
+
+    #[test]
+    fn mesh_selection_mask_preserves_suppression_grammar_and_sampling() {
+        let suppressed = Controlled::compose(
+            None, EndOfGeneration::Suppress, &BTreeSet::from([TokenId(13)]),
+            &BTreeSet::from([TokenId(7)]), Some(&budget(512, true)), 14,
+        ).unwrap().unwrap();
+        let kept = suppressed.selection_mask().unwrap().unwrap();
+        assert_eq!(kept, suppressed.mask().unwrap());
+        assert!(!allowed(&kept).contains(&7) && !allowed(&kept).contains(&13));
+
+        let inner = AllowSet {
+            allowed: BTreeSet::from([TokenId(1)]), vocabulary: 14, position: 0,
+        };
+        let grammar = Controlled::compose(
+            Some(Box::new(inner)), EndOfGeneration::Stop, &BTreeSet::new(),
+            &BTreeSet::new(), Some(&budget(1, true)), 14,
+        ).unwrap().unwrap();
+        assert_eq!(allowed(&grammar.selection_mask().unwrap().unwrap()), vec![1]);
+        let conflict = grammar.stage(&[TokenId(1)]).unwrap();
+        assert!(allowed(&conflict.selection_mask().unwrap().unwrap()).is_empty());
+
+        let open = controlled(EndOfGeneration::Stop, Some(budget(512, true)));
+        for (sampling, shaping) in [
+            (crate::Sampling::Categorical, crate::Shaping::default()),
+            (crate::Sampling::Greedy, crate::Shaping {
+                temperature: 0.0, repetition_penalty: 1.1, ..Default::default()
+            }),
+        ] {
+            let mask = crate::shaping::mask_for_spec(Some(open.as_ref()), sampling, shaping);
+            assert_eq!(mask.unwrap().unwrap(), open.mask().unwrap());
+        }
     }
 
     #[test]

@@ -181,7 +181,7 @@ impl DraftTail {
     pub(crate) fn rows(&self) -> usize {
         match self {
             Self::Trailing { pending, open } => {
-                pending.as_ref().map_or(0, |rows| rows.tokens.len()) + usize::from(open.is_some())
+                pending.as_ref().map_or(0, PendingRows::len) + usize::from(open.is_some())
             }
             Self::Entered(_) => 0,
         }
@@ -191,8 +191,8 @@ impl DraftTail {
     pub(crate) fn host_bytes(&self) -> usize {
         match self {
             Self::Trailing { pending, open } => {
-                pending.as_ref().map_or(0, |rows| rows.features.bytes().len())
-                    + open.as_ref().map_or(0, OpenFeature::host_bytes)
+                pending.as_ref().map_or(0, PendingRows::host_bytes)
+                    .saturating_add(open.as_ref().map_or(0, OpenFeature::host_bytes))
             }
             Self::Entered(_) => 0,
         }
@@ -216,70 +216,9 @@ impl OpenFeature {
     }
 }
 
-/// Complete head input pairs: each token with the target feature of the
-/// row before it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingRows {
-    pub(crate) tokens: Vec<TokenId>,
-    pub(crate) features: FeatureRows,
-}
-
-impl PendingRows {
-    /// `pending` with the pairs of `tokens` and their `features` after it.
-    pub(crate) fn joined(pending: Option<Self>, tokens: Vec<TokenId>, features: FeatureRows) -> Result<Self, String> {
-        if tokens.len() != features.rows() {
-            return Err("drafter pairs differ from their feature rows".into());
-        }
-        Ok(match pending {
-            None => Self { tokens, features },
-            Some(mut pending) => {
-                pending.features = pending.features.concat(&features).map_err(|error| error.to_string())?;
-                pending.tokens.extend(tokens);
-                pending
-            }
-        })
-    }
-
-    /// Its pairs but the last, and the last pair's feature: the pairs of a
-    /// retained prefix whose last row's successor, the last pair's token,
-    /// lies past it.
-    pub(crate) fn opened(self) -> (Option<Self>, FeatureRows) {
-        let last = self.tokens.len() - 1;
-        let open = self.features.slice(last, 1).expect("pending row shape");
-        let rest = (last > 0).then(|| Self {
-            tokens: self.tokens[..last].to_vec(),
-            features: self.features.slice(0, last).expect("pending row shape"),
-        });
-        (rest, open)
-    }
-
-    /// Split off the leading `count` pairs (`1 <= count <= self.tokens.len()`),
-    /// returning the prefix and any remaining suffix.
-    pub(crate) fn split_prefix(self, count: usize) -> Result<(Self, Option<Self>), String> {
-        if count == 0 || count > self.tokens.len() {
-            return Err("invalid pending-row split boundary".into());
-        }
-        if count == self.tokens.len() {
-            return Ok((self, None));
-        }
-        let rest_len = self.tokens.len() - count;
-        let head = Self {
-            tokens: self.tokens[..count].to_vec(),
-            features: self
-                .features
-                .slice(0, count)
-                .map_err(|error| error.to_string())?,
-        };
-        let tail = Self {
-            tokens: self.tokens[count..].to_vec(),
-            features: self
-                .features
-                .slice(count, rest_len)
-                .map_err(|error| error.to_string())?,
-        };
-        Ok((head, Some(tail)))
-    }
-}
+#[path = "pending_rows.rs"]
+mod pending_rows;
+pub(crate) use pending_rows::PendingRows;
 
 impl DraftCheckpoint {
     /// A trailing checkpoint with no pending pairs or open feature at `rows`
@@ -459,6 +398,11 @@ pub struct DevicePriming {
 
 /// Per-request method state remains confined to its owner thread.
 pub trait MethodState {
+    /// Positive capability only. A sealed retry is still a proposal,
+    /// even after StartedRound::abandon has returned the generation.
+    fn fresh_host_draft(&self) -> bool { false }
+
+
     /// Clone request-local method state for a fallible transition.
     fn fork_transition(&self) -> Box<dyn MethodState>;
     /// Where and how a prompt chunk enters the drafter on the device behind

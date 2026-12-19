@@ -31,7 +31,7 @@ pub fn standard_service_limits() -> ServiceLimits {
         decode_tokens: 32,
         decode_share: 0.5,
         locality_seconds: 1.0,
-        conversations: std::num::NonZeroUsize::MIN,
+        conversations: magnitude_executor::mesh::sharded::stage_pipeline::history_conversations(),
     }
 }
 

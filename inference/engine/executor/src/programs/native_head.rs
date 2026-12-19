@@ -216,7 +216,10 @@ pub(crate) fn head_draft_entry_bound(
     slots_class: u64,
 ) -> Option<u64> {
     let draft_row_bound = head_draft_row_bound(limits, banked)?;
-    if slots_class == 0 || slots_class > (limits.max_drafting_slots as u64).min(draft_row_bound) {
+    // A physical projection class can include padding (five requests need
+    // eight rows). head_admits_launch checks the unrounded request count.
+    let draft_slot_class = row_class(limits.max_drafting_slots)? as u64;
+    if slots_class == 0 || slots_class > draft_slot_class.min(draft_row_bound) {
         return None;
     }
     let raw = (slots_class as usize)

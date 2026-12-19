@@ -1872,7 +1872,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         Some(selection.norm.clone()),
     )?;
     let split_hits = layer.can_split_hits();
-    let direct_tier = split_hits && layer.direct_tier();
+    let direct_tier = split_hits && layer.direct_tier_for_rows(rows);
     // Enqueue 4-CTA x 256-thread `routed_stage_host` in parallel with `DecodeHits`.
     layer.enqueue_stage_host(
         graph,

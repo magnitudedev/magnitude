@@ -260,6 +260,30 @@ pub struct SelectSpec {
 }
 
 impl SelectSpec {
+    /// The raw winner *might* survive a mask or a history penalty. A
+    /// categorical draw can never use this shortcut, even at top-k=1.
+    pub fn can_check_mesh_winner(&self) -> bool {
+        let s = self.shaping;
+        matches!(self.sampling, Sampling::Greedy)
+            && s.validate().is_ok()
+            && (s.temperature == 0.0 || s.is_identity())
+            && s.repetition_penalty >= 1.0
+            && s.presence_penalty >= 0.0
+            && s.frequency_penalty >= 0.0
+    }
+
+    /// A retained, unpenalized maximum remains maximal when every other
+    /// token may only lose score. Preserve the global smallest-ID tie break.
+    pub fn accepts_mesh_winner(&self, id: u32) -> bool {
+        self.can_check_mesh_winner()
+            && self.mask.as_deref().is_none_or(|words| {
+                words.get(id as usize / 32)
+                    .is_some_and(|word| word & (1u32 << (id % 32)) != 0)
+            })
+            && !(self.shaping.uses_history() && self.history.as_deref()
+                .is_some_and(|h| h.iter().any(|&t| t >= 0 && t as u32 == id)))
+    }
+
     /// True when this selection is mathematically identical to unmasked,
     /// unpenalized raw-logit argmax (`argmax_i logits[i]`), allowing
     /// device-side sharded argmax without copying full logits to the host.

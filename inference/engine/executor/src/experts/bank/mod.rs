@@ -1048,6 +1048,11 @@ impl ExpertBank {
         work: impl Fn(&L) -> crate::operation::LaunchWork,
     ) -> Result<(Chain<(L, ExpertStep)>, Vec<(WeightScope, usize)>, ChainServing), (String, Chain<L>)> {
         let grouped = launches.iter().any(|launch| route(launch) == StepRoute::Grouped);
+        let front = self.watcher.shared().front_begin(|| {
+            !grouped && launches.iter().all(|launch| {
+                route(launch) == StepRoute::Decode && work(launch) == crate::operation::LaunchWork::Generation
+            })
+        });
         #[cfg(test)]
         let decodes = launches.iter().filter(|launch| route(launch) == StepRoute::Decode).count() as u64;
         let has_homes = self.homes.is_some();
@@ -1058,7 +1063,11 @@ impl ExpertBank {
             Ok(super::watcher::GroupServing { scratch: serving.scratch(), all_whole: serving.all_whole() })
         })?;
         if let Some(mirror) = &self.mirror {
-            if let Err(err) = mirror.sync() {
+            let synced = match &front {
+                Some(guard) => guard.timed_mirror(|| mirror.sync()),
+                None => mirror.sync(),
+            };
+            if let Err(err) = synced {
                 let launches = steps.map(|(launch, step)| {
                     let _ = step.refuse();
                     launch

@@ -381,6 +381,15 @@ impl FlightSlotRing {
         self.slot_direct_tier[slot].load(Ordering::Acquire)
     }
 
+    /// Used only after the ready generation has been acquired. Check the
+    /// host-side contract, independent of the flags written by the device.
+    pub(crate) fn unpaced_stage(&self, slot: usize, generation: u64) -> bool {
+        self.slot_last_gen[slot].load(Ordering::Acquire) == generation
+            && generation != 0
+            && !self.slot_direct_tier[slot].load(Ordering::Acquire)
+            && !self.slot_needs_pace[slot].load(Ordering::Acquire)
+    }
+
     /// Release `gen`'s slot reservation if and only if `gen` is still the
     /// slot's published owner (never clobbers a live prior or newer flight).
     pub(crate) fn release_cancelled_slot(&self, gen: u64) -> bool {
