@@ -229,7 +229,10 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - run: bun install --frozen-lockfile
-      - run: sudo apt-get update && sudo apt-get install -y binutils rpm libarchive-tools
+      - name: Install Linux packaging tools
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools
       - uses: actions/download-artifact@v4
         with:
           pattern: host-*
