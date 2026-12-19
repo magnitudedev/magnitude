@@ -1336,6 +1336,8 @@ export const ENGINE_SAMPLING_DEFAULTS: Readonly<Record<SamplingDefaultKey, numbe
 export const isEmptySamplingDefaults = (sampling: SamplingDefaults): boolean =>
   SAMPLING_DEFAULT_KEYS.every((key) => Option.isNone(sampling[key]))
 
+export const ImageTokensSchema = Schema.Int.pipe(Schema.between(1, 4_294_967_295))
+
 /** How choosing a context rung changes the model's automatic drafter eligibility. */
 export const ContextDrafterEffectSchema = Schema.Union(
   Schema.TaggedStruct("Unlocks", { method: SpeculativeMethodSchema }),

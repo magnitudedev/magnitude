@@ -24,6 +24,7 @@ use magnitude_executor::{
 };
 use magnitude_scheduler::ServiceLimits;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,6 +39,7 @@ pub struct EngineConfiguration {
     /// Host-selected serving context. The executor sizes all context-bound
     /// state to this limit. `None` serves the artifact's declared maximum.
     pub context_tokens: Option<usize>,
+    pub image_cells: Option<NonZeroUsize>,
     pub service: ServiceLimits,
     pub path: ExecutionPath,
     /// The device the numerical worker opens (selection rule §5.5). A host
@@ -73,6 +75,7 @@ impl EngineConfiguration {
         let host = HostArtifacts::interpret(
             package,
             self.context_tokens,
+            self.image_cells,
             Some(self.service.launch_rows()),
         )?;
         let definition = host.definition();

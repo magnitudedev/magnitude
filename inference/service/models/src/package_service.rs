@@ -7,8 +7,8 @@ use magnitude_service_contracts::models::{
     LocalModelsConfiguration, ModelBundleInput, ModelFailure, ModelFile, ModelFileId,
     ModelFileRelationship, ModelFileRole, ModelId, ModelPackage, ModelPackageId,
     ModelPackageInstallationOrigin, ModelPackageOperand, ModelPackageProperties,
-    ModelPackageSource, PackageValidation, ResolvedServableModelBundle, ServableModelBundle,
-    ServingProfile,
+    ModelPackageSource, ModelServingConfiguration, PackageValidation, ResolvedServableModelBundle,
+    ServableModelBundle,
 };
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, ExternalOrigin, HubCacheOwner,
@@ -307,11 +307,14 @@ pub fn canonical_package_id(
 /// This is never a model identity and must not cross the ICN boundary.
 pub fn serving_configuration_fingerprint(
     bundle_key: &ServableModelBundleKey,
-    profile: &ServingProfile,
+    configuration: &ModelServingConfiguration,
 ) -> String {
     let mut digest = Sha256::new();
     digest.update(bundle_key.0.as_bytes());
-    digest.update(profile.context_length.to_le_bytes());
+    digest.update(configuration.profile.context_length.to_le_bytes());
+    if let Some(tokens) = configuration.image_tokens {
+        digest.update(tokens.get().to_le_bytes());
+    }
     format!("{:x}", digest.finalize())
 }
 

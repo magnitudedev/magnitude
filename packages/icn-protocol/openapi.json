@@ -7040,6 +7040,24 @@
           }
         ]
       },
+      "ImageTokensAttachment": {
+        "type": "object",
+        "required": [
+          "modelId",
+          "tokens"
+        ],
+        "properties": {
+          "modelId": {
+            "$ref": "#/components/schemas/ModelId"
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "ImageUrlRequest": {
         "type": "object",
         "required": [
@@ -7727,6 +7745,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/VisionAttachment"
+            }
+          },
+          "imageTokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImageTokensAttachment"
             }
           }
         },

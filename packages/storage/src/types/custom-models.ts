@@ -130,6 +130,12 @@ export const ContextSettingSchema = Schema.Number.pipe(
 )
 export type ContextSetting = typeof ContextSettingSchema.Type
 
+export const ImageTokensSettingSchema = Schema.Number.pipe(
+  Schema.int(),
+  Schema.greaterThanOrEqualTo(1),
+  Schema.lessThanOrEqualTo(4_294_967_295),
+)
+
 /**
  * Every user choice about local models, under `models` in `config.json`.
  */
@@ -142,6 +148,7 @@ export const CustomModelsConfigSchema = Schema.Struct({
   contexts: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, ContextSettingSchema), { default: () => ({}) }),
   sampling: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, SamplingDefaultsSchema), { default: () => ({}) }),
   vision: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, Schema.Boolean), { default: () => ({}) }),
+  imageTokens: Schema.optionalWith(validEntries(ModelIdOrLegacySchema, ImageTokensSettingSchema), { default: () => ({}) }),
 })
 export type CustomModelsConfig = Schema.Schema.Type<typeof CustomModelsConfigSchema>
 

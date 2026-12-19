@@ -358,6 +358,7 @@ fn resolve_config(
             record_routes: false,
         },
         context_tokens: Some(context_tokens),
+        image_cells: None,
         service: ServiceLimits {
             prefill: PrefillAllowance::Explicit(512),
             decode_tokens: 16,
@@ -1649,6 +1650,7 @@ fn nemochonk_2gpu_auto_mesh_e2e() {
                 record_routes: false,
             },
             context_tokens: Some(context_tokens),
+            image_cells: None,
             service: standard_service_limits(),
             path: ExecutionPath::Native,
             device: DeviceRequest::Backend(BackendName::Cuda),

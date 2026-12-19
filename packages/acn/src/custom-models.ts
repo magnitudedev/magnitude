@@ -275,6 +275,21 @@ export const withSamplingDefaults = (
   }
 }
 
+export const withImageTokens = (
+  config: CustomModelsConfig,
+  modelId: ModelId,
+  tokens: Option.Option<number>,
+): CustomModelsConfig => {
+  const imageTokens = Object.fromEntries(Object.entries(config.imageTokens).filter(([id]) => !sameModelId(id, modelId)))
+  return {
+    ...config,
+    imageTokens: Option.match(tokens, {
+      onNone: () => imageTokens,
+      onSome: (bound) => ({ ...imageTokens, [modelId]: bound }),
+    }),
+  }
+}
+
 /** Whether a model is hidden, by its ID with any `local:` label. */
 export const isHidden = (config: CustomModelsConfig, modelId: ModelId): boolean =>
   config.hidden.some((hidden) => sameModelId(hidden, modelId))
@@ -304,11 +319,12 @@ export const withCanonicalReferences = (
     }
     return [[renamed.value, setting] as const]
   })
-  const contexts = Object.entries(config.contexts).flatMap(([id, tokens]) => {
-    if (tokens === undefined) return []
-    const renamed = canonical(id)
-    return Option.isSome(renamed) ? [[renamed.value, tokens] as const] : []
-  })
+  const renamedTokens = (entries: Readonly<Record<string, number | undefined>>) =>
+    Object.fromEntries(Object.entries(entries).flatMap(([id, tokens]) => {
+      if (tokens === undefined) return []
+      const renamed = canonical(id)
+      return Option.isSome(renamed) ? [[renamed.value, tokens] as const] : []
+    }))
   const sampling = Object.entries(config.sampling).flatMap(([id, defaults]) => {
     if (defaults === undefined || isEmptySamplingDefaults(defaults)) return []
     const renamed = canonical(id)
@@ -323,9 +339,10 @@ export const withCanonicalReferences = (
     ...config,
     hidden,
     drafters: Object.fromEntries(drafters),
-    contexts: Object.fromEntries(contexts),
+    contexts: renamedTokens(config.contexts),
     sampling: Object.fromEntries(sampling),
     vision: Object.fromEntries(vision),
+    imageTokens: renamedTokens(config.imageTokens),
   }
 }
 
@@ -393,5 +410,8 @@ export const localModelsConfiguration = (
           },
         }]
       : [],
+  )),
+  imageTokens: Option.some(Object.entries(config.imageTokens).flatMap(([modelId, tokens]): readonly Native.ImageTokensAttachment[] =>
+    tokens !== undefined && isCanonicalModelId(modelId) ? [{ modelId, tokens }] : [],
   )),
 })

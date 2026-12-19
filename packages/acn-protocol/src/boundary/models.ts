@@ -20,6 +20,7 @@ import {
   ContextCandidatesResponseSchema,
   ContextChoiceSchema,
   ContextTargetSchema,
+  ImageTokensSchema,
   DrafterCandidateSchema,
   DrafterChoiceSchema,
   DrafterTargetSchema,
@@ -279,6 +280,12 @@ const SetModelSampling = Rpc.make("SetModelSampling", {
   error: CustomModelMutationError,
 }).pipe(atMostOnce)
 
+const SetModelImageTokens = Rpc.make("SetModelImageTokens", {
+  payload: Schema.Struct({ modelId: ModelIdSchema, imageTokens: optional(ImageTokensSchema) }),
+  success: Schema.Struct({ imageTokens: optional(ImageTokensSchema) }),
+  error: CustomModelMutationError,
+}).pipe(atMostOnce)
+
 const HideModel = Rpc.make("HideModel", {
   payload: Schema.Struct({ modelId: ModelIdSchema }),
   success: Schema.Struct({}),
@@ -336,6 +343,7 @@ export const Models = {
   setModelVision: SetModelVision,
   getModelSampling: GetModelSampling,
   setModelSampling: SetModelSampling,
+  setModelImageTokens: SetModelImageTokens,
   hideModel: HideModel,
   unhideModel: UnhideModel,
   addModelFolder: AddModelFolder,

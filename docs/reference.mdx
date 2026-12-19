@@ -47,6 +47,7 @@ Assessment and downloads run in the background. Use status commands to check pro
 | `models stop [model-id]` | Stop a model, or the active one, without deleting it. |
 | `models rm <model-id>` | Remove a model Magnitude downloaded; a model found in another app's folder is hidden instead. |
 | `models context <model-id> [context]` | Show the context sizes a model can serve on this computer, or set one: `auto` or a size such as `48k`. |
+| `models image-tokens <model-id> <tokens>` | Set the most tokens one image takes for a model, resizing larger images down: `auto` or a token count. |
 | `models drafter <model-id> <drafter>` | Add, change or turn off the drafter of a model that isn't recommended: `auto`, `none`, or a drafter reference. |
 | `models hide <model-id>` / `models unhide <model-id>` | Hide a model found in another app's folder, or show it again; its files are untouched. |
 | `models folders list` | List where Magnitude looks for GGUF files. `add <path>` and `remove <path>` manage your folders; `enable` and `disable` turn an automatic location (`huggingface-cache`, `lm-studio`, `llama-cpp`, `ollama`) on or off. |

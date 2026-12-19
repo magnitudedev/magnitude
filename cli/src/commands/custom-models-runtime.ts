@@ -6,6 +6,7 @@ import {
   EMPTY_SAMPLING_DEFAULTS,
   ENGINE_SAMPLING_DEFAULTS,
   isEmptySamplingDefaults,
+  ImageTokensSchema,
   ModelIdSchema,
   ModelLocationSchema,
   Models,
@@ -39,6 +40,7 @@ import {
   ModelCommandError,
   parseContextArgument,
   parseDrafterArgument,
+  parseImageTokensArgument,
   type DrafterArgument,
 } from "./model-references"
 import { ensureTrailingNewline, jsonDocument, renderTable, commandEffect, asJson, type JsonOption } from "./output"
@@ -268,6 +270,36 @@ export const manageModelContext = (
     json: asJson(options, jsonDocument(SetContextResultSchema, (result: SetContextResult) => result)),
   })
 }
+
+export const SetImageTokensResultSchema = Schema.Struct({
+  modelId: ModelIdSchema,
+  imageTokens: Schema.NullOr(ImageTokensSchema),
+})
+export type SetImageTokensResult = typeof SetImageTokensResultSchema.Type
+
+export const renderSetImageTokens = (result: SetImageTokensResult): string =>
+  result.imageTokens === null
+    ? `Images for ${result.modelId} use the model's own size.\n`
+    : `Images for ${result.modelId} take at most ${result.imageTokens} tokens.\n`
+
+export const setModelImageTokens = (
+  modelInput: string,
+  tokensInput: string,
+  options: JsonOption = {},
+) => commandEffect({
+  effect: Effect.gen(function* () {
+    const tokens = yield* parseImageTokensArgument(tokensInput)
+    return yield* withResolvedModelId(modelInput, (client, modelId) =>
+      client.models.setModelImageTokens({ modelId, imageTokens: tokens }).pipe(
+        Effect.map(({ imageTokens }): SetImageTokensResult => ({
+          modelId,
+          imageTokens: Option.getOrNull(imageTokens),
+        })),
+      ))
+  }),
+  render: renderSetImageTokens,
+  json: asJson(options, jsonDocument(SetImageTokensResultSchema, (result: SetImageTokensResult) => result)),
+})
 
 const ModelIdJsonSchema = Schema.Struct({ modelId: ModelIdSchema })
 const modelIdJson = jsonDocument(ModelIdJsonSchema, (modelId: ModelId) => ({ modelId }))

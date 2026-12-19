@@ -48,6 +48,7 @@ fn domain() -> (Box<ExecutorDomain>, StateBindings, usize, usize, usize) {
             record_routes: false,
         },
         context_tokens: Some(8192),
+        image_cells: None,
         service: ServiceLimits {
             prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: 16,
