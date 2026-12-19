@@ -2644,6 +2644,10 @@ fn deferred_priming_keeps_pending_completion_and_reports_device_failure() {
         domain.finish_priming(flight),
         Err(DomainError::Device(_))
     ));
+    assert!(
+        domain.host_turn.is_none(),
+        "failed deferred priming must not arm host_turn"
+    );
 }
 
 /// Form real owned state advances and a checked head launch, with controlled
@@ -2755,6 +2759,10 @@ fn publish_before_priming(
         panic!("the pending head must retain the binding right");
     };
     assert!(!priming.completion().is_complete());
+    assert!(
+        domain.host_turn.is_none(),
+        "detached priming flight must clear host_turn until finish_priming completes"
+    );
     (pending, priming)
 }
 
@@ -2788,8 +2796,16 @@ fn deferred_priming_commits_after_target_publication_and_releases_leases() {
     }));
     control.resolve(Ok(()));
     assert!(woke.load(Ordering::SeqCst));
+    let before_finish = Instant::now();
     let (finished, mut bindings) = domain.finish_priming(priming).unwrap();
+    let after_finish = Instant::now();
     assert_eq!(finished, request);
+    assert!(
+        domain.host_turn.is_some(),
+        "completed deferred priming must reopen host_turn"
+    );
+    let started = domain.service_start(&[request], after_finish);
+    assert!(started >= before_finish && started <= after_finish);
     let checkpoint = domain.resume_state(request).unwrap();
     assert_eq!(checkpoint.target.position(), 2);
     assert_eq!(checkpoint.head.as_ref().unwrap().position(), 1);
@@ -2858,7 +2874,15 @@ fn deferred_priming_aborts_when_its_target_chunk_is_rejected() {
     assert_eq!(domain.target_state(request).unwrap().position(), 0);
     assert!(domain.resume_state(request).is_err());
     control.resolve(Ok(()));
+    let before_finish = Instant::now();
     let (_, bindings) = domain.finish_priming(priming).unwrap();
+    let after_finish = Instant::now();
+    assert!(
+        domain.host_turn.is_some(),
+        "rejected target whose deferred priming aborted cleanly still reopens host_turn"
+    );
+    let started = domain.service_start(&[request], after_finish);
+    assert!(started >= before_finish && started <= after_finish);
     let checkpoint = domain.resume_state(request).unwrap();
     assert_eq!(checkpoint.target.position(), 0);
     assert_eq!(checkpoint.head.as_ref().unwrap().position(), 0);
@@ -2898,6 +2922,74 @@ fn deferred_priming_prevents_cancelled_request_retirement_until_completion() {
     assert_eq!(fresh.target.position(), 0);
     assert_eq!(fresh.head.as_ref().unwrap().position(), 0);
     domain.close(next).unwrap();
+}
+
+#[test]
+fn deferred_priming_service_start_uses_post_priming_turn_for_matching_target_and_head() {
+    // Same request's next target launch (e.g. Round-1 PLD verify) consumes the
+    // real post-priming turn rather than the pre-priming target completion.
+    {
+        let request = RequestId(97);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        assert!(domain.host_turn.is_none());
+        control.resolve(Ok(()));
+        let before_finish = Instant::now();
+        let (_, bindings) = domain.finish_priming(priming).unwrap();
+        let after_finish = Instant::now();
+        assert!(domain.host_turn.is_some());
+        let next_flight = submit_reserved_target(&mut domain, bindings, vec![forward(request, 2)]);
+        assert!(next_flight.work.runnable >= before_finish);
+        assert!(next_flight.work.runnable <= after_finish);
+        let (next_pending, _) = finish_one(&mut domain, next_flight);
+        domain
+            .reconcile(next_pending, PhysicalDecision::rows(1))
+            .unwrap();
+        domain.close(request).unwrap();
+    }
+    // A foreign request ignores the primed request's post-priming turn and
+    // starts at its own submission timestamp.
+    {
+        let request = RequestId(98);
+        let foreign = RequestId(100);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        control.resolve(Ok(()));
+        let (_, _bindings) = domain.finish_priming(priming).unwrap();
+        assert!(domain.host_turn.is_some());
+        let foreign_submitted = Instant::now();
+        assert_eq!(
+            domain.service_start(&[foreign], foreign_submitted),
+            foreign_submitted
+        );
+        domain.close(request).unwrap();
+    }
+    // Same request's next head launch (e.g. Round-1 neural draft) also consumes
+    // the post-priming turn via `service_start`, bracketed by `[before_finish, after_finish]`.
+    {
+        let request = RequestId(99);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        assert!(domain.host_turn.is_none());
+        control.resolve(Ok(()));
+        let before_finish = Instant::now();
+        let (_, _bindings) = domain.finish_priming(priming).unwrap();
+        let after_finish = Instant::now();
+        let head_submitted = Instant::now();
+        let head_start = domain.service_start(&[request], head_submitted);
+        assert!(head_start >= before_finish);
+        assert!(head_start <= after_finish);
+        domain.close(request).unwrap();
+    }
 }
 
 #[test]

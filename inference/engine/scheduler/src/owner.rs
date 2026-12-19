@@ -4628,9 +4628,11 @@ impl<F: ProgramFamily> Service<F> {
             Ok(finished) => finished,
             Err(error) => return Err((Some(round.members), classify_domain_error(error))),
         };
-        if trace_flights_enabled() && matches!(outcomes, FlightOutcomes::Target(_)) {
+        if trace_flights_enabled()
+            && matches!(outcomes, FlightOutcomes::Target(_) | FlightOutcomes::Priming(_))
+        {
             self.pre_submit = Some(PreSubmitTrace::new(Instant::now()));
-        } else if !matches!(outcomes, FlightOutcomes::Priming(_)) {
+        } else {
             self.pre_submit = None;
         }
         let is_head = matches!(outcomes, FlightOutcomes::Head(_));
@@ -4650,6 +4652,9 @@ impl<F: ProgramFamily> Service<F> {
         let mut bindings = match continuation {
             magnitude_executor::TargetContinuation::Ready(bindings) => bindings,
             magnitude_executor::TargetContinuation::Priming(priming) => {
+                // Detached priming still owns the device; drop pre_submit so
+                // trace telemetry starts fresh at `FlightOutcomes::Priming(_)`.
+                self.pre_submit = None;
                 // Publish the accepted target token while the entry still owns
                 // the binding right. Its own completion wakes the event pump;
                 // controls remain responsive and no checkpoint can observe a

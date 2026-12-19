@@ -31,7 +31,7 @@
 
 use crate::decode_pass_plan::{
     AcceptanceProfile, BatchPlanCandidate, ComputePricing, DecodePassPlan, DecodePassScorer,
-    FrontCreditModel, HorizonLimits, PassCostModel, PassId, PassShape, RowMissPricing,
+    FrontCreditModel, HorizonLimits, PassCostModel, PassId, PassPricing, PassShape, RowMissPricing,
     TargetTimingKey, seal_batch_plans,
 };
 use magnitude_cost_model::LaunchPrices;
@@ -2084,6 +2084,9 @@ struct DraftLoadState {
     /// The run of accepted rounds that earned its latest request a look.
     look_run: u32,
     look_seconds: f64,
+    /// Evidence identity of the single outstanding singleton confirmation probe
+    /// currently reserved across this load (`len == 1` pure verify bucket).
+    active_singleton_probe: Option<SingletonEvidence>,
     /// The decode time set aside for the next plain look.
     plain_seconds: f64,
     /// Whether `draft_costs` / `target_costs` hold a duration measured beside
@@ -2141,6 +2144,7 @@ impl Default for DraftLoadState {
             pld_depths: Vec::new(),
             look_run: 1,
             look_seconds: 0.0,
+            active_singleton_probe: None,
             plain_seconds: 0.0,
             beside_cover: false,
             verify_prior: None,
@@ -2579,6 +2583,147 @@ struct RoundTiming {
     drafter: DrafterTiming,
 }
 
+/// Identity of a single (`len == 1`) pure verify observation eligible for one
+/// budgeted confirmation probe on resident targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SingletonEvidence {
+    target_key: (TargetRegimeId, usize, usize),
+    timing_key: TargetTimingKey,
+    sample_round: u64,
+}
+
+/// Proposal source for a singleton confirmation probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingletonSource {
+    Pld,
+    Neural(usize),
+}
+
+/// Candidate singleton confirmation probe evaluated by `DraftController`.
+#[derive(Clone, Copy, Debug)]
+struct SingletonCandidate {
+    evidence: SingletonEvidence,
+    source: SingletonSource,
+    verify: usize,
+    expected_tokens: f64,
+    incumbent_rate_tps: f64,
+    modeled_loss: f64,
+    gain: f64,
+    worth: f64,
+}
+
+/// Centralized settlement outcome for a [`SingletonProbeLease`].
+#[derive(Clone, Copy, Debug)]
+enum SingletonSettlement {
+    /// Aborted/dropped before any `Draft` or `Target` launch ran on device:
+    /// refund `reserved_seconds` back to the shared `look_seconds` budget.
+    AbortBeforeSubmission,
+    /// A launch ran (or was sealed) but did not produce matching pure single-
+    /// sequence evidence (e.g. low-confidence decline after draft, merged
+    /// `sequences > 1`, covering, truncated, untimed, or regime/context change):
+    /// release reservation with zero refund so free retries are impossible.
+    SpentMismatch,
+    /// Exact matching pure `sequences == 1` non-covering evidence was recorded
+    /// (`len >= 2`), retiring the singleton: reconcile `reserved_seconds`
+    /// against realized loss (including any actual switch cost in `actual_round_s`).
+    MeasuredMatch { actual_round_s: f64 },
+}
+
+/// Active singleton confirmation probe owned by one or more cloned views of a
+/// request's `DraftController` (e.g. across `prepare_method_transition`).
+#[derive(Clone, Copy, Debug)]
+struct SingletonProbe {
+    evidence: SingletonEvidence,
+    is_neural: bool,
+    verify: usize,
+    incumbent_rate_tps: f64,
+    expected_tokens: f64,
+    reserved_seconds: f64,
+    /// Set once `Draft(G)` actually executes on device so a later low-confidence
+    /// decline or abort cannot refund credit and spin free drafts.
+    draft_incurred: bool,
+    sealed: bool,
+}
+
+/// Shared last-owner RAII lease for one active singleton confirmation probe.
+/// Cloning (`DraftController::clone` during `prepare_method_transition`) shares
+/// the same lease so committing the clone transfers ownership seamlessly; only
+/// when the final owner drops (if unconsumed) is the reservation settled.
+#[derive(Clone, Debug)]
+struct SingletonProbeLease {
+    inner: Arc<SingletonProbeLeaseInner>,
+}
+
+#[derive(Debug)]
+struct SingletonProbeLeaseInner {
+    load: Arc<DraftLoad>,
+    probe: Mutex<Option<SingletonProbe>>,
+}
+
+impl SingletonProbeLease {
+    fn new(load: Arc<DraftLoad>, probe: SingletonProbe) -> Self {
+        Self {
+            inner: Arc::new(SingletonProbeLeaseInner {
+                load,
+                probe: Mutex::new(Some(probe)),
+            }),
+        }
+    }
+
+    fn get(&self) -> Option<SingletonProbe> {
+        *self.inner.probe.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, f: impl FnOnce(&mut SingletonProbe)) {
+        let mut guard = self.inner.probe.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(probe) = guard.as_mut() {
+            f(probe);
+        }
+    }
+
+    fn take(&self) -> Option<SingletonProbe> {
+        self.inner.probe.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Centralized settlement against the single shared `look_seconds` budget.
+    fn settle_with(&self, state: &mut DraftLoadState, outcome: SingletonSettlement) {
+        let Some(probe) = self.take() else {
+            return;
+        };
+        if state.active_singleton_probe == Some(probe.evidence) {
+            state.active_singleton_probe = None;
+        }
+        match outcome {
+            SingletonSettlement::AbortBeforeSubmission => {
+                if !probe.draft_incurred && !probe.sealed {
+                    state.look_seconds += probe.reserved_seconds;
+                }
+            }
+            SingletonSettlement::SpentMismatch => {}
+            SingletonSettlement::MeasuredMatch { actual_round_s } => {
+                let realized_loss =
+                    (actual_round_s - probe.expected_tokens / probe.incumbent_rate_tps).max(0.0);
+                let adjustment = (probe.reserved_seconds - realized_loss).min(probe.reserved_seconds);
+                state.look_seconds += adjustment;
+            }
+        }
+    }
+}
+
+impl Drop for SingletonProbeLeaseInner {
+    fn drop(&mut self) {
+        if let Some(probe) = self.probe.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            let mut state = self.load.lock();
+            if state.active_singleton_probe == Some(probe.evidence) {
+                state.active_singleton_probe = None;
+            }
+            if !probe.draft_incurred && !probe.sealed {
+                state.look_seconds += probe.reserved_seconds;
+            }
+        }
+    }
+}
+
 /// State of a deferred switch from plain decoding to drafting (see [`Switch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SwitchStage {
@@ -2636,6 +2781,9 @@ pub struct DraftController {
     /// Explicit verify width selected by `generate()` for an unsettled-wider
     /// probe so `choose` and `seal` (`verify()`) agree by construction.
     probe_verify: Option<usize>,
+    /// Shared last-owner RAII lease for an active singleton confirmation probe
+    /// (kept separate from `probe_verify` and preserved across controller clones).
+    singleton_probe: Option<SingletonProbeLease>,
     switch: SwitchStage,
     /// Per-request drafting counters for `tracing::info!` telemetry.
     summary: DraftSummary,
@@ -2714,6 +2862,7 @@ impl DraftController {
             choice: RoundChoice::default(),
             sealed_plan: None,
             probe_verify: None,
+            singleton_probe: None,
             switch: SwitchStage::Ready,
             summary: DraftSummary::default(),
             last_round_draft_seconds: 0.0,
@@ -2990,6 +3139,303 @@ impl DraftController {
         None
     }
 
+    /// Whether a resident target is eligible for budgeted singleton (`len == 1`)
+    /// confirmation probing: excludes streamed/partially-banked targets, cover
+    /// reads, and batched multi-sequence predictions.
+    fn singleton_probe_eligible(&self, state: &DraftLoadState, costs: &RoundCosts) -> bool {
+        self.sequences == 1
+            && costs.verify_prior.is_none()
+            && !state.beside_cover
+            && (!costs.is_streamed() || costs.whole_bank_resident)
+    }
+
+    /// Fresh proven strictly-narrower pure verify anchor in `own_target()` for
+    /// optimistic singleton probe potential (never overrides sealed costs).
+    fn singleton_optimistic_anchor(costs: &RoundCosts, rows: usize) -> Option<f64> {
+        let own = costs.own_target()?;
+        own.pure_verify_iter()
+            .filter(|&(ref_rows, ref_dur)| {
+                ref_rows < rows && ref_dur.proven() && ref_dur.is_fresh(costs.round)
+            })
+            .map(|(_, ref_dur)| ref_dur.cost())
+            .reduce(f64::max)
+    }
+
+    /// Check whether `evidence` still identifies an exact pure `len == 1`
+    /// singleton bucket in `own_target()` above its fresh proven narrower anchor.
+    fn singleton_evidence_live(
+        costs: &RoundCosts,
+        rows: usize,
+        expected_round: Option<u64>,
+    ) -> Option<(SingletonEvidence, f64)> {
+        let own = costs.own_target()?;
+        let timing_key = TargetTimingKey::pure(rows);
+        let dur = own.outcomes.get(&timing_key)?;
+        if usize::from(dur.len) != 1 || !dur.is_fresh(costs.round) {
+            return None;
+        }
+        let sample_round = dur.latest();
+        if expected_round.is_some_and(|expected| expected != sample_round) {
+            return None;
+        }
+        let anchor_v = Self::singleton_optimistic_anchor(costs, rows)?;
+        if !(dur.cost() > anchor_v) {
+            return None;
+        }
+        let evidence = SingletonEvidence {
+            target_key: (costs.target_regime_id, costs.context_class, costs.sequences),
+            timing_key,
+            sample_round,
+        };
+        Some((evidence, anchor_v))
+    }
+
+    /// Reprice the effective verify component (`pass_costs.compute.by_rows[v]`)
+    /// to `optimistic_v` through the single-owner [`DecodePassScorer`], avoiding
+    /// raw-vs-capped subtraction bugs when shorter-context caps apply.
+    fn score_singleton_probe(
+        draft_seconds: f64,
+        v: usize,
+        right: &[f64],
+        pass_costs: &PassCostModel,
+        optimistic_v: f64,
+    ) -> Option<(PassPricing, PassPricing)> {
+        let effective_v = pass_costs.compute.by_rows.get(v).copied()?;
+        if !(effective_v > optimistic_v) {
+            return None;
+        }
+        let live = DecodePassScorer::score_candidate(
+            draft_seconds,
+            v,
+            0,
+            &right[..v],
+            HorizonLimits::UNBOUNDED,
+            pass_costs,
+        );
+        let mut optimistic_costs = pass_costs.clone();
+        optimistic_costs.compute.by_rows[v] = optimistic_v;
+        let optimistic = DecodePassScorer::score_candidate(
+            draft_seconds,
+            v,
+            0,
+            &right[..v],
+            HorizonLimits::UNBOUNDED,
+            &optimistic_costs,
+        );
+        Some((live, optimistic))
+    }
+
+    /// Release any sealed active singleton probe as a spent mismatch (zero refund).
+    fn settle_sealed_mismatch(
+        slot: &mut Option<SingletonProbeLease>,
+        state: &mut DraftLoadState,
+    ) {
+        if slot
+            .as_ref()
+            .and_then(SingletonProbeLease::get)
+            .is_some_and(|p| p.sealed)
+        {
+            if let Some(lease) = slot.take() {
+                lease.settle_with(state, SingletonSettlement::SpentMismatch);
+            }
+        }
+    }
+
+    /// Evaluate all feasible singleton (`len == 1`) confirmation opportunities
+    /// across both neural and PLD sources against ONE live incumbent.
+    /// Pre-filters exact live singleton buckets before building any pass models.
+    #[allow(clippy::too_many_arguments)]
+    fn select_singleton_candidate(
+        &self,
+        state: &DraftLoadState,
+        costs: &RoundCosts,
+        allow_neural: bool,
+        neural_right: &[f64],
+        pld_right: Option<&[f64]>,
+        limit: usize,
+        incumbent_rows: usize,
+        incumbent_rate: f64,
+        incumbent_v_cost: f64,
+    ) -> Option<SingletonCandidate> {
+        if !self.singleton_probe_eligible(state, costs)
+            || state.active_singleton_probe.is_some()
+            || !(incumbent_rate.is_finite() && incumbent_rate > 0.0)
+        {
+            return None;
+        }
+        // Fast zero-allocation pre-filter under the load lock: 99.9%+ of
+        // steady rounds have no fresh pure `len == 1` singleton bucket.
+        let has_live_singleton = costs.own_target().is_some_and(|own| {
+            own.pure_verify_iter()
+                .any(|(r, d)| r > 1 && usize::from(d.len) == 1 && d.is_fresh(costs.round))
+        });
+        if !has_live_singleton {
+            return None;
+        }
+
+        let mut best: Option<SingletonCandidate> = None;
+        let mut consider = |source: SingletonSource,
+                            draft_seconds: f64,
+                            excursion: f64,
+                            right: &[f64],
+                            max_v: usize,
+                            candidate_vs: &[usize]| {
+            // Check whether any candidate width actually holds a live singleton
+            // before allocating a `PassCostModel`.
+            let any_live = candidate_vs.iter().any(|&v| {
+                v > 0
+                    && v <= max_v
+                    && Self::singleton_evidence_live(costs, self.sequences * (1 + v), None)
+                        .is_some()
+            });
+            if !any_live {
+                return;
+            }
+            let pass_costs = match source {
+                SingletonSource::Pld => costs.pass_cost_model(max_v, max_v),
+                SingletonSource::Neural(g) => costs.pass_cost_model(g, max_v),
+            };
+            for &v in candidate_vs {
+                if v == 0 || v > max_v {
+                    continue;
+                }
+                let rows = self.sequences * (1 + v);
+                // If the incumbent already verifies `rows` on this round, the
+                // bucket is already being measured directly — never probe it.
+                if rows == incumbent_rows {
+                    continue;
+                }
+                let Some((evidence, anchor_v)) = Self::singleton_evidence_live(costs, rows, None)
+                else {
+                    continue;
+                };
+                let optimistic_v = if incumbent_rows < rows {
+                    anchor_v.max(incumbent_v_cost)
+                } else {
+                    anchor_v
+                };
+                let Some((live, optimistic)) =
+                    Self::score_singleton_probe(draft_seconds, v, right, &pass_costs, optimistic_v)
+                else {
+                    continue;
+                };
+                if !(optimistic.rate_tps > incumbent_rate) {
+                    continue;
+                }
+                let modeled_loss = (live.total_round_seconds + excursion
+                    - live.expected_tokens / incumbent_rate)
+                    .max(0.0);
+                let gain = (optimistic.rate_tps / incumbent_rate - 1.0).max(0.0);
+                let worth = gain / modeled_loss.max(1e-12);
+                let candidate = SingletonCandidate {
+                    evidence,
+                    source,
+                    verify: v,
+                    expected_tokens: live.expected_tokens,
+                    incumbent_rate_tps: incumbent_rate,
+                    modeled_loss,
+                    gain,
+                    worth,
+                };
+                let replace = best.is_none_or(|cur| {
+                    candidate.worth > cur.worth
+                        || (candidate.worth == cur.worth && candidate.verify < cur.verify)
+                });
+                if replace {
+                    best = Some(candidate);
+                }
+            }
+        };
+
+        let streamed_widths = costs.is_streamed();
+        if allow_neural {
+            let legal_vs = self.verify_widths(limit.min(neural_right.len()), streamed_widths);
+            for generated in self.widths(limit).filter(|&g| g > 0) {
+                let max_v = limit.min(generated).min(neural_right.len());
+                if max_v == 0 {
+                    continue;
+                }
+                let draft_seconds = costs.draft(generated);
+                let excursion = costs.excursion(generated);
+                let slice_end = legal_vs.partition_point(|&v| v <= max_v);
+                consider(
+                    SingletonSource::Neural(generated),
+                    draft_seconds,
+                    excursion,
+                    neural_right,
+                    max_v,
+                    &legal_vs[..slice_end],
+                );
+            }
+        }
+        if let Some(pld_r) = pld_right {
+            let max_pld = limit.min(pld_r.len());
+            if max_pld > 0 {
+                let legal_vs = self.verify_widths(max_pld, streamed_widths);
+                consider(
+                    SingletonSource::Pld,
+                    0.0,
+                    0.0,
+                    pld_r,
+                    max_pld,
+                    &legal_vs,
+                );
+            }
+        }
+        best
+    }
+
+    /// Unified reservation path for both PLD and neural singleton confirmation probes
+    /// against the single shared `look_seconds` budget.
+    fn reserve_singleton_probe(
+        load: &Arc<DraftLoad>,
+        look_seconds: &mut f64,
+        active_probe: &mut Option<SingletonEvidence>,
+        cand: SingletonCandidate,
+        expected_tokens: f64,
+        draft_incurred: bool,
+        sealed: bool,
+    ) -> SingletonProbeLease {
+        *look_seconds -= cand.modeled_loss;
+        *active_probe = Some(cand.evidence);
+        SingletonProbeLease::new(
+            Arc::clone(load),
+            SingletonProbe {
+                evidence: cand.evidence,
+                is_neural: matches!(cand.source, SingletonSource::Neural(_)),
+                verify: cand.verify,
+                incumbent_rate_tps: cand.incumbent_rate_tps,
+                expected_tokens,
+                reserved_seconds: cand.modeled_loss,
+                draft_incurred,
+                sealed,
+            },
+        )
+    }
+
+    /// Finish a PLD round decision (normal or singleton confirmation probe).
+    fn finish_pld_decision(
+        &mut self,
+        max_pld: usize,
+        plan: DecodePassPlan,
+        look: bool,
+    ) -> DraftDecision {
+        self.chosen = Some(true);
+        self.sealed_plan = Some(plan.clone());
+        self.choice = RoundChoice {
+            generated: max_pld,
+            verified: plan.verify,
+            look,
+        };
+        self.timing.drafter = DrafterTiming::None;
+        self.timing.expected = ExpectedLaunch::Target;
+        self.last_round_was_pld = true;
+        DraftDecision::Pld {
+            verified: plan.verify,
+            front: plan.front,
+        }
+    }
+
     /// The width a round generating `generated` verifies for the most
     /// tokens per second, of at most `limit`, with that rate — scored through
     /// the single-owner [`DecodePassScorer`]. Of equal rates the narrowest.
@@ -3082,6 +3528,10 @@ impl DraftController {
         self.last_round_was_cover_plain = false;
         self.last_round_was_plain_probe = false;
         if self.load.lock().cover_reading {
+            if let Some(lease) = self.singleton_probe.take() {
+                let mut load = self.load.lock();
+                lease.settle_with(&mut load, SingletonSettlement::AbortBeforeSubmission);
+            }
             // While initial SSD -> RAM/VRAM cover reads are actively warming
             // the expert bank, run single-row plain decode so multi-row
             // verification never multiplies cold SSD misses by 4-8x while the
@@ -3102,6 +3552,9 @@ impl DraftController {
             self.switch = SwitchStage::Ready;
             self.plain_probe_followup = false;
             let mut load = self.load.lock();
+            if let Some(lease) = self.singleton_probe.take() {
+                lease.settle_with(&mut load, SingletonSettlement::AbortBeforeSubmission);
+            }
             let state = &mut *load;
             let costs = RoundCosts::from_parts(
                 &state.draft_costs,
@@ -3147,22 +3600,63 @@ impl DraftController {
                     &pass_costs,
                 )
                 .expect("1 + max_pld >= 1");
-                if pld_plan.verify > 0 && pld_plan.pricing.rate_tps > plain_rate {
+                let plain_round_s = costs.round(0, 0);
+                let pld_wins = pld_plan.verify > 0 && pld_plan.pricing.rate_tps > plain_rate;
+                let (incumbent_rows, incumbent_rate, incumbent_round_s) = if pld_wins {
+                    (
+                        self.sequences * (1 + pld_plan.verify),
+                        pld_plan.pricing.rate_tps,
+                        pld_plan.pricing.total_round_seconds,
+                    )
+                } else {
+                    (self.sequences, plain_rate, plain_round_s)
+                };
+                let incumbent_v_cost = costs.verify(incumbent_rows);
+                let AcceptanceProfile::Cumulative(ref pld_slice) = acceptance else {
+                    unreachable!("PLD acceptance profile is always Cumulative")
+                };
+                if let Some(cand) = self.select_singleton_candidate(
+                    state,
+                    &costs,
+                    false,
+                    &[],
+                    Some(pld_slice),
+                    limit,
+                    incumbent_rows,
+                    incumbent_rate,
+                    incumbent_v_cost,
+                ) {
+                    state.look_seconds += LOOK_SHARE * cand.gain.min(1.0) * incumbent_round_s;
+                    if state.look_seconds >= cand.modeled_loss {
+                        let probe_plan = DecodePassScorer::seal_unchained_plan_on_widths(
+                            pass_id,
+                            max_pld,
+                            0.0,
+                            1 + max_pld,
+                            std::iter::once(cand.verify),
+                            0,
+                            &acceptance,
+                            HorizonLimits::UNBOUNDED,
+                            &pass_costs,
+                        )
+                        .expect("1 + max_pld >= 1");
+                        let lease = Self::reserve_singleton_probe(
+                            &self.load,
+                            &mut state.look_seconds,
+                            &mut state.active_singleton_probe,
+                            cand,
+                            probe_plan.pricing.expected_tokens,
+                            false,
+                            true,
+                        );
+                        drop(load);
+                        self.singleton_probe = Some(lease);
+                        return self.finish_pld_decision(max_pld, probe_plan, true);
+                    }
+                }
+                if pld_wins {
                     drop(load);
-                    self.chosen = Some(true);
-                    self.sealed_plan = Some(pld_plan);
-                    self.choice = RoundChoice {
-                        generated: max_pld,
-                        verified: pld_plan.verify,
-                        look: false,
-                    };
-                    self.timing.drafter = DrafterTiming::None;
-                    self.timing.expected = ExpectedLaunch::Target;
-                    self.last_round_was_pld = true;
-                    return DraftDecision::Pld {
-                        verified: pld_plan.verify,
-                        front: pld_plan.front,
-                    };
+                    return self.finish_pld_decision(max_pld, pld_plan, false);
                 }
             }
             drop(load);
@@ -3189,6 +3683,9 @@ impl DraftController {
             SwitchStage::Preparing(choice, probe_verify) | SwitchStage::Prepared(choice, probe_verify)
                 if anchored && choice.generated <= limit =>
             {
+                if let Some(lease) = &self.singleton_probe {
+                    lease.update(|p| p.draft_incurred = true);
+                }
                 self.chosen = Some(true);
                 self.choice = choice;
                 self.probe_verify = probe_verify;
@@ -3196,7 +3693,12 @@ impl DraftController {
                 self.last_round_was_neural = true;
                 return DraftDecision::Neural(choice.generated);
             }
-            _ => {}
+            _ => {
+                if let Some(lease) = self.singleton_probe.take() {
+                    let mut load = self.load.lock();
+                    lease.settle_with(&mut load, SingletonSettlement::AbortBeforeSubmission);
+                }
+            }
         }
         let mut load = self.load.lock();
         let state = &mut *load;
@@ -3232,7 +3734,7 @@ impl DraftController {
         } else {
             pld_match_len.min(limit).min(self.pld_depths.len())
         };
-        if max_pld > 0 {
+        let pld_eval = (max_pld > 0).then(|| {
             let pld_right = self.pld_right(max_pld);
             // PLD verifies `v >= 1` suffix proposals in a drafting round (so
             // `pass_cost_model` uses `generated = max_pld > 0` — never a
@@ -3262,24 +3764,104 @@ impl DraftController {
                 &pass_costs,
             )
             .expect("1 + max_pld >= 1");
-            if pld_plan.verify > 0 && pld_plan.pricing.rate_tps > rate {
-                state.plain_streak = 0;
-                drop(load);
-                self.chosen = Some(true);
-                self.sealed_plan = Some(pld_plan);
-                self.choice = RoundChoice {
-                    generated: max_pld,
-                    verified: pld_plan.verify,
-                    look: false,
-                };
-                self.timing.drafter = DrafterTiming::None;
-                self.timing.expected = ExpectedLaunch::Target;
-                self.last_round_was_pld = true;
-                return DraftDecision::Pld {
-                    verified: pld_plan.verify,
-                    front: pld_plan.front,
-                };
+            (pass_costs, acceptance, pass_id, pld_plan)
+        });
+        let pld_wins = pld_eval
+            .as_ref()
+            .is_some_and(|(_, _, _, plan)| plan.verify > 0 && plan.pricing.rate_tps > rate);
+        if pld_wins {
+            let (pass_costs, acceptance, pass_id, pld_plan) =
+                pld_eval.expect("pld_wins implies pld_eval");
+            let AcceptanceProfile::Cumulative(ref pld_slice) = acceptance else {
+                unreachable!("PLD acceptance profile is always Cumulative")
+            };
+            let incumbent_rows = self.sequences * (1 + pld_plan.verify);
+            let incumbent_v_cost = costs.verify(incumbent_rows);
+            let cand = self.select_singleton_candidate(
+                state,
+                &costs,
+                true,
+                &right,
+                Some(pld_slice),
+                limit,
+                incumbent_rows,
+                pld_plan.pricing.rate_tps,
+                incumbent_v_cost,
+            );
+            if let Some(cand) = cand {
+                state.look_seconds +=
+                    LOOK_SHARE * cand.gain.min(1.0) * pld_plan.pricing.total_round_seconds;
+                if state.look_seconds >= cand.modeled_loss {
+                    match cand.source {
+                        SingletonSource::Pld => {
+                            let probe_plan = DecodePassScorer::seal_unchained_plan_on_widths(
+                                pass_id,
+                                max_pld,
+                                0.0,
+                                1 + max_pld,
+                                std::iter::once(cand.verify),
+                                0,
+                                &acceptance,
+                                HorizonLimits::UNBOUNDED,
+                                &pass_costs,
+                            )
+                            .expect("1 + max_pld >= 1");
+                            let lease = Self::reserve_singleton_probe(
+                                &self.load,
+                                &mut state.look_seconds,
+                                &mut state.active_singleton_probe,
+                                cand,
+                                probe_plan.pricing.expected_tokens,
+                                false,
+                                true,
+                            );
+                            state.plain_streak = 0;
+                            drop(load);
+                            self.singleton_probe = Some(lease);
+                            return self.finish_pld_decision(max_pld, probe_plan, true);
+                        }
+                        SingletonSource::Neural(probe_g) => {
+                            let lease = Self::reserve_singleton_probe(
+                                &self.load,
+                                &mut state.look_seconds,
+                                &mut state.active_singleton_probe,
+                                cand,
+                                cand.expected_tokens,
+                                anchored,
+                                false,
+                            );
+                            state.plain_streak = 0;
+                            state.neural_streak = state.neural_streak.saturating_add(1);
+                            drop(load);
+                            self.singleton_probe = Some(lease);
+                            self.chosen = Some(true);
+                            let choice = RoundChoice {
+                                generated: probe_g,
+                                verified: 0,
+                                look: true,
+                            };
+                            let generated = if anchored { probe_g } else { 0 };
+                            if choice.generated > generated {
+                                self.switch = SwitchStage::QueuedBehind(choice, None);
+                            }
+                            self.choice = RoundChoice { generated, ..choice };
+                            self.timing.expected = if generated > 0 {
+                                ExpectedLaunch::Draft(generated)
+                            } else {
+                                ExpectedLaunch::Target
+                            };
+                            if generated > 0 {
+                                self.last_round_was_neural = true;
+                                return DraftDecision::Neural(generated);
+                            }
+                            return DraftDecision::Plain;
+                        }
+                    }
+                }
             }
+            state.plain_streak = 0;
+            drop(load);
+            return self.finish_pld_decision(max_pld, pld_plan, false);
         }
         // The plain decode is the one launch no wider look takes, so while
         // it is measured here but its cost is unproven or stale it is taken
@@ -3397,6 +3979,28 @@ impl DraftController {
                 }
             }
         };
+        let incumbent_round_s = costs.round(fastest, verified);
+        let incumbent_rows = self.sequences * (1 + verified);
+        let incumbent_v_cost = costs.verify(incumbent_rows);
+        let pld_slice = pld_eval.as_ref().map(|(_, acc, ..)| match acc {
+            AcceptanceProfile::Cumulative(v) => v.as_slice(),
+            _ => unreachable!("PLD acceptance profile is always Cumulative"),
+        });
+        let singleton_cand = (!plain_unsettled && knee_probe.is_none() && wider_unsettled.is_none())
+            .then(|| {
+                self.select_singleton_candidate(
+                    state,
+                    &costs,
+                    true,
+                    &right,
+                    pld_slice,
+                    limit,
+                    incumbent_rows,
+                    rate,
+                    incumbent_v_cost,
+                )
+            })
+            .flatten();
         // The look: the wider width with the most to gain for the time it
         // loses. It is taken as often as the looks' share of the decode
         // time pays for it, a share scaled down where little can be gained.
@@ -3412,24 +4016,54 @@ impl DraftController {
                 let worth = |(_, gain, lost): &(usize, f64, f64)| gain / lost.max(1e-12);
                 worth(a).total_cmp(&worth(b)).then(a.0.cmp(&b.0))
             });
-        let generated = match look {
-            Some((generated, gain, lost)) => {
-                self.run_look = false;
-                state.look_seconds += LOOK_SHARE * gain.min(1.0) * costs.round(fastest, verified);
-                if state.look_seconds >= lost {
-                    state.look_seconds = 0.0;
-                    generated
-                } else if self.accepted_run >= self.look_run {
-                    self.accepted_run = 0;
-                    self.run_look = true;
-                    generated
-                } else {
+        // One shared `look_seconds` budget authority: accrue at most
+        // `LOOK_SHARE * effective_gain.min(1.0) * incumbent_round_s` once per
+        // round across generic looks and singleton confirmation probes.
+        let effective_look_gain = look
+            .map_or(0.0, |(_, gain, _)| gain)
+            .max(singleton_cand.map_or(0.0, |cand| cand.gain));
+        if effective_look_gain > 0.0 {
+            state.look_seconds += LOOK_SHARE * effective_look_gain.min(1.0) * incumbent_round_s;
+        }
+        let singleton_probe_ready =
+            singleton_cand.filter(|cand| state.look_seconds >= cand.modeled_loss);
+        let generated = if singleton_probe_ready.is_some() {
+            self.run_look = false;
+            kept
+        } else {
+            match look {
+                Some((generated, _, lost)) => {
+                    self.run_look = false;
+                    if singleton_cand.is_some() {
+                        // Reserve the shared `look_seconds` balance while saving
+                        // for a viable singleton confirmation probe so cheaper
+                        // generic looks cannot repeatedly drain it; free looks
+                        // (`lost == 0.0`) may still run without resetting the
+                        // balance.
+                        if lost == 0.0 {
+                            generated
+                        } else if self.accepted_run >= self.look_run {
+                            self.accepted_run = 0;
+                            self.run_look = true;
+                            generated
+                        } else {
+                            kept
+                        }
+                    } else if state.look_seconds >= lost {
+                        state.look_seconds = 0.0;
+                        generated
+                    } else if self.accepted_run >= self.look_run {
+                        self.accepted_run = 0;
+                        self.run_look = true;
+                        generated
+                    } else {
+                        kept
+                    }
+                }
+                None => {
+                    self.run_look = false;
                     kept
                 }
-            }
-            None => {
-                self.run_look = false;
-                kept
             }
         };
         // A plain decode not currently measured (or whose last sample is older
@@ -3565,8 +4199,65 @@ impl DraftController {
         {
             self.plain_probe_followup = true;
         }
+        let singleton_probe_choice = if !measuring {
+            if let Some(cand) = singleton_probe_ready {
+                match cand.source {
+                    SingletonSource::Pld => {
+                        let (pass_costs, acceptance, pass_id, _) =
+                            pld_eval.expect("PLD singleton candidate requires pld_eval");
+                        let probe_plan = DecodePassScorer::seal_unchained_plan_on_widths(
+                            pass_id,
+                            max_pld,
+                            0.0,
+                            1 + max_pld,
+                            std::iter::once(cand.verify),
+                            0,
+                            &acceptance,
+                            HorizonLimits::UNBOUNDED,
+                            &pass_costs,
+                        )
+                        .expect("1 + max_pld >= 1");
+                        let lease = Self::reserve_singleton_probe(
+                            &self.load,
+                            &mut state.look_seconds,
+                            &mut state.active_singleton_probe,
+                            cand,
+                            probe_plan.pricing.expected_tokens,
+                            false,
+                            true,
+                        );
+                        state.plain_streak = 0;
+                        drop(load);
+                        self.singleton_probe = Some(lease);
+                        return self.finish_pld_decision(max_pld, probe_plan, true);
+                    }
+                    SingletonSource::Neural(probe_g) => {
+                        let lease = Self::reserve_singleton_probe(
+                            &self.load,
+                            &mut state.look_seconds,
+                            &mut state.active_singleton_probe,
+                            cand,
+                            cand.expected_tokens,
+                            anchored,
+                            false,
+                        );
+                        Some((probe_g, lease))
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (singleton_probe_choice, new_singleton_lease) = match singleton_probe_choice {
+            Some((g, lease)) => (Some(g), Some(lease)),
+            None => (None, None),
+        };
         let generated = if measuring {
             0
+        } else if let Some(probe_g) = singleton_probe_choice {
+            probe_g
         } else {
             knee_probe.or(wider_unsettled).unwrap_or(generated)
         };
@@ -3595,6 +4286,9 @@ impl DraftController {
             None
         };
         drop(load);
+        if let Some(lease) = new_singleton_lease {
+            self.singleton_probe = Some(lease);
+        }
         self.last_round_was_plain_probe =
             streamed_target && (plain_probe_followup || streamed_plain_look || plain_unsettled);
         if !measuring {
@@ -3621,7 +4315,10 @@ impl DraftController {
         let choice = RoundChoice {
             generated,
             verified: 0,
-            look: knee_probe.is_some() || wider_unsettled.is_some() || generated != kept,
+            look: knee_probe.is_some()
+                || wider_unsettled.is_some()
+                || singleton_probe_choice.is_some()
+                || generated != kept,
         };
         // Without its anchor's feature the round drafts nothing; the decode
         // queued behind it prepares, and the round after drafts this choice.
@@ -3748,7 +4445,7 @@ impl DraftController {
             .take()
             .expect("a round verifies the block it drafted");
         let plan = {
-            let state = self.load.lock();
+            let mut state = self.load.lock();
             let costs = self.costs(&state);
             let max_v = limit.min(right.len());
             let pass_costs = costs.pass_cost_model(self.choice.generated, max_v);
@@ -3779,7 +4476,53 @@ impl DraftController {
                 .take()
                 .map(|v| v.min(max_v))
                 .filter(|&v| v > 0);
-            let probe_v = explicit_probe
+            let mut singleton_probe_v = None;
+            let mut release_singleton = false;
+            if let Some(lease) = &self.singleton_probe {
+                if let Some(probe) = lease.get() {
+                    let target_rows = self.sequences * (1 + probe.verify);
+                    let plan_rows = self.sequences * (1 + plan.verify);
+                    let baseline_rate = probe.incumbent_rate_tps.max(plan.pricing.rate_tps);
+                    let still_valid = self.singleton_probe_eligible(&state, &costs)
+                        && probe.verify <= max_v
+                        && probe.verify != plan.verify
+                        && Self::singleton_evidence_live(
+                            &costs,
+                            target_rows,
+                            Some(probe.evidence.sample_round),
+                        )
+                        .is_some_and(|(ev, anchor_v)| {
+                            if ev != probe.evidence {
+                                return false;
+                            }
+                            let optimistic_v = if plan_rows < target_rows {
+                                anchor_v.max(costs.verify(plan_rows))
+                            } else {
+                                anchor_v
+                            };
+                            Self::score_singleton_probe(
+                                draft_seconds,
+                                probe.verify,
+                                &right,
+                                &pass_costs,
+                                optimistic_v,
+                            )
+                            .is_some_and(|(_, optimistic)| optimistic.rate_tps > baseline_rate)
+                        });
+                    if still_valid {
+                        lease.update(|p| {
+                            p.sealed = true;
+                        });
+                        singleton_probe_v = Some(probe.verify);
+                    } else {
+                        // `Draft(G)` already executed on device; settle as spent
+                        // mismatch so releasing never refunds credit.
+                        release_singleton = true;
+                    }
+                }
+            }
+            let probe_v = singleton_probe_v
+                .or(explicit_probe)
                 .or_else(|| self.knee_probe_verify(&costs, max_v, plan.verify))
                 .or_else(|| {
                     // When `choose()` explicitly scheduled a wider `look` round
@@ -3809,6 +4552,11 @@ impl DraftController {
                     &pass_costs,
                 )
                 .expect("reserved capacity >= 1");
+            }
+            if release_singleton {
+                if let Some(lease) = self.singleton_probe.take() {
+                    lease.settle_with(&mut state, SingletonSettlement::SpentMismatch);
+                }
             }
             plan
         };
@@ -4046,6 +4794,9 @@ impl DraftController {
         let draft_key = (load.draft_regime_id(), self.context_class, self.sequences);
         let target_key = (load.target_regime_id(), self.context_class, self.sequences);
         if launch == TimedLaunch::Draft {
+            if let Some(lease) = &self.singleton_probe {
+                lease.update(|p| p.draft_incurred = true);
+            }
             self.timing.drafter = match took {
                 Some(seconds) => DrafterTiming::Replayed(seconds),
                 None => DrafterTiming::Recorded,
@@ -4065,6 +4816,7 @@ impl DraftController {
         self.after_drafting = Some(drafting);
         // A launch that recorded its graph measured that, not itself.
         let Some(took) = took else {
+            Self::settle_sealed_mismatch(&mut self.singleton_probe, &mut load);
             return;
         };
         let load_state = &mut *load;
@@ -4072,6 +4824,7 @@ impl DraftController {
         // `target_costs` / `last_plain_seconds` (or insert empty buckets) so a
         // 32 ms cold stall cannot poison `pure_verify(1)` once warming finishes.
         if load_state.cover_reading {
+            Self::settle_sealed_mismatch(&mut self.singleton_probe, load_state);
             self.last_round_target_seconds = took;
             if size <= self.sequences.max(1) && self.choice.generated == 0 {
                 self.summary.plain_seconds += took;
@@ -4098,6 +4851,7 @@ impl DraftController {
                     .record(round, (took + drafter_took - steady).max(0.0), covering);
             }
             if self.preparing() {
+                Self::settle_sealed_mismatch(&mut self.singleton_probe, load_state);
                 prune_target_costs(&mut load_state.target_costs, target_key);
                 return;
             }
@@ -4112,6 +4866,7 @@ impl DraftController {
             }
         };
         let Some(paid) = paid_leave else {
+            Self::settle_sealed_mismatch(&mut self.singleton_probe, load_state);
             prune_target_costs(&mut load_state.target_costs, target_key);
             return;
         };
@@ -4167,6 +4922,21 @@ impl DraftController {
                 })
             };
         let target = load_state.target_costs.entry(target_key).or_default();
+        // Capture exact pre-record singleton evidence identity before
+        // `record_inner` mutates (or drift-resets) the bucket so stale/replaced
+        // evidence is settled explicitly as a mismatch.
+        let singleton_evidence_matched_before_record = self
+            .singleton_probe
+            .as_ref()
+            .and_then(SingletonProbeLease::get)
+            .filter(|p| p.sealed)
+            .is_some_and(|probe| {
+                target_key == probe.evidence.target_key
+                    && timing_key == probe.evidence.timing_key
+                    && target.outcomes.get(&timing_key).is_some_and(|d| {
+                        usize::from(d.len) == 1 && d.latest() == probe.evidence.sample_round
+                    })
+            });
         let scaled_factor = match (timing_key.compulsory_rows, timing_key.front_rows, self.choice.generated) {
             // On streamed MoE, plain decode latency varies 2-4x from token to
             // token with miss-count noise rather than GPU clock scaling: record
@@ -4229,6 +4999,28 @@ impl DraftController {
                 for durations in drafts.values_mut() {
                     durations.scale(factor);
                 }
+            }
+        }
+        if let Some(probe) = self.singleton_probe.as_ref().and_then(SingletonProbeLease::get).filter(|p| p.sealed) {
+            if let Some(lease) = self.singleton_probe.take() {
+                let drafter_matches = if probe.is_neural {
+                    matches!(drafter, DrafterTiming::Replayed(_))
+                } else {
+                    matches!(drafter, DrafterTiming::None)
+                };
+                let evidence_matches = singleton_evidence_matched_before_record
+                    && sequences == 1
+                    && !covering
+                    && drafter_matches;
+                let settlement = if evidence_matches {
+                    // Use raw `drafter_took + took` so actual switch cost paid
+                    // on this round is included in `realized_loss`.
+                    let actual_round_s = drafter.seconds().unwrap_or(0.0) + took;
+                    SingletonSettlement::MeasuredMatch { actual_round_s }
+                } else {
+                    SingletonSettlement::SpentMismatch
+                };
+                lease.settle_with(load_state, settlement);
             }
         }
         prune_target_costs(&mut load_state.target_costs, target_key);

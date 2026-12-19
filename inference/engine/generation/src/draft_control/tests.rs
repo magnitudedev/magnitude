@@ -703,7 +703,10 @@ fn the_last_tokens_of_a_request_are_still_drafted() {
 
 #[test]
 fn a_launch_that_proves_slow_is_not_taken_again() {
-    // A 16-row verification ten times the others.
+    // A 16-row verification ten times the others: Round 1 observes a single
+    // (`len == 1`) 600 ms sample. Full upfront reservation against the shared
+    // 1% (`LOOK_SHARE`) budget guarantees no second 600 ms hit inside this
+    // 3,000-token stream.
     let costs = Costs {
         draft: LONG.draft,
         verify: |rows| if rows > 8 { 600.0 } else { (LONG.verify)(rows) },
@@ -6282,5 +6285,468 @@ fn pld_catchup_entry_does_not_contaminate_draft_costs() {
             "PLD catch-up entry must not inflate draft_costs[{g3}] to ~9 ms: got {:.4} ms",
             dg * 1000.0
         );
+    }
+}
+
+/// Seed a resident load at 4k context where `verify(8)` (`14 ms`) and drafts
+/// are proven, while `verify(16)` holds a single spiked `len == 1` observation.
+fn resident_spiked_singleton_load(spiked_v16_s: f64) -> Arc<DraftLoad> {
+    let load = Arc::new(DraftLoad::default());
+    {
+        let mut state = load.lock();
+        let ctx = 4096usize;
+        let drafts = state
+            .draft_costs
+            .entry((DraftRegimeId(None), ctx, 1))
+            .or_default();
+        drafts.insert(7, super::Durations::settled(&[(1, 0.0025), (2, 0.0025), (3, 0.0025)]));
+        drafts.insert(15, super::Durations::settled(&[(1, 0.0037), (2, 0.0037), (3, 0.0037)]));
+        let target = state
+            .target_costs
+            .entry((TargetRegimeId(None), ctx, 1))
+            .or_default();
+        target.outcomes.insert(
+            super::TargetTimingKey::pure(1),
+            super::Durations::settled(&[(1, 0.0124), (2, 0.0124), (3, 0.0124)]),
+        );
+        target.outcomes.insert(
+            super::TargetTimingKey::pure(8),
+            super::Durations::settled(&[(2, 0.0140), (3, 0.0140), (4, 0.0140)]),
+        );
+        target.outcomes.insert(
+            super::TargetTimingKey::pure(16),
+            super::Durations::settled(&[(1, spiked_v16_s)]),
+        );
+        state.rounds = 5;
+    }
+    load
+}
+
+#[test]
+fn singleton_confirmation_recovers_from_transient_verify_spike_and_drift_reset() {
+    // 60 ms -> 21.5 ms (>2.5x cold-to-warm cliff reset) recovers via the shared
+    // 1% (`LOOK_SHARE`) `look_seconds` budget once full `modeled_loss` (~30.7 ms)
+    // is earned (~190 rounds at 16.5 ms/round), then stays at (G=15, V=15).
+    let load = resident_spiked_singleton_load(0.060);
+    let mut ctrl = DraftController::new(15, Arc::clone(&load));
+    let tokens: Vec<TokenId> = (1..=15).map(TokenId).collect();
+    let mut pos = 2100usize;
+    let mut recovered_at = None;
+    for step in 0..260 {
+        let g = ctrl.generate(15, pos, true);
+        assert!(g > 0, "step {step} should draft");
+        let draft_ms = if g == 15 { 3_700 } else { 2_500 };
+        ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(draft_ms))), 1, g);
+        ctrl.drafted(g, &tokens[..g], None);
+        let v = ctrl.verify(15);
+        let verify_us = if v == 15 { 21_500 } else { 14_000 };
+        ctrl.timed(TimedLaunch::Target, Some(LaunchDuration::settled(Duration::from_micros(verify_us))), 1, 1 + v);
+        let mut committed = tokens[..v].to_vec();
+        committed.push(TokenId(999));
+        ctrl.committed(&committed);
+        pos += committed.len();
+        if v == 15 {
+            recovered_at = Some(step);
+            break;
+        }
+    }
+    let step = recovered_at.expect("singleton confirmation probe must recover verify(16) under 1% budget");
+    assert!(step >= 100 && step <= 230, "probe should wait for full modeled_loss under 1% budget, got step {step}");
+    // Subsequent rounds must immediately stay at (G=15, V=15) without re-probing.
+    for _ in 0..5 {
+        let g = ctrl.generate(15, pos, true);
+        assert_eq!(g, 15);
+        assert!(!ctrl.choice().look);
+        ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(3_700))), 1, 15);
+        ctrl.drafted(15, &tokens, None);
+        let v = ctrl.verify(15);
+        assert_eq!(v, 15);
+        ctrl.timed(TimedLaunch::Target, Some(LaunchDuration::settled(Duration::from_micros(21_500))), 1, 16);
+        let mut committed = tokens.clone();
+        committed.push(TokenId(999));
+        ctrl.committed(&committed);
+        pos += committed.len();
+    }
+    assert!(load.lock().active_singleton_probe.is_none());
+}
+
+#[test]
+fn singleton_confirmation_handles_mismatches_without_lockout_or_free_retry() {
+    let tokens: Vec<TokenId> = (1..=15).map(TokenId).collect();
+    // Case A: Cheap merged batch (`sequences = 2`, 10 ms) releases reservation
+    // with ZERO refund even though elapsed < E[tokens]/rate, preventing free retries.
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        load.lock().look_seconds = 0.035; // pre-funded full modeled_loss (~30.7 ms)
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        let g = ctrl.generate(15, 3800, true);
+        assert_eq!(g, 15);
+        assert!(load.lock().active_singleton_probe.is_some());
+        let after_reserve = load.lock().look_seconds;
+        assert!(after_reserve < 0.010, "full modeled_loss must be debited upfront");
+        ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(3_700))), 1, 15);
+        ctrl.drafted(15, &tokens, None);
+        let v = ctrl.verify(15);
+        assert_eq!(v, 15);
+        // Cheap merged batch (2 sequences, 24 rows, only 10 ms): must NOT refund!
+        ctrl.timed(TimedLaunch::Target, Some(LaunchDuration::settled(Duration::from_millis(10))), 2, 24);
+        let mut committed = tokens.clone();
+        committed.push(TokenId(999));
+        ctrl.committed(&committed);
+        let state = load.lock();
+        assert!(state.active_singleton_probe.is_none(), "merged batch must release active reservation");
+        assert!(
+            (state.look_seconds - after_reserve).abs() < 1e-9,
+            "cheap merged batch must settle as SpentMismatch with zero refund: before={after_reserve}, after={}",
+            state.look_seconds
+        );
+        drop(state);
+        ctrl.sequences = 1;
+        let g_next = ctrl.generate(15, 3816, true);
+        assert_eq!(g_next, 7, "must not freely retry immediately after spent merged mismatch");
+    }
+    // Case B: Budget-truncated launch (`rows = 2` instead of `16`, fast 12 ms)
+    // settles as SpentMismatch with zero refund.
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        load.lock().look_seconds = 0.035;
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        assert_eq!(ctrl.generate(15, 3800, true), 15);
+        let after_reserve = load.lock().look_seconds;
+        ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(3_700))), 1, 15);
+        ctrl.drafted(15, &tokens, None);
+        assert_eq!(ctrl.verify(15), 15);
+        ctrl.timed(TimedLaunch::Target, Some(LaunchDuration::settled(Duration::from_millis(12))), 1, 2);
+        let state = load.lock();
+        assert!(state.active_singleton_probe.is_none());
+        assert!((state.look_seconds - after_reserve).abs() < 1e-9, "truncated launch must not refund");
+    }
+    // Case C: Untimed draft (`None` duration) + fast matching target settles as
+    // SpentMismatch with zero refund.
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        load.lock().look_seconds = 0.035;
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        assert_eq!(ctrl.generate(15, 3800, true), 15);
+        let after_reserve = load.lock().look_seconds;
+        ctrl.timed(TimedLaunch::Draft, None, 1, 15);
+        ctrl.drafted(15, &tokens, None);
+        assert_eq!(ctrl.verify(15), 15);
+        ctrl.timed(TimedLaunch::Target, Some(LaunchDuration::settled(Duration::from_micros(21_500))), 1, 16);
+        let state = load.lock();
+        assert!(state.active_singleton_probe.is_none());
+        assert!((state.look_seconds - after_reserve).abs() < 1e-9, "untimed draft must not refund");
+    }
+    // Case D: Untimed target (`None` duration) settles as SpentMismatch with zero refund.
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        load.lock().look_seconds = 0.035;
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        assert_eq!(ctrl.generate(15, 3800, true), 15);
+        let after_reserve = load.lock().look_seconds;
+        ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(3_700))), 1, 15);
+        ctrl.drafted(15, &tokens, None);
+        assert_eq!(ctrl.verify(15), 15);
+        ctrl.timed(TimedLaunch::Target, None, 1, 16);
+        let state = load.lock();
+        assert!(state.active_singleton_probe.is_none());
+        assert!((state.look_seconds - after_reserve).abs() < 1e-9, "untimed target must not refund");
+    }
+}
+
+#[test]
+fn singleton_confirmation_drop_unsealed_refunds_and_sealed_keeps_debit() {
+    let tokens: Vec<TokenId> = (1..=15).map(TokenId).collect();
+    // Unsubmitted drop (queued behind an unanchored round before any Draft is
+    // dispatched) refunds reserved credit to the shared look budget.
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        load.lock().look_seconds = 0.035;
+        {
+            let mut ctrl = DraftController::new(15, Arc::clone(&load));
+            let g = ctrl.generate(15, 3800, false);
+            assert_eq!(g, 0, "unanchored round queues behind before dispatching Draft");
+            assert!(load.lock().active_singleton_probe.is_some());
+            assert!(load.lock().look_seconds < 0.010);
+        }
+        let state = load.lock();
+        assert!(state.active_singleton_probe.is_none());
+        assert!(
+            (state.look_seconds - 0.035).abs() < 1e-3,
+            "drop before Draft submission must refund look_seconds"
+        );
+    }
+    // Drop AFTER `generate` dispatched `DraftDecision::Neural(15)` (even before
+    // `timed(Draft)`, matching scheduler cancellation of a completed Head flight)
+    // keeps debit so no spent work is refunded.
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        load.lock().look_seconds = 0.035;
+        let after_reserve;
+        {
+            let mut ctrl = DraftController::new(15, Arc::clone(&load));
+            assert_eq!(ctrl.generate(15, 3800, true), 15);
+            after_reserve = load.lock().look_seconds;
+        }
+        let state = load.lock();
+        assert!(state.active_singleton_probe.is_none());
+        assert!(
+            (state.look_seconds - after_reserve).abs() < 1e-9,
+            "drop after Neural dispatch must keep debit even before timed(Draft)"
+        );
+    }
+    // Sealed drop (aborted mid-flight after `verify()`) releases reservation without refund.
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        load.lock().look_seconds = 0.035;
+        let after_reserve;
+        {
+            let mut ctrl = DraftController::new(15, Arc::clone(&load));
+            assert_eq!(ctrl.generate(15, 3800, true), 15);
+            after_reserve = load.lock().look_seconds;
+            ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(3_700))), 1, 15);
+            ctrl.drafted(15, &tokens, None);
+            assert_eq!(ctrl.verify(15), 15);
+        }
+        let state = load.lock();
+        assert!(state.active_singleton_probe.is_none());
+        assert!((state.look_seconds - after_reserve).abs() < 1e-9, "sealed drop must keep debit");
+    }
+}
+
+#[test]
+fn singleton_confirmation_pld_source_flip_proven_wider_and_shorter_context_cap() {
+    // Case A: PLD confirms spiked singleton `verify(16)` with zero neural draft cost,
+    // EVEN when the spike caused PLD to temporarily lose to neural (source flip!).
+    {
+        let load = resident_spiked_singleton_load(0.060);
+        {
+            let mut state = load.lock();
+            state.look_seconds = 0.035;
+        }
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        // Seed PLD depth 7 with lower acceptance (0.5) while neural depths are 1.0:
+        // at V(8), neural (8 / 16.5ms = 485 tok/s) beats PLD (~6.5 / 14ms = 464 tok/s),
+        // so NEURAL is the live incumbent! Yet if V(16) drops from 60ms -> 14ms anchor,
+        // PLD (0ms draft) or neural beats the incumbent and confirms V(16).
+        for _ in 0..4 {
+            ctrl.drafted_pld(&(1..=15).map(TokenId).collect::<Vec<_>>());
+            ctrl.committed(&[TokenId(1), TokenId(2), TokenId(3), TokenId(4), TokenId(5), TokenId(999)]);
+        }
+        // First confirm with full-acceptance PLD (PLD incumbent confirming its own spiked V(16)):
+        let load_pld = resident_spiked_singleton_load(0.060);
+        load_pld.lock().look_seconds = 0.035;
+        let mut ctrl_pld = DraftController::new(15, Arc::clone(&load_pld));
+        let decision = ctrl_pld.generate_with_pld(15, 3800, true, 15);
+        assert_eq!(
+            decision,
+            super::DraftDecision::Pld { verified: 15, front: 0 },
+            "PLD must confirm spiked singleton V=15 once budget is ready"
+        );
+        assert!(ctrl_pld.choice().look);
+        let pld_tokens: Vec<TokenId> = (1..=15).map(TokenId).collect();
+        ctrl_pld.drafted_pld(&pld_tokens);
+        ctrl_pld.timed(TimedLaunch::Target, Some(LaunchDuration::settled(Duration::from_micros(21_500))), 1, 16);
+        let mut committed = pld_tokens.clone();
+        committed.push(TokenId(999));
+        ctrl_pld.committed(&committed);
+        let next = ctrl_pld.generate_with_pld(15, 3816, true, 15);
+        assert_eq!(next, super::DraftDecision::Pld { verified: 15, front: 0 });
+        assert!(!ctrl_pld.choice().look);
+    }
+    // Case B: Proven wider V(16)=40ms must NOT suppress confirming singleton V(8)=100ms
+    // when limit=7 makes V(16) unreachable (`dominated_by_proven_wider` removed).
+    {
+        let load = Arc::new(DraftLoad::default());
+        {
+            let mut state = load.lock();
+            let ctx = 4096usize;
+            let drafts = state.draft_costs.entry((DraftRegimeId(None), ctx, 1)).or_default();
+            drafts.insert(1, super::Durations::settled(&[(1, 0.0020), (2, 0.0020), (3, 0.0020)]));
+            drafts.insert(3, super::Durations::settled(&[(1, 0.0020), (2, 0.0020), (3, 0.0020)]));
+            drafts.insert(7, super::Durations::settled(&[(1, 0.0025), (2, 0.0025), (3, 0.0025)]));
+            let target = state.target_costs.entry((TargetRegimeId(None), ctx, 1)).or_default();
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(1),
+                super::Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]),
+            );
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(2),
+                super::Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]),
+            );
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(4),
+                super::Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]),
+            );
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(8),
+                super::Durations::settled(&[(2, 0.100)]), // singleton spike (true 12 ms)
+            );
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(16),
+                super::Durations::settled(&[(1, 0.040), (2, 0.040), (3, 0.040)]),
+            );
+            state.rounds = 5;
+            state.look_seconds = 0.050; // enough for effective V(8) capped to 40 ms
+        }
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        let g = ctrl.generate(7, 3800, true);
+        assert_eq!(g, 7, "V(8) must confirm despite proven V(16)=40ms when limit=7");
+        assert!(ctrl.choice().look);
+        let tokens: Vec<TokenId> = (1..=7).map(TokenId).collect();
+        ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(2_500))), 1, 7);
+        ctrl.drafted(7, &tokens, None);
+        assert_eq!(ctrl.verify(7), 7);
+    }
+    // Case C: Shorter-context cap (`200ms` raw singleton capped to `30ms` effective by
+    // proven shorter context) must NOT subtract raw `200ms` to fabricate a `1ns` round.
+    {
+        let load = Arc::new(DraftLoad::default());
+        {
+            let mut state = load.lock();
+            let drafts = state.draft_costs.entry((DraftRegimeId(None), 4096, 1)).or_default();
+            drafts.insert(7, super::Durations::settled(&[(1, 0.0025), (2, 0.0025), (3, 0.0025)]));
+            drafts.insert(15, super::Durations::settled(&[(1, 0.0037), (2, 0.0037), (3, 0.0037)]));
+            // Shorter context 2048 proves V(16)=15ms -> scaled 2x = 30ms cap at 4096.
+            let short = state.target_costs.entry((TargetRegimeId(None), 2048, 1)).or_default();
+            short.outcomes.insert(
+                super::TargetTimingKey::pure(16),
+                super::Durations::settled(&[(1, 0.015), (2, 0.015), (3, 0.015)]),
+            );
+            let target = state.target_costs.entry((TargetRegimeId(None), 4096, 1)).or_default();
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(8),
+                super::Durations::settled(&[(1, 0.014), (2, 0.014), (3, 0.014)]),
+            );
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(16),
+                super::Durations::settled(&[(2, 0.200)]), // raw 200ms, capped to 30ms effective!
+            );
+            state.rounds = 5;
+        }
+        let state = load.lock();
+        let costs = RoundCosts::of(&state, 4096, 1, None);
+        let pass_costs = costs.pass_cost_model(15, 15);
+        let right = vec![1.0; 15];
+        let (live, optimistic) =
+            DraftController::score_singleton_probe(0.0037, 15, &right, &pass_costs, 0.014)
+                .expect("30ms effective > 14ms anchor");
+        assert!(
+            (live.total_round_seconds - 0.0337).abs() < 1e-6,
+            "live round must use 30ms effective cap, got {}",
+            live.total_round_seconds
+        );
+        assert!(
+            (optimistic.total_round_seconds - 0.0177).abs() < 1e-6,
+            "optimistic round must reprice to 14ms anchor (17.7ms total), NOT 1ns: got {}",
+            optimistic.total_round_seconds
+        );
+    }
+    // Case D: Flat equal draft (`D7 == D15`), imperfect sustained prefix,
+    // positive tail, fixed context, starting at `look_seconds == 0.0`: generic
+    // zero-loss looks must NOT reset or starve `look_seconds` while saving for
+    // singleton `V(16)` confirmation.
+    {
+        let load = resident_spiked_singleton_load(0.048);
+        {
+            let mut state = load.lock();
+            let drafts = state
+                .draft_costs
+                .entry((DraftRegimeId(None), 4096, 1))
+                .or_default();
+            drafts.insert(7, super::Durations::settled(&[(1, 0.0037), (2, 0.0037), (3, 0.0037)]));
+            drafts.insert(15, super::Durations::settled(&[(1, 0.0037), (2, 0.0037), (3, 0.0037)]));
+            state.look_seconds = 0.0;
+        }
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        // Real token stream with imperfect sustained prefix (~75% accept through
+        // depth 12, positive tail past depth 7) so blocks drafted at G=15 and
+        // verified at V=7 genuinely score depths 8..12 as matching across rounds!
+        let mut cursor = 0usize;
+        let mut confirmed = false;
+        for step in 0..800 {
+            let g = ctrl.generate(15, 3800, true);
+            assert!(g > 0, "step {step} should draft");
+            ctrl.timed(TimedLaunch::Draft, Some(LaunchDuration::settled(Duration::from_micros(3_700))), 1, g);
+            // Predict stream tokens, with a miss every 16th stream token (imperfect
+            // prefix + positive tail past depth 7).
+            let proposals: Vec<TokenId> = (0..g)
+                .map(|i| {
+                    let pos = cursor + i;
+                    if pos % 16 == 15 {
+                        TokenId(999_999)
+                    } else {
+                        TokenId((pos + 1) as u32)
+                    }
+                })
+                .collect();
+            ctrl.drafted(g, &proposals, None);
+            let v = ctrl.verify(15);
+            let verify_us = if v == 15 { 21_500 } else { 14_000 };
+            ctrl.timed(TimedLaunch::Target, Some(LaunchDuration::settled(Duration::from_micros(verify_us))), 1, 1 + v);
+            let mut committed = Vec::new();
+            for (i, &tok) in proposals[..v].iter().enumerate() {
+                let truth = TokenId((cursor + i + 1) as u32);
+                committed.push(truth);
+                if tok != truth {
+                    break;
+                }
+                if i + 1 == v {
+                    committed.push(TokenId((cursor + v + 1) as u32));
+                }
+            }
+            cursor += committed.len();
+            ctrl.committed(&committed);
+            if v == 15 {
+                confirmed = true;
+                break;
+            }
+        }
+        assert!(confirmed, "flat D7==D15 with imperfect prefix and positive tail starting at zero must confirm V(16) without starvation");
+    }
+    // Case E: Yielded resident load where spiked singleton V(2)=19ms makes PLD
+    // lose to proven plain V(1)=10ms (`plain=100 tok/s`, live `PLD=94.74`,
+    // optimistic `PLD=180`): unfunded round accrues `look_seconds` and falls
+    // back to Plain, then funded round probes PLD and recovers!
+    {
+        let load = Arc::new(DraftLoad::default());
+        {
+            let mut state = load.lock();
+            state.drafter_yielded = true;
+            let target = state
+                .target_costs
+                .entry((TargetRegimeId(None), 4096, 1))
+                .or_default();
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(1),
+                super::Durations::settled(&[(1, 0.010), (2, 0.010), (3, 0.010)]),
+            );
+            target.outcomes.insert(
+                super::TargetTimingKey::pure(2),
+                super::Durations::settled(&[(2, 0.019)]),
+            );
+            state.rounds = 4;
+            state.look_seconds = 0.0;
+        }
+        let mut ctrl = DraftController::new(15, Arc::clone(&load));
+        // Seed pld_right[0] = 0.8 (4 hits, 1 miss).
+        for i in 0..5 {
+            ctrl.drafted_pld(&[TokenId(1)]);
+            let committed = if i == 4 { vec![TokenId(999)] } else { vec![TokenId(1), TokenId(999)] };
+            ctrl.committed(&committed);
+        }
+        // Unfunded round: falls back to Plain AND accrues positive look_seconds.
+        let d_unfunded = ctrl.generate_with_pld(15, 3800, true, 1);
+        assert_eq!(d_unfunded, super::DraftDecision::Plain, "unfunded yielded plain-wins must fall back to Plain");
+        assert!(load.lock().look_seconds > 0.0, "unfunded yielded round must accrue look_seconds toward PLD confirmation");
+        // Funded round (2ms balance >= ~1ms modeled loss): probes PLD V=1!
+        load.lock().look_seconds = 0.002;
+        let d_funded = ctrl.generate_with_pld(15, 3801, true, 1);
+        assert_eq!(
+            d_funded,
+            super::DraftDecision::Pld { verified: 1, front: 0 },
+            "funded yielded plain-wins must probe spiked PLD V=1"
+        );
+        assert!(ctrl.choice().look);
     }
 }
