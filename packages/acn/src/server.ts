@@ -55,6 +55,7 @@ import {
   resolveServicePort,
   type NetworkAccess,
   type NetworkAccessConfig,
+  type NetworkTls,
 } from "@magnitudedev/storage"
 import type { JsonLineChannelFailed } from "@magnitudedev/utils/json-line-channel"
 import {
@@ -896,9 +897,17 @@ export const formatBindError = (
   return `Cannot bind to ${endpoint}: ${detail}`
 }
 
-export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scope) =>
+export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scope, tls: Option.Option<NetworkTls> = Option.none()) =>
   Layer.buildWithScope(
-    BunHttpServer.layer({ port, hostname, idleTimeout: 0 }),
+    BunHttpServer.layer({
+      port,
+      hostname,
+      idleTimeout: 0,
+      ...Option.match(tls, {
+        onNone: () => ({}),
+        onSome: ({ certificate, key }) => ({ tls: { cert: Bun.file(certificate), key: Bun.file(key) } }),
+      }),
+    }),
     scope,
   ).pipe(
     Effect.catchAllCause(cause => {
@@ -994,7 +1003,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     let activeNetwork: NetworkAccess = network
     let additionalHttp = Option.none<Context.Context<HttpServer.HttpServer>>()
     if (network.enabled && network.bind !== ALL_INTERFACES_BIND && network.bind !== primaryBind) {
-      const bound = yield* bindHttpServer(network.bind, boundPort, httpScope).pipe(
+      const bound = yield* bindHttpServer(network.bind, boundPort, httpScope, network.tls).pipe(
         Effect.map(Option.some),
         Effect.catchTag("AcnServerBindError", error => {
           if (!Option.contains(error.code, "EADDRNOTAVAIL")) return reportBindFailure(error)

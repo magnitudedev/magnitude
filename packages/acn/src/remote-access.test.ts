@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { fileSessionStore, makeRemoteAccess, memorySessionStore, SESSION_IDLE_LIMIT } from "./remote-access"
 
 const network: NetworkAccess = {
-  enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-key"), requireApiKey: true, remoteApp: true, allowedHosts: [], warning: Option.none(),
+  enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-key"), requireApiKey: true, remoteApp: true, allowedHosts: [], tls: Option.none(), warning: Option.none(),
 }
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect.pipe(Effect.provide(TestContext.TestContext)))
 const remoteRequest = (token?: string) => ({ remoteAddress: Option.some("192.168.1.20"), cookies: token === undefined ? {} : { magnitude_session: token } }) as never

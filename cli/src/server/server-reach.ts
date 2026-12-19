@@ -17,6 +17,7 @@ export interface ServerReach {
   readonly endpoint: string
   readonly network: Option.Option<
     Pick<NetworkAccessSettings, "enabled" | "bind" | "interfaces" | "port" | "pending" | "container" | "remoteApp"> & {
+      readonly tls?: boolean
       readonly reachableAddresses?: ReadonlyArray<string>
       readonly warning?: Option.Option<string>
     }
@@ -43,6 +44,7 @@ const sshTunnel = (endpoint: string) => {
  */
 export const renderServerReach = (reach: ServerReach): readonly string[] => {
   const network = Option.getOrUndefined(reach.network)
+  const scheme = network?.tls ? "https" : "http"
   if (network?.container) return renderContainerReach(reach, network)
   const lines = [`On this computer:   ${reach.endpoint}`]
   const warning = network?.warning !== undefined ? Option.getOrUndefined(network.warning) : undefined
@@ -60,17 +62,17 @@ export const renderServerReach = (reach: ServerReach): readonly string[] => {
     )
   } else if (network?.enabled && addresses.length > 0) {
     lines.push("From other devices (inference API, send the network access key as a Bearer token):")
-    for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}/inference/v1${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
+    for (const entry of addresses) lines.push(`  ${scheme}://${host(entry.address)}:${network.port}/inference/v1${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
     if (network.remoteApp) {
       lines.push("Browser app from another device (sign in with the network access key):")
-      for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
+      for (const entry of addresses) lines.push(`  ${scheme}://${host(entry.address)}:${network.port}${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
     } else {
       lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
     }
   } else if (network?.enabled) {
-    lines.push(`From other devices: http://<this machine>:${network.port}/inference/v1 (send the network access key as a Bearer token).`)
+    lines.push(`From other devices: ${scheme}://<this machine>:${network.port}/inference/v1 (send the network access key as a Bearer token).`)
     if (network.remoteApp) {
-      lines.push(`Browser app from another device: http://<this machine>:${network.port} (sign in with the network access key).`)
+      lines.push(`Browser app from another device: ${scheme}://<this machine>:${network.port} (sign in with the network access key).`)
     } else {
       lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
     }
