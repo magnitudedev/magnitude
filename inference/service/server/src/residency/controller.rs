@@ -424,6 +424,11 @@ impl ModelInstances {
     /// RAM (#620).
     pub fn preview_load(&self, model_id: String) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
         Box::pin(async move {
+            if self.residency.active_model().await.ok().flatten().is_none() {
+                if let Some(assessor) = &self.environment.assessor {
+                    assessor.release_caches();
+                }
+            }
             let target = self.serving_target(&model_id).await?;
             let drafter_choice = self
                 .environment
@@ -1960,8 +1965,11 @@ impl EngineResidency {
     ) -> BoxFuture<'a, Result<PreparedResidency<ResidentEngine>, ModelOperationFailure>> {
         Box::pin(async move {
             let environment = &self.environment;
+            environment.configurations.release_idle();
             if let Some(assessor) = &environment.assessor {
                 assessor.release_caches();
+            } else {
+                crate::allocator::release_now();
             }
             seismic::reset_host_sample_history();
             let model_id = target.model_id;

@@ -1120,7 +1120,9 @@ fn an_idle_load_under_harm_never_unloads() {
 /// An idle load under the OS's pressure, a new event at every reading and
 /// no cache to shed: B never falls below what is committed, so it is short
 /// by the pressure for more than λ, never unloads, and its request slot
-/// stands; a request past the slot is refused under B.
+/// stands; mandatory request state past the slot still admits against live
+/// budget headroom while optional elastic cache (`Records` backing) remains
+/// refused under B (#698).
 #[test]
 fn an_idle_load_under_pressure_never_unloads() {
     let mut os = Os::new();
@@ -1138,12 +1140,22 @@ fn an_idle_load_under_pressure_never_unloads() {
     assert_eq!(cause, shortage::Cause::Pressure(seismic::PressureLevel::Warn));
     let estimate = machine.ledger.estimate();
     assert!(estimate.cap().is_some_and(|cap| cap >= estimate.committed()), "B never falls below what is committed");
+    assert!(
+        machine.ledger.change(|keeping| machine.ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, GRANULE)).is_err(),
+        "elastic bank backing remains refused under B"
+    );
     let rows = super::tests::page_rows();
     let _first = machine.ledger.change(|keeping| machine.ledger.reserve(&keeping.claims(), &machine.slot, RequestId(1), rows)).expect("the slot holds the first request");
-    // The slot's room left, and a request needing more than it.
+    // The slot's room left, and a mandatory request needing more than it still
+    // admits when live budget has headroom even while elastic B == committed.
     let left = machine.slot.bytes();
     let past = (1..).map(|pages| pages * rows).find(|rows| machine.ledger.bytes(&Need::Request { sequence: RequestId(2), rows: *rows }) > left).expect("a request past the slot");
-    assert!(machine.ledger.change(|keeping| machine.ledger.reserve(&keeping.claims(), &machine.slot, RequestId(2), past)).is_err(), "a request past the slot is refused under B");
+    let _second = machine.ledger.change(|keeping| machine.ledger.reserve(&keeping.claims(), &machine.slot, RequestId(2), past)).expect("mandatory request state bypasses elastic B when live budget has headroom");
+    let after = machine.ledger.estimate();
+    assert!(
+        after.cap().is_some_and(|cap| cap >= after.committed()),
+        "B stays >= committed after mandatory request state admits"
+    );
 }
 
 /// An idle load whose bank holds cache above its floor yields just the

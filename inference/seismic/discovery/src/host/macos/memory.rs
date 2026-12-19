@@ -215,17 +215,25 @@ pub(super) struct FileFloorInputs {
 /// - Latched values are capped at `inputs.max_floor` ([`max_file_floor_pages`])
 ///   so a transient burst can never permanently classify 6–8+ GiB of clean
 ///   data cache as un-evictable mapped executables.
-/// - Under non-`Normal` pressure (`Warn`/`Critical`) or unreported pressure:
-///   - latches `non_spec.min(max_floor)` when `compressions + swapouts`
-///     exceeded both the free margin above `free_target` and a full
-///     `free_target` refill, `non_spec` did not grow past minor jitter, and
-///     reclamation outpaced file-cache eviction (`reclaimed_out > evicted`);
-///   - or, under standing `Warn`/`Critical` pressure with low free memory
+/// - Under `Warn` pressure:
+///   - latches `non_spec.min(max_floor)` only on genuine active anonymous
+///     reclamation: either `compressions + swapouts` exceeded both the free
+///     margin above `free_target` and a full `free_target` refill with flat
+///     `non_spec` and `reclaimed_out > evicted`, or active disk `swapouts > 0`
+///     occurred while `free <= background_target.max(free_target)` with flat
+///     `non_spec`, `evicted <= jitter`, and `reclaimed_out > evicted`.
+///     Idle standing `Warn` with `reclaimed_out == 0` never newly latches a
+///     multi-GiB floor (#698).
+/// - Under `Critical` pressure:
+///   - latches on active anonymous reclamation as above, or on standing
+///     `Critical` pressure with low free memory
 ///     (`free <= background_target.max(free_target)`), a substantially occupied
 ///     compressor (`compressor_page_count > free_target || swapouts > 0`), and
-///     negligible file eviction (`evicted <= jitter`), latches
-///     `non_spec.min(max_floor)` even if the compression burst already
-///     completed in an earlier snapshot.
+///     negligible file eviction (`evicted <= jitter`).
+/// - Under unreported pressure (`None`):
+///   - latches `non_spec.min(max_floor)` on heavy active anonymous reclamation
+///     (`reclaimed_out > max(free - free_target, free_target)`, flat
+///     `non_spec`, `reclaimed_out > evicted`).
 /// - Under `Normal` pressure: latches only when XNU's compressor holds a
 ///   substantial compressed store (`compressor_page_count > free_target`) or
 ///   swaps out pages while `free <= background_target.max(free_target)` and
@@ -233,9 +241,10 @@ pub(super) struct FileFloorInputs {
 ///   flat `non_spec`.
 /// - When not latching:
 ///   - clamps `before.file_floor` to `non_spec.min(max_floor)`;
-///   - under calm `Normal` (`reclaimed_out == 0`) with live kernel file
-///     evictions (`Δvm.pageout_freed_external > 0`), drains `file_floor`
-///     immediately by those evicted pages;
+///   - under `Normal` or standing `Warn` with zero anonymous reclamation
+///     (`reclaimed_out == 0`) and live kernel file evictions
+///     (`Δvm.pageout_freed_external > 0`), drains `file_floor` immediately by
+///     those evicted pages (empirically proving they are evictable);
 ///   - under sustained calm `Normal` (`reclaimed_out == 0`) once either free
 ///     RAM recovers above `background_target.max(free_target)` or free RAM is
 ///     above `free_target` with an unoccupied compressor, holds `file_floor`
@@ -291,7 +300,17 @@ fn file_floor_with(
                     && file_not_growing
                     && reclaimed_out > evicted.saturating_mul(2)
             }
-            Some(PressureLevel::Warn | PressureLevel::Critical) => {
+            Some(PressureLevel::Warn) => {
+                let active_compression =
+                    heavy_reclaim && file_not_growing && reclaimed_out > evicted;
+                let active_swapout = swapouts > 0
+                    && free <= low_free_band
+                    && file_not_growing
+                    && evicted <= file_jitter
+                    && reclaimed_out > evicted;
+                active_compression || active_swapout
+            }
+            Some(PressureLevel::Critical) => {
                 let active_compression =
                     heavy_reclaim && file_not_growing && reclaimed_out > evicted;
                 let standing_pressure_floor = free <= low_free_band
@@ -310,16 +329,22 @@ fn file_floor_with(
     if floor == 0 {
         return (0, None);
     }
-    let calm_normal =
-        matches!(inputs.pressure, Some(PressureLevel::Normal)) && reclaimed_out == 0;
-    if calm_normal && kernel_evicted > 0 {
+    let calm_eviction = reclaimed_out == 0
+        && matches!(
+            inputs.pressure,
+            Some(PressureLevel::Normal | PressureLevel::Warn)
+        );
+    if calm_eviction && kernel_evicted > 0 {
         // XNU's pageout daemon actively evicted clean external file pages without
-        // compressing anonymous memory, directly disproving those pages as a floor.
+        // compressing anonymous memory, directly disproving those pages as a floor
+        // even under standing `Warn` (#698).
         floor = floor.saturating_sub(kernel_evicted);
         if floor == 0 {
             return (0, None);
         }
     }
+    let calm_normal =
+        matches!(inputs.pressure, Some(PressureLevel::Normal)) && reclaimed_out == 0;
     let calm_for_decay = calm_normal
         && (free > low_free_band || (free > free_target && !compressor_occupied));
     if !calm_for_decay {
@@ -823,9 +848,11 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
                 (None, Some(vm_wired)) => (vm_wired, at, 0),
                 (None, None) => (pages(u64::from(statistics.wire_count)), counted.at, 0),
             };
-            let phys_gpu_cap = total
-                .saturating_sub(non_gpu_wired)
-                .saturating_sub(reclaim_band);
+            // Raw physical GPU wired ceiling (`total - non_gpu_wired`), without
+            // subtracting `reclaim_band`: downstream consumers (`Ceiling::execution_reserve`,
+            // `StoreReservePolicy::wired_execution_reserve`, and `MemoryBudget`) own
+            // subtracting `reclaim_band` once so it is never double-counted (#698).
+            let phys_gpu_cap = total.saturating_sub(non_gpu_wired);
             let limit = match limit {
                 WiredLimit::Set(bytes) => WiredLimit::Set(bytes.min(phys_gpu_cap)),
                 WiredLimit::OsDefault if phys_gpu_cap < total.saturating_sub(total / 5) => {

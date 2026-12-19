@@ -6538,6 +6538,108 @@ fn issue_620_reserve_bypasses_guarantee_and_cap_and_classifies_structural_vs_liv
     assert!(!cap_live.is_structural(), "transient live pinch must NOT be marked structural");
 }
 
+/// Regression for #698 (Bug A):
+/// When `Boundary::cap` is pinned at `committed` under standing OS `Warn`
+/// pressure (e.g. a 16 GiB macOS desktop where immediate free RAM dipped into
+/// `reclaim_band`), mandatory request-state admission (`reserve` / `extend` via
+/// `reclaim_and_draw`) MUST still succeed whenever `estimate.budget()` has live
+/// headroom, while optional elastic caches (`Bank` records backing, `Grant`,
+/// `Prefix`/`Bank` growth) remain strictly capped at `Boundary::cap >= committed`.
+#[test]
+fn issue_698_mandatory_request_state_bypasses_boundary_cap_while_elastic_caches_stay_capped() {
+    const MIB: u64 = 1 << 20;
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let page = page_rows();
+    let page_bytes = shape().state_bytes(page);
+
+    let total = 16 * GB;
+    let reclaim_band = 512 * MIB;
+    let mut sample_at = |free: u64, cold_reclaimable: u64, pressure: seismic::PressureLevel| {
+        let at = clock.next();
+        let r = Reading::host(&seismic::HostSample {
+            at,
+            page_bytes: 16 * 1024,
+            total,
+            supply: seismic::Supply {
+                free_beyond_target: i64::try_from(free).unwrap(),
+                clean_cache: 0,
+                cold_reclaimable,
+            },
+            reclaim_band,
+            counted: seismic::Counted { at, lag: Duration::ZERO },
+            cold: seismic::ColdPages { machine: 4 * GB, own: None },
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: Some(seismic::OwnReclaimed::NONE),
+            wired: None,
+            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            pressure: Some(pressure),
+            psi_stall_us: None,
+            lag: NOW,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        });
+        ledger.read(ledger.sampled(at), r);
+    };
+
+    // Baseline healthy load: 5 GiB weights + 1-page request slot.
+    sample_at(6 * GB, 2 * GB, seismic::PressureLevel::Normal);
+    let _weights = commit(&ledger, 5 * GB);
+    let request_slot = slot(&ledger, page_bytes);
+    sample_at(6 * GB, 2 * GB, seismic::PressureLevel::Normal);
+
+    // Standing Warn under immediate scarcity (`free = 128 MiB <= reclaim_band = 512 MiB`)
+    // pins `Boundary::cap == committed`, while live `estimate.budget()` still has
+    // ~2.125 GiB of headroom above `committed`.
+    ledger.pressure_event();
+    sample_at(128 * MIB, 2 * GB, seismic::PressureLevel::Warn);
+    let est = ledger.estimate();
+    assert_eq!(
+        est.cap(),
+        Some(est.committed()),
+        "pressure event under scarcity with zero cache pins Boundary::cap at committed"
+    );
+    assert!(
+        est.budget() >= est.committed() + 2 * GB,
+        "live estimate.budget() still has >2 GiB headroom above committed"
+    );
+
+    // Optional elastic caches (`Records` backing and `Grant`) remain strictly capped by B.
+    assert!(
+        ledger
+            .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, 64 * MIB))
+            .is_err(),
+        "elastic Bank backing must remain refused while Boundary::cap == committed"
+    );
+    assert!(
+        ledger
+            .change(|keeping| ledger.grant(&keeping.claims(), GrantRole::Measurement, 64 * MIB))
+            .is_err(),
+        "optional Grant must remain refused while Boundary::cap == committed"
+    );
+
+    // Mandatory request-state reservation past `request_slot` MUST succeed
+    // against live `estimate.budget()` headroom despite `Boundary::cap == committed`.
+    let req = ledger
+        .change(|keeping| ledger.reserve(&keeping.claims(), &request_slot, RequestId(1), 4 * page))
+        .expect("mandatory request state must admit when live budget has headroom despite Boundary::cap");
+    let after = ledger.estimate();
+    assert!(
+        after.cap().is_some_and(|cap| cap >= after.committed()),
+        "Estimate::cap must stay >= committed after mandatory admission"
+    );
+    // Elastic cache growth remains strictly capped even after mandatory committed grew.
+    assert!(
+        ledger
+            .change(|keeping| ledger.backing(&keeping.claims(), PoolClass::PRIMARY_RECORDS, 64 * MIB))
+            .is_err(),
+        "elastic Bank backing must remain capped at the updated committed floor"
+    );
+    drop(req);
+}
+
 #[test]
 fn yielding_prefix_and_bank_idle_reclaim_gate_each_state_pool_independently() {
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -281,8 +281,9 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
         199_500,
         "heavy Normal-pressure compression past file floor with occupied compressor latches floor"
     );
-    // Standing Warn with low free RAM and occupied compressor latches the file
-    // floor even when the compression burst already happened in an earlier tick.
+    // Standing Warn with zero active anonymous reclamation (`reclaimed_out == 0`)
+    // must NOT newly latch `file_floor`, whereas standing Critical still
+    // protects the floor when free RAM is low and the compressor is occupied (#698).
     let warn_steady = libc::vm_statistics64 {
         compressions: 100_000,
         free_count: 10_000,
@@ -296,8 +297,17 @@ fn the_file_floor_is_what_the_os_keeps_as_it_compresses() {
             &warn_steady,
             Some(PressureLevel::Warn),
         ),
+        0,
+        "idle standing Warn with zero new compressions/swapouts must not newly latch floor"
+    );
+    assert_eq!(
+        floor_of(
+            Some(&active_comp_before),
+            &warn_steady,
+            Some(PressureLevel::Critical),
+        ),
         200_000,
-        "standing Warn with low free and occupied compressor latches floor"
+        "standing Critical with low free and occupied compressor still latches floor"
     );
     // When XNU actively drains gigabytes of clean file cache during a large
     // allocation burst (`evicted >= compressed`), clean cache is still being
@@ -1132,8 +1142,9 @@ fn reclaim_band_is_background_target_above_free_target() {
 }
 
 /// On Apple Silicon, high non-GPU kernel wired pages clamp the effective GPU
-/// wired ceiling against physical RAM minus `reclaim_band`, while normal clean
-/// Macs retain `WiredLimit::OsDefault`.
+/// wired ceiling against raw physical RAM (`total - non_gpu_wired`) without
+/// subtracting `reclaim_band` (owned by downstream `Ceiling::execution_reserve`),
+/// while normal clean Macs retain `WiredLimit::OsDefault`.
 #[test]
 fn high_non_gpu_wired_clamps_wired_ceiling_against_physical_ram() {
     let _guard = SAMPLE_HISTORY_TEST_LOCK
@@ -1150,7 +1161,8 @@ fn high_non_gpu_wired_clamps_wired_ceiling_against_physical_ram() {
         ("iogpu.wired_limit_mb", 0),
     ]);
     // 18 GiB total vm_wired with only 2 GiB in IOGPU -> 16 GiB non-GPU kernel
-    // wired -> physical cap ~47.4 GiB (< 80% of 64 GiB) clamps OsDefault.
+    // wired -> physical cap 48 GiB (< 80% of 64 GiB) clamps OsDefault without
+    // double-subtracting `reclaim_band`.
     let heavy_kernel = Mac {
         vm_wire_count: ((18 * GB) / page) as u32,
         iogpu_in_use: Some(2 * GB),
@@ -1161,8 +1173,8 @@ fn high_non_gpu_wired_clamps_wired_ceiling_against_physical_ram() {
     assert_eq!(wired.wire_count, 2 * GB);
     assert_eq!(
         wired.limit,
-        WiredLimit::Set(total - 16 * GB - s.reclaim_band),
-        "high non-GPU kernel wired pages must bound effective GPU wired limit below physical RAM"
+        WiredLimit::Set(total - 16 * GB),
+        "high non-GPU kernel wired pages must bound effective GPU wired limit to total - non_gpu_wired without pre-subtracting reclaim_band"
     );
 }
 
@@ -1291,7 +1303,7 @@ fn live_compressor_and_paired_iogpu_eliminate_1s_host_statistics_skew() {
     assert_eq!(s1.supply.cold_reclaimable, 0);
     assert_eq!(s1.own_reclaimed.unwrap().stored, 0);
     let cap1 = s1.wired.unwrap().limit;
-    assert_eq!(cap1, WiredLimit::Set(total - 16 * GB - s1.reclaim_band));
+    assert_eq!(cap1, WiredLimit::Set(total - 16 * GB));
 
     // Inside the 1 s `host_statistics64` cache window:
     // - XNU compresses 4 GiB logical into 1 GiB compressed (3 GiB evicted_anon, 75% saving).
@@ -1572,4 +1584,164 @@ fn paired_stale_identical_snapshot_past_window_never_latches_standing_pressure_f
         "identical stale snapshot under Warn must hold existing floor without re-latching up to non_spec"
     );
     assert_eq!(partial_after.file_floor_calm_since, None);
+}
+
+/// Regression for #698 (Bug B):
+/// 1. On a 16 GiB macOS desktop sitting under standing `Warn` with an occupied
+///    compressor and zero active anonymous reclamation (`reclaimed_out == 0`),
+///    `file_floor` MUST stay `0` instead of latching `total/6` (~2.67 GiB).
+/// 2. Active swapouts or heavy active compression under `Warn` still latch
+///    `file_floor`.
+/// 3. An existing `file_floor` drains by `kernel_evicted` (`Δvm.pageout_freed_external`)
+///    when `reclaimed_out == 0` even under standing `Warn`, empirically proving
+///    those clean file pages are evictable.
+/// 4. Under `Critical` pressure, `standing_pressure_floor` protection still
+///    holds cleanly without draining on `kernel_evicted`.
+/// 5. `sample_with_limits` computes `phys_gpu_cap = total - non_gpu_wired`
+///    without subtracting `reclaim_band`, so downstream `Ceiling::execution_reserve`
+///    subtracts `reclaim_band` once instead of twice.
+#[test]
+fn issue_698_warn_idle_no_false_floor_latch_warn_drain_and_single_reclaim_band() {
+    let page = 16u64 << 10;
+    let total_16g = 16 * GB;
+    let target = 4_000;
+    let bg = 32_000;
+    let max_floor = max_file_floor_pages(total_16g, page);
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(2);
+
+    let before_idle = Snapshot {
+        statistics: libc::vm_statistics64 {
+            compressions: 250_000,
+            swapouts: 10_000,
+            free_count: 8_000,
+            external_page_count: 200_000, // ~3.2 GiB clean file cache (> 2.67 GiB cap)
+            compressor_page_count: 150_000,
+            ..unsafe { std::mem::zeroed() }
+        },
+        counted: Counted {
+            at: t0,
+            lag: STATISTICS_WINDOW,
+        },
+        own: 0,
+        file_floor: 0,
+        file_floor_calm_since: None,
+        freed_external: Some(400_000),
+        iogpu_in_use: None,
+    };
+
+    // 1. Standing Warn with zero new compressions/swapouts (`reclaimed_out == 0`):
+    //    even if a tiny unrelated counter moved (new snapshot, not stale identical),
+    //    must NOT latch 2.67 GiB `file_floor`.
+    let idle_warn_stats = libc::vm_statistics64 {
+        inactive_count: 1,
+        ..before_idle.statistics
+    };
+    let (floor_idle_warn, _) = file_floor(
+        Some(&before_idle),
+        &idle_warn_stats,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(400_000),
+        },
+    );
+    assert_eq!(
+        floor_idle_warn, 0,
+        "idle standing Warn with reclaimed_out == 0 must not latch 2.67 GiB file_floor"
+    );
+
+    // 2. Active swapouts under Warn DO latch `file_floor` (capped at `max_floor`).
+    let swapout_warn_stats = libc::vm_statistics64 {
+        swapouts: 10_500,
+        ..before_idle.statistics
+    };
+    let (floor_swapout_warn, _) = file_floor(
+        Some(&before_idle),
+        &swapout_warn_stats,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(400_000),
+        },
+    );
+    assert_eq!(
+        floor_swapout_warn, max_floor,
+        "active swapouts under Warn must latch file_floor capped at total/6"
+    );
+
+    // 3. Existing latched `file_floor` drains by `kernel_evicted` under standing
+    //    Warn when `reclaimed_out == 0`.
+    let before_latched = Snapshot {
+        file_floor: 120_000,
+        ..before_idle
+    };
+    let (drained_under_warn, calm_since) = file_floor(
+        Some(&before_latched),
+        &idle_warn_stats,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Warn),
+            freed_external: Some(440_000), // +40_000 pages evicted by kernel
+        },
+    );
+    assert_eq!(
+        drained_under_warn, 80_000,
+        "standing Warn with reclaimed_out == 0 must drain file_floor by kernel_evicted"
+    );
+    assert_eq!(calm_since, None, "Warn must not start time-based Normal decay");
+
+    // 4. Critical still holds/latches cleanly and does not drain on Warn path.
+    let (critical_latched, _) = file_floor(
+        Some(&before_idle),
+        &idle_warn_stats,
+        FileFloorInputs {
+            at: t1,
+            free_target: target,
+            background_target: bg,
+            max_floor,
+            pressure: Some(PressureLevel::Critical),
+            freed_external: Some(400_000),
+        },
+    );
+    assert_eq!(
+        critical_latched, max_floor,
+        "standing Critical with low free and occupied compressor must still latch file_floor"
+    );
+
+    // 5. `phys_gpu_cap` on 16 GiB Mac with 5 GiB non-GPU wired RAM equals
+    //    `total - non_gpu_wired` (11 GiB), NOT `total - non_gpu_wired - reclaim_band`,
+    //    so downstream `Ceiling::execution_reserve` subtracts `reclaim_band` only once.
+    let _guard = SAMPLE_HISTORY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_sample_history();
+    let mac_16g = Mac {
+        vm_wire_count: ((6 * GB) / page) as u32,
+        iogpu_in_use: Some(GB),
+        ..Mac::new().counts(&[
+            ("hw.memsize", total_16g),
+            ("vm.page_free_count", 50_000),
+            ("vm.vm_page_free_target", 4_000),
+            ("vm.vm_page_background_target", 32_000),
+            ("iogpu.wired_limit_mb", 0),
+        ])
+    };
+    let s = sample(&mac_16g);
+    assert!(s.reclaim_band > 0, "16 GiB Mac has non-zero reclaim_band");
+    assert_eq!(
+        s.wired.expect("wired figures").limit,
+        WiredLimit::Set(total_16g - 5 * GB),
+        "phys_gpu_cap must not pre-subtract reclaim_band"
+    );
+    reset_sample_history();
 }

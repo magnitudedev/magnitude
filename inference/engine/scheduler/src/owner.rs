@@ -557,6 +557,11 @@ impl ActivePublication {
 /// What stays with a request wherever its state is.
 struct Record {
     waiting_since: u64,
+    /// Monotonic nanosecond timestamp (`Service::now`) when this request began
+    /// waiting on `WaitsOn::Memory` with no other progressing request holding
+    /// state, cleared whenever it becomes resident or waits behind an active
+    /// peer (#698).
+    solo_memory_wait_since: Option<u64>,
     service_ns: u64,
     clock: RequestClock,
     error: Option<RequestError>,
@@ -1155,6 +1160,17 @@ fn classify_domain_error(error: DomainError) -> RequestError {
     }
 }
 
+/// Retryable capacity refusal (HTTP 503 `insufficient_memory`) returned when
+/// a request parked on `WaitsOn::Memory` with no progressing peer exceeds
+/// [`SOLO_MEMORY_WAIT_TIMEOUT`] (#698).
+fn memory_pressure_timeout_error() -> RequestError {
+    RequestError::Capacity(ServiceCapacityError {
+        resource: CapacityResource::Execution(ResourceKind::RequestState),
+        required: 0,
+        available: 0,
+    })
+}
+
 /// A request's refusal where nothing of ours is left to free for it: if its
 /// state exceeded the store's structural capacity (`min(capacity, user_cap)`)
 /// even alone with all reclaimable cache freed, it fails with permanent
@@ -1591,6 +1607,13 @@ const ACTIVE_MAX_REREAD: Duration = Duration::from_secs(1);
 const OPPORTUNITY_REREAD: Duration = Duration::from_secs(2);
 const PENDING_RETRY_MIN_REREAD: Duration = Duration::from_millis(25);
 const PENDING_RETRY_MAX_REREAD: Duration = Duration::from_millis(50);
+/// Maximum wall-clock time a request parked on `WaitsOn::Memory` waits when no
+/// other progressing request holds state to free memory for it (for example
+/// while `admission_waits` stands or async cache reclaim is pending). Covers
+/// transient 1–2 s OS pressure blips and async bank shrinks while ensuring
+/// persistent shortages return retryable `RequestError::Capacity` (HTTP 503
+/// `insufficient_memory`) instead of hanging silently forever (#698).
+const SOLO_MEMORY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum interval between synchronous OS/driver memory readings during
 /// steady-state decode when our own `holdings_generation()` has not moved
@@ -2181,6 +2204,7 @@ impl<F: ProgramFamily> Service<F> {
             Request {
                 record: Record {
                     waiting_since: now,
+                    solo_memory_wait_since: None,
                     service_ns: 0,
                     clock: RequestClock::Waiting,
                     error: None,
@@ -2564,6 +2588,7 @@ impl<F: ProgramFamily> Service<F> {
                             self.ran(false, true).map_err(|error| (None, error))?,
                         ));
                     }
+                    self.expire_solo_memory_waits();
                     let t_pub = self.pre_submit.is_some().then(Instant::now);
                     self.publish_ready().map_err(|error| (None, error))?;
                     if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_pub) {
@@ -2660,7 +2685,7 @@ impl<F: ProgramFamily> Service<F> {
             Reread::Settled
         } else {
             let needs_short_retry = self.memory.reclaim_pending || self.memory.reading.is_owed();
-            match reread {
+            let base = match reread {
                 Reread::Stands { .. } | Reread::After(_) => reread,
                 Reread::Settled if needs_short_retry => short_retry(),
                 Reread::Settled if self.memory.admission_waits => {
@@ -2672,6 +2697,25 @@ impl<F: ProgramFamily> Service<F> {
                     self.standing_reread(ACTIVE_MIN_REREAD, false)?
                 }
                 Reread::Unread => Reread::Unread,
+            };
+            // While any request is parked on a solo `WaitsOn::Memory` wait
+            // without a progressing peer, cap the reread deadline so the
+            // worker wakes promptly on recovery or at `SOLO_MEMORY_WAIT_TIMEOUT`
+            // instead of backing off indefinitely (#698).
+            match self.solo_memory_wait_remaining() {
+                Some(remaining) => {
+                    let bound = remaining.max(Duration::from_millis(1)).min(ACTIVE_MAX_REREAD);
+                    match base {
+                        Reread::Stands { cost, changed, ceiling } => Reread::Stands {
+                            cost: cost.min(bound),
+                            changed,
+                            ceiling: Some(ceiling.map_or(bound, |c| c.min(bound))),
+                        },
+                        Reread::After(delay) => Reread::After(delay.min(bound)),
+                        Reread::Settled | Reread::Unread => Reread::After(bound),
+                    }
+                }
+                None => base,
             }
         };
         match reread {
@@ -3764,6 +3808,16 @@ impl<F: ProgramFamily> Service<F> {
         // A real shortage holds new work back while the bank sits at its
         // floor (`MemoryResponse::admission_waits`).
         if self.memory.admission_waits {
+            if self.progressing_state_beside(&BTreeSet::from([id])) {
+                record.solo_memory_wait_since = None;
+            } else {
+                let since = *record.solo_memory_wait_since.get_or_insert(self.now);
+                if self.solo_memory_wait_expired(since) {
+                    record.solo_memory_wait_since = None;
+                    fail_generation(record, &mut generation, memory_pressure_timeout_error());
+                    return Ok(Residency::Failed(generation));
+                }
+            }
             return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Memory }));
         }
         // It reserves the rows it is about to write as it opens: its prompt,
@@ -3866,9 +3920,19 @@ impl<F: ProgramFamily> Service<F> {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
             // New work waits for memory a change of ours will free.
-            Err(DomainError::Capacity(_))
+            Err(DomainError::Capacity(error))
                 if relieved.pending || self.progressing_state_beside(&BTreeSet::from([id])) =>
             {
+                if self.progressing_state_beside(&BTreeSet::from([id])) {
+                    record.solo_memory_wait_since = None;
+                } else {
+                    let since = *record.solo_memory_wait_since.get_or_insert(self.now);
+                    if self.solo_memory_wait_expired(since) {
+                        record.solo_memory_wait_since = None;
+                        fail_generation(record, &mut generation, refused_alone(DomainError::Capacity(error)));
+                        return Ok(Residency::Failed(generation));
+                    }
+                }
                 return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Memory }));
             }
             Err(error) if is_fatal(&error) => return Err(fatal(classify_domain_error(error))),
@@ -3903,6 +3967,7 @@ impl<F: ProgramFamily> Service<F> {
         if let Some(prefix) = &mut record.prefix {
             prefix.source = opened_prefix.map(|prefix| prefix.id);
         }
+        record.solo_memory_wait_since = None;
         // Its host answers it admitted only now: one refused before this
         // never was.
         if let Some(publication) = &record.publication {
@@ -5361,6 +5426,90 @@ impl<F: ProgramFamily> Service<F> {
     fn evict(&mut self, sequences: &[RequestId]) -> Result<(), DomainError> {
         self.domain.release_state(sequences).map_err(release_invariant("preemption"))?;
         self.evicted(sequences)
+    }
+
+    fn solo_memory_wait_expired(&self, since: u64) -> bool {
+        let timeout_ns = u64::try_from(SOLO_MEMORY_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+        self.now.saturating_sub(since) >= timeout_ns
+    }
+
+    /// Remaining duration until the earliest unexpired solo `WaitsOn::Memory`
+    /// wait times out, if any request is waiting without a progressing peer.
+    fn solo_memory_wait_remaining(&self) -> Option<Duration> {
+        let timeout_ns = u64::try_from(SOLO_MEMORY_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+        self.requests
+            .values()
+            .filter_map(|request| {
+                let since = request.record.solo_memory_wait_since?;
+                matches!(
+                    request.state.wait(),
+                    Some(Wait { at, on: WaitsOn::Memory }) if !self.epoch.changed_since(at)
+                )
+                .then(|| Duration::from_nanos(timeout_ns.saturating_sub(self.now.saturating_sub(since))))
+            })
+            .min()
+    }
+
+    /// Bound `WaitsOn::Memory` parking when no other progressing request holds
+    /// state to free memory:
+    /// - If another request is progressing (`progressing_state_beside`), clear
+    ///   `solo_memory_wait_since` (legitimate queueing behind active work).
+    /// - Otherwise, track `solo_memory_wait_since` from the first solo wait and
+    ///   once [`SOLO_MEMORY_WAIT_TIMEOUT`] elapses while the wait still stands
+    ///   unexpired, fail the request cleanly with retryable
+    ///   [`memory_pressure_timeout_error`] so `publish_ready` delivers HTTP 503
+    ///   `insufficient_memory` instead of hanging silently forever (#698).
+    fn expire_solo_memory_waits(&mut self) {
+        let waiting_ids: Vec<RequestId> = self
+            .requests
+            .iter()
+            .filter_map(|(&id, request)| {
+                matches!(
+                    request.state.wait(),
+                    Some(Wait { at, on: WaitsOn::Memory }) if !self.epoch.changed_since(at)
+                )
+                .then_some(id)
+            })
+            .collect();
+        let now = self.now;
+        let timeout_ns = u64::try_from(SOLO_MEMORY_WAIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+        for id in waiting_ids {
+            let has_peer = self.progressing_state_beside(&BTreeSet::from([id]));
+            let (since, expired) = {
+                let Some(request) = self.requests.get_mut(&id) else {
+                    continue;
+                };
+                if has_peer {
+                    request.record.solo_memory_wait_since = None;
+                    continue;
+                }
+                let since = *request.record.solo_memory_wait_since.get_or_insert(now);
+                (since, now.saturating_sub(since) >= timeout_ns)
+            };
+            if !expired {
+                continue;
+            }
+            let Request { mut record, state } = self.requests.remove(&id).expect("waiting request");
+            record.solo_memory_wait_since = None;
+            let mut generation = match state {
+                State::Between(generation, _) => generation,
+                State::Parked(round, ..) => round.fail(),
+            };
+            tracing::warn!(
+                request = ?id,
+                waited_ms = now.saturating_sub(since) / 1_000_000,
+                admission_waits = self.memory.admission_waits,
+                "solo memory wait timed out without progressing peers; returning retryable insufficient_memory"
+            );
+            fail_generation(&mut record, &mut generation, memory_pressure_timeout_error());
+            self.requests.insert(
+                id,
+                Request {
+                    record,
+                    state: State::Between(generation, Stage::Ready),
+                },
+            );
+        }
     }
 
     /// An idle owner never holds a request waiting on memory nothing can
@@ -9598,6 +9747,153 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         );
     }
 
+    #[inline(never)]
+    fn run_boxed_owner(
+        owner: Box<Owner<fixtures::TestFamily>>,
+        at_ns: u64,
+        context: &str,
+    ) -> (Box<Owner<fixtures::TestFamily>>, Ran) {
+        let (owner, ran) = (*owner)
+            .run(at_ns)
+            .unwrap_or_else(|e| panic!("{context} failed: {e}"));
+        (Box::new(owner), ran)
+    }
+
+    /// Regression for #698 (Bug C — transient recovery):
+    /// A solo request parked on `WaitsOn::Memory` under `admission_waits` must
+    /// wait cleanly through a transient 2 s pressure blip (with its reread timer
+    /// bounded to `<= ACTIVE_MAX_REREAD`) and launch transparently once a reread
+    /// clears `admission_waits`.
+    #[test]
+    fn issue_698_transient_admission_wait_recovers_before_solo_timeout() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let mut owner = Box::new(Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap());
+
+        owner.service.memory.admission_waits = true;
+        owner.service.memory.reading = ReadingState::Active;
+        owner.service.memory.worker_rereading = false;
+        owner.service.memory.last_read_at = Some(std::time::Instant::now());
+        owner.service.memory.last_read_holdings =
+            Some(owner.service.domain.byte_holdings_generation());
+
+        let (req, mut rx) = owner
+            .admit(
+                fresh(vocabulary),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                0,
+            )
+            .unwrap();
+        let (mut owner, ran0) = run_boxed_owner(owner, 0, "initial run");
+        assert!(!ran0.in_flight, "request waits while admission_waits stands");
+        assert_eq!(
+            owner.snapshot(req).expect("request present").status,
+            Status::MemoryBlocked
+        );
+        assert_eq!(
+            owner.service.requests[&req].record.solo_memory_wait_since,
+            Some(0)
+        );
+        assert!(
+            matches!(
+                ran0.reread,
+                Reread::Stands { ceiling: Some(ceiling), .. } if ceiling <= ACTIVE_MAX_REREAD
+            ),
+            "solo memory waiter must bound reread ceiling to <= ACTIVE_MAX_REREAD, got {:?}",
+            ran0.reread
+        );
+
+        // At +2 s (well below SOLO_MEMORY_WAIT_TIMEOUT), request remains parked.
+        owner.service.memory.last_read_at = Some(std::time::Instant::now());
+        let (mut owner, ran1) = run_boxed_owner(owner, 2_000_000_000, "run at +2s");
+        assert!(!ran1.in_flight);
+        assert_eq!(
+            owner.snapshot(req).expect("request still present at +2s").status,
+            Status::MemoryBlocked
+        );
+
+        // Transient pressure clears at +2.5 s -> request recovers and runs cleanly.
+        owner.reread();
+        let (owner, ran2) = run_boxed_owner(owner, 2_500_000_000, "run after recovery");
+        assert!(!owner.service.memory.admission_waits);
+        assert!(
+            ran2.in_flight || !owner.service.requests.contains_key(&req),
+            "request must launch or complete once admission_waits clears"
+        );
+        let pub_msg = rx.poll_next(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(
+            !matches!(pub_msg, std::task::Poll::Ready(Some(Publication::Failed(_)))),
+            "recovered request must not fail, got {pub_msg:?}"
+        );
+    }
+
+    /// Regression for #698 (Bug C — bounded timeout refusal):
+    /// A solo request parked on `WaitsOn::Memory` under persistent
+    /// `admission_waits` with no other progressing request must NOT hang
+    /// silently forever: once `SOLO_MEMORY_WAIT_TIMEOUT` elapses, it fails
+    /// cleanly with retryable `RequestError::Capacity` (HTTP 503
+    /// `insufficient_memory`) while leaving the model loaded.
+    #[test]
+    fn issue_698_persistent_solo_admission_wait_times_out_with_retryable_capacity_error() {
+        let (domain, bindings) = fixtures::fixture(None);
+        let vocabulary = fixtures::tiny_definition().decoder.vocabulary as usize;
+        let mut owner = Box::new(Owner::new(domain, bindings, limits(), Arc::new(NoWakes)).unwrap());
+
+        owner.service.memory.admission_waits = true;
+        owner.service.memory.reading = ReadingState::Active;
+        owner.service.memory.worker_rereading = false;
+        owner.service.memory.last_read_at = Some(std::time::Instant::now());
+        owner.service.memory.last_read_holdings =
+            Some(owner.service.domain.byte_holdings_generation());
+
+        let (req, mut rx) = owner
+            .admit(
+                fresh(vocabulary),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                0,
+            )
+            .unwrap();
+        let (mut owner, _) = run_boxed_owner(owner, 0, "initial run");
+        assert_eq!(
+            owner.snapshot(req).expect("request waiting at t=0").status,
+            Status::MemoryBlocked
+        );
+
+        // Just before the 10 s deadline (+9 s): still waiting.
+        owner.service.memory.last_read_at = Some(std::time::Instant::now());
+        let (mut owner, _) = run_boxed_owner(owner, 9_000_000_000, "run at +9s");
+        assert_eq!(
+            owner.snapshot(req).expect("request still waiting at +9s").status,
+            Status::MemoryBlocked
+        );
+
+        // At the 10 s deadline with persistent `admission_waits`: fails cleanly
+        // with retryable `RequestError::Capacity` and retires without unloading.
+        let timeout_ns = u64::try_from(SOLO_MEMORY_WAIT_TIMEOUT.as_nanos()).unwrap();
+        owner.service.memory.last_read_at = Some(std::time::Instant::now());
+        let (owner, ran_timeout) = run_boxed_owner(owner, timeout_ns, "timeout run");
+        assert!(!ran_timeout.unload && !owner.service.unloaded, "timeout must not unload the model");
+        assert!(owner.snapshot(req).is_none(), "timed-out request must be retired cleanly");
+        let pub_msg = rx.poll_next(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        assert!(
+            matches!(
+                pub_msg,
+                std::task::Poll::Ready(Some(Publication::Failed(RequestError::Capacity(
+                    ServiceCapacityError {
+                        resource: CapacityResource::Execution(ResourceKind::RequestState),
+                        required: 0,
+                        available: 0,
+                    }
+                ))))
+            ),
+            "persistent solo memory wait timeout must fail with retryable RequestState capacity error, got {pub_msg:?}"
+        );
+    }
+
     /// Sibling deadlock #2 for #660: even when `domain.memory_standing()` reads
     /// `Settled`, `standing_reread` / `ran(false, false)` MUST NOT return
     /// `Reread::Settled` while `admission_waits == true` (only a subsequent
@@ -10740,7 +11036,7 @@ mod front_rows_tests {
     /// A request's record, its prefix uncached and no stream attached.
     pub(super) fn record() -> Record {
         Record {
-            waiting_since: 0, service_ns: 0, clock: RequestClock::Waiting, error: None, preemption_debt: 0,
+            waiting_since: 0, solo_memory_wait_since: None, service_ns: 0, clock: RequestClock::Waiting, error: None, preemption_debt: 0,
             prefix: None,
             retirement: PublicationQueue::bounded(1, |_| {}).unwrap().1.retirement(),
             publication: None,

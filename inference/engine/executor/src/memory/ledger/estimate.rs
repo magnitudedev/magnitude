@@ -983,9 +983,12 @@ impl Estimate {
         self.budget().saturating_sub(self.committed.saturating_add(self.guarantee()))
     }
 
-    /// The boundary B: the most the process may hold, where it stands.
+    /// The boundary B: the most the process may hold, where it stands. Never
+    /// falls below `self.committed` (matching `Boundary::cap`), so mandatory
+    /// committed admissions between readings stay above floor while optional
+    /// elastic caches remain strictly capped.
     pub fn cap(&self) -> Option<u64> {
-        self.read.cap
+        self.read.cap.map(|cap| cap.max(self.committed))
     }
 
     /// OS memory pressure level at the latest reading, if reported.
@@ -1051,7 +1054,7 @@ impl Estimate {
             grant: self.read.grant,
             unit: self.read.unit,
             guarantee: self.guarantee(),
-            cap: self.read.cap,
+            cap: self.cap(),
             user_cap: self.read.user_cap,
             pressure: self.read.pressure,
             allow_critical_veto,
@@ -1104,7 +1107,7 @@ impl Estimate {
     /// equals compaction / wired / reclaim-band excess.
     pub fn bank_reserve_excess(&self) -> u64 {
         let ceiling = self.bank_hold_ceiling();
-        let limit = self.read.cap.map_or(ceiling, |cap| ceiling.min(cap));
+        let limit = self.cap().map_or(ceiling, |cap| ceiling.min(cap));
         self.physical_resident().saturating_sub(limit)
     }
 
@@ -1309,7 +1312,7 @@ impl Estimate {
                 newly_evicted: 0,
                 wired_room: None,
                 grant: None,
-                cap: self.read.cap,
+                cap: self.cap(),
                 user_cap: self.read.user_cap.or(sample.user_cap),
                 discrete_live: None,
                 total: sample.total,
@@ -1370,7 +1373,7 @@ impl Estimate {
             newly_evicted: 0,
             wired_room: None,
             grant: None,
-            cap: self.read.cap,
+            cap: self.cap(),
             user_cap: self.read.user_cap,
             discrete_live: Some((live_budget, live_left)),
             total: self.read.total,
@@ -1471,7 +1474,7 @@ impl Estimate {
             newly_evicted,
             wired_room: None,
             grant,
-            cap: self.read.cap,
+            cap: self.cap(),
             user_cap: self.read.user_cap,
             discrete_live: None,
             total: self.read.total,
@@ -1707,7 +1710,7 @@ impl Estimate {
             newly_evicted: newly_swapped,
             wired_room,
             grant: self.read.grant,
-            cap: self.read.cap,
+            cap: self.cap(),
             user_cap: self.read.user_cap.or(sample.user_cap),
             discrete_live: None,
             total: sample.total,
@@ -1835,7 +1838,7 @@ impl Estimate {
             + reclaimed_cache;
         let beside = self.committed.saturating_add(self.cache.saturating_sub(bank)).saturating_add(self.shed);
         let room = budget.saturating_sub(beside.saturating_add(reserve));
-        self.read.cap.map_or(room, |cap| room.min(cap.saturating_sub(beside)))
+        self.cap().map_or(room, |cap| room.min(cap.saturating_sub(beside)))
     }
 
     /// Additional admissible bytes available to elastic bank growth above

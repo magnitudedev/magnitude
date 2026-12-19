@@ -1128,12 +1128,15 @@ impl Ledger {
                 None
             } else {
                 // Mandatory request state may draw through transient `others`
-                // jitter (`allow_guarantee: true`, matching `claim_at`,
-                // `backing`, and `reserve_pool_alloc`), while continuing to
-                // respect an active OS pressure/thrash `Boundary::cap`
-                // (`within_boundary: true`) so an idle load under real OS
-                // pressure never grows past `B` into swap thrash; refusals
-                // caused by `B` or live supply are classified as `RefusalScope::Live`
+                // jitter (`allow_guarantee: true`) and is decoupled from the
+                // elastic-cache `Boundary::cap` (`within_boundary: false`,
+                // matching `claim_at`, `HistoryState`/`RecurrentState` `backing`,
+                // and `reserve_pool_alloc`) so a stale elastic cap pinned under
+                // standing OS pressure cannot refuse mandatory request KV state
+                // while live `estimate.budget()` still has headroom (#698).
+                // Optional elastic caches (`Bank`, `Table`, `Prefix`, `Grant`)
+                // remain strictly bounded by `Boundary::cap` (>= `committed`).
+                // Refusals caused by live supply remain `RefusalScope::Live`
                 // (retryable 503) rather than permanent 400 (#620).
                 let policy = AdmitPolicy {
                     at: None,
@@ -1143,7 +1146,7 @@ impl Ledger {
                     exact_alloc: None,
                     of: |ck: CacheKind| !ck.valued(),
                     budget: AdmitBudget::Store,
-                    within_boundary: true,
+                    within_boundary: false,
                     allow_guarantee: true,
                 };
                 match state.try_admit(&self.store.identity, self.rank, &policy, exhausted, reclaimed, boundary) {
@@ -1156,16 +1159,13 @@ impl Ledger {
                             .expect("invariant violated: try_admit refused without a reading");
                         let structural_budget = estimate.structural_budget();
                         let live_budget = estimate.budget();
-                        let effective_live = estimate
-                            .cap()
-                            .map_or(live_budget, |cap| live_budget.min(cap));
                         let scope = if state.committed.saturating_add(rem) > structural_budget {
                             let avail = drawn
                                 .saturating_add(structural_budget.saturating_sub(state.committed));
                             RefusalScope::Structural { available: avail }
-                        } else if state.committed.saturating_add(rem) > effective_live {
+                        } else if state.committed.saturating_add(rem) > live_budget {
                             let avail = drawn
-                                .saturating_add(effective_live.saturating_sub(state.committed));
+                                .saturating_add(live_budget.saturating_sub(state.committed));
                             RefusalScope::Live { available: avail }
                         } else {
                             RefusalScope::Live {
