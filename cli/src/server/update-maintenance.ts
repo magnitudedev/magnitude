@@ -12,7 +12,7 @@ import { ApplicationUpdateSource, makeInstalledUpdatePreparation, readPreparedUp
 import { runWindowsInstalledUpdate } from "./windows-startup-update"
 import { isContainer } from "./container"
 import { CLI_VERSION } from "../version"
-import { isDevelopmentBuild } from "../runtime/environment"
+import { isDevelopmentBuild, managedUpdatesMessage, updatesManagedBy } from "../runtime/environment"
 
 /** Called only after passive owner observation reports absence; mutation replies are never replayed here. */
 export const runLocalUpdateMaintenance = (options: {
@@ -22,6 +22,8 @@ export const runLocalUpdateMaintenance = (options: {
   readonly stateDirectory: string
   readonly isolated: boolean
 }) => Effect.scoped(Effect.gen(function* () {
+  const manager = updatesManagedBy()
+  if (Option.isSome(manager)) return yield* new ApplicationUpdateControlFailed({ message: managedUpdatesMessage(manager.value) })
   if (isDevelopmentBuild()) return yield* new ApplicationUpdateControlFailed({ message: "Application updates require an installed Magnitude application." })
   const platform = yield* Schema.decodeUnknown(Schema.Literal("darwin", "linux", "win32"))(process.platform)
   const architecture = yield* Schema.decodeUnknown(Schema.Literal("arm64", "x64"))(process.arch)

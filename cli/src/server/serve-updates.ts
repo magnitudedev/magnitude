@@ -13,6 +13,7 @@ import { ApplicationUpdateSource, makeInstalledUpdatePreparation, makeApplicatio
   type ApplicationUpdate } from "@magnitudedev/daemon-management/application-update"
 import { bundledWindowsNative } from "@magnitudedev/daemon-management/bun"
 import { CLI_VERSION } from "../version"
+import { managedUpdatesMessage, updatesManagedBy } from "../runtime/environment"
 
 /** The Windows command launcher starts the command again after this exit status (`MAGNITUDE_CLI_CONTINUE`). */
 const WINDOWS_LAUNCHER_CONTINUE = 75
@@ -43,6 +44,8 @@ const preparation = (runtime: Extract<ApplicationRuntime, { _tag: "Installed" }>
 /** Acquired by the headless owner after native admission, before it starts service work. */
 export const initializeServeUpdates = (runtime: ApplicationRuntime, profile: ApplicationProfile, addon: string, owner: UpdateOwner) => Effect.gen(function* () {
   if (runtime._tag === "Development") return unavailableApplicationUpdate("NotInThisBuild", "Application updates require an installed Magnitude application.")
+  const manager = updatesManagedBy()
+  if (Option.isSome(manager)) return unavailableApplicationUpdate("NotInThisBuild", managedUpdatesMessage(manager.value))
   const privateFiles = (process.platform === "win32" ? windowsPrivateFilePermissions(addon) : unixPrivateFilePermissions).pipe(Layer.provideMerge(BunContext.layer))
   return yield* Effect.gen(function* () {
     if (process.platform === "win32") yield* recoverWindowsUpdateDirectory(addon, profile.dataDirectory)
