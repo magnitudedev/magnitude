@@ -821,7 +821,8 @@ projection routed for vulkan:
         arithmetic LANES in [8, 16, 32] default least where LANES == 32 or most(W, WIDTH) / (32 * LANES) <= 4 reference 32 for summed,
         TILE_M in [32, 64, 128] default 32 for grouped, TILE_N in [128, 64] default 128 for grouped,
         SUB_N in [32, 64] default 32 for grouped,
-        SUB_M in [16, 32, 64] default least where SUB_M >= 32 or (device.matrix == 1 and TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= min(512, device.max_group_threads) and TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION) for grouped)
+        SUB_M in [16, 32, 64] default least where SUB_M >= 32 or (device.matrix == 1 and TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= min(512, device.max_group_threads) and TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION) for grouped,
+        arithmetic form DP4A in [0, 1] default 0 reference 0 for grouped)
     where SIMDGROUPS * 32 <= device.max_group_threads for choice | summed
     where SUB_M <= TILE_M and SUB_N <= TILE_N for grouped
     where SUB_M >= 32 or device.matrix == 1 for grouped
@@ -831,6 +832,7 @@ projection routed for vulkan:
     where TILE_M * TILE_N * 32 / (SUB_M * SUB_N) <= device.max_group_threads for grouped
     where TILE_M * TILE_N * 1024 / (SUB_M * SUB_N) <= GEMM_REGION for grouped
     where GEMM_REGION <= device.shared_bytes_per_group for grouped
+    where (DP4A == 0 or (device.matrix == 0 and device.signed_dot == 1)) for grouped
     where each(W, form(W, DECODED) == 1)
     scratch worklist bytes (16 + M * K * (16 + 2 * VERIFY_ROWS * 4)) when GATHERED == 1 and M >= 2 and M <= VERIFY_ROWS and PER_ROW == 0 for choice
     scratch gather_grid bytes (12) when PER_ROW == 0 for choice

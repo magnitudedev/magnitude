@@ -1148,6 +1148,7 @@ fn device_certified_layout_covers_above_floor_shared_memory_scratch() {
         fn cooperative_matrix(&self) -> Option<bool> { Some(true) }
         fn cooperative_matrix_f16_16x16x16(&self) -> Option<bool> { Some(true) }
         fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> { Some(true) }
+        fn integer_dot_product_4x8_signed_accelerated(&self) -> Option<bool> { Some(true) }
         fn shader_buffer_float32_atomic_add(&self) -> Option<bool> { Some(true) }
         fn shader_shared_int64_atomics(&self) -> Option<bool> { Some(true) }
         fn shader_denorm_preserve_float32(&self) -> Option<bool> { Some(true) }
@@ -1317,6 +1318,7 @@ fn vulkan_and_metal_repeat_prefill_parity_between_sizing_outline_and_native_grap
         fn cooperative_matrix(&self) -> Option<bool> { Some(true) }
         fn cooperative_matrix_f16_16x16x16(&self) -> Option<bool> { Some(true) }
         fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> { Some(true) }
+        fn integer_dot_product_4x8_signed_accelerated(&self) -> Option<bool> { Some(true) }
         fn shader_buffer_float32_atomic_add(&self) -> Option<bool> { Some(true) }
         fn shader_shared_int64_atomics(&self) -> Option<bool> { Some(true) }
         fn shader_denorm_preserve_float32(&self) -> Option<bool> { Some(true) }
@@ -1537,6 +1539,7 @@ fn vulkan_w7800_radv_deepseek41_and_glm5_next_prefill_arena_fits_allocation_limi
         fn cooperative_matrix(&self) -> Option<bool> { Some(true) }
         fn cooperative_matrix_f16_16x16x16(&self) -> Option<bool> { Some(true) }
         fn integer_dot_product_4x8_mixed_signedness_accelerated(&self) -> Option<bool> { Some(true) }
+        fn integer_dot_product_4x8_signed_accelerated(&self) -> Option<bool> { Some(true) }
         fn shader_buffer_float32_atomic_add(&self) -> Option<bool> { Some(true) }
         fn shader_shared_int64_atomics(&self) -> Option<bool> { Some(true) }
         fn shader_denorm_preserve_float32(&self) -> Option<bool> { Some(true) }

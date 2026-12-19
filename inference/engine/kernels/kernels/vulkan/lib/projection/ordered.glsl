@@ -3,6 +3,9 @@
 // declare (`SEISMIC_TUNE_SIMDGROUPS`, with `rows` and `lanes` passed by mixed
 // segmented entries).
 
+#if defined(SEISMIC_TUNE_DP4A) && SEISMIC_TUNE_DP4A != 0
+#error "ordered projection does not support DP4A"
+#endif
 #ifndef PROJECTION_G
 #define PROJECTION_G 1
 #endif

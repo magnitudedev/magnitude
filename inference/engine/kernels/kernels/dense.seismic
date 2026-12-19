@@ -831,8 +831,10 @@ projection dense for vulkan:
         SUB_M in [32, 16, 64] default greatest where SUB_M == 32 or (device.matrix == 1 and SUB_M == 64 and ORDERED_ANY == 0 and (128 + 128) * 144 <= device.shared_bytes_per_group),
         SUB_N in [32, 64] default 32,
         form STAGE in [0, 1] default 0, form DECODE in [0, 1] default 0,
+        arithmetic form DP4A in [0, 1] default 0 reference 0,
         arithmetic SPLIT in [1, 2, 4] default 1 for single)
     where dense_bytes(A) == 2
+    where (DP4A == 0 or (ORDERED_ANY == 0 and device.matrix == 0 and device.signed_dot == 1))
     where (STAGE == 0 or LANES < 32)
     where (ORDERED_ANY == 0 or SIMDGROUPS <= 16)
     where (ORDERED_ANY == 0 or (TILE_M == 64 and TILE_N == 128 and SUB_M == 32 and SUB_N == 32))
