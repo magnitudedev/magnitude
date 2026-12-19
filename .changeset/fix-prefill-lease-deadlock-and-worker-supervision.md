@@ -1,8 +1,0 @@
----
-"@magnitudedev/cli": patch
----
-
-Fix streamed MoE `Placer::Tier` prefill lease write-back deadlock and zombie `"loaded"` worker state after abrupt worker death (Issue #696):
-- Propagate `Scratch::lease()` state transitions (queued write-backs, vacated slots, cancelled promotions, reclaimed staging) through `Scratch::convey`, `Scratch::serve_async_dma`, and `Scratch::claim_scratch`, and have `Requests::pass` invoke `LinkMover::settle`, `LinkMover::cancel_unbegun_lent`, and `LinkMover::post_backs` both while `directory.moving()` and whenever `awaiting_lease && !backs_queued().is_empty()`, eliminating lost write-back wakeups at `layer=0, win=0`.
-- Include `!self.draining_demand.is_empty()` in `BankRecords::moving()`, classify deferred demand landings via `drain_demand_landings_with_status` so quarantined slots cannot wedge `moving()`, post queued write-backs in `LinkMover::advance` even when `line(core, shared)` is `None`, and arm a race-free one-shot unpin wakeup on `HitRecordLease` / `ConsumerLease` / DMA completion release.
-- Emit `ResidencyNotification::WorkerFailed` immediately from `MemorySupervisor::ended` via non-blocking `ResidencyWorker::loss_now` instead of blocking up to 1 s on `EXIT_OBSERVATION`, close `EngineClient` `ConnectionState` immediately on write-pipe `BrokenPipe` send failures, evict dead `Ready` workers via `EngineClient::check()` at entry to `acquire`, `lease_exact`, `reconcile_waiters`, `release_packages`, `snapshot`, and `active_model`, self-heal `RetirementFailed` once `verify_worker_retirement` succeeds, and skip the `Shutdown` + 500 ms `INTERRUPTED_ANSWER` wait in `release_worker_process` when a worker has already exited or closed its IPC connection.
