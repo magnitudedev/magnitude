@@ -696,7 +696,6 @@
 .panel-tree-head .panel-icon-button { width: 26px; height: 26px; }
 [data-theme=dark] .panel-tree-head { color: var(--magnitude-slate-200); }
 .panel-tree-search { display: flex; height: 28px; flex-shrink: 0; align-items: center; gap: 6px; margin: 0 8px 6px; padding: 0 8px; border: 1px solid var(--magnitude-slate-200); border-radius: 6px; background: white; color: var(--magnitude-slate-400); }
-.panel-tree-search:focus-within { border-color: var(--magnitude-slate-400); }
 .panel-tree-search svg { width: 13px; height: 13px; flex-shrink: 0; }
 .panel-tree-search input { min-width: 0; flex: 1; background: transparent; font-size: 12.5px; color: var(--magnitude-slate-800); outline: none; }
 .panel-tree-search input::-webkit-search-cancel-button { display: none; }
@@ -836,7 +835,10 @@
   }
   body {font-feature-settings:"cv05";-webkit-font-smoothing:antialiased}
   .text-slate-500:not(:disabled),input::placeholder {color:var(--quiet)}
-  :is(input,textarea,button,[role=tab],a):focus-visible {outline:2px solid var(--signal);outline-offset:2px}
+  :is(button,[role=tab],a):focus-visible {outline:2px solid var(--signal);outline-offset:2px}
+  :where(input,textarea):focus-visible {outline:1px solid var(--quiet);outline-offset:2px}
+  :is(.chat-skill-search,.skills-search,.workspace-search,.panel-tree-search):focus-within {border-color:var(--quiet)}
+  :is(.chat-skill-search,.skills-search,.workspace-search,.panel-tree-search) input[type=search] {border:0;background:none;outline:none}
   button,a,[role=tab] {transition:background-color var(--speed),border-color var(--speed),color var(--speed),box-shadow var(--speed);cursor:pointer}
   button:disabled {cursor:default}
   [data-slot=button] {border-radius:8px;letter-spacing:-.012em;font-weight:530}
@@ -850,9 +852,9 @@
   [data-page-content]:has([aria-label=Chat]) {--gutter:clamp(16px,2.6vw,38px);padding-inline:var(--gutter)}
   [data-page-content] > div[aria-label^="Your machine"] {font-size:13px;line-height:19px;margin:0 0 22px;gap:14px}
   [data-page-content] > div[aria-label^="Your machine"] svg {color:var(--quiet)}
-  [data-page-content] :is(input[data-slot=input],input[type=search]) {background:var(--paper);border:1px solid var(--line);border-radius:10px}
+  [data-page-content] input[data-slot=input] {background:var(--paper);border:1px solid var(--line);border-radius:10px}
   [data-page-content] input[placeholder*="Hugging Face"] {height:44px;font-size:14px;text-overflow:ellipsis}
-  [data-page-content] input[data-slot=input]:focus {box-shadow:0 0 0 3px color-mix(in srgb,var(--signal) 13%,transparent);outline:none;border-color:var(--signal)}
+  input[data-slot=input]:focus:not([aria-invalid=true]) {box-shadow:0 0 0 2px var(--line);outline:none;border-color:var(--quiet)}
   :is([aria-label="Models view"],[aria-label="Recommended picks"]) {background:var(--ground);padding:3px;border:1px solid var(--line);gap:2px;border-radius:10px}
   :is([aria-label="Models view"],[aria-label="Recommended picks"]) button {border:0;background:transparent;color:var(--quiet);padding:0 14px;min-height:30px;border-radius:7px;font-size:13px;letter-spacing:-.015em}
   :is([aria-label="Models view"],[aria-label="Recommended picks"]) button:is(:hover,[aria-selected=true]) {color:var(--ink);background:var(--wash)}
@@ -979,7 +981,7 @@
     [aria-label=Chat] h1 {font-size:16px}
   }
   @media(max-width:767px) {
-    [data-page-content] {padding:20px 16px}
+    [data-page-content] {padding:0 16px 20px}
     [aria-label="Magnitude Picks"]>.grid {grid-template-columns:1fr}
     [aria-label="Magnitude Picks"]>.grid>button {border-right:0;border-bottom:1px solid var(--line);padding:14px}
     [aria-label="Magnitude Picks"]>.grid>button>span:first-child>span:first-child {display:inline-flex}
@@ -1146,7 +1148,6 @@
  @media (max-width:1000px) {
   --gutter:20px;--sidebar:196px;
   [aria-label="Settings sections"] {width:160px}
-  [data-page-content] {padding-top:24px}
  }
  @container(max-width:480px) {
   [aria-label=Chat]>div:first-child button[data-slot=button] {font-size:0;gap:0;width:32px}
@@ -1180,9 +1181,7 @@
 .workspace-busy {width:7px;height:7px;flex:none;border-radius:50%;background:var(--signal);margin-inline:3px}
 @keyframes workspace-detail {from{opacity:.15}to{opacity:1}}
 .workspace-search {display:flex;align-items:center;gap:8px;color:var(--quiet);background:var(--paper);border:1px solid var(--line);border-radius:8px;padding-inline:10px;font-size:13px}
-.workspace-search:focus-within {border-color:var(--quiet)}
 .workspace-search input {height:34px;flex:1;min-width:0;width:100%;color:var(--ink)}
-:root .workspace-search input[type=search] {height:34px;border:0;background:none;outline:none}
 /* Keep the switches' generous pointer targets within the row. */
 :root {
  [aria-label="Settings sections"]+div section>.divide-y>div {padding-inline:12px}
@@ -1223,20 +1222,16 @@
 }
 :root {
  .workspace-strip,.workspace-panelhead,[aria-label=Chat]>div:first-child {user-select:none}
- .workspace-panelhead,[aria-label=Chat]>div:first-child,[data-page-content]>h1,[data-page-content]>div:has(>[aria-label="Models view"]) { -webkit-app-region:drag }
+ .workspace-panelhead,[aria-label=Chat]>div:first-child,.workspace-page-head { -webkit-app-region:drag }
  :is(button,a,input,textarea,summary) { -webkit-app-region:no-drag }
  .workspace-strip {gap:4px}
- & [data-page-content]:not(:has([aria-label=Chat])) {padding-top:10px}
-}
-:root[data-desktop-platform=win32] {
- --caption:144px;
-
- & {
-  [data-page-content]>div:has(>[aria-label="Models view"]) {padding-right:max(0px,calc(var(--caption) - var(--gutter)))}
-  [data-page-content]>h1 {margin-right:var(--caption)}
-
+ /* Align page titles with New Chat below the window controls, even while scrolling. */
+ .workspace-page-head {
+   position:sticky;top:0;z-index:3;background:var(--paper);padding-block:var(--bar) 10px
  }
+ main:has(.workspace-page-head) {scroll-padding-top:calc(var(--bar) + 48px)}
 }
+:root[data-desktop-platform=win32] {--caption:144px}
 /* In the collapsed state, leave the native macOS controls clear. */
 :root {
  --toggle-x:12px;
@@ -1251,18 +1246,23 @@
  .workspace-nav[inert] {width:0}
  .workspace-nav-head {height:var(--bar);flex:none;margin-right:36px;-webkit-app-region:drag}
  .workspace-nav .workspace-compose {
-   flex:none;height:40px;margin:2px 0 9px;border-radius:9px;background:var(--ink);color:var(--inverse);
-   font-size:14px;font-weight:590;text-align:center;transition:background-color var(--speed)
+   display:flex;flex:none;align-items:center;justify-content:center;gap:7px;
+   height:32px;margin:2px 0 7px;padding:0 12px;border-radius:8px;
+   border:1px solid color-mix(in srgb,var(--edge) 90%,var(--ink));
+   background:color-mix(in srgb,var(--ink) 7%,var(--ground));color:var(--ink);
+   font-size:13px;line-height:1;font-weight:590;transition:background-color var(--speed),border-color var(--speed)
  }
- .workspace-nav .workspace-compose:enabled:hover {background:color-mix(in srgb,var(--ink) 86%,var(--quiet));color:var(--inverse)}
- .workspace-nav .workspace-compose:enabled:active {background:color-mix(in srgb,var(--ink) 72%,var(--quiet))}
+ .workspace-nav .workspace-compose:enabled:hover {
+   background:color-mix(in srgb,var(--ink) 12%,var(--ground));color:var(--ink);
+   border-color:color-mix(in srgb,var(--edge) 75%,var(--ink))
+ }
+ .workspace-nav .workspace-compose:enabled:active {background:color-mix(in srgb,var(--ink) 16%,var(--ground))}
  .workspace-compose:disabled {opacity:.5}
- :is([data-page-content]>h1,[data-page-content]>div:has(>[aria-label="Models view"]),[aria-label=Chat]>div:first-child) {
+ [aria-label=Chat]>div:first-child {
    padding-left:0;transition:padding-left var(--slide);background:var(--paper);position:sticky;z-index:3;
  }
- [data-page-content]>:is(h1,div:has(>[aria-label="Models view"])) {top:0;box-shadow:0 -12px 0 var(--paper),0 6px 0 var(--paper)}
  .workspace-nav[inert]+div .workspace-inspector[data-expanded=true] .workspace-panelhead {--left-inset:calc(var(--toggle-x) + 44px);padding-left:var(--left-inset)}
- .workspace-nav:is([inert],[data-drawer=true])+div :is([data-page-content]>h1,[data-page-content]>div:has(>[aria-label="Models view"]),[aria-label=Chat]>div:first-child) {
+ .workspace-nav:is([inert],[data-drawer=true])+div [aria-label=Chat]>div:first-child {
    padding-left:max(0px,calc(var(--toggle-x) + 44px - var(--gutter)))
  }
  @media(prefers-reduced-motion:reduce){--slide:0s}
@@ -1497,4 +1497,3 @@ div:has(>.workspace-dock)::after {
 .workspace-inspector :is(.panel-tree-list,.panel-tree-results) {order:2}
 .workspace-inspector .panel-tree-list {--trees-bg-override:var(--paper);--trees-font-size-override:13px}
 .workspace-inspector .panel-tree-search {height:36px; border-radius:8px; margin-block:6px; background:var(--paper)}
-.workspace-inspector .panel-tree-search input:focus-visible {outline:0}

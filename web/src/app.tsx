@@ -17,6 +17,7 @@ import { usePanel } from "./components/panel/state"
 import {
   ArrowLeftIcon,
   ChatCircleIcon,
+  PlusIcon,
   ArrowUpRightIcon,
   CubeIcon,
   PlugsIcon,
@@ -165,7 +166,7 @@ function ModelsPage({ observation, occluded = false }: { observation: ServiceObs
   }
 
   return <>
-    <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
+    <div className="workspace-page-head flex flex-wrap items-center justify-between gap-3">
       <h1 className={pageLayout.pageTitle}>Models</h1>
       {ready ? (
         <div role="tablist" aria-label="Models view" className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 dark:border-slate-750 dark:bg-slate-850">
@@ -742,7 +743,7 @@ export function App() {
       : service?._tag === "Failed" || service?._tag === "CleanupFailed" ? <MagnitudeCouldNotStart service={service} canRetry={observation.canRetry} onOpenStatus={() => navigate("settings")} />
       : service?._tag === "Starting" && service.retry ? <MagnitudeStartupRetrying retry={service.retry} onOpenStatus={() => navigate("settings")} />
       : main === "chat" ? <ChatPage observation={observation} />
-      : main === "connections" ? <><h1 className={`${pageLayout.pageTitle} mb-6`}>Connections</h1><Connections serviceReady={service?._tag === "Ready"} selectedModel={Option.none()} /></>
+      : main === "connections" ? <><h1 className={`${pageLayout.pageTitle} workspace-page-head mb-4`}>Connections</h1><Connections serviceReady={service?._tag === "Ready"} selectedModel={Option.none()} /></>
       : <ModelsPage key={visit} observation={observation} occluded={onboarding} />}
     </AppShell>
     {page !== main && <SettingsModal key={page} observation={observation} initial={settingsTabFor(page)} onClose={() => navigate(main)} />}
@@ -850,7 +851,9 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
       <div className="workspace-strip">
         <div className="workspace-nav-head" data-window-drag-region />
         <button className="workspace-compose" disabled={!navigate || serviceState !== "ready"}
-          onClick={() => { select(null); open("chat") }}>New Chat</button>
+          onClick={() => { select(null); open("chat") }}>
+          <PlusIcon aria-hidden="true" size={16} weight="bold" />New Chat
+        </button>
         {link("chat", "Chat", ChatCircleIcon)}
         {link("models", "Models", CubeIcon)}
         {link("connections", "Connections", PlugsIcon)}

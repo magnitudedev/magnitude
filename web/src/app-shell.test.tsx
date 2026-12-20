@@ -16,7 +16,7 @@ describe("AppShell", () => {
     for (const page of ["models", "chat", "connections"] as const) {
       const html = renderToStaticMarkup(<AppShell page={page} platform="darwin"><div /></AppShell>)
       expect(html.indexOf('aria-label="Collapse sidebar"')).toBeGreaterThan(html.indexOf("</main>"))
-      expect(html).toMatch(/<nav [^>]+>.*>New Chat<\/button>.*aria-label="Chat".*<\/nav>/)
+      expect(html).toMatch(/<nav [^>]+>.*<svg.*<\/svg>New Chat<\/button>.*aria-label="Chat".*<\/nav>/)
       expect(html).toContain('aria-controls="workspace-sidebar"')
       expect(html).toContain('id="workspace-sidebar"')
       for (const label of ["Chat", "Models", "Connections", "Settings"]) expect(html).toContain('aria-label="' + label + '"')
