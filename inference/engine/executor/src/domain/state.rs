@@ -1678,10 +1678,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// Physically reclaimable device room available to an optional multi-place
-    /// `GroupClass` (`places > 1`) via `Ledger::claim_units` (`admit_units`):
-    /// excludes `guarantee`, un-reclaimable `bank_spare` / pinned state-pool
-    /// tails, non-yielding hot `Prefix` (bank-gated in `admit_units`), and
-    /// `CacheKind::Drafter` (except when `allow_park_drafter` can park it).
+    /// `GroupClass` (`places > 1`) via `Ledger::claim_units` /
+    /// `Ledger::claim_units_excluding_bank`: excludes `guarantee`,
+    /// un-reclaimable `bank_spare` / pinned state-pool tails, non-yielding hot
+    /// `Prefix` (bank-gated in `admit_units`), and `CacheKind::Drafter` (except
+    /// when `allow_park_drafter` can park it). When an elastic expert bank is
+    /// 100% resident (`whole_bank_resident()`), excludes `CacheKind::Bank` and
+    /// bounds room by `admission_reserve_ceiling()` (`bank_hold_ceiling()` on
+    /// discrete GPUs and live-budget `UnwiredUnified` Vulkan APUs) so optional
+    /// multi-place width never crosses into resident-bank eviction.
     ///
     /// Single authority shared by `open_group_capped` (to avoid detaching a
     /// warm `IdleClass` for an upgrade that cannot fit) and `claim_group_class`.
@@ -1702,11 +1707,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         } else {
             0
         };
+        let reclaimable_with_park = reclaimable.saturating_add(parkable);
         let free = est.free().saturating_sub(est.guarantee()).min(est.allocatable());
         let held_overhang = est.held_now().saturating_sub(est.budget());
-        free.saturating_add(reclaimable)
-            .saturating_add(parkable)
-            .saturating_sub(held_overhang)
+        let hard_room = free
+            .saturating_add(reclaimable_with_park)
+            .saturating_sub(held_overhang);
+        if self.whole_bank_resident() {
+            let ceiling = est.admission_reserve_ceiling().saturating_sub(est.guarantee());
+            let base = est.held_now().max(est.physical_resident());
+            let reserve_room = ceiling.saturating_sub(base.saturating_sub(reclaimable_with_park));
+            return reserve_room.min(hard_room);
+        }
+        hard_room
     }
 
     /// Physically reclaimable host-store room available to an optional
@@ -2223,7 +2236,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             }
                         }
                     } else {
-                        let (claim, units) = ledger.claim_units(claiming, crate::memory::ledger::CommittedKind::GroupClass, unit, 1);
+                        let (claim, units) = if index == 0 && self.whole_bank_resident() {
+                            ledger.claim_units_excluding_bank(
+                                claiming,
+                                crate::memory::ledger::CommittedKind::GroupClass,
+                                unit,
+                                1,
+                            )
+                        } else {
+                            ledger.claim_units(
+                                claiming,
+                                crate::memory::ledger::CommittedKind::GroupClass,
+                                unit,
+                                1,
+                            )
+                        };
                         claims.push(claim);
                         if units != 1 {
                             yielded = false;

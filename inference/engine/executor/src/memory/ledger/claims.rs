@@ -158,7 +158,23 @@ impl Ledger {
     /// For a request's state, which is reserved by its own path.
     pub fn claim_units(&self, claiming: &Claiming, kind: CommittedKind, unit: NonZeroU64, most: u64) -> (Claim, u64) {
         claiming.of_scope(&self.store.changes);
-        let (id, units) = self.admit_units(kind, unit, most);
+        let (id, units) = self.admit_units(kind, unit, most, true);
+        (Claim::held(self.clone(), id, kind), units)
+    }
+
+    /// Like [`Self::claim_units`], bounded by
+    /// [`Estimate::admission_reserve_ceiling`] and excluding
+    /// [`CacheKind::Bank`] from yielding candidates so optional multi-place
+    /// `GroupClass` never evicts a 100%-resident expert bank.
+    pub fn claim_units_excluding_bank(
+        &self,
+        claiming: &Claiming,
+        kind: CommittedKind,
+        unit: NonZeroU64,
+        most: u64,
+    ) -> (Claim, u64) {
+        claiming.of_scope(&self.store.changes);
+        let (id, units) = self.admit_units(kind, unit, most, false);
         (Claim::held(self.clone(), id, kind), units)
     }
 

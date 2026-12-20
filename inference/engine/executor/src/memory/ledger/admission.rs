@@ -1010,25 +1010,58 @@ impl Ledger {
     /// Hold up to `most` whole `unit`s of committed memory of `kind`,
     /// synchronously reclaiming eligible [`Reclaim::Backed`] cache OUTSIDE the
     /// ledger mutex via [`Self::reclaim_until`] before inserting the claim.
-    pub(super) fn admit_units(&self, kind: CommittedKind, unit: NonZeroU64, most: u64) -> (EntryId, u64) {
+    ///
+    /// When `allow_bank` is `false` (used by optional multi-place `GroupClass`
+    /// while an elastic expert bank is 100% resident), `CacheKind::Bank` is
+    /// excluded from yielding candidates and admission is bounded by
+    /// [`Estimate::admission_reserve_ceiling`] so optional multi-place width
+    /// never crosses into bank eviction.
+    pub(super) fn admit_units(
+        &self,
+        kind: CommittedKind,
+        unit: NonZeroU64,
+        most: u64,
+        allow_bank: bool,
+    ) -> (EntryId, u64) {
         assert!(!matches!(kind, CommittedKind::Request(_)), "a request's state is reserved by its own path, never in units");
         let is_group_class = kind == CommittedKind::GroupClass;
         let yielding = move |ck: CacheKind| {
-            matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table | CacheKind::Bank)
+            matches!(ck, CacheKind::Spare | CacheKind::GraphSlots | CacheKind::Table)
+                || (allow_bank && ck == CacheKind::Bank)
                 || (is_group_class && matches!(ck, CacheKind::Prefix | CacheKind::Vision))
         };
         self.reclaim_until(ReliefBoundary::Idle, |state, exhausted, reclaimed, boundary| {
             let read = state.reading(&self.store.identity, None);
             let estimate = state.estimate_at(read, self.rank);
             let holding = Holding::Committed(kind);
-            let free = state
-                .free_for(read, holding, most, self.rank)
-                .saturating_add(reclaimed)
-                .min(state.free(read, most, self.rank));
+            let hard_budget = if allow_bank {
+                estimate.budget()
+            } else {
+                estimate.admission_reserve_ceiling()
+            };
+            let held_base = if allow_bank {
+                estimate.held_now()
+            } else {
+                estimate.held_now().max(estimate.physical_resident())
+            };
+            let free = if allow_bank {
+                state
+                    .free_for(read, holding, most, self.rank)
+                    .saturating_add(reclaimed)
+                    .min(state.free(read, most, self.rank))
+            } else {
+                let raw_free = hard_budget
+                    .saturating_sub(held_base)
+                    .min(estimate.allocatable());
+                raw_free
+                    .saturating_sub(estimate.guarantee())
+                    .saturating_add(reclaimed)
+                    .min(raw_free)
+            };
             let candidates = state.reclaim_candidates(None, &yielding, false, exhausted, boundary, is_group_class);
             let reclaimable_room: u64 = candidates.iter().map(|c| c.bytes).sum();
             let reclaimable_shed: u64 = candidates.iter().map(|c| c.releasing).sum::<u64>().min(estimate.shed());
-            let held_overhang = estimate.held_now().saturating_sub(estimate.budget());
+            let held_overhang = held_base.saturating_sub(hard_budget);
             let cover = free
                 .saturating_add(reclaimable_room)
                 .saturating_add(reclaimable_shed)
@@ -1044,11 +1077,11 @@ impl Ledger {
                 return ReclaimStep::Done((state.insert_for_rank(holding, 0, self.rank), 0));
             }
             let budget = estimate.budget();
-            let need_held = estimate.held_now().saturating_add(bytes).saturating_sub(budget);
+            let need_held = held_base.saturating_add(bytes).saturating_sub(hard_budget);
             let need_alloc = estimate.allocated().saturating_add(estimate.credited()).saturating_add(bytes).saturating_sub(budget);
             let need_hard = bytes.saturating_sub(free).max(need_held).max(need_alloc);
             let reserve_ceiling = estimate.admission_reserve_ceiling();
-            let need_reserve = if reserve_ceiling < budget {
+            let need_reserve = if reserve_ceiling < hard_budget {
                 estimate
                     .held_now()
                     .saturating_add(bytes)
@@ -1087,10 +1120,19 @@ impl Ledger {
                 return ReclaimStep::Done((state.insert_for_rank(holding, bytes, self.rank), units));
             }
             // No live reclaimer remains: admit only as many units as free +
-            // unbacked room and physical `allocatable` actually cover.
-            let physical_units = most.min(free.saturating_add(unbacked_room).min(estimate.allocatable()) / unit.get());
+            // unbacked room (less any ceiling overhang) and physical `allocatable`
+            // actually cover.
+            let physical_room = free
+                .saturating_add(unbacked_room)
+                .saturating_sub(held_overhang)
+                .min(estimate.allocatable());
+            let physical_units = most.min(physical_room / unit.get());
             let physical_bytes = physical_units * unit.get();
-            let owed = state.give_unbacked(physical_bytes.saturating_sub(free), &yielding, holding, self.rank, boundary, is_group_class);
+            if physical_bytes == 0 {
+                return ReclaimStep::Done((state.insert_for_rank(holding, 0, self.rank), 0));
+            }
+            let need_unbacked = physical_bytes.saturating_add(held_overhang).saturating_sub(free);
+            let owed = state.give_unbacked(need_unbacked, &yielding, holding, self.rank, boundary, is_group_class);
             assert_eq!(owed, 0, "free and unbacked cache cover the units counted from them");
             ReclaimStep::Done((state.insert_for_rank(holding, physical_bytes, self.rank), physical_units))
         })

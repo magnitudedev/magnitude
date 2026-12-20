@@ -3488,8 +3488,8 @@ impl allocation::Clock for Elapsed {
 struct CaseUnit<'a, T: EntryTuning> {
     case: T,
     key: TuningKey,
-    /// Its implementation as the device offers it ([`offered`]).
-    implementation: seismic::OnDevice,
+    /// Its implementation as the device offers it ([`Tuner::offered_for`]).
+    implementation: Rc<seismic::OnDevice>,
     statics: NativeSpecialization,
     /// Declared canonical default and validation reference at `statics`, held
     /// so every publication enforces the same terminal-choice contract as
@@ -3645,10 +3645,9 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
             .publish(
                 &self.key,
                 true,
-                |device, choice| {
-                    validate_choice(
-                        &self.case,
-                        device,
+                |_device, choice| {
+                    validate_choice_with_offered::<T>(
+                        &self.implementation,
                         choice,
                         &self.shapes,
                         &self.defaults,
@@ -3759,10 +3758,9 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
                 .publish(
                     &self.key,
                     false,
-                    |device, choice| {
-                        validate_choice(
-                            &self.case,
-                            device,
+                    |_device, choice| {
+                        validate_choice_with_offered::<T>(
+                            &self.implementation,
                             choice,
                             &self.shapes,
                             &self.defaults,
@@ -4089,6 +4087,7 @@ trait CanonicalUnit: std::any::Any {
 
 struct PreparedUnit<T: EntryTuning> {
     case: T,
+    implementation: Rc<seismic::OnDevice>,
     logical_statics: BTreeMap<String, u64>,
     shapes: Vec<PointShape>,
     defaults: NativeSpecialization,
@@ -4121,10 +4120,9 @@ impl<T: EntryTuning> CanonicalUnit for PreparedUnit<T> {
         self.search.terminal()
     }
 
-    fn validate_choice(&self, device: &Device, choice: &StoredChoice) -> Result<(), String> {
-        validate_choice(
-            &self.case,
-            device,
+    fn validate_choice(&self, _device: &Device, choice: &StoredChoice) -> Result<(), String> {
+        validate_choice_with_offered::<T>(
+            &self.implementation,
             choice,
             &self.shapes,
             &self.defaults,
@@ -4137,10 +4135,30 @@ impl<T: EntryTuning> CanonicalUnit for PreparedUnit<T> {
     }
 }
 
+/// Validate `choice` against `implementation`'s served contract, declared
+/// canonical default and validation reference, and served shapes without
+/// re-resolving the entry's device declaration from scratch.
+fn validate_choice_with_offered<T: EntryTuning>(
+    implementation: &seismic::OnDevice,
+    choice: &StoredChoice,
+    shapes: &[PointShape],
+    defaults: &NativeSpecialization,
+    reference: &NativeSpecialization,
+) -> Result<(), String> {
+    choice.validate_terminal(
+        <T::Entry as seismic::Entry>::NAME,
+        shapes,
+        defaults,
+        reference,
+        |chosen| implementation.prepared(chosen.clone()).is_ok(),
+    )
+}
+
 /// Validate `choice` against `case`'s served contract, declared canonical
 /// default and validation reference, and served shapes — the single validation
 /// gate shared by [`Tuner::publish`] (write path) and [`Tuner::stored`] (read
 /// path).
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_choice<T: EntryTuning>(
     case: &T,
     device: &Device,
@@ -4165,6 +4183,10 @@ type ImplementationKey = (
     Vec<(&'static str, Element)>,
     NativeSpecialization,
 );
+
+/// What one device-offered native declaration is a function of on this tuner's
+/// device: its entry and element bindings.
+type OfferedKey = (&'static str, Vec<(&'static str, Element)>);
 
 /// A unit's slot in the kernel cache: the cache, the unit's key, and the
 /// valid choice stored under it with its evidence.
@@ -4238,6 +4260,11 @@ pub(crate) struct Tuner<'a> {
     /// with, by its entry, element bindings and static values
     /// ([`Self::implementation_digest`]).
     digests: std::cell::RefCell<HashMap<ImplementationKey, String>>,
+    /// Each native entry's device-offered declaration cached for this tuner's
+    /// device by `(entry, element_bindings)` so repeated `Count` / `Census` /
+    /// `Searched` walks and `publish` / `stored` validation never re-resolve
+    /// the same declaration from scratch.
+    offered_cache: std::cell::RefCell<HashMap<OfferedKey, Rc<seismic::OnDevice>>>,
     /// What publishing a unit's record (deriving it and storing it) has
     /// taken in this load: the class a promotion's publication and each
     /// publication owed when the optional work stops are priced by.
@@ -4599,6 +4626,7 @@ impl<'a> Tuner<'a> {
             chosen: HashMap::new(),
             provisional: std::collections::HashSet::new(),
             digests: std::cell::RefCell::new(HashMap::new()),
+            offered_cache: std::cell::RefCell::new(HashMap::new()),
             publishing: Rc::new(Cell::new(seismic::Observed::default())),
             longest: Duration::ZERO,
             // What a search's process holds is counted from here, where
@@ -5201,6 +5229,23 @@ impl<'a> Tuner<'a> {
         Ok(shapes)
     }
 
+    /// Resolve `case`'s device-offered declaration once per `(entry, elements)`
+    /// for this tuner's device.
+    fn offered_for<T: EntryTuning>(&self, case: &T) -> Result<Rc<seismic::OnDevice>, String> {
+        let key = (
+            <T::Entry as seismic::Entry>::NAME,
+            case.entry().elements().to_vec(),
+        );
+        if let Some(cached) = self.offered_cache.borrow().get(&key) {
+            return Ok(Rc::clone(cached));
+        }
+        let resolved = Rc::new(offered(case, &self.charges.device())?);
+        self.offered_cache
+            .borrow_mut()
+            .insert(key, Rc::clone(&resolved));
+        Ok(resolved)
+    }
+
     /// Tune `case` over its implementation's declared domain at `statics`
     /// and return the chosen configuration. An entry already tuned with the
     /// same bindings and static values reuses that result; a stored result
@@ -5222,7 +5267,7 @@ impl<'a> Tuner<'a> {
         };
         // The implementation as the device offers it, bound once for the
         // unit, and its canonical default, as a stored fallback holds it.
-        let offered = offered(case, &self.charges.device()).map_err(failure)?;
+        let offered = self.offered_for(case).map_err(failure)?;
         // The statics lie inside the declaration's domain on this device.
         offered
             .admits(statics)
@@ -5240,7 +5285,7 @@ impl<'a> Tuner<'a> {
         }
         match self.phase {
             Phase::Count { .. } => {
-                self.count_unit(case, &offered, statics, key, &shapes, &defaults, &reference)
+                self.count_unit(case, offered, statics, key, &shapes, &defaults, &reference)
             }
             Phase::Census { .. } => self.census_unit(case, offered, statics, key, shapes),
             // The search is over: the unit's published choice is read, and
@@ -5255,11 +5300,11 @@ impl<'a> Tuner<'a> {
 
     /// Count one unit: its launches per step, and whether it will search.
     /// `offered` is its implementation as the device offers it
-    /// ([`offered`]), `defaults` that implementation's default.
+    /// ([`Self::offered_for`]), `defaults` that implementation's default.
     fn count_unit<T: EntryTuning>(
         &mut self,
         case: &T,
-        offered: &seismic::OnDevice,
+        offered: Rc<seismic::OnDevice>,
         statics: &NativeSpecialization,
         key: TuningKey,
         shapes: &[PointShape],
@@ -5287,7 +5332,7 @@ impl<'a> Tuner<'a> {
         // the unit's choice from the count on, so whatever depends on the
         // unit (a composed recipe's qualification) finds it in every phase.
         if let pinned::Pinned::Chosen(chosen, choice) =
-            pinned::lookup(&key, offered).map_err(failure)?
+            pinned::lookup(&key, &offered).map_err(failure)?
         {
             self.context.observer.event(&TuningEvent::Pinned {
                 entry: key.0,
@@ -5346,6 +5391,7 @@ impl<'a> Tuner<'a> {
                     key.clone(),
                     Box::new(PreparedUnit {
                         case: case.clone(),
+                        implementation: offered,
                         logical_statics,
                         shapes: shapes.to_vec(),
                         defaults: defaults.clone(),
@@ -5381,7 +5427,7 @@ impl<'a> Tuner<'a> {
     fn census_unit<T: EntryTuning>(
         &mut self,
         case: &T,
-        offered: seismic::OnDevice,
+        offered: Rc<seismic::OnDevice>,
         statics: &NativeSpecialization,
         key: TuningKey,
         shapes: Vec<PointShape>,
@@ -5512,6 +5558,7 @@ impl<'a> Tuner<'a> {
                 bindings: bindings.clone(),
                 outcome,
             };
+            let offered = self.offered_for(case).map_err(failure)?;
             let began = Instant::now();
             self.context.observer.event(&TuningEvent::Started {
                 entry,
@@ -5528,8 +5575,8 @@ impl<'a> Tuner<'a> {
                 .publish(
                     &key,
                     true,
-                    |device, choice| {
-                        validate_choice(case, device, choice, &shapes, defaults, reference)
+                    |_device, choice| {
+                        validate_choice_with_offered::<T>(&offered, choice, &shapes, defaults, reference)
                     },
                     || Ok(result),
                 )
@@ -5715,7 +5762,8 @@ impl<'a> Tuner<'a> {
             // implementation, the device and the served shapes it was
             // formed and checked for; the walk that prepares it forms what
             // it serves, once.
-            validate_choice(case, &self.charges.device(), choice, shapes, defaults, reference)?;
+            let offered = self.offered_for(case)?;
+            validate_choice_with_offered::<T>(&offered, choice, shapes, defaults, reference)?;
         }
         Ok(Some((cache, key, hit)))
     }
