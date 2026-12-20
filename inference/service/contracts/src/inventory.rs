@@ -677,6 +677,12 @@ mod schema {
         HuggingFaceAccessRequired {
             access: HuggingFaceAccess,
         },
+        /// The model source refused access for a non-gated reason (such as a regional
+        /// restriction), carrying the source's refusal message.
+        #[serde(rename_all = "camelCase")]
+        SourceAccessRefused {
+            message: String,
+        },
         #[serde(rename_all = "camelCase")]
         Internal {
             message: String,

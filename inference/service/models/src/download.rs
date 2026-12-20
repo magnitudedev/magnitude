@@ -25,7 +25,8 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::hugging_face::{
-    HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, error_chain, is_proxy_auth_error,
+    HubAccessRefusal, HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, classify_hub_access_refusal,
+    classify_hub_response_refusal, error_chain, hub_forbidden_message, is_proxy_auth_error,
     is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
 };
 use crate::identity::{content_id, inventory_entry_id};
@@ -474,8 +475,11 @@ enum DownloadErrorKind {
     },
     SourceUnavailable,
     CredentialRejected,
-    SourceAccessDenied {
+    GatedAccessDenied {
         credentialed: bool,
+    },
+    SourceAccessRefused {
+        reason: Option<String>,
     },
     MissingSource,
     Network,
@@ -496,9 +500,10 @@ struct DownloadError {
 }
 
 impl DownloadError {
-    /// Records that the request the Hub refused with 403 presented the configured token.
+    /// Records that the request the Hub refused with `GatedRepo` 403 presented the configured
+    /// token. Non-gated 403 refusals (`SourceAccessRefused`) are unaffected.
     fn presented_credential(mut self, credentialed: bool) -> Self {
-        if let DownloadErrorKind::SourceAccessDenied { credentialed: denied } = &mut self.kind {
+        if let DownloadErrorKind::GatedAccessDenied { credentialed: denied } = &mut self.kind {
             *denied |= credentialed;
         }
         self
@@ -523,14 +528,19 @@ impl DownloadError {
                 available_bytes: *available_bytes,
             },
             DownloadErrorKind::CredentialRejected
-            | DownloadErrorKind::SourceAccessDenied {
+            | DownloadErrorKind::GatedAccessDenied {
                 credentialed: false,
             } => DownloadFailure::HuggingFaceAccessRequired {
                 access: HuggingFaceAccess::SignIn,
             },
-            DownloadErrorKind::SourceAccessDenied { credentialed: true } => {
+            DownloadErrorKind::GatedAccessDenied { credentialed: true } => {
                 DownloadFailure::HuggingFaceAccessRequired {
                     access: HuggingFaceAccess::AcceptTerms,
+                }
+            }
+            DownloadErrorKind::SourceAccessRefused { reason } => {
+                DownloadFailure::SourceAccessRefused {
+                    message: hub_forbidden_message(reason.as_deref()),
                 }
             }
             DownloadErrorKind::SourceUnavailable | DownloadErrorKind::MissingSource => {
@@ -2885,14 +2895,24 @@ async fn hub_api_metadata(
             resumable: false,
         });
     }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(DownloadError {
+            kind: DownloadErrorKind::CredentialRejected,
+            message: format!("Hugging Face repository metadata returned HTTP {status}"),
+            retryable: false,
+            resumable: false,
+        });
+    }
+    if let Some(refusal) = classify_hub_response_refusal(&response, token.is_some()) {
+        return Err(download_refusal_error(
+            refusal,
+            format!("Hugging Face repository metadata returned HTTP {status}"),
+        ));
+    }
     if !status.is_success() {
         let retryable = status.as_u16() == 429 || status.is_server_error();
         return Err(DownloadError {
             kind: match status.as_u16() {
-                401 => DownloadErrorKind::CredentialRejected,
-                403 => DownloadErrorKind::SourceAccessDenied {
-                    credentialed: token.is_some(),
-                },
                 404 => DownloadErrorKind::MissingSource,
                 _ if retryable => DownloadErrorKind::Network,
                 _ => DownloadErrorKind::InvalidRequest,
@@ -2903,6 +2923,31 @@ async fn hub_api_metadata(
         });
     }
     response.json().await.map_err(reqwest_download_error)
+}
+
+fn download_refusal_error(refusal: HubAccessRefusal, default_message: String) -> DownloadError {
+    let (kind, message) = match refusal {
+        HubAccessRefusal::SignInRequired => (
+            DownloadErrorKind::GatedAccessDenied {
+                credentialed: false,
+            },
+            default_message,
+        ),
+        HubAccessRefusal::TermsRequired => (
+            DownloadErrorKind::GatedAccessDenied { credentialed: true },
+            default_message,
+        ),
+        HubAccessRefusal::Forbidden { reason } => {
+            let message = hub_forbidden_message(reason.as_deref());
+            (DownloadErrorKind::SourceAccessRefused { reason }, message)
+        }
+    };
+    DownloadError {
+        kind,
+        message,
+        retryable: false,
+        resumable: false,
+    }
 }
 
 async fn resolve_remote_metadata(
@@ -3000,12 +3045,26 @@ fn map_hf_error(error: HFError) -> DownloadError {
     }
     let (kind, retryable) = match &error {
         HFError::AuthRequired { .. } => (DownloadErrorKind::CredentialRejected, false),
-        HFError::Forbidden { .. } => (
-            DownloadErrorKind::SourceAccessDenied {
-                credentialed: false,
-            },
-            false,
-        ),
+        HFError::Forbidden { context } => {
+            let kind = match classify_hub_access_refusal(
+                context.status,
+                context.error_code.as_deref(),
+                context.server_message.as_deref(),
+                false,
+            ) {
+                Some(HubAccessRefusal::SignInRequired) => DownloadErrorKind::GatedAccessDenied {
+                    credentialed: false,
+                },
+                Some(HubAccessRefusal::TermsRequired) => DownloadErrorKind::GatedAccessDenied {
+                    credentialed: true,
+                },
+                Some(HubAccessRefusal::Forbidden { reason }) => {
+                    DownloadErrorKind::SourceAccessRefused { reason }
+                }
+                None => DownloadErrorKind::SourceAccessRefused { reason: None },
+            };
+            (kind, false)
+        }
         HFError::RepoNotFound { .. }
         | HFError::RevisionNotFound { .. }
         | HFError::EntryNotFound { .. } => (DownloadErrorKind::MissingSource, false),
@@ -5354,7 +5413,7 @@ mod tests {
                 attempts.lock().expect("attempts").push(token);
                 async {
                     Err::<(), _>(DownloadError {
-                        kind: DownloadErrorKind::SourceAccessDenied {
+                        kind: DownloadErrorKind::GatedAccessDenied {
                             credentialed: false,
                         },
                         message: String::new(),
@@ -5368,7 +5427,7 @@ mod tests {
 
         assert!(matches!(
             error.kind,
-            DownloadErrorKind::SourceAccessDenied { credentialed: true }
+            DownloadErrorKind::GatedAccessDenied { credentialed: true }
         ));
         assert_eq!(
             error.to_failure(),
@@ -5396,7 +5455,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_hub_files_ask_to_sign_in_unless_a_token_was_presented() {
+    fn refused_hub_files_distinguish_gated_access_from_non_gated_403_refusals() {
         let failure = |kind| {
             DownloadError {
                 kind,
@@ -5411,17 +5470,208 @@ mod tests {
         });
         assert_eq!(failure(DownloadErrorKind::CredentialRejected), sign_in);
         assert_eq!(
-            failure(DownloadErrorKind::SourceAccessDenied {
+            failure(DownloadErrorKind::GatedAccessDenied {
                 credentialed: false
             }),
             sign_in
         );
         assert_eq!(
-            failure(DownloadErrorKind::SourceAccessDenied { credentialed: true }),
+            failure(DownloadErrorKind::GatedAccessDenied { credentialed: true }),
             Some(DownloadFailure::HuggingFaceAccessRequired {
                 access: HuggingFaceAccess::AcceptTerms
             })
         );
+        assert_eq!(
+            failure(DownloadErrorKind::SourceAccessRefused {
+                reason: Some("This model is not available in your region.".to_owned()),
+            }),
+            Some(DownloadFailure::SourceAccessRefused {
+                message: "This model is not available in your region.".to_owned(),
+            })
+        );
+        assert_eq!(
+            failure(DownloadErrorKind::SourceAccessRefused { reason: None }),
+            Some(DownloadFailure::SourceAccessRefused {
+                message: "Hugging Face refused access to this model (HTTP 403).".to_owned(),
+            })
+        );
+
+        // Presenting a credential must not convert a non-gated refusal into AcceptTerms.
+        let refused_with_token = DownloadError {
+            kind: DownloadErrorKind::SourceAccessRefused {
+                reason: Some("This model is not available in your region.".to_owned()),
+            },
+            message: String::new(),
+            retryable: false,
+            resumable: false,
+        }
+        .presented_credential(true);
+        assert_eq!(
+            refused_with_token.to_failure(),
+            Some(DownloadFailure::SourceAccessRefused {
+                message: "This model is not available in your region.".to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn download_resolution_distinguishes_gated_repos_from_region_blocked_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_fixed_response(
+            status: &'static str,
+            extra_headers: &'static str,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+            let task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            (endpoint, task)
+        }
+
+        let commit = "a".repeat(40);
+        let api_model = HubApiModel {
+            sha: Some(commit.clone()),
+            siblings: Vec::new(),
+        };
+
+        for (status, extra_headers, token, expected) in [
+            (
+                "401 Unauthorized",
+                "X-Error-Code: GatedRepo\r\n",
+                None,
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::SignIn,
+                },
+            ),
+            (
+                "401 Unauthorized",
+                "",
+                None,
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::SignIn,
+                },
+            ),
+            (
+                "403 Forbidden",
+                "X-Error-Code: GatedRepo\r\n",
+                Some("hf_test"),
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::AcceptTerms,
+                },
+            ),
+            (
+                "403 Forbidden",
+                "X-Error-Code: GatedRepo\r\n",
+                None,
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::SignIn,
+                },
+            ),
+            (
+                "403 Forbidden",
+                "x-error-message: This model is not available in your region.\r\n",
+                None,
+                DownloadFailure::SourceAccessRefused {
+                    message: "This model is not available in your region.".to_owned(),
+                },
+            ),
+            (
+                "403 Forbidden",
+                "x-error-message: This model is not available in your region.\r\n",
+                Some("hf_test"),
+                DownloadFailure::SourceAccessRefused {
+                    message: "This model is not available in your region.".to_owned(),
+                },
+            ),
+            (
+                "403 Forbidden",
+                "",
+                None,
+                DownloadFailure::SourceAccessRefused {
+                    message: "Hugging Face refused access to this model (HTTP 403).".to_owned(),
+                },
+            ),
+            (
+                "403 Forbidden",
+                "",
+                Some("hf_test"),
+                DownloadFailure::SourceAccessRefused {
+                    message: "Hugging Face refused access to this model (HTTP 403).".to_owned(),
+                },
+            ),
+            (
+                "404 Not Found",
+                "",
+                Some("hf_test"),
+                DownloadFailure::SourceUnavailable,
+            ),
+        ] {
+            let (endpoint, server) = spawn_fixed_response(status, extra_headers).await;
+            let anonymous = hf_hub::HFClient::builder()
+                .endpoint(endpoint.clone())
+                .build()
+                .expect("anonymous client");
+            let credential = token.map(|value| HubCredential {
+                client: hf_hub::HFClient::builder()
+                    .endpoint(endpoint.clone())
+                    .token(value.to_owned())
+                    .build()
+                    .expect("token client"),
+                token: value.to_owned(),
+            });
+
+            // 1. Metadata path (`hub_api_metadata`)
+            let metadata_error = resolve_with_credential_fallback(
+                credential.clone(),
+                &anonymous,
+                |client, tok| async move {
+                    hub_api_metadata(&client, tok.as_deref(), "meta-models/Muse-Glimmer", "main")
+                        .await
+                },
+            )
+            .await
+            .expect_err("metadata refusal");
+            assert_eq!(
+                metadata_error.to_failure(),
+                Some(expected.clone()),
+                "metadata {status} {extra_headers:?} token={token:?}"
+            );
+
+            // 2. File metadata path (`hf_hub::HFRepository::get_file_metadata` -> `map_hf_error`)
+            let file_error = resolve_with_credential_fallback(
+                credential,
+                &anonymous,
+                |client, _tok| {
+                    let api = &api_model;
+                    let rev = &commit;
+                    async move {
+                        let repo = client.model("meta-models", "Muse-Glimmer");
+                        resolve_remote_metadata(&repo, api, rev, Path::new("model.gguf")).await
+                    }
+                },
+            )
+            .await
+            .expect_err("file metadata refusal");
+            assert_eq!(
+                file_error.to_failure(),
+                Some(expected),
+                "file metadata {status} {extra_headers:?} token={token:?}"
+            );
+
+            server.abort();
+        }
     }
 
     #[tokio::test]

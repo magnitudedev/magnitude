@@ -569,6 +569,28 @@ describe("finding models", () => {
     expect(JSON.stringify(terms)).not.toMatch(/HF_TOKEN/)
   })
 
+  it("surfaces a non-gated Hugging Face refusal message instead of prompting to sign in", async () => {
+    const regionBlocked = "This model is not available in your region."
+    const refused = (signedIn: boolean) => harness({
+      signedIn,
+      inspectFailure: {
+        _tag: "GeneratedClientRemoteError",
+        status: 409,
+        body: { error: { code: "hugging_face_access_refused", message: regionBlocked, retryable: false } },
+      },
+    })
+    for (const signedIn of [false, true]) {
+      const result = await refused(signedIn).run((commands) =>
+        inspected(commands, "meta-models/Muse-Glimmer-1.5-30B-GGUF").pipe(Effect.either))
+      expect(result._tag === "Left" && result.left).toMatchObject({
+        _tag: "ModelSourceUnavailable",
+        reason: "Refused",
+        message: regionBlocked,
+        retryable: false,
+      })
+    }
+  })
+
   it("says a repository Hugging Face won't show may be missing, private or gated, for inspect and add", async () => {
     const missing = (signedIn: boolean) => harness({
       signedIn,

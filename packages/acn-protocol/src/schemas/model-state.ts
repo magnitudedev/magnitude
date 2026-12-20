@@ -675,6 +675,7 @@ export const ModelAcquisitionFailureSchema = Schema.Union(
   }),
   Schema.TaggedStruct("SourceUnavailable", {}),
   Schema.TaggedStruct("HuggingFaceAccessRequired", { access: HuggingFaceAccessSchema }),
+  Schema.TaggedStruct("SourceAccessRefused", { message: NonEmptyString }),
   Schema.TaggedStruct("NetworkUnavailable", {}),
   Schema.TaggedStruct("ProxyAuthenticationRequired", {}),
   Schema.TaggedStruct("LocalStorageFailure", {}),

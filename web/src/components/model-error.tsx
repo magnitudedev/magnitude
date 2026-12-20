@@ -44,6 +44,7 @@ export const downloadNotice = (failure: ModelAcquisitionFailure): NoticeContent 
     case "HuggingFaceAccessRequired": return failure.access === "SignIn"
       ? { title: "Sign in to Hugging Face to use this model", description: "This model is gated. Sign in under Settings → General → Hugging Face, then try the download again." }
       : { title: "Accept this model’s terms on Hugging Face", description: "Accept its terms on the model’s Hugging Face page, then try the download again. Some models also need the author’s approval." }
+    case "SourceAccessRefused": return { title: "This model isn’t available", description: failure.message }
   }
 }
 

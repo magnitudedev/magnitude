@@ -47,6 +47,8 @@ describe("desktop failure presentation", () => {
     expect(html).toContain("This model couldn’t start")
     expect(html).not.toContain("PRIVATE")
     expect(JSON.stringify(downloadNotice({ _tag: "Internal", message: "PRIVATE" }))).not.toContain("PRIVATE")
+    expect(downloadNotice({ _tag: "SourceAccessRefused", message: "This model is not available in your region." }))
+      .toEqual({ title: "This model isn’t available", description: "This model is not available in your region." })
     const rejection = new LocalModelMutationFailed({ code: "unknown", message: "PRIVATE", retryable: false })
     expect(JSON.stringify(modelCommandNotice({ operation: "remove", rejection: Option.some(rejection) }))).not.toContain("PRIVATE")
   })

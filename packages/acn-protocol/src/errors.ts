@@ -216,12 +216,14 @@ export class InvalidModelReference extends Schema.TaggedError<InvalidModelRefere
 
 /**
  * Why a model source couldn't be used: the inference service didn't answer, Hugging Face didn't
- * answer, the file couldn't be read, or the model isn't available.
+ * answer, the file couldn't be read, Hugging Face explicitly refused access (for example, a
+ * regional restriction), or the model isn't available.
  */
 export const ModelSourceUnavailableReasonSchema = Schema.Literal(
   "ServiceUnreachable",
   "SourceUnreachable",
   "Unreadable",
+  "Refused",
   "Unavailable",
 )
 export type ModelSourceUnavailableReason = typeof ModelSourceUnavailableReasonSchema.Type

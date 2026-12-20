@@ -18,6 +18,7 @@ const sourceUnavailableNotice = (error: ModelSourceUnavailable): CandidateNotice
     case "ServiceUnreachable": return unreachable
     case "SourceUnreachable": return { title: "Couldn’t reach Hugging Face", description: "Check your internet connection, then try again.", retryable: true }
     case "Unreadable": return { title: "Magnitude couldn’t read this model", description: error.message, retryable: false }
+    case "Refused": return { title: "This model isn’t available", description: error.message, retryable: false }
     case "Unavailable": return { title: "This model isn’t available", description: "It may be private or removed. Check it on Hugging Face.", retryable: false }
   }
 }

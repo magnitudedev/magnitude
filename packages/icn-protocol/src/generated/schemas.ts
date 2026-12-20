@@ -965,6 +965,12 @@ export const DownloadFailure = S.Union(
     S.Record({ key: S.String, value: JsonValue }),
   ),
   S.extend(
+    S.TaggedStruct("SourceAccessRefused", {
+      message: S.String,
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
     S.TaggedStruct("Internal", {
       message: S.String,
     }),

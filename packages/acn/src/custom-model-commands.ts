@@ -225,6 +225,8 @@ export const candidateFailure = (reference: string, signedIn: boolean) => (cause
           return new HuggingFaceAccessRequired({ repository: referencedRepository(reference), access: "SignIn", message: signInRequiredMessage })
         case "hugging_face_terms_required":
           return new HuggingFaceAccessRequired({ repository: referencedRepository(reference), access: "AcceptTerms", message: termsRequiredMessage })
+        case "hugging_face_access_refused":
+          return new ModelSourceUnavailable({ reason: "Refused", message: remoteMessage(cause), retryable: false })
         case "hugging_face_repository_not_found":
           return new ModelRepositoryNotFound({ reference, message: repositoryNotFoundMessage(signedIn) })
         case "hugging_face_repository_without_gguf":

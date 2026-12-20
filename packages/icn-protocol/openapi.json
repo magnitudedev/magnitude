@@ -4797,6 +4797,25 @@
           },
           {
             "type": "object",
+            "description": "The model source refused access for a non-gated reason (such as a regional\nrestriction), carrying the source's refusal message.",
+            "required": [
+              "message",
+              "_tag"
+            ],
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "SourceAccessRefused"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "message",
               "_tag"
