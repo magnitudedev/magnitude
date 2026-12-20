@@ -17,7 +17,7 @@ import {
   WarningCircleIcon,
 } from "@phosphor-icons/react"
 import { ChatMarkdown } from "./markdown"
-import { ToolIcon, ToolLineRow } from "./tool-line"
+import { ToolLineRow } from "./tool-line"
 import { useNow } from "./activity"
 import { number, SentAt } from "./shared"
 import { writeClipboardText } from "../../lib/clipboard"
@@ -116,27 +116,14 @@ function ThinkingFor({ started }: { started: number }) {
 }
 
 /** A stretch of thinking: counting up while it runs, how long it took after, opening to what the model thought. */
-function ThoughtRow({
-  thought,
-  active,
-  top,
-  open: controlledOpen,
-  onToggle,
-}: {
-  thought: Extract<BlockItem, { _tag: "thought" }>
-  active: boolean
-  top: boolean
-  open?: boolean
-  onToggle?: () => void
-}) {
-  const [localOpen, setLocalOpen] = useState(false)
-  const open = controlledOpen ?? localOpen
-  const toggle = onToggle ?? (() => setLocalOpen((value) => !value))
+function ThoughtRow({ thought, active }: { thought: Extract<BlockItem, { _tag: "thought" }>; active: boolean }) {
+  const [open, setOpen] = useState(false)
+  const toggle = () => setOpen(!open)
   return (
     <div className="chat-tool">
       <div className="chat-tool-line" data-tone={active ? "running" : "done"} onClick={toggle}>
         <button type="button" className="chat-tool-toggle" aria-expanded={open}>
-          {top && !active ? <CheckIcon aria-hidden="true" className="chat-tool-icon" /> : <BrainIcon aria-hidden="true" className="chat-tool-icon" />}
+          {active ? <BrainIcon aria-hidden="true" className="chat-tool-icon" /> : <CheckIcon aria-hidden="true" className="chat-tool-icon" />}
           <span className={active ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>
             {active ? <ThinkingFor started={thought.started} /> : thoughtLabel(thoughtMs(thought), false)}
           </span>
@@ -156,49 +143,49 @@ function RowCaret({ open }: { open: boolean }) {
   )
 }
 
-/**
- * One activity row: the thinking and tool calls between two pieces of the agent's text. While it runs it
- * shows the current step's icon and a shimmering label; once done, a checkmark (a warning if a call failed)
- * and a summary. It opens to each step on a rail, and a row of a single step opens straight to its details.
- */
+/** Measure the whole interval, including gaps between calls, without counting parallel work twice. */
+function workedFor(items: readonly BlockItem[]) {
+  let start = Infinity
+  let end = -Infinity
+  for (const item of items) {
+    const from = item._tag === "thought" ? item.started : Option.getOrUndefined(item.call.started)
+    const to = item._tag === "thought" ? Option.getOrUndefined(item.ended) : Option.getOrUndefined(item.call.end)?.time
+    if (from !== undefined) start = Math.min(start, from)
+    if (to !== undefined) end = Math.max(end, to)
+  }
+  return start > end ? "Activity" : "Worked for " + (end - start < 1000 ? "<1s" : duration(end - start))
+}
+
+/** Keep one disclosure mounted as the latest step changes. Commands and output live inside it. */
 function ActivityRow({ item, live, actions }: { item: Extract<TimelineItem, { _tag: "activity" }>; live: LiveState; actions: TranscriptActions }) {
   const [open, setOpen] = useState(false)
   const tailFor = (callId: string) => Option.match(live.toolOutput, { onNone: () => undefined, onSome: (output) => output.callId === callId ? output.tail : undefined })
-  const only = item.items.length === 1 ? item.items[0]! : undefined
-  if (only?._tag === "call") {
-    return <ToolLineRow call={only.call} sessionId={actions.sessionId} openFile={actions.openFile} openBlob={actions.openBlob} tail={tailFor(only.call.id)} top active={item.running} open={open} onToggle={() => setOpen((value) => !value)} />
-  }
-  if (only?._tag === "thought") return <ThoughtRow thought={only} active={item.running} top open={open} onToggle={() => setOpen((value) => !value)} />
   const latest = item.items.at(-1)!
   const latestLine = latest._tag === "call" ? toolLine(latest.call) : undefined
   const errors = item.calls.filter((call) => Option.exists(call.end, ({ outcome }) => outcome._tag === "failed")).length
   const stopped = item.calls.filter((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted")).length
-  const tail = latest._tag === "call" && item.running ? tailFor(latest.call.id) : undefined
+  const status = item.running
+    ? latest._tag === "thought" ? <ThinkingFor started={latest.started} />
+      : latestLine?.kind === "shell" ? "Running command"
+      : [latestLine?.label, latestLine && Option.getOrUndefined(latestLine.target)].filter(Boolean).join(" ")
+    : item.calls.length === 0 || (errors > 0 && item.calls.length === 1) ? activitySummary(item) : workedFor(item.items)
   return (
-    <div className="chat-tool">
-      <div className="chat-tool-line" data-tone={item.running ? "running" : errors > 0 ? "error" : stopped > 0 ? "stopped" : "done"} onClick={() => setOpen(!open)}>
-        <button type="button" className="chat-tool-toggle" aria-expanded={open}>
-          {item.running
-            ? latestLine ? <ToolIcon line={latestLine} /> : <BrainIcon aria-hidden="true" className="chat-tool-icon" />
-            : errors > 0 ? <WarningCircleIcon aria-hidden="true" className="chat-tool-icon chat-tool-icon-error" />
-            : stopped > 0 ? <StopCircleIcon aria-hidden="true" className="chat-tool-icon" />
-            : <CheckIcon aria-hidden="true" className="chat-tool-icon" />}
-          <span className={item.running ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>
-            {item.running ? latest._tag === "call" ? toolLine(latest.call).label : <ThinkingFor started={latest.started} /> : activitySummary(item)}
+    <div className="workspace-activity">
+      <div className="workspace-activity-row" data-tone={item.running ? "running" : errors ? "error" : stopped ? "stopped" : "done"}>
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {!item.running && (errors ? <WarningCircleIcon className="chat-tool-icon-error" size={14} /> : stopped ? <StopCircleIcon size={14} /> : null)}
+          <span aria-live="polite" className="min-w-0 truncate">
+            <span className={item.running ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>{status}</span>
           </span>
+          {errors > 0 && item.calls.length > 1 && <span className="chat-tool-detail">{errors} failed</span>}
+          <CaretRightIcon size={13} className="shrink-0" />
         </button>
-        {item.running && latestLine && Option.match(latestLine.target, { onNone: () => null, onSome: (target) => <span className="chat-tool-target" title={target}>{target}</span> })}
-        {!item.running && item.calls.length > 1 && (errors > 0 || stopped > 0) && (
-          <span className="chat-tool-detail">{[errors > 0 ? `${errors} failed` : "", stopped > 0 ? "stopped" : ""].filter(Boolean).join(" · ")}</span>
-        )}
-        <RowCaret open={open} />
       </div>
-      {tail !== undefined && tail.length > 0 && !open && <pre className="chat-tool-tail">{tail.split("\n").slice(-6).join("\n")}</pre>}
       {open && (
-        <div className="chat-tool-details">
+        <div className="workspace-steps">
           {item.items.map((entry) => entry._tag === "call"
             ? <ToolLineRow key={entry.call.id} call={entry.call} sessionId={actions.sessionId} openFile={actions.openFile} openBlob={actions.openBlob} tail={tailFor(entry.call.id)} />
-            : <ThoughtRow key={entry.key} thought={entry} active={entry.active} top={false} />)}
+            : <ThoughtRow key={entry.key} thought={entry} active={entry.active} />)}
         </div>
       )}
     </div>

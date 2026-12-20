@@ -52,16 +52,17 @@ describe("the transcript's activity rows and footer", () => {
     expect(html).toContain('aria-label="Copy response"')
   })
 
-  it("shows a row per stretch of activity between text, each with a checkmark and summary and no timer", () => {
+  it("shows a row per stretch of activity between text, with the commands behind a disclosure", () => {
     const html = render([
       user("u1", 0),
       step("s1", [thought("look")], [ran("c1", "ls"), ran("c2", "cat a")], 1),
       step("s2", [said("Merging."), thought("edit")], [ran("c3", "bun test")], 2),
       step("s3", [said("Done.")], [], 125_000),
     ])
-    expect(rows(html)).toEqual(["Ran 2 commands", "Ran bun test"])
+    expect(rows(html)).toEqual(["Worked for &lt;1s", "Worked for &lt;1s"])
     expect(html).toContain("Worked for 2m 5s")
-    expect(html.match(/ph-check|<path d="M229.66,77.66l-128,128/g)?.length ?? 0).toBeGreaterThan(0)
+    expect(html).not.toContain("bun test")
+    expect(html).toContain('aria-expanded="false"')
     expect(html).not.toMatch(/\d+s<\/span><button[^>]*chat-tool-caret/)
   })
 
@@ -73,7 +74,7 @@ describe("the transcript's activity rows and footer", () => {
 
   it("marks a row with a failed call and says how many failed", () => {
     const html = render([user("u1", 0), step("s1", [], [ran("c1", "ls"), failedRead("r1")], 1), step("s2", [said("Gone.")], [], 2_000)])
-    expect(rows(html)).toEqual(["Ran 1 command, read 1 file"])
+    expect(rows(html)).toEqual(["Worked for &lt;1s"])
     expect(html).toContain("chat-tool-icon-error")
     expect(html).toContain("1 failed")
   })
@@ -98,7 +99,7 @@ describe("the transcript's activity rows and footer", () => {
       { ...idleLive, stepId: Option.some("s2" as never) },
       true,
     )
-    expect(rows(html)).toEqual(["Ran", "~Running"])
+    expect(rows(html)).toEqual(["Worked for &lt;1s", "~Running command"])
     const footer = html.slice(html.indexOf('class="chat-turn-end"'))
     expect(footer).toMatch(/Working for [45]s</)
     expect(footer).not.toContain("chat-message-actions")
