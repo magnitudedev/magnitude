@@ -203,7 +203,9 @@ fn vulkan_attention_worklist_forms_without_maximal_reconvergence() {
 /// 4. On Vulkan (`SEISMIC_PARKS_IN_KERNELS == 0`), `routed_round` and
 ///    `routed_land` convert packed records directly via `NAME_place` (identical
 ///    to `repack_weight.comp`) with zero Workgroup shared memory, zero
-///    `OpControlBarrier`, zero `OpMemoryBarrier`, zero `OpAtomic*`, zero
+///    `OpControlBarrier`, zero `OpMemoryBarrier` (`routed_round`) or exactly
+///    one Device-scope `streaming_system_fence()` `OpMemoryBarrier` before
+///    `streaming_site_publish()` (`routed_land`), zero `OpAtomic*`, zero
 ///    `OpCapability Int64Atomics`, zero `OpSpecConstantOp` (`UDiv` on duplicate
 ///    `SpecId 0`), and — along with `routed_copy` — read their indirect
 ///    dispatch dimensions from `SEISMIC_BUFFER_GRID` rather than
@@ -364,6 +366,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const MEMORY_MODEL_VULKAN: u32 = 3;
                 const STORAGE_WORKGROUP: u32 = 4;
                 const SCOPE_QUEUE_FAMILY: u32 = 5;
+                const SEM_ACQUIRE_RELEASE: u32 = 0x8;
                 const SEM_UNIFORM_MEMORY: u32 = 0x40;
                 const SEM_WORKGROUP_MEMORY: u32 = 0x100;
                 const SEM_MAKE_AVAILABLE: u32 = 0x2000;
@@ -413,7 +416,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                     let mut saw_int64_atomics = false;
                     let mut spec_constant_ops = 0usize;
                     let mut control_barriers = 0usize;
-                    let mut memory_barriers = 0usize;
+                    let mut memory_barriers = Vec::<(Option<u32>, Option<u32>)>::new();
                     let mut atomics = 0usize;
                     let mut function_calls = 0usize;
                     while at < module.len() {
@@ -556,9 +559,9 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 saw_num_workgroups = true;
                             }
                             OP_MEMORY_BARRIER if words >= 3 => {
-                                memory_barriers += 1;
                                 let scope = u32_constants.get(&module[at + 1]).copied();
                                 let sem = u32_constants.get(&module[at + 2]).copied();
+                                memory_barriers.push((scope, sem));
                                 if scope == Some(SCOPE_QUEUE_FAMILY)
                                     && sem.is_some_and(|s| (s & SEM_WORKGROUP_MEMORY) != 0)
                                 {
@@ -638,10 +641,24 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 entry.symbol
                             ));
                         }
-                        if memory_barriers != 0 {
+                        if entry.symbol == "routed_land" {
+                            let expected_sem = SEM_ACQUIRE_RELEASE
+                                | SEM_UNIFORM_MEMORY
+                                | SEM_MAKE_AVAILABLE
+                                | SEM_MAKE_VISIBLE;
+                            if memory_barriers.as_slice()
+                                != [(Some(SCOPE_DEVICE), Some(expected_sem))]
+                            {
+                                return Verdict::Failed(format!(
+                                    "[{label}] {} expected exactly 1 Device-scope OpMemoryBarrier (sem={expected_sem:#x}) for streaming_system_fence() before streaming_site_publish(), found {memory_barriers:?}",
+                                    entry.symbol
+                                ));
+                            }
+                        } else if !memory_barriers.is_empty() {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected 0 OpMemoryBarrier instructions on boundary-parked Vulkan, found {memory_barriers}",
-                                entry.symbol
+                                "[{label}] {} expected 0 OpMemoryBarrier instructions on boundary-parked Vulkan, found {}",
+                                entry.symbol,
+                                memory_barriers.len()
                             ));
                         }
                         if atomics != 0 || saw_int64_atomics {

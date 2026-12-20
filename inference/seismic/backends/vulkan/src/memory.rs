@@ -178,15 +178,15 @@ impl Holding<'_> {
             return Ok(());
         }
         match self {
-            Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::Charged(change, charge) => charge.grow(change, bytes).map_err(ExecutionError::from),
             Self::Mandatory(change, charge) => {
-                if charge.grow(*change, bytes).is_err() {
-                    charge.took_more(*change, bytes);
+                if charge.grow(change, bytes).is_err() {
+                    charge.took_more(change, bytes);
                 }
                 Ok(())
             }
             Self::ChargedWithFirst(change, remainder, _) => {
-                remainder.grow(*change, bytes).map_err(ExecutionError::from)
+                remainder.grow(change, bytes).map_err(ExecutionError::from)
             }
             Self::Driver(held) => {
                 *held += bytes;
@@ -204,10 +204,10 @@ impl Holding<'_> {
         }
         match self {
             Self::Charged(change, charge) | Self::Mandatory(change, charge) => {
-                charge.grow(*change, bytes).map_err(ExecutionError::from)
+                charge.grow(change, bytes).map_err(ExecutionError::from)
             }
             Self::ChargedWithFirst(change, remainder, _) => {
-                remainder.grow(*change, bytes).map_err(ExecutionError::from)
+                remainder.grow(change, bytes).map_err(ExecutionError::from)
             }
             Self::Driver(held) => {
                 *held += bytes;
@@ -226,16 +226,16 @@ impl Holding<'_> {
             return Ok(());
         }
         match self {
-            Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::Charged(change, charge) => charge.grow(change, bytes).map_err(ExecutionError::from),
             Self::Mandatory(change, charge) => {
-                if charge.grow(*change, bytes).is_err() {
-                    charge.took_more(*change, bytes);
+                if charge.grow(change, bytes).is_err() {
+                    charge.took_more(change, bytes);
                 }
                 Ok(())
             }
             Self::ChargedWithFirst(change, remainder, _) => {
-                if remainder.grow(*change, bytes).is_err() {
-                    remainder.took_more(*change, bytes);
+                if remainder.grow(change, bytes).is_err() {
+                    remainder.took_more(change, bytes);
                 }
                 Ok(())
             }

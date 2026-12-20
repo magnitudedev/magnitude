@@ -424,10 +424,10 @@ impl ModelInstances {
     /// RAM (#620).
     pub fn preview_load(&self, model_id: String) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
         Box::pin(async move {
-            if self.residency.active_model().await.ok().flatten().is_none() {
-                if let Some(assessor) = &self.environment.assessor {
-                    assessor.release_caches();
-                }
+            if self.residency.active_model().await.ok().flatten().is_none()
+                && let Some(assessor) = &self.environment.assessor
+            {
+                assessor.release_caches();
             }
             let target = self.serving_target(&model_id).await?;
             let drafter_choice = self
