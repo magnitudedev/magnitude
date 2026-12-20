@@ -267,6 +267,32 @@ fn map_applies_a_filter_by_name_to_each_item() {
     );
 }
 
+/// `trim` and the `strip` methods remove the whitespace Python's `str.strip`
+/// removes, which is more than ASCII's, and read the characters to remove
+/// as characters, not as bytes.
+#[test]
+fn trim_and_strip_remove_unicode_whitespace_and_whole_characters() {
+    assert_eq!(
+        render(
+            "{% set s = '\u{3000}\u{a0}hello\u{2003}\u{202f}' %}\
+             [{{ s | trim }}]|[{{ s.strip() }}]|[{{ s.lstrip() }}]|[{{ s.rstrip() }}]"
+        ),
+        "[hello]|[hello]|[hello\u{2003}\u{202f}]|[\u{3000}\u{a0}hello]"
+    );
+    assert_eq!(
+        render("[{{ '\u{2028} a\u{a0}b\u{3000}c\u{200b}\u{85}\n' | trim }}]"),
+        "[a\u{a0}b\u{3000}c\u{200b}]"
+    );
+    assert_eq!(
+        render(
+            "[{{ '\u{3001}hi\u{3002}' | trim('\u{3000}') }}]|\
+             [{{ '\u{3000}\u{3001}hi\u{3000}' | trim('\u{3000}') }}]|\
+             [{{ '日本日'.strip('日') }}]|[{{ 'éaé'.rstrip('é') }}]|[{{ '\n\nhi\n'.lstrip('\n') }}]"
+        ),
+        "[\u{3001}hi\u{3002}]|[\u{3001}hi]|[本]|[éa]|[hi\n]"
+    );
+}
+
 #[test]
 fn do_statement_and_mutating_dict_and_list_methods() {
     assert_eq!(
