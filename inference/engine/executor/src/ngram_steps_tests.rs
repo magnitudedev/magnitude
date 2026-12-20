@@ -2074,19 +2074,22 @@ fn chained_prompts_at_pass(
     }
     let mut steps = Vec::new();
     let mut selected = Vec::new();
+    let stride = domain.prompt_group_places().get();
     for &request in &requests {
         for chunk in 0..chunks {
-            // A chain opens at every capacity-th chunk, of the chunks
-            // planned behind it; its holder claims the rest.
-            let opens = chunk % chain_capacity == 0;
+            // A chain opens at every `stride`-th chunk (`prompt_group_places`,
+            // which is 1 for a whole-resident elastic bank and
+            // `min(chain_capacity, pass)` otherwise), of the chunks planned
+            // behind it; its holder claims the rest.
+            let opens = chunk % stride == 0;
             if opens {
                 domain.plan_successors(
-                    (chunk + 1..chunks.min(chunk + chain_capacity))
+                    (chunk + 1..chunks.min(chunk + stride))
                         .map(|next| prompt_chunk(request, next, chunks, rows))
                         .collect(),
                 );
             }
-            if chain_capacity > 1 {
+            if stride > 1 {
                 assert_eq!(domain.chain_holder().is_some(), !opens);
             }
             let (outcome, returned) = run(
@@ -2178,6 +2181,12 @@ fn a_chain_of_prompt_chunks_equals_its_chunks_one_step_at_a_time() {
         return;
     }
     let (directory, definition, package) = fixture("chain-steps");
+    let mut long = (*definition).clone();
+    long.decoder.context_limit = long
+        .decoder
+        .context_limit
+        .max((4 * CHUNK_ROWS + 2).next_power_of_two() as u64);
+    let definition = Rc::new(long);
     for (requests, chunks) in [(1, 2), (1, 4), (3, 4)] {
         let prompts = Prompts {
             requests,
