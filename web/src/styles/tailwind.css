@@ -1354,12 +1354,12 @@
 .workspace-identity [data-warning=true] {color:var(--magnitude-orange-600)}
 [data-theme=dark] .workspace-identity [data-warning=true] {color:var(--magnitude-orange-400)}
 
-.workspace-activity {color:var(--quiet);font-size:13px}
+.workspace-activity {--hover:color-mix(in srgb,var(--ink) 3%,transparent);color:var(--quiet);font-size:13px}
 .workspace-activity-row,.workspace-activity-row button {display:flex;align-items:center;gap:7px}
 .workspace-activity-row>button:first-child {border-radius:6px;min-height:32px;padding-inline:7px;margin-left:-7px;font-weight:490}
 .workspace-activity-row button>svg:last-child {transition:transform var(--speed)}
 .workspace-activity-row button[aria-expanded=true]>svg:last-child {transform:rotate(90deg)}
-.workspace-steps {--hover:color-mix(in srgb,var(--ink) 3%,transparent);padding:0 0 0 12px;border-left:1px solid var(--line);margin:6px 0 18px 4px}
+.workspace-steps {padding:0 0 0 12px;border-left:1px solid var(--line);margin:6px 0 18px 4px}
 
 .workspace-activity-row button {min-width:0;max-width:100%}
 .workspace-activity-row .chat-tool-label {font-weight:490;font-size:13px}
