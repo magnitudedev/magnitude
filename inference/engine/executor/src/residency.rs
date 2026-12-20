@@ -1791,27 +1791,30 @@ impl ResidencyStore {
         Ok(weight)
     }
 
-    /// Imports a dense weight into the element its admitted plan chose.
+    /// Imports a weight into the element its admitted plan chose (dense or
+    /// packed).
     pub(crate) fn import_gguf_planned(
         &mut self,
         charges: &seismic::Charges,
         artifact: &GgufArtifact,
         descriptor: &WeightDescriptor,
     ) -> Result<ResidentWeight, WeightImportError> {
-        let target = self
+        let planned = self
             .execution
             .weights()
             .find(|weight| {
                 weight.component.identity == artifact.identity()
                     && matches_planned_descriptor(weight, descriptor)
             })
-            .and_then(|weight| weight.resident.dtype())
             .ok_or_else(|| {
                 invalid(format!(
-                    "weight {:?} has no dense element in the admitted WeightPlan",
+                    "weight {:?} is absent from the admitted WeightPlan",
                     descriptor.name
                 ))
             })?;
+        // Packed resident elements ignore the dense `target` dtype in
+        // `prepare_gguf`; `DType::F32` satisfies `validate_request`.
+        let target = planned.resident.dtype().unwrap_or(DType::F32);
         self.import_gguf(charges, artifact, descriptor, target)
     }
 

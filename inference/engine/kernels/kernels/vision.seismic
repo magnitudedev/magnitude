@@ -20,12 +20,12 @@
 # intermediates 1.9%, llama.cpp's policy 1.6%. Qwen35 binds A = f16.)
 #
 # Launches: the Metal, Vulkan and CPU projections run on the projection
-# library's GEMM (`<backend>/lib/vision/`); the CUDA projection library takes
-# only packed mma16 weights, so CUDA runs a dense-weight tensor-core GEMM
-# (`cuda/lib/vision/vision.cuh`: 128 x 128 block tiles, K in steps of 32, two
-# cp.async stages). The attentions walk the keys of each query tile in tiles.
-# A GPU implementation declares, as `where` limits, the forms it does not run
-# yet.
+# library's GEMM (`<backend>/lib/vision/`); CUDA runs a dense-weight
+# tensor-core GEMM (`cuda/lib/vision/vision.cuh`: 128 x 128 block tiles, K in
+# steps of 32, two cp.async stages) for dense weights and dispatches packed
+# `mma16` weights to the projection library's `LargeGemm<2, 1>`. The attentions
+# walk the keys of each query tile in tiles. A GPU implementation declares, as
+# `where` limits, the forms it does not run yet.
 
 
 # The patch stem: the patch convolution of the first frame and of S further
@@ -281,15 +281,17 @@ native vision_linear for metal from "metal/vision_linear.metal":
         threadgroups (ceil_div(N, 64), ceil_div(M, 64), 1)
         threads_per_threadgroup (128, 1, 1)
 
-# CUDA: 16-byte staging of the activation rows (K % 8) and paired output
-# stores (N % 2); F32 weights are rounded to the activation element as they
-# are staged.
+# CUDA: dense weights run the 128 x 128 dense tensor-core GEMM (`K % 8 == 0`,
+# static shared memory, F32 weights rounded to A while staging); packed `mma16`
+# weights run the projection library's 128 x 128 tensor-core GEMM (`K % 64 == 0`,
+# dynamic shared memory, reading canonical A rows directly without staging).
 native vision_linear for cuda from "cuda/vision_linear.cu":
     static (N, K, NB, NR, NG, NC)
-    where NB <= 1 and NR <= 1 and NG <= 1 and NC <= 1 and K % 8 == 0 and N % 2 == 0
+    where NB <= 1 and NR <= 1 and NG <= 1 and NC <= 1 and N % 2 == 0 and ((dense_bytes(W) > 0 and K % 8 == 0) or (dense_bytes(W) == 0 and K % 64 == 0))
     launch vision_linear:
         threadgroups (ceil_div(N, 128), ceil_div(M, 128), 1)
         threads_per_threadgroup (256, 1, 1)
+        shared_bytes ((1 - min(1, dense_bytes(W))) * (2 * (128 * 144 + 10240) + 2048))
 
 native vision_linear for vulkan from "vulkan/vision_linear.comp":
     static (N, K, NB, NR, NG, NC)
@@ -297,7 +299,7 @@ native vision_linear for vulkan from "vulkan/vision_linear.comp":
     launch vision_linear:
         threadgroups (ceil_div(N, 64), ceil_div(M, 64), 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (10240)
+        shared_bytes (10240 + min(1, form(W, TABLE)) * (8 * ceil_div(form(W, TABLE), 8) + 4) * (1 - min(1, 16 * ceil_div(10240 + min(1, form(W, TABLE)) * (8 * ceil_div(form(W, TABLE), 8) + 4), 16) / (device.shared_bytes_per_group + 1))))
 
 # CPU: the input rows are the projection's operand, formed by the operator's
 # `form` launch (F32, and their Q8 blocks under the INT8 form); the row

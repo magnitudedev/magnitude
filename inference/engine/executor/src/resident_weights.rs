@@ -788,8 +788,8 @@ pub(crate) fn activation_dtype(dtype: ActivationDType) -> DType {
     }
 }
 
-// Projector weights are imported into the dense element their admitted plan
-// chose (their stored element).
+// Projector weights are imported into the element their admitted plan chose
+// (packed for quantized linear weights, dense otherwise).
 fn materialize_vision(
     residency: &mut ResidencyStore,
     charges: &seismic::Charges,

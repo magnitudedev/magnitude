@@ -957,16 +957,17 @@ struct gemm_dense16<packets::Dense<E>> {
 };
 
 // Shared-memory B element type for a GEMM tile of activation element `A` and
-// weights `W` (and `U` when `PAIRED`): native `bfloat` when both weights are
-// dense BF16 and the activation is `bfloat` (avoiding `bf16 -> f32 -> half`
-// conversion and precision loss), else `half` (which mixes with both `half`
+// weights `W` (and `U` when `PAIRED`): native `bfloat` when `A` is `bfloat`
+// and every weight reconstructs bit-exactly into `bfloat` (`Dense<Bf16>` and
+// unbiased `MXFP4` with `E8M0` scales, preserving full F32 exponent range with
+// zero mantissa loss), else `half` (10-bit mantissa, mixing with both `half`
 // and `bfloat` activations in `simdgroup_multiply_accumulate`).
 template <typename A, typename W, typename U, bool PAIRED>
 struct gemm_b_element {
     static constant constexpr bool bf16 =
         metal::is_same<A, bfloat>::value
-        && metal::is_same<W, packets::Dense<element::Bf16>>::value
-        && (!PAIRED || metal::is_same<U, packets::Dense<element::Bf16>>::value);
+        && packets::bf16_exact<W>::value && !packets::HalfPacket<W>::direct_half
+        && (!PAIRED || (packets::bf16_exact<U>::value && !packets::HalfPacket<U>::direct_half));
     typedef typename metal::conditional<bf16, bfloat, half>::type type;
 };
 
@@ -1196,19 +1197,29 @@ inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, 
         uint half_index = item % gemm_step_halves;
         uint col = k0 + 16u * half_index;
         if (b_rows.valid[j] && col < k) {
-            const packets::weight_bytes ptr = packets::Dense<WE>::row_values(w.at_row(b_rows.row[j])) + ulong(col) * 2u;
-            if (col + 16u <= k) {
+            const auto at = w.at_row(b_rows.row[j]);
+            const packets::weight_bytes ptr = packets::Dense<WE>::row_values(at) + ulong(col) * 2u;
+            if (col + 16u <= k && packets::Dense<WE>::aligned16(at)) {
                 const auto v = slab::as<uint4>(ptr);
                 regs.words[j][0] = v[0];
                 regs.words[j][1] = v[1];
             } else {
                 const auto s = slab::as<ushort>(ptr);
-                ushort buf[16];
                 PROJECTION_UNROLL
-                for (uint t = 0; t < 16u; ++t)
-                    buf[t] = (col + t < k) ? s[t] : ushort(0);
-                regs.words[j][0] = *reinterpret_cast<thread const uint4 *>(buf);
-                regs.words[j][1] = *reinterpret_cast<thread const uint4 *>(buf + 8);
+                for (uint p = 0; p < 2u; ++p) {
+                    const uint c = col + 8u * p;
+                    const ushort4 lo = ushort4(
+                        c + 0u < k ? s[8u * p + 0u] : ushort(0),
+                        c + 1u < k ? s[8u * p + 1u] : ushort(0),
+                        c + 2u < k ? s[8u * p + 2u] : ushort(0),
+                        c + 3u < k ? s[8u * p + 3u] : ushort(0));
+                    const ushort4 hi = ushort4(
+                        c + 4u < k ? s[8u * p + 4u] : ushort(0),
+                        c + 5u < k ? s[8u * p + 5u] : ushort(0),
+                        c + 6u < k ? s[8u * p + 6u] : ushort(0),
+                        c + 7u < k ? s[8u * p + 7u] : ushort(0));
+                    regs.words[j][p] = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+                }
             }
         } else {
             regs.words[j][0] = uint4(0);
@@ -1269,14 +1280,14 @@ inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, 
 }
 
 // Step `step` of a packet into its 8 columns of B tile row `row`, as every
-// GEMM form stages it: the packet's values (`W::values`), rounded to half.
-template <typename W>
-inline void gemm_store_step(thread const typename W::packet &k, uint step, threadgroup half *row) {
+// GEMM form stages it: the packet's values (`W::values`), converted to `B`.
+template <typename W, typename B>
+inline void gemm_store_step(thread const typename W::packet &k, uint step, threadgroup B *row) {
     float4 even, odd;
     W::values(k, step, even, odd);
-    threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(row + 8u * step);
-    out[0] = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
-    out[1] = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
+    threadgroup vec<B, 4> *out = reinterpret_cast<threadgroup vec<B, 4> *>(row + 8u * step);
+    out[0] = vec<B, 4>(B(even.x), B(odd.x), B(even.y), B(odd.y));
+    out[1] = vec<B, 4>(B(even.z), B(odd.z), B(even.w), B(odd.w));
 }
 
 // Decode the staged packets (`gemm_store_step`). Local
@@ -1291,16 +1302,16 @@ inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 0u> &regs, uint
         if (local >= count)
             continue;
         uint tile_row = tile_row0 + local * spacing;
-        threadgroup half *row = reinterpret_cast<threadgroup half *>(b) + tile_row * gemm_lda;
+        threadgroup B *row = b + tile_row * gemm_lda;
         if (regs.valid[j]) {
             PROJECTION_UNROLL
             for (uint s = 0; s < 4u; ++s)
                 gemm_store_step<W>(regs.packet[j], s, row);
         } else {
-            threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(row);
+            threadgroup vec<B, 4> *out = reinterpret_cast<threadgroup vec<B, 4> *>(row);
             PROJECTION_UNROLL
             for (uint s = 0; s < 8u; ++s)
-                out[s] = half4(0.0h);
+                out[s] = vec<B, 4>(B(0.0f));
         }
     }
 }
@@ -1344,14 +1355,15 @@ inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 2u> &regs, uint
         if (local >= count)
             continue;
         uint tile_row = tile_row0 + local * spacing;
-        threadgroup half *dst = reinterpret_cast<threadgroup half *>(b) + tile_row * gemm_lda + 16u * half_index;
+        threadgroup B *dst = b + tile_row * gemm_lda + 16u * half_index;
         if (regs.valid[j]) {
             if constexpr (packets::HalfPacket<W>::direct_half) {
                 PROJECTION_UNROLL
                 for (uint step = 0; step < 2u; ++step) {
                     half4 lo, hi;
                     packets::HalfPacket<W>::values_half4(regs.half_pkt[j], step, lo, hi);
-                    threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(dst + 8u * step);
+                    threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(
+                        reinterpret_cast<threadgroup half *>(dst) + 8u * step);
                     out[0] = lo;
                     out[1] = hi;
                 }
@@ -1360,16 +1372,16 @@ inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 2u> &regs, uint
                 for (uint step = 0; step < 2u; ++step) {
                     float4 even, odd;
                     packets::HalfPacket<W>::values(regs.half_pkt[j], step, even, odd);
-                    threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(dst + 8u * step);
-                    out[0] = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
-                    out[1] = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
+                    threadgroup vec<B, 4> *out = reinterpret_cast<threadgroup vec<B, 4> *>(dst + 8u * step);
+                    out[0] = vec<B, 4>(B(even.x), B(odd.x), B(even.y), B(odd.y));
+                    out[1] = vec<B, 4>(B(even.z), B(odd.z), B(even.w), B(odd.w));
                 }
             }
         } else {
-            threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(dst);
+            threadgroup vec<B, 4> *out = reinterpret_cast<threadgroup vec<B, 4> *>(dst);
             PROJECTION_UNROLL
             for (uint step = 0; step < 4u; ++step)
-                out[step] = half4(0.0h);
+                out[step] = vec<B, 4>(B(0.0f));
         }
     }
 }

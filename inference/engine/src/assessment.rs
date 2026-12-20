@@ -4107,7 +4107,7 @@ fn admit_target_headers(
                     || {
                         unsupported_weights(
                             &projector.tensors,
-                            Residency::Dequantized,
+                            Residency::Projector,
                             layout,
                         )
                     },
@@ -4477,12 +4477,14 @@ fn admit_drafter(
     })
 }
 
-/// How a stored tensor is held: packed in the backend's resident layout, or
-/// (a projector's) dequantized on the host into a dense form.
+/// How a stored component's tensors are held: packed in the backend's resident
+/// layout (`Packed`), or a projector component (`Projector`) whose quantized
+/// linear matrices stay packed when admitted and whose remaining roles
+/// dequantize on the host into a dense form.
 #[derive(Clone, Copy)]
 enum Residency {
     Packed,
-    Dequantized,
+    Projector,
 }
 
 /// Every tensor of a component (`tensors`) whose stored encoding has no
@@ -4511,7 +4513,7 @@ fn unsupported_weights(
                 layout,
             )
             .is_some(),
-            Residency::Dequantized => {
+            Residency::Projector => {
                 scaled_source_element(tensor.encoding, scales, width).is_some()
             }
         });

@@ -855,6 +855,8 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
     let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
     let g3 = Element::named("gguf_q3_k").unwrap();
     let w3 = Element::named("q3k@rows16").unwrap();
+    let w4 = Element::named("q4g32@rows16").unwrap();
+    let wi = Element::named("iq1s@rows16").unwrap();
     let b = Element::bf16();
     let h = Element::f16();
     let f = Element::f32();
@@ -879,6 +881,16 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
             "vision_linear",
             &[("A", h), ("W", b), ("B", f), ("Y", f)],
             &[("N", 1152), ("K", 1152), ("NB", 1), ("NR", 1), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", b), ("W", w4), ("B", f), ("Y", b)],
+            &[("N", 1536), ("K", 1536), ("NB", 1), ("NR", 0), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", b), ("W", wi), ("B", f), ("Y", b)],
+            &[("N", 1536), ("K", 256), ("NB", 1), ("NR", 0), ("NG", 0), ("NC", 0)],
         ),
         request(
             "routed_route_shared",

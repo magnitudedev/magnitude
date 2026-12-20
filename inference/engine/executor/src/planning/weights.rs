@@ -11,9 +11,10 @@ use magnitude_artifacts::{
     gguf::{Encoding, TensorDescriptor},
 };
 use magnitude_family_contracts::{
-    ActivationDType, BlockElement, BlockScale, HeadComponent, HeadHistory, ImportTransform, ModelDefinition,
-    ProgressiveCodeDepth, ProgressivePlane, RowRounding, ScaleCodes, ScaledActivations, VisionDescription,
-    WeightDescriptor, WeightKind, WeightRole, WeightScope,
+    ActivationDType, BlockElement, BlockScale, HeadComponent, HeadHistory, ImportTransform,
+    LinearPart, ModelDefinition, ProgressiveCodeDepth, ProgressivePlane, RowRounding, ScaleCodes,
+    ScaledActivations, VisionDescription, VisionWeight, WeightDescriptor, WeightKind, WeightRole,
+    WeightScope,
 };
 use magnitude_state::KvCodec;
 use crate::operators::{code, scalar};
@@ -4913,13 +4914,55 @@ fn push_weight(
         (WeightKind::Vision(_), Some(dtype)) if !fixed_dense => dtype,
         _ => operators::resident_dtype_for(kind, descriptor, form.activation),
     };
-    // Roles whose kernels read dense weights only (fixed-f32 roles and vision
-    // projector weights) cannot stay packed: the host dequantizes them exactly
-    // to F32 and the device imports that dense F32 tensor into `dense_resident`
-    // (F32 for fixed-f32 roles, or the activation dtype for packed vision
-    // weights).
+    // Quantized vision linear weights stay packed in the backend's native
+    // projection layout whenever `vision_linear` admits them (`operands(W) == 0`,
+    // no second-level scale port, CUDA's 64-column / 2-row packed GEMM
+    // alignment under `Layout::Mma16`) and the packed physical footprint is
+    // strictly smaller than dense storage (preventing tile-padding inflation on
+    // tiny matrices such as 8-row Metal `Rows32` tiles). All other quantized
+    // vision roles (patch frames, position tables, norms, biases) and fixed-F32
+    // roles are host-dequantized to F32 and imported dense into `dense_resident`.
+    let packed_vision_linear = if stored_dense.is_none()
+        && matches!(
+            role.kind,
+            WeightKind::Vision(VisionWeight::Linear {
+                part: LinearPart::Weight,
+                ..
+            })
+        )
+        && crate::import_transforms::scale_tensor(descriptor).is_none()
+        && resident_activations(role.kind, descriptor) == ScaledActivations::Rounded
+        && matches!(
+            form.layout,
+            Layout::Mma16 | Layout::Rows32 | Layout::Rows16 | Layout::Rows8
+        )
+        && matches!(
+            logical.as_slice(),
+            &[n, k]
+                if n > 0
+                    && k > 0
+                    && (form.layout != Layout::Mma16
+                        || (k.is_multiple_of(64) && n.is_multiple_of(2)))
+        )
+    {
+        resident_storage(
+            source,
+            ScaledActivations::Rounded,
+            dense_resident,
+            form.layout,
+        )
+        .filter(|&packed| {
+            let dense_bytes = representation_bytes(Element::dense(dense_resident), &logical).ok();
+            let packed_bytes = representation_bytes(packed, &logical).ok();
+            matches!((packed_bytes, dense_bytes), (Some(p), Some(d)) if p < d)
+        })
+    } else {
+        None
+    };
     let (upload, resident) = if crate::import_transforms::produces_f32(descriptor) {
         (Element::f32(), Element::dense(dense_resident))
+    } else if let Some(packed) = packed_vision_linear {
+        (source, packed)
     } else if stored_dense.is_none()
         && (fixed_dense || matches!(role.kind, WeightKind::Vision(_)))
     {
@@ -5067,8 +5110,11 @@ fn push_weight(
     } else {
         representation_bytes(upload, &logical)?
     };
-    // The import makes the bound: a weight the host places has none.
-    let bound = if descriptor.progressive().is_none() {
+    // The import makes the bound: a weight the host places has none, and
+    // vision projections have no packing-bound port.
+    let bound = if descriptor.progressive().is_none()
+        && !matches!(role.kind, WeightKind::Vision(_))
+    {
         packing_bound(resident, &logical)
     } else {
         0
@@ -7126,6 +7172,101 @@ mod scale_grid_tests {
                     },
                     "{name} ({backend:?})"
                 );
+            }
+        }
+    }
+
+    /// Quantized `VisionWeight::Linear` matrices stay packed in each native
+    /// backend's layout whenever `vision_linear` admits them and packing
+    /// strictly reduces resident memory (saving >2x VRAM on quantized
+    /// projectors such as `mmproj-Muse-Glimmer-1.5-30B-INT4`), omit unused
+    /// packing bounds (`bound == 0`), and fall back cleanly to dense storage
+    /// for CUDA's unaligned `K % 64 != 0` shapes or tiny matrices whose tile
+    /// padding exceeds dense BF16 (e.g. `[8, 256]` Q8_0 on Metal `Rows32`).
+    #[test]
+    fn quantized_vision_linear_weights_stay_packed_on_native_backends() {
+        use magnitude_family_contracts::{LinearPart, VisionLinearSite, VisionWeight};
+        let cases: &[(&str, &[u64], Encoding)] = &[
+            ("v.blk.0.attn_q.weight", &[128, 128], Encoding::Q4_1),
+            ("v.blk.0.ffn_down.weight", &[128, 256], Encoding::Q8_0),
+            ("v.blk.0.narrow.weight", &[64, 32], Encoding::Q8_0),
+            ("v.blk.0.tiny.weight", &[8, 256], Encoding::Q8_0),
+        ];
+        let inventory: Vec<TensorDescriptor> = cases
+            .iter()
+            .map(|(name, shape, encoding)| {
+                let count: u64 = shape.iter().product();
+                let nbytes = count / encoding.block_elements() * encoding.block_bytes();
+                TensorDescriptor {
+                    name: (*name).to_owned(),
+                    shape: shape.to_vec(),
+                    encoding: *encoding,
+                    offset: 0,
+                    nbytes,
+                }
+            })
+            .collect();
+        let index = TensorIndex::new(&inventory);
+        let linear_weight = WeightKind::Vision(VisionWeight::Linear {
+            site: VisionLinearSite::Query,
+            part: LinearPart::Weight,
+        });
+
+        for backend in BackendName::ALL {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let form = ResidentForm {
+                activation: DType::BF16,
+                layout,
+            };
+            for &(name, shape, encoding) in cases {
+                let descriptor = WeightDescriptor {
+                    name: name.to_owned(),
+                    shape: shape.to_vec(),
+                    transforms: Vec::new(),
+                };
+                let mut out = Vec::new();
+                push_weight(
+                    &mut out,
+                    &index,
+                    ArtifactComponent {
+                        kind: ArtifactComponentKind::Projector,
+                        identity: ArtifactIdentity([0; 32]),
+                    },
+                    WeightScope::VisionBlock(0),
+                    linear_weight,
+                    &descriptor,
+                    form,
+                )
+                .unwrap_or_else(|error| panic!("{name} ({encoding:?}, {backend:?}): {error}"));
+                let planned = out.remove(0);
+                let source = source_element(encoding, shape[1]).unwrap();
+                let expected_resident =
+                    resident_storage(source, ScaledActivations::Rounded, DType::BF16, layout)
+                        .unwrap();
+                let packed_bytes = representation_bytes(expected_resident, shape).unwrap();
+                let dense_bytes = shape.iter().product::<u64>() * 2;
+                let aligned = layout != Layout::Mma16
+                    || (shape[1].is_multiple_of(64) && shape[0].is_multiple_of(2));
+                let stays_packed = aligned && packed_bytes < dense_bytes;
+                assert_eq!(planned.bound, 0, "{name} ({backend:?}) vision weights need no packing bound");
+                if stays_packed {
+                    assert_eq!(planned.upload, source, "{name} ({backend:?})");
+                    assert_eq!(planned.resident, expected_resident, "{name} ({backend:?})");
+                    assert_eq!(planned.resident_bytes, packed_bytes, "{name} ({backend:?})");
+                    assert!(
+                        planned.resident_bytes < dense_bytes,
+                        "{name} ({backend:?}) packed bytes {} should be smaller than dense BF16 {}",
+                        planned.resident_bytes,
+                        dense_bytes
+                    );
+                } else {
+                    assert_eq!(planned.upload, Element::f32(), "{name} ({backend:?})");
+                    assert_eq!(
+                        planned.resident,
+                        Element::dense(DType::BF16),
+                        "{name} ({backend:?})"
+                    );
+                }
             }
         }
     }

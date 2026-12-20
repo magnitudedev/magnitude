@@ -1809,7 +1809,7 @@ struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
 template <typename P, uint GROUP, uint STORAGE, int EXPONENT, typename F>
 struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
     detail::Direct<detail::E8M0Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
-    static constant constexpr bool value = (EXPONENT == 0);
+    static constant constexpr bool value = (EXPONENT == -1 || EXPONENT == 0);
 };
 
 // Branchless FP16 E2M1 + UE4M3 group-16 decode for NVFP4 (`nvfp4g16`,

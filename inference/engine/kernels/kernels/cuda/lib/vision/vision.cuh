@@ -12,6 +12,8 @@
 // intermediates are rounded to the activation element A. Every dense operand
 // is bound canonically (row-major, unit innermost stride).
 
+#pragma once
+
 #include "../core/activation.cuh"
 #include "../core/norm.cuh"
 #include "../core/reduce.cuh"
@@ -309,6 +311,17 @@ template <class A, class B, class Y, bool BIAS, bool RESIDUAL, bool GATE, bool C
     float minimum;
     float maximum;
     int activation;
+    __device__ __forceinline__ float finish(float projected, float gate_value, float residual_value) const {
+        if constexpr (CLAMP)
+            projected = fminf(fmaxf(projected, minimum), maximum);
+        if (activation != 0)
+            return activate(activation, projected);
+        if constexpr (GATE)
+            return projected * gate_value;
+        if constexpr (RESIDUAL)
+            return residual_value + projected;
+        return projected;
+    }
     __device__ __forceinline__ void operator()(u32 m, u32 n, float first, float second) const {
         float2 projected = make_float2(first, second);
         if constexpr (BIAS) {
@@ -316,23 +329,29 @@ template <class A, class B, class Y, bool BIAS, bool RESIDUAL, bool GATE, bool C
             projected.x += b.x;
             projected.y += b.y;
         }
-        if constexpr (CLAMP) {
-            projected.x = fminf(fmaxf(projected.x, minimum), maximum);
-            projected.y = fminf(fmaxf(projected.y, minimum), maximum);
+        float2 g = make_float2(0.0f, 0.0f);
+        float2 r = make_float2(0.0f, 0.0f);
+        if (activation == 0) {
+            if constexpr (GATE)
+                g = load2<A>(gate, (u64)m * gate_stride + n);
+            else if constexpr (RESIDUAL)
+                r = load2<element::F32>(reinterpret_cast<const u8 *>(residual), (u64)m * residual_stride + n);
         }
-        if (activation != 0) {
-            projected.x = activate(activation, projected.x);
-            projected.y = activate(activation, projected.y);
-        } else if constexpr (GATE) {
-            const float2 g = load2<A>(gate, (u64)m * gate_stride + n);
-            projected.x *= g.x;
-            projected.y *= g.y;
-        } else if constexpr (RESIDUAL) {
-            const float2 r = load2<element::F32>(reinterpret_cast<const u8 *>(residual), (u64)m * residual_stride + n);
-            projected.x = r.x + projected.x;
-            projected.y = r.y + projected.y;
+        y.put2((u64)m * stride + n, finish(projected.x, g.x, r.x), finish(projected.y, g.y, r.y));
+    }
+    __device__ __forceinline__ void put1(u32 m, u32 n, float value) const {
+        float projected = value;
+        if constexpr (BIAS)
+            projected += element::at<B>(bias, n);
+        float g = 0.0f;
+        float r = 0.0f;
+        if (activation == 0) {
+            if constexpr (GATE)
+                g = element::at<A>(gate, (u64)m * gate_stride + n);
+            else if constexpr (RESIDUAL)
+                r = residual[(u64)m * residual_stride + n];
         }
-        y.put2((u64)m * stride + n, projected.x, projected.y);
+        y.put((u64)m * stride + n, finish(projected, g, r));
     }
 };
 
