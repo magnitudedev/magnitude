@@ -902,8 +902,13 @@ fn check_qwen_calls(tools: Vec<Value>, calls: &[(&str, &str, Value)]) {
         let output = format!("<tool_call>\n<function={name}>\n{params}</function>\n</tool_call>");
         let mut tokens = tokenizer.encode(&output, SpecialTokens::Recognize).unwrap();
         tokens.push(TokenId(256));
-        let state = vocab.bind(&plan.grammar, &plan.prefix).unwrap();
-        assert!(state.advance(&tokens).is_ok(), "{output}");
+        let mut state = vocab.bind(&plan.grammar, &plan.prefix).unwrap();
+        for token in tokens {
+            let mask = state.mask().unwrap();
+            let id = token.0 as usize;
+            assert_ne!(mask[id / 32] & (1 << (id % 32)), 0, "{output} at {id}");
+            state = state.advance(&[token]).unwrap();
+        }
 
         let (_, _, parsed) = parse_output(&prepared, &tokenizer, &output);
         assert_eq!(parsed.len(), 1);
@@ -913,6 +918,22 @@ fn check_qwen_calls(tools: Vec<Value>, calls: &[(&str, &str, Value)]) {
             expected
         );
     }
+
+    let unknown = "<tool_call>\n<function=unknown>\n</function>\n</tool_call>";
+    let tokens = tokenizer.encode(unknown, SpecialTokens::Recognize).unwrap();
+    let state = vocab.bind(&plan.grammar, &plan.prefix).unwrap();
+    assert!(state.advance(&tokens).is_err());
+}
+
+#[test]
+fn qwen_keeps_call_distinct_from_the_tool_call_rule() {
+    check_qwen_calls(
+        vec![
+            tool("open_session", json!({"type":"object","properties":{}})),
+            tool("call", json!({"type":"object","properties":{}})),
+        ],
+        &[("open_session", "", json!({})), ("call", "", json!({}))],
+    );
 }
 
 #[test]

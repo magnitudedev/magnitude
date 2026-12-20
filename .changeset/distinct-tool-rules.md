@@ -2,4 +2,4 @@
 "@magnitudedev/cli": patch
 ---
 
-Keep tool calls and arguments distinct when their names differ only in punctuation or contain non-ASCII characters.
+Fix tool calls failing when tool or parameter names collide with each other or with internal grammar rules.
