@@ -1,5 +1,28 @@
 # @magnitudedev/cli
 
+## 0.3.43
+
+### Patch Changes
+
+- [`de6aaad`](https://github.com/magnitudedev/magnitude/commit/de6aaadd9a6ff752df36bac5da15b951374c6735) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Support upstream `llama.cpp` and community `ergo.cpp` Amazon Ergo GGUF tokenizers and tensor layouts with bit-exact tokenization parity, and show the Amazon logo for Ergo in Supported families, Explore search results, and Your models.
+
+- [`a479d86`](https://github.com/magnitudedev/magnitude/commit/a479d862ae6c01961a20a9a9d4aa1d614746c32f) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Keep recommended Explore models assessed and `Magnitude Picks` populated while downloading or after a failed/interrupted download instead of evicting their assessment and dropping `recommendations.complete` to `false`.
+
+- [`3711a6e`](https://github.com/magnitudedev/magnitude/commit/3711a6e2ff07550f6713f58f35a70d365133b054) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix intermittent non-finite attention decode outputs on Apple Silicon Metal 4 (`attention_decode_k8v4` and `attention_decode_shared`, Issue [#718](https://github.com/magnitudedev/magnitude/issues/718)) and clamp BF16 decode query/fresh operands to F16 range:
+
+  - Stage `simdgroup_matrix` output fragments through each simdgroup's share of existing threadgroup memory via `simdgroup_store` and publish coalesced rows to `partials` (and `statistics` via lanes `0..7`) in Metal `decode_matrix` (`DIRECT`) and `decode_shared`, eliminating direct `output[...].thread_elements()[0/1]` scattered device stores that intermittently dropped upper-half-simdgroup (`lanes 16..31`, matrix rows `fm = 4..7`) writes on Apple M5 Pro / Metal 4 when active partition counts are high (`active >= 43`, e.g. Nano sparse attention `top_k = 2048` at `SPAN = 32` or 4,096 keys at `SPAN = 64`), leaking stale scratch `partials`/`statistics` into merge.
+  - Clamp BF16 queries and fresh K/V operands through `prefill_operand<KeyOperand>` (`[-65504.0f, 65504.0f]`) before converting to `half` in Metal `decode_matrix`, `decode_matrix_fresh`, and `decode_shared` so finite BF16 queries with `|q| > 65504` on unnormalized-query (`NQ = 0`) models do not overflow `half` to `±Inf`.
+
+- [`61baf26`](https://github.com/magnitudedev/magnitude/commit/61baf266c2aa6fb652c0034a45cdc9a820d91adf) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix the Windows desktop installer failing with error 3 (`ERROR_PATH_NOT_FOUND`) when installing to a custom folder on a fresh Windows profile where `%LOCALAPPDATA%\Programs` does not exist yet:
+
+  - Reuse the installer's reparse-safe `ensure_parent_directory` helper in `InstallCliLauncher` so missing parent directories of `%LOCALAPPDATA%\Programs\Magnitude CLI` are created with standard inherited ACLs (and junction/reparse parents are rejected) before creating and validating the private `Magnitude CLI` leaf directory.
+  - Trigger the `Desktop native ownership` (`windows-job-containment`) and `Hosted update acceptance` CI workflows on changes to `packages/release/native/**`, `packages/release/resources/windows/**`, `packages/release/scripts/build/windows-installer.ps1`, and `packages/release/scripts/test-windows-installer.ps1`.
+
+- [`b191dda`](https://github.com/magnitudedev/magnitude/commit/b191dda7974492d0e2e069cf32d7404d0f72d09d) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Harden Windows silent `/S` desktop auto-updates against transient NTFS file/directory locks, premature handoff before OS process exit, and low-disk-space failures:
+  - Retry transient Windows NTFS handle locks (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`) with bounded backoff across `MagnitudeInstallGuard.dll` directory renames (`BeginReplacement`, `RollbackReplacement`, `RecoverReplacement`, `InstallCliLauncher`), `DELETE`-requested directory opens, and fresh-install stage publication (`CommitStage`).
+  - Add a pre-flight `CheckDiskSpace` check in `MagnitudeInstallGuard.dll` and `desktop.nsi` (plus mid-extraction fallback) using NSIS `SectionGetSize`, preserving distinct Win32 exit codes (`112` for `ERROR_DISK_FULL`, `32` for `ERROR_SHARING_VIOLATION`) in `.onInstFailed` and mapping them to actionable failure messages in both silent and foreground Windows updaters (as well as `ENOSPC` during update-helper staging).
+  - Pass the retiring desktop `ownerPid` through `WindowsUpdateHandoffRequest` and observe it via `WindowsProcessObserver` before acknowledging handoff readiness so the update helper waits for actual OS process termination after Electron closes its stdin pipe before invoking `magnitude-setup.exe /S`.
+
 ## 0.3.42
 
 ### Patch Changes
