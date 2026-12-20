@@ -11,6 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { signUpdateRelease } from "../../../release/src/hosted-update/release"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
 import { WindowsInstallerVerifier } from "../desktop-native/windows-update-signature"
+import { WINDOWS_INSTALLER_EXIT_DISK_FULL, WINDOWS_INSTALLER_EXIT_FILES_IN_USE } from "../desktop-native/windows-update-handoff"
 import { completeWindowsForegroundUpdate } from "./windows-foreground-update"
 
 const events: string[] = []
@@ -64,8 +65,14 @@ test("releases application ownership while retaining installation admission thro
 test("permits an explicit retry of an attempted preparation", async () => {
   expect(await run({ attempted: true })).toMatchObject({ _tag: "Right", right: true })
 })
-test.each([{ installerCode: 1 }, { version: "0.1.5" }])("retains failed preparation instead of continuing: %j", async options => {
-  expect(await run(options)).toMatchObject({ _tag: "Left" })
+test.each([
+  { installerCode: 1, expectedMessage: "The Windows installer could not finish. Retry with `magnitude update install`." },
+  { installerCode: WINDOWS_INSTALLER_EXIT_DISK_FULL, expectedMessage: "Not enough free disk space to install the application update. Free up disk space and try again." },
+  { installerCode: WINDOWS_INSTALLER_EXIT_FILES_IN_USE, expectedMessage: "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again." },
+  { version: "0.1.5", expectedMessage: "The installed application does not report the prepared update version. Retry the installation." },
+])("retains failed preparation instead of continuing: %j", async options => {
+  const result = await run(options)
+  expect(result).toMatchObject({ _tag: "Left", left: { message: options.expectedMessage } })
   expect(events).toContain("failure")
   expect(events).not.toContain("complete")
   expect(events).not.toContain("discard")

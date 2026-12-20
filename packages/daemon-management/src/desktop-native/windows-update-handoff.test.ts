@@ -5,7 +5,7 @@ import { spawn } from "node:child_process"
 import { PassThrough, Writable } from "node:stream"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { UpdateRelease } from "@magnitudedev/release/hosted-update"
-import { completeWindowsUpdateHandoff, startWindowsUpdateHandoff, WindowsUpdateHandoffRequest, relaunchWindowsAfterUpdate } from "./windows-update-handoff"
+import { completeWindowsUpdateHandoff, startWindowsUpdateHandoff, WindowsUpdateHandoffRequest, relaunchWindowsAfterUpdate, WINDOWS_INSTALLER_EXIT_DISK_FULL, WINDOWS_INSTALLER_EXIT_FILES_IN_USE } from "./windows-update-handoff"
 
 import { PreparedUpdate } from "./prepared-update"
 import { BunContext } from "@effect/platform-bun"
@@ -34,8 +34,13 @@ describe("Windows update handoff", () => {
     { helperDirectory: request.helperDirectory + "\\..\\other" },
     { applicationPath: "\\\\server\\share\\Magnitude.exe" },
     { applicationPath: "C:\\Windows\\cmd.exe" },
+    { ownerPid: 0 },
+    { ownerPid: -1 },
   ])("rejects an unrelated or redirected handoff path", change => {
     expect(Schema.decodeUnknownEither(WindowsUpdateHandoffRequest)({ ...request, ...change })._tag).toBe("Left")
+  })
+  it("accepts an optional positive ownerPid for OS process-exit synchronization", () => {
+    expect(Schema.decodeUnknownEither(WindowsUpdateHandoffRequest)({ ...request, ownerPid: 4242 })._tag).toBe("Right")
   })
   it("waits for helper readiness while keeping the owner's lifetime pipe open", async () => {
     const stdout = new PassThrough()
@@ -67,7 +72,12 @@ describe("Windows update handoff", () => {
     expect(stdin.destroyed).toBe(true)
     expect(stdout.destroyed).toBe(true)
   })
-  it.each([0, 1])("records installer exit %s before relaunch and leaves helper cleanup to the new desktop", async code => {
+  it.each([
+    { code: 0, expectedReason: undefined },
+    { code: 1, expectedReason: "The application update installer could not finish. Check for updates to retry." },
+    { code: WINDOWS_INSTALLER_EXIT_DISK_FULL, expectedReason: "Not enough free disk space to install the application update. Free up disk space and try again." },
+    { code: WINDOWS_INSTALLER_EXIT_FILES_IN_USE, expectedReason: "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again." },
+  ])("records installer exit $code before relaunch and leaves helper cleanup to the new desktop", async ({ code, expectedReason }) => {
     const directory = await mkdtemp(join(tmpdir(), "windows-update-result-"))
     const attempt = { ...request, dataDirectory: directory }
     await mkdir(join(directory, "updates"))
@@ -94,6 +104,10 @@ describe("Windows update handoff", () => {
     expect(events).toEqual(["installer exited"])
     const saved = Schema.decodeUnknownSync(Schema.parseJson(PreparedUpdate))(await readFile(join(directory, "updates", "update.json"), "utf8"))
     expect(saved.installation._tag).toBe(code === 0 ? "Attempted" : "Failed")
+    if (saved.installation._tag === "Failed") {
+      expect(saved.installation.kind).toBe("install")
+      expect(saved.installation.reason).toBe(expectedReason)
+    }
     await rm(directory, { recursive: true, force: true })
     await Effect.runPromise(relaunchWindowsAfterUpdate(request))
     expect(vi.mocked(spawn).mock.calls[0]?.slice(0, 2)).toEqual([request.applicationPath, ["--background"]])

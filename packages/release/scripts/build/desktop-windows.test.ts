@@ -82,8 +82,16 @@ describe("Windows installer stage", () => {
     expect(onInit).toContain("Download the Windows ARM64 installer instead.")
     expect(onInit).toContain("Download the Windows x64 installer instead.")
   })
-    it("removes the stage after a fresh install moves the payload out", () => {
-    const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'))
+  it("checks free disk space before creating a stage and preserves custom exit codes on failure", () => {
+    const check = install.indexOf('::CheckDiskSpace(w "$INSTDIR", i $0)')
+    const stage = install.indexOf("::CreateStage(")
+    expect(check).toBeGreaterThan(-1)
+    expect(stage).toBeGreaterThan(check)
+    const onInstFailed = script.slice(script.indexOf("Function .onInstFailed"), script.indexOf("FunctionEnd", script.indexOf("Function .onInstFailed")))
+    expect(onInstFailed).toContain("SetErrorLevel $ExitCode")
+  })
+  it("removes the stage after a fresh install moves the payload out", () => {
+    const fresh = install.slice(install.indexOf('::CommitStage(w "$INSTDIR")'))
     expect(fresh.slice(0, fresh.indexOf("ClearErrors"))).toContain("Call CleanupStage")
   })
   it("removes the stage after a committed update, and keeps it while previous files remain for a retry", () => {
@@ -91,7 +99,7 @@ describe("Windows installer stage", () => {
     expect(finish).toMatch(/\$\{If\} \$0 != 0[^]*StrCpy \$Stage ""\s*\$\{Else\}\s*Call CleanupStage\s*\$\{EndIf\}/)
   })
   it("keeps the stage through an update over an installed version until the previous files are retired", () => {
-    const update = install.slice(install.indexOf('${If} $PreviousVersion != ""'), install.indexOf('Rename "$Stage" "$INSTDIR"'))
+    const update = install.slice(install.indexOf('${If} $PreviousVersion != ""'), install.indexOf('::CommitStage(w "$INSTDIR")'))
     const begin = update.indexOf("::BeginReplacement(")
     const finish = update.indexOf("::FinishReplacement(")
     expect(begin).toBeGreaterThan(-1)
@@ -109,8 +117,8 @@ describe("Windows installer stage", () => {
     expect(script).toContain('!define MUI_ICON "Magnitude.ico"')
     expect(script).toContain('!define MUI_UNICON "Magnitude.ico"')
     expect(script).not.toMatch(/^\s*(Icon|UninstallIcon)\s+/m)
-    const update = install.slice(install.indexOf('${If} $PreviousVersion != ""'), install.indexOf('Rename "$Stage" "$INSTDIR"'))
-    const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'), install.indexOf("replacementRegistrationFailed:"))
+    const update = install.slice(install.indexOf('${If} $PreviousVersion != ""'), install.indexOf('::CommitStage(w "$INSTDIR")'))
+    const fresh = install.slice(install.indexOf('::CommitStage(w "$INSTDIR")'), install.indexOf("replacementRegistrationFailed:"))
     expect(update).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')
     expect(update.indexOf('"DisplayIcon"')).toBeLessThan(update.indexOf('"DisplayVersion"'))
     expect(fresh).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')

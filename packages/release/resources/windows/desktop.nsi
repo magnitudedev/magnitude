@@ -10,6 +10,7 @@ SetCompressor zlib
 !include "LogicLib.nsh"
 Var Stage
 Var PreviousVersion
+Var ExitCode
 !define MUI_ICON "Magnitude.ico"
 !define MUI_UNICON "Magnitude.ico"
 !define MUI_ABORTWARNING
@@ -132,9 +133,22 @@ done:
 FunctionEnd
 Function .onInstFailed
   Call CleanupStage
+  ${If} $ExitCode != ""
+  ${AndIf} $ExitCode != "0"
+    SetErrorLevel $ExitCode
+  ${EndIf}
 FunctionEnd
-Section "Magnitude"
+Section "Magnitude" SEC_MAGNITUDE
   Call ValidateDestination
+  SectionGetSize ${SEC_MAGNITUDE} $0
+  IntOp $0 $0 + 65536
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CheckDiskSpace(w "$INSTDIR", i $0) i .r1'
+  ${If} $1 == 112
+    StrCpy $ExitCode 112
+    MessageBox MB_OK|MB_ICONSTOP "Not enough free disk space on the installation drive. Free up space and run setup again." /SD IDOK
+    SetErrorLevel 112
+    Abort
+  ${EndIf}
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CreateStage(w "$INSTDIR", w .r9, i 1024) i .r0'
   ${If} $0 != 0
     SetErrorLevel 1
@@ -156,6 +170,11 @@ Section "Magnitude"
   ${If} $PreviousVersion != ""
     System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::BeginReplacement(w "$INSTDIR", w "$PreviousVersion", w "${MAGNITUDE_VERSION}") i .r0'
     ${If} $0 != 0
+      ${If} $0 == 5
+      ${OrIf} $0 == 32
+      ${OrIf} $0 == 33
+        StrCpy $ExitCode 32
+      ${EndIf}
       Goto stageFailed
     ${EndIf}
     ClearErrors
@@ -178,8 +197,15 @@ Section "Magnitude"
     ${EndIf}
     Goto installed
   ${EndIf}
-  Rename "$Stage" "$INSTDIR"
-  IfErrors stageFailed
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CommitStage(w "$INSTDIR") i .r0'
+  ${If} $0 != 0
+    ${If} $0 == 5
+    ${OrIf} $0 == 32
+    ${OrIf} $0 == 33
+      StrCpy $ExitCode 32
+    ${EndIf}
+    Goto stageFailed
+  ${EndIf}
   ; Only the empty stage container remains; remove it so a fresh install leaves nothing behind.
   Call CleanupStage
   ClearErrors
@@ -227,9 +253,20 @@ registrationFailed:
   SetErrorLevel 1
   Abort "Application registration is incomplete. Run $INSTDIR\Uninstall Magnitude.exe before reinstalling."
 stageFailed:
+  ${If} $ExitCode == ""
+    System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::CheckDiskSpace(w "$INSTDIR", i 65536) i .r1'
+    ${If} $1 == 112
+      StrCpy $ExitCode 112
+    ${EndIf}
+  ${EndIf}
   Call CleanupStage
-  SetErrorLevel 1
-  Abort "Setup could not complete. Installation files were retained for recovery. Close applications using them and run setup again."
+  ${If} $ExitCode == 112
+    SetErrorLevel 112
+    Abort "Not enough free disk space on the installation drive. Free up space and run setup again."
+  ${Else}
+    SetErrorLevel 1
+    Abort "Setup could not complete. Installation files were retained for recovery. Close applications using them and run setup again."
+  ${EndIf}
 installed:
   ; Earlier versions registered magnitude:// links; remove that registration while it still names this installation.
   ReadRegStr $9 HKCU "${PROTOCOLKEY}\shell\open\command" ""

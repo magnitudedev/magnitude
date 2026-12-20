@@ -124,6 +124,29 @@ static void require_stage_accepts_renames(LPCWSTR payload, const char *message) 
   require(pointer != NULL && sizeof(pointer) == sizeof(variable), "resolve " name); \
   memcpy(&variable, &pointer, sizeof(variable)); \
 } while (0)
+typedef struct {
+  HANDLE handle;
+  DWORD delayMs;
+} delayed_close_args;
+
+static DWORD WINAPI delayed_close_thread(LPVOID parameter) {
+  delayed_close_args *args = (delayed_close_args *)parameter;
+  Sleep(args->delayMs);
+  CloseHandle(args->handle);
+  free(args);
+  return 0;
+}
+
+static HANDLE close_handle_after(HANDLE handle, DWORD delayMs) {
+  delayed_close_args *args = calloc(1, sizeof(*args));
+  require(args != NULL, "allocate delayed close args");
+  args->handle = handle;
+  args->delayMs = delayMs;
+  HANDLE thread = CreateThread(NULL, 0, delayed_close_thread, args, 0, NULL);
+  require(thread != NULL, "spawn delayed close thread");
+  return thread;
+}
+
 static void check_replacement(HMODULE library) {
   DWORD (WINAPI *hold)(void), (WINAPI *rollback)(void), (WINAPI *retire_previous)(LPCWSTR), (WINAPI *cleanup)(void);
   DWORD (WINAPI *create_stage)(LPCWSTR, LPWSTR, DWORD);
@@ -132,6 +155,8 @@ static void check_replacement(HMODULE library) {
   DWORD (WINAPI *validate)(LPCWSTR, LPCWSTR), (WINAPI *recover)(LPCWSTR, LPCWSTR);
   DWORD (WINAPI *validate_destination)(LPCWSTR, LPCWSTR);
   DWORD (WINAPI *remove_commands)(LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, DWORD);
+  DWORD (WINAPI *commit_stage)(LPCWSTR);
+  DWORD (WINAPI *check_disk_space)(LPCWSTR, DWORD);
   RESOLVE_FUNCTION(library, hold, "HoldOwnership");
   RESOLVE_FUNCTION(library, create_stage, "CreateStage");
   RESOLVE_FUNCTION(library, begin, "BeginReplacement");
@@ -144,6 +169,8 @@ static void check_replacement(HMODULE library) {
   RESOLVE_FUNCTION(library, recover, "RecoverReplacement");
   RESOLVE_FUNCTION(library, validate_destination, "ValidateCliDestination");
   RESOLVE_FUNCTION(library, remove_commands, "RemovePreviousCliCommands");
+  RESOLVE_FUNCTION(library, commit_stage, "CommitStage");
+  RESOLVE_FUNCTION(library, check_disk_space, "CheckDiskSpace");
   WCHAR originalState[4096];
   DWORD stateLength = GetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState, 4096);
   require(stateLength > 0 && stateLength < 4096, "isolated test state directory");
@@ -195,7 +222,22 @@ static void check_replacement(HMODULE library) {
   require_success(rollback(), "roll back unpublished registration");
   require(validate(root, L"1.2.3") == ERROR_SUCCESS, "rollback restores old version");
   require(validate(payload, L"1.2.4") == ERROR_SUCCESS, "rollback retains staged new version");
-  require_success(begin(root, L"1.2.3", L"1.2.4"), "retry replacement after rollback");
+  /* Transient file and directory locks (exiting child processes, antivirus scanners)
+     must be retried across BeginReplacement instead of aborting on the first attempt. */
+  swprintf(file, 4096, L"%ls\\Magnitude.exe", root);
+  HANDLE lockedFile = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(lockedFile != INVALID_HANDLE_VALUE, "open transient file lock fixture");
+  HANDLE lockReleaser = close_handle_after(lockedFile, 250);
+  require_success(begin(root, L"1.2.3", L"1.2.4"), "retry replacement past transient locked file");
+  require(WaitForSingleObject(lockReleaser, 5000) == WAIT_OBJECT_0, "wait for file lock releaser");
+  CloseHandle(lockReleaser);
+  require_success(rollback(), "roll back after transient file lock test");
+  HANDLE lockedDir = CreateFileW(root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  require(lockedDir != INVALID_HANDLE_VALUE, "open transient directory lock fixture");
+  HANDLE dirReleaser = close_handle_after(lockedDir, 250);
+  require_success(begin(root, L"1.2.3", L"1.2.4"), "retry replacement past transient directory lock");
+  require(WaitForSingleObject(dirReleaser, 5000) == WAIT_OBJECT_0, "wait for directory lock releaser");
+  CloseHandle(dirReleaser);
   require_success(finish(L"1.2.3"), "retire exact old inventory after commit");
   require(validate(root, L"1.2.4") == ERROR_SUCCESS, "committed replacement has complete new inventory");
   require_success(cleanup(), "remove the stage after a committed replacement");
@@ -205,6 +247,27 @@ static void check_replacement(HMODULE library) {
   swprintf(file, 4096, L"%ls\\resources\\installation-files.txt", root); require(DeleteFileW(file), "remove new fixture inventory");
   swprintf(file, 4096, L"%ls\\resources", root); require(RemoveDirectoryW(file), "remove new fixture resources");
   require(RemoveDirectoryW(root), "remove empty replacement fixture");
+
+  /* Fresh install CommitStage retries transient locks on the staged payload too. */
+  require_success(check_disk_space(root, 1), "check_disk_space accepts 1 KiB on missing nested destination");
+  ULARGE_INTEGER freeBytes = {0};
+  require(GetDiskFreeSpaceExW(parent, &freeBytes, NULL, NULL), "query fixture drive free space");
+  ULONGLONG availableKiB = freeBytes.QuadPart / 1024ULL;
+  if (availableKiB < 0xFFF00000ULL) {
+    require(check_disk_space(root, (DWORD)(availableKiB + 1024ULL)) == ERROR_DISK_FULL, "check_disk_space rejects insufficient space");
+  }
+  require_success(create_stage(root, payload, 4096), "create stage for CommitStage lock test");
+  fill_installation(payload, L"1.2.5");
+  swprintf(file, 4096, L"%ls\\Magnitude.exe", payload);
+  HANDLE stageLock = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(stageLock != INVALID_HANDLE_VALUE, "open transient stage file lock");
+  HANDLE stageReleaser = close_handle_after(stageLock, 250);
+  require_success(commit_stage(root), "commit fresh installation stage past transient lock");
+  require(WaitForSingleObject(stageReleaser, 5000) == WAIT_OBJECT_0, "wait for stage lock releaser");
+  CloseHandle(stageReleaser);
+  require_success(cleanup(), "clean stage after CommitStage");
+  require(validate(root, L"1.2.5") == ERROR_SUCCESS, "CommitStage published valid fresh installation");
+  remove_installation_fixture(root);
 
   /* A crash before marker creation, or a failed final directory removal, leaves this state. */
   WCHAR stage[4096], unrelated[4096];
