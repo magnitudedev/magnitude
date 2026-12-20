@@ -417,6 +417,13 @@ impl HeadTransaction {
         &self.operation
     }
 
+    pub(crate) fn entered_rows(&self) -> usize {
+        match &self.operation {
+            Operation::Head { tokens, .. } => tokens.len(),
+            _ => unreachable!("HeadTransaction always wraps Operation::Head"),
+        }
+    }
+
     /// Its outcome, of exactly this transaction.
     pub(crate) fn reconcile(self, operation: &Operation, outcome: Outcome) -> Result<Drafted, String> {
         let (
@@ -993,6 +1000,34 @@ impl MethodState for DrafterState {
         self.is_drafter_yielded()
     }
 
+    fn suspend_for_yield(&mut self) {
+        let dropped_tx = match std::mem::replace(&mut self.round, RoundStage::Idle) {
+            RoundStage::Entering { transaction, .. } => transaction.entered_rows(),
+            RoundStage::Drafting(_)
+            | RoundStage::ResumeDraft(_)
+            | RoundStage::Proposed { .. }
+            | RoundStage::Idle
+            | RoundStage::Declined => 0,
+        };
+        match &mut self.history {
+            HistoryState::TargetReading { anchor, .. } => {
+                *anchor = None;
+            }
+            HistoryState::OwnHistory { tail, skipped, .. } => {
+                let dropped_tail = tail.pending_len() + usize::from(tail.has_open());
+                *tail = OwnHistoryTail::Empty;
+                *skipped = skipped
+                    .checked_add(dropped_tx)
+                    .and_then(|s| s.checked_add(dropped_tail))
+                    .expect("drafter skipped rows overflow");
+            }
+        }
+        self.priming_draft_from = None;
+        if let WidthPolicy::Adaptive(control) = &mut self.width {
+            control.abort_round();
+        }
+    }
+
     fn draft_summary(&self) -> Option<(&'static str, crate::DraftSummary)> {
         match &self.width {
             WidthPolicy::Adaptive(control) => Some((self.drafter.name(), control.summary())),
@@ -1327,12 +1362,15 @@ impl MethodState for DrafterState {
             return Propose::Tokens { acceptable, front };
         }
         let entry_bound = self.entry_bound();
+        let yielded = self.is_drafter_yielded();
         let generated = match &mut self.round {
             RoundStage::Proposed { .. } => unreachable!("handled above"),
             RoundStage::Declined | RoundStage::Entering { .. } | RoundStage::Drafting(_) => {
                 return Propose::empty();
             }
-            RoundStage::ResumeDraft(generated) if generated.get() <= selects.len() => *generated,
+            RoundStage::ResumeDraft(generated) if !yielded && generated.get() <= selects.len() => {
+                *generated
+            }
             stage @ (RoundStage::Idle | RoundStage::ResumeDraft(_)) => {
                 if selects.is_empty() {
                     return Propose::empty();
@@ -1606,6 +1644,7 @@ impl MethodState for DrafterState {
             }
         }
         let entry_bound = self.entry_bound();
+        let yielded = self.is_drafter_yielded();
         let needs_maintenance = match &mut self.history {
             HistoryState::TargetReading { position, anchor } => {
                 if anchor
@@ -1616,7 +1655,7 @@ impl MethodState for DrafterState {
                         "{name} pending anchor differs from the verified anchor"
                     ));
                 }
-                let Some(features) = verification.features else {
+                let Some(features) = verification.features.filter(|_| !yielded) else {
                     *anchor = None;
                     *position = position
                         .checked_add(accepted)
@@ -1668,6 +1707,20 @@ impl MethodState for DrafterState {
                         ));
                     }
                     _ => {}
+                }
+                if yielded {
+                    if matches!(tail, OwnHistoryTail::Entered(token) if *token != verification.inputs[0]) {
+                        return Err(format!(
+                            "{name} entered successor differs from the verified anchor"
+                        ));
+                    }
+                    let dropped = tail.pending_len() + usize::from(tail.has_open());
+                    *tail = OwnHistoryTail::Empty;
+                    *skipped = skipped
+                        .checked_add(dropped)
+                        .and_then(|s| s.checked_add(accepted))
+                        .ok_or_else(|| format!("{name} drafter position exhausted"))?;
+                    return Ok(MethodEffects::default());
                 }
                 // After a replay the last replayed row's feature selected the anchor.
                 let pending = match std::mem::replace(tail, OwnHistoryTail::Empty) {

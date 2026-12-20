@@ -3937,6 +3937,7 @@ impl<F: ProgramFamily> Service<F> {
                 )
                 .map_err(fatal)?;
         }
+        generation.observe_drafter_yielded(self.domain.drafter_is_runtime_yielded());
         let (opened_prefix, encodes) = match relieved.current {
             Ok(Some(opened)) => opened,
             Ok(None) => return Ok(Residency::Waiting(generation, Wait { at: self.epoch, on: WaitsOn::Chain })),
@@ -4069,6 +4070,10 @@ impl<F: ProgramFamily> Service<F> {
             }
             let t_prov = self.pre_submit.is_some().then(Instant::now);
             let provisioned = self.provision(&mut bindings, &mut round, group_, max_group_places);
+            if self.domain.drafter_is_runtime_yielded() {
+                self.sync_drafter_yielded_round(&round);
+                self.sync_drafter_yielded();
+            }
             if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_prov) {
                 trace.provision += t.elapsed();
             }
@@ -4194,9 +4199,7 @@ impl<F: ProgramFamily> Service<F> {
                             {
                                 Ok(freed) if freed > 0 => {
                                     self.sync_drafter_yielded();
-                                    for member in round.members.values() {
-                                        member.state.generation().observe_drafter_yielded(true);
-                                    }
+                                    self.sync_drafter_yielded_round(&round);
                                     self.advance_epoch();
                                     let _ = self.domain.close_unchained_group();
                                     if group_.lane() == crate::domain::DomainLane::Head
@@ -4634,7 +4637,7 @@ impl<F: ProgramFamily> Service<F> {
                     Membership::Started(started) => started.abandon(),
                 };
                 if runtime_yielded && generation.is_adaptive_draft() {
-                    generation.observe_drafter_yielded(true);
+                    generation.suspend_drafter_for_yield();
                 } else {
                     generation.degrade_to_plain();
                 }
@@ -4649,9 +4652,7 @@ impl<F: ProgramFamily> Service<F> {
             }
         }
         if runtime_yielded {
-            for member in round.members.values() {
-                member.state.generation().observe_drafter_yielded(true);
-            }
+            self.sync_drafter_yielded_round(round);
             self.sync_drafter_yielded();
         }
         let remaining_groups = std::mem::take(&mut round.groups);
@@ -4909,6 +4910,7 @@ impl<F: ProgramFamily> Service<F> {
         if let Err(error) = self.step(Some(&mut bindings), false) {
             return Err((Some(round.members), error));
         }
+        self.sync_drafter_yielded_round(&round);
         if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
             trace.step_boundary += t.elapsed();
         }
@@ -5879,6 +5881,15 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
         let yielded = self.domain.drafter_is_runtime_yielded();
         for req in self.requests.values() {
             req.state.generation().observe_drafter_yielded(yielded);
+        }
+    }
+}
+
+impl<F: ProgramFamily> Service<F> {
+    fn sync_drafter_yielded_round(&self, round: &Round) {
+        let yielded = self.domain.drafter_is_runtime_yielded();
+        for member in round.members.values() {
+            member.state.generation().observe_drafter_yielded(yielded);
         }
     }
 }
@@ -6965,6 +6976,262 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
 
         drop(owner);
         std::fs::remove_dir_all(&directory).expect("the fixture's directory is removed");
+    }
+
+    /// Regression test for the `b91af6965` pressure-yield unresolved-transaction
+    /// crash: when an adaptive drafter (`DFlash` / `Mtp`) has already emitted an
+    /// unresolved `Operation::Head` transaction (either `RoundStage::Entering`
+    /// from deferred prefill priming or `RoundStage::Drafting` from decode) and
+    /// `degrade_drafter()` runs while `drafter_is_runtime_yielded()` is true,
+    /// stripping the `Operation::Head` without aborting the pending transaction
+    /// in `MethodState` previously caused the very next plain decode step to
+    /// fail with `cannot observe while a drafter transaction is unresolved`.
+    #[test]
+    fn runtime_yield_degrade_drafter_aborts_unresolved_priming_and_drafting_transactions() {
+        use std::task::{Context, Poll, Waker};
+        let (directory, definition, domain, bindings) =
+            fixtures::loaded::drafted("runtime-yield-unresolved-tx");
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let test_limits = ServiceLimits {
+            conversations: std::num::NonZeroUsize::new(2).unwrap(),
+            ..limits()
+        };
+        let mut owner = Some(Owner::new(domain, bindings, test_limits, Arc::new(NoWakes)).unwrap());
+        let now = std::cell::Cell::new(0u64);
+        let step = |owner: &mut Option<Owner<magnitude_executor::NativeFamily>>| {
+            let (ran, _) = owner
+                .take()
+                .expect("owner present")
+                .run(now.get())
+                .unwrap_or_else(|e| panic!("owner stopped: {e}"));
+            *owner = Some(ran);
+            now.set(now.get() + 1_000_000);
+        };
+        let make_gen = |prompt: Vec<TokenId>, max_tokens: usize, deferred_cap: Option<usize>| {
+            let mut method_builder = magnitude_generation::Mtp::new("fixture-yield", 2).unwrap();
+            if let Some(cap) = deferred_cap {
+                method_builder = method_builder.with_deferred_prefill_priming(cap);
+            }
+            let factory: Arc<dyn magnitude_generation::Method> = Arc::new(method_builder.adaptive());
+            let prompt_len = prompt.len();
+            Generation::new_with_method(
+                prompt,
+                InputLayout::new(prompt_len, vec![]).unwrap(),
+                Options {
+                    max_tokens,
+                    output_capacity: 6,
+                    context_limit: 8,
+                    vocabulary,
+                    stop_tokens: BTreeSet::new(),
+                    suppressed_tokens: BTreeSet::new(),
+                    sampling: Sampling::Greedy,
+                    shaping: Shaping { temperature: 0.0, ..Default::default() },
+                    seed: 0,
+                    forced_quantum: 0,
+                    method: MethodChoice::Mtp { proposals: 2 },
+                    end_of_generation: EndOfGeneration::Stop,
+                    reasoning_budget: None,
+                },
+                None,
+                factory,
+            )
+            .unwrap()
+        };
+
+        // Pick a prompt token far from the fixture's greedy output token so
+        // suffix PLD lookup does not preempt neural drafting on decode step 1.
+        // Run a 1-token plain probe to learn the fixture's greedy output token.
+        let (probe_id, mut rx_probe) = owner
+            .as_mut()
+            .unwrap()
+            .admit(
+                Generation::new(
+                    vec![TokenId(1), TokenId(2)],
+                    InputLayout::new(2, vec![]).unwrap(),
+                    Options {
+                        max_tokens: 1,
+                        output_capacity: 4,
+                        context_limit: 8,
+                        vocabulary,
+                        stop_tokens: BTreeSet::new(),
+                        suppressed_tokens: BTreeSet::new(),
+                        sampling: Sampling::Greedy,
+                        shaping: Shaping { temperature: 0.0, ..Default::default() },
+                        seed: 0,
+                        forced_quantum: 0,
+                        method: MethodChoice::Plain,
+                        end_of_generation: EndOfGeneration::Stop,
+                        reasoning_budget: None,
+                    },
+                    None,
+                )
+                .unwrap(),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                now.get(),
+            )
+            .unwrap();
+        let _ = probe_id;
+        let mut avoid_token = TokenId(0);
+        for _ in 0..64 {
+            step(&mut owner);
+            let mut done = false;
+            while let Poll::Ready(Some(pub_item)) = rx_probe.poll_next(&mut Context::from_waker(Waker::noop())) {
+                match pub_item {
+                    Publication::Output(tokens) => {
+                        if let Some(first) = tokens.first() {
+                            avoid_token = first.token;
+                        }
+                    }
+                    Publication::Completed { .. } => {
+                        done = true;
+                        break;
+                    }
+                    other => panic!("probe failed: {other:?}"),
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        let prompt: Vec<TokenId> = (0..vocabulary as u32)
+            .map(TokenId)
+            .filter(|&t| t != avoid_token)
+            .take(4)
+            .collect();
+        assert_eq!(prompt.len(), 4);
+
+        // Admit two adaptive requests with credit = 1 so each pauses cleanly
+        // in `Stage::AwaitingCredit` right after prefill emits token 1:
+        // - `id_enter`: deferred priming (`cap = 1`), so next `start_round`
+        //   emits an entry-only `Operation::Head` (`RoundStage::Entering`).
+        // - `id_draft`: on-device priming, so next `start_round` emits a
+        //   drafting `Operation::Head` (`RoundStage::Drafting`).
+        let (id_enter, mut rx_enter) = owner
+            .as_mut()
+            .unwrap()
+            .admit(make_gen(prompt.clone(), 4, Some(1)), PreparedModelInput::continuation_only(), PrefixRetention::Transient, 1, now.get())
+            .unwrap();
+        let (id_draft, mut rx_draft) = owner
+            .as_mut()
+            .unwrap()
+            .admit(make_gen(prompt, 4, None), PreparedModelInput::continuation_only(), PrefixRetention::Transient, 1, now.get())
+            .unwrap();
+
+        for _ in 0..64 {
+            step(&mut owner);
+            if let Some(Owner { service, pipeline: Pipeline::Idle(_) }) = owner.as_ref() {
+                let both_prefilled = [id_enter, id_draft].iter().all(|id| {
+                    service
+                        .requests
+                        .get(id)
+                        .is_some_and(|r| r.state.generation().resident_position() == 4)
+                });
+                if both_prefilled {
+                    break;
+                }
+            }
+        }
+        for (label, rx) in [("entering-priming", &mut rx_enter), ("drafting-decode", &mut rx_draft)] {
+            let poll = rx.poll_next(&mut Context::from_waker(Waker::noop()));
+            assert!(
+                matches!(poll, Poll::Ready(Some(Publication::Output(_)))),
+                "{label}: expected first token output, got {poll:?}"
+            );
+        }
+
+        // Start each request's next round to put its unresolved `Operation::Head`
+        // (`RoundStage::Entering` for `id_enter`, `RoundStage::Drafting` for
+        // `id_draft`) into `Stage::Pending`, then runtime-yield the drafter.
+        {
+            let Owner { service, pipeline: Pipeline::Idle(bindings) } = owner.as_mut().unwrap() else {
+                panic!("expected idle owner after prefill");
+            };
+            for (label, id, expect_empty_proposals) in [
+                ("entering-priming", id_enter, true),
+                ("drafting-decode", id_draft, false),
+            ] {
+                let Request { record, state } = service.requests.remove(&id).unwrap();
+                let State::Between(gen, _) = state else {
+                    panic!("{label}: expected Between state after prefill");
+                };
+                let (gen, head_ops) = match gen.start_round(id, 4, FrontGrant::UpTo(0)) {
+                    Ok(RoundStart::Method(gen, ops)) => (gen, ops),
+                    Ok(RoundStart::Target(started)) => panic!(
+                        "{label}: expected unresolved Head op, got Target ({:?}, generated={:?})",
+                        started.round_forward().kind,
+                        started.generation().generated()
+                    ),
+                    Err((_, e)) => panic!("{label}: start_round failed: {e}"),
+                };
+                assert_eq!(
+                    matches!(&head_ops[0], Operation::Head { proposals, .. } if proposals.is_empty()),
+                    expect_empty_proposals,
+                    "{label}: unexpected Head op kind: {:?}",
+                    head_ops[0]
+                );
+                let work = Work::new(head_ops).expect("non-empty head ops");
+                service.requests.insert(
+                    id,
+                    Request {
+                        record,
+                        state: State::Between(gen, Stage::Pending(work, None)),
+                    },
+                );
+            }
+            let freed = service
+                .domain
+                .yield_drafter_under_pressure(bindings, "test pressure yield")
+                .unwrap();
+            assert!(freed > 0, "fixture drafter must be runtime-yieldable");
+            assert!(service.domain.drafter_is_runtime_yielded());
+        }
+
+        // Resume serving: `degrade_drafter` strips both `Operation::Head` ops
+        // under `runtime_yielded = true` and MUST abort both unresolved
+        // transactions so both requests complete all 4 tokens cleanly.
+        let mut done_enter = None;
+        let mut done_draft = None;
+        for _ in 0..256 {
+            step(&mut owner);
+            let mut drained = false;
+            for (slot, rx) in [(&mut done_enter, &mut rx_enter), (&mut done_draft, &mut rx_draft)] {
+                while let Poll::Ready(Some(publication)) = rx.poll_next(&mut Context::from_waker(Waker::noop())) {
+                    match publication {
+                        Publication::Output(_) => drained = true,
+                        terminal => {
+                            *slot = Some(terminal);
+                            break;
+                        }
+                    }
+                }
+            }
+            if drained {
+                if let Some(Owner { service, .. }) = owner.as_mut() {
+                    for req in service.requests.values_mut() {
+                        if let State::Between(_, stage @ Stage::AwaitingCredit) = &mut req.state {
+                            *stage = Stage::Ready;
+                        }
+                    }
+                }
+            }
+            if done_enter.is_some() && done_draft.is_some() {
+                break;
+            }
+        }
+        for (label, terminal) in [("entering-priming", done_enter), ("drafting-decode", done_draft)] {
+            match terminal {
+                Some(Publication::Completed { usage, .. }) => {
+                    assert_eq!(usage.completion_tokens, 4, "{label}: must complete all 4 tokens");
+                }
+                other => panic!(
+                    "{label}: adaptive request degraded under runtime drafter yield must complete cleanly, got {other:?}"
+                ),
+            }
+        }
+        drop(owner);
+        std::fs::remove_dir_all(&directory).expect("fixture directory removed");
     }
 
     /// End-to-end scheduler regression for issue #675: when a chaining load
