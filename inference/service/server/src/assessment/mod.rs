@@ -160,14 +160,20 @@ fn model_candidates(
         seen.insert(model.model_id.clone());
     }
     for model in local_models {
-        seen.insert(model.model_id.clone());
-        if let LocalModelState::Ready { model: ready, .. } = model.state {
-            candidates.push((
-                ModelAssessmentSubject {
-                    model_id: model.model_id,
-                },
-                ready.profile,
-            ));
+        match model.state {
+            LocalModelState::Ready { model: ready, .. } => {
+                seen.insert(model.model_id.clone());
+                candidates.push((
+                    ModelAssessmentSubject {
+                        model_id: model.model_id,
+                    },
+                    ready.profile,
+                ));
+            }
+            LocalModelState::Unavailable { .. } => {
+                seen.insert(model.model_id.clone());
+            }
+            LocalModelState::NotInstalled => {}
         }
     }
     for explore in explore_models {
@@ -1923,6 +1929,156 @@ mod tests {
             background_assessment_concurrency() <= 2,
             "background assessment concurrency ({}) must be <= 2 so assessments + seismic-pool stay within background budget",
             background_assessment_concurrency()
+        );
+    }
+
+    #[test]
+    fn model_candidates_retains_not_installed_explore_model_and_excludes_unavailable_and_hidden() {
+        use magnitude_service_contracts::models::{
+            ExploreQuant, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LabId,
+            LocalModelOrigin, ModelDeveloper, ModelFailure, ModelInstallationOwnership,
+            ModelMetadata, ModelParameterization, ModelReleaseDate, ReadyModel,
+            ResolvedModelInstallation,
+        };
+
+        let make_ready_model = |context_length: u32| ReadyModel {
+            metadata: ModelMetadata {
+                format: "gguf".to_owned(),
+                architecture: "llama".to_owned(),
+                quantization: "q4_k_m".to_owned(),
+                quantization_name: "Q4_K_M".to_owned(),
+                storage_bytes: 1_000,
+                maximum_context_length: Some(context_length),
+            },
+            profile: ServingProfile { context_length },
+            speculative_method: None,
+        };
+        let make_explore = |id: &ModelId, context_length: u32| ExploreModel {
+            id: id.clone(),
+            group_id: "test-group".to_owned(),
+            display_name: "Test Model".to_owned(),
+            variant_label: "Q4".to_owned(),
+            description: String::new(),
+            release_date: ModelReleaseDate::new("2026-01-01").expect("release date"),
+            license: "apache-2.0".to_owned(),
+            source_urls: Vec::new(),
+            parameterization: ModelParameterization::Dense {
+                total_parameters: 1,
+            },
+            developer: ModelDeveloper {
+                lab: LabId("test".to_owned()),
+                name: "Test".to_owned(),
+                country: "US".to_owned(),
+            },
+            intelligence: 1,
+            quant: ExploreQuant {
+                repository: HuggingFaceRepositoryId::new("test/model-GGUF".to_owned())
+                    .expect("repo"),
+                path: HuggingFaceArtifactSelector::new("model-Q4_K_M.gguf".to_owned())
+                    .expect("path"),
+                revision: "rev1".to_owned(),
+                name: "Q4_K_M".to_owned(),
+                projector: None,
+                download_bytes: 1_000,
+            },
+            quantization_aware: false,
+            desired: make_ready_model(context_length),
+            drafter: None,
+            legacy_aliases: Vec::new(),
+        };
+        let make_local = |id: &ModelId, state: LocalModelState| LocalModel {
+            model_id: id.clone(),
+            origin: LocalModelOrigin::Added {
+                repository: HuggingFaceRepositoryId::new("test/model-GGUF".to_owned())
+                    .expect("repo"),
+                commit: "rev1".to_owned(),
+            },
+            display_name: "Test Model".to_owned(),
+            variant_label: None,
+            variant_of: None,
+            developer: None,
+            files: Vec::new(),
+            size_bytes: 0,
+            projector: None,
+            drafter: None,
+            drafter_pending: false,
+            drafter_withheld: false,
+            drafter_withheld_reason: None,
+            recommended_drafter: None,
+            license: None,
+            profile: ServingProfile {
+                context_length: 8_192,
+            },
+            context_choice: ContextChoice::Auto,
+            state,
+            update_commit: None,
+            legacy_aliases: Vec::new(),
+        };
+        let installation = ResolvedModelInstallation::Resolved {
+            installed_bytes: 1_000,
+            primary_path: PathBuf::from("/test/model.gguf"),
+            ownership: ModelInstallationOwnership::Magnitude,
+        };
+
+        let downloading_id: ModelId = "hf:test/downloading/model-q4.gguf".parse().unwrap();
+        let ready_id: ModelId = "hf:test/ready/model-q4.gguf".parse().unwrap();
+        let unavailable_id: ModelId = "hf:test/unavailable/model-q4.gguf".parse().unwrap();
+        let hidden_id: ModelId = "hf:test/hidden/model-q4.gguf".parse().unwrap();
+        let custom_not_installed_id: ModelId =
+            "hf:test/custom-only/model-q4.gguf".parse().unwrap();
+
+        let candidates = model_candidates(
+            vec![
+                make_local(&downloading_id, LocalModelState::NotInstalled),
+                make_local(
+                    &ready_id,
+                    LocalModelState::Ready {
+                        installation: installation.clone(),
+                        model: make_ready_model(16_384),
+                    },
+                ),
+                make_local(
+                    &unavailable_id,
+                    LocalModelState::Unavailable {
+                        installation,
+                        failure: ModelFailure {
+                            code: "unreadable".to_owned(),
+                            message: "unreadable".to_owned(),
+                            retryable: false,
+                        },
+                    },
+                ),
+                make_local(&custom_not_installed_id, LocalModelState::NotInstalled),
+            ],
+            vec![make_local(&hidden_id, LocalModelState::NotInstalled)],
+            vec![
+                make_explore(&downloading_id, 32_768),
+                make_explore(&ready_id, 65_536),
+                make_explore(&unavailable_id, 32_768),
+                make_explore(&hidden_id, 32_768),
+            ],
+        );
+
+        assert_eq!(
+            candidates,
+            vec![
+                (
+                    ModelAssessmentSubject {
+                        model_id: ready_id,
+                    },
+                    ServingProfile {
+                        context_length: 16_384,
+                    },
+                ),
+                (
+                    ModelAssessmentSubject {
+                        model_id: downloading_id,
+                    },
+                    ServingProfile {
+                        context_length: 32_768,
+                    },
+                ),
+            ]
         );
     }
 }

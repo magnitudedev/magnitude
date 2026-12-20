@@ -336,6 +336,13 @@ const fileStem = (path: string) => (path.split(/[\\/]/).at(-1) ?? path).replace(
 const exploreStorageBytes = (entry: ExploreModelSource, drafterWithheld: boolean): number =>
   drafterWithheld ? entry.source.quant.downloadBytes : entry.source.desired.metadata.storageBytes
 
+const exploreDesiredModel = (entry: ExploreModelSource, drafterWithheld: boolean): ReadyModel => {
+  const storageBytes = exploreStorageBytes(entry, drafterWithheld)
+  return drafterWithheld
+    ? { ...entry.source.desired, metadata: { ...entry.source.desired.metadata, storageBytes } }
+    : entry.source.desired
+}
+
 const localModelServingState = (
   profile: ReadyModel["profile"],
   ready: ReadyModel | undefined,
@@ -516,7 +523,6 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
     residencyFor(entry.id, instances, inputs.memoryDomainFold),
   )
   if (Option.isNone(acquisitionState)) return Option.none()
-  const ready = entry.source.state._tag === "Ready" ? entry.source.state.model : undefined
   const unavailable = entry.source.state._tag === "Unavailable" ? entry.source.state.failure : undefined
   const drafter = attachedDrafter(inputs)
   const drafterWithheld = Option.isNone(drafter)
@@ -528,6 +534,11 @@ export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Optio
         : undefined)
       ?? (visible?._tag === "Assessed" ? visible.drafterWithheldReason : undefined))
     : undefined
+  const ready = entry.source.state._tag === "Ready"
+    ? entry.source.state.model
+    : Option.isSome(explore) && entry.source.state._tag === "NotInstalled"
+      ? exploreDesiredModel(explore.value, drafterWithheld)
+      : undefined
   const servingState: LocalModelServingState = assessment?._tag === "Dropped"
     ? { _tag: "Failed", profile: Option.some(entry.source.profile), failure: unavailableAssessment }
     : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld)
@@ -604,9 +615,7 @@ const projectUninstalledExploreModel = (
     ? assessment.drafterWithheldReason
     : undefined
   const storageBytes = exploreStorageBytes(entry, drafterWithheld)
-  const desired = drafterWithheld
-    ? { ...entry.source.desired, metadata: { ...entry.source.desired.metadata, storageBytes } }
-    : entry.source.desired
+  const desired = exploreDesiredModel(entry, drafterWithheld)
   const targetDownload = currentDownload(related, "Target")
   const acquisitionState: LocalModelAcquisitionState = Option.match(targetDownload, {
     onNone: (): LocalModelAcquisitionState => ({ _tag: "NotInstalled" }),

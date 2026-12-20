@@ -493,8 +493,8 @@ impl CandidateEnrichment {
     /// computed from the inputs at `revision` in `environment_id` for `context_choice`, a lagging
     /// unmeasured pass never re-computes over an already-measured result for the same
     /// `(target_id, revision, context_choice)`, or, for a local result, the model already has a
-    /// Hub-reaching one for the same `context_choice`, which keeps answering until the Hub pass
-    /// recomputes it.
+    /// Hub-reaching one for the same `(target_id, context_choice)`, which keeps answering until the
+    /// Hub pass recomputes it.
     fn is_current_in(
         &self,
         key: &(ModelId, String),
@@ -516,6 +516,7 @@ impl CandidateEnrichment {
                 && entry.context_choice == context_choice)
                 || (reach == Reach::Local
                     && entry.reach == Reach::Hub
+                    && entry.target_id == key.1
                     && entry.context_choice == context_choice)
                 || (entry.target_id == key.1
                     && entry.revision == revision
@@ -545,8 +546,8 @@ impl CandidateEnrichment {
 
     /// Record a result computed at `(revision, environment_id, context_choice, measured)` with
     /// `reach`; returns whether the projection or assessment pool must be notified. A local result
-    /// never replaces a Hub-reaching one of the same `context_choice`, and a lagging unmeasured
-    /// result never regresses an already-measured result for the same
+    /// never replaces a Hub-reaching one of the same `(target_id, context_choice)`, and a lagging
+    /// unmeasured result never regresses an already-measured result for the same
     /// `(target_id, revision, context_choice)`.
     #[allow(clippy::too_many_arguments)]
     fn record_in(
@@ -578,6 +579,7 @@ impl CandidateEnrichment {
             }
             if reach == Reach::Local
                 && previous.reach == Reach::Hub
+                && previous.target_id == key.1
                 && previous.context_choice == context_choice
             {
                 return false;
@@ -1557,6 +1559,7 @@ impl ManagedModelCandidates {
             // soon as it is known, and a pass restarts as soon as the inputs or environment move.
             let mut pending = models
                 .into_iter()
+                .filter(|model| matches!(model.state, LocalModelState::Ready { .. }))
                 .map(|model| model.model_id)
                 .filter_map(|model_id| {
                     let configuration = self
@@ -7923,9 +7926,9 @@ mod tests {
             Reach::Hub,
         ));
 
-        // A later local result never overwrites a Hub result for the same model.
+        // A later local result never overwrites a Hub result for the same target.
         assert!(!enrichment.record(
-            (model_id.clone(), "target-c".to_owned()),
+            (model_id.clone(), "target-b".to_owned()),
             3,
             env_measured.clone(),
             Reach::Local,
@@ -7933,7 +7936,7 @@ mod tests {
         ));
         assert!(enrichment.knows_key(&model_id, "target-b", ContextChoice::Auto));
         assert!(enrichment.is_current(
-            &(model_id.clone(), "target-c".to_owned()),
+            &(model_id.clone(), "target-b".to_owned()),
             3,
             &env_measured,
             Reach::Local,
@@ -8610,5 +8613,79 @@ mod tests {
         assert_eq!(enrichment_retry_delay(4), std::time::Duration::from_secs(2400));
         assert_eq!(enrichment_retry_delay(8), MAX_ENRICHMENT_RETRY_DELAY);
         assert_eq!(enrichment_retry_delay(u32::MAX), MAX_ENRICHMENT_RETRY_DELAY);
+    }
+
+    #[test]
+    fn hub_enrichment_for_old_target_does_not_suppress_local_enrichment_for_new_target() {
+        let model_id: ModelId = "hf:test/explore-download/model-q4.gguf"
+            .parse()
+            .expect("model ID");
+        let env = AssessmentEnvironmentId("env-measured".to_owned());
+        let enrichment = CandidateEnrichment::default();
+        let old_target = (model_id.clone(), "catalog-target".to_owned());
+        let new_target = (model_id.clone(), "installed-target".to_owned());
+        let hub_result = CustomModelEnrichmentResult {
+            license: Some("apache-2.0".to_owned()),
+            ..CustomModelEnrichmentResult::default()
+        };
+        let local_result = CustomModelEnrichmentResult {
+            drafter_withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
+            ..CustomModelEnrichmentResult::default()
+        };
+
+        assert!(enrichment.record_in(
+            old_target.clone(),
+            1,
+            env.clone(),
+            ContextChoice::Auto,
+            true,
+            Reach::Hub,
+            hub_result,
+        ));
+        // Same target_id: Hub entry still satisfies/shields Local for the same context choice.
+        assert!(enrichment.is_current_in(
+            &old_target,
+            2,
+            &env,
+            ContextChoice::Auto,
+            true,
+            Reach::Local,
+        ));
+        assert!(!enrichment.record_in(
+            old_target,
+            2,
+            env.clone(),
+            ContextChoice::Auto,
+            true,
+            Reach::Local,
+            local_result.clone(),
+        ));
+
+        // New target_id: stale Hub entry for the old target must not suppress Local enrichment.
+        assert!(!enrichment.is_current_in(
+            &new_target,
+            2,
+            &env,
+            ContextChoice::Auto,
+            true,
+            Reach::Local,
+        ));
+        assert!(enrichment.record_in(
+            new_target.clone(),
+            2,
+            env.clone(),
+            ContextChoice::Auto,
+            true,
+            Reach::Local,
+            local_result.clone(),
+        ));
+        let results = enrichment
+            .results
+            .read()
+            .expect("candidate enrichment results lock poisoned");
+        let stored = results.get(&model_id).expect("stored");
+        assert_eq!(stored.target_id, new_target.1);
+        assert_eq!(stored.reach, Reach::Local);
+        assert_eq!(stored.result, local_result);
     }
 }
