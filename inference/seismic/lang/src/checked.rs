@@ -1739,14 +1739,24 @@ impl NativeImplementation {
     }
 
     /// Whether the configurations of the implementation are those of every
-    /// formation of it: its `where` reads no element, as it does once
-    /// instantiated at its bindings ([`Self::at_elements`]). Otherwise which
-    /// configurations are admissible depends on the bindings, and
-    /// enumerating or validating them is `Unbound`.
+    /// formation of it on every device: its `where` reads no element, as it
+    /// does once instantiated at its bindings ([`Self::at_elements`]), and no
+    /// device property, as it does once bound on a device
+    /// ([`Self::at_device`]). Otherwise which configurations are admissible
+    /// depends on the bindings or the device, and enumerating or validating
+    /// them is `Unbound`.
     fn enumerable(&self) -> Result<(), NativeSpecializationError> {
-        match self.constraint.as_ref().and_then(NativeCondition::element_read) {
+        let Some(constraint) = &self.constraint else {
+            return Ok(());
+        };
+        if let Some((element, query)) = constraint.element_read() {
+            return Err(NativeSpecializationError::Unbound(query.spelled(element)));
+        }
+        let mut devices = Vec::new();
+        constraint.device_reads(&mut devices);
+        match devices.first() {
             None => Ok(()),
-            Some((element, query)) => Err(NativeSpecializationError::Unbound(query.spelled(element))),
+            Some(name) => Err(NativeSpecializationError::Unbound(format!("device.{name}"))),
         }
     }
 
@@ -3439,9 +3449,10 @@ pub enum NativeSpecializationError {
         low: u64,
         high: u64,
     },
-    /// The `where` condition reads an element (this read), so the
-    /// configurations are those of the implementation at its bindings
-    /// ([`NativeImplementation::at_elements`]), not of the declaration.
+    /// The `where` condition reads an element or a device property (this
+    /// read), so the configurations are those of the implementation at its
+    /// bindings ([`NativeImplementation::at_elements`]) or on a device
+    /// ([`NativeImplementation::at_device`]), not of the declaration.
     Unbound(String),
 }
 
