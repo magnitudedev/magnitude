@@ -48,8 +48,9 @@ describe("skills note", () => {
 
   it("lists each skill by name and omits the note when none are installed", () => {
     const note = skillsNote([skill("meeting-notes", "Turn a transcript into notes."), skill("house-style", "Write in the house style.")], 32_768)
-    expect(note).toContain("- meeting-notes: Turn a transcript into notes.")
-    expect(note).toContain("- house-style: Write in the house style.")
+    expect(note).toContain('- meeting-notes: "Turn a transcript into notes."')
+    expect(note).toContain('- house-style: "Write in the house style."')
+    expect(note).toContain("Ignore them for ordinary conversation")
     expect(note).toContain("call the skill tool")
     expect(skillsNote([], 32_768)).toBeUndefined()
   })
@@ -60,7 +61,7 @@ describe("skills note", () => {
     expect(skillsDiffNote([a], [a], 32_768)).toBeUndefined()
     const added = skillsDiffNote([a], [a, b], 32_768)
     expect(added).toContain("Now available:")
-    expect(added).toContain("- riddle: Riddles")
+    expect(added).toContain('- riddle: "Riddles"')
     const removed = skillsDiffNote([a, b], [b], 32_768)
     expect(removed).toContain("No longer available: meeting-notes.")
   })
@@ -160,7 +161,7 @@ describe("skills in a session", () => {
     )
     expect(requests.length).toBeGreaterThanOrEqual(3)
     const first = requests[0]!
-    const noteIndex = first.findIndex((message) => textOf(message).includes("- meeting-notes: Turn a meeting transcript into notes."))
+    const noteIndex = first.findIndex((message) => textOf(message).includes('- meeting-notes: "Turn a meeting transcript into notes."'))
     const userIndex = first.findIndex((message) => textOf(message).includes("Make notes from this meeting."))
     expect(noteIndex).toBeGreaterThanOrEqual(0)
     expect(noteIndex).toBeLessThanOrEqual(userIndex)
@@ -174,7 +175,7 @@ describe("skills in a session", () => {
     expect(JSON.stringify(last.slice(0, requests[2]!.length))).toBe(JSON.stringify(requests[2]!))
     const diffMessage = last.findLast((message) => textOf(message).includes("Available skills changed:"))
     expect(diffMessage).toBeDefined()
-    expect(textOf(diffMessage!)).toContain("- riddle: Answer only in riddles.")
+    expect(textOf(diffMessage!)).toContain('- riddle: "Answer only in riddles."')
   })
 
   it("sends a picked skill's instructions with frontmatter stripped at render time", async () => {
