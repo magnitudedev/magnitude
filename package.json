@@ -85,7 +85,8 @@
   },
   "resolutions": {
     "effect": "3.21.2",
-    "@effect/platform": "0.96.1"
+    "@effect/platform": "0.96.1",
+    "cross-spawn": "7.1.2"
   },
   "trustedDependencies": [
     "electron",
