@@ -10,7 +10,7 @@ import { formatModelLoadPercentage, formatModelLoadStage, formatModelMemory, isM
 import { ApplicationHost, ApplicationHostFailed } from "./host"
 import { ApplicationRouter } from "./router"
 import { landingPage, readyToChat } from "./landing"
-import type { AddModelRequest, ApplicationPage, HostNotice, QuitFailureDecision } from "./contracts"
+import type { AddModelRequest, HostNotice, QuitFailureDecision } from "./contracts"
 import { ModelTrayPresentation, ModelTrayStatus } from "./contracts"
 
 export { AddModelRequest, ApplicationPage, type MainPage, HostAction, HostNotice, QuitFailureDecision, ModelTrayPresentation, ModelTrayStatus } from "./contracts"
@@ -106,44 +106,6 @@ const makeApplicationSession = Effect.gen(function* () {
     Stream.runForEach(router.land),
     Effect.forkScoped,
   )
-  // The model onboarding's download fetches: once it is ready it is loaded and Chat opens, so onboarding ends in a chat.
-  const onboardingDownload = Atom.keepAlive(Atom.make(Option.none<ModelId>()))
-  type OnboardingCompletion =
-    | Option.Option<ModelId>
-    | { readonly download: Option.Option<ModelId>; readonly destination: "models" | "explore" }
-
-  const completeOnboarding = Atom.keepAlive(Atom.fn((completion: OnboardingCompletion) => {
-    const download = Option.isOption(completion) ? completion : completion.download
-    const destination = Option.isOption(completion) ? undefined : completion.destination
-    return Effect.sync(() => {
-      registry.set(onboardingDismissed, true)
-      registry.set(onboardingDownload, download)
-    }).pipe(
-      Effect.zipRight(Effect.suspend(() => destination === "explore"
-        ? requestAddModel({ _tag: "Search", query: "" })
-        : destination === "models"
-          ? navigate("models")
-          : navigate(Option.getOrElse(landing(registry.get(models.state)), (): ApplicationPage => "chat")))),
-      Effect.zipRight(Mutation.execute(effectQuery.Configuration.CompleteOnboarding, {}).pipe(provideRegistry, Effect.ignore)),
-    )
-  }))
-  yield* Registry.toStream(registry, onboardingDownload).pipe(
-    Stream.filterMap((download) => download),
-    Stream.flatMap((modelId) => Registry.toStream(registry, models.state).pipe(
-      Stream.filterMap((result): Option.Option<boolean> => {
-        if (!Result.isSuccess(result)) return Option.none()
-        const model = result.value.models.find((candidate) => candidate.modelId === modelId)
-        // Ready, it is loaded; gone (cancelled) or failed, onboarding has nothing more to do.
-        return model === undefined || model.acquisitionState._tag === "InstallFailed" ? Option.some(false)
-          : readyToChat(model) ? Option.some(true) : Option.none()
-      }),
-      Stream.take(1),
-      Stream.mapEffect((ready) => Effect.sync(() => registry.set(onboardingDownload, Option.none())).pipe(
-        Effect.zipRight(ready ? models.load(modelId).pipe(Effect.zipRight(navigate("chat")), Effect.catchAll(Effect.logError)) : Effect.void))),
-    ), { switch: true }),
-    Stream.runDrain,
-    Effect.forkScoped,
-  )
   const notices = Atom.keepAlive(Atom.make<ReadonlyArray<HostNotice>>([]))
   const dismissNotice = (notice: HostNotice) => Effect.sync(() => registry.set(notices, registry.get(notices).filter(entry => entry !== notice)))
   const quitFailed = Atom.keepAlive(Atom.make(false))
@@ -154,6 +116,43 @@ const makeApplicationSession = Effect.gen(function* () {
   const requestAddModel = (request: AddModelRequest) => navigate("models").pipe(
     Effect.zipRight(Effect.sync(() => registry.set(addModelRequested, Option.some({ visit: registry.get(router.visit), request })))))
   const clearAddModelRequest = Effect.sync(() => registry.set(addModelRequested, Option.none()))
+
+  // Finishing onboarding and opening the app use the same definition of a usable model.
+  // A download may not appear in the catalog until after the dialog unmounts.
+  const scope = yield* Effect.scope
+  const completeOnboarding = Atom.keepAlive(Atom.fn((choice: Option.Option<ModelId> | "explore") => Effect.gen(function* () {
+    const inventory = registry.get(models.state)
+    const hasModel = Result.isSuccess(inventory) && inventory.value.models.some(readyToChat)
+    const chat = choice !== "explore" && hasModel
+    yield* chat ? navigate("chat") : requestAddModel({ _tag: "Search", query: "" })
+    registry.set(onboardingDismissed, true)
+    const visit = registry.get(router.visit)
+    const stillHere = () => registry.get(router.visit) === visit && registry.get(router.page) === (chat ? "chat" : "models")
+    if (choice !== "explore" && Option.isSome(choice)) {
+      const modelId = choice.value
+      yield* Registry.toStream(registry, models.state).pipe(
+        Stream.filterMap(result => Result.isSuccess(result) ? Option.some(result.value.models.find(m => m.modelId === modelId)) : Option.none()),
+        Stream.dropWhile(model => !model || model.acquisitionState._tag === "NotInstalled"),
+        Stream.filter(model => !model || model.acquisitionState._tag !== "Installing"),
+        Stream.take(1),
+        Stream.runForEach(model => Effect.gen(function* () {
+          if (!model || !readyToChat(model) || !stillHere()) return
+          yield* models.load(modelId).pipe(Effect.catchAll(Effect.logError))
+          if (!chat && stillHere()) yield* navigate("chat")
+        })),
+        Effect.forkIn(scope),
+      )
+    } else if (choice !== "explore" && !hasModel && Option.isNone(landing(inventory))) {
+      // Skip can be pressed before discovery has reported the first local model.
+      yield* Registry.toStream(registry, models.state).pipe(
+        Stream.filterMap(landing),
+        Stream.take(1),
+        Stream.runForEach(page => page === "chat" && stillHere() ? navigate("chat") : Effect.void),
+        Effect.forkIn(scope),
+      )
+    }
+    yield* Mutation.execute(effectQuery.Configuration.CompleteOnboarding, {}).pipe(provideRegistry, Effect.ignore)
+  })))
 
   if (Option.isSome(host.shell)) {
     const shell = host.shell.value
@@ -189,7 +188,6 @@ const makeApplicationSession = Effect.gen(function* () {
     mainPage: router.mainPage,
     visit: router.visit,
     onboardingPending: onboardingPending as Atom.Atom<Option.Option<boolean>>,
-    onboardingDownload: onboardingDownload as Atom.Atom<Option.Option<ModelId>>,
     navigate,
     completeOnboarding,
     notices: notices as Atom.Atom<ReadonlyArray<HostNotice>>,
