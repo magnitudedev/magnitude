@@ -859,7 +859,13 @@ fn stage_sharded_mesh_ranks(
         .map_err(internal)?;
 
     let (drafter_admitted, rank0_method) = admitted_sharded_drafter_method(manifest);
-    let max_rows = manifest.service.prefill_tokens().max(64) as u64;
+    let image_cells = magnitude_executor::image_cell_limit(&manifest.definition, magnitude_executor::MAX_IMAGE_CELLS)
+        .map_err(|error| internal(error.to_string()))?;
+    let max_rows = manifest
+        .service
+        .prefill_tokens()
+        .max(64)
+        .max(magnitude_executor::image_launch_rows(&manifest.definition, image_cells)) as u64;
     let numerical_profile = numerical_profile(manifest)?;
     let kernel_cache = open_kernel_cache(manifest)?;
     let needs_bank_planning = placement.streamed_experts
@@ -919,7 +925,6 @@ fn stage_sharded_mesh_ranks(
         if vision {
             let image_cells = magnitude_executor::image_cell_limit(
                 &manifest.definition,
-                manifest.service.launch_rows(),
                 magnitude_executor::max_image_cells(selected.info.backend()),
             )
             .map_err(|e| plan_load_error(e, &selected))?;

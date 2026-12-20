@@ -63,7 +63,7 @@ pub use resources::{
     ByPass, CPU_IMAGE_CELLS, EVALUATION_PREFILL_ROWS, FlightDepth, StepAllowances, GraphSlots, MAX_IMAGE_CELLS, NativeGraphCharge, PrefillAllowance, ResourceBytes,
     PassLaunches, ResourceCapacity, ResourceLimits, ResourcePlan, ResourcePlanner, StartupSlots,
     StateCapacityPlan, StateResourcePlan, StateStorePlan, TensorOperations, image_cell_limit,
-    max_image_cells, reads_decoded_history,
+    image_launch_rows, max_image_cells, reads_decoded_history,
 };
 pub(crate) use resources::{class_bytes, graph_demand, serial_upload_regions, state_granule, state_pool_granule};
 pub(crate) use weights::{

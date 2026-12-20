@@ -11,7 +11,7 @@ use crate::assessment::Measurements;
 use crate::options::{DraftPolicy, ExecutionManifest, ResolvedMethod, ResolvedModelPolicy};
 use magnitude_batching::MAX_CLASS_ROWS;
 use magnitude_executor::{
-    image_cell_limit, max_image_cells,
+    image_cell_limit, image_launch_rows, max_image_cells,
     platform::{self, PlatformError, SelectedDevice},
     BackendPlan, ComponentSelection,
     DraftWidths,
@@ -659,13 +659,14 @@ fn planner_inputs(
         },
         ResolvedMethod::DFlash { proposals } => PlannedMethod::DFlash { proposals, widths },
     };
-    let image_cells = image_cell_limit(
-        &manifest.definition,
-        manifest.service.launch_rows(),
-        max_image_cells(backend),
-    )
-    .map_err(ExecutionPlanningError::Plan)?;
-    let limits = resource_limits(&manifest.service, &manifest.model, image_cells, backend)?;
+    let image_cells = image_cell_limit(&manifest.definition, max_image_cells(backend))
+        .map_err(ExecutionPlanningError::Plan)?;
+    let mut service = manifest.service.clone();
+    let image_rows = image_launch_rows(&manifest.definition, image_cells);
+    if service.prefill_tokens() < image_rows {
+        service.prefill = PrefillAllowance::Explicit(image_rows);
+    }
+    let limits = resource_limits(&service, &manifest.model, image_cells, backend)?;
     Ok((selection, method, limits))
 }
 
