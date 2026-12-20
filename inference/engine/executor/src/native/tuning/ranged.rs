@@ -13,10 +13,6 @@
 //! ([`row_cuts`]), each side holding rows the case is measured at; the
 //! graph binds each range's kernel by its node's rows
 //! ([`RangedKernels`](crate::native::RangedKernels)), whatever the cuts.
-//! The decode rows, one through `VERIFY_ROWS`, are never cut: every launch
-//! they select is a row class or a staging pass, so one unit owns their
-//! arithmetic and a verification row computes the bits plain decode
-//! computes for it.
 //!
 //! A range's search is of what its rows can run and nothing else. Its
 //! points are rows of the range, and Seismic's search measures a point once
