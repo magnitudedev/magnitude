@@ -17,7 +17,6 @@ import { usePanel } from "./components/panel/state"
 import {
   ArrowLeftIcon,
   ChatCircleIcon,
-  PlusIcon,
   ArrowUpRightIcon,
   CubeIcon,
   PlugsIcon,
@@ -63,7 +62,6 @@ import { signOut, useDisconnectWarning, useRemoteAccess, viewerPlatform } from "
 import { useNarrowViewport } from "./lib/viewport"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog"
 import { ConfirmDialog } from "./components/confirm-dialog"
-import { ActionTooltip, TooltipProvider } from "./components/ui/tooltip"
 import { AppModal, ModalBody } from "./components/app-modal"
 import { SettingsStatus } from "./components/settings-status"
 import { HarnessConnections, type CommandModel } from "./components/harness-connections"
@@ -847,24 +845,12 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
   return <div className="relative flex h-screen overflow-hidden font-sans" onKeyDown={event => {
     if (drawer && event.key === "Escape") setDrawer(false)
   }}>
-    <button className="workspace-toggle workspace-icon" title={label} aria-label={label} aria-expanded={!hidden}
-      aria-controls="workspace-sidebar" onClick={() => narrow ? setDrawer(!drawer) : setCollapsed(!collapsed)}>
-      <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <rect x="1.75" y="3" width="16.5" height="14" rx="2.5" />
-        <path d="M7.2 3v14" />
-        <path className="workspace-toggle-arrow" d="m13.8 7.6-2.4 2.4 2.4 2.4" />
-      </svg>
-      {hidden && pending && <span data-update-dot aria-hidden="true" className="absolute right-0 top-0 size-2 rounded-full bg-blue-500" />}
-    </button>
     {narrow && drawer && <button aria-label="Dismiss navigation" className="absolute inset-0 z-[6] bg-black/40" onClick={() => setDrawer(false)} />}
     <nav id="workspace-sidebar" className="workspace-nav" data-drawer={narrow} aria-label="Workspace" inert={hidden} aria-hidden={hidden}>
       <div className="workspace-strip">
-        <div className="workspace-nav-head" data-window-drag-region>
-          <TooltipProvider><ActionTooltip side="bottom" label="New Chat" trigger={
-            <button aria-label="New Chat" className="workspace-icon workspace-compose" disabled={!navigate || serviceState !== "ready"}
-              onClick={() => { select(null); open("chat") }}><PlusIcon size={20} /></button>
-          } /></TooltipProvider>
-        </div>
+        <div className="workspace-nav-head" data-window-drag-region />
+        <button className="workspace-compose" disabled={!navigate || serviceState !== "ready"}
+          onClick={() => { select(null); open("chat") }}>New Chat</button>
         {link("chat", "Chat", ChatCircleIcon)}
         {link("models", "Models", CubeIcon)}
         {link("connections", "Connections", PlugsIcon)}
@@ -884,5 +870,15 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
       </div>
       {footer}
     </div>
+    {/* Electron applies drag regions in document order. Keep this hit area after both title bars. */}
+    <button className="workspace-toggle workspace-icon" title={label} aria-label={label} aria-expanded={!hidden}
+      aria-controls="workspace-sidebar" onClick={() => narrow ? setDrawer(!drawer) : setCollapsed(!collapsed)}>
+      <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="1.75" y="3" width="16.5" height="14" rx="2.5" />
+        <path d="M7.2 3v14" />
+        <path className="workspace-toggle-arrow" d="m13.8 7.6-2.4 2.4 2.4 2.4" />
+      </svg>
+      {hidden && pending && <span data-update-dot aria-hidden="true" className="absolute right-0 top-0 size-2 rounded-full bg-blue-500" />}
+    </button>
   </div>
 }

@@ -1104,6 +1104,7 @@
 :root {
  --bar:48px;
  --sidebar:clamp(214px,18vw,244px);
+ --sidebar-inset:12px;
  --hover:color-mix(in srgb,var(--ink) 6%,transparent);
  main {background:var(--paper)}
  [data-page-content]:has([aria-label=Chat]) {padding-top:0;max-width:none}
@@ -1156,7 +1157,7 @@
 .workspace-nav {width:var(--sidebar);position:absolute;inset:0 auto 0 0;overflow:clip;z-index:7}
 .workspace-nav+div {margin-left:var(--sidebar);transition:margin-left var(--slide)}
 .workspace-nav:is([inert],[data-drawer=true])+div {margin-left:0}
-.workspace-strip {padding:0 12px 14px;gap:4px;position:absolute;inset:0 0 0 auto;width:var(--sidebar);border-right:1px solid var(--line)}
+.workspace-strip {padding:0 var(--sidebar-inset) 14px;gap:4px;position:absolute;inset:0 0 0 auto;width:var(--sidebar);border-right:1px solid var(--line)}
 .workspace-nav .workspace-destination,.workspace-icon,.workspace-docs {
  display:flex;align-items:center;gap:10px;min-height:36px;padding:0 11px;line-height:1.3;font-weight:480;border-radius:8px;text-align:left;min-width:0
 }
@@ -1173,7 +1174,7 @@
 .chat-list-row .chat-list-more {position:absolute;right:4px;margin:0;background:var(--wash)}
 .chat-list-row:is(:hover,:focus-within,[data-menu=true]) .chat-list-title {padding-right:34px}
 @media(max-width:1080px) {
- .workspace-strip {padding-inline:8px}
+ :root {--sidebar-inset:8px}
 }
 
 .workspace-busy {width:7px;height:7px;flex:none;border-radius:50%;background:var(--signal);margin-inline:3px}
@@ -1236,20 +1237,26 @@
 
  }
 }
-/* The toggle and native controls stay attached to the window. Only the labelled column slides. */
+/* In the collapsed state, leave the native macOS controls clear. */
 :root {
  --toggle-x:12px;
  --slide:260ms cubic-bezier(.22,.76,.26,1);
  &[data-desktop-platform=darwin] {--toggle-x:82px}
- .workspace-toggle {position:absolute;top:8px;left:var(--toggle-x);z-index:8;color:var(--copy)}
+ .workspace-toggle {position:absolute;top:8px;left:var(--toggle-x);z-index:8;color:var(--copy);transition:left var(--slide),background-color var(--speed)}
+ .workspace-toggle[aria-expanded=true] {left:calc(var(--sidebar) - var(--sidebar-inset) - 33px)}
  .workspace-toggle:hover {background:var(--hover);color:var(--ink)}
  .workspace-toggle-arrow {transform-origin:12.6px 10px;transition:transform var(--slide)}
  .workspace-toggle[aria-expanded=false] .workspace-toggle-arrow {transform:rotateY(180deg)}
  .workspace-nav {transition:width var(--slide)}
  .workspace-nav[inert] {width:0}
- .workspace-nav-head {height:var(--bar);display:flex;flex:none;justify-content:flex-end;align-items:center;-webkit-app-region:drag}
- .workspace-compose {transition:opacity 120ms ease 145ms}
- .workspace-nav[inert] .workspace-compose {opacity:0;transition-delay:0s}
+ .workspace-nav-head {height:var(--bar);flex:none;margin-right:36px;-webkit-app-region:drag}
+ .workspace-nav .workspace-compose {
+   flex:none;height:40px;margin:2px 0 9px;border-radius:9px;background:var(--ink);color:var(--inverse);
+   font-size:14px;font-weight:590;text-align:center;transition:background-color var(--speed)
+ }
+ .workspace-nav .workspace-compose:enabled:hover {background:color-mix(in srgb,var(--ink) 86%,var(--quiet));color:var(--inverse)}
+ .workspace-nav .workspace-compose:enabled:active {background:color-mix(in srgb,var(--ink) 72%,var(--quiet))}
+ .workspace-compose:disabled {opacity:.5}
  :is([data-page-content]>h1,[data-page-content]>div:has(>[aria-label="Models view"]),[aria-label=Chat]>div:first-child) {
    padding-left:0;transition:padding-left var(--slide);background:var(--paper);position:sticky;z-index:3;
  }
@@ -1258,7 +1265,7 @@
  .workspace-nav:is([inert],[data-drawer=true])+div :is([data-page-content]>h1,[data-page-content]>div:has(>[aria-label="Models view"]),[aria-label=Chat]>div:first-child) {
    padding-left:max(0px,calc(var(--toggle-x) + 44px - var(--gutter)))
  }
- @media(prefers-reduced-motion:reduce){--slide:0s;.workspace-compose,.workspace-nav[inert] .workspace-compose{transition:none}}
+ @media(prefers-reduced-motion:reduce){--slide:0s}
 }
 
 /* Connections */
@@ -1421,7 +1428,6 @@ div:has(>.workspace-dock)::after {
 .workspace-inspector .workspace-file-action:is(:hover,:focus-visible) {color:var(--ink);background:var(--wash)}
 .workspace-document .workspace-preview:not(:has(.panel-markdown)) {padding-right:53px}
 .workspace-document .panel-markdown {padding-right:55px}
-.workspace-nav .workspace-compose {color:var(--ink)}
 .workspace-inspector {background:var(--paper)}
 .workspace-panelhead,.workspace-tabs,.workspace-tabs>div,.workspace-panelhead button,.workspace-tab-end,.workspace-add {display:flex;align-items:center;min-width:0}
 .workspace-panelhead {height:var(--bar);padding:0 9px;gap:3px;flex:none;border-bottom:1px solid var(--line);background:var(--paper);container:strip / inline-size}

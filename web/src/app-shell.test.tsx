@@ -12,13 +12,14 @@ afterAll(() => {
 })
 
 describe("AppShell", () => {
-  it("keeps the sidebar toggle outside the sliding navigation on every page", () => {
+  it("places the toggle after the draggable headers and New Chat above navigation on every page", () => {
     for (const page of ["models", "chat", "connections"] as const) {
       const html = renderToStaticMarkup(<AppShell page={page} platform="darwin"><div /></AppShell>)
-      expect(html.indexOf('aria-label="Collapse sidebar"')).toBeLessThan(html.indexOf("<nav"))
+      expect(html.indexOf('aria-label="Collapse sidebar"')).toBeGreaterThan(html.indexOf("</main>"))
+      expect(html).toMatch(/<nav [^>]+>.*>New Chat<\/button>.*aria-label="Chat".*<\/nav>/)
       expect(html).toContain('aria-controls="workspace-sidebar"')
       expect(html).toContain('id="workspace-sidebar"')
-      for (const label of ["New Chat", "Chat", "Models", "Connections", "Settings"]) expect(html).toContain('aria-label="' + label + '"')
+      for (const label of ["Chat", "Models", "Connections", "Settings"]) expect(html).toContain('aria-label="' + label + '"')
       expect(html).not.toContain(">Docs<")
     }
   })
