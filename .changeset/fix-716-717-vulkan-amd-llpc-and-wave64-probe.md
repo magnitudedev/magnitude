@@ -1,6 +1,5 @@
 ---
 "@magnitudedev/cli": patch
-"@magnitudedev/desktop": patch
 ---
 
 Fix Vulkan `AMD_PROPRIETARY` LLPC nonfinite/qualification hazards across MoE decode/sited, MTP draft, sampling, and norm kernels (#716) and harden Vulkan cross-queue/WC visibility and Wave64 logical-subgroup probing (#716, #717):
