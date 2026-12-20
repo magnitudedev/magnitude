@@ -121,6 +121,19 @@ describe("turn control", () => {
     expect(view.second.transcript.entries.some((entry) => entry._tag === "model_switched")).toBe(false)
   })
 
+  it("identifies the finished reply in the sidebar without returning the transcript", async () => {
+    const { layer } = await harness([answers("Done.")])
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* send("m1", "Hi")
+      const view = yield* until(v => !v.session.running && v.transcript.entries.some(entry => entry._tag === "step"))
+      const step = view.transcript.entries.at(-1)
+      const sessions = yield* Sessions
+      const summary = (yield* sessions.list(0, 1)).sessions[0]!
+      expect(summary.replyId).toBeDefined()
+      expect(summary.replyId).toBe(step?._tag === "step" && step.turnId)
+    }).pipe(Effect.provide(layer))))
+  })
+
   it("stops a running step by turnId, keeps its partial output, and returns pending messages", async () => {
     const { layer, requests } = await harness([hangs("Working on it"), answers("Done.")])
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
@@ -131,6 +144,7 @@ describe("turn control", () => {
       yield* until((v) => v.transcript.pending.length === 1)
       const returned = yield* Effect.flatMap(Sessions, (sessions) => sessions.stop(sessionId, turnId))
       const stopped = yield* until((view) => !view.session.running && view.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "stopped"))
+      expect((yield* (yield* Sessions).list(0, 1)).sessions[0]?.replyId).toBeUndefined()
       return { returned, stopped }
     }).pipe(Effect.provide(layer))))
     expect(result.returned.map((message) => partText(message.parts))).toEqual(["Also do this"])

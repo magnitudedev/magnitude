@@ -453,10 +453,18 @@ export const SessionsLive = Layer.scoped(
       return servedCapabilities(found)
     }).pipe(Effect.catchTag("ModelRejected", (error) => Effect.fail(invalid(error.reason))))
 
-    const listed = (record: SessionRecord): Effect.Effect<SessionSummary> =>
+    const listed = (record: SessionRecord): Effect.Effect<SessionPage["sessions"][number]> =>
       Effect.flatMap(instances.current(record.id), Option.match({
         onNone: () => Effect.succeed(summaryOf(record, { turn: { _tag: "idle" }, pending: [] })),
-        onSome: (instance) => Effect.map(instance.facade.queries.states.get(), (current) => summaryOf(record, current.turn)),
+        onSome: (instance) => Effect.map(instance.facade.queries.durable.get(), ({ turn, transcript }) => {
+          const summary = summaryOf(record, turn)
+          const last = transcript.entries.at(-1)
+          // Interrupted and failed turns end in a notice, even when they produced partial text.
+          return !summary.running && last?._tag === "step" && Option.exists(last.end, end => end.outcome._tag === "completed")
+            && last.parts.some(part => part._tag === "text" && part.text.trim().length > 0)
+            ? { ...summary, replyId: last.turnId }
+            : summary
+        }),
       }))
 
     return Sessions.of({

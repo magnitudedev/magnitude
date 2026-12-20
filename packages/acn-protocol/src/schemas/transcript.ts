@@ -139,7 +139,8 @@ export const SessionView = Schema.Struct({
 export type SessionView = typeof SessionView.Type
 
 export const SessionPage = Schema.Struct({
-  sessions: Schema.Array(SessionSummary),
+  // A live session can report a finished reply without streaming its transcript to the sidebar.
+  sessions: Schema.Array(Schema.Struct({ ...SessionSummary.fields, replyId: Schema.optional(TurnId) })),
   hasMore: Schema.Boolean,
 })
 export type SessionPage = typeof SessionPage.Type

@@ -494,13 +494,16 @@
 [data-theme=dark] .chat-list-row:hover, [data-theme=dark] .chat-list-row[data-menu=true] { background: var(--magnitude-slate-800); }
 .chat-list-row[data-current=true] { background: var(--magnitude-slate-150); }
 [data-theme=dark] .chat-list-row[data-current=true] { background: var(--magnitude-slate-800); }
-.chat-list-status { display: inline-flex; width: 12px; height: 12px; flex-shrink: 0; align-items: center; justify-content: center; color: var(--magnitude-blue-500); }
-.chat-list-title { display: flex; min-width: 0; flex: 1; align-items: center; gap: 6px; padding: 8px 10px; font-size: 13px; line-height: 16px; text-align: left; color: var(--magnitude-slate-600); }
+.chat-list-status { display:inline-flex; flex:none; width:16px; justify-content:center; color:var(--quiet); }
+.chat-list-title { display: flex; min-width: 0; flex: 1; align-items: center; gap: 6px; padding: 8px 8px 8px 10px; font-size: 13px; line-height: 16px; text-align: left; color: var(--magnitude-slate-600); }
 .chat-list-row[data-current=true] .chat-list-title { color: var(--magnitude-slate-900); font-weight: 500; }
 [data-theme=dark] .chat-list-title { color: var(--magnitude-slate-300); }
 [data-theme=dark] .chat-list-row[data-current=true] .chat-list-title { color: var(--magnitude-slate-100); }
 .chat-list-more { display: inline-flex; width: 24px; height: 24px; margin-right: 4px; align-items: center; justify-content: center; border-radius: 5px; color: var(--magnitude-slate-500); opacity: 0; }
-.chat-list-row:hover .chat-list-more, .chat-list-more[aria-expanded=true], .chat-list-more:focus-visible { opacity: 1; }
+.chat-list-row:is(:hover,:has(:focus-visible),[data-menu=true]) {
+  & .chat-list-status { opacity:0; }
+  & .chat-list-more { opacity:1; }
+}
 .chat-list-more:hover { background: var(--magnitude-slate-200); }
 [data-theme=dark] .chat-list-more:hover { background: var(--magnitude-slate-750); }
 .chat-list-menu { display: flex; min-width: 140px; flex-direction: column; padding: 4px; border-radius: 8px; border: 1px solid var(--magnitude-slate-200); background: white; box-shadow: 0 8px 24px rgb(0 0 0 / 0.12); outline: none; }
@@ -1163,20 +1166,24 @@
 :is(.workspace-nav,.workspace-inspector,.workspace-activity) :is(button,a,summary):hover,.workspace-docs:hover {background:var(--hover);color:var(--ink)}
 :is(.workspace-nav,.workspace-inspector) :is(button[aria-current],button[aria-pressed=true]) {background:var(--wash);color:var(--ink);font-weight:550}
 .workspace-nav .workspace-icon,.workspace-icon,.workspace-panelhead .workspace-icon {padding:0;justify-content:center;width:32px;min-height:32px;flex:none}
-.workspace-caption {height:34px;display:flex;align-items:center;gap:7px;color:var(--quiet);font-size:12px;font-weight:540;padding-left:10px;flex:none}
-.workspace-caption button {margin-left:auto}
+.workspace-caption {height:34px;display:flex;align-items:center;gap:7px;color:var(--quiet);font-size:12px;font-weight:540;padding-left:10px;flex:none;position:sticky;top:0;z-index:1;background:var(--ground)}
+.workspace-nav .workspace-caption button {margin-left:auto;width:24px;min-height:24px;color:var(--quiet);margin-right:4px;border-radius:6px}
+.workspace-caption.workspace-search {padding:0 0 0 9px;gap:6px;font-weight:400}
+.workspace-caption.workspace-search input {height:100%}
+.workspace-caption input::-webkit-search-cancel-button {display:none}
+/* The next page loads as filtered rows expose the sentinel. Wait for the last page before showing an empty result. */
+.chat-search-empty {display:none}
+.workspace-caption + .chat-search-empty {display:block}
 .chat-list {margin:20px 0 12px;gap:2px;overflow:auto}
 .chat-list p {color:var(--quiet);font-size:13px;padding:10px}
 .chat-list .chat-list-title {font-size:13px;color:var(--copy);font-weight:430;min-height:34px}
 .chat-list-row {flex:none;height:34px;border-radius:8px}
 .chat-list-title {border-radius:8px}
 .chat-list-row .chat-list-more {position:absolute;right:4px;margin:0;background:var(--wash)}
-.chat-list-row:is(:hover,:focus-within,[data-menu=true]) .chat-list-title {padding-right:34px}
 @media(max-width:1080px) {
  :root {--sidebar-inset:8px}
 }
 
-.workspace-busy {width:7px;height:7px;flex:none;border-radius:50%;background:var(--signal);margin-inline:3px}
 @keyframes workspace-detail {from{opacity:.15}to{opacity:1}}
 .workspace-search {display:flex;align-items:center;gap:8px;color:var(--quiet);background:var(--paper);border:1px solid var(--line);border-radius:8px;padding-inline:10px;font-size:13px}
 .workspace-search input {height:34px;flex:1;min-width:0;width:100%;color:var(--ink)}

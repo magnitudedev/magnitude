@@ -2,9 +2,9 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Atom, RegistryProvider, Result } from "@effect-atom/atom-react"
 import { describe, expect, it } from "vitest"
 import { AgentClientProvider, selectedSession, type AgentClient } from "@magnitudedev/client-common"
-import { SessionId, type SessionPage } from "@magnitudedev/sdk"
+import { SessionId, TurnId, type SessionPage } from "@magnitudedev/sdk"
 import type { MainPage } from "@magnitudedev/client-common"
-import { SidebarChats, type SidebarServiceState } from "./sidebar-list"
+import { chatStatus, SidebarChats, type SidebarServiceState } from "./sidebar-list"
 
 const time = { created: 0, updated: 0 }
 const session = (id: string, title: string, running = false) => ({ id: SessionId.make(id), title, time, messageCount: 2, running })
@@ -36,6 +36,8 @@ const render = (page: SessionPage, selected: string | null = null, shown: MainPa
 describe("sidebar chat list", () => {
   it("lists the recent chats and marks the open one", () => {
     const html = render({ sessions: [session("a", "Plan the trip", true), session("b", "Summarize notes")], hasMore: false }, "b")
+    expect(html).toContain('aria-label="Search recent chats"')
+    expect(html).not.toContain('type="search"')
     expect(html).toContain("Plan the trip")
     expect(html).toContain("Summarize notes")
     expect(html).toContain('aria-label="Options for Plan the trip"')
@@ -43,11 +45,29 @@ describe("sidebar chat list", () => {
     expect(html).toMatch(/data-current="true"[^>]*>.*Summarize notes/)
   })
 
-  it("puts an indicator in each chat's status slot while its response is in progress, and leaves the slot empty otherwise", () => {
+  it("reserves the same space for every chat and spins only for running chats", () => {
     const html = render({ sessions: [session("a", "Plan the trip", true), session("b", "Summarize notes")], hasMore: false })
     expect(html.match(/aria-label="In progress"/g)).toHaveLength(1)
-    expect(html).toMatch(/Plan the trip<\/span><span class="chat-list-status"><i[^>]*aria-label="In progress"/)
+    expect(html).toMatch(/Plan the trip<\/span><span class="chat-list-status"><svg[^>]*aria-label="In progress"/)
+    expect(html.match(/motion-safe:animate-spin/g)).toHaveLength(1)
     expect(html).toContain('Summarize notes</span><span class="chat-list-status"></span>')
+  })
+
+  it("marks a background reply unread until opened, including after its session goes idle", () => {
+    const reply = { running: false, replyId: TurnId.make("reply") }
+    const working = chatStatus(null, { running: true }, true)
+    expect(working).toBe("working")
+    const unread = chatStatus(working, reply, false)
+    expect(unread).toBe("unread")
+    expect(chatStatus(unread, { running: false }, false)).toBe("unread")
+    expect(chatStatus(unread, reply, true)).toBeNull()
+    expect(chatStatus(null, reply, false)).toBeNull()
+  })
+
+  it("keeps viewed, stopped and failed turns clear and lets the spinner take priority", () => {
+    expect(chatStatus("working", { running: false, replyId: TurnId.make("reply") }, true)).toBeNull()
+    expect(chatStatus("working", { running: false }, false)).toBeNull()
+    expect(chatStatus("unread", { running: true }, false)).toBe("working")
   })
 
   it("keeps recents on every page, marking a selection only on Chat", () => {
