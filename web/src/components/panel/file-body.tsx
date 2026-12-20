@@ -207,7 +207,7 @@ function PathBody({ path, view, editText, editKey, onOpen, onEdit }: { path: str
   if (binary) return <BinaryBody name={name} base64={read.value.content} open={open} view={view} onOpen={onOpen} />
   if (read.value.content.length > MAX_PREVIEW_CHARS || read.value.content.includes("\u0000")) return <FallbackCard name={name} bytes={read.value.size} open={open} />
   // While editing, the editor keeps the text it started from, so a change on disk doesn't replace the edit underneath it.
-  const text = view.edit && editText !== undefined ? editText : read.value.content
+  const text = editText ?? read.value.content
   return <TextBody text={text} name={name} view={view} onOpen={onOpen} onEdit={onEdit} editKey={editKey} truncated={Option.isSome(read.value.next)} />
 }
 

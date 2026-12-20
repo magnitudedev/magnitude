@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react"
 
 /** What the panel shows, for its width: each gets its own default and remembers its own dragged width. */
-export type WidthKind = "tree" | "files" | "files-tree"
+export type WidthKind = "files" | "files-tree"
 
 export const MIN_CHAT_WIDTH = 360
 export const MIN_PANEL_WIDTH = 320
@@ -16,14 +16,10 @@ const clamp = (value: number, min: number, max: number) => Math.min(Math.max(val
  * The width a kind wants within `space`, the room right of the app sidebar: a share of it, kept between bounds that
  * come from the content (readable lines for files). The chat always keeps its minimum.
  */
-export const panelWidth = (kind: WidthKind, space: number, preferred: Partial<Record<WidthKind, number>>, treeWidth: number): number => {
-  const files = preferred.files ?? clamp(space * 0.5, 520, 900)
-  const wanted = preferred[kind] ?? (
-    kind === "tree" ? Math.max(360, treeWidth + 120)
-      : kind === "files" ? files
-      : files + treeWidth
-  )
-  return clamp(Math.round(wanted), MIN_PANEL_WIDTH, space - MIN_CHAT_WIDTH)
+export const panelWidth = (kind: WidthKind, space: number, preferred: Partial<Record<WidthKind, number>>, treeWidth: number, min = MIN_PANEL_WIDTH): number => {
+  const files = preferred.files ?? Math.min(560, space * 0.49 + (min === MIN_PANEL_WIDTH ? 0 : 56))
+  const wanted = preferred[kind] ?? (kind === "files" ? files : files + treeWidth)
+  return clamp(Math.round(wanted), min, space - MIN_CHAT_WIDTH)
 }
 
 const WIDTHS_KEY = "magnitude.panelWidths"

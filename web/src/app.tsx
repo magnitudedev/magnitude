@@ -880,7 +880,7 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
             {children}
           </div>
         </main>
-        {page === "chat" && serviceState === "ready" && <SidePanel platform={platform} />}
+        {page === "chat" && serviceState === "ready" && <SidePanel platform={platform} sidebarHidden={hidden || narrow} />}
       </div>
       {footer}
     </div>

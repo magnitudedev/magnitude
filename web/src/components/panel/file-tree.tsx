@@ -58,7 +58,7 @@ export function FileTree({ root, rootPath, selected, onOpen, onRoot, onClose }: 
   selected: Option.Option<string>
   onOpen: (path: string) => void
   onRoot: (path: string) => void
-  onClose: () => void
+  onClose: (() => void) | undefined
 }) {
   const [reading, setReading] = useState<ReadonlyArray<string>>([""])
   const [read, setRead] = useState<ReadonlySet<string>>(() => new Set())
@@ -137,7 +137,7 @@ export function FileTree({ root, rootPath, selected, onOpen, onRoot, onClose }: 
   )
 }
 
-function TreeHeader({ rootPath, onRoot, onClose }: { rootPath: string; onRoot: (path: string) => void; onClose: () => void }) {
+function TreeHeader({ rootPath, onRoot, onClose }: { rootPath: string; onRoot: (path: string) => void; onClose: (() => void) | undefined }) {
   const native = useNativeOpenPath()
   const [browsing, setBrowsing] = useState(false)
   const choose = () => Option.match(native, {
@@ -149,7 +149,7 @@ function TreeHeader({ rootPath, onRoot, onClose }: { rootPath: string; onRoot: (
       <FolderIcon aria-hidden="true" className="shrink-0" />
       <span className="truncate" title={rootPath}>{baseName(rootPath)}</span>
       <button type="button" className="panel-icon-button ml-auto" aria-label="Show another folder" title="Show another folder" onClick={choose}><FolderOpenIcon /></button>
-      <button type="button" className="panel-icon-button" aria-label="Close file tree" title="Close file tree" onClick={onClose}><XIcon /></button>
+      {onClose && <button type="button" className="panel-icon-button" aria-label="Close file tree" title="Close file tree" onClick={onClose}><XIcon /></button>}
       <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.some(rootPath)} title="Show a folder" description="Choose the folder the file tree starts from." confirmLabel="Show folder" onChoose={onRoot} />
     </div>
   )

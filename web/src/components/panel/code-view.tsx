@@ -9,7 +9,7 @@ const THEMES = { dark: "pierre-dark", light: "pierre-light" } as const
 /** Highlighting runs in a small worker pool shared by every code view in the panel, so a large file never blocks typing. */
 export function CodeHighlighting({ children }: { children: ReactNode }) {
   return (
-    <WorkerPoolContextProvider poolOptions={{ workerFactory: () => new DiffsWorker(), poolSize: 2 }} highlighterOptions={{ theme: THEMES }}>
+    <WorkerPoolContextProvider poolOptions={{ workerFactory: () => new DiffsWorker(), poolSize: 2 }} highlighterOptions={{ theme: THEMES, useTokenTransformer: true }}>
       <EditProvider createEditor={(type, options, key) => new Editor(type, options, key)}>{children}</EditProvider>
     </WorkerPoolContextProvider>
   )
@@ -23,7 +23,7 @@ export function CodeHighlighting({ children }: { children: ReactNode }) {
 export function CodeView({ name, text, edit, editKey, onEdit }: { name: string; text: string; edit: boolean; editKey?: string; onEdit?: (text: string) => void }) {
   const appearance = useResolvedAppearance()
   const file = useMemo(() => ({ name, contents: text }), [name, text])
-  const options = useMemo((): FileOptions<undefined, undefined> => ({ theme: THEMES, themeType: appearance, disableFileHeader: true, overflow: "scroll" }), [appearance])
+  const options = useMemo((): FileOptions<undefined, undefined> => ({ theme: THEMES, themeType: appearance, disableFileHeader: true, overflow: "wrap", useTokenTransformer: true, unsafeCSS: "pre { --diffs-bg: var(--paper) !important; --diffs-dark-bg: var(--paper) !important; --diffs-light-bg: var(--paper) !important }" }), [appearance])
   return (
     <File
       className="panel-code"
@@ -31,6 +31,7 @@ export function CodeView({ name, text, edit, editKey, onEdit }: { name: string; 
       options={options}
       edit={edit}
       editStateKey={editKey}
+      editorOptions={{ onAttach: editor => editor.focus({lineNumber: 1}) }}
       onEditChange={(event) => onEdit?.(event.file.contents)}
       onEditComplete={() => "reject"}
     />
