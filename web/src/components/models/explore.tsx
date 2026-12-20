@@ -880,6 +880,30 @@ const popularStateOf = (searched: ExploreResults): PopularHuggingFaceState => {
 }
 
 /**
+ * Whether an Explore Hugging Face browse feed (`popular`, `uncensored`, `finetunes`) should run live
+ * network and assessment queries now:
+ * - Suppressed while Explore is occluded (`paused`) or while an explicit Search query is active.
+ * - Any tab the user explicitly selected (`explicitTabs`) runs immediately at interactive priority
+ *   and stays mounted so switching back never resets state or re-fetches.
+ * - The ambient default `popular` tab defers while Magnitude Picks are still settling
+ *   (`!recommendationsSettled`) so foreground Popular checks and full-quant prefetches never starve
+ *   `CatalogFrontier` (`AssessmentPriority::CatalogFrontier`, tier 1) in `AssessmentScheduler`,
+ *   unless hardware measurement has failed and is waiting to retry (`benchmark.failed`).
+ */
+export const popularFeedEnabled = (input: {
+  readonly tab: PopularHuggingFaceTab
+  readonly paused: boolean
+  readonly searching: boolean
+  readonly recommendations: RecommendationsView
+  readonly explicitTabs: ReadonlySet<PopularHuggingFaceTab>
+}): boolean => {
+  if (input.paused || input.searching) return false
+  if (input.explicitTabs.has(input.tab)) return true
+  if (input.tab !== "popular") return false
+  return recommendationsSettled(input.recommendations) || input.recommendations.benchmark?.failed === true
+}
+
+/**
  * Quietly warms the top 5 Popular Hugging Face repositories (`POPULAR_DRIP_BATCH`, concurrency 1,
  * `background: true`, no multi-page crawling, no full quant prefetch) into the shared query cache
  * once discovery, hardware measurement, and catalog assessment have settled and nothing is active
@@ -957,10 +981,11 @@ export function Explore(props: ExploreProps) {
     onOpenVerification: openVerification,
   }
   const [popularTab, setPopularTab] = useState<PopularHuggingFaceTab>("popular")
-  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<PopularHuggingFaceTab>>(() => new Set(["popular"]))
+  const [explicitPopularTabs, setExplicitPopularTabs] = useState<ReadonlySet<PopularHuggingFaceTab>>(() => new Set())
   const handlePopularTabChange = (tab: PopularHuggingFaceTab) => {
+    if (tab === popularTab) return
     setPopularTab(tab)
-    setVisitedTabs(current => current.has(tab) ? current : new Set([...current, tab]))
+    setExplicitPopularTabs(current => current.has(tab) ? current : new Set([...current, tab]))
   }
   const trimmed = props.query.trim()
   const settled = useDebounced(trimmed, 350)
@@ -981,8 +1006,9 @@ export function Explore(props: ExploreProps) {
     hfState === "SignedIn",
     { enabled: !paused && searching && !tooLong && settled !== "" },
   )
-  // Load Popular immediately and load Uncensored / Finetunes on demand when selected, keeping
-  // visited tabs mounted so switching back never resets state or re-fetches.
+  // Defer ambient Popular until Magnitude Picks settle so foreground Popular checks and full-quant
+  // prefetches never starve CatalogFrontier on cold caches; load explicitly selected tabs immediately
+  // and keep visited tabs mounted so switching back never resets state or re-fetches.
   const popularFeed = useSearchResults(
     POPULAR_TAB_QUERY.popular,
     POPULAR_TAB_QUERY.popular,
@@ -991,7 +1017,18 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching, initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, partitionTooLarge: true },
+    {
+      enabled: popularFeedEnabled({
+        tab: "popular",
+        paused,
+        searching,
+        recommendations: props.recommendations,
+        explicitTabs: explicitPopularTabs,
+      }),
+      initialBatchSize: POPULAR_INITIAL_BATCH,
+      hideUnchecked: true,
+      partitionTooLarge: true,
+    },
   )
   const uncensoredFeed = useSearchResults(
     POPULAR_TAB_QUERY.uncensored,
@@ -1001,7 +1038,18 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching && (popularTab === "uncensored" || visitedTabs.has("uncensored")), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, partitionTooLarge: true },
+    {
+      enabled: popularFeedEnabled({
+        tab: "uncensored",
+        paused,
+        searching,
+        recommendations: props.recommendations,
+        explicitTabs: explicitPopularTabs,
+      }),
+      initialBatchSize: POPULAR_INITIAL_BATCH,
+      hideUnchecked: true,
+      partitionTooLarge: true,
+    },
   )
   const finetunesFeed = useSearchResults(
     POPULAR_TAB_QUERY.finetunes,
@@ -1011,7 +1059,18 @@ export function Explore(props: ExploreProps) {
     opened,
     hovered,
     hfState === "SignedIn",
-    { enabled: !paused && !searching && (popularTab === "finetunes" || visitedTabs.has("finetunes")), initialBatchSize: POPULAR_INITIAL_BATCH, hideUnchecked: true, partitionTooLarge: true },
+    {
+      enabled: popularFeedEnabled({
+        tab: "finetunes",
+        paused,
+        searching,
+        recommendations: props.recommendations,
+        explicitTabs: explicitPopularTabs,
+      }),
+      initialBatchSize: POPULAR_INITIAL_BATCH,
+      hideUnchecked: true,
+      partitionTooLarge: true,
+    },
   )
   const popularSearched = popularTab === "popular"
     ? popularFeed

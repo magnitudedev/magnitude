@@ -1,5 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
+import { Option } from "effect"
+import { Atom, RegistryProvider, Result } from "@effect-atom/atom-react"
+import { AgentClientProvider, type AgentClient } from "@magnitudedev/client-common"
+import type { HuggingFaceRepositoryCheck, HuggingFaceSearchResponse, HuggingFaceSearchResult } from "@magnitudedev/sdk"
+import { SessionProvider } from "../../session"
+import { Explore } from "./explore"
+import type { RecommendationsView } from "./recommendations"
 import {
   advanceFilterBackfill,
   ExploreView,
@@ -469,5 +476,185 @@ describe("Explore models", () => {
     expect(readyHtml).toContain('data-testid="explore-filter"')
     expect(readyHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-sort"/)
     expect(readyHtml).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-filter"/)
+  })
+})
+
+describe("Explore cold-cache Picks priority gating", () => {
+  const makeExploreHarness = () => {
+    const searchCalls: Array<{ readonly query: string }> = []
+    const checkCalls: Array<{ readonly repository: string; readonly background?: boolean }> = []
+    const inspectCalls: Array<{ readonly reference: string }> = []
+
+    const sampleResult = {
+      repository: "unsloth/gemma-4-12B-GGUF",
+      commit: "deadbeef",
+      displayName: "Gemma 4 12B",
+      architecture: Option.none(),
+      developer: Option.none(),
+      base: Option.none(),
+      downloads: 50_000,
+      uploader: "unsloth",
+      versionCount: Option.some(12),
+      gated: false,
+      private: false,
+    } as unknown as HuggingFaceSearchResult
+
+    const runnableCheck = {
+      _tag: "Model",
+      unsupported: Option.none(),
+      developer: Option.none(),
+      base: Option.none(),
+      recommended: Option.some({
+        modelId: "hf:unsloth/gemma-4-12B-GGUF/gemma-4-12B-Q4_K_M.gguf",
+        label: "Q4_K_M",
+        sizeBytes: 8e9,
+        downloadBytes: 8e9,
+        assessment: {
+          _tag: "Fits",
+          profile: { contextLength: 32_768 },
+          served: { contextLength: 32_768 },
+          placement: { deviceBytes: 8e9, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 32_768, tokensPerSecond: 72 }] },
+          },
+        },
+      }),
+    } as unknown as HuggingFaceRepositoryCheck
+
+    const accountAtom = Atom.make({ result: Result.success({ _tag: "SignedOut" }) })
+    const noopMutation = Atom.make(Result.initial())
+    const localModelsAtom = Atom.make({
+      result: Result.success({
+        models: [],
+        hidden: [],
+        unsupported: [],
+        preparation: {
+          discovery: { complete: true },
+          measurement: { _tag: "Measured" },
+          assessment: { complete: false },
+        },
+      }),
+    })
+
+    const client = {
+      runtime: {
+        fn: () => noopMutation,
+        atom: () => Atom.make(Result.initial()),
+      },
+      HuggingFace: {
+        GetHuggingFaceAccount: () => accountAtom,
+        StartHuggingFaceSignIn: noopMutation,
+        StartHuggingFaceDeviceSignIn: noopMutation,
+      },
+      Models: {
+        GetLocalModels: () => localModelsAtom,
+        AddHuggingFaceModel: noopMutation,
+        InstallLocalModel: noopMutation,
+        CancelLocalModelDownload: noopMutation,
+        RemoveLocalModel: noopMutation,
+        LoadLocalModel: noopMutation,
+        StopLocalModel: noopMutation,
+        HideLocalModel: noopMutation,
+        UnhideLocalModel: noopMutation,
+        SetLocalModelDrafter: noopMutation,
+        SetLocalModelContext: noopMutation,
+        SearchHuggingFaceModels: (input: { readonly query: string }) => {
+          searchCalls.push({ query: input.query })
+          return Atom.make({
+            result: Result.success({
+              results: [sampleResult],
+              nextCursor: Option.none(),
+            } as unknown as HuggingFaceSearchResponse),
+          })
+        },
+        CheckHuggingFaceRepository: (input: { readonly repository: string; readonly background?: boolean }) => {
+          checkCalls.push({ repository: input.repository, background: input.background })
+          return Atom.make({ result: Result.success(runnableCheck) })
+        },
+        InspectModelCandidate: (input: { readonly reference: string }) => {
+          inspectCalls.push({ reference: input.reference })
+          return Atom.make({ result: Result.initial() })
+        },
+      },
+    } as unknown as AgentClient
+
+    const session = {
+      clientWindow: Option.none(),
+    } as unknown as Parameters<typeof SessionProvider>[0]["session"]
+
+    const renderExplore = (query: string, recommendations: RecommendationsView) =>
+      renderToStaticMarkup(
+        <RegistryProvider>
+          <AgentClientProvider tag={client}>
+            <SessionProvider session={session}>
+              <Explore
+                query={query}
+                first={null}
+                setQuery={() => {}}
+                memory="Device"
+                recommendations={recommendations}
+                owned={new Set()}
+              />
+            </SessionProvider>
+          </AgentClientProvider>
+        </RegistryProvider>,
+      )
+
+    return { renderExplore, searchCalls, checkCalls, inspectCalls }
+  }
+
+  const unsettledRecommendations: RecommendationsView = {
+    ready: true,
+    benchmark: {
+      title: "Benchmarking your hardware",
+      subtitle: "Ranking models for your machine · 3 / 24",
+      percent: 13,
+      fraction: 3 / 24,
+      failed: false,
+    },
+    offered: [],
+    roomShortfall: null,
+    families: [],
+  }
+
+  const settledRecommendations: RecommendationsView = {
+    ready: true,
+    benchmark: null,
+    offered: [],
+    roomShortfall: null,
+    families: [],
+  }
+
+  it("does not issue ambient Popular search, quick check, or full-quant inspect RPCs while Magnitude Picks are still settling", () => {
+    const { renderExplore, searchCalls, checkCalls, inspectCalls } = makeExploreHarness()
+    const html = renderExplore("", unsettledRecommendations)
+
+    expect(searchCalls).toEqual([])
+    expect(checkCalls).toEqual([])
+    expect(inspectCalls).toEqual([])
+    expect(html).toContain("Popular on Hugging Face")
+    expect(html).toContain("Loading…")
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="explore-sort"/)
+  })
+
+  it("still runs explicit foreground Search immediately while Magnitude Picks are settling", () => {
+    const { renderExplore, searchCalls, checkCalls } = makeExploreHarness()
+    const html = renderExplore("gemma", unsettledRecommendations)
+
+    expect(searchCalls).toEqual([{ query: "gemma" }])
+    expect(checkCalls).toEqual([{ repository: "unsloth/gemma-4-12B-GGUF", background: undefined }])
+    expect(html).toContain("Gemma 4 12B")
+  })
+
+  it("activates Popular cleanly once picksComplete settles", () => {
+    const { renderExplore, searchCalls, checkCalls, inspectCalls } = makeExploreHarness()
+    const html = renderExplore("", settledRecommendations)
+
+    expect(searchCalls).toEqual([{ query: "" }])
+    expect(checkCalls).toEqual([{ repository: "unsloth/gemma-4-12B-GGUF", background: undefined }])
+    expect([...new Set(inspectCalls.map(call => call.reference))]).toEqual(["unsloth/gemma-4-12B-GGUF@deadbeef"])
+    expect(html).toContain("Popular on Hugging Face")
+    expect(html).toContain("Gemma 4 12B")
   })
 })

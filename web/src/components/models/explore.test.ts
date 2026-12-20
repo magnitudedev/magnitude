@@ -12,13 +12,14 @@ import {
   inspectReference,
   listedFirst,
   matchingRecommendations,
+  popularFeedEnabled,
   popularPreloadDelayMs,
   quickState,
   searchSchedule,
   shouldPreloadPopularModels,
 } from "./explore"
 import type { OfferedModel } from "./expanding-model"
-import type { OfferedRecommendation } from "./recommendations"
+import type { OfferedRecommendation, RecommendationsView } from "./recommendations"
 
 type CheckState = { readonly result: Result.Result<HuggingFaceRepositoryCheck, unknown>; readonly isStale: boolean }
 
@@ -303,6 +304,100 @@ describe("popularPreloadDelayMs / shouldPreloadPopularModels", () => {
     expect(popularPreloadDelayMs(hw, makeModels({
       models: [{ modelId: "hf:test/m/m.gguf", servingState: estimatedServing, acquisitionState: { _tag: "Installing" } }],
     }))).toBeNull()
+  })
+})
+
+describe("popularFeedEnabled", () => {
+  const makeRecommendations = (
+    overrides: Partial<RecommendationsView> = {},
+  ): RecommendationsView => ({
+    ready: true,
+    benchmark: null,
+    offered: [],
+    roomShortfall: null,
+    families: [],
+    ...overrides,
+  })
+
+  const activeBenchmark: NonNullable<RecommendationsView["benchmark"]> = {
+    title: "Benchmarking your hardware",
+    subtitle: "Ranking models for your machine · 4 / 24",
+    percent: 17,
+    fraction: 4 / 24,
+    failed: false,
+  }
+
+  const failedBenchmark: NonNullable<RecommendationsView["benchmark"]> = {
+    title: "Benchmarking your hardware",
+    subtitle: "Could not benchmark hardware · retrying at 10:00 AM",
+    percent: null,
+    fraction: null,
+    failed: true,
+  }
+
+  it("defers ambient Popular while recommendations are still settling so CatalogFrontier is never starved", () => {
+    const emptyExplicit = new Set<"popular" | "uncensored" | "finetunes">()
+    const loading = makeRecommendations({ ready: false, benchmark: null })
+    const ranking = makeRecommendations({ ready: true, benchmark: activeBenchmark })
+
+    for (const recommendations of [loading, ranking]) {
+      expect(popularFeedEnabled({ tab: "popular", paused: false, searching: false, recommendations, explicitTabs: emptyExplicit })).toBe(false)
+      expect(popularFeedEnabled({ tab: "uncensored", paused: false, searching: false, recommendations, explicitTabs: emptyExplicit })).toBe(false)
+      expect(popularFeedEnabled({ tab: "finetunes", paused: false, searching: false, recommendations, explicitTabs: emptyExplicit })).toBe(false)
+    }
+  })
+
+  it("activates ambient Popular immediately once picksComplete settles while keeping unvisited tabs dormant", () => {
+    const emptyExplicit = new Set<"popular" | "uncensored" | "finetunes">()
+    const settled = makeRecommendations({ ready: true, benchmark: null })
+
+    expect(popularFeedEnabled({ tab: "popular", paused: false, searching: false, recommendations: settled, explicitTabs: emptyExplicit })).toBe(true)
+    expect(popularFeedEnabled({ tab: "uncensored", paused: false, searching: false, recommendations: settled, explicitTabs: emptyExplicit })).toBe(false)
+    expect(popularFeedEnabled({ tab: "finetunes", paused: false, searching: false, recommendations: settled, explicitTabs: emptyExplicit })).toBe(false)
+  })
+
+  it("allows explicitly selected tabs immediately even while recommendations are still settling, and unblocks Popular when benchmark failed", () => {
+    const ranking = makeRecommendations({ ready: true, benchmark: activeBenchmark })
+    const failed = makeRecommendations({ ready: true, benchmark: failedBenchmark })
+
+    expect(popularFeedEnabled({
+      tab: "uncensored",
+      paused: false,
+      searching: false,
+      recommendations: ranking,
+      explicitTabs: new Set(["uncensored"]),
+    })).toBe(true)
+    expect(popularFeedEnabled({
+      tab: "popular",
+      paused: false,
+      searching: false,
+      recommendations: ranking,
+      explicitTabs: new Set(["uncensored"]),
+    })).toBe(false)
+    expect(popularFeedEnabled({
+      tab: "popular",
+      paused: false,
+      searching: false,
+      recommendations: ranking,
+      explicitTabs: new Set(["uncensored", "popular"]),
+    })).toBe(true)
+    expect(popularFeedEnabled({
+      tab: "popular",
+      paused: false,
+      searching: false,
+      recommendations: failed,
+      explicitTabs: new Set(),
+    })).toBe(true)
+  })
+
+  it("suppresses all browse tabs while Explore is paused or an explicit search query is active", () => {
+    const settled = makeRecommendations({ ready: true, benchmark: null })
+    const allExplicit = new Set<"popular" | "uncensored" | "finetunes">(["popular", "uncensored", "finetunes"])
+
+    for (const tab of ["popular", "uncensored", "finetunes"] as const) {
+      expect(popularFeedEnabled({ tab, paused: true, searching: false, recommendations: settled, explicitTabs: allExplicit })).toBe(false)
+      expect(popularFeedEnabled({ tab, paused: false, searching: true, recommendations: settled, explicitTabs: allExplicit })).toBe(false)
+    }
   })
 })
 
