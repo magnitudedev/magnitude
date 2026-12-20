@@ -10135,11 +10135,54 @@ fn streaming_landing_counters_use_atomic_device_protocol() {
         "streaming_atomic_max",
         "streaming_atomic_exchange",
         "STREAMING_LAND_WAITER_PEEK",
+        "streaming_acquire_fence();",
     ] {
         assert!(land.contains(required), "streaming/land.hpp missing {required}");
     }
+    assert!(
+        land.matches("streaming_acquire_fence();").count() >= 2,
+        "streaming/land.hpp must run per-thread streaming_acquire_fence() on both LANDED == 0 and LANDED != 0 paths"
+    );
     for forbidden in ["streaming_device_add", "streaming_device_cas"] {
         assert!(!land.contains(forbidden), "streaming/land.hpp must not use {forbidden}");
+    }
+    let metal_land = strip_line_comments(include_str!("../kernels/metal/lib/streaming/land.h"));
+    assert!(
+        metal_land.contains("slab::region<uchar, slab::space<true>>(land.destination[tensor], ulong(to))"),
+        "metal/lib/streaming/land.h must pass destination[to] through slab::space<true> without stripping coherency"
+    );
+    assert!(
+        !metal_land.contains("reinterpret_cast<device uchar *>(slab::address<slab::space<true>>"),
+        "metal/lib/streaming/land.h must not strip volatile coherent(system) off destination[to]"
+    );
+    let metal_window = strip_line_comments(include_str!("../kernels/metal/lib/streaming/window.h"));
+    assert!(
+        metal_window.contains("element::SystemOut<Destination>")
+            && metal_window.contains("element::system_out_over_scratch<Destination>"),
+        "metal/lib/streaming/window.h must write dense landed records via element::SystemOut"
+    );
+    assert!(
+        metal_window.contains("slab::space<true>::template pointer<uchar>"),
+        "metal/lib/streaming/window.h must preserve slab::space<true> for packed landed records"
+    );
+    let top_rows = strip_line_comments(include_str!("../kernels/metal/readout_top_rows.metal"));
+    assert!(
+        top_rows.contains("coherent(device) device atomic_uint *bounds"),
+        "metal/readout_top_rows.metal must qualify `bounds` with `coherent(device)`"
+    );
+    assert!(
+        top_rows.contains("atomic_fetch_add_explicit(&bounds[")
+            && top_rows.contains("atomic_exchange_explicit(&bounds["),
+        "metal/readout_top_rows.metal must read and reset `bounds` via coherent RMWs"
+    );
+    for forbidden in [
+        "atomic_load_explicit(&bounds[",
+        "atomic_store_explicit(&bounds[",
+    ] {
+        assert!(
+            !top_rows.contains(forbidden),
+            "metal/readout_top_rows.metal must use coherent RMWs on `bounds`, not `{forbidden}`"
+        );
     }
 }
 

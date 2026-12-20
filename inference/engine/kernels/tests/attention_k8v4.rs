@@ -6200,3 +6200,36 @@ fn metal_prefill_and_sibling_kernels_stage_simdgroup_outputs() {
         "lib/recurrent/chunk.h must stage output fragments via simdgroup_store"
     );
 }
+
+/// Static regression guard for Issue #606 on Metal 4 (`PREFILL_DIRECT == 1`):
+/// `prefill_direct::windows` must bound partial boundary tiles so unwritten or
+/// recycled historical KV slab tail rows `[hi, start + KEYS)` never enter
+/// `product.run(p, v, output)` (`0.0 * NaN/Inf = NaN`), and must guard
+/// `statistics[slot_index * 2]` writes to a single lane per row on window 0.
+#[test]
+fn metal_prefill_direct_guards_slab_tail_and_statistics_race() {
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let attention = strip_line_comments(include_str!("../kernels/metal/lib/attention/attention.h"));
+    let start = attention
+        .find("struct prefill_direct {")
+        .expect("prefill_direct must exist in attention.h");
+    let end = attention[start..]
+        .find("#define PREFILL_EXCHANGE")
+        .expect("PREFILL_EXCHANGE follows prefill_direct");
+    let direct = &attention[start..start + end];
+    assert!(
+        direct.contains("int valid_lo, int valid_hi")
+            && direct.contains("if (valid_lo == 0 && valid_hi == int(KEYS))")
+            && direct.matches("first - start, next - start").count() >= 2,
+        "prefill_direct::windows must pass valid_lo/valid_hi to absorb and skip v_tensor matmul on partial KV slab boundary tiles"
+    );
+    assert!(
+        direct.contains("if ((lane & 9u) == 0u && window == 0u)"),
+        "prefill_direct::windows must guard statistics stores to one lane per row on window 0"
+    );
+}

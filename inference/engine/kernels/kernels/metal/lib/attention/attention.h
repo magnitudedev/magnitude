@@ -2403,7 +2403,7 @@ struct prefill_direct {
         device const Operand *keys, device const Operand *values, device float *partials, device float *statistics,
         ulong M, ulong R, float scale, bool softplus, threadgroup const prefill_interval *intervals,
         threadgroup const prefill_run *runs, uint kv_head, uint partition, device const Operand *query_rows,
-        uint head, ulong first_token, uint tiles_lo, uint tiles_hi, prefill_selection selection, uint tile,
+        uint head, ulong first_token, uint tiles_lo, uint tiles_hi, uint lane, prefill_selection selection, uint tile,
         device const float *sinks) {
         constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
         constexpr uint KV = SEISMIC_DIM_KV;
@@ -2432,8 +2432,14 @@ struct prefill_direct {
                 denominator[h] = 0.0f;
             }
             // One 16-key step over the operand rows at `key_rows` and
-            // `value_rows`, whose scores `x` are scaled and masked.
-            const auto absorb = [&](thread float (&x)[ELEMENTS], device const Operand *value_rows) {
+            // `value_rows`, whose scores `x` are scaled and masked. Valid
+            // value rows within `[0, KEYS)` lie in `[valid_lo, valid_hi)`:
+            // full tiles run `product.run(p, v, output)` directly over device
+            // memory; partial boundary tiles accumulate only `[valid_lo,
+            // valid_hi)` so unwritten or recycled KV slab tails past `hi`
+            // (or before `lo`) can never inject `0.0 * NaN/Inf = NaN`.
+            const auto absorb = [&](thread float (&x)[ELEMENTS], device const Operand *value_rows,
+                int valid_lo, int valid_hi) {
                 float tile_maximum[SLOTS];
                 ATTENTION_UNROLL
                 for (uint h = 0; h < SLOTS; ++h)
@@ -2478,9 +2484,45 @@ struct prefill_direct {
                     for (uint16_t i = 0; i < OUTPUTS; ++i)
                         output[i] *= carry[slot(i)];
                 }
-                v_tensor v(const_cast<device Operand *>(value_rows) + window_first, v_extents(),
-                    metal::array<int32_t, 2>{1, int32_t(KV * W)});
-                product.run(p, v, output);
+                if (valid_lo == 0 && valid_hi == int(KEYS)) {
+                    v_tensor v(const_cast<device Operand *>(value_rows) + window_first, v_extents(),
+                        metal::array<int32_t, 2>{1, int32_t(KV * W)});
+                    product.run(p, v, output);
+                } else {
+                    const ushort masks[4] = {0, 1, 8, 9};
+                    ATTENTION_UNROLL
+                    for (uint g = 0; g < 4; ++g) {
+                        const ushort mask = masks[g];
+                        ATTENTION_UNROLL
+                        for (uint16_t c = 0; c < 4; ++c) {
+                            const int k0 = int(simd_shuffle_xor(
+                                uint(scores.get_multidimensional_index(c)[0]), mask));
+                            const float p0 = simd_shuffle_xor(float(p[c]), mask);
+                            const int k1 = int(simd_shuffle_xor(
+                                uint(scores.get_multidimensional_index(uint16_t(4 + c))[0]), mask));
+                            const float p1 = simd_shuffle_xor(float(p[uint16_t(4 + c)]), mask);
+                            const bool v0 = k0 >= valid_lo && k0 < valid_hi;
+                            const bool v1 = k1 >= valid_lo && k1 < valid_hi;
+                            if (v0 || v1) {
+                                device const Operand *v_row0 =
+                                    value_rows + ulong(v0 ? k0 : valid_lo) * KV * W + window_first;
+                                device const Operand *v_row1 =
+                                    value_rows + ulong(v1 ? k1 : valid_lo) * KV * W + window_first;
+                                ATTENTION_UNROLL
+                                for (uint16_t i = 0; i < OUTPUTS; ++i) {
+                                    const uint col = uint(output.get_multidimensional_index(i)[0]);
+                                    if (slot(i) == 0u) {
+                                        if (v0)
+                                            output[i] = metal::fma(p0, float(v_row0[col]), float(output[i]));
+                                    } else {
+                                        if (v1)
+                                            output[i] = metal::fma(p1, float(v_row1[col]), float(output[i]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             };
 
             // A WorkList (B > 0) walks its query tile's listed key tiles, every
@@ -2519,7 +2561,7 @@ struct prefill_direct {
                         const int t = start + int(at[0]);
                         x[i] = t >= rlo && t < rhi && rows.reads(token, t) ? scores[i] * scale : -INFINITY;
                     }
-                    absorb(x, operands.values + operands.offset(start));
+                    absorb(x, operands.values + operands.offset(start), first - start, next - start);
                     first = next;
                 }
             }
@@ -2564,7 +2606,7 @@ struct prefill_direct {
                             const int t = start + int(at[0]);
                             x[i] = t >= lo && t < hi ? scores[i] * scale : -INFINITY;
                         }
-                        absorb(x, operands.values + operands.offset(start));
+                        absorb(x, operands.values + operands.offset(start), first - start, next - start);
                         first = next;
                     }
                     continue;
@@ -2580,7 +2622,7 @@ struct prefill_direct {
                     ATTENTION_UNROLL
                     for (uint16_t i = 0; i < ELEMENTS; ++i)
                         x[i] = scores[i] * scale;
-                    absorb(x, value_rows);
+                    absorb(x, value_rows, 0, int(KEYS));
                     key_rows += KEYS * KV * W;
                     value_rows += KEYS * KV * W;
                 }
@@ -2591,14 +2633,17 @@ struct prefill_direct {
             // A split tile stores (partial output, maximum, denominator) per
             // row and partition; an unsplit one its gated output.
             if (runs[0].end > 1) {
-                // Every lane of a row holds its statistics and stores them.
-                ATTENTION_UNROLL
-                for (uint h = 0; h < SLOTS; ++h) {
-                    const ulong token = first_token + scores.get_multidimensional_index(uint16_t(4 * h))[1];
-                    if (token < M) {
-                        const ulong slot_index = (ulong(partition) * M + token) * H + head;
-                        statistics[slot_index * 2] = maximum[h];
-                        statistics[slot_index * 2 + 1] = denominator[h];
+                // Exactly one of the four lanes sharing each row (lane bits 0
+                // and 3 both clear) writes its statistics on window 0.
+                if ((lane & 9u) == 0u && window == 0u) {
+                    ATTENTION_UNROLL
+                    for (uint h = 0; h < SLOTS; ++h) {
+                        const ulong token = first_token + scores.get_multidimensional_index(uint16_t(4 * h))[1];
+                        if (token < M) {
+                            const ulong slot_index = (ulong(partition) * M + token) * H + head;
+                            statistics[slot_index * 2] = maximum[h];
+                            statistics[slot_index * 2 + 1] = denominator[h];
+                        }
                     }
                 }
                 ATTENTION_UNROLL
@@ -2834,7 +2879,7 @@ inline void prefill_owned_direct(PREFILL_OWNED_PARAMETERS) {
     Form::windows(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M, R, scale,
         softplus, intervals, reinterpret_cast<threadgroup const prefill_run *>(intervals + R + 1), kv_head,
         partition, queries + (own.first_token * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP + own.head) * ATTENTION_W, own.head,
-        own.first_token, tiles_lo, tiles_hi, selection, tile, sinks);
+        own.first_token, tiles_lo, tiles_hi, lane, selection, tile, sinks);
 }
 #endif
 

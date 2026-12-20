@@ -1493,3 +1493,74 @@ fn readout_refine_rows_coherent_bounds_across_threadgroups() {
         }
     }
 }
+
+/// Regression check for coherent cross-threadgroup `bounds` read/reset in
+/// `readout_top_rows` (`readout_top_rows_publish` on Metal): across 16+
+/// threadgroups and repeated calls, every launch publishes identical finite
+/// raised thresholds and clears `bounds` via coherent RMWs without leaking
+/// stale maxima.
+#[test]
+fn readout_top_rows_coherent_bounds_across_threadgroups() {
+    let Some(device) = device() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let (v, d, o) = (2048usize, 256usize, 4usize);
+    let head = Head::with_bits(v, d, 91, 8);
+    let mut rng = Rng(29);
+    let case = Case::new(o, &head, false, &mut rng);
+    let t = case.tensors(&device, &head);
+    let spec = if device.backend() == BackendName::Metal {
+        formed_statics(&head)
+            .with_param("SIMDGROUPS", 4)
+            .with_param("LANES", 32)
+    } else {
+        scan_spec::<readout_top_rows::Entry>(&device, &head, false, 4, 4)
+    };
+    let kernel = declared::prepared(
+        &device,
+        &readout_top_rows::native_entry_with(readout_top_rows::Elements {
+            NW: Element::bf16(),
+            A: Element::bf16(),
+        }),
+        &spec,
+    )
+    .unwrap();
+
+    let mut baseline: Option<Vec<f32>> = None;
+    for iter in 0..8 {
+        let out = kernel
+            .call(
+                &charges,
+                readout_top_rows::Args {
+                    softcap: 0.0,
+                    hidden: &t.hidden,
+                    norm: &t.norm,
+                    top: &t.top,
+                    bit3: &t.bit3,
+                    rest: &t.rest,
+                    scales: &t.scales,
+                    radius: &t.radius,
+                    out_rows: &t.out_rows,
+                    draws: &t.draws,
+                    temperature: &t.temperature,
+                    mask: &t.mask,
+                    constrained: &t.constrained,
+                    epsilon: EPSILON,
+                },
+            )
+            .unwrap();
+        let thresholds = read_f32(&out.r1);
+        assert_eq!(thresholds.len(), o);
+        assert!(
+            thresholds.iter().all(|&th| th.is_finite()),
+            "iter {iter}: expected raised finite thresholds, got {thresholds:?}"
+        );
+        if let Some(ref expected) = baseline {
+            assert_eq!(
+                thresholds, *expected,
+                "iter {iter}: coherent bounds threshold drift across launches"
+            );
+        } else {
+            baseline = Some(thresholds);
+        }
+    }
+}

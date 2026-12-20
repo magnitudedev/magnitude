@@ -1,3 +1,4 @@
+#pragma once
 // Address a component region in a slab-stored tensor, or a record of a
 // record port. Each table entry is a device address already offset to that
 // component's region, or to that record.

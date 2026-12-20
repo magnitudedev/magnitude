@@ -2448,25 +2448,26 @@ inline void tall_relayout(thread const In &in, device uchar *x, uint m_rows, uin
 // The staged weights of two stages: tile row r of buffer `slot` holds its KS
 // columns in order. Tile rows are weight rows first .. (plain), or 16 gate
 // rows then 16 up rows of features first ..
-template <uint KS>
+template <uint KS, typename B>
 struct gemm_tall_stage {
     static constant constexpr uint pitch = KS + 8u;
-    threadgroup half *base;
-    threadgroup half *row(uint slot, uint r) const { return base + (slot * tall_n + r) * pitch; }
+    threadgroup B *base;
+    threadgroup B *row(uint slot, uint r) const { return base + (slot * tall_n + r) * pitch; }
 };
 
 // Half `within` (16 columns) of every packet of weight row n in stage `group`.
-template <typename X, uint KS>
+template <typename X, uint KS, typename B>
 inline void gemm_tall_stage_item(thread const Weights<X> &x, uint n, uint group, uint within, bool fresh,
-    thread typename packets::Block<X>::state &run, threadgroup half *row) {
+    thread typename packets::Block<X>::state &run, threadgroup B *row) {
     if constexpr (packets::HalfPacket<X>::supported) {
         const auto located = x.locate(n);
         PROJECTION_UNROLL
         for (uint i = 0; i < KS / 32u; ++i) {
             uint p = group * (KS / 32u) + i;
             const auto hp = packets::HalfPacket<X>::load(located, p, within);
-            threadgroup half4 *to = reinterpret_cast<threadgroup half4 *>(row + 32u * i + 16u * within);
             if constexpr (packets::HalfPacket<X>::direct_half) {
+                threadgroup half4 *to = reinterpret_cast<threadgroup half4 *>(
+                    reinterpret_cast<threadgroup half *>(row + 32u * i + 16u * within));
                 PROJECTION_UNROLL
                 for (uint s = 0; s < 2u; ++s) {
                     half4 lo, hi;
@@ -2475,12 +2476,13 @@ inline void gemm_tall_stage_item(thread const Weights<X> &x, uint n, uint group,
                     to[2u * s + 1u] = hi;
                 }
             } else {
+                threadgroup vec<B, 4> *to = reinterpret_cast<threadgroup vec<B, 4> *>(row + 32u * i + 16u * within);
                 PROJECTION_UNROLL
                 for (uint s = 0; s < 2u; ++s) {
                     float4 even, odd;
                     packets::HalfPacket<X>::values(hp, s, even, odd);
-                    to[2u * s] = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
-                    to[2u * s + 1u] = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
+                    to[2u * s] = vec<B, 4>(B(even.x), B(odd.x), B(even.y), B(odd.y));
+                    to[2u * s + 1u] = vec<B, 4>(B(even.z), B(odd.z), B(even.w), B(odd.w));
                 }
             }
         }
@@ -2492,31 +2494,31 @@ inline void gemm_tall_stage_item(thread const Weights<X> &x, uint n, uint group,
         if ((fresh && i == 0) || p % packets::Block<X>::packets == 0)
             run = x.run(n, p);
         typename X::packet packet = x.packet(n, p, run);
-        threadgroup half4 *to = reinterpret_cast<threadgroup half4 *>(row + 32u * i + 16u * within);
+        threadgroup vec<B, 4> *to = reinterpret_cast<threadgroup vec<B, 4> *>(row + 32u * i + 16u * within);
         PROJECTION_UNROLL
         for (uint s = 0; s < 2; ++s) {
             float4 even, odd;
             X::values(packet, 2u * within + s, even, odd);
-            to[2 * s] = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
-            to[2 * s + 1] = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
+            to[2 * s] = vec<B, 4>(B(even.x), B(odd.x), B(even.y), B(odd.y));
+            to[2 * s + 1] = vec<B, 4>(B(even.z), B(odd.z), B(even.w), B(odd.w));
         }
     }
 }
 
 // A staging thread's items of stage `group`: item i is half i % 2 of every
 // packet of tile row i / 2.
-template <typename W, typename U, bool PAIRED, uint KS, uint NS, uint ITEMS>
+template <typename W, typename U, bool PAIRED, uint KS, uint NS, uint ITEMS, typename B>
 inline void gemm_tall_stage_group(thread const Weights<W> &w, thread const Weights<U> &u, uint first, uint rows,
-    uint group, bool fresh, gemm_tall_stage<KS> stage, uint thread_index, thread gemm_tall_runs<W, U, ITEMS> &runs) {
+    uint group, bool fresh, gemm_tall_stage<KS, B> stage, uint thread_index, thread gemm_tall_runs<W, U, ITEMS> &runs) {
     PROJECTION_UNROLL
     for (uint j = 0; j < ITEMS; ++j) {
         uint item = thread_index + j * NS * 32u;
         uint r = item / 2u, within = item % 2u;
-        threadgroup half *row = stage.row(group & 1u, r);
+        threadgroup B *row = stage.row(group & 1u, r);
         if (PAIRED && r >= 16u)
-            gemm_tall_stage_item<U, KS>(u, min(first + r - 16u, rows - 1u), group, within, fresh, runs.u[j], row);
+            gemm_tall_stage_item<U, KS, B>(u, min(first + r - 16u, rows - 1u), group, within, fresh, runs.u[j], row);
         else
-            gemm_tall_stage_item<W, KS>(w, min(first + r, rows - 1u), group, within, fresh, runs.w[j], row);
+            gemm_tall_stage_item<W, KS, B>(w, min(first + r, rows - 1u), group, within, fresh, runs.w[j], row);
     }
 }
 
@@ -2533,8 +2535,9 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     static_assert(TM % 32 == 0 && KS % 32 == 0 && (NS == 1 || NS == 2),
         "a tall tile is whole 32-row simdgroups and packets");
     typedef typename In::activation::native E;
+    typedef typename gemm_b_element<E, W, U, PAIRED>::type B;
     constexpr uint items = 2u / NS;
-    gemm_tall_stage<KS> stage{reinterpret_cast<threadgroup half *>(shared)};
+    gemm_tall_stage<KS, B> stage{reinterpret_cast<threadgroup B *>(shared)};
     bool stager = sg < NS;
     uint thread_index = sg * 32u + lane;
     uint groups = k / KS;
@@ -2543,7 +2546,7 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     typedef metal::extents<int32_t, KS, 16> a_extents;
     typedef metal::extents<int32_t, KS, tall_n> b_extents;
     typedef metal::tensor<device E, a_extents, metal::tensor_inline> a_tensor;
-    typedef metal::tensor<threadgroup half, b_extents, metal::tensor_inline> b_tensor;
+    typedef metal::tensor<threadgroup B, b_extents, metal::tensor_inline> b_tensor;
     typedef mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(16, tall_n, KS, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
@@ -2561,7 +2564,7 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     }
     gemm_tall_runs<W, U, items> runs;
     if (stager)
-        gemm_tall_stage_group<W, U, PAIRED, KS, NS, items>(w, u, first, rows, 0, true, stage, thread_index, runs);
+        gemm_tall_stage_group<W, U, PAIRED, KS, NS, items, B>(w, u, first, rows, 0, true, stage, thread_index, runs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint max_start = m_rows > 16u ? m_rows - 16u : 0u;
     const uint start0 = min(row0, max_start), start1 = min(row0 + 16u, max_start);
@@ -2571,11 +2574,11 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     for (uint group = 0; group < groups; ++group) {
         if (stager) {
             if (group + 1u < groups)
-                gemm_tall_stage_group<W, U, PAIRED, KS, NS, items>(w, u, first, rows, group + 1u, false, stage,
+                gemm_tall_stage_group<W, U, PAIRED, KS, NS, items, B>(w, u, first, rows, group + 1u, false, stage,
                     thread_index, runs);
         } else if (live) {
             b_tensor b(stage.row(group & 1u, 0), b_extents(),
-                metal::array<int32_t, 2>{1, int32_t(gemm_tall_stage<KS>::pitch)});
+                metal::array<int32_t, 2>{1, int32_t(gemm_tall_stage<KS, B>::pitch)});
             a_tensor a0(base0 + ulong(group * KS) * in.stride1, a_extents(),
                 metal::array<int32_t, 2>{int32_t(in.stride1), int32_t(in.stride0)});
             op.run(a0, b, upper);
@@ -2648,10 +2651,10 @@ inline void tall_relayout(thread const In &in, device uchar *x, uint m_rows, uin
 
 // The staged weights of two stages in fragment lane order: lane `lane`'s
 // weight pair of fragment column j (tile rows 8 j ..) in 8-column block q.
-template <uint KS>
+template <uint KS, typename B>
 struct gemm_tall_stage {
-    threadgroup half2 *base;
-    threadgroup half2 *at(uint slot, uint q, uint j, uint lane) const {
+    threadgroup vec<B, 2> *base;
+    threadgroup vec<B, 2> *at(uint slot, uint q, uint j, uint lane) const {
         return base + ((slot * (KS / 8u) + q) * (tall_n / 8u) + j) * 32u + lane;
     }
 };
@@ -2670,9 +2673,9 @@ inline void gemm_tall_decode(thread const Weights<X> &x, uint n, uint p, uint bl
 // pair i % 16 at the 8-column block i / 16 of every packet. A pair is two
 // tile rows a lane multiplies together: weight rows first + 2 i, + 1 (plain)
 // or gate and up of feature first + i.
-template <typename W, typename U, bool PAIRED, uint KS, uint NS, uint ITEMS>
+template <typename W, typename U, bool PAIRED, uint KS, uint NS, uint ITEMS, typename B>
 inline void gemm_tall_stage_group(thread const Weights<W> &w, thread const Weights<U> &u, uint first, uint rows,
-    uint group, bool fresh, gemm_tall_stage<KS> stage, uint thread_index, thread gemm_tall_runs<W, U, ITEMS> &runs) {
+    uint group, bool fresh, gemm_tall_stage<KS, B> stage, uint thread_index, thread gemm_tall_runs<W, U, ITEMS> &runs) {
     PROJECTION_UNROLL
     for (uint j = 0; j < ITEMS; ++j) {
         uint item = thread_index + j * NS * 32u;
@@ -2689,9 +2692,9 @@ inline void gemm_tall_stage_group(thread const Weights<W> &w, thread const Weigh
             PROJECTION_UNROLL
             for (ushort v = 0; v < 4; ++v) {
                 *stage.at(group & 1u, 4u * i + block, pair / 4u, fragment_lane(column, ushort(2 * v))) =
-                    half2(half(even0[v]), half(even1[v]));
+                    vec<B, 2>(B(even0[v]), B(even1[v]));
                 *stage.at(group & 1u, 4u * i + block, pair / 4u, fragment_lane(column, ushort(2 * v + 1))) =
-                    half2(half(odd0[v]), half(odd1[v]));
+                    vec<B, 2>(B(odd0[v]), B(odd1[v]));
             }
         }
     }
@@ -2699,7 +2702,7 @@ inline void gemm_tall_stage_group(thread const Weights<W> &w, thread const Weigh
 
 // A multiplying simdgroup owns 64 rows by 16 tile rows of weights (8 x 2
 // fragments): per 8-column block a lane loads its eight activation pairs as
-// two uint4 and its two weight pairs as one half2 each.
+// two uint4 and its two weight pairs as one vec<B, 2> each.
 template <typename W, typename U, bool PAIRED, uint TM, uint KS, uint NS, typename In, typename F>
 inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, thread const Weights<U> &u,
     uint first, uint rows, uint m0, uint m_rows, uint k, threadgroup uchar *shared, uint sg, uint lane,
@@ -2707,9 +2710,10 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     static_assert(TM % 64 == 0 && KS % 32 == 0 && (NS == 1 || NS == 2),
         "a tall tile is whole 64-row simdgroups and packets");
     typedef typename In::activation::native E;
+    typedef typename gemm_b_element<E, W, U, PAIRED>::type B;
     constexpr uint TI = 8, TJ = 2;
     constexpr uint items = 2u / NS;
-    gemm_tall_stage<KS> stage{reinterpret_cast<threadgroup half2 *>(shared)};
+    gemm_tall_stage<KS, B> stage{reinterpret_cast<threadgroup vec<B, 2> *>(shared)};
     bool stager = sg < NS;
     uint thread_index = sg * 32u + lane;
     // A multiplying simdgroup's 64-row tile of the operand and half of the weight rows.
@@ -2726,18 +2730,18 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     gemm_tall_runs<W, U, items> runs;
     if (stager)
-        gemm_tall_stage_group<W, U, PAIRED, KS, NS, items>(w, u, first, rows, 0, true, stage, thread_index, runs);
+        gemm_tall_stage_group<W, U, PAIRED, KS, NS, items, B>(w, u, first, rows, 0, true, stage, thread_index, runs);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint group = 0; group < groups; ++group) {
         if (stager) {
             if (group + 1u < groups)
-                gemm_tall_stage_group<W, U, PAIRED, KS, NS, items>(w, u, first, rows, group + 1u, false, stage,
+                gemm_tall_stage_group<W, U, PAIRED, KS, NS, items, B>(w, u, first, rows, group + 1u, false, stage,
                     thread_index, runs);
         } else if (live) {
             PROJECTION_UNROLL
             for (uint q = 0; q < KS / 8u; ++q) {
                 simdgroup_matrix<E, 8, 8> a[TI];
-                simdgroup_half8x8 b[TJ];
+                simdgroup_matrix<B, 8, 8> b[TJ];
                 device const uint4 *pairs = in.block(tile, group * (KS / 8u) + q, lane);
                 uint4 low = pairs[0], high = pairs[1];
                 PROJECTION_UNROLL
@@ -2747,7 +2751,7 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
                 }
                 PROJECTION_UNROLL
                 for (uint j = 0; j < TJ; ++j)
-                    reinterpret_cast<thread half2 &>(b[j].thread_elements()) =
+                    reinterpret_cast<thread vec<B, 2> &>(b[j].thread_elements()) =
                         *stage.at(group & 1u, q, 2u * side + j, lane);
                 PROJECTION_UNROLL
                 for (uint i = 0; i < TI; ++i)
@@ -3466,13 +3470,14 @@ template <typename W, typename U, bool PAIRED, uint TM, uint TN, typename In, ty
 inline void gemm_row_run(thread const In &in, thread const Weights<W> &w, thread const Weights<U> &u, uint first,
     uint rows, uint m_rows, uint k, threadgroup uchar *shared, uint sg, uint lane, thread const F &emit) {
     typedef typename In::activation::native E;
+    typedef typename gemm_b_element<E, W, U, PAIRED>::type B;
     constexpr uint chunk = gemm_row_chunk<TM, TN, E>();
     constexpr uint pitch = chunk + 8u;
     constexpr uint threads = gemm_tile<TM, TN>::threads;
     constexpr uint blocks = PAIRED ? 1u : 2u;   // of each simdgroup, per tensor
     static_assert(threads == TN * 2u, "the one-row form's simdgroups own 16 weight rows each");
     threadgroup E *staged = reinterpret_cast<threadgroup E *>(shared);
-    threadgroup half *tile = reinterpret_cast<threadgroup half *>(staged + gemm_row_rows * pitch) + sg * gemm_row_b;
+    threadgroup B *tile = reinterpret_cast<threadgroup B *>(staged + gemm_row_rows * pitch) + sg * gemm_row_b;
     const ushort2 at = fragment_coordinate(lane);
     const gemv_batch_rows map{first, blocks * sg, w.tile() == 32u && (TN / 16u * blocks) % 4u == 0u};
     // Fragment 0 is block 0 of W (B tile rows 0..7); fragment 1 block 1 of W
@@ -3481,7 +3486,7 @@ inline void gemm_row_run(thread const In &in, thread const Weights<W> &w, thread
     const uint row = lane / 4u, step_of = lane % 4u;
     const typename Weights<W>::located w_at = w.locate(min(map.at(0u, row), rows - 1u));
     const typename Weights<U>::located u_at = u.locate(min(map.at(second, row), rows - 1u));
-    threadgroup const half *b_lane = tile + at.x * gemm_lda + at.y;
+    threadgroup const B *b_lane = tile + at.x * gemm_lda + at.y;
     typename packets::Block<W>::state w_run;
     typename packets::Block<U>::state u_run;
     typename W::packet a, a_next;

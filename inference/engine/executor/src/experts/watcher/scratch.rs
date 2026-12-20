@@ -3300,17 +3300,23 @@ impl Scratch {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             true
         };
-        // On boundary-parked `Placer::Bank` (Vulkan unified memory), relocating
-        // via CPU memcpy into `Contract::Upload` and updating `slot_maps` with
-        // `map_covering` would expose CPU-written `dst` bytes to any still-live
-        // earlier step `< serving.group.first()` whose `DirectBatch::open`
-        // `HOST_WRITE -> COMPUTE_SHADER` barrier has already run. Only relocate
-        // when no earlier step remains live; otherwise unmap `src` cleanly from
-        // `serving.group.first()` onward so earlier steps keep reading `src`.
-        let boundary_earlier_live = shared.parks.kept()
-            && core.extents.placer == crate::planning::Placer::Bank
+        // On `Placer::Bank` (unified memory on both Vulkan and Metal),
+        // relocating via CPU memcpy into host-accessible bank records and
+        // updating `slot_maps` with `map_covering` races with any still-live
+        // earlier step `< serving.group.first()`:
+        // - Evicting a colder kept victim `dst` overwrites `dst`'s bank bytes
+        //   in place via CPU memcpy while earlier steps still read `dst`
+        //   (their mappings stay live because `unmap_from` starts at
+        //   `serving.group`).
+        // - Writing a ready `dst` exposes CPU-written bytes via `map_covering`
+        //   to earlier steps whose command-buffer / `HOST_WRITE -> COMPUTE_SHADER`
+        //   barrier has already run.
+        // Only relocate when no earlier step remains live; otherwise unmap
+        // `src` cleanly from `serving.group.first()` onward so earlier steps
+        // keep reading `src`.
+        let bank_earlier_live = core.extents.placer == crate::planning::Placer::Bank
             && shared.steps.live().start < serving.group.first();
-        let copy = (tier.is_some() && !boundary_earlier_live)
+        let copy = (tier.is_some() && !bank_earlier_live)
             .then_some(&mut copy_fn as &mut dyn FnMut(u32, u32) -> bool);
         // Host-record leasing (including any host-record memcpy via `copy`) runs
         // completely outside `transport.registry` lock.
