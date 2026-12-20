@@ -44,7 +44,7 @@ export type RecommendedSelection = ReturnType<typeof useRecommendedSelection>
 function BenchmarkStatus({ benchmark, overlay }: { benchmark: HardwareBenchmarkView; overlay: boolean }) {
   const width = benchmark.fraction !== null ? `${Math.max(0.04, benchmark.fraction) * 100}%` : null
   const icon = benchmark.failed
-    ? <WarningCircleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+    ? <WarningCircleIcon className="size-4 shrink-0 text-orange-600 dark:text-orange-400" />
     : <CircleNotchIcon className="size-4 shrink-0 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />
   if (overlay) {
     return <div role="status" className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
@@ -65,7 +65,7 @@ function BenchmarkStatus({ benchmark, overlay }: { benchmark: HardwareBenchmarkV
   }
   return <div role="status" className="mb-3 flex items-center gap-3 text-xs text-slate-500">
     {benchmark.failed
-      ? <WarningCircleIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+      ? <WarningCircleIcon className="size-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
       : <CircleNotchIcon className="size-3.5 shrink-0 text-blue-600 motion-safe:animate-spin dark:text-blue-400" />}
     <span className="tabular-nums">{benchmark.title} · {benchmark.subtitle}{benchmark.percent !== null ? ` · ${benchmark.percent}%` : ""}</span>
     {width !== null && <span aria-hidden="true" className="h-1 w-24 shrink-0 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-750">

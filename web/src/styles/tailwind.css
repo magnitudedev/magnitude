@@ -846,12 +846,12 @@
   :is([data-slot=button].border-slate-300,article [data-slot=button].bg-blue-700):enabled:hover {background:var(--wash);border-color:var(--quiet)}
   :is([data-slot=dialog-title],h1,.font-heading) {font-weight:560;letter-spacing:-.043em;color:var(--ink)}
   h1 {font-size:27px;line-height:36px;letter-spacing:-.055em}
-  [data-page-content] {width:100%;padding-inline:var(--gutter);padding-top:36px;max-width:1152px}
+  [data-page-content] {width:100%;padding-inline:var(--gutter);max-width:1152px}
   [data-page-content]:has([aria-label=Chat]) {--gutter:clamp(16px,2.6vw,38px);padding-inline:var(--gutter)}
   [data-page-content] > div[aria-label^="Your machine"] {font-size:13px;line-height:19px;margin:0 0 22px;gap:14px}
   [data-page-content] > div[aria-label^="Your machine"] svg {color:var(--quiet)}
   [data-page-content] :is(input[data-slot=input],input[type=search]) {background:var(--paper);border:1px solid var(--line);border-radius:10px}
-  [data-page-content] input[placeholder*="Hugging Face"] {height:44px;font-size:14px}
+  [data-page-content] input[placeholder*="Hugging Face"] {height:44px;font-size:14px;text-overflow:ellipsis}
   [data-page-content] input[data-slot=input]:focus {box-shadow:0 0 0 3px color-mix(in srgb,var(--signal) 13%,transparent);outline:none;border-color:var(--signal)}
   :is([aria-label="Models view"],[aria-label="Recommended picks"]) {background:var(--ground);padding:3px;border:1px solid var(--line);gap:2px;border-radius:10px}
   :is([aria-label="Models view"],[aria-label="Recommended picks"]) button {border:0;background:transparent;color:var(--quiet);padding:0 14px;min-height:30px;border-radius:7px;font-size:13px;letter-spacing:-.015em}
@@ -1153,7 +1153,9 @@
 }
 .workspace-nav,.workspace-strip,.chat-list,.workspace-inspector {display:flex;flex-direction:column;min-height:0}
 .workspace-nav,.workspace-inspector {flex:none;background:var(--ground);color:var(--copy);font-size:14px;position:relative}
-.workspace-nav {width:var(--sidebar);position:relative;overflow:clip}
+.workspace-nav {width:var(--sidebar);position:absolute;inset:0 auto 0 0;overflow:clip;z-index:7}
+.workspace-nav+div {margin-left:var(--sidebar);transition:margin-left var(--slide)}
+.workspace-nav:is([inert],[data-drawer=true])+div {margin-left:0}
 .workspace-strip {padding:0 12px 14px;gap:4px;position:absolute;inset:0 0 0 auto;width:var(--sidebar);border-right:1px solid var(--line)}
 .workspace-nav .workspace-destination,.workspace-icon,.workspace-docs {
  display:flex;align-items:center;gap:10px;min-height:36px;padding:0 11px;line-height:1.3;font-weight:480;border-radius:8px;text-align:left;min-width:0
@@ -1161,7 +1163,6 @@
 :is(.workspace-nav,.workspace-inspector,.workspace-activity) :is(button,a,summary):hover,.workspace-docs:hover {background:var(--hover);color:var(--ink)}
 :is(.workspace-nav,.workspace-inspector) :is(button[aria-current],button[aria-pressed=true]) {background:var(--wash);color:var(--ink);font-weight:550}
 .workspace-nav .workspace-icon,.workspace-icon,.workspace-panelhead .workspace-icon {padding:0;justify-content:center;width:32px;min-height:32px;flex:none}
-.workspace-nav[data-drawer=true] {position:absolute;inset:0 auto 0 0;z-index:7}
 .workspace-caption {height:34px;display:flex;align-items:center;gap:7px;color:var(--quiet);font-size:12px;font-weight:540;padding-left:10px;flex:none}
 .workspace-caption button {margin-left:auto}
 .chat-list {margin:20px 0 12px;gap:2px;overflow:auto}
