@@ -156,14 +156,13 @@ function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; cov
   const query = search?.trim().toLowerCase() ?? ""
   const updateSearch = (value: string | null) => {
     setSearch(value)
-    list.current?.scrollTo(0, 0)
+    if (query || value?.trim()) list.current?.scrollTo(0, 0)
   }
   const searching = search !== null
   const label = searching ? "Close search" : "Search recent chats"
   const header = (
-    <div className={searching ? "workspace-caption workspace-search" : "workspace-caption"}>
-      {searching ? <>
-        <MagnifyingGlassIcon aria-hidden="true" size={15} />
+    <div className="workspace-caption">
+      {searching ? (
         <input autoFocus type="search" aria-label="Search recent chats" placeholder="Search chats" value={search}
           onChange={event => updateSearch(event.target.value)}
           onKeyDown={event => {
@@ -176,7 +175,7 @@ function ChatList({ page, navigate, onNavigate, covered }: { page: MainPage; cov
             }
             if (event.key === "Enter" && query) list.current?.querySelector<HTMLButtonElement>(".chat-list-title")?.click()
           }} />
-      </> : "Recent chats"}
+      ) : <span>Recent chats</span>}
       <ActionTooltip label={label} side="right" trigger={
         <button ref={toggle} type="button" className="workspace-icon" aria-label={label}
           onClick={() => updateSearch(searching ? null : "")}>
