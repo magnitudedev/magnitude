@@ -7,8 +7,8 @@ use magnitude_family_contracts::{
     ActivationDType, ActivationFunction, EmbeddingScale, ExitNorm, ExpertSelection, FamilyId,
     FeedForwardUp, HeadNorm, HistoryRows, ImportTransform, InputNorm, ModelFamily, Operator,
     OutputForm, QueryProjection, ResidualForm, Rotary, RotaryLayout, RouteNormalization,
-    RoutedInputBasis, RouterInput, RowProducer, ScaleCodes, ScaledActivations, ScoreFunction,
-    SharedExpertGate, TokenDomain, ValueSource,
+    RoutedInputBasis, RouterInput, RowProducer, RowRange, ScaleCodes, ScaledActivations,
+    ScoreFunction, SharedExpertGate, TokenDomain, ValueSource,
 };
 use magnitude_family_ergo::{ErgoFamily, inspect_components};
 
@@ -845,4 +845,295 @@ fn rejects_rht256_contract_violations() {
         err.detail.contains("divisible by 256"),
         "expected divisibility error, got: {err}"
     );
+}
+
+#[test]
+fn upstream_llamacpp_ergo_format_binds_fused_qkv_and_premerged_residual_gates() {
+    let spec = SyntheticErgo {
+        global_scale: None,
+        ..SyntheticErgo::default()
+    };
+    let is_swa: Vec<bool> = (0..spec.layers).map(|i| (i + 1) % 4 != 0).collect();
+    let q_rows = spec.heads * spec.head_dim;
+    let kv_rows = spec.kv_heads * spec.head_dim;
+    let qkv_rows = q_rows + 2 * kv_rows;
+
+    let metadata = vec![
+        kv_str("general.architecture", "ergo"),
+        kv_u32("ergo.block_count", spec.layers),
+        kv_u32("ergo.context_length", 1_048_576),
+        kv_u32("ergo.embedding_length", spec.hidden),
+        kv_u32("ergo.feed_forward_length", spec.dense_ffn),
+        kv_u32("ergo.leading_dense_block_count", 1),
+        kv_u32("ergo.attention.head_count", spec.heads),
+        kv_u32("ergo.attention.head_count_kv", spec.kv_heads),
+        kv_u32("ergo.attention.key_length", spec.head_dim),
+        kv_u32("ergo.attention.value_length", spec.head_dim),
+        kv_f32("ergo.attention.layer_norm_rms_epsilon", 1e-12),
+        kv_u32("ergo.attention.sliding_window", spec.sliding_window),
+        Metadata {
+            name: "ergo.attention.sliding_window_pattern".into(),
+            value: Value::Array(is_swa.clone().into()),
+        },
+        kv_f32("ergo.rope.freq_base", 1_000_000.0),
+        kv_u32("ergo.expert_count", spec.experts),
+        kv_u32("ergo.expert_used_count", spec.selected),
+        kv_u32("ergo.expert_feed_forward_length", spec.moe_ffn),
+        kv_u32("ergo.expert_shared_feed_forward_length", spec.shared_ffn),
+        kv_u32("ergo.expert_shared_count", 1),
+        kv_f32("ergo.expert_weights_scale", 2.828427),
+        kv_bool("ergo.expert_weights_norm", true),
+        kv_u32("ergo.expert_gating_func", 2),
+    ];
+
+    let mut tensors = vec![
+        tensor("token_embd.weight", vec![spec.vocab, spec.hidden], Encoding::BF16),
+        tensor("output_norm.weight", vec![spec.hidden], Encoding::F32),
+        tensor("output.weight", vec![spec.vocab, spec.hidden], Encoding::BF16),
+    ];
+    for layer in 0..spec.layers {
+        let p = format!("blk.{layer}.");
+        tensors.extend([
+            tensor(format!("{p}attn_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}attn_qkv.weight"), vec![qkv_rows, spec.hidden], Encoding::BF16),
+            tensor(format!("{p}attn_q_norm.weight"), vec![spec.head_dim], Encoding::F32),
+            tensor(format!("{p}attn_k_norm.weight"), vec![spec.head_dim], Encoding::F32),
+            tensor(format!("{p}attn_output.weight"), vec![spec.hidden, q_rows], Encoding::BF16),
+            tensor(format!("{p}post_attention_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}attn_resid_scale.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}ffn_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}post_ffw_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}ffn_resid_scale.weight"), vec![spec.hidden], Encoding::F32),
+        ]);
+        if layer == 0 {
+            tensors.extend([
+                tensor(format!("{p}ffn_up.weight"), vec![spec.dense_ffn, spec.hidden], Encoding::BF16),
+                tensor(format!("{p}ffn_down.weight"), vec![spec.hidden, spec.dense_ffn], Encoding::BF16),
+            ]);
+        } else {
+            tensors.extend([
+                tensor(format!("{p}ffn_gate_inp.weight"), vec![spec.experts, spec.hidden], Encoding::F32),
+                tensor(format!("{p}exp_probs_b.bias"), vec![spec.experts], Encoding::F32),
+                tensor(format!("{p}ffn_up_exps.weight"), vec![spec.experts, spec.moe_ffn, spec.hidden], Encoding::Mxfp4),
+                tensor(format!("{p}ffn_down_exps.weight"), vec![spec.experts, spec.hidden, spec.moe_ffn], Encoding::Mxfp4),
+                tensor(format!("{p}ffn_post_exp_norm.weight"), vec![spec.experts, spec.hidden], Encoding::F32),
+                tensor(format!("{p}ffn_up_shexp.weight"), vec![spec.shared_ffn, spec.hidden], Encoding::BF16),
+                tensor(format!("{p}ffn_down_shexp.weight"), vec![spec.hidden, spec.shared_ffn], Encoding::BF16),
+                tensor(format!("{p}ffn_post_shexp_norm.weight"), vec![spec.hidden], Encoding::F32),
+            ]);
+        }
+    }
+
+    let dir = Directory {
+        version: 3,
+        byte_order: ByteOrder::Little,
+        alignment: 32,
+        data_offset: 0,
+        metadata,
+        tensors,
+    };
+    let def = inspect_components(&dir, None, identity()).unwrap();
+    let expected_perm = rotary::half_split_rows(spec.head_dim, spec.head_dim);
+
+    // Block 0 (SWA + dense): Q and K slice attn_qkv then permute; V slices without permute;
+    // residual gates are pre-merged (empty transforms).
+    let b0 = &def.decoder.blocks[0];
+    let Operator::Attention(attn0) = &b0.sublayers[0].op else {
+        panic!("expected Attention");
+    };
+    let QueryProjection::Full(q0) = &attn0.query else {
+        panic!("expected Full query");
+    };
+    assert_eq!(q0.name, "blk.0.attn_qkv.weight");
+    assert_eq!(
+        q0.transforms,
+        vec![
+            ImportTransform::Rows(RowRange { start: 0, rows: q_rows }),
+            expected_perm.clone(),
+        ]
+    );
+    let HistoryRows::Own(RowProducer::Projected(rows0)) = &attn0.fresh().rows else {
+        panic!("expected Projected rows");
+    };
+    assert_eq!(rows0.key.name, "blk.0.attn_qkv.weight");
+    assert_eq!(
+        rows0.key.transforms,
+        vec![
+            ImportTransform::Rows(RowRange { start: q_rows, rows: kv_rows }),
+            expected_perm,
+        ]
+    );
+    let ValueSource::Projected(v0) = &rows0.value else {
+        panic!("expected Projected value");
+    };
+    assert_eq!(v0.name, "blk.0.attn_qkv.weight");
+    assert_eq!(
+        v0.transforms,
+        vec![ImportTransform::Rows(RowRange {
+            start: q_rows + kv_rows,
+            rows: kv_rows,
+        })]
+    );
+    let OutputForm::GatedPostNorm { norm, residual_scale } = &b0.sublayers[0].output else {
+        panic!("expected GatedPostNorm");
+    };
+    assert_eq!(norm.weight.name, "blk.0.post_attention_norm.weight");
+    assert!(norm.weight.transforms.is_empty());
+    assert_eq!(residual_scale.name, "blk.0.attn_resid_scale.weight");
+    assert!(residual_scale.transforms.is_empty());
+
+    // Block 3 (global NoPE + MoE): Q/K slice without PermuteRows, MoE norms use llama.cpp names.
+    let b3 = &def.decoder.blocks[3];
+    let Operator::Attention(attn3) = &b3.sublayers[0].op else {
+        panic!("expected Attention");
+    };
+    let QueryProjection::Full(q3) = &attn3.query else {
+        panic!("expected Full query");
+    };
+    assert_eq!(
+        q3.transforms,
+        vec![ImportTransform::Rows(RowRange { start: 0, rows: q_rows })]
+    );
+    let Operator::RoutedFfn(moe3) = &b3.sublayers[1].op else {
+        panic!("expected RoutedFfn");
+    };
+    assert_eq!(
+        moe3.expert_output_norm.as_ref().unwrap().weight.name,
+        "blk.3.ffn_post_exp_norm.weight"
+    );
+    assert_eq!(
+        moe3.shared.as_ref().unwrap().output_norm.as_ref().unwrap().weight.name,
+        "blk.3.ffn_post_shexp_norm.weight"
+    );
+}
+
+#[test]
+fn community_ergo_cpp_format_and_per_layer_expert_counts_are_interpreted() {
+    let spec = SyntheticErgo {
+        global_scale: None,
+        ..SyntheticErgo::default()
+    };
+    let q_rows = spec.heads * spec.head_dim;
+    let kv_rows = spec.kv_heads * spec.head_dim;
+    let qkv_rows = q_rows + 2 * kv_rows;
+    let per_layer_experts: Vec<u64> = vec![0, 8, 6, 4];
+
+    let metadata = vec![
+        kv_str("general.architecture", "ergo"),
+        kv_str("ergo.calibration.sha256", "deadbeef"),
+        Metadata {
+            name: "ergo.expert_preload_order".into(),
+            value: Value::Array(vec![0_u64, 1, 2].into()),
+        },
+        kv_u32("ergo.block_count", spec.layers),
+        kv_u32("ergo.context_length", 1_048_576),
+        kv_u32("ergo.embedding_length", spec.hidden),
+        kv_u32("ergo.feed_forward_length", spec.dense_ffn),
+        kv_u32("ergo.leading_dense_block_count", 1),
+        Metadata {
+            name: "ergo.expert_count".into(),
+            value: Value::Array(per_layer_experts.clone().into()),
+        },
+        Metadata {
+            name: "ergo.layer_expert_counts".into(),
+            value: Value::Array(per_layer_experts.clone().into()),
+        },
+        kv_u32("ergo.expert_used_count", spec.selected),
+        kv_u32("ergo.expert_feed_forward_length", spec.moe_ffn),
+        kv_u32("ergo.expert_shared_feed_forward_length", spec.shared_ffn),
+        kv_u32("ergo.attention.head_count", spec.heads),
+        kv_u32("ergo.attention.head_count_kv", spec.kv_heads),
+        kv_u32("ergo.attention.key_length", spec.head_dim),
+        kv_u32("ergo.attention.sliding_window", spec.sliding_window),
+        kv_u32("ergo.attention.global_period", 4),
+        kv_f32("ergo.rope.freq_base", 1_000_000.0),
+        kv_f32("ergo.attention.layer_norm_rms_epsilon", 1e-12),
+        kv_f32("ergo.expert_weights_scale", 2.828427),
+    ];
+
+    let mut tensors = vec![
+        tensor("token_embd.weight", vec![spec.vocab, spec.hidden], Encoding::F32),
+        tensor("output_norm.weight", vec![spec.hidden], Encoding::F32),
+        tensor("output.weight", vec![spec.vocab, spec.hidden], Encoding::BF16),
+    ];
+    for layer in 0..spec.layers {
+        let p = format!("blk.{layer}.");
+        tensors.extend([
+            tensor(format!("{p}attn_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}attn_qkv.weight"), vec![qkv_rows, spec.hidden], Encoding::BF16),
+            tensor(format!("{p}attn_q_norm.weight"), vec![spec.head_dim], Encoding::F32),
+            tensor(format!("{p}attn_k_norm.weight"), vec![spec.head_dim], Encoding::F32),
+            tensor(format!("{p}attn_output.weight"), vec![spec.hidden, q_rows], Encoding::BF16),
+            tensor(format!("{p}post_attn_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}attn_residual.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}ffn_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}post_ffn_norm.weight"), vec![spec.hidden], Encoding::F32),
+            tensor(format!("{p}ffn_residual.weight"), vec![spec.hidden], Encoding::F32),
+        ]);
+        if layer == 0 {
+            tensors.extend([
+                tensor(format!("{p}ffn_up.weight"), vec![spec.dense_ffn, spec.hidden], Encoding::BF16),
+                tensor(format!("{p}ffn_down.weight"), vec![spec.hidden, spec.dense_ffn], Encoding::BF16),
+            ]);
+        } else {
+            let experts = per_layer_experts[layer as usize];
+            tensors.extend([
+                tensor(format!("{p}ffn_gate_inp.weight"), vec![experts, spec.hidden], Encoding::BF16),
+                tensor(format!("{p}exp_probs_b.weight"), vec![experts], Encoding::F32),
+                tensor(format!("{p}ffn_up_exps.weight"), vec![experts, spec.moe_ffn, spec.hidden], Encoding::Mxfp4),
+                tensor(format!("{p}ffn_down_exps.weight"), vec![experts, spec.hidden, spec.moe_ffn], Encoding::Mxfp4),
+                tensor(format!("{p}ffn_exp_norm.weight"), vec![experts, spec.hidden], Encoding::F32),
+                tensor(format!("{p}ffn_up_shexp.weight"), vec![spec.shared_ffn, spec.hidden], Encoding::BF16),
+                tensor(format!("{p}ffn_down_shexp.weight"), vec![spec.hidden, spec.shared_ffn], Encoding::BF16),
+                tensor(format!("{p}ffn_shexp_norm.weight"), vec![spec.hidden], Encoding::F32),
+            ]);
+        }
+    }
+
+    let dir = Directory {
+        version: 3,
+        byte_order: ByteOrder::Little,
+        alignment: 32,
+        data_offset: 0,
+        metadata,
+        tensors,
+    };
+    let def = inspect_components(&dir, None, identity()).unwrap();
+
+    // ergo.cpp stores raw post_attn_norm + raw attn_residual, so transforms are applied.
+    let OutputForm::GatedPostNorm { norm, residual_scale } = &def.decoder.blocks[0].sublayers[0].output else {
+        panic!("expected GatedPostNorm");
+    };
+    assert_eq!(norm.weight.name, "blk.0.post_attn_norm.weight");
+    assert_eq!(
+        norm.weight.transforms,
+        vec![ImportTransform::MultiplyBySigmoid {
+            tensor: "blk.0.attn_residual.weight".into(),
+        }]
+    );
+    assert_eq!(residual_scale.name, "blk.0.attn_residual.weight");
+    assert_eq!(
+        residual_scale.transforms,
+        vec![ImportTransform::SphericalResidualSkip]
+    );
+
+    // Per-layer expert counts and ergo.cpp MoE tensor names bind cleanly.
+    for (layer, &expected_experts) in per_layer_experts.iter().enumerate().skip(1) {
+        let Operator::RoutedFfn(moe) = &def.decoder.blocks[layer].sublayers[1].op else {
+            panic!("expected RoutedFfn at layer {layer}");
+        };
+        assert_eq!(moe.experts, expected_experts);
+        assert!(matches!(
+            &moe.router.selection,
+            ExpertSelection::TopK { bias: Some(b), .. } if b.name == format!("blk.{layer}.exp_probs_b.weight")
+        ));
+        assert_eq!(
+            moe.expert_output_norm.as_ref().unwrap().weight.name,
+            format!("blk.{layer}.ffn_exp_norm.weight")
+        );
+        assert_eq!(
+            moe.shared.as_ref().unwrap().output_norm.as_ref().unwrap().weight.name,
+            format!("blk.{layer}.ffn_shexp_norm.weight")
+        );
+    }
 }

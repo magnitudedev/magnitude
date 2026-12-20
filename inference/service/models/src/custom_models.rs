@@ -1592,6 +1592,7 @@ impl ModelContext<'_> {
                     repository: lineage_repository.as_deref(),
                     base_repositories: &base_repositories,
                     variant_of: variant_of.as_ref(),
+                    architecture: Some(installed.package.properties.architecture.as_str()),
                 })
             });
         Some(ProjectedModel {
@@ -1720,6 +1721,7 @@ impl ModelContext<'_> {
                     repository: Some(added.repository.as_str()),
                     base_repositories: &[],
                     variant_of: variant_of.as_ref(),
+                    architecture: None,
                 })
             });
         Some(ProjectedModel {

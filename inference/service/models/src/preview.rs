@@ -260,6 +260,7 @@ impl HuggingFaceDiscovery {
             repository: Some(&request.repository),
             base_repositories: &base_repositories,
             variant_of: variant_of.as_ref(),
+            architecture: architecture.as_deref().or(request.architecture.as_deref()),
         });
         let mut recommended = None;
         if unsupported.is_empty() {
@@ -617,8 +618,19 @@ impl HubSearchModel {
                     .filter(|path| valid_gguf_path(path)),
             )
         });
+        let base = self
+            .base_models
+            .as_ref()
+            .and_then(crate::lineage::hub_base_model);
+        let base_repositories = base
+            .as_ref()
+            .map(|entry| entry.repository.clone())
+            .into_iter()
+            .collect::<Vec<_>>();
         let developer = crate::model_developers().resolve(DeveloperEvidence {
             repository: Some(&self.id),
+            base_repositories: &base_repositories,
+            architecture: architecture.as_deref(),
             ..DeveloperEvidence::default()
         });
         Some(HuggingFaceModelSearchResult {
@@ -633,10 +645,7 @@ impl HubSearchModel {
             architecture,
             developer,
             version_count,
-            base: self
-                .base_models
-                .as_ref()
-                .and_then(crate::lineage::hub_base_model),
+            base,
         })
     }
 }

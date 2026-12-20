@@ -6236,7 +6236,8 @@ fn classified_group(
 }
 
 /// An inspected repository's or folder's developer: its repository's organization, else a base
-/// model its versions' headers declare, else the catalog model it is a variant of.
+/// model its versions' headers declare, else the catalog model it is a variant of, else the lab of
+/// its target architecture's catalog family.
 fn inspection_developer(
     repository: Option<&str>,
     targets: &[&ClassifiedGroup],
@@ -6248,10 +6249,15 @@ fn inspection_developer(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
+    let architecture = targets.iter().find_map(|group| match &group.role {
+        CandidateFileRole::Target { architecture } => architecture.as_deref(),
+        _ => None,
+    });
     magnitude_service_models::model_developers().resolve(DeveloperEvidence {
         repository,
         base_repositories: &base_repositories,
         variant_of,
+        architecture,
     })
 }
 

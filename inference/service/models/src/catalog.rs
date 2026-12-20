@@ -496,6 +496,14 @@ impl CatalogSource {
                         .map(move |source| (source.repository.to_lowercase(), LabId(model.lab.clone())))
                 })
                 .collect(),
+            self.families
+                .iter()
+                .flat_map(|family| {
+                    family.architectures.iter().map(move |architecture| {
+                        (architecture.to_lowercase(), LabId(family.lab.clone()))
+                    })
+                })
+                .collect(),
         )
     }
 }

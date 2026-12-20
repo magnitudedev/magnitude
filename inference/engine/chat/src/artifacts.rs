@@ -8,7 +8,7 @@ use magnitude_artifacts::{
     gguf::{Array, Element, Elements, Kind, Scalar, Strings, Value as GgufValue},
     TemplatePayload, TokenizerPayload, UnsupportedReason,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The text array `key`, decoded from the container's payload.
 fn text<'a>(payload: &'a TokenizerPayload, key: &str) -> Result<&'a Strings, String> {
@@ -104,6 +104,16 @@ enum SequenceStart {
     Always,
 }
 
+/// How BPE merges are sourced from a GGUF tokenizer payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeSource {
+    /// Explicit merge pairs in `tokenizer.ggml.merges`.
+    Explicit,
+    /// `tokenizer.ggml.merges` when present, else SentencePiece score-ranked
+    /// merges reconstructed from `tokenizer.ggml.scores`.
+    ExplicitOrScores,
+}
+
 /// One tokenizer scheme as the container names it. Each reproduces the
 /// normalizer, pre-tokenizer and BPE options of the scheme's reference
 /// `tokenizer.json`; absent-key defaults follow llama.cpp (18443257a30c,
@@ -114,6 +124,12 @@ struct Profile {
     encoding: PieceEncoding,
     ignore_merges: bool,
     sequence_start: SequenceStart,
+    merges: MergeSource,
+    /// Whether `tokenizer.ggml.add_space_prefix` defaults to `true` when
+    /// absent (SentencePiece SPM). Because `Normalization::Metaspace` does not
+    /// prepend a leading U+2581, whole headers of such profiles must declare
+    /// `tokenizer.ggml.add_space_prefix = false`.
+    default_space_prefix: bool,
 }
 
 /// Contraction, letter, number, punctuation and whitespace pieces with
@@ -132,6 +148,8 @@ impl Profile {
             encoding: PieceEncoding::ByteLevel,
             ignore_merges,
             sequence_start: SequenceStart::Declared { default: add_bos },
+            merges: MergeSource::Explicit,
+            default_space_prefix: false,
         };
         Ok(match (model, pre) {
             // Qwen 3.5 and Qwen 4 share the same pre-tokenizer regex and NFC
@@ -224,16 +242,36 @@ impl Profile {
                 encoding: PieceEncoding::MetaspaceByteFallback,
                 ignore_merges: false,
                 sequence_start: SequenceStart::Always,
+                merges: MergeSource::Explicit,
+                default_space_prefix: false,
             },
             // Ergo SentencePiece-style BPE: spaces become U+2581, byte fallback,
             // merges run over the whole normalized text, and BOS follows
-            // tokenizer.ggml.add_bos_token (false by default).
-            ("ergo", None) => Self {
+            // tokenizer.ggml.add_bos_token (false by default). Community
+            // ergo.cpp GGUFs spell this as `("bpe", Some("ergo"))`.
+            ("ergo", None) | ("bpe", Some("ergo")) => Self {
                 normalization: Normalization::Metaspace,
                 splits: &[],
                 encoding: PieceEncoding::MetaspaceByteFallback,
                 ignore_merges: false,
                 sequence_start: SequenceStart::Declared { default: false },
+                merges: MergeSource::Explicit,
+                default_space_prefix: false,
+            },
+            // SentencePiece (`LLAMA_VOCAB_TYPE_SPM`) as written by llama.cpp
+            // (including `ggml-org/Ergo-GGUF` and community Ergo GGUFs):
+            // spaces become U+2581, byte fallback, merges come from
+            // `tokenizer.ggml.merges` when present or are reconstructed from
+            // `tokenizer.ggml.scores`, BOS defaults to true, and whole headers
+            // must declare `tokenizer.ggml.add_space_prefix = false`.
+            ("llama", None | Some("default")) => Self {
+                normalization: Normalization::Metaspace,
+                splits: &[],
+                encoding: PieceEncoding::MetaspaceByteFallback,
+                ignore_merges: false,
+                sequence_start: SequenceStart::Declared { default: true },
+                merges: MergeSource::ExplicitOrScores,
+                default_space_prefix: true,
             },
             _ => {
                 return Err(UnsupportedReason::Tokenizer {
@@ -254,9 +292,10 @@ const INTERPRETED_KEYS: &[&str] = &[
     "tokenizer.ggml.tokens",
     "tokenizer.ggml.token_type",
     "tokenizer.ggml.merges",
-    // Piece scores rank SentencePiece unigram merges; BPE ranks by merges.
+    // Piece scores rank SentencePiece merges; explicit BPE ranks by merges.
     "tokenizer.ggml.scores",
     "tokenizer.ggml.eos_token_ids",
+    "tokenizer.ggml.eog_token_ids",
     "tokenizer.ggml.eot_token_id",
     "tokenizer.ggml.eom_token_id",
     "tokenizer.ggml.add_bos_token",
@@ -415,11 +454,36 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     if vocabulary == 0 {
         return Err("the GGUF vocabulary is empty".into());
     }
+    // Check SPM's default-true `add_space_prefix` only once `tokens` is
+    // present (a whole header), so a leading metadata prefix that stops before
+    // `tokens` never refuses a file whose `add_space_prefix = false` follows
+    // the vocabulary arrays.
+    if profile.default_space_prefix
+        && flag(payload, "tokenizer.ggml.add_space_prefix")? != Some(false)
+    {
+        return Err(TokenizerError::Unsupported(vec![
+            UnsupportedReason::UnrecognizedMetadata {
+                key: "tokenizer.ggml.add_space_prefix".into(),
+            },
+        ]));
+    }
     if length("tokenizer.ggml.token_type")? != vocabulary {
         return Err("GGUF token kinds do not cover the vocabulary".into());
     }
-    length("tokenizer.ggml.merges")?;
-    additional_eos(payload, vocabulary)?;
+    match profile.merges {
+        MergeSource::Explicit => {
+            length("tokenizer.ggml.merges")?;
+        }
+        MergeSource::ExplicitOrScores => {
+            if payload.value("tokenizer.ggml.merges").is_some() {
+                length("tokenizer.ggml.merges")?;
+            } else if length("tokenizer.ggml.scores")? != vocabulary {
+                return Err("GGUF token scores do not cover the vocabulary".into());
+            }
+        }
+    }
+    additional_eos(payload, "tokenizer.ggml.eos_token_ids", vocabulary)?;
+    additional_eos(payload, "tokenizer.ggml.eog_token_ids", vocabulary)?;
     match payload
         .value("tokenizer.ggml.eos_token_id")
         .and_then(|value| value.unsigned())
@@ -430,21 +494,83 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     }
 }
 
-/// Additional end-of-generation identities declared by the container.
-fn additional_eos(payload: &TokenizerPayload, vocabulary: usize) -> Result<Vec<TokenId>, TokenizerError> {
-    let key = "tokenizer.ggml.eos_token_ids";
+/// Additional end-of-generation identities declared by the container under `key`.
+fn additional_eos(
+    payload: &TokenizerPayload,
+    key: &str,
+    vocabulary: usize,
+) -> Result<Vec<TokenId>, TokenizerError> {
     match payload.value(key) {
         None => Ok(Vec::new()),
-        Some(GgufValue::Array(values)) => elements(values)?.iter().map(|value| {
-            match value {
-                Element::Unsigned(n) => u32::try_from(n).ok(),
-                Element::Signed(n) => u32::try_from(n).ok(),
-                _ => None,
-            }.filter(|&n| (n as usize) < vocabulary).map(TokenId)
+        Some(GgufValue::Array(values)) => elements(values)?
+            .iter()
+            .map(|value| {
+                match value {
+                    Element::Unsigned(n) => u32::try_from(n).ok(),
+                    Element::Signed(n) => u32::try_from(n).ok(),
+                    _ => None,
+                }
+                .filter(|&n| (n as usize) < vocabulary)
+                .map(TokenId)
                 .ok_or_else(|| TokenizerError::Invalid(format!("{key} requires vocabulary tokens")))
-        }).collect(),
+            })
+            .collect(),
         Some(_) => Err(TokenizerError::Invalid(format!("{key} requires an array"))),
     }
+}
+
+/// Reconstruct SentencePiece BPE merge pairs from `(pieces, scores, kinds)`,
+/// matching `ErgoTokenizer.convert_from_spm_model` and `llama.cpp`'s
+/// `llm_tokenizer_spm_session` greedy score-ranked bigram merges.
+fn reconstruct_spm_merges(
+    pieces: &[String],
+    scores: &[f64],
+    kinds: &[PieceKind],
+) -> Result<Vec<(String, String)>, TokenizerError> {
+    if scores.len() != pieces.len() {
+        return Err("GGUF token scores do not cover the vocabulary".into());
+    }
+    let is_mergeable = |kind: PieceKind| {
+        matches!(
+            kind,
+            PieceKind::Normal | PieceKind::UserDefined | PieceKind::Unused
+        )
+    };
+    let mut mergeable_ids: HashMap<&str, usize> = HashMap::with_capacity(pieces.len());
+    for (id, (piece, &kind)) in pieces.iter().zip(kinds).enumerate() {
+        if is_mergeable(kind) {
+            mergeable_ids.entry(piece.as_str()).or_insert(id);
+        }
+    }
+    let mut ranked: Vec<(f64, usize, usize, usize)> = Vec::new();
+    for (id, ((piece, &score), &kind)) in pieces.iter().zip(scores).zip(kinds).enumerate() {
+        if !score.is_finite() {
+            return Err("GGUF token scores must be finite".into());
+        }
+        if !is_mergeable(kind) {
+            continue;
+        }
+        // Normalize -0.0 and +0.0 to 0.0 so equal-zero scores break ties by token index.
+        let neg_score = if score == 0.0 { 0.0 } else { -score };
+        for (split, _) in piece.char_indices().skip(1) {
+            let (left, right) = piece.split_at(split);
+            if let (Some(&left_id), Some(&right_id)) =
+                (mergeable_ids.get(left), mergeable_ids.get(right))
+            {
+                ranked.push((neg_score, id, left_id, right_id));
+            }
+        }
+    }
+    ranked.sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    Ok(ranked
+        .into_iter()
+        .map(|(_, _, left_id, right_id)| (pieces[left_id].clone(), pieces[right_id].clone()))
+        .collect())
 }
 
 /// Select and adapt a supported BPE profile entirely from the package's
@@ -455,7 +581,7 @@ pub fn gguf_byte_bpe(
 ) -> Result<BpeConfig, TokenizerError> {
     let (profile, _) = tokenizer_header(payload)?;
     let pieces = strings(payload, "tokenizer.ggml.tokens")?;
-    let kinds = match payload.value("tokenizer.ggml.token_type") {
+    let mut kinds = match payload.value("tokenizer.ggml.token_type") {
         Some(GgufValue::Array(values)) => elements(values)?
             .iter()
             .map(|v| {
@@ -478,19 +604,48 @@ pub fn gguf_byte_bpe(
         _ => return Err("missing GGUF token kinds".into()),
     };
     // A merge names two pieces separated by the first space after its first
-    // character, so the left piece may itself be a space.
-    let merges = strings(payload, "tokenizer.ggml.merges")?
-        .into_iter()
-        .map(|entry| {
-            let split = entry
-                .char_indices()
-                .skip(1)
-                .find(|(_, c)| *c == ' ')
-                .map(|(index, _)| index)
-                .ok_or("BPE merge must contain two pieces")?;
-            Ok((entry[..split].into(), entry[split + 1..].into()))
-        })
-        .collect::<Result<Vec<_>, TokenizerError>>()?;
+    // character, so the left piece may itself be a space. When `merges` is
+    // absent on a SentencePiece profile, reconstruct merges from `scores`.
+    let merges = if payload.value("tokenizer.ggml.merges").is_some()
+        || profile.merges == MergeSource::Explicit
+    {
+        strings(payload, "tokenizer.ggml.merges")?
+            .into_iter()
+            .map(|entry| {
+                let split = entry
+                    .char_indices()
+                    .skip(1)
+                    .find(|(_, c)| *c == ' ')
+                    .map(|(index, _)| index)
+                    .ok_or("BPE merge must contain two pieces")?;
+                Ok((entry[..split].into(), entry[split + 1..].into()))
+            })
+            .collect::<Result<Vec<_>, TokenizerError>>()?
+    } else {
+        let scores = match payload.value("tokenizer.ggml.scores") {
+            Some(GgufValue::Array(values)) => match elements(values)? {
+                Elements::Float(scores) => scores.as_slice(),
+                _ => return Err("tokenizer.ggml.scores requires floats".into()),
+            },
+            _ => return Err("missing GGUF token scores".into()),
+        };
+        if scores.len() != kinds.len() {
+            return Err("GGUF token scores do not cover the vocabulary".into());
+        }
+        // SentencePiece BPE assigns learned merges negative scores (-0.0, -1.0, ...)
+        // and user-defined pieces default score +0.0. llama.cpp's SentencePiece
+        // converter maps user-defined pieces to Normal while preserving their +0.0
+        // score; restore them to UserDefined so multi-byte user-defined pieces
+        // (e.g., tab runs and HTML tags in Ergo) match tokenizer.json identically.
+        if !kinds.contains(&PieceKind::UserDefined) {
+            for (kind, &score) in kinds.iter_mut().zip(scores) {
+                if *kind == PieceKind::Normal && score == 0.0 && score.is_sign_positive() {
+                    *kind = PieceKind::UserDefined;
+                }
+            }
+        }
+        reconstruct_spm_merges(&pieces, scores, &kinds)?
+    };
     let token = |key: &str| match payload.value(key) {
         None => Ok(None),
         Some(value) => value
@@ -510,7 +665,8 @@ pub fn gguf_byte_bpe(
         ]
         .into_iter()
         .flatten()
-        .chain(additional_eos(payload, pieces.len())?),
+        .chain(additional_eos(payload, "tokenizer.ggml.eos_token_ids", pieces.len())?)
+        .chain(additional_eos(payload, "tokenizer.ggml.eog_token_ids", pieces.len())?),
     );
     let add_bos = match profile.sequence_start {
         SequenceStart::Declared { default } => {
@@ -572,16 +728,16 @@ mod eos_tests {
         let payload = |value| TokenizerPayload { metadata: vec![Metadata {
             name: "tokenizer.ggml.eos_token_ids".into(), value,
         }] };
-        assert_eq!(additional_eos(&TokenizerPayload {metadata: vec![]}, 4).unwrap(), vec![]);
+        assert_eq!(additional_eos(&TokenizerPayload {metadata: vec![]}, "tokenizer.ggml.eos_token_ids", 4).unwrap(), vec![]);
         for values in [Array::from(vec![1_u64, 3]), Array::from(vec![1_i64, 3])] {
-            assert_eq!(additional_eos(&payload(GgufValue::Array(values)), 4).unwrap(), vec![TokenId(1), TokenId(3)]);
+            assert_eq!(additional_eos(&payload(GgufValue::Array(values)), "tokenizer.ggml.eos_token_ids", 4).unwrap(), vec![TokenId(1), TokenId(3)]);
         }
         for values in [
             Array::from(vec![-1_i64]),
             Array::from(vec![4_u64]),
             Array::from(["1"].into_iter().collect::<Strings>()),
         ] {
-            assert!(additional_eos(&payload(GgufValue::Array(values)), 4).is_err());
+            assert!(additional_eos(&payload(GgufValue::Array(values)), "tokenizer.ggml.eos_token_ids", 4).is_err());
         }
     }
 
@@ -809,5 +965,140 @@ mod normalization_tests {
         assert_eq!(encode_pieces("12"), vec!["12"]);
         assert_eq!(encode_pieces("1"), vec!["1"]);
         assert_eq!(encode_pieces("foo12345bar"), vec!["foo", "12", "345", "bar"]);
+    }
+
+    #[test]
+    fn community_ergo_tokenizer_formats_match_native_ergo_encoding() {
+        use crate::{ByteBpeTokenizer, SpecialTokens};
+
+        let text = |value: &str| GgufValue::Scalar(Scalar::String(value.into()));
+        let strings = |values: &[&str]| {
+            GgufValue::Array(Array::from(values.iter().copied().collect::<Strings>()))
+        };
+        let mut tokens: Vec<String> = vec![
+            "<pad>".into(),
+            "<eos>".into(),
+            "<bos>".into(),
+            "<unk>".into(),
+            "<ctrl100>".into(),
+            "\n".into(),
+            "\n\n".into(),
+            "\t\t\t".into(),
+            "<table>".into(),
+            "\u{2581}".into(),
+            "h".into(),
+            "i".into(),
+            "!".into(),
+            "\u{2581}h".into(),
+            "\u{2581}hi".into(),
+        ];
+        // Native Ergo + ergo.cpp: <unk> is Control (3), \n / \n\n / \t\t\t / <table> are UserDefined (4).
+        let mut native_types: Vec<u64> = vec![3, 3, 3, 3, 3, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1];
+        // llama.cpp SPM: <unk> is Unknown (2), user-defined pieces are Normal (1) with +0.0 score.
+        let mut spm_types: Vec<u64> = vec![3, 3, 3, 2, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        let mut scores: Vec<f64> = vec![
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -10.0, -11.0, -12.0, -13.0, -0.0, -1.0,
+        ];
+        for byte in 0u8..=255 {
+            tokens.push(format!("<0x{byte:02X}>"));
+            native_types.push(6);
+            spm_types.push(6);
+            scores.push(0.0);
+        }
+        let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let explicit_merges = ["\n \n", "\u{2581} h", "\u{2581}h i"];
+
+        let native_payload = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("ergo") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&token_refs) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(native_types.clone())) },
+                Metadata { name: "tokenizer.ggml.merges".into(), value: strings(&explicit_merges) },
+                Metadata { name: "tokenizer.ggml.bos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(2)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(4)) },
+                Metadata { name: "tokenizer.ggml.add_bos_token".into(), value: GgufValue::Scalar(Scalar::Bool(false)) },
+            ],
+        };
+        let bpe_ergo_payload = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("bpe") },
+                Metadata { name: "tokenizer.ggml.pre".into(), value: text("ergo") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&token_refs) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(native_types)) },
+                Metadata { name: "tokenizer.ggml.merges".into(), value: strings(&explicit_merges) },
+                Metadata { name: "tokenizer.ggml.bos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(2)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(4)) },
+                Metadata { name: "tokenizer.ggml.eot_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(4)) },
+                Metadata { name: "tokenizer.ggml.add_bos_token".into(), value: GgufValue::Scalar(Scalar::Bool(false)) },
+            ],
+        };
+        let llama_spm_payload = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("llama") },
+                Metadata { name: "tokenizer.ggml.pre".into(), value: text("default") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&token_refs) },
+                Metadata { name: "tokenizer.ggml.scores".into(), value: GgufValue::Array(Array::from(scores.clone())) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(spm_types.clone())) },
+                Metadata { name: "tokenizer.ggml.bos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(2)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(4)) },
+                Metadata { name: "tokenizer.ggml.eog_token_ids".into(), value: GgufValue::Array(Array::from(vec![1_u64, 4])) },
+                Metadata { name: "tokenizer.ggml.add_bos_token".into(), value: GgufValue::Scalar(Scalar::Bool(false)) },
+                Metadata { name: "tokenizer.ggml.add_eos_token".into(), value: GgufValue::Scalar(Scalar::Bool(false)) },
+                Metadata { name: "tokenizer.ggml.clean_spaces".into(), value: GgufValue::Scalar(Scalar::Bool(false)) },
+                Metadata { name: "tokenizer.ggml.add_space_prefix".into(), value: GgufValue::Scalar(Scalar::Bool(false)) },
+            ],
+        };
+
+        let native_cfg = gguf_byte_bpe(&native_payload, "ergo-native".into()).unwrap();
+        let bpe_cfg = gguf_byte_bpe(&bpe_ergo_payload, "ergo-bpe".into()).unwrap();
+        let spm_cfg = gguf_byte_bpe(&llama_spm_payload, "ergo-spm".into()).unwrap();
+        assert_eq!(spm_cfg.merges, native_cfg.merges);
+        assert_eq!(bpe_cfg.merges, native_cfg.merges);
+        assert_eq!(spm_cfg.implicit_bos, None);
+        assert!(spm_cfg.stop_tokens.contains(&TokenId(1)));
+        assert!(spm_cfg.stop_tokens.contains(&TokenId(4)));
+
+        let native_tok = ByteBpeTokenizer::new(native_cfg).unwrap();
+        let bpe_tok = ByteBpeTokenizer::new(bpe_cfg).unwrap();
+        let spm_tok = ByteBpeTokenizer::new(spm_cfg).unwrap();
+
+        for sample in [" hi!", "\n\n hi!<ctrl100>", " hi\u{1F600}<unk>", "\t\t\t<table> hi!"] {
+            let expected = native_tok.encode(sample, SpecialTokens::Recognize).unwrap();
+            assert_eq!(bpe_tok.encode(sample, SpecialTokens::Recognize).unwrap(), expected, "bpe/ergo mismatch on {sample:?}");
+            assert_eq!(spm_tok.encode(sample, SpecialTokens::Recognize).unwrap(), expected, "llama/default mismatch on {sample:?}");
+        }
+
+        // Leading metadata prefix (before `tokens` and `add_space_prefix`) must not produce Unsupported.
+        let leading_prefix = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("llama") },
+                Metadata { name: "tokenizer.ggml.pre".into(), value: text("default") },
+            ],
+        };
+        assert!(matches!(
+            gguf_tokenizer_vocabulary(&leading_prefix),
+            Err(TokenizerError::Invalid(_))
+        ));
+
+        // Whole header with `model = "llama"` and missing `add_space_prefix` is refused as Unsupported
+        // because SPM defaults `add_space_prefix` to true.
+        let missing_space_prefix = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("llama") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&token_refs) },
+                Metadata { name: "tokenizer.ggml.scores".into(), value: GgufValue::Array(Array::from(scores)) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(spm_types)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(4)) },
+            ],
+        };
+        match gguf_tokenizer_vocabulary(&missing_space_prefix) {
+            Err(TokenizerError::Unsupported(reasons)) => assert_eq!(
+                reasons,
+                [UnsupportedReason::UnrecognizedMetadata {
+                    key: "tokenizer.ggml.add_space_prefix".into(),
+                }]
+            ),
+            other => panic!("expected Unsupported add_space_prefix, got {other:?}"),
+        }
     }
 }
