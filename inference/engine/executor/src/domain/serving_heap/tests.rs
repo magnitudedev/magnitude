@@ -5071,3 +5071,196 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         drop(head_fixture);
         let _ = std::fs::remove_dir_all(directory);
     }
+
+    /// Regression for GitHub Issue #704 (Part 1, `aa95f5b26`):
+    /// On a partial streamed MoE bank (`slots < ceiling`, `!all_whole_published()`)
+    /// with a warm host-RAM tier covering evicted VRAM slots, crossing
+    /// `bank_hold_ceiling()` (`lo_slots < current` in `marginal_for`) MUST price
+    /// `CacheKind::Prefix` eviction defense on the commensurate per-turn horizon
+    /// (`prefix_bank_uses`) — NEVER `prior.decode_steps()` (`context_limit / 2` =
+    /// `98,304` steps at 192K), which inflated partial bank valuation by ~100x
+    /// and wiped deep active prefix caches. Conversely, a whole-resident bank
+    /// (`all_whole_published() == true`) MUST still engage `prior.decode_steps()`
+    /// whole-resident defense so cold/moderate prefixes yield before breaking
+    /// `RunStage::Resident`.
+    ///
+    /// Uses the lightweight `banked_routed_fixture` (no large-context Cranelift
+    /// JIT) so this test executes in well under 1 second.
+    #[test]
+    fn partial_streamed_bank_uses_per_turn_prefix_horizon_while_whole_bank_keeps_prior_defense() {
+        use crate::domain::ProgramFamily;
+        use crate::domain::fixtures::{banked_routed_fixture, fake_bank, misses_uniform_layers};
+        use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+
+        // 192K context (`prior.decode_steps() = 98,304`), 4-layer 16-expert/layer
+        // routed MoE (64 total slots): partial bank at `floor + 4` VRAM slots
+        // and full warm HostTier slots (zero SSD spill on VRAM slot eviction).
+        let (mut domain, mut bindings) = banked_routed_fixture(196_608, 4, 16, 4);
+        let plan = domain
+            .expert_bank_plan()
+            .expect("banked_routed_fixture carries a real ExpertBankPlan");
+        let slots = domain.family.expert_bank().unwrap().slots();
+        let max_slots = plan.max_slots();
+        assert!(plan.tiered(), "HostTier::Linked plan must be tiered");
+        assert!(
+            slots > plan.floor() && !plan.whole_at(slots),
+            "slots ({slots}) must sit strictly between floor ({}) and whole ceiling ({max_slots})",
+            plan.floor()
+        );
+        assert_eq!(domain.family.expert_bank().unwrap().host_slots(), max_slots);
+
+        let plan_floor_charge = plan.resident_charge(plan.floor()).unwrap();
+        let plan_cur_charge = plan.resident_charge(slots).unwrap();
+        let plan_above_floor = plan_cur_charge.saturating_sub(plan_floor_charge);
+        let plan_slot_bytes = plan_cur_charge
+            .saturating_sub(plan.resident_charge(slots - 1).unwrap())
+            .max(1);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        crate::domain::fixtures::count_decode(&mut domain, misses_uniform_layers(4, 16, 10));
+        let costs = crate::domain::fixtures::load_costs(domain.expert_bank_plan());
+        let experts = Some(crate::ExpertMeasures {
+            lines: crate::assessment::Priced::Measured(std::sync::Arc::from([])),
+            read: crate::assessment::Priced::Measured(crate::domain::fixtures::READ),
+            pass: crate::assessment::Priced::Pending(crate::assessment::PendingPrices::standing(
+                crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required),
+            )),
+            tier_copy: crate::assessment::Priced::Measured(Some(crate::assessment::TierCopyCosts {
+                blocks: 8,
+                whole_seconds: 0.001,
+                stall_share: 0.1,
+                transfer: magnitude_cost_model::ReadLine::new(1e-5, 1e-10).unwrap(),
+                back: magnitude_cost_model::ReadLine::new(1e-5, 1e-10).unwrap(),
+                concurrent_host_byte_seconds: None,
+                concurrent_dma_byte_seconds: None,
+                routed_zerocopy_byte_seconds: None,
+            })),
+            convert: crate::assessment::Priced::Measured(None),
+        });
+        domain
+            .measure_load(crate::LoadMeasures { costs: Ok(costs), experts }, &mut bindings)
+            .unwrap();
+
+        // Realistic per-turn decode count (`prefix_bank_uses = 100` vs
+        // `prior.decode_steps() = 98,304` -> ~983x horizon gap).
+        domain.served.borrow_mut().prompt_groups = 1;
+        domain.served.borrow_mut().decode_steps = 100;
+
+        // Open a discrete reserve band and size committed filler so:
+        // - WITHOUT `Prefix`, `hold_room_v >= plan_above_floor` (`hi_slots == slots`),
+        // - WITH `Prefix` (`2 * plan_slot_bytes`), `hold_room_0 == plan_above_floor - plan_slot_bytes`
+        //   (`lo_slots == slots - 1 < current` in `marginal_for`).
+        let total = 8 * (1u64 << 30);
+        let read_wddm = |at: Instant| {
+            let alloc = ledger.estimate().allocated();
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG)
+                    .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
+            );
+        };
+        read_wddm(start + Duration::from_millis(100));
+        read_wddm(start + Duration::from_millis(200));
+
+        // Take committed filler up to `bank_free - plan_slot_bytes` (never
+        // touching `CacheKind::Bank` so `slots` stays intact at `floor + 4`),
+        // then size `Prefix` inside the `budget - bank_budget` reserve band so
+        // `hold_room_with(0) == plan_above_floor - plan_slot_bytes`
+        // (`lo_slots < current` and `hi_slots >= current` in `marginal_for`).
+        let est0 = ledger.estimate();
+        let filler_bytes = est0.bank_free().saturating_sub(plan_slot_bytes);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler fits bank_free without touching Bank");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+        read_wddm(start + Duration::from_millis(300));
+        assert_eq!(
+            domain.family.expert_bank().unwrap().slots(),
+            slots,
+            "filler must leave all {slots} partial bank slots intact"
+        );
+
+        // Measure the bank's per-byte value at 100 observed steps, then create
+        // an active multi-turn `Prefix` worth 20x that per-turn value (far above
+        // `100` steps of partial streamed savings, yet ~50x BELOW the `98,304`-step
+        // `prior.decode_steps()` whole-resident defense!).
+        domain.value_cache(None).unwrap();
+        let pre_prefix_est = ledger.estimate();
+        let per_turn_bank_spb = pre_prefix_est.bank_value().seconds_per_byte();
+        assert!(
+            per_turn_bank_spb > 0.0,
+            "partial bank must price positive per-byte savings at 100 steps"
+        );
+
+        let prefix_bytes = pre_prefix_est
+            .hold_room_with(0)
+            .saturating_sub(plan_above_floor.saturating_sub(plan_slot_bytes))
+            .max(plan_slot_bytes.saturating_mul(2));
+        // Price `Prefix` at 20x the partial bank's per-turn (`100`-step)
+        // marginal value over `prefix_bytes`: cleanly ABOVE the partial bank's
+        // 100-step horizon, yet cleanly BELOW the whole-resident bank's
+        // `prior.decode_steps()` (`98,304`-step) defense!
+        let step_saved_full = {
+            let plan_now = domain.expert_bank_plan().unwrap();
+            let host_now = domain.family.expert_bank().unwrap().host_slots();
+            let lo = plan_now.held_slots_runtime(plan_now.floor(), host_now);
+            let hi = plan_now.held_slots_runtime(slots, host_now);
+            let at_lo = domain.decode_step_seconds(&lo).unwrap().unwrap();
+            let at_hi = domain.decode_step_seconds(&hi).unwrap().unwrap();
+            (at_lo - at_hi).max(0.0)
+        };
+        assert!(step_saved_full > 0.0, "partial bank slots must save decode step time");
+        let per_turn_over_prefix_spb = (step_saved_full * 100.0) / prefix_bytes as f64;
+        let prefix = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix fits inside budget");
+        prefix.value(Value::per_byte(
+            per_turn_over_prefix_spb * 20.0 * prefix_bytes as f64,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        ));
+
+        // 1. Partial streamed bank over `bank_hold_ceiling()` (`lo_slots < current`):
+        //    must stay on per-turn `prefix_bank_uses` (100), so active `Prefix`
+        //    OUTVALUES the partial bank and is NOT wiped.
+        domain.value_cache(None).unwrap();
+        let partial_est = ledger.estimate();
+        assert!(
+            partial_est.hold_room_with(0) < plan_above_floor
+                && partial_est.hold_room_with(prefix_bytes) >= plan_above_floor,
+            "test precondition: Prefix must push hold_room below plan_above_floor so lo_slots < current and hi_slots >= current"
+        );
+        assert!(
+            !partial_est.prefix_yields_to_bank(),
+            "Issue #704 Part 1: partial streamed bank over bank_hold_ceiling() must use per-turn prefix_bank_uses, not prior.decode_steps() (bank_val={:?})",
+            partial_est.bank_value()
+        );
+
+        // 2. Whole-resident bank (`all_whole_published() == true`) in the exact
+        //    same over-ceiling geometry: `defending_whole` MUST engage
+        //    `prior.decode_steps()` (`98,304`), so `Prefix` yields to defend
+        //    `RunStage::Resident`.
+        fake_bank(&domain).set_all_whole(true);
+        domain.value_cache(None).unwrap();
+        let whole_est = ledger.estimate();
+        assert!(
+            whole_est.prefix_yields_to_bank(),
+            "whole-resident bank over bank_hold_ceiling() must retain prior.decode_steps() eviction defense (bank_val={:?})",
+            whole_est.bank_value()
+        );
+
+        // 3. Verify the exact >100x horizon separation between partial streamed
+        //    (`prefix_bank_uses = 100`) and whole-resident (`prior.decode_steps()
+        //    = 98,304`) bank defense valuations.
+        assert!(
+            whole_est.bank_value().seconds_per_byte()
+                > partial_est.bank_value().seconds_per_byte() * 100.0,
+            "whole-resident defense ({:?}) must exceed partial per-turn valuation ({:?}) by >100x at 192K context",
+            whole_est.bank_value(),
+            partial_est.bank_value()
+        );
+
+        drop(prefix);
+        drop(filler);
+    }

@@ -1117,6 +1117,13 @@ impl Estimate {
         self.prefix_unlocked_spare
     }
 
+    /// Net bytes of yielding `CacheKind::Prefix` (plus any state-pool
+    /// `CacheKind::Spare` unlocked in the same blocks) that currently yield to
+    /// `CacheKind::Bank` under per-byte value comparison.
+    pub fn yielding_prefix(&self) -> u64 {
+        self.yielding_prefix
+    }
+
     /// Non-bank cache bytes (`GraphSlots`, `Prefix` + any state-pool `Spare`
     /// unlocked by evicting `Prefix`) that currently yield to `CacheKind::Bank`
     /// under the ledger's per-byte value comparison.

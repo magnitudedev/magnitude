@@ -42,6 +42,21 @@ impl Ledger {
         Ok(Reservation { claim: Claim::held(self.clone(), id, kind), rows, through: 0 })
     }
 
+    /// Net device-ledger bytes beyond `slot` that [`Self::extend`] will need
+    /// to reach `rows` from `reservation` (`0` when `rows <= reservation.rows`
+    /// or `slot` already covers the delta).
+    pub(crate) fn extend_demand_bytes(&self, slot: &Claim, reservation: &Reservation, rows: u64) -> u64 {
+        if rows <= reservation.rows {
+            return 0;
+        }
+        let CommittedKind::Request(sequence) = reservation.claim.kind() else {
+            unreachable!("a reservation holds a request's state")
+        };
+        let bytes = size(&self.shape, &Need::Request { sequence, rows });
+        let more = bytes.saturating_sub(reservation.bytes());
+        more.saturating_sub(slot.bytes())
+    }
+
     /// Extend `reservation` to `rows` rows, ahead of the rows its next step
     /// writes, in `claiming`, as [`Self::reserve`] takes room. Short, it holds what it
     /// held, and the step is relieved or waits.

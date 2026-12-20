@@ -1290,6 +1290,14 @@ pub struct ExecutorDomain<F: ProgramFamily = NativeFamily> {
     /// prevented `self.quiet()`; cleared once `IdleClass` releases or becomes
     /// empty.
     wants_idle_class_gap: Rc<std::cell::Cell<bool>>,
+    /// Device `(committed, budget)` watermark recorded when [`Self::provision`]
+    /// steps a multi-place `GroupClass` (`places > 1`) down to `1` after a
+    /// `provision_after_open` capacity refusal. While device committed bytes
+    /// stay `>= wm_committed` and device budget stays `<= wm_budget`,
+    /// `open_group_capped` caps `places` at `1` so subsequent chunks reuse the
+    /// warm 1-place `IdleClass` instead of detaching it to retry an unfeasible
+    /// multi-place upgrade.
+    multi_place_stepdown_at: Option<(u64, u64)>,
 
     /// Identity of the next target flight.
     next_flight: u64,
@@ -4549,6 +4557,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             group_class: None,
             idle_class: state::IdleClass::default(),
             wants_idle_class_gap,
+            multi_place_stepdown_at: None,
             answered: RefCell::default(),
             next_flight: 0,
             host_turn: None,
