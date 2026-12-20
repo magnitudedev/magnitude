@@ -454,7 +454,11 @@ fn encoder_projectors_bind_sandwich_blocks_pooling_and_axial_rotary() {
         assert_eq!(vision.preprocessing.merge, 3);
         assert_eq!(
             vision.preprocessing.resize,
-            VisionResize::PatchBudget { max_patches: 2520 }
+            VisionResize::PatchBudgetSteps {
+                cells: 280,
+                min_cells: 70,
+                max_cells: 1120,
+            }
         );
         assert_eq!(vision.preprocessing.mean, [0.5; 3]);
         assert_eq!(
@@ -530,7 +534,11 @@ fn the_unified_projector_is_a_normalized_patch_projection() {
     );
     assert_eq!(
         vision.preprocessing.resize,
-        VisionResize::PatchBudget { max_patches: 280 }
+        VisionResize::PatchBudgetSteps {
+            cells: 280,
+            min_cells: 70,
+            max_cells: 1120,
+        }
     );
     assert_eq!(vision.patch_row_width().unwrap(), 6912);
     assert!(matches!(vision.stem, VisionStem::NormalizedPatch { .. }));
