@@ -37,7 +37,6 @@ import { MagnitudeMark } from "./magnitude-mark"
 import { ErrorNotice } from "./error-notice"
 import { SkeletonLine } from "./page-skeletons"
 import { errorText, none, number, value } from "./chat/shared"
-import { TurnStatus } from "./chat/activity"
 import { ChatTitle } from "./chat/chat-title"
 import { PermissionsPicker } from "./chat/permissions-picker"
 import { Composer } from "./chat/composer"
@@ -339,7 +338,6 @@ function ChatView({
             )}
           </div>
           <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
-            {running && view && <TurnStatus live={view.live} />}
             {(notice || error) && (
               <div role="alert" className="mb-3 flex items-start justify-between gap-3 text-xs leading-5 text-red-600 dark:text-red-400">
                 <span>{notice ?? error}</span>

@@ -394,8 +394,6 @@
 
 /* The scroller is its content's containing block, so absolutely positioned descendants (such as a code block's sr-only status) scroll and clip with the transcript instead of overflowing the page. */
 .chat-scroll { position: relative; scrollbar-gutter: stable; }
-.chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-300) 70%, var(--magnitude-slate-500)); }
-[data-theme=dark] .chat-composer:focus-within { border-color: color-mix(in srgb, var(--magnitude-slate-700) 70%, var(--magnitude-slate-500)); }
 .chat-composer[data-dragging=true] { border-color: var(--magnitude-blue-500); border-style: dashed; }
 .chat-composer-icon { display: inline-flex; width: 30px; height: 30px; align-items: center; justify-content: center; border-radius: 6px; color: var(--magnitude-slate-500); }
 .chat-composer-icon:hover { background: var(--magnitude-slate-100); color: var(--magnitude-slate-900); }
@@ -463,24 +461,11 @@
 [data-theme=dark] .chat-status-shimmer { color: var(--magnitude-slate-300); background-image: linear-gradient(105deg, var(--magnitude-slate-400) 25%, var(--magnitude-slate-100) 45%, var(--magnitude-slate-400) 65%); }
 @keyframes chat-status-sheen { from { background-position: 100% 0; } to { background-position: -150% 0; } }
 @media (prefers-reduced-motion: reduce) { .chat-status-shimmer { animation: none; background: none; -webkit-text-fill-color: currentColor; } }
-.chat-request-status { container-type: inline-size; container-name: chat-progress; }
-.chat-status-line { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; column-gap: 12px; min-height: 32px; padding: 4px 2px; font-size: 12px; line-height: 22px; font-variant-numeric: tabular-nums; }
-.chat-status-spinner { width: 14px; height: 14px; color: var(--magnitude-slate-500); }
-.chat-status-content { min-width: 0; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; overflow: hidden; white-space: nowrap; }
-.chat-status-title { flex-shrink: 0; font-weight: 500; }
-.chat-status-work { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--magnitude-slate-500); }
-.chat-status-measure { margin-left: 4px; flex-shrink: 0; text-align: right; font-size: 11px; line-height: 14px; color: var(--magnitude-slate-700); }
-.chat-status-progress { display: inline-flex; align-items: baseline; gap: 10px; flex-shrink: 0; font-size: 11px; color: var(--magnitude-slate-700); }
-.chat-status-progress > [role=progressbar] { font-weight: 500; color: var(--magnitude-slate-800); }
-.chat-status-elapsed { min-width: 6ch; text-align: right; white-space: nowrap; color: var(--magnitude-slate-500); }
-[data-theme=dark] .chat-status-spinner, [data-theme=dark] .chat-status-work, [data-theme=dark] .chat-status-elapsed { color: var(--magnitude-slate-400); }
-[data-theme=dark] .chat-status-measure, [data-theme=dark] .chat-status-progress { color: var(--magnitude-slate-300); }
-[data-theme=dark] .chat-status-progress > [role=progressbar] { color: var(--magnitude-slate-200); }
-@container chat-progress (max-width: 540px) {
-  .chat-status-line { font-size: 11px; column-gap: 8px; }
-  .chat-status-content { gap: 7px; }
-  .chat-status-work, .chat-status-measure, .chat-status-progress { font-size: 10px; }
-}
+.chat-status-line { display:flex; align-items:center; flex-wrap:wrap; gap:2px 10px; min-height:32px; font-size:12px; line-height:20px; font-variant-numeric:tabular-nums; color:var(--quiet) }
+.chat-status-title { font-size:13px; font-weight:530; animation-duration:1.7s }
+.chat-status-progress { display:inline-flex; flex-wrap:wrap; gap:2px 10px; color:var(--copy) }
+.chat-status-progress > [role=progressbar] { font-weight:500 }
+.chat-status-line [role=timer] { white-space:nowrap }
 .chat-message-actions { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--magnitude-slate-500); opacity: 0; }
 .chat-message-actions:has(:focus-visible), .chat-hover-group:hover .chat-message-actions { opacity: 1; }
 .chat-message-action { display: inline-flex; width: 24px; height: 24px; align-items: center; justify-content: center; border-radius: 6px; color: var(--magnitude-slate-500); }
@@ -795,7 +780,8 @@
 @keyframes panel-agent-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 .chat-input-backdrop { position: absolute; inset: 0; overflow: hidden; white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; color: var(--magnitude-slate-900); scrollbar-gutter: stable; }
 .chat-input { color: transparent; caret-color: var(--magnitude-slate-900); scrollbar-gutter: stable; }
-.chat-input::selection { color: transparent; }
+/* The backdrop paints the text and mentions. Highlight the native selection without obscuring them. */
+.chat-input::selection { color: transparent; background-color: color-mix(in srgb, var(--magnitude-blue-500) 32%, transparent); }
 .chat-input::placeholder { color: var(--magnitude-slate-400); }
 .chat-input-mention { border-radius: 4px; background: color-mix(in srgb, var(--magnitude-blue-500) 13%, transparent); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--magnitude-blue-500) 13%, transparent); color: var(--magnitude-blue-700); }
 .chat-input-mention[data-kind=skill] { background: color-mix(in srgb, var(--magnitude-violet-500) 14%, transparent); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--magnitude-violet-500) 14%, transparent); color: var(--magnitude-violet-700); }
@@ -915,7 +901,6 @@
   [aria-label=Chat]>div:first-child {padding-bottom:16px;border-bottom:1px solid var(--line);margin-bottom:8px}
   [aria-label=Chat] h1 {font-size:18px;line-height:1.5;letter-spacing:-.048em}
   .chat-composer {border-radius:16px;padding:clamp(10px,2.3cqw,14px);background:var(--raised);border-color:var(--edge);box-shadow:0 4px 18px #0001}
-  .chat-composer:focus-within {border-color:var(--quiet);box-shadow:0 0 0 3px color-mix(in srgb,var(--signal) 9%,transparent)}
   .chat-composer [contenteditable] {font-size:15px;line-height:1.6}
   .chat-composer button {border-radius:8px}
   .chat-composer button.bg-blue-500 {background:var(--ink);color:var(--inverse)}
@@ -1122,7 +1107,7 @@
  [aria-label=Chat] .chat-scroll {scrollbar-gutter:stable both-edges}
  .chat-scroll>div {padding-top:20px}
  .chat-composer {border-radius:17px;box-shadow:0 3px 12px #00000009}
- .chat-composer:focus-within {box-shadow:0 0 0 2px var(--line)}
+ .chat-composer:focus-within {border-color:color-mix(in srgb,var(--edge) 79%,var(--quiet))}
  .chat-turn-time {display:none}
  .chat-turn-end {margin-top:-10px}
  .chat-hover-group:has(.workspace-activity) {margin-top:22px}
@@ -1207,7 +1192,6 @@
  }
  .chat-composer textarea.chat-input:focus-visible {outline:0}
  .chat-composer :is(.chat-input,.chat-input-backdrop) {font-size:15px}
- .chat-composer:focus-within {border-color:var(--quiet);box-shadow:0 0 0 2px var(--line)}
  [aria-label=Chat] .chat-scroll>.space-y-5 {padding-top:12px}
  .chat-hover-group:has(.workspace-activity) {margin-top:3px}
  .chat-scroll .chat-prose table {display:table;width:100%}
@@ -1252,7 +1236,11 @@
 :root {
  --toggle-x:12px;
  --slide:260ms cubic-bezier(.22,.76,.26,1);
- &[data-desktop-platform=darwin] {--toggle-x:82px}
+ &[data-desktop-platform=darwin] {
+  --toggle-x:82px;
+  /* The native controls are centered 26px from the top of the window. */
+  .workspace-toggle {top:10px}
+ }
  .workspace-toggle {position:absolute;top:8px;left:var(--toggle-x);z-index:8;color:var(--copy);transition:left var(--slide),background-color var(--speed)}
  .workspace-toggle[aria-expanded=true] {left:calc(var(--sidebar) - var(--sidebar-inset) - 33px)}
  .workspace-toggle:hover {background:var(--hover);color:var(--ink)}
@@ -1382,7 +1370,6 @@
 .workspace-activity-row .chat-tool-label {font-weight:490;font-size:13px}
 .workspace-activity-row .chat-status-shimmer {font-weight:530;animation-duration:1.7s}
 .workspace-steps,.workspace-steps .chat-tool-details {animation:workspace-detail 170ms ease-out}
-.chat-hover-group:not(:has(.workspace-activity)) .chat-turn-time[role=timer] {display:inline}
 
 .workspace-inspector {border-left:1px solid var(--line)}
 .workspace-inspector {font-size:13px;z-index:4;min-width:0}

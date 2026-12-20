@@ -13,16 +13,16 @@ const withPhase = (phase: NonNullable<Option.Option.Value<LiveState["phase"]>>["
 
 describe("Turn activity status", () => {
   it("shows compacting status while context is being summarized", () => {
-    const html = renderToStaticMarkup(<TurnActivityStatus live={{ ...idleLive, compacting: true }} now={1000} />)
+    const html = renderToStaticMarkup(<TurnActivityStatus live={{ ...idleLive, compacting: true }} now={1000} started={0} />)
     expect(html).toContain("Compacting conversation")
     expect(html).toContain("Summarizing earlier messages to make room")
   })
 
   it("shows model loading stages including compiling and initializing", () => {
-    const compiling = renderToStaticMarkup(<TurnActivityStatus live={withPhase({ _tag: "model_loading", stage: "compiling" })} now={1000} />)
+    const compiling = renderToStaticMarkup(<TurnActivityStatus live={withPhase({ _tag: "model_loading", stage: "compiling" })} now={1000} started={0} />)
     expect(compiling).toContain("Compiling kernels")
 
-    const initializing = renderToStaticMarkup(<TurnActivityStatus live={withPhase({ _tag: "model_loading", stage: "initializing" })} now={1000} />)
+    const initializing = renderToStaticMarkup(<TurnActivityStatus live={withPhase({ _tag: "model_loading", stage: "initializing" })} now={1000} started={0} />)
     expect(initializing).toContain("Loading kernels")
   })
 
@@ -30,7 +30,7 @@ describe("Turn activity status", () => {
     const html = renderToStaticMarkup(
       <TurnActivityStatus
         live={withPhase({ _tag: "prefill" }, Option.some({ _tag: "prefill", completedTokens: 256, totalTokens: 512, cachedTokens: 128 }))}
-        now={1000}
+        now={1000} started={0}
       />,
     )
     expect(html).toContain("Processing prompt")
@@ -40,7 +40,7 @@ describe("Turn activity status", () => {
   })
 
   it("shows nothing while generating tokens", () => {
-    const html = renderToStaticMarkup(<TurnActivityStatus live={withPhase({ _tag: "generating" })} now={1000} />)
+    const html = renderToStaticMarkup(<TurnActivityStatus live={withPhase({ _tag: "generating" })} now={1000} started={0} />)
     expect(html).toBe("")
   })
 })

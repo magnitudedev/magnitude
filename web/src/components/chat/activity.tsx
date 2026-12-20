@@ -2,7 +2,7 @@ import { useRef } from "react"
 import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
 import { Option, Stream } from "effect"
 import type { LiveState } from "@magnitudedev/sdk"
-import { CircleNotchIcon } from "@phosphor-icons/react"
+import { duration } from "@magnitudedev/client-common"
 
 const tick = Atom.make(Stream.tick("1 second").pipe(Stream.map(() => Date.now())))
 const count = (n: number) => Math.floor(n).toLocaleString()
@@ -10,7 +10,7 @@ const bytes = (n: number) => (n / 1024 ** 3).toFixed(1)
 const percent = (completed: number, total: number) =>
   total > 0 ? Math.min(100, Math.max(0, Math.floor(completed / total * 100))) : undefined
 const phases = {
-  starting: "Starting request",
+  starting: "Working",
   model_queued: "Waiting for model",
   preparing_model: "Preparing model",
   compiling: "Compiling kernels",
@@ -25,7 +25,7 @@ const phases = {
   compacting: "Compacting conversation",
 }
 const substatuses = {
-  starting: "Connecting to inference",
+  starting: "",
   model_queued: "Awaiting model availability",
   preparing_model: "Planning device execution",
   compiling: "Building kernels for this device (one-time, usually under 1 min)",
@@ -81,12 +81,11 @@ export const useNow = () => {
   return Result.isSuccess(clock) ? clock.value : Date.now()
 }
 
-export function TurnStatus({ live }: { live: LiveState }) {
-  const now = useNow()
-  return <TurnActivityStatus live={live} now={now} />
+export function TurnStatus({ live, started }: { live: LiveState; started: number }) {
+  return <TurnActivityStatus live={live} now={useNow()} started={started} />
 }
 
-export function TurnActivityStatus({ live, now }: { live: LiveState; now: number }) {
+export function TurnActivityStatus({ live, now, started }: { live: LiveState; now: number; started: number }) {
   const activity = turnActivity(live, now)
   // When the current activity began, so a request the engine holds for long says it is still waiting.
   const since = useRef<{ readonly activity: Activity | undefined; readonly at: number }>({ activity, at: now })
@@ -114,18 +113,15 @@ export function TurnActivityStatus({ live, now }: { live: LiveState; now: number
   const substatus = activity === "queued" && now - since.current.at > LONG_WAIT_MS
     ? "Still waiting for the model. Stop cancels this request."
     : substatuses[activity]
-  return <div className="chat-request-status mb-2">
-    <div role="status" aria-label={phase} className="chat-status-line">
-      <CircleNotchIcon aria-hidden="true" className="chat-status-spinner motion-safe:animate-spin" />
-      <div className="chat-status-content">
-        <span className="chat-status-title chat-status-shimmer">{phase}</span>
-        {substatus && <span className="chat-status-work">{substatus}</span>}
-        {progress !== undefined && <span className="chat-status-progress">
-          <span role="progressbar" aria-label={phase} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>{progress}%</span>
-          <span>{progressText}</span>
-        </span>}
-        {measures.map(text => <span key={text} className="chat-status-measure">{text}</span>)}
-      </div>
-    </div>
+  const elapsed = duration(now - started)
+  return <div role="status" aria-label={phase} className="chat-status-line">
+    <span className="chat-status-title chat-status-shimmer">{phase}</span>
+    {substatus && <span>{substatus}</span>}
+    {progress !== undefined && <span className="chat-status-progress">
+      <span role="progressbar" aria-label={phase} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>{progress}%</span>
+      <span>{progressText}</span>
+    </span>}
+    {measures.map(text => <span key={text}>{text}</span>)}
+    <span role="timer" aria-live="off">{elapsed}</span>
   </div>
 }

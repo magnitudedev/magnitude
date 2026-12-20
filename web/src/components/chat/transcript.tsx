@@ -11,12 +11,11 @@ import {
   FolderIcon,
   ImageIcon,
   LightningIcon,
-  CircleNotchIcon,
   StopCircleIcon,
 } from "@phosphor-icons/react"
 import { ChatMarkdown } from "./markdown"
 import { ActivityButton, ToolLineRow } from "./tool-line"
-import { useNow } from "./activity"
+import { TurnStatus, useNow } from "./activity"
 import { number, SentAt } from "./shared"
 import { writeClipboardText } from "../../lib/clipboard"
 
@@ -143,13 +142,13 @@ function workedFor(items: readonly BlockItem[]) {
 }
 
 /** Keep one disclosure mounted as the latest step changes. Commands and output live inside it. */
-function ActivityRow({ item, live, actions }: { item: Extract<TimelineItem, { _tag: "activity" }>; live: LiveState; actions: TranscriptActions }) {
+function ActivityRow({ item, live, actions, running }: { running: boolean; item: Extract<TimelineItem, { _tag: "activity" }>; live: LiveState; actions: TranscriptActions }) {
   const [open, setOpen] = useState(false)
   const tailFor = (callId: string) => Option.match(live.toolOutput, { onNone: () => undefined, onSome: (output) => output.callId === callId ? output.tail : undefined })
   const latest = item.items.at(-1)!
   const latestLine = latest._tag === "call" ? toolLine(latest.call) : undefined
   const stopped = item.calls.some((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted"))
-  const status = item.running
+  const status = running
     ? latest._tag === "thought" ? <ThinkingFor started={latest.started} />
       : latestLine?.tone === "error" ? "Working"
       : latestLine?.kind === "shell" ? "Running command"
@@ -157,11 +156,11 @@ function ActivityRow({ item, live, actions }: { item: Extract<TimelineItem, { _t
     : item.calls.length === 0 ? activitySummary(item) : workedFor(item.items)
   return (
     <div className="workspace-activity">
-      <div className="workspace-activity-row" data-tone={item.running ? "running" : stopped ? "stopped" : "done"}>
+      <div className="workspace-activity-row" data-tone={running ? "running" : stopped ? "stopped" : "done"}>
         <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-          {!item.running && stopped && <StopCircleIcon size={14} />}
+          {!running && stopped && <StopCircleIcon size={14} />}
           <span aria-live="polite" className="min-w-0 truncate">
-            <span className={item.running ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>{status}</span>
+            <span className={running ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>{status}</span>
           </span>
           <CaretRightIcon size={13} className="shrink-0" />
         </button>
@@ -193,30 +192,20 @@ function CopyText({ text, label, notify }: { text: string; label: string; notify
   )
 }
 
-function WorkingFor({ started }: { started: number }) {
-  const now = useNow()
-  return <span className="chat-turn-time" role="timer">Working for {duration(now - started)}</span>
-}
-
-/** A turn's footer: how long it has worked, always shown; once done, its time, speed and a copy button follow on hover. */
-function TurnEnd({ item, notify }: { item: Extract<TimelineItem, { _tag: "turn_end" }>; notify: (text: string) => void }) {
-  return Option.match(item.ended, {
-    onNone: () => <div className="chat-turn-end"><WorkingFor started={item.started} /></div>,
-    onSome: (ended) => {
-      const { prefillTokensPerSecond, tokensPerSecond } = turnMetrics(item.steps)
-      return (
-        <div className="chat-turn-end">
-          <span className="chat-turn-time">Worked for {duration(ended - item.started)}</span>
-          <span className="chat-message-actions chat-turn-actions">
-            <SentAt time={ended} />
-            {prefillTokensPerSecond !== undefined && <span>· Prefill {number(prefillTokensPerSecond)} tok/s</span>}
-            {tokensPerSecond !== undefined && <span>· Decode {number(tokensPerSecond)} tok/s</span>}
-            {item.text.length > 0 && <CopyText text={item.text} label="Copy response" notify={notify} />}
-          </span>
-        </div>
-      )
-    },
-  })
+/** Timing and copy actions belong only to completed responses. */
+function TurnEnd({ item, ended, notify }: { item: Extract<TimelineItem, { _tag: "turn_end" }>; ended: number; notify: (text: string) => void }) {
+  const { prefillTokensPerSecond, tokensPerSecond } = turnMetrics(item.steps)
+  return (
+    <div className="chat-turn-end">
+      <span className="chat-turn-time">Worked for {duration(ended - item.started)}</span>
+      <span className="chat-message-actions chat-turn-actions">
+        <SentAt time={ended} />
+        {prefillTokensPerSecond !== undefined && <span>· Prefill {number(prefillTokensPerSecond)} tok/s</span>}
+        {tokensPerSecond !== undefined && <span>· Decode {number(tokensPerSecond)} tok/s</span>}
+        {item.text.length > 0 && <CopyText text={item.text} label="Copy response" notify={notify} />}
+      </span>
+    </div>
+  )
 }
 
 const noticeText = (kind: NoticeEntry["kind"]) => {
@@ -246,6 +235,11 @@ export const Transcript = memo(function Transcript({
   actions: TranscriptActions
 }) {
   const items = timeline(entries, live, running)
+  // The timeline keeps the last activity open between steps. Once the engine reports
+  // a new wait, let that phase take over from the previous tool or thought.
+  const waiting = Option.isSome(live.retryAt) || Option.exists(live.phase, p => p.phase._tag !== "generating")
+  const activeRow = (item: Extract<TimelineItem, { _tag: "activity" }>) =>
+    item.running && (!waiting || item.items.some(part => part._tag === "thought" ? part.active : Option.isNone(part.call.end)))
   // A user message stands alone; everything after it until the next one is the response, hovered as one.
   const groups: Array<{ readonly key: string; readonly items: Array<(typeof items)[number]> }> = []
   for (const item of items) {
@@ -261,16 +255,21 @@ export const Transcript = memo(function Transcript({
     </>
   )
 
-  function render(item: (typeof items)[number]) {
+  function render(item: TimelineItem, index: number, group: TimelineItem[]) {
         switch (item._tag) {
           case "user":
             return <UserMessage key={item.key} item={item} actions={actions} />
           case "text":
             return <ChatMarkdown key={item.key} content={item.text} notify={actions.notify} openFile={actions.openFile} />
           case "activity":
-            return <ActivityRow key={item.key} item={item} live={live} actions={actions} />
-          case "turn_end":
-            return <TurnEnd key={item.key} item={item} notify={actions.notify} />
+            return <ActivityRow key={item.key} item={item} running={activeRow(item)} live={live} actions={actions} />
+          case "turn_end": {
+            if (Option.isSome(item.ended)) return <TurnEnd key={item.key} item={item} ended={item.ended.value} notify={actions.notify} />
+            const previous = group[index - 1]
+            if (previous?._tag === "activity" && activeRow(previous)) return null
+            if (previous?._tag === "compaction" && Option.isNone(previous.entry.end)) return null
+            return <TurnStatus key={item.key} live={live} started={item.started} />
+          }
           case "notice":
             return <p key={item.key} className="chat-notice" data-kind={item.entry.kind}>{noticeText(item.entry.kind)}</p>
           case "failure":
@@ -281,11 +280,10 @@ export const Transcript = memo(function Transcript({
               </div>
             )
           case "compaction":
+            if (Option.isNone(item.entry.end)) return <TurnStatus key={item.key} live={live} started={item.entry.started} />
             return (
               <div key={item.key} className="chat-divider">
-                {Option.isNone(item.entry.end)
-                  ? <><CircleNotchIcon aria-hidden="true" className="motion-safe:animate-spin" /> Summarizing earlier conversation</>
-                  : Option.exists(item.entry.end, (end) => end.outcome._tag === "completed")
+                {Option.exists(item.entry.end, (end) => end.outcome._tag === "completed")
                   ? "Earlier conversation summarized"
                   : Option.exists(item.entry.end, (end) => end.outcome._tag === "interrupted")
                   ? "Stopped summarizing"

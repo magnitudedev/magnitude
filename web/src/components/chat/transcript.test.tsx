@@ -109,7 +109,7 @@ describe("the transcript's activity rows and footer", () => {
     expect(html).not.toContain("1 failed")
   })
 
-  it("shimmers only the row in progress and counts the turn as working, without hover details", () => {
+  it("shows the active tool without an additional working status", () => {
     const now = Date.now()
     const html = render(
       [user("u1", now - 5_000), step("s1", [], [ran("c1", "ls")], 1), step("s2", [said("Testing now.")], [running("c2", "bun test")])],
@@ -117,9 +117,8 @@ describe("the transcript's activity rows and footer", () => {
       true,
     )
     expect(rows(html)).toEqual(["Worked for &lt;1s", "~Running command"])
-    const footer = html.slice(html.indexOf('class="chat-turn-end"'))
-    expect(footer).toMatch(/Working for [45]s</)
-    expect(footer).not.toContain("chat-message-actions")
+    expect(html).not.toContain("chat-turn-end")
+    expect(html).not.toContain("chat-status-line")
   })
 
   it("shows thinking in progress as a shimmering row counting from its first token", () => {
@@ -130,7 +129,32 @@ describe("the transcript's activity rows and footer", () => {
   })
 
   it("counts a turn that has not begun yet from its message", () => {
-    expect(render([user("u1", Date.now() - 2_000)], idleLive, true)).toMatch(/Working for [12]s</)
+    const html = render([user("u1", Date.now() - 2_000)], idleLive, true)
+    expect(html).toContain(">Working<")
+    expect(html).toMatch(/role="timer"[^>]*>[12]s</)
+  })
+
+  it("shows one inline loading phase with elapsed time, including after a tool finishes", () => {
+    const live: LiveState = {
+      ...idleLive, stepId: Option.some("s2" as never),
+      phase: Option.some({ phase: { _tag: "model_loading", stage: "initializing" }, progress: Option.none() }),
+    }
+    for (const prior of [[], [step("s1", [], [ran("c1", "ls")], 1)]]) {
+      const html = render([user("u1", Date.now() - 7_000), ...prior, step("s2", [], [])], live, true)
+      expect(html.match(/chat-status-shimmer/g)).toHaveLength(1)
+      expect(html).toContain(">Loading kernels<")
+      expect(html).toContain("Preparing execution graph")
+      expect(html).toMatch(/role="timer"[^>]*>[67]s</)
+      expect(html).not.toContain("Working")
+    }
+  })
+
+  it("shows one inline status during compaction", () => {
+    const html = render([user("u1", 0), step("s1", [], [], 1),
+      { _tag: "compaction", id: "cmp1" as never, started: 2, end: Option.none() },
+    ], { ...idleLive, compacting: true }, true)
+    expect(html.match(/role="status"/g)).toHaveLength(1)
+    expect(html).toContain("Compacting conversation")
   })
 
   it("distinguishes stopped compaction from failed compaction", () => {
