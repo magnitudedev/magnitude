@@ -45,9 +45,6 @@ pub enum VisionResize {
     /// Aspect preserved: the largest sides that are multiples of
     /// patch · merge with at most `max_patches` patches (Inkling 2).
     PatchBudget { max_patches: u64 },
-    /// [`Self::PatchBudget`] of `cells · merge²` patches, where `cells` is one
-    /// of the processor's budgets doubling from `min_cells` to `max_cells`
-    /// (Gemma 4's `max_soft_tokens`).
     PatchBudgetSteps {
         cells: u64,
         min_cells: u64,

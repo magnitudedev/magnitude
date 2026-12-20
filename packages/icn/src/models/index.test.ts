@@ -89,6 +89,7 @@ describe("ICN local models", () => {
       hidden: [],
       drafters: [],
       contexts: Option.none(),
+      imageTokens: Option.none(),
     }
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const localModels = yield* IcnLocalModels

@@ -1426,9 +1426,6 @@ impl ExecutionPlanDraft {
         }
     }
 
-    /// The fewest prefill rows a launch of this draft admits for `definition`:
-    /// a verify launch's, the exported logits' and those of an image that is
-    /// one launch ([`crate::image_launch_rows`]).
     fn min_prefill_rows(&self, definition: &ModelDefinition) -> usize {
         let limits = &self.policy.limits;
         (magnitude_kernels::constants::VERIFY_ROWS as usize)

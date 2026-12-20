@@ -57,7 +57,7 @@ const config = (
       modelStore: Option.some("/data/models"),
       cacheRoot: Option.some("/data/cache"),
       localModelsConfigurationFile: "/data/cache/local-models-configuration.json",
-      localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
+      localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none(), imageTokens: Option.none() },
     }),
     modelIdleTimeoutMinutes,
     host,
@@ -196,6 +196,7 @@ describe("ICN managed launch", () => {
           hidden: ["hf:owner/repo/model.gguf"],
           drafters: [],
           contexts: Option.none(),
+          imageTokens: Option.none(),
         },
       })).pipe(Effect.provide(BunContext.layer)));
       expect(JSON.parse(await Bun.file(file).text())).toEqual({
@@ -219,6 +220,7 @@ describe("ICN managed launch", () => {
         hidden: [`hf:owner/repo/model-${index}.gguf`],
         drafters: [],
         contexts: Option.none(),
+        imageTokens: Option.none(),
       });
       // Before, every writer staged at `${file}.pending`: one renamed another's half-written file
       // or found its own gone.
@@ -494,7 +496,7 @@ describe("ICN managed launch", () => {
                 modelStore: Option.some(join(root, "models")),
                 cacheRoot: Option.some(join(root, "cache")),
                 localModelsConfigurationFile: localModelsFile,
-                localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
+                localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none(), imageTokens: Option.none() },
               }),
               modelIdleTimeoutMinutes: Option.none(),
               host: "127.0.0.1",
