@@ -629,7 +629,7 @@ static WCHAR activeStagePath[32768];
 
 /* Start from a verified volume and create only missing components relative to retained
    directories. Opening with OBJ_DONT_REPARSE prevents a junction redirect. */
-static DWORD ensure_stage_parent(LPWSTR path, HANDLE *parent) {
+static DWORD ensure_parent_directory(LPWSTR path, HANDLE *parent) {
   size_t length = wcslen(path);
   if (length < 3 || (length > 3 && !safe_relative_path(path + 3))) return ERROR_BAD_PATHNAME;
   HANDLE directory = INVALID_HANDLE_VALUE;
@@ -663,15 +663,26 @@ static DWORD ensure_stage_parent(LPWSTR path, HANDLE *parent) {
   return error;
 }
 
-static DWORD stage_paths(LPCWSTR path, WCHAR parent[32768], WCHAR container[32768], WCHAR payload[32768]) {
-  if (!path || wcslen(path) < 5 || path[1] != L':' || path[2] != L'\\' ||
+static DWORD split_parent_path(LPCWSTR path, WCHAR parent[32768], LPCWSTR *leafOut) {
+  if (!path) return ERROR_BAD_PATHNAME;
+  size_t length = wcslen(path);
+  if (length < 4 || length > 32760 || path[1] != L':' || path[2] != L'\\' ||
+      !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
       !safe_relative_path(path + 3)) return ERROR_BAD_PATHNAME;
   LPCWSTR leaf = wcsrchr(path, L'\\');
   size_t parentLength = leaf == path + 2 ? 3 : (size_t)(leaf - path);
-  if (parentLength >= 32768 || wcslen(leaf + 1) + wcslen(L"-installation-stage") > 255)
-    return ERROR_BAD_PATHNAME;
   wmemcpy(parent, path, parentLength);
   parent[parentLength] = 0;
+  if (leafOut) *leafOut = leaf + 1;
+  return ERROR_SUCCESS;
+}
+
+static DWORD stage_paths(LPCWSTR path, WCHAR parent[32768], WCHAR container[32768], WCHAR payload[32768]) {
+  LPCWSTR leaf = NULL;
+  DWORD error = split_parent_path(path, parent, &leaf);
+  if (error) return error;
+  if (wcslen(leaf) + wcslen(L"-installation-stage") > 255)
+    return ERROR_BAD_PATHNAME;
   if (swprintf(container, 32768, L"%ls-installation-stage", path) < 0 ||
       swprintf(payload, 32768, L"%ls\\payload", container) < 0) return ERROR_BAD_PATHNAME;
   return ERROR_SUCCESS;
@@ -760,7 +771,7 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
   if (error) return error;
   if (wcslen(payload) >= capacity) return ERROR_BAD_PATHNAME;
   HANDLE parentHandle = INVALID_HANDLE_VALUE;
-  error = ensure_stage_parent(parent, &parentHandle);
+  error = ensure_parent_directory(parent, &parentHandle);
   if (error) return error;
   PSECURITY_DESCRIPTOR descriptor = NULL;
   error = magnitude_private_descriptor(TRUE, &descriptor);

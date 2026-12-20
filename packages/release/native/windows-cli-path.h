@@ -255,14 +255,20 @@ static DWORD retire_cli_images(HANDLE directory) {
 
 __declspec(dllexport) DWORD WINAPI InstallCliLauncher(LPCWSTR source, LPCWSTR path) {
   if (!leaseHeld || !source || !path) return ERROR_INVALID_PARAMETER;
-  DWORD error = magnitude_prepare_private_directory(path);
+  HANDLE parentHandle = INVALID_HANDLE_VALUE;
   HANDLE directory = INVALID_HANDLE_VALUE, incoming = INVALID_HANDLE_VALUE, current = INVALID_HANDLE_VALUE;
   HANDLE input = INVALID_HANDLE_VALUE;
+  WCHAR *parent = calloc(32768, sizeof(WCHAR));
   WCHAR temporary[32768], retired[128];
   GUID id;
   WCHAR guid[40];
   BOOL moved = FALSE;
+  DWORD error = parent ? split_parent_path(path, parent, NULL) : ERROR_NOT_ENOUGH_MEMORY;
+  if (!error) error = ensure_parent_directory(parent, &parentHandle);
+  free(parent);
+  if (!error) error = magnitude_prepare_private_directory(path);
   if (!error) error = open_installation_directory(path, 0, &directory);
+  if (parentHandle != INVALID_HANDLE_VALUE) { CloseHandle(parentHandle); parentHandle = INVALID_HANDLE_VALUE; }
   if (!error) error = retire_cli_images(directory);
   if (error) goto done;
   if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(&id, guid, 40) ||

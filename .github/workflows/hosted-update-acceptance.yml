@@ -9,12 +9,15 @@ on:
       - 'cli/src/startup/*update*'
       - 'packages/daemon-management/src/desktop-native/*update*'
       - 'packages/daemon-management/native/windows-update*'
-      - 'packages/release/native/windows-installer*'
+      - 'packages/release/native/**'
+      - 'packages/release/resources/windows/**'
       - 'packages/release/src/artifact-download*'
       - 'packages/release/src/hosted-update/installer-download*'
       - 'packages/release/src/hosted-update/release-candidate*'
       - 'packages/release/scripts/acceptance/*'
       - 'packages/release/scripts/build/desktop-*'
+      - 'packages/release/scripts/build/windows-installer.ps1'
+      - 'packages/release/scripts/test-windows-installer.ps1'
       - 'packages/release/scripts/build/linux-maintainer-scripts.ts'
   workflow_dispatch:
     inputs:

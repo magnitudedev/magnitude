@@ -36,6 +36,7 @@ function Assert-CliPath {
   $expected = if ([string]::IsNullOrEmpty($originalPath)) { $cliDirectory } else { "$cliDirectory;$originalPath" }
   if ($environment.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -cne $expected) { throw 'Installer PATH registration differs' }
   if ((Get-ItemProperty $registration).OwnedCliPath -ne $cliDirectory) { throw 'Installer did not record CLI PATH ownership' }
+  if (!(Test-Path -LiteralPath (Join-Path $cliDirectory 'magnitude.exe'))) { throw 'Installer did not publish CLI launcher' }
 }
 $old = Join-Path $Root '1.2.3\magnitude-desktop-windows-x64-1.2.3.exe'
 $next = Join-Path $Root '1.2.4\magnitude-desktop-windows-x64-1.2.4.exe'
@@ -108,6 +109,7 @@ Invoke-Installer (Join-Path $installation 'Uninstall Magnitude.exe') 0
 $deadline = (Get-Date).AddSeconds(30)
 while ((Test-Path $installation) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
 if ((Test-Path $installation) -or (Test-Path $registration)) { throw 'Uninstaller did not finish' }
+if (Test-Path -LiteralPath $cliDirectory) { throw 'Uninstaller did not remove CLI launcher directory' }
 if ((Get-ItemProperty $run -Name 'dev.magnitude.desktop' -ErrorAction SilentlyContinue)) { throw 'Uninstaller retained owned startup' }
 $afterPath = $environment.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 if ([string]$afterPath -cne [string]$originalPath) { throw 'Uninstall changed unrelated PATH entries' }
