@@ -1349,3 +1349,90 @@
  }
  @media(prefers-reduced-motion:reduce){--slide:0s;.workspace-compose,.workspace-nav[inert] .workspace-compose{transition:none}}
 }
+
+/* Connections */
+.workspace-sectionhead,.workspace-api-help {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.workspace-sectionhead {min-height:35px;margin-bottom:8px}
+:root .workspace-sectionhead h2 {font:535 15px/1.5 var(--font-heading);letter-spacing:-.04em;margin:0;color:var(--ink)}
+.workspace-sectionhead :is(a,button),.workspace-api-help button {display:inline-flex;align-items:center;gap:5px;font-size:13px;color:var(--copy);padding-block:5px}
+:is(.workspace-sectionhead,.workspace-api-help) :is(a,button):hover {color:var(--ink);text-decoration:underline}
+:is(.workspace-sectionhead,.workspace-api-help) button[aria-expanded=true] svg {transform:rotate(180deg)}
+/* Only the action changes the connection. The container never behaves like a button. */
+.workspace-connections,.workspace-api {font-size:13px;color:var(--copy)}
+.workspace-connections .workspace-search {max-width:55%;width:205px}
+/* All agents share one grid. Model choice stays beside the name, with the whole next line for code. */
+.workspace-agents {display:grid;gap:9px;grid-template-columns:minmax(0,1fr)}
+.workspace-agent {
+  --pad:16px;--gap:12px;--logo:34px;
+  display:grid;align-items:center;grid-template-columns:var(--logo) minmax(100px,1fr) minmax(0,auto) 94px;
+  grid-template-areas:"logo identity model action" "command command command command"
+    "instructions instructions instructions instructions" "extra extra extra extra";
+  column-gap:var(--gap);padding:13px var(--pad);min-width:0;
+  border:1px solid transparent;border-radius:12px;background:color-mix(in srgb,var(--ink) 4.5%,var(--paper));
+}
+.workspace-agent>span {grid-area:logo;width:var(--logo);height:var(--logo);padding:7px;border-radius:9px}
+.workspace-identity {grid-area:identity}
+.workspace-identity h3 {font:550 14px/20px var(--font-sans);color:var(--ink);letter-spacing:-.015em}
+.workspace-identity [role=status] {color:var(--quiet);font-size:12px;line-height:17px}
+.workspace-agent-actions {grid-area:action}
+.workspace-agent-actions :is(a,button) {
+  display:flex;align-items:center;justify-content:center;gap:5px;border-radius:7px;
+  height:32px;width:100%;color:var(--copy);font-size:13px;font-weight:500;
+}
+.workspace-agent-actions button {background:var(--paper);box-shadow:inset 0 0 0 1px var(--edge);color:var(--ink)}
+.workspace-agent[data-linked=true] .workspace-connect {background:none;box-shadow:inset 0 0 0 1px var(--line);color:var(--copy)}
+.workspace-agent .workspace-agent-actions :is(a,button):hover {color:var(--ink);background:var(--wash);box-shadow:inset 0 0 0 1px var(--edge)}
+
+/* Use the app's model selector, shell-specific launcher and copy feedback. */
+.workspace-command,.workspace-command>div,.workspace-command>div>div:first-child {display:contents}
+.workspace-command>div>div:first-child>div:first-child {grid-area:model;justify-self:end;min-width:0;max-width:100%}
+.workspace-command button[data-slot=select-trigger] {
+  max-width:100%;color:var(--copy);font-weight:480;padding:5px 7px;font-size:13px;
+}
+.workspace-command button[data-slot=select-trigger]:hover {color:var(--ink);background:var(--hover)}
+.workspace-command [data-slot=select-value] {min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.45}
+.workspace-command>div>div:first-child>div:last-child {grid-area:command;margin:11px 0 0}
+.workspace-command p {grid-area:instructions;margin:10px 0 0;font-size:12px;line-height:1.55;color:var(--quiet)}
+.workspace-command>div>div:not(:first-child) {grid-area:extra;margin:8px 0 0}
+.workspace-command button[title] {
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+  min-height:37px;height:auto;width:100%;padding:8px 11px;border:0;border-radius:7px;
+  background:var(--ground);color:var(--quiet);
+}
+.workspace-command button[title] code {
+  display:block;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;
+  overflow:visible;color:var(--copy);font:400 12px/19px var(--font-mono);letter-spacing:0;
+}
+.workspace-command button[title]:hover {color:var(--ink);background:color-mix(in srgb,var(--ground) 88%,var(--ink))}
+.workspace-command button[title]:hover code {color:var(--ink)}
+.workspace-command button[title] svg {width:16px;height:16px;flex:none}
+@container(max-width:640px) {
+ .workspace-agents .workspace-agent {--pad:12px;--gap:9px;--logo:31px}
+ .workspace-command button[data-slot=select-trigger] {font-size:12px}
+ .workspace-agent[data-linked=true] {
+  grid-template-areas:"logo identity identity action" "logo model model action"
+    "command command command command" "instructions instructions instructions instructions" "extra extra extra extra";
+ }
+ .workspace-agent[data-linked=true] .workspace-identity {display:flex;align-items:baseline;gap:10px}
+ .workspace-command>div>div:first-child>div:first-child {justify-self:start}
+ .workspace-command button[data-slot=select-trigger] {padding:0 4px 0 0}
+}
+.workspace-api-body {border:1px solid var(--line);background:var(--raised);padding:16px 18px;border-radius:13px;display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.workspace-protocols {display:flex;gap:3px;background:var(--ground);border:1px solid var(--line);border-radius:10px;padding:3px;width:fit-content}
+.workspace-protocols button {border-radius:7px;color:var(--quiet);padding:6px 11px;font-weight:500}
+.workspace-protocols button:hover {color:var(--ink)}
+.workspace-protocols button[aria-pressed=true] {background:var(--raised);color:var(--ink);box-shadow:0 1px 3px #0001,inset 0 0 0 1px var(--line)}
+.workspace-endpoint {display:flex;gap:14px;align-items:center}
+.workspace-endpoint h3 {color:var(--ink);font-size:13px;font-weight:510}
+:root .workspace-api .workspace-api-body button[title] {border:1px solid var(--line);background:var(--ground);color:var(--quiet);border-radius:8px;padding:10px 12px;height:auto}
+:root .workspace-api .workspace-api-body button[title]:hover {border-color:var(--quiet)}
+.workspace-api-help {font-size:12px;color:var(--quiet);gap:6px}
+.workspace-api-help button {font-size:12px;padding-block:0}
+@container(max-width:680px){
+ .workspace-endpoint {display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
+}
+
+.workspace-agent-actions {display:grid;gap:5px}
+.workspace-agent-actions button:disabled {opacity:.55}
+.workspace-identity [data-warning=true] {color:var(--magnitude-orange-600)}
+[data-theme=dark] .workspace-identity [data-warning=true] {color:var(--magnitude-orange-400)}
