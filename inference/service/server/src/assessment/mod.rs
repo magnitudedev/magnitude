@@ -2197,6 +2197,7 @@ mod tests {
                 vision: magnitude_service_contracts::models::VisionChoice::Auto,
             },
             profile: standalone.profile.clone(),
+            image_tokens: None,
         };
         let first_drafter = drafted("draft-a");
         let second_drafter = drafted("draft-b");

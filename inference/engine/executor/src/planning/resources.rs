@@ -243,11 +243,6 @@ pub fn image_cell_limit(definition: &ModelDefinition, device_cells: usize) -> Re
     Ok(limit)
 }
 
-/// The fewest rows a launch admits so that an image of `definition` of
-/// `image_cells` cells is one launch. Prefill places an image's features
-/// across launches, unless its rows attend each other in the decoder: such an
-/// image is one launch of its cells, and a load that cannot hold that launch
-/// is refused, never served a smaller image.
 pub fn image_launch_rows(definition: &ModelDefinition, image_cells: usize) -> usize {
     let bidirectional = definition.decoder.sublayers().any(|(_, sublayer)| {
         matches!(

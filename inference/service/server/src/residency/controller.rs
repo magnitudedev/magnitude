@@ -4130,6 +4130,7 @@ mod tests {
             profile: ServingProfile {
                 context_length: 131_072,
             },
+            image_tokens: None,
         };
         let auto_target = residency_target(
             id.clone(),
