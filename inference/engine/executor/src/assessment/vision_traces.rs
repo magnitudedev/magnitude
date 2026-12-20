@@ -62,7 +62,7 @@ fn every_served_projector_outlines_its_vision_graphs_from_traces(backend: Backen
             }),
             ..manifest
         };
-        let cells = image_cell_limit(&definition, LIMITS.max_launch_rows, max_image_cells(backend))
+        let cells = image_cell_limit(&definition, max_image_cells(backend))
             .unwrap_or_else(|error| panic!("{name}: its image cells: {error}"));
         let limits = ResourceLimits { max_image_cells: cells, ..LIMITS };
         // A target need not have a resident form on every backend.
