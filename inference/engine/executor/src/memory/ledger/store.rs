@@ -134,10 +134,27 @@ impl UnreadLedgers {
     }
 
     /// The ledgers read from `sample`, one instant's ([`DeviceLedgers::read`]),
+    /// and the reading: the first a load holds. Returns `Err` when the driver
+    /// fails to read the device's own memory grant (for example under transient
+    /// memory pressure).
+    pub fn try_read(
+        self,
+        device: &seismic::Device,
+        sample: &Sample,
+    ) -> Result<(DeviceLedgers, DeviceReading), seismic::ObservationError> {
+        let grant = try_device_grant(device.topology(), device.info(), sample)?;
+        let mut reading = self.0.read_granted_after(sample, grant, false);
+        reading.host_aperture_room = device.host_tier_headroom().map(|room| room.available);
+        Ok((self.0, reading))
+    }
+
+    /// The ledgers read from `sample`, one instant's ([`DeviceLedgers::read`]),
     /// and the reading: the first a load holds.
     pub fn read(self, device: &seismic::Device, sample: &Sample) -> (DeviceLedgers, DeviceReading) {
-        let reading = self.0.read(device, sample);
-        (self.0, reading)
+        let selector = device.info().selector().to_owned();
+        self.try_read(device, sample).unwrap_or_else(|error| {
+            panic!("invariant violated: {selector} read no initial grant of its own memory: {error}")
+        })
     }
 
     /// [`Self::read`] where the device's grant is `grant`
@@ -525,12 +542,18 @@ impl DeviceLedgers {
     /// where it is a store of its own, by what its grant leaves of the
     /// store's capacity, read in step with what the ledger counts.
     ///
+    /// When the driver transiently fails to report the device's own memory
+    /// grant (for example `cuMemGetInfo` returning `CUDA_ERROR_OUT_OF_MEMORY`
+    /// under WDDM/commit pressure, Issue #714), this keeps the previous
+    /// device estimate (which already accounts for every in-process change
+    /// since) while still refreshing the separate host ledger from
+    /// `sample.host()`. Call [`Self::try_read_after`] when the caller needs to
+    /// distinguish a degraded reading (for example to defer device growth and
+    /// schedule a prompt re-read).
+    ///
     /// # Panics
-    /// Where a device whose memory is its own reads no grant, or one it
-    /// failed to read: every backend with such memory reads one for an
-    /// opened device (CUDA's free figure, Vulkan's memory budget, which its
-    /// floor requires, a discrete Metal GPU's working set less what it
-    /// counts allocated).
+    /// Where a device whose memory is its own reports no grant source at all
+    /// (a topology/backend construction invariant violation).
     pub fn read(&self, device: &seismic::Device, sample: &Sample) -> DeviceReading {
         self.read_after(device, sample, false)
     }
@@ -538,10 +561,62 @@ impl DeviceLedgers {
     /// [`Self::read`], `after_idle` marking the first unpressured reading
     /// after an unmonitored idle sleep.
     pub fn read_after(&self, device: &seismic::Device, sample: &Sample, after_idle: bool) -> DeviceReading {
-        let grant = device_grant(device.topology(), device.info(), sample);
-        let mut reading = self.read_granted_after(sample, grant, after_idle);
-        reading.host_aperture_room = device.host_tier_headroom().map(|room| room.available);
-        reading
+        self.try_read_after(device, sample, after_idle).reading
+    }
+
+    /// Like [`Self::read_after`], returning [`DeviceReadOutcome`] so callers
+    /// can observe whether the driver transiently failed to read the device's
+    /// own memory grant (`ObservationError`). On failure, the separate host
+    /// ledger (if any) is still refreshed from `sample.host()` so host memory
+    /// pressure is observed immediately, while the device store retains its
+    /// truthful prior estimate instead of panicking or fabricating free VRAM.
+    pub fn try_read_after(
+        &self,
+        device: &seismic::Device,
+        sample: &Sample,
+        after_idle: bool,
+    ) -> DeviceReadOutcome {
+        let host_aperture_room = device.host_tier_headroom().map(|room| room.available);
+        self.try_read_resolved_after(
+            device.topology(),
+            device.info(),
+            sample,
+            host_aperture_room,
+            after_idle,
+        )
+    }
+
+    pub(crate) fn try_read_resolved_after(
+        &self,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+        sample: &Sample,
+        host_aperture_room: Option<u64>,
+        after_idle: bool,
+    ) -> DeviceReadOutcome {
+        match try_device_grant(topology, executor, sample) {
+            Ok(grant) => {
+                let mut reading = self.read_granted_after(sample, grant, after_idle);
+                reading.host_aperture_room = host_aperture_room;
+                DeviceReadOutcome { reading, device_error: None }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    device = %executor.selector(),
+                    error = %error,
+                    "device memory grant observation failed transiently; keeping previous device estimate"
+                );
+                let at = sample.at();
+                let host = (!Arc::ptr_eq(&self.device.store, &self.host.store))
+                    .then(|| self.host.read_after(at, Reading::host(sample.host()), after_idle));
+                let reading = DeviceReading {
+                    device: self.device.estimate(),
+                    host,
+                    host_aperture_room,
+                };
+                DeviceReadOutcome { reading, device_error: Some(error) }
+            }
+        }
     }
 
     /// [`Self::read`] of `sample` where the device's grant is `grant`: each
@@ -1122,6 +1197,19 @@ pub struct DeviceReading {
     pub(super) host_aperture_room: Option<u64>,
 }
 
+/// The outcome of reading a device's stores from a [`Sample`]
+/// ([`DeviceLedgers::try_read_after`]).
+#[derive(Clone, Debug)]
+pub struct DeviceReadOutcome {
+    /// The resulting device and host estimates. When [`Self::device_error`] is
+    /// `Some`, `reading.device` preserves the last known device estimate while
+    /// `reading.host` (on discrete devices) is still freshly updated.
+    pub reading: DeviceReading,
+    /// Present when the driver transiently failed to read the device's own
+    /// memory grant (`ObservationError`).
+    pub device_error: Option<seismic::ObservationError>,
+}
+
 impl DeviceReading {
     /// A reading of the two stores' estimates, as a test or fixture sets
     /// them from scripted readings.
@@ -1489,20 +1577,22 @@ impl Recorded {
 /// placement gives the full unified grant capacity rather than only Path 0's
 /// dedicated carve-out, and records the OS-unmanaged `dedicated` carve-out so
 /// [`Reading::with_dedicated`] restores it alongside `GlobalMemoryStatusEx`.
-pub(crate) fn device_grant(
+pub(crate) fn try_device_grant(
     topology: &seismic::DeviceTopology,
     executor: &seismic::Executor,
     sample: &Sample,
-) -> DeviceGrant {
+) -> Result<DeviceGrant, seismic::ObservationError> {
     let path_ids = executor.paths(seismic::Contract::DeviceOnly);
     let first = path_ids
         .first()
         .and_then(|path| topology.access_path(*path))
         .expect("an opened device places device storage");
-    let grant_from_status = || match sample.status().grant_left(first) {
-        Some(Ok(left)) => left.value,
-        Some(Err(error)) => panic!("invariant violated: {} read no grant of its own memory: {error}", executor.selector()),
-        None => panic!("invariant violated: an opened device whose memory is its own reports no grant"),
+    let grant_from_status = || -> Result<u64, seismic::ObservationError> {
+        match sample.status().grant_left(first) {
+            Some(Ok(left)) => Ok(left.value),
+            Some(Err(error)) => Err(error.clone()),
+            None => panic!("invariant violated: an opened device whose memory is its own reports no grant"),
+        }
     };
     let unified_totals = |expected: seismic::GrantKind| -> (u64, u64) {
         let mut total = 0u64;
@@ -1537,7 +1627,7 @@ pub(crate) fn device_grant(
             .value
     };
     match first.grant() {
-        None => DeviceGrant::Host,
+        None => Ok(DeviceGrant::Host),
         Some(grant) => match grant.kind {
             seismic::GrantKind::Wired => {
                 let (working_set, _) = unified_totals(seismic::GrantKind::Wired);
@@ -1548,7 +1638,7 @@ pub(crate) fn device_grant(
                         sample.status().grant_left(path).and_then(Result::ok).map(|reported| reported.value)
                     })
                     .try_fold(0u64, |acc, left| left.map(|bytes| acc.saturating_add(bytes)));
-                DeviceGrant::Wired { working_set, left }
+                Ok(DeviceGrant::Wired { working_set, left })
             }
             seismic::GrantKind::HostLimit => {
                 let (limit, dedicated) = unified_totals(seismic::GrantKind::HostLimit);
@@ -1556,15 +1646,15 @@ pub(crate) fn device_grant(
                     if let Some(grant) = sample.grant {
                         let left = grant.left.min(limit);
                         let dedicated_left = grant.device_local_left.unwrap_or(left).min(dedicated);
-                        return DeviceGrant::HostBudget {
+                        return Ok(DeviceGrant::HostBudget {
                             capacity: limit,
                             left,
                             dedicated,
                             dedicated_left,
-                        };
+                        });
                     }
                 }
-                DeviceGrant::HostLimit { limit, dedicated }
+                Ok(DeviceGrant::HostLimit { limit, dedicated })
             }
             seismic::GrantKind::HostBudget => {
                 let (capacity, dedicated) = unified_totals(seismic::GrantKind::HostBudget);
@@ -1573,12 +1663,16 @@ pub(crate) fn device_grant(
                     .unwrap_or_else(|| panic!("invariant violated: {} read no grant with its usage", executor.selector()));
                 let left = grant.left.min(capacity);
                 let dedicated_left = grant.device_local_left.unwrap_or(left).min(dedicated);
-                DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left }
+                Ok(DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left })
             }
             seismic::GrantKind::DeviceUnopened => {
                 let store_id = first.store();
                 let capacity = store_capacity(store_id);
-                let free = sample.grant.map_or_else(grant_from_status, |grant| grant.left).min(capacity);
+                let free = match sample.grant {
+                    Some(grant) => grant.left,
+                    None => grant_from_status()?,
+                }
+                .min(capacity);
                 let used = capacity.saturating_sub(free);
                 let user_limit = sample.status().sample.memory_limits.for_store(topology, store_id);
                 let (mut cache_reserve, reserve_policy) =
@@ -1587,12 +1681,12 @@ pub(crate) fn device_grant(
                     cache_reserve =
                         cache_reserve.saturating_sub(user_limit.reserve_bytes.unwrap_or(0));
                 }
-                DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
+                Ok(DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy })
             }
             seismic::GrantKind::DeviceOpened => {
                 let store_id = first.store();
                 let capacity = store_capacity(store_id);
-                let free = grant_from_status().min(capacity);
+                let free = grant_from_status()?.min(capacity);
                 let used = capacity.saturating_sub(free);
                 let user_limit = sample.status().sample.memory_limits.for_store(topology, store_id);
                 let (mut cache_reserve, reserve_policy) =
@@ -1601,7 +1695,7 @@ pub(crate) fn device_grant(
                     cache_reserve =
                         cache_reserve.saturating_sub(user_limit.reserve_bytes.unwrap_or(0));
                 }
-                DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy }
+                Ok(DeviceGrant::Own { capacity, free, cache_reserve, reserve_policy })
             }
             seismic::GrantKind::DiscreteHostAperture => {
                 panic!(
@@ -1718,7 +1812,7 @@ pub fn own_lag(store: &seismic::StoreIdentity, host: &seismic::HostSample) -> se
 
 #[cfg(test)]
 mod tests {
-    use super::{device_grant, executor_shares_host, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+    use super::{try_device_grant, executor_shares_host, DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
     use seismic::fixtures::{
         recorded, LUNAR_LAKE_WINDOWS_DEDICATED, LUNAR_LAKE_WINDOWS_HEAP, LUNAR_LAKE_WINDOWS_HOST,
         STRIX_HALO_WINDOWS_DEDICATED, STRIX_HALO_WINDOWS_HEAPS, STRIX_HALO_WINDOWS_HOST,
@@ -1778,7 +1872,7 @@ mod tests {
         let live_left = 16 * seismic::fixtures::GB;
         sample.grant = Some(seismic::memory::Grant::of(live_left));
 
-        let grant = device_grant(&topology, vulkan, &sample);
+        let grant = try_device_grant(&topology, vulkan, &sample).expect("discrete/unified Vulkan grant");
         match grant {
             DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left } => {
                 assert_eq!(capacity, LUNAR_LAKE_WINDOWS_HEAP);
@@ -1819,7 +1913,7 @@ mod tests {
         let live_left = 100 * seismic::fixtures::GB;
         sample.grant = Some(seismic::memory::Grant::of(live_left));
 
-        let grant = device_grant(&topology, vulkan, &sample);
+        let grant = try_device_grant(&topology, vulkan, &sample).expect("discrete/unified Vulkan grant");
         match grant {
             DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left } => {
                 assert_eq!(capacity, expected_total);
@@ -1871,7 +1965,7 @@ mod tests {
             max_block_left: None,
         });
 
-        let grant = device_grant(&topology, cuda, &sample);
+        let grant = try_device_grant(&topology, cuda, &sample).expect("RTX Spark N1X grant");
         match grant {
             DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left } => {
                 assert_eq!(capacity, seismic::fixtures::RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL);
@@ -1921,7 +2015,7 @@ mod tests {
         capped_host.user_cap = Some(24 * GIB);
         let mut capped_sample = Sample::scripted(scope.changes(), capped_host);
         capped_sample.grant = sample.grant;
-        let capped_grant = device_grant(&topology, cuda, &capped_sample);
+        let capped_grant = try_device_grant(&topology, cuda, &capped_sample).expect("capped RTX Spark N1X grant");
         let capped_reading = ledgers.read_granted(&capped_sample, capped_grant);
         assert_eq!(capped_reading.device.capacity(), 24 * GIB);
         assert_eq!(capped_reading.device.budget(), 24 * GIB);
@@ -2006,7 +2100,9 @@ mod tests {
         let mut sample = Sample::scripted(scope.changes(), host);
         let low_free = capacity - capacity / 4;
         sample.grant = Some(seismic::memory::Grant::of(low_free));
-        let DeviceGrant::Own { cache_reserve, reserve_policy, .. } = device_grant(&topology, vulkan, &sample) else {
+        let DeviceGrant::Own { cache_reserve, reserve_policy, .. } =
+            try_device_grant(&topology, vulkan, &sample).expect("discrete Vulkan grant")
+        else {
             panic!("expected Own grant for discrete Vulkan");
         };
         assert_eq!(
@@ -2194,5 +2290,174 @@ mod tests {
             crate::memory::supply::discrete_cuda_elastic_headroom(linux_cap),
             "Linux discrete CUDA must use capacity-derived elastic headroom"
         );
+    }
+
+    /// Issue #714 reproduction: on Windows WDDM discrete CUDA, when
+    /// `cuMemGetInfo` fails with `CUDA_ERROR_OUT_OF_MEMORY` ("the driver
+    /// refused a device operation due to memory pressure: its memory could not
+    /// be read") while DXGI local budget succeeds, `device_grant` must fall
+    /// back to the healthy DXGI reading instead of panicking at store.rs.
+    #[test]
+    fn wddm_cuda_cu_mem_get_info_oom_falls_back_to_dxgi_without_panicking() {
+        const GIB: u64 = 1 << 30;
+        let luid = [0x30, 0x60, 0, 0, 0, 0, 0, 0];
+        let mut reports = seismic::fixtures::a10_8q();
+        reports.vulkan.clear();
+        reports.cuda[0].luid = Some(luid);
+        reports.cuda[0].total = 12 * GIB;
+        reports.cuda[0].max_allocation = 12 * GIB;
+        let mut adapter = seismic::fixtures::lunar_lake_windows().adapters.remove(0);
+        adapter.luid = luid;
+        adapter.dedicated = 12 * GIB;
+        reports.adapters.push(adapter);
+        let topology = seismic::fixtures::topology(&reports);
+        let cuda = topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Cuda && !executor_shares_host(&topology, exec))
+            .expect("Windows WDDM discrete CUDA executor");
+        let dev_path = cuda.paths(Contract::DeviceOnly)[0];
+
+        let scope = Ledgers::new();
+        let host = windows_host_sample(64 * GIB, 8 * GIB);
+        let dxgi_left = 4 * GIB;
+        let cuda_oom = seismic::ObservationError::Failed(
+            "the driver refused a device operation due to memory pressure: its memory could not be read".into(),
+        );
+        let status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host,
+                volumes: Vec::new(),
+                executors: vec![cuda.id()],
+                grants: vec![(
+                    dev_path,
+                    Ok(seismic::Reported::new(dxgi_left, seismic::ReportedBy::DxgiLocalBudget)),
+                )],
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: seismic::RuntimeStatus {
+                grants: vec![(dev_path, Err(cuda_oom))],
+            },
+        };
+        let sample = Sample::with_status(scope.changes(), status);
+        let grant = try_device_grant(&topology, cuda, &sample)
+            .expect("healthy DXGI local budget must satisfy grant when cuMemGetInfo fails");
+        match grant {
+            DeviceGrant::Own { free, .. } => assert_eq!(free, dxgi_left),
+            other => panic!("expected Own grant from DXGI fallback, got {other:?}"),
+        }
+    }
+
+    /// Issue #714 wider structural regression: when EVERY device grant query
+    /// fails transiently under memory pressure (for example non-WDDM CUDA with
+    /// no DXGI fallback, or WDDM when both `cuMemGetInfo` and DXGI fail),
+    /// `DeviceLedgers::try_read_resolved_after` must NEVER panic. Instead it:
+    /// 1. Returns `Err((degraded, error))` carrying the exact `ObservationError`,
+    /// 2. Preserves the device store's truthful prior estimate (including any
+    ///    in-process claims made since the last successful device reading), and
+    /// 3. Still refreshes the separate `HostRam` ledger (shared across all
+    ///    multi-GPU ranks) with the fresh pressured `HostSample`.
+    #[test]
+    fn discrete_cuda_observation_failure_preserves_device_estimate_and_refreshes_host_ledger() {
+        const GIB: u64 = 1 << 30;
+        let topology = recorded::rtx3090();
+        let cuda = topology
+            .executors()
+            .iter()
+            .find(|exec| exec.backend() == BackendName::Cuda && !executor_shares_host(&topology, exec))
+            .expect("discrete CUDA executor");
+        let dev_path = cuda.paths(Contract::DeviceOnly)[0];
+        let dev_cap = topology
+            .store(topology.access_path(dev_path).unwrap().store())
+            .unwrap()
+            .capacity()
+            .value;
+
+        let scope = Ledgers::new();
+        let t0 = Instant::now();
+        let mut initial_host = windows_host_sample(64 * GIB, 28 * GIB);
+        initial_host.at = t0;
+        initial_host.counted.at = t0;
+        let initial_sample = Sample::scripted(scope.changes(), initial_host);
+        let initial_free = 10 * GIB;
+        let initial_grant = DeviceGrant::Own {
+            capacity: dev_cap,
+            free: initial_free,
+            cache_reserve: 0,
+            reserve_policy: crate::memory::supply::DiscreteCacheReservePolicy::Fixed,
+        };
+
+        // Two discrete ranks sharing one HostRam store (matching P=2 mesh).
+        let (rank0, _) = DeviceLedgers::discrete_in_rank(
+            &scope,
+            Arc::new(LoadShape { stores: Vec::new() }),
+            0,
+        )
+        .read_granted(&initial_sample, initial_grant);
+        let (rank1, _) = DeviceLedgers::discrete_in_rank(
+            &scope,
+            Arc::new(LoadShape { stores: Vec::new() }),
+            1,
+        )
+        .read_granted(&initial_sample, initial_grant);
+
+        // Claim 2 GiB on rank 1 VRAM after its initial reading.
+        let vram_claim_bytes = 2 * GIB;
+        let _vram_claim = rank1
+            .device()
+            .change(|keeping| {
+                rank1.device().claim_at(
+                    &keeping.claims(),
+                    None,
+                    super::CommittedKind::Load,
+                    vram_claim_bytes,
+                )
+            })
+            .expect("rank 1 VRAM claim fits");
+        assert_eq!(rank1.device().estimate().room(), initial_free - vram_claim_bytes);
+
+        // Now host RAM drops sharply to 2 GiB free (e.g. after rank 0's host
+        // tier hit DeviceRefused), and rank 1's cuMemGetInfo fails with OOM
+        // while no DXGI fallback is available.
+        let t1 = t0 + Duration::from_secs(1);
+        let mut pressured_host = windows_host_sample(64 * GIB, 2 * GIB);
+        pressured_host.at = t1;
+        pressured_host.counted.at = t1;
+        let cuda_oom = seismic::ObservationError::Failed(
+            "the driver refused a device operation due to memory pressure: its memory could not be read".into(),
+        );
+        let status = seismic::Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: pressured_host,
+                volumes: Vec::new(),
+                executors: vec![cuda.id()],
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: seismic::RuntimeStatus {
+                grants: vec![(dev_path, Err(cuda_oom.clone()))],
+            },
+        };
+        let failed_sample = Sample::with_status(scope.changes(), status);
+
+        let outcome = rank1.try_read_resolved_after(&topology, cuda, &failed_sample, None, false);
+        assert_eq!(
+            outcome.device_error,
+            Some(cuda_oom),
+            "all-source observation failure must surface device_error without panicking"
+        );
+        let degraded = outcome.reading;
+        // Rank 1 device estimate preserved truthfully (with 2 GiB claim still counted).
+        assert_eq!(degraded.device.budget(), initial_free);
+        assert_eq!(degraded.device.room(), initial_free - vram_claim_bytes);
+        // Shared HostRam ledger was STILL refreshed to the pressured 2 GiB reading
+        // (and its budget dropped from 28 GiB to 2 GiB, immediately visible to
+        // both rank 1 and rank 0, with guarantee absorbing the sudden 26 GiB drop).
+        let host_est = degraded.host.expect("discrete ledgers carry separate host reading");
+        assert_eq!(host_est.budget(), 2 * GIB);
+        assert_eq!(rank0.host().estimate().budget(), 2 * GIB);
+        assert_eq!(host_est.room(), 0);
     }
 }

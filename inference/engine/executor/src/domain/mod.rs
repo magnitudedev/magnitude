@@ -2146,16 +2146,22 @@ impl<'d> MemoryProbe<'d> {
         answers
     }
 
-    /// [`ExecutorDomain::observe_memory`], beside `bank`.
-    ///
-    /// # Panics
-    /// Where the device's reading fails: no decision stands without it.
+    /// [`ExecutorDomain::observe_memory`], beside `bank`. Returns empty domain
+    /// readings if the driver's memory query fails transiently (matching
+    /// `ShardedMeshExecutor::observe_memory`).
     fn observe(&self, bank: Option<&dyn ElasticBank>) -> Vec<DomainReading> {
         let _rises = bank.map(|bank| bank.hold_rises());
-        self.memory
-            .borrow_mut()
-            .refresh_reconciled(self.ledgers.host())
-            .unwrap_or_else(|error| panic!("invariant violated: the device's memory reading failed: {error}"))
+        match self.memory.borrow_mut().refresh_reconciled(self.ledgers.host()) {
+            Ok(readings) => readings,
+            Err(error) => {
+                tracing::warn!(
+                    device = %self.memory.borrow().device().info().selector(),
+                    error = %error,
+                    "memory observation failed transiently; returning empty domain readings"
+                );
+                Vec::new()
+            }
+        }
     }
 
     /// The device's ledgers read from a sample taken now, beside `bank`

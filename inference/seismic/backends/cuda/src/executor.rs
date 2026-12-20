@@ -581,12 +581,13 @@ impl Device {
     /// device-wide NVML free VRAM (`nvmlDeviceGetMemoryInfo_v2`) surfaces
     /// external VRAM contention immediately while idle without lowering
     /// uncontended WDDM headroom (where `cuMemGetInfo().free < nvml.free`).
+    /// When `cuMemGetInfo` transiently refuses with `CUDA_ERROR_OUT_OF_MEMORY`
+    /// under WDDM/commit pressure (Issue #714), fall back to live NVML memory
+    /// info while preserving fatal errors such as `DeviceLost`.
     pub fn memory_info(&self) -> Result<MemoryInfo, ExecutionError> {
-        let mut info = memory_info(&self.context)?;
-        if let Some(sample) = self.nvml.as_ref().and_then(crate::nvml::NvmlDevice::sample) {
-            info.free_bytes = info.free_bytes.min(sample.free);
-        }
-        Ok(info)
+        resolve_memory_info(memory_info(&self.context), || {
+            self.nvml.as_ref().and_then(crate::nvml::NvmlDevice::sample)
+        })
     }
 
     /// Device storage of `bytes` as a range of a block, its bytes carved
@@ -1562,6 +1563,28 @@ fn transfer_error(
 pub(crate) fn submission_error(error: DriverError) -> ExecutionError {
     classify_driver_error(error, 0, || RefusalReading::Unread)
 }
+
+fn resolve_memory_info(
+    cuda: Result<MemoryInfo, ExecutionError>,
+    nvml: impl FnOnce() -> Option<crate::nvml::MemorySample>,
+) -> Result<MemoryInfo, ExecutionError> {
+    match cuda {
+        Ok(mut info) => {
+            if let Some(sample) = nvml() {
+                info.free_bytes = info.free_bytes.min(sample.free);
+            }
+            Ok(info)
+        }
+        Err(error @ ExecutionError::DeviceRefused { .. }) => match nvml() {
+            Some(sample) => Ok(MemoryInfo {
+                free_bytes: sample.free,
+                total_bytes: sample.total,
+            }),
+            None => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
 fn synchronization_error(error: DriverError) -> ExecutionError {
     if error.is_device_loss() {
         ExecutionError::DeviceLost(error.to_string())
@@ -1828,5 +1851,58 @@ mod tests {
         assert!(use_pinned_transfer_staging(64)); // 8-matrix record table
         assert!(use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES));
         assert!(!use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES + 1));
+    }
+
+    #[test]
+    fn resolve_memory_info_falls_back_to_nvml_only_on_transient_device_refused() {
+        use super::{resolve_memory_info, MemoryInfo};
+        use crate::nvml::MemorySample;
+        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+        const GIB: u64 = 1 << 30;
+
+        let cuda_ok = MemoryInfo { free_bytes: 8 * GIB, total_bytes: 12 * GIB };
+        let nvml_tighter = MemorySample { total: 12 * GIB, reserved: 0, free: 6 * GIB };
+        let nvml_looser = MemorySample { total: 12 * GIB, reserved: 0, free: 10 * GIB };
+
+        assert_eq!(
+            resolve_memory_info(Ok(cuda_ok), || Some(nvml_tighter)).unwrap(),
+            MemoryInfo { free_bytes: 6 * GIB, total_bytes: 12 * GIB }
+        );
+        assert_eq!(
+            resolve_memory_info(Ok(cuda_ok), || Some(nvml_looser)).unwrap(),
+            cuda_ok
+        );
+        assert_eq!(resolve_memory_info(Ok(cuda_ok), || None).unwrap(), cuda_ok);
+
+        // Issue #714: transient CUDA_ERROR_OUT_OF_MEMORY from cuMemGetInfo falls
+        // back to live NVML sample when available, or preserves DeviceRefused when absent.
+        let oom = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Unread,
+        };
+        assert_eq!(
+            resolve_memory_info(Err(oom), || Some(nvml_tighter)).unwrap(),
+            MemoryInfo { free_bytes: 6 * GIB, total_bytes: 12 * GIB }
+        );
+        let oom2 = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::Unread,
+        };
+        assert!(matches!(
+            resolve_memory_info(Err(oom2), || None),
+            Err(ExecutionError::DeviceRefused {
+                required: 0,
+                reading: RefusalReading::Unread,
+            })
+        ));
+
+        // Fatal errors (DeviceLost / SubmissionFailed) must NEVER be masked by NVML.
+        let mut nvml_called = false;
+        let lost = resolve_memory_info(Err(ExecutionError::DeviceLost("device lost".into())), || {
+            nvml_called = true;
+            Some(nvml_tighter)
+        });
+        assert!(matches!(lost, Err(ExecutionError::DeviceLost(_))));
+        assert!(!nvml_called, "NVML fallback must not run on fatal DeviceLost");
     }
 }

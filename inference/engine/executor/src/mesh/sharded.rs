@@ -16290,6 +16290,7 @@ impl ShardedMeshExecutor {
         for (rank_idx, rank) in self.ranks.iter().enumerate() {
             if let Some(bank) = &rank.bank {
                 let ledgers = &rank.resident.ledgers;
+                let mut device_observation_failed = false;
                 if let Some(catalog) = catalog.as_ref() {
                     if let Some(sample) = Sample::try_now(
                         ledgers.changes(),
@@ -16297,12 +16298,22 @@ impl ShardedMeshExecutor {
                         std::time::Instant::now,
                         || catalog.device_status(&rank.device),
                     ) {
-                        let _ = ledgers.read(&rank.device, &sample);
+                        if let Some(error) = ledgers.try_read_after(&rank.device, &sample, false).device_error {
+                            tracing::warn!(
+                                rank = rank_idx,
+                                device = %rank.device.info().selector(),
+                                error = %error,
+                                "multi-GPU rank device memory observation failed during settle; keeping floor until live poll"
+                            );
+                            device_observation_failed = true;
+                        }
                     }
                 }
-                let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
-                bank.settle_device_bank_sync(ledgers, reserve)
-                    .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+                if !device_observation_failed {
+                    let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
+                    bank.settle_device_bank_sync(ledgers, reserve)
+                        .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+                }
             }
         }
         Ok(())
@@ -16313,6 +16324,27 @@ impl ShardedMeshExecutor {
     /// `ExecutorDomain::begin_host_backing` for `P = 1`). Idempotent and a
     /// safe no-op on unified memory or banks with `host_slots == 0`.
     pub fn begin_host_backing(&self) -> Result<(), String> {
+        // Take a fresh post-`settle_streamed_banks` reading (`after_idle = true`)
+        // so every rank's VRAM growth commit (e.g. Windows WDDM 1:1 commit) and
+        // driver overhead are absorbed into `HostRam` before sizing host tiers
+        // across ranks (matching `ExecutorDomain::begin_host_backing`, Issue #714).
+        if let Some(catalog) = self.cached_catalog().cloned() {
+            if let Some(rank) = self.ranks.iter().find(|r| {
+                r.bank
+                    .as_ref()
+                    .is_some_and(|b| b.has_planned_host_tier())
+            }) {
+                let ledgers = &rank.resident.ledgers;
+                if let Some(sample) = crate::memory::ledger::Sample::try_now(
+                    ledgers.changes(),
+                    &rank.device,
+                    std::time::Instant::now,
+                    || catalog.device_status(&rank.device),
+                ) {
+                    let _ = ledgers.read_after(&rank.device, &sample, true);
+                }
+            }
+        }
         let shared_host_ranks = self
             .ranks
             .iter()
@@ -16830,6 +16862,7 @@ impl ShardedMeshExecutor {
             let ledgers = &rank.resident.ledgers;
             let before_slots = bank.slots();
             let before_host = bank.host_slots();
+            let mut device_observation_failed = false;
             if let Some(catalog) = catalog.as_ref() {
                 if let Some(sample) = Sample::try_now(
                     ledgers.changes(),
@@ -16837,10 +16870,20 @@ impl ShardedMeshExecutor {
                     std::time::Instant::now,
                     || catalog.device_status(&rank.device),
                 ) {
-                    let _ = ledgers.read(&rank.device, &sample);
+                    if let Some(error) = ledgers.try_read_after(&rank.device, &sample, false).device_error {
+                        tracing::warn!(
+                            rank = rank_idx,
+                            device = %rank.device.info().selector(),
+                            error = %error,
+                            "multi-GPU rank device memory observation failed; deferring bank growth until next poll"
+                        );
+                        device_observation_failed = true;
+                        active = true;
+                    }
                 }
             }
             let allow_grow = permit_growth
+                && !device_observation_failed
                 && match self.rank_growth_backoff.get(rank_idx).and_then(|b| *b) {
                     Some((until, _)) if now < until => false,
                     _ => true,

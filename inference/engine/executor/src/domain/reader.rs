@@ -248,7 +248,8 @@ impl DeviceReader {
     #[must_use = "an owner decides only on a reading that stood"]
     pub fn read_at_event_after(&self, ledgers: &DeviceLedgers, after_idle: bool) -> Option<DeviceReading> {
         let sample = self.reading.sample(&self.device, ledgers.changes())?;
-        Some(ledgers.read_after(&self.device, &sample, after_idle))
+        let outcome = ledgers.try_read_after(&self.device, &sample, after_idle);
+        outcome.device_error.is_none().then_some(outcome.reading)
     }
 
     /// The reading a load holds from its start: `ledgers` read from a
