@@ -1,0 +1,677 @@
+Port llama.cpp 5de733437bc5: use positional rule IDs for tools and parameters.
+Keep the local schema handling and apply the same convention to Ergo and Inkling.
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -470,7 +470,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
+
+     common_peg_parser tool_choice = p.choice();
+
+-    foreach_function(inputs.tools, [&](const json & tool) {
++    foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+         const auto & func   = tool.at("function");
+         std::string  name   = func.at("name");
+         const auto   schema = common_chat_tool_parameters(func);
+@@ -487,7 +487,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
+             }
+             have_call_id = true;
+         }
+-        auto args_parser = p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema));
++        auto args_parser = p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", schema));
+         if (!arguments.start.empty()) {
+             args_parser = p.literal(arguments.start) + args_parser;
+         }
+@@ -497,7 +497,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
+
+         auto atomic_peek = !arguments.start.empty() ? std::optional(p.peek(p.literal(arguments.start))) : std::nullopt;
+         auto func_parser = build_func_parser(p, name, call_id_section, have_call_id, args_parser, atomic_peek);
+-        tool_choice |= p.rule("tool-" + name, func_parser);
++        tool_choice |= p.rule("tool-" + std::to_string(tool_index), func_parser);
+     });
+
+     common_peg_parser tool_calls = p.eps();
+@@ -548,14 +548,14 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
+
+     common_peg_parser tool_choice = p.choice();
+
+-    foreach_function(inputs.tools, [&](const json & tool) {
++    foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+         const auto & func = tool.at("function");
+         std::string  name = func.at("name");
+
+         // Build parser for each argument, separating required and optional
+         std::vector<common_peg_parser> required_parsers;
+         std::vector<common_peg_parser> optional_parsers;
+-        foreach_parameter(func, [&](const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
++        foreach_parameter(func, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+             if (param.schema->may_be_string()) {
+                 templates_raw_string_argument(name, *param.schema);
+             }
+@@ -567,10 +567,10 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
+                                 p.ac(p.tool_arg_string_value(until_suffix) +
+                                     p.tool_arg_close(p.literal(arguments.value_suffix)), arguments.value_suffix) :
+                                 (p.tool_arg_json_value(p.schema(
+-                                    p.json(), "tool-" + name + "-arg-" + param.name + "-schema", doc, *param.schema)) +
++                                    p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *param.schema)) +
+                                     p.tool_arg_close(p.literal(arguments.value_suffix)))));
+
+-            auto named_arg = p.rule("tool-" + name + "-arg-" + param.name, arg);
++            auto named_arg = p.rule("tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index), arg);
+             if (param.required) {
+                 required_parsers.push_back(named_arg);
+             } else {
+@@ -621,7 +621,7 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
+         auto atomic_peek = (!arguments.name_prefix.empty() && !required_parsers.empty()) ?
+             std::optional(p.peek(p.literal(arguments.name_prefix))) : std::nullopt;
+         auto func_parser = build_func_parser(p, name, call_id_section, have_call_id, args_seq, atomic_peek);
+-        tool_choice |= p.rule("tool-" + name, func_parser);
++        tool_choice |= p.rule("tool-" + std::to_string(tool_index), func_parser);
+     });
+
+     common_peg_parser tool_calls = p.eps();
+--- a/common/chat-peg-parser.cpp
++++ b/common/chat-peg-parser.cpp
+@@ -482,7 +482,9 @@ common_peg_parser common_chat_peg_builder::standard_constructed_tools(
+     // Build tool choices for tagged format
+     auto tool_choices = choice();
+
+-    for (const auto & tool_def : tools) {
++    for (size_t i = 0; i < tools.size(); i++) {
++        const auto & tool_def = tools[i];
++
+         if (!tool_def.contains("function")) {
+             continue;
+         }
+@@ -512,7 +514,7 @@ common_peg_parser common_chat_peg_builder::standard_constructed_tools(
+         auto tool_parser = tool(tool_open(literal(func_opener) + tool_name(literal(name)) + literal(func_name_suffix)) +
+                                 space() + tool_args(args) + space() + tool_close(literal(func_closer)));
+
+-        tool_choices |= rule("tool-" + name, tool_parser);
++        tool_choices |= rule("tool-" + std::to_string(i), tool_parser);
+     }
+
+     // Build the section with markers
+@@ -562,7 +564,8 @@ common_peg_parser common_chat_peg_builder::python_style_tool_calls(
+
+     auto tool_choices = choice();
+
+-    for (const auto & tool_def : tools) {
++    for (size_t i = 0; i < tools.size(); i++) {
++        const auto & tool_def = tools[i];
+         if (!tool_def.contains("function")) {
+             continue;
+         }
+@@ -609,7 +612,7 @@ common_peg_parser common_chat_peg_builder::python_style_tool_calls(
+             space() + tool_args(args) + space() + tool_close(literal(")"))
+         );
+
+-        tool_choices |= rule("tool-" + name, tool_parser);
++        tool_choices |= rule("tool-" + std::to_string(i), tool_parser);
+     }
+
+     if (parallel_tool_calls) {
+@@ -637,7 +640,8 @@ common_peg_parser common_chat_peg_builder::build_json_tools_function_is_key(
+
+     auto tool_choices = choice();
+
+-    for (const auto & tool_def : tools) {
++    for (size_t i = 0; i < tools.size(); i++) {
++        const auto & tool_def = tools[i];
+         if (!tool_def.contains("function")) {
+             continue;
+         }
+@@ -670,10 +674,10 @@ common_peg_parser common_chat_peg_builder::build_json_tools_function_is_key(
+         // Arguments — either wrapped in args_key or parsed directly
+         common_peg_parser args_parser = eps();
+         if (args_key.empty()) {
+-            args_parser = tool_args(schema(json(), "tool-" + name + "-schema", params));
++            args_parser = tool_args(schema(json(), "tool-" + std::to_string(i) + "-schema", params));
+         } else {
+             args_parser = literal("\"" + effective_args_key + "\"") + space() + literal(":") + space() +
+-                          tool_args(schema(json(), "tool-" + name + "-schema", params));
++                          tool_args(schema(json(), "tool-" + std::to_string(i) + "-schema", params));
+         }
+         inner_fields.push_back(args_parser);
+
+@@ -700,7 +704,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_function_is_key(
+             space() + tool_close(literal("}"))
+         );
+
+-        tool_choices |= rule("tool-" + name, tool_parser);
++        tool_choices |= rule("tool-" + std::to_string(i), tool_parser);
+     }
+
+     return tool_choices;
+@@ -723,7 +727,8 @@ common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
+     std::string nested_name_field = !name_spec.first.empty() ? name_spec.second  : effective_name_key;
+     std::string nested_args_field = !args_spec.first.empty() ? args_spec.second  : effective_args_key;
+
+-    for (const auto & tool_def : tools) {
++    for (size_t i = 0; i < tools.size(); i++) {
++        const auto & tool_def = tools[i];
+         if (!tool_def.contains("function")) {
+             continue;
+         }
+@@ -734,7 +739,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
+         auto nested_name = literal("\"" + nested_name_field + "\"") + space() + literal(":") + space() +
+                           atomic(literal("\"") + tool_name(literal(name)) + literal("\""));
+         auto nested_args = literal("\"" + nested_args_field + "\"") + space() + literal(":") + space() +
+-                          tool_args(schema(json(), "tool-" + name + "-schema", params));
++                          tool_args(schema(json(), "tool-" + std::to_string(i) + "-schema", params));
+
+         auto nested_object = literal("{") + space() +
+                             nested_name + space() + literal(",") + space() +
+@@ -772,7 +777,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
+         auto nested_field = literal("\"" + nested_prefix + "\"") + space() + literal(":") + space() + nested_object;
+         tool_parser_body = tool_parser_body + nested_field + space() + tool_close(literal("}"));
+
+-        tool_choices |= rule("tool-" + name, tool(tool_parser_body));
++        tool_choices |= rule("tool-" + std::to_string(i), tool(tool_parser_body));
+     }
+
+     return tool_choices;
+@@ -792,7 +797,8 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
+     auto name_key_parser = literal("\"" + effective_name_key + "\"");
+     auto args_key_parser = literal("\"" + effective_args_key + "\"");
+
+-    for (const auto & tool_def : tools) {
++    for (size_t i = 0; i < tools.size(); i++) {
++        const auto & tool_def = tools[i];
+         if (!tool_def.contains("function")) {
+             continue;
+         }
+@@ -803,7 +809,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
+         auto tool_name_ = name_key_parser + space() + literal(":") + space() +
+                          atomic(literal("\"") + tool_name(literal(name)) + literal("\""));
+         auto tool_args_ = args_key_parser + space() + literal(":") + space() +
+-                         tool_args(schema(json(), "tool-" + name + "-schema", params));
++                         tool_args(schema(json(), "tool-" + std::to_string(i) + "-schema", params));
+
+         // Build ID parsers if keys are provided
+         common_peg_parser id_parser = eps();
+@@ -863,7 +869,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
+         }
+         ordered_body = ordered_body + space() + tool_close(literal("}"));
+
+-        tool_choices |= rule("tool-" + name, tool(ordered_body));
++        tool_choices |= rule("tool-" + std::to_string(i), tool(ordered_body));
+     }
+
+     return tool_choices;
+--- a/common/parsers/deepseek.cpp
++++ b/common/parsers/deepseek.cpp
+@@ -171,13 +171,13 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         // build tool call section first since we might need it in reasoning
+         auto tool_choice = p.choice();
+         if (has_tool_calls) {
+-            foreach_function(inputs.tools, [&](const json & tool) {
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+
+                 std::vector<common_peg_parser> required_parsers;
+                 std::vector<common_peg_parser> optional_parsers;
+-                foreach_parameter(function, [&](const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
++                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+                     bool is_string = param.schema->may_be_string();
+                     if (is_string) {
+                         templates_raw_string_argument(name, *param.schema);
+@@ -188,11 +188,11 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+                                         p.literal("\" string=\"" + std::string(is_string ? "true" : "false") + "\">")) +
+                         (is_string ?
+                              p.tool_arg_string_value(p.until(PARAM_END)) :
+-                             p.tool_arg_json_value(p.schema(p.json(), "tool-" + name + "-arg-" + param.name + "-schema",
++                             p.tool_arg_json_value(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema",
+                                                             doc, *param.schema))) +
+                         p.tool_arg_close(p.literal(PARAM_END)));
+
+-                    auto named_arg = p.rule("tool-" + name + "-arg-" + param.name, arg);
++                    auto named_arg = p.rule("tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index), arg);
+                     if (param.required) {
+                         required_parsers.push_back(named_arg);
+                     } else {
+@@ -221,7 +221,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+                                                                    p.tool_name(p.literal(name)) + p.literal("\">\n")) +
+                                                        invoke_body + p.space() + p.tool_close(p.literal(INVOKE_END)));
+
+-                tool_choice |= p.rule("tool-" + name, func_parser);
++                tool_choice |= p.rule("tool-" + std::to_string(tool_index), func_parser);
+             });
+         }
+
+--- a/common/parsers/ergo.cpp
++++ b/common/parsers/ergo.cpp
+@@ -110,7 +110,7 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &
+
+             if (has_tool_calls) {
+                 auto tool_choice = p.choice();
+-                foreach_function(inputs.tools, [&](const json & tool) {
++                foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                     const auto &      function = tool.at("function");
+                     const std::string name     = function.at("name");
+                     const auto        params   = common_chat_tool_parameters(function);
+@@ -123,10 +123,10 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &
+                             p.atomic(p.literal("\"") + p.tool_name(p.literal(name)) + p.literal("\"")) +
+                             p.space() + p.literal(",") + p.space() +
+                             p.literal("\"arguments\"") + p.space() + p.literal(":") + p.space()) +
+-                        p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", params)) +
++                        p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", params)) +
+                         p.tool_close(p.space() + p.literal("}") + p.space() + p.literal(TOOL_END)));
+
+-                    tool_choice |= p.rule("tool-" + name, tool_parser);
++                    tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+                 });
+
+                 const int max_calls = inputs.parallel_tool_calls ? -1 : 1;
+--- a/common/parsers/functionary-v3-2.cpp
++++ b/common/parsers/functionary-v3-2.cpp
+@@ -56,7 +56,7 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
+
+         // Build tool call parsers for each available function
+         auto tool_choice = p.choice();
+-        foreach_function(inputs.tools, [&](const json & tool) {
++        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+             const auto & function = tool.at("function");
+             std::string  name     = function.at("name");
+             const auto   schema   = common_chat_tool_parameters(function);
+@@ -64,10 +64,10 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
+             // Tool format: >>>function_name\n{json_args}
+             auto tool_parser = p.tool(
+                 p.tool_open(p.tool_name(p.literal(name)) + p.literal("\n")) +
+-                p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema))
++                p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", schema))
+             );
+
+-            tool_choice |= p.rule("tool-" + name, tool_parser);
++            tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+         });
+
+         auto content_only = content_until_end;
+--- a/common/parsers/gemma4.cpp
++++ b/common/parsers/gemma4.cpp
+@@ -498,14 +498,13 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+
+             auto tool_choice = p.choice();
+
+-            size_t index = 0;
+-            foreach_function(inputs.tools, [&](const json & tool) {
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+                 const auto   schema   = common_chat_schema_from_json(common_chat_tool_parameters(function));
+-                gemma4_argument_rules arguments(p, "tool-" + std::to_string(index++), name);
++                gemma4_argument_rules arguments(p, "tool-" + std::to_string(tool_index), name);
+
+-                tool_choice |= p.rule("tool-" + name, p.tool(p.sequence({
++                tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(p.sequence({
+                     p.tool_open(p.tool_name(p.literal(name)) + p.peek(p.literal("{"))),
+                     p.tool_args(arguments.visit(*schema.root)),
+                 })));
+--- a/common/parsers/gigachat-v3.cpp
++++ b/common/parsers/gigachat-v3.cpp
+@@ -41,17 +41,18 @@ common_chat_params common_chat_params_init_gigachat_v3(
+         if (has_tool_calls) {
+             // Build a choice of all available tools
+             auto tool_choice = p.choice();
+-            for (const auto & tool : inputs.tools) {
++            for (size_t i = 0; i < inputs.tools.size(); i++) {
++                const auto & tool = inputs.tools[i];
+                 const auto & function = tool.at("function");
+                 std::string name = function.at("name");
+                 const auto  schema = common_chat_tool_parameters(function);
+
+                 auto tool_name = p.json_member("name", "\"" + p.tool_name(p.literal(name)) + "\"");
+-                auto tool_args = p.json_member("arguments", p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)));
++                auto tool_args = p.json_member("arguments", p.tool_args(p.schema(p.json(), "tool-" + std::to_string(i) + "-schema", schema)));
+
+                 auto tool_open = p.tool_open(p.literal("{") << tool_name);
+
+-                tool_choice |= p.rule("tool-" + name, tool_open << "," << tool_args << "}");
++                tool_choice |= p.rule("tool-" + std::to_string(i), tool_open << "," << tool_args << "}");
+             }
+
+             // Define the tool call structure
+--- a/common/parsers/gpt-oss.cpp
++++ b/common/parsers/gpt-oss.cpp
+@@ -115,14 +115,14 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+         if (has_tool_calls) {
+             auto tool_choice = p.choice();
+
+-            foreach_function(inputs.tools, [&](const json & tool) {
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+                 const auto   params   = common_chat_tool_parameters(function);
+
+                 auto func_name  = p.literal(" to=functions.") + p.tool_name(p.literal(name));
+                 auto constraint = p.optional(p.space() + p.optional(p.literal("<|constrain|>")) + constrain_type);
+-                auto args       = p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", params));
++                auto args       = p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", params));
+
+                 // recipient in role header
+                 //   <|start|>assistant to=functions.NAME<|channel|>(commentary|analysis)[constraint]<|message|>ARGS
+@@ -132,7 +132,7 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+                 //   <|channel|>(commentary|analysis) to=functions.NAME[constraint]<|message|>ARGS
+                 auto tool_in_channel = p.tool(p.tool_open(channel + func_name + constraint + p.literal("<|message|>")) + args);
+
+-                tool_choice |= p.rule("tool-" + name, tool_in_role | tool_in_channel);
++                tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_in_role | tool_in_channel);
+             });
+
+             auto tool_call  = p.trigger_rule("tool-call", tool_choice);
+--- a/common/parsers/inkling2.cpp
++++ b/common/parsers/inkling2.cpp
+@@ -142,7 +142,7 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
+
+             if (has_tool_calls) {
+                 auto tool_choice = p.choice();
+-                foreach_function(inputs.tools, [&](const json & tool) {
++                foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                     const auto &      function  = tool.at("function");
+                     const std::string name      = function.at("name");
+                     const auto        params    = common_chat_tool_parameters(function);
+@@ -155,10 +155,10 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
+                             p.literal("\"name\"") + p.space() + p.literal(":") + p.space() +
+                             p.literal(name_json) + p.space() + p.literal(",") + p.space() +
+                             p.literal("\"args\"") + p.space() + p.literal(":") + p.space()) +
+-                        p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", params)) +
++                        p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", params)) +
+                         p.tool_close(p.space() + p.literal("}") + p.literal(END_MSG)));
+
+-                    tool_choice |= p.rule("tool-" + name, tool_parser);
++                    tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+                 });
+
+                 auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+--- a/common/parsers/kimi-k2.cpp
++++ b/common/parsers/kimi-k2.cpp
+@@ -96,7 +96,7 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+         // The ID format is: functions.<name>:<index>
+         // We need to match: functions.<name>:<digits>
+         auto tool_choice = p.choice();
+-        foreach_function(inputs.tools, [&](const json & tool) {
++        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+             const auto & function = tool.at("function");
+             std::string  name     = function.at("name");
+             const auto   schema   = common_chat_tool_parameters(function);
+@@ -106,11 +106,11 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+             auto tool_id = p.tool_id(p.literal("functions.") + p.tool_name(p.literal(name)) + p.literal(":") + p.chars("[0-9]", 1, -1));
+             auto tool_parser = p.tool(
+                 p.tool_open(tool_id + p.literal(ARGS_BEGIN)) +
+-                p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)) +
++                p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", schema)) +
+                 p.tool_close(p.optional((p.literal(CALL_END))))
+             );
+
+-            tool_choice |= p.rule("tool-" + name, tool_parser);
++            tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+         });
+
+         // Tool calls section: <|tool_calls_section_begin|> tool_calls <|tool_calls_section_end|>
+--- a/common/parsers/kimi-k3.cpp
++++ b/common/parsers/kimi-k3.cpp
+@@ -116,7 +116,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+         }
+
+         auto tool_choices = p.choice();
+-        foreach_function(inputs.tools, [&](const json & tool) {
++        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+             const auto & function = tool.at("function");
+             std::string  name     = function.at("name");
+             const json   schema   = common_chat_tool_parameters(function);
+@@ -127,6 +127,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+             auto args = p.eps();
+             if (schema.contains("properties") && !schema.at("properties").empty()) {
+                 auto arg_choices = p.choice();
++                size_t param_index = 0;
+                 for (const auto & prop : schema.at("properties").items()) {
+                     const std::string & key = prop.key();
+
+@@ -140,7 +141,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+                                                     p.tool_arg_value(p.until(ARG_END));
+
+                     // skip the trailing type="..." attribute: anything up to <|sep|>
+-                    arg_choices |= p.rule("kimi-k3-arg-" + name + "-" + key,
++                    arg_choices |= p.rule("kimi-k3-arg-" + std::to_string(tool_index) + "-" + std::to_string(param_index++),
+                                           p.tool_arg(p.tool_arg_open(p.literal(ARG_START)) +
+                                                      p.tool_arg_name(p.literal(key)) + p.literal("\"") +
+                                                      p.until(SEP) + p.literal(SEP) + value +
+@@ -154,7 +155,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+                                            p.until(SEP) + p.literal(SEP)) +
+                                p.tool_args(args) + p.tool_close(p.literal(CALL_END)));
+
+-            tool_choices |= p.rule("kimi-k3-tool-" + name, call);
++            tool_choices |= p.rule("kimi-k3-tool-" + std::to_string(tool_index), call);
+         });
+
+         if (has_response_format && !require_tools) {
+--- a/common/parsers/minicpm5.cpp
++++ b/common/parsers/minicpm5.cpp
+@@ -84,19 +84,19 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+             });
+
+             auto tool_choice = p.choice();
+-            foreach_function(inputs.tools, [&](const json & tool) {
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                 const auto &      function = tool.at("function");
+                 const std::string name     = function.at("name");
+
+                 std::vector<common_peg_parser> arg_rules;
+-                foreach_parameter(function, [&](const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
++                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+                     auto value_parser = p.eps();
+                     if (prop.schema->may_be_string()) {
+                         templates_raw_string_argument(name, *prop.schema);
+                         value_parser = string_value;
+                     } else {
+                         value_parser = p.tool_arg_json_value(
+-                                p.schema(p.json(), "tool-" + name + "-arg-" + prop.name + "-schema", doc, *prop.schema)
++                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema)
+                             ) + p.tool_arg_close(p.literal("</param>"));
+                     }
+
+@@ -118,7 +118,7 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+                     << p.tool_args(args)
+                     + p.tool_close(p.literal("</function>")));
+
+-                tool_choice |= p.rule("tool-" + name, tool_parser);
++                tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+             });
+
+             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+--- a/common/parsers/minimax-m3.cpp
++++ b/common/parsers/minimax-m3.cpp
+@@ -107,7 +107,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+         }
+
+         auto tool_choice = p.choice();
+-        foreach_function(inputs.tools, [&](const json & tool) {
++        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+             const auto & function = tool.at("function");
+             std::string  name     = function.at("name");
+             auto         params   = common_chat_tool_parameters(function);
+@@ -177,8 +177,9 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+             members_of = [&](const common_chat_schema_object & object, const std::string & rule_prefix) -> common_peg_parser {
+                 std::vector<common_peg_parser> required_elements;
+                 std::vector<common_peg_parser> optional_elements;
+-                for (const auto & prop : object.properties) {
+-                    auto element = element_of(prop.name, *prop.schema, rule_prefix + "-" + prop.name);
++                for (size_t i = 0; i < object.properties.size(); i++) {
++                    const auto & prop    = object.properties[i];
++                    auto         element = element_of(prop.name, *prop.schema, rule_prefix + "-" + std::to_string(i));
+                     (prop.required ? required_elements : optional_elements).push_back(element);
+                 }
+
+@@ -203,7 +204,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+
+             common_peg_parser invoke_body = p.eps();
+             if (doc->root->kind() == common_chat_schema::KIND_OBJECT) {
+-                invoke_body = members_of(static_cast<const common_chat_schema_object &>(*doc->root), "tool-" + name + "-arg");
++                invoke_body = members_of(static_cast<const common_chat_schema_object &>(*doc->root), "tool-" + std::to_string(tool_index) + "-arg");
+             }
+
+             auto func_parser = p.tool(
+@@ -212,7 +213,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+                 p.space() + invoke_body + p.space() +
+                 p.tool_close(p.literal(INVOKE_END)));
+
+-            tool_choice |= p.rule("tool-" + name, func_parser);
++            tool_choice |= p.rule("tool-" + std::to_string(tool_index), func_parser);
+         });
+
+         common_peg_parser tool_calls = p.eps();
+--- a/common/parsers/ministral3.cpp
++++ b/common/parsers/ministral3.cpp
+@@ -132,14 +132,14 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+         // Tool call parser (optionally composed with response_format under AUTO)
+         if (has_tool_calls) {
+             auto tool_choice = p.choice();
+-            foreach_function(inputs.tools, [&](const json & tool) {
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+                 const auto   schema   = common_chat_tool_parameters(function);
+
+                 tool_choice |=
+-                    p.rule("tool-" + name, p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
+-                                               p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)));
++                    p.rule("tool-" + std::to_string(tool_index), p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
++                                               p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", schema)));
+             });
+
+             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+--- a/common/parsers/muse-glimmer.cpp
++++ b/common/parsers/muse-glimmer.cpp
+@@ -116,19 +116,19 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+                 "</atem:parameter>");
+
+             auto tool_choice = p.choice();
+-            foreach_function(inputs.tools, [&](const json & tool) {
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                 const auto &      function = tool.at("function");
+                 const std::string name     = function.at("name");
+
+                 std::vector<common_peg_parser> arg_rules;
+-                foreach_parameter(function, [&](const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
++                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+                     auto value_parser = p.eps();
+                     if (prop.schema->may_be_string()) {
+                         templates_raw_string_argument(name, *prop.schema);
+                         value_parser = string_value;
+                     } else {
+                         value_parser = p.tool_arg_json_value(
+-                                p.schema(p.json(), "tool-" + name + "-arg-" + prop.name + "-schema", doc, *prop.schema))
++                                p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
+                             + p.tool_arg_close(p.literal("</atem:parameter>"));
+                     }
+
+@@ -158,7 +158,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+                     p.tool_args(args) +
+                     p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+
+-                tool_choice |= p.rule("tool-" + name, tool_parser);
++                tool_choice |= p.rule("tool-" + std::to_string(tool_index), tool_parser);
+             });
+
+             auto tool_calls = inputs.parallel_tool_calls
+--- a/common/parsers/parsers.cpp
++++ b/common/parsers/parsers.cpp
+@@ -172,17 +172,18 @@ void common_chat_apply_cached_parser(
+     cache->entries.insert(cache->entries.begin(), std::move(entry));
+ }
+
+-void foreach_function(const json & tools, const std::function<void(const json &)> & fn) {
+-    for (const auto & tool : tools) {
++void foreach_function(const json & tools, const std::function<void(size_t, const json &)> & fn) {
++    for (size_t i = 0; i < tools.size(); i++) {
++        const auto & tool = tools[i];
+         if (!tool.contains("type") || tool.at("type") != "function" || !tool.contains("function")) {
+             LOG_INF("Skipping tool without function: %s", tool.dump(2).c_str());
+             continue;
+         }
+-        fn(tool);
++        fn(i, tool);
+     }
+ }
+
+-void foreach_parameter(const json & function, const std::function<void(const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn) {
++void foreach_parameter(const json & function, const std::function<void(size_t, const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn) {
+     auto                       params = common_chat_tool_parameters(function);
+     auto                       doc    = std::make_shared<const common_chat_schema_document>(common_chat_schema_from_json(params));
+     const common_chat_schema * root   = doc->root.get();
+@@ -196,8 +197,8 @@ void foreach_parameter(const json & function, const std::function<void(const com
+         templates_native::relax(function.at("name"), *doc->root, "type", common_chat_schema_relaxation::REASON_UNENFORCED);
+         return;
+     }
+-    for (const auto & prop : object->properties) {
+-        fn(prop, doc);
++    for (size_t i = 0; i < object->properties.size(); i++) {
++        fn(i, object->properties[i], doc);
+     }
+ }
+
+--- a/common/parsers/parsers.h
++++ b/common/parsers/parsers.h
+@@ -23,11 +23,11 @@ inline bool has_json_schema(const autoparser::generation_params & inputs) {
+     return inputs.json_schema.is_object();
+ }
+
+-// iterate over the function tools of an OpenAI-style tools array
+-void foreach_function(const json & tools, const std::function<void(const json &)> & fn);
++// iterate over the function tools of an OpenAI-style tools array, passing each tool with its index in the array
++void foreach_function(const json & tools, const std::function<void(size_t, const json &)> & fn);
+
+-// iterate over the parameters of a function tool, with the document that owns them
+-void foreach_parameter(const json & function, const std::function<void(const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn);
++// iterate over the parameters of a function tool, passing each parameter with its index and the document that owns it
++void foreach_parameter(const json & function, const std::function<void(size_t, const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn);
+
+ // render a template; the override arguments let a parser feed in messages, tools or context it has rewritten
+ std::string common_chat_template_direct_apply_impl(
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -110,7 +110,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+         // Match complete <function=name> opener for Qwen3-Coder models that occasionally omit the
+         // starting <tool_call>. The model may hallucinate a tool name, but it is preferable over
+         // constraining on <function which may occur in valid content generation, e.g. #include <functional>
+-        foreach_function(inputs.tools, [&](const json & tool) {
++        foreach_function(inputs.tools, [&](size_t, const json & tool) {
+             const std::string name = tool.at("function").at("name");
+             tool_call_starts.push_back("<function=" + name + ">");
+         });
+@@ -149,15 +149,15 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+                 p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
+
+             auto tool_choice = p.choice();
+-            foreach_function(inputs.tools, [&](const json & tool) {
++            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
+                 const auto & function = tool.at("function");
+                 std::string  name     = function.at("name");
+
+                 std::vector<common_peg_parser> required_args;
+                 std::vector<common_peg_parser> optional_args;
+
+-                foreach_parameter(function, [&](const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+-                    auto rule_name = "tool-" + name + "-arg-" + param.name;
++                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
++                    auto rule_name = "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index);
+
+                     auto arg_open = p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param.name)) + ">\n");
+
+@@ -220,7 +220,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+
+                 // Accept required arguments in any order, as Qwen does not always adhere to the
+                 // order provided.
+-                auto args = p.permute("tool-" + name + "-args", required_args);
++                auto args = p.permute("tool-" + std::to_string(tool_index) + "-args", required_args);
+                 if (!optional_args.empty()) {
+                     args = args + p.zero_or_more(p.choice(optional_args));
+                 }
+@@ -229,7 +229,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+                                    p.tool_args(args) +
+                                    p.tool_close(p.literal("</function>\n")));
+
+-                tool_choice |= p.rule("tool-" + name, func);
++                tool_choice |= p.rule("tool-" + std::to_string(tool_index), func);
+             });
+
+             auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;

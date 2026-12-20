@@ -278,6 +278,11 @@ Gemma 4's writes the item types of an array parameter with `map('upper')` when a
 (`"items": {"type": ["string", "null"]}`), and every request carrying such a tool failed. The
 keyword-argument validation the same upstream commit adds to other filters is not ported.
 
+Patch 0052 ports llama.cpp `5de733437bc5` to the extracted parsers, including the local
+Ergo and Inkling variants. PEG rule names use tool and parameter indices because sanitizing
+names such as `list-databases` and `list_databases` gives the same identifier. The grammar
+still matches the original names in calls.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
