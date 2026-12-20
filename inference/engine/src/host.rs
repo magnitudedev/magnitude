@@ -308,6 +308,11 @@ impl HostArtifacts {
         if let Some(launch_rows) = launch_rows {
             let served =
                 image_cells.map_or(MAX_IMAGE_CELLS, |cells| cells.get().min(MAX_IMAGE_CELLS));
+            if let (Some(_), Some(vision)) = (image_cells, definition.vision.as_deref_mut()) {
+                vision
+                    .select_cells(served as u64)
+                    .map_err(|error| unsupported(error.to_string()))?;
+            }
             let cells = image_cell_limit(&definition, launch_rows, served)
                 .map_err(|error| unsupported(error.to_string()))?;
             bound_images(&mut definition, cells).map_err(unsupported)?;

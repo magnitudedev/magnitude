@@ -43,8 +43,16 @@ pub enum VisionResize {
     /// into the pixel bounds (Qwen3-VL).
     PixelBounds { min_pixels: u64, max_pixels: u64 },
     /// Aspect preserved: the largest sides that are multiples of
-    /// patch · merge with at most `max_patches` patches (Gemma 4).
+    /// patch · merge with at most `max_patches` patches (Inkling 2).
     PatchBudget { max_patches: u64 },
+    /// [`Self::PatchBudget`] of `cells · merge²` patches, where `cells` is one
+    /// of the processor's budgets doubling from `min_cells` to `max_cells`
+    /// (Gemma 4's `max_soft_tokens`).
+    PatchBudgetSteps {
+        cells: u64,
+        min_cells: u64,
+        max_cells: u64,
+    },
     /// The grid of merged cells (patch · merge pixels) closest to the image's
     /// aspect with at most `max_cells` cells (Muse Glimmer).
     CellBudget { max_cells: u64 },
@@ -87,6 +95,7 @@ impl VisionResize {
                 max_pixels / cell_pixels
             }
             Self::PatchBudget { max_patches } => max_patches / cell_rows,
+            Self::PatchBudgetSteps { cells, .. } => cells,
             Self::CellBudget { max_cells } => max_cells,
             Self::PatchBounds { max_patches, .. } => max_patches / cell_rows,
             // H_c * (W_c + 1) + 2 <= max_tokens with H_c >= 1 => H_c * W_c <= max_tokens - 3.
@@ -145,6 +154,15 @@ impl VisionResize {
             Self::PatchBudget { max_patches } => Self::PatchBudget {
                 max_patches: max_patches.min(patches),
             },
+            Self::PatchBudgetSteps {
+                cells: budget,
+                min_cells,
+                max_cells,
+            } => Self::PatchBudgetSteps {
+                cells: budget_step(min_cells, max_cells, budget.min(cells))?,
+                min_cells,
+                max_cells,
+            },
             Self::CellBudget { max_cells } => Self::CellBudget {
                 max_cells: max_cells.min(cells),
             },
@@ -184,6 +202,37 @@ impl VisionResize {
             }
         })
     }
+
+    pub fn selected_for_cells(
+        self,
+        cells: u64,
+        patch: u64,
+        merge: u64,
+    ) -> Result<Self, DefinitionError> {
+        match self {
+            Self::PatchBudgetSteps {
+                min_cells,
+                max_cells,
+                ..
+            } => Ok(Self::PatchBudgetSteps {
+                cells: budget_step(min_cells, max_cells, cells)?,
+                min_cells,
+                max_cells,
+            }),
+            _ => self.bounded_to_cells(cells, patch, merge),
+        }
+    }
+}
+
+fn budget_step(min_cells: u64, max_cells: u64, cells: u64) -> Result<u64, DefinitionError> {
+    if min_cells == 0 || min_cells > max_cells || cells < min_cells {
+        return Err(DefinitionError::new("image budget cannot hold the smallest budget step"));
+    }
+    let mut step = min_cells;
+    while let Some(next) = step.checked_mul(2).filter(|&next| next <= max_cells.min(cells)) {
+        step = next;
+    }
+    Ok(step)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1244,6 +1293,12 @@ impl VisionDescription {
         self.validate()
     }
 
+    pub fn select_cells(&mut self, cells: u64) -> Result<(), DefinitionError> {
+        let p = &mut self.preprocessing;
+        p.resize = p.resize.selected_for_cells(cells, p.patch, p.merge)?;
+        self.validate()
+    }
+
     pub fn image_processor_config(&self) -> Result<ImageProcessorConfig, DefinitionError> {
         self.validate()?;
         let p = &self.preprocessing;
@@ -1268,6 +1323,9 @@ impl VisionDescription {
             },
             VisionResize::PatchBudget { max_patches } => ImageResize::PatchBudget {
                 max_patches: size(max_patches, "patch budget")?,
+            },
+            VisionResize::PatchBudgetSteps { cells, .. } => ImageResize::PatchBudget {
+                max_patches: size(checked_product(&[cells, p.merge, p.merge])?, "patch budget")?,
             },
             VisionResize::CellBudget { max_cells } => ImageResize::CellBudget {
                 max_cells: size(max_cells, "cell budget")?,
@@ -1339,6 +1397,11 @@ impl VisionDescription {
                     max_pixels,
                 } => min_pixels == 0 || min_pixels > max_pixels,
                 VisionResize::PatchBudget { max_patches } => max_patches == 0,
+                VisionResize::PatchBudgetSteps {
+                    cells,
+                    min_cells,
+                    max_cells,
+                } => budget_step(min_cells, max_cells, cells).ok() != Some(cells),
                 VisionResize::CellBudget { max_cells } => max_cells == 0,
                 VisionResize::PatchBounds {
                     min_patches,
@@ -1791,6 +1854,23 @@ mod tests {
             }
         );
         assert_eq!(qwen.bounded_to_cells(1 << 20, 16, 2).unwrap(), qwen);
+
+        let stepped = |cells| VisionResize::PatchBudgetSteps {
+            cells,
+            min_cells: 70,
+            max_cells: 1_120,
+        };
+        assert_eq!(stepped(280).max_cells(16, 3).unwrap(), 280);
+        assert_eq!(stepped(280).bounded_to_cells(256, 16, 3).unwrap(), stepped(140));
+        assert_eq!(stepped(280).bounded_to_cells(4_096, 16, 3).unwrap(), stepped(280));
+        assert_eq!(stepped(280).selected_for_cells(1_024, 16, 3).unwrap(), stepped(560));
+        assert_eq!(stepped(280).selected_for_cells(4_096, 16, 3).unwrap(), stepped(1_120));
+        assert_eq!(stepped(280).selected_for_cells(100, 16, 3).unwrap(), stepped(70));
+        assert!(stepped(280).selected_for_cells(64, 16, 3).is_err());
+        assert_eq!(
+            qwen.selected_for_cells(32, 16, 2).unwrap(),
+            qwen.bounded_to_cells(32, 16, 2).unwrap()
+        );
 
         let gemma = VisionResize::PatchBudget { max_patches: 2_520 };
         assert_eq!(gemma.max_cells(16, 3).unwrap(), 280);
