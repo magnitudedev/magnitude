@@ -6,7 +6,7 @@ import type { ContextUsage, MentionCandidate, PendingMessage, RawMentionOccurren
 import { type PendingUpload, type SessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
 import { ArrowLeftIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
 import { Popover } from "@base-ui/react/popover"
-import { FolderPicker, useNativeOpenPath } from "../folder-picker"
+import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { Button } from "../ui/button"
 import { ActionTooltip } from "../ui/tooltip"
 import { submitsChatMessage } from "./keyboard"
@@ -458,9 +458,10 @@ function AddMenu({ onSkill, onFiles, onFolder, onUpload, input }: { onSkill: (sk
     changeOpen(false)
     onUpload()
   }
+  const browseFolder = choosePath(native, { title: "Add a folder", defaultPath: Option.none() }, onFolder, () => setBrowsing(true))
   const chooseFolder = () => {
     changeOpen(false)
-    Option.match(native, { onNone: () => setBrowsing(true), onSome: (dialog) => dialog({ title: "Add a folder", defaultPath: Option.none() }, onFolder) })
+    browseFolder()
   }
   return <>
     <Popover.Root open={open} onOpenChange={changeOpen}>

@@ -5,7 +5,8 @@ import { useAgentClient } from "@magnitudedev/client-common"
 import type { FolderListing } from "@magnitudedev/sdk"
 import { FileTree as Tree, useFileTree } from "@pierre/trees/react"
 import { FileIcon, FolderIcon, FolderOpenIcon, MagnifyingGlassIcon, XIcon } from "@phosphor-icons/react"
-import { FolderPicker, useNativeOpenPath } from "../folder-picker"
+import { ActionTooltip } from "../ui/tooltip"
+import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { baseName, joinPath } from "./file-body"
 
 /** Stands in for a folder's entries until it is opened, so an unread folder still shows as one that opens. */
@@ -73,6 +74,8 @@ export function FileTree({ root, rootPath, selected, onOpen, onRoot, onClose }: 
     initialExpansion: "closed",
     flattenEmptyDirectories: false,
     search: false,
+    // The tree marks the last pointer selection as focused even after focus leaves it.
+    unsafeCSS: '[data-item-focused="true"]:not(:focus-visible)::before { outline: none; }',
     density: "compact",
     // The tree scrolls a focused row into view by the height it has measured; until it has measured, it assumes this
     // many rows show. Too few, and the first click on a lower row scrolls the list under the pointer and misses.
@@ -140,15 +143,14 @@ export function FileTree({ root, rootPath, selected, onOpen, onRoot, onClose }: 
 function TreeHeader({ rootPath, onRoot, onClose }: { rootPath: string; onRoot: (path: string) => void; onClose: (() => void) | undefined }) {
   const native = useNativeOpenPath()
   const [browsing, setBrowsing] = useState(false)
-  const choose = () => Option.match(native, {
-    onNone: () => setBrowsing(true),
-    onSome: (dialog) => dialog({ title: "Show a folder", defaultPath: Option.some(rootPath) }, onRoot),
-  })
+  const choose = choosePath(native, { title: "Show a folder", defaultPath: Option.some(rootPath) }, onRoot, () => setBrowsing(true))
   return (
     <div className="panel-tree-head">
       <FolderIcon aria-hidden="true" className="shrink-0" />
       <span className="truncate" title={rootPath}>{baseName(rootPath)}</span>
-      <button type="button" className="panel-icon-button ml-auto" aria-label="Show another folder" title="Show another folder" onClick={choose}><FolderOpenIcon /></button>
+      <ActionTooltip label="Show another folder" side="bottom" trigger={
+        <button type="button" className="panel-icon-button ml-auto" aria-label="Show another folder" onClick={choose}><FolderOpenIcon /></button>
+      } />
       {onClose && <button type="button" className="panel-icon-button" aria-label="Close file tree" title="Close file tree" onClick={onClose}><XIcon /></button>}
       <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.some(rootPath)} title="Show a folder" description="Choose the folder the file tree starts from." confirmLabel="Show folder" onChoose={onRoot} />
     </div>

@@ -700,7 +700,7 @@
 .panel-tree-search button { display: inline-flex; color: var(--magnitude-slate-400); }
 [data-theme=dark] .panel-tree-search { border-color: var(--magnitude-slate-750); background: var(--magnitude-slate-900); }
 [data-theme=dark] .panel-tree-search input { color: var(--magnitude-slate-100); }
-.panel-tree-list { display: block; min-height: 0; flex: 1; height: 100%; --trees-bg-override: var(--magnitude-slate-50); --trees-fg-override: var(--magnitude-slate-700); --trees-fg-muted-override: var(--magnitude-slate-500); --trees-selected-bg-override: var(--magnitude-slate-200); --trees-selected-fg-override: var(--magnitude-slate-900); --trees-bg-muted-override: color-mix(in srgb, var(--magnitude-slate-200) 55%, transparent); --trees-font-size-override: 12.5px; --trees-font-family-override: var(--font-sans); --trees-focus-ring-color-override: var(--magnitude-blue-500); --trees-padding-inline-override: 6px; }
+.panel-tree-list { display: block; min-height: 0; flex: 1; height: 100%; --trees-bg-override: var(--magnitude-slate-50); --trees-fg-override: var(--magnitude-slate-700); --trees-fg-muted-override: var(--magnitude-slate-500); --trees-selected-bg-override: var(--magnitude-slate-200); --trees-selected-fg-override: var(--magnitude-slate-900); --trees-bg-muted-override: color-mix(in srgb, var(--magnitude-slate-200) 55%, transparent); --trees-font-size-override: 12.5px; --trees-font-family-override: var(--font-sans); --trees-focus-ring-color-override: var(--quiet); --trees-padding-inline-override: 6px; }
 [data-theme=dark] .panel-tree-list { --trees-bg-override: var(--magnitude-slate-925); --trees-fg-override: var(--magnitude-slate-200); --trees-fg-muted-override: var(--magnitude-slate-400); --trees-selected-bg-override: var(--magnitude-slate-800); --trees-selected-fg-override: white; --trees-bg-muted-override: var(--magnitude-slate-850); }
 .panel-tree-results { min-height: 0; flex: 1; overflow-y: auto; padding: 0 6px 8px; }
 .panel-tree-results button { display: flex; width: 100%; min-width: 0; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 5px; text-align: left; font-size: 12.5px; color: var(--magnitude-slate-700); }
@@ -1220,7 +1220,8 @@
 }
 :root {
  .workspace-strip,.workspace-panelhead,[aria-label=Chat]>div:first-child {user-select:none}
- .workspace-panelhead,[aria-label=Chat]>div:first-child,.workspace-page-head { -webkit-app-region:drag }
+ /* Electron consumes pointer events over draggable title bars, including outside clicks. */
+ &:not(:has(.workspace-panelhead [aria-expanded=true])) :is(.workspace-panelhead,[aria-label=Chat]>div:first-child,.workspace-page-head,.workspace-nav-head) { -webkit-app-region:drag }
  :is(button,a,input,textarea,summary) { -webkit-app-region:no-drag }
  .workspace-strip {gap:4px}
  /* Align page titles with New Chat below the window controls, even while scrolling. */
@@ -1242,7 +1243,7 @@
  .workspace-toggle[aria-expanded=false] .workspace-toggle-arrow {transform:rotateY(180deg)}
  .workspace-nav {transition:width var(--slide)}
  .workspace-nav[inert] {width:0}
- .workspace-nav-head {height:var(--bar);flex:none;margin-right:36px;-webkit-app-region:drag}
+ .workspace-nav-head {height:var(--bar);flex:none;margin-right:36px}
  .workspace-nav .workspace-compose {
    display:flex;flex:none;align-items:center;justify-content:center;gap:7px;
    height:32px;margin:2px 0 7px;padding:0 12px;border-radius:8px;

@@ -6,7 +6,7 @@ import type { Skill, SkillFolder, SkillUse } from "@magnitudedev/sdk"
 import { DotsThreeIcon, FolderIcon, FolderPlusIcon, LightningIcon, MagnifyingGlassIcon, WarningIcon } from "@phosphor-icons/react"
 import { Popover } from "@base-ui/react/popover"
 import { ErrorNotice } from "./error-notice"
-import { FolderPicker, useNativeOpenPath } from "./folder-picker"
+import { FolderPicker, choosePath, useNativeOpenPath } from "./folder-picker"
 import { useOpenInPanel } from "./panel/state"
 import { SettingsGroup } from "./settings-row"
 import { Button } from "./ui/button"
@@ -36,10 +36,7 @@ export function SkillsSettings({ onClose }: { onClose: () => void }) {
   const native = useNativeOpenPath()
   const [browsing, setBrowsing] = useState(false)
   const [query, setQuery] = useState("")
-  const choose = () => Option.match(native, {
-    onNone: () => setBrowsing(true),
-    onSome: (dialog) => dialog({ title: "Add a skill folder", defaultPath: Option.none() }, (path) => addFolder({ path })),
-  })
+  const choose = choosePath(native, { title: "Add a skill folder", defaultPath: Option.none() }, path => addFolder({ path }), () => setBrowsing(true))
   const addError = failureMessage(added)
   if (Result.isFailure(snapshot)) return <ErrorNotice title="Couldn’t read your skills" description="Magnitude can’t read its skill settings right now. Try again in a moment." />
   if (!Result.isSuccess(snapshot)) return <p className="px-1 text-sm text-slate-500">Loading skills…</p>
