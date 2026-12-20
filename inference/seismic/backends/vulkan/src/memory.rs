@@ -72,7 +72,7 @@ impl MemoryStores {
     fn pool(&self, pool: &Pool, candidate: &PoolType) -> &Arc<dyn Store> {
         match pool.charged {
             Charged::Staging => &self.host,
-            Charged::Kind => self.kind(candidate.kind),
+            Charged::Kind | Charged::Arguments => self.kind(candidate.kind),
         }
     }
 
@@ -143,6 +143,12 @@ enum Held {
 /// driver's, of these bytes, admitted by none.
 enum Holding<'c> {
     Charged(&'c Change, Charge),
+    /// A mandatory submission block (`Charged::Staging` / `Charged::Arguments`)
+    /// drawing from the heap's pre-reserved `submit_reserve`: hard hardware
+    /// minimums and driver alignment padding record via `took_more` if the
+    /// ledger's `allocatable` (which excludes `submit_reserve`) is exhausted,
+    /// while soft packing (`grow_soft`) remains strictly best-effort.
+    Mandatory(&'c Change, Charge),
     /// A pool block whose first allocation's `bytes` are charged directly to
     /// the caller's entry (`first`, drawing on its already-committed claim)
     /// and whose uncarved remainder is charged to the store's `own` entry.
@@ -153,7 +159,7 @@ enum Holding<'c> {
 impl Holding<'_> {
     fn bytes(&self) -> u64 {
         match self {
-            Self::Charged(_, charge) => charge.bytes(),
+            Self::Charged(_, charge) | Self::Mandatory(_, charge) => charge.bytes(),
             Self::ChargedWithFirst(_, remainder, first) => {
                 remainder
                     .bytes()
@@ -164,13 +170,42 @@ impl Holding<'_> {
         }
     }
 
-    /// Take `bytes` more.
-    fn grow(&mut self, bytes: u64) -> Result<(), ExecutionError> {
+    /// Take `bytes` more for mandatory hardware minimums (`hard_least_object`).
+    /// Mandatory submission blocks record via `took_more` if ledger headroom is
+    /// exhausted so pre-reserved `submit_reserve` allocations never deadlock.
+    fn grow_hard(&mut self, bytes: u64) -> Result<(), ExecutionError> {
         if bytes == 0 {
             return Ok(());
         }
         match self {
             Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::Mandatory(change, charge) => {
+                if charge.grow(*change, bytes).is_err() {
+                    charge.took_more(*change, bytes);
+                }
+                Ok(())
+            }
+            Self::ChargedWithFirst(change, remainder, _) => {
+                remainder.grow(*change, bytes).map_err(ExecutionError::from)
+            }
+            Self::Driver(held) => {
+                *held += bytes;
+                Ok(())
+            }
+        }
+    }
+
+    /// Take `bytes` more for best-effort soft packing (`least_object`): never
+    /// bypasses ledger admission even for mandatory submission blocks so
+    /// submission-reserve blocks stay tightly sized when VRAM is full.
+    fn grow_soft(&mut self, bytes: u64) -> Result<(), ExecutionError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Charged(change, charge) | Self::Mandatory(change, charge) => {
+                charge.grow(*change, bytes).map_err(ExecutionError::from)
+            }
             Self::ChargedWithFirst(change, remainder, _) => {
                 remainder.grow(*change, bytes).map_err(ExecutionError::from)
             }
@@ -183,15 +218,21 @@ impl Holding<'_> {
 
     /// Charge mandatory driver alignment padding (`VkMemoryRequirements::size`
     /// beyond usable buffer bytes). When the first allocation is already
-    /// admitted (`ChargedWithFirst`), fall back to recording the padding on
-    /// the block's `own` entry rather than refusing the admitted allocation
-    /// (matching CUDA's `charge_block_for` granularity rounding).
+    /// admitted (`ChargedWithFirst`) or is a mandatory submission block
+    /// (`Mandatory`), fall back to recording the padding on `own` rather than
+    /// refusing the allocation (matching CUDA's `charge_block_for` rounding).
     fn grow_padding(&mut self, bytes: u64) -> Result<(), ExecutionError> {
         if bytes == 0 {
             return Ok(());
         }
         match self {
             Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::Mandatory(change, charge) => {
+                if charge.grow(*change, bytes).is_err() {
+                    charge.took_more(*change, bytes);
+                }
+                Ok(())
+            }
             Self::ChargedWithFirst(change, remainder, _) => {
                 if remainder.grow(*change, bytes).is_err() {
                     remainder.took_more(*change, bytes);
@@ -207,7 +248,9 @@ impl Holding<'_> {
 
     fn held(self) -> (Held, Option<Carved>) {
         match self {
-            Self::Charged(_, charge) => (Held::Charged(charge.into_carvable()), None),
+            Self::Charged(_, charge) | Self::Mandatory(_, charge) => {
+                (Held::Charged(charge.into_carvable()), None)
+            }
             Self::ChargedWithFirst(_, remainder, first) => {
                 let (carvable, carved) = remainder.into_carvable_with_first(first);
                 (Held::Charged(carvable), Some(carved))
@@ -289,12 +332,18 @@ pub(crate) struct Pool {
     blocks: Mutex<Vec<Arc<Block>>>,
 }
 
-/// Which store a pool's blocks lie in.
+/// Which store a pool's blocks lie in and whether they are mandatory
+/// submission overhead drawing from `submit_reserve`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Charged {
-    /// Each block's kind's.
+    /// Each block's kind's store, subject to physical heap reserves.
     Kind,
-    /// Host RAM's: staging is host RAM's whatever heap it is on.
+    /// Mandatory shader-addressable submission argument chunks: charged to
+    /// each block's kind's store and allowed to draw from the heap's
+    /// pre-reserved `submit_reserve` rather than being blocked by it.
+    Arguments,
+    /// Host RAM's: staging is host RAM's whatever heap it is on, and may draw
+    /// from the heap's pre-reserved `submit_reserve`.
     Staging,
 }
 
@@ -305,9 +354,16 @@ impl Charged {
     /// staging BOs into their global BO list.
     fn shader_addressable(self) -> bool {
         match self {
-            Self::Kind => true,
+            Self::Kind | Self::Arguments => true,
             Self::Staging => false,
         }
+    }
+
+    /// Whether blocks of this pool are mandatory submission infrastructure
+    /// (`Charged::Staging` / `Charged::Arguments`) carved into each heap's
+    /// `submit_reserve` (`non_device_local_room_at`).
+    fn mandatory_submission(self) -> bool {
+        matches!(self, Self::Staging | Self::Arguments)
     }
 }
 
@@ -354,6 +410,10 @@ pub(crate) struct DevicePools {
     pools: Mutex<Vec<Arc<Pool>>>,
     /// Host-visible staging for transfers of unmapped device storage.
     staging: Arc<Pool>,
+    /// Dedicated mandatory submission pool for shader-addressable command
+    /// argument chunks (`ARGUMENT_CHUNK_BYTES`), drawing from `submit_reserve`
+    /// without exposing `Charged::Arguments` to general user uploads.
+    arguments: Arc<Pool>,
     /// The backend's own device and upload storage, as the placement rule
     /// places them.
     device: Arc<Pool>,
@@ -364,10 +424,17 @@ impl DevicePools {
     pub(crate) fn new(memory: &Memory) -> Result<Self, String> {
         let device = Arc::new(new_pool(&memory.layout, &memory.device_kinds, Charged::Kind, memory.storage_memory_type_bits)?);
         let upload = Arc::new(new_pool(&memory.layout, &memory.upload_kinds, Charged::Kind, memory.storage_memory_type_bits)?);
+        let arguments = Arc::new(new_pool(
+            &memory.layout,
+            &memory.upload_kinds,
+            Charged::Arguments,
+            memory.storage_memory_type_bits,
+        )?);
         let staging = Arc::new(new_pool(&memory.layout, &[memory.staging_kind], Charged::Staging, memory.staging_memory_type_bits)?);
         Ok(Self {
             pools: Mutex::new(vec![device.clone(), upload.clone()]),
             staging,
+            arguments,
             device,
             upload,
         })
@@ -389,6 +456,10 @@ impl DevicePools {
 
     pub(crate) fn upload(&self) -> &Arc<Pool> {
         &self.upload
+    }
+
+    pub(crate) fn arguments(&self) -> &Arc<Pool> {
+        &self.arguments
     }
 
     pub(crate) fn device(&self) -> &Arc<Pool> {
@@ -977,10 +1048,10 @@ impl Memory {
     /// Admissible headroom on `candidate`'s heap for a new block of `pool`,
     /// derived from one coherent transition-quiet [`ReconcileSnapshot`] so
     /// physical hard admission never mixes `heap_budgets` with mismatched live
-    /// per-heap or aggregate counters. Mandatory submission staging
-    /// (`Charged::Staging`) may draw from the heap's submission reserve;
-    /// storage pools (`Charged::Kind`) respect the physical heap reserve on
-    /// both `passable` and `last` candidates.
+    /// per-heap or aggregate counters. Mandatory submission pools
+    /// (`Charged::Staging` and `Charged::Arguments`) may draw from the heap's
+    /// submission reserve; storage pools (`Charged::Kind`) respect the physical
+    /// heap reserve on both `passable` and `last` candidates.
     fn candidate_block_room(
         &self,
         pool: &Pool,
@@ -989,8 +1060,14 @@ impl Memory {
     ) -> u64 {
         let heap_index = candidate.heap as usize;
         let heap = snap.budgets[heap_index];
-        if matches!(pool.charged, Charged::Staging) {
-            return heap.budget.saturating_sub(heap.usage);
+        if pool.charged.mandatory_submission() {
+            let heap_size = self.layout.heaps[heap_index].bytes;
+            let effective_budget = if heap.budget > 0 {
+                heap.budget.min(heap_size)
+            } else {
+                heap_size
+            };
+            return effective_budget.saturating_sub(heap.usage);
         }
         let room = self
             .non_device_local_block_room_in(candidate.heap, snap)
@@ -1265,6 +1342,7 @@ impl Memory {
         let shader_addressable = pool.charged.shader_addressable();
         // The hard minimum a new block of the allocation must hold.
         let least = bytes.max(self.hard_least_object);
+        let mandatory_submission = pool.charged.mandatory_submission();
         let charge = |candidate: &PoolType, room: u64| -> Result<Holding<'_>, ExecutionError> {
             let own = stores.pool(pool, candidate).own();
             match entry {
@@ -1285,17 +1363,19 @@ impl Memory {
                     }
                     Ok(Holding::ChargedWithFirst(&change, remainder, first))
                 }
-                None => {
-                    let mut charged = charge_block(&change, &own, largest, self.block_cap, bytes, 1)?;
-                    let trim = trim_for_room(charged.bytes(), least, room, dedicated);
-                    if trim > 0 {
-                        charged.shrink(&change, trim);
-                    }
-                    Ok(Holding::Charged(&change, charged))
-                }
+                None => charge_pool_block_unowned(
+                    &change,
+                    &own,
+                    largest,
+                    self.block_cap,
+                    bytes,
+                    least,
+                    room,
+                    dedicated,
+                    mandatory_submission,
+                ),
             }
         };
-        let mandatory_submission = matches!(pool.charged, Charged::Staging);
         for (idx, candidate) in pool.passable.iter().enumerate() {
             let room = self.candidate_block_room(pool, candidate, &snap);
             if least > room {
@@ -2068,10 +2148,50 @@ fn should_fallback_on_block_error(error: &ExecutionError) -> bool {
         )
 }
 
-/// Gate opening a new block on `pool.last`: non-staging storage pools enforce
+/// Charge a new pool block without a caller-owned entry (`entry == None`).
+/// For mandatory submission pools (`Charged::Staging` / `Charged::Arguments`),
+/// when the ledger's `allocatable` (which already excludes `submit_reserve`)
+/// refuses the charge while the physical heap still has `least <= room` inside
+/// its submission reserve, record the exact `least` bytes on `own` via
+/// [`Charge::took`] so mid-submit argument/staging slabs never deadlock on the
+/// reserve carved out for them.
+#[allow(clippy::too_many_arguments)]
+fn charge_pool_block_unowned<'c>(
+    change: &'c Change,
+    own: &Arc<dyn Entry>,
+    largest: Option<u64>,
+    block_cap: u64,
+    bytes: u64,
+    least: u64,
+    room: u64,
+    dedicated: bool,
+    mandatory_submission: bool,
+) -> Result<Holding<'c>, ExecutionError> {
+    let mut charged = match charge_block(change, own, largest, block_cap, bytes, 1) {
+        Ok(charged) => charged,
+        Err(error)
+            if mandatory_submission && error.capacity_refusal().is_some() && least <= room =>
+        {
+            Charge::took(change, own, least, Wiring::Pageable)
+        }
+        Err(error) => return Err(error),
+    };
+    let trim = trim_for_room(charged.bytes(), least, room, dedicated);
+    if trim > 0 {
+        charged.shrink(change, trim);
+    }
+    if mandatory_submission {
+        Ok(Holding::Mandatory(change, charged))
+    } else {
+        Ok(Holding::Charged(change, charged))
+    }
+}
+
+/// Gate opening a new block on `pool.last`: non-mandatory storage pools enforce
 /// `least <= room` consistently with `pool.passable` (so a single-type pool
-/// never bypasses the physical heap reserve), while mandatory submission
-/// staging (`mandatory_submission == true`) may proceed to the driver.
+/// never bypasses the physical heap reserve), while mandatory submission pools
+/// (`Charged::Staging` / `Charged::Arguments`, `mandatory_submission == true`)
+/// may draw from `submit_reserve` and proceed to the driver.
 /// Non-device-local refusals emit [`RefusalReading::HeapReserve`] (matching
 /// [`Memory::block_kinds`]) so callers preserve heap/store identity and never
 /// misattribute shared-heap exhaustion to `DEVICE_LOCAL` VRAM.
@@ -2646,14 +2766,14 @@ fn create_block(
         .checked_sub(holding.bytes())
         .filter(|&short| short > 0)
     {
-        holding.grow(hard_short)?;
+        holding.grow_hard(hard_short)?;
     }
     if let Some(soft_short) = memory_owner
         .least_object
         .checked_sub(holding.bytes())
         .filter(|&short| short > 0)
     {
-        let _ = holding.grow(soft_short);
+        let _ = holding.grow_soft(soft_short);
     }
     let bytes = holding.bytes();
     let info = block_buffer_create_info(bytes, shader_addressable, memory_owner.families.as_slice());
@@ -3271,17 +3391,131 @@ mod tests {
     }
 
     #[test]
-    fn staging_omits_shader_device_address_while_kind_keeps_it() {
+    fn staging_omits_shader_device_address_while_kind_and_arguments_keep_it() {
         assert!(!Charged::Staging.shader_addressable());
+        assert!(Charged::Staging.mandatory_submission());
+        assert!(Charged::Arguments.shader_addressable());
+        assert!(Charged::Arguments.mandatory_submission());
         assert!(Charged::Kind.shader_addressable());
+        assert!(!Charged::Kind.mandatory_submission());
 
         let staging_usage = block_buffer_usage(Charged::Staging.shader_addressable());
         assert!(!staging_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
         assert!(staging_usage.contains(vk::BufferUsageFlags::TRANSFER_SRC));
         assert!(staging_usage.contains(vk::BufferUsageFlags::TRANSFER_DST));
 
+        let arguments_usage = block_buffer_usage(Charged::Arguments.shader_addressable());
+        assert!(arguments_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
+
         let kind_usage = block_buffer_usage(Charged::Kind.shader_addressable());
         assert!(kind_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
+    }
+
+    #[test]
+    fn mandatory_arguments_draw_from_submit_reserve_while_kind_upload_respects_it() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        const CHUNK: u64 = 256 * KIB;
+        let non_local = NonDeviceLocalRoom {
+            effective_budget: 14 * 1024 * MIB,
+            effective_usage: 14 * 1024 * MIB - 487 * MIB,
+            submit_reserve: 487 * MIB,
+            available: 0,
+            excess: 0,
+        };
+        // `Charged::Kind` (user upload) is blocked by `submit_reserve` (`available == 0`).
+        let kind_err = admit_last_pool_candidate(
+            CHUNK,
+            non_local.available,
+            Some((0, non_local)),
+            Charged::Kind.mandatory_submission(),
+        )
+        .expect_err("Charged::Kind must respect submit_reserve");
+        assert!(matches!(
+            kind_err,
+            ExecutionError::DeviceRefused {
+                required: CHUNK,
+                reading: RefusalReading::HeapReserve { heap: 0, .. },
+            }
+        ));
+        // `Charged::Arguments` (mandatory submission) draws from `submit_reserve`.
+        admit_last_pool_candidate(
+            CHUNK,
+            487 * MIB,
+            None,
+            Charged::Arguments.mandatory_submission(),
+        )
+        .expect("Charged::Arguments must be admitted inside submit_reserve");
+
+        // When ledger `allocatable == 0` (because `submit_reserve` was excluded
+        // from the ledger's grant) and physical heap still has 487 MiB inside
+        // `submit_reserve`, `charge_pool_block_unowned` succeeds for mandatory
+        // submission pools via `Charge::took`, refuses when even `submit_reserve`
+        // is exhausted (`room < least`), and refuses for `Charged::Kind`.
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        let own_tally = seismic_memory::entry::Tally::limited(identity, 0);
+        let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+        let change = own.change();
+
+        assert!(
+            charge_pool_block_unowned(
+                &change,
+                &own,
+                None,
+                BLOCK_CAP_BYTES,
+                CHUNK,
+                CHUNK,
+                487 * MIB,
+                false,
+                Charged::Kind.mandatory_submission(),
+            )
+            .is_err(),
+            "Charged::Kind must still refuse when ledger allocatable == 0"
+        );
+        assert!(
+            charge_pool_block_unowned(
+                &change,
+                &own,
+                None,
+                BLOCK_CAP_BYTES,
+                CHUNK,
+                CHUNK,
+                CHUNK - 1,
+                false,
+                Charged::Arguments.mandatory_submission(),
+            )
+            .is_err(),
+            "Charged::Arguments must refuse when even physical submit_reserve < least"
+        );
+
+        let mut holding = charge_pool_block_unowned(
+            &change,
+            &own,
+            None,
+            BLOCK_CAP_BYTES,
+            CHUNK,
+            CHUNK,
+            487 * MIB,
+            false,
+            Charged::Arguments.mandatory_submission(),
+        )
+        .expect("Charged::Arguments must succeed inside physical submit_reserve even when ledger allocatable == 0");
+        assert_eq!(holding.bytes(), CHUNK);
+        assert_eq!(own_tally.held(), CHUNK);
+        // Best-effort soft packing (`least_object`) must NOT over-allocate via `took_more`.
+        assert!(holding.grow_soft(64 * MIB).is_err());
+        assert_eq!(holding.bytes(), CHUNK);
+        // Mandatory hardware minimum (`hard_least_object`) and alignment padding succeed via `took_more`.
+        holding.grow_hard(CHUNK).unwrap();
+        holding.grow_padding(64 * KIB).unwrap();
+        assert_eq!(holding.bytes(), 2 * CHUNK + 64 * KIB);
+        assert_eq!(own_tally.held(), 2 * CHUNK + 64 * KIB);
+        let (Held::Charged(carvable), carved) = holding.held() else {
+            panic!("Holding::Mandatory must yield Held::Charged");
+        };
+        assert!(carved.is_none());
+        carvable.release(&change);
+        assert_eq!(own_tally.held(), 0);
     }
 
     #[test]

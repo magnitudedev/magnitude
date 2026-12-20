@@ -3982,6 +3982,7 @@ impl<F: ProgramFamily> Service<F> {
         let mut submit_retries = 0usize;
         let mut submit_exhausted: BTreeSet<magnitude_executor::memory::ledger::EntryId> = BTreeSet::new();
         let mut shrink_cap: Option<usize> = None;
+        let mut max_group_places: Option<usize> = None;
         loop {
             let Some(group_) = round.groups.pop_front() else {
                 let t_fin = self.pre_submit.is_some().then(Instant::now);
@@ -4046,7 +4047,7 @@ impl<F: ProgramFamily> Service<F> {
                 }
             }
             let t_prov = self.pre_submit.is_some().then(Instant::now);
-            let provisioned = self.provision(&mut bindings, &mut round, group_);
+            let provisioned = self.provision(&mut bindings, &mut round, group_, max_group_places);
             if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_prov) {
                 trace.provision += t.elapsed();
             }
@@ -4058,6 +4059,7 @@ impl<F: ProgramFamily> Service<F> {
                 Ok(Provisioned::Split(leading, trailing)) => {
                     submit_retries = 0;
                     submit_exhausted.clear();
+                    max_group_places = None;
                     round.groups.push_front(trailing);
                     round.groups.push_front(leading);
                     continue;
@@ -4066,6 +4068,7 @@ impl<F: ProgramFamily> Service<F> {
                     submit_retries = 0;
                     submit_exhausted.clear();
                     shrink_cap = None;
+                    max_group_places = None;
                     self.park(&mut round, group_, wait);
                     continue;
                 }
@@ -4073,6 +4076,7 @@ impl<F: ProgramFamily> Service<F> {
                     submit_retries = 0;
                     submit_exhausted.clear();
                     shrink_cap = None;
+                    max_group_places = None;
                     self.degrade_drafter(&mut round, group_, &capacity);
                     continue;
                 }
@@ -4080,6 +4084,7 @@ impl<F: ProgramFamily> Service<F> {
                     submit_retries = 0;
                     submit_exhausted.clear();
                     shrink_cap = Some(max_rows);
+                    max_group_places = None;
                     self.shrink_prefill(&mut round, group_, max_rows);
                     continue;
                 }
@@ -4087,6 +4092,7 @@ impl<F: ProgramFamily> Service<F> {
                     submit_retries = 0;
                     submit_exhausted.clear();
                     shrink_cap = None;
+                    max_group_places = None;
                     self.refuse(&mut round, &group_, error);
                     continue;
                 }
@@ -4113,7 +4119,13 @@ impl<F: ProgramFamily> Service<F> {
             } else {
                 self.pre_submit = None;
             }
-            match submit_group(&mut self.domain, bindings, &group_, self.wakes.completion()) {
+            match submit_group(
+                &mut self.domain,
+                bindings,
+                &group_,
+                max_group_places,
+                self.wakes.completion(),
+            ) {
                 Ok(flight) => {
                     let mut prefix_uses = Vec::new();
                     let requests = group_
@@ -4148,20 +4160,52 @@ impl<F: ProgramFamily> Service<F> {
                 Err(SubmitFailure::Refused(error, returned)) => {
                     bindings = returned;
                     // No chain started: close any unchained `GroupClass` opened
-                    // by `provision()` into `IdleClass` (`CacheKind::GraphSlots`)
-                    // before relief, parking, or refusal so it never leaks as
-                    // permanent `CommittedKind::GroupClass`.
-                    let _ = self.domain.close_unchained_group();
+                    // by `provision()` before relief, parking, or refusal so it
+                    // never leaks as permanent `CommittedKind::GroupClass`. On a
+                    // byte capacity refusal while holding a wide multi-place
+                    // class (`places > 1`), step down and release the wide
+                    // `IdleClass` immediately so retry stays capped at 1 place
+                    // instead of livelocking by re-allocating `places > 1`.
+                    let stepped_down = matches!(
+                        &error,
+                        DomainError::Capacity(capacity)
+                            if capacity.resource.measure() == magnitude_executor::ResourceMeasure::Bytes
+                    ) && self.domain.step_down_unchained_group().unwrap_or(false);
+                    if !stepped_down {
+                        let _ = self.domain.close_unchained_group();
+                    }
                     match error {
                         DomainError::Input(error) => {
                             submit_retries = 0;
                             submit_exhausted.clear();
+                            max_group_places = None;
                             self.refuse(&mut round, &group_, RequestError::Input(error));
                         }
                         DomainError::Capacity(capacity) => {
+                            if capacity.resource.measure()
+                                == magnitude_executor::ResourceMeasure::Bytes
+                            {
+                                // Never let a mid-submit byte-capacity retry hold or widen
+                                // into a multi-place `GroupClass` (`places > 1`) and consume
+                                // the relief just reclaimed for `submit_group`.
+                                max_group_places = Some(1);
+                            }
+                            if stepped_down && submit_retries < MAX_SUBMIT_CAPACITY_RETRIES {
+                                submit_retries += 1;
+                                tracing::warn!(
+                                    resource = ?capacity.resource,
+                                    lacks = capacity.lacks(),
+                                    retry = submit_retries,
+                                    "mid-submit capacity refusal stepped down wide group class to 1 place; retrying submission"
+                                );
+                                round.groups.push_front(group_);
+                                continue;
+                            }
                             let optional_head = self.head_optional_shortfall(&group_);
+                            let block_unit = self.domain.relief_block_unit(capacity.resource);
                             if submit_retries < MAX_SUBMIT_CAPACITY_RETRIES {
-                                let relief_ask = escalated_submit_capacity(&capacity, submit_retries);
+                                let relief_ask =
+                                    escalated_submit_capacity(&capacity, submit_retries, block_unit);
                                 let step = match self.relieve_capacity_step(
                                     &mut bindings,
                                     &relief_ask,
@@ -4188,6 +4232,7 @@ impl<F: ProgramFamily> Service<F> {
                                     ReliefStep::Pending => {
                                         submit_retries = 0;
                                         submit_exhausted.clear();
+                                        max_group_places = None;
                                         self.park(&mut round, group_, Wait { at: self.epoch, on: WaitsOn::Memory });
                                         continue;
                                     }
@@ -4197,6 +4242,7 @@ impl<F: ProgramFamily> Service<F> {
                             if optional_head {
                                 submit_retries = 0;
                                 submit_exhausted.clear();
+                                max_group_places = None;
                                 self.degrade_drafter(&mut round, group_, &capacity);
                                 continue;
                             }
@@ -4208,6 +4254,7 @@ impl<F: ProgramFamily> Service<F> {
                                 Ok((leading, trailing)) => {
                                     submit_retries = 0;
                                     submit_exhausted.clear();
+                                    max_group_places = None;
                                     round.groups.push_front(trailing);
                                     round.groups.push_front(leading);
                                     continue;
@@ -4219,7 +4266,8 @@ impl<F: ProgramFamily> Service<F> {
                             // become evictable and attempt request preemption
                             // before parking or refusing.
                             if submit_retries < MAX_SUBMIT_CAPACITY_RETRIES {
-                                let relief_ask = escalated_submit_capacity(&capacity, submit_retries);
+                                let relief_ask =
+                                    escalated_submit_capacity(&capacity, submit_retries, block_unit);
                                 let own = group_
                                     .operations()
                                     .iter()
@@ -4260,6 +4308,7 @@ impl<F: ProgramFamily> Service<F> {
                                     ReliefStep::Pending => {
                                         submit_retries = 0;
                                         submit_exhausted.clear();
+                                        max_group_places = None;
                                         self.park(&mut round, group_, Wait { at: self.epoch, on: WaitsOn::Memory });
                                         continue;
                                     }
@@ -4268,6 +4317,7 @@ impl<F: ProgramFamily> Service<F> {
                             }
                             submit_retries = 0;
                             submit_exhausted.clear();
+                            max_group_places = None;
                             if self.others_stand(&group_) {
                                 self.park(&mut round, group_, Wait { at: self.epoch, on: WaitsOn::Memory });
                                 continue;
@@ -4319,10 +4369,11 @@ impl<F: ProgramFamily> Service<F> {
         bindings: &mut StateBindings,
         round: &mut Round,
         group_: OperationGroup,
+        max_group_places: Option<usize>,
     ) -> Result<Provisioned, RequestError> {
         let short = |current: &Result<(), DomainError>| matches!(current, Err(DomainError::Capacity(_)));
         let mut group_ = group_;
-        let mut current = self.fits(bindings, round, &group_);
+        let mut current = self.fits(bindings, round, &group_, max_group_places);
         // Retained prefixes never make the stores grow past the workload
         // state the plan charges: the group takes the rows and banks of the
         // least recently used ones instead. Once none is left to release,
@@ -4331,7 +4382,7 @@ impl<F: ProgramFamily> Service<F> {
             let held = self.held_entries(Some(&round.members));
             while matches!(current, Err(DomainError::StateCeiling { .. })) {
                 let released = self.prefix_cache.borrow_mut().release_unspared(&held);
-                current = self.fits(bindings, round, &group_);
+                current = self.fits(bindings, round, &group_, max_group_places);
                 if !released {
                     assert!(
                         !matches!(current, Err(DomainError::StateCeiling { .. })),
@@ -4349,7 +4400,7 @@ impl<F: ProgramFamily> Service<F> {
             current,
             !optional_head,
             |this| group_provision_excluded(&this.domain, group_.operations()),
-            |this, bindings| Ok(this.fits(bindings, round, &group_)),
+            |this, bindings| Ok(this.fits(bindings, round, &group_, max_group_places)),
         )?;
         let optional_head = self.head_optional_shortfall(&group_);
         if optional_head {
@@ -4384,7 +4435,7 @@ impl<F: ProgramFamily> Service<F> {
                 current,
                 true,
                 |this| group_provision_excluded(&this.domain, group_.operations()),
-                |this, bindings| Ok(this.fits(bindings, round, &group_)),
+                |this, bindings| Ok(this.fits(bindings, round, &group_, max_group_places)),
             )?;
         }
         if short(&current) {
@@ -4431,6 +4482,7 @@ impl<F: ProgramFamily> Service<F> {
         bindings: &mut StateBindings,
         round: &Round,
         group_: &OperationGroup,
+        max_group_places: Option<usize>,
     ) -> Result<(), DomainError> {
         let held = self.held_entries(Some(&round.members));
         self.pinned_prefixes.borrow_mut().held = held.clone();
@@ -4440,7 +4492,8 @@ impl<F: ProgramFamily> Service<F> {
                 .holds_unspared(&held)
                 .then(|| cache.workload_state_bytes())
         };
-        self.domain.provision(bindings, group_.operations(), ceiling)?;
+        self.domain
+            .provision_capped(bindings, group_.operations(), ceiling, max_group_places)?;
         let checked = requirements(&self.domain, group_)
             .and_then(|requirement| self.domain.can_reserve(&requirement).map_err(DomainError::from));
         if checked.is_err() {
@@ -5746,26 +5799,49 @@ pub(crate) enum ReliefStep {
 /// [`MemoryStep::relieve_capacity_step`] in [`Owner::advance`].
 const MAX_SUBMIT_CAPACITY_RETRIES: usize = 5;
 
-/// Scale the reclaim ask on repeated mid-submit byte refusals (`1x, 2x, 4x,
-/// 8x, 16x`) so a driver whose real overcommit or per-heap deficit is much
-/// larger than a single refused allocation (for example a 256 MiB Vulkan
-/// granule or staging refusal under a multi-GiB WDDM budget drop) clears the
-/// deficit within [`MAX_SUBMIT_CAPACITY_RETRIES`] instead of chipping away at
-/// `lacks` one chunk at a time until retries exhaust.
+/// Minimum byte floor for escalated or unsized mid-submit capacity relief
+/// (64 MiB): on multi-heap APUs and discrete GPUs where a single bank/table
+/// block is tens of MiB and a cross-heap or driver `ENOMEM` deficit spans
+/// hundreds of MiB, chipping away at 1 byte (unsized) or 97–256 KiB cannot
+/// clear the deficit within [`MAX_SUBMIT_CAPACITY_RETRIES`].
+const MIN_SUBMIT_RELIEF_FLOOR: u64 = 64 << 20;
+
+/// Scale the reclaim ask on mid-submit byte refusals so a driver whose real
+/// overcommit or cross-heap deficit is much larger than a single refused
+/// allocation (for example a 256 KiB argument chunk, a 256 MiB Vulkan granule,
+/// or an unsized `vkQueueSubmit2` `ENOMEM` under a multi-hundred-MiB GTT/WDDM
+/// deficit) clears the deficit within [`MAX_SUBMIT_CAPACITY_RETRIES`] instead
+/// of chipping away at 1 byte or 97–256 KiB until retries exhaust:
+/// - non-byte resources (`StateRows`, `Workspace`, `Output`, `RecurrentBanks`)
+///   stay unscaled;
+/// - unsized byte refusals (`is_unspecified()`) escalate on ALL retries
+///   (`retry >= 0`) from `floor << retry.min(4)` where `floor = block_unit.max(64 MiB)`;
+/// - sized byte refusals try the exact deficit on `retry == 0`, then escalate
+///   from `lacks.max(floor) << retry.min(4)` on `retry >= 1`.
 fn escalated_submit_capacity(
     capacity: &magnitude_executor::CapacityError,
     retry: usize,
+    block_unit: u64,
 ) -> magnitude_executor::CapacityError {
-    if retry == 0
-        || capacity.is_unspecified()
-        || capacity.resource.measure() != magnitude_executor::ResourceMeasure::Bytes
-    {
+    if capacity.resource.measure() != magnitude_executor::ResourceMeasure::Bytes {
         return capacity.clone();
     }
+    let floor = block_unit.max(MIN_SUBMIT_RELIEF_FLOOR);
     let scale = 1u64 << retry.min(4);
+    if capacity.is_unspecified() {
+        return magnitude_executor::CapacityError::new(
+            capacity.resource,
+            floor.saturating_mul(scale),
+            0,
+        );
+    }
+    if retry == 0 {
+        return capacity.clone();
+    }
+    let base = capacity.lacks().max(floor);
     magnitude_executor::CapacityError::new(
         capacity.resource,
-        capacity.lacks().saturating_mul(scale),
+        base.saturating_mul(scale),
         0,
     )
 }
@@ -7759,7 +7835,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             )]),
             groups,
         };
-        let provisioned = service.provision(&mut bindings, &mut round, group_).unwrap();
+        let provisioned = service.provision(&mut bindings, &mut round, group_, None).unwrap();
         assert!(
             matches!(provisioned, Provisioned::Fits(_)),
             "lone request must reclaim expert bank and fit rather than parking on memory"
@@ -7995,7 +8071,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             )]),
             groups,
         };
-        let provisioned = service.provision(&mut bindings, &mut round, group_).unwrap();
+        let provisioned = service.provision(&mut bindings, &mut round, group_, None).unwrap();
         match provisioned {
             Provisioned::Refused(refused_group, err) => {
                 assert!(
@@ -9120,17 +9196,39 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
     #[test]
     fn mid_submit_repeated_capacity_refusal_escalates_relief_and_recovers() {
         use magnitude_executor::CapacityError;
-        let base = CapacityError::new(ResourceKind::DeviceMemory, 256 << 20, 0);
-        assert_eq!(escalated_submit_capacity(&base, 0).lacks(), 256 << 20);
-        assert_eq!(escalated_submit_capacity(&base, 1).lacks(), 512 << 20);
-        assert_eq!(escalated_submit_capacity(&base, 2).lacks(), 1024 << 20);
-        assert_eq!(escalated_submit_capacity(&base, 3).lacks(), 2048 << 20);
-        assert_eq!(escalated_submit_capacity(&base, 4).lacks(), 4096 << 20);
-        // Unsized and non-byte refusals stay unscaled.
-        let unspecified = CapacityError::unspecified(ResourceKind::DeviceMemory);
-        assert_eq!(escalated_submit_capacity(&unspecified, 3), unspecified);
+        const MIB: u64 = 1 << 20;
+        let block_unit = 64 * MIB;
+        // Large byte refusal: exact on retry 0, then 2x..16x.
+        let base = CapacityError::new(ResourceKind::DeviceMemory, 256 * MIB, 0);
+        assert_eq!(escalated_submit_capacity(&base, 0, block_unit).lacks(), 256 * MIB);
+        assert_eq!(escalated_submit_capacity(&base, 1, block_unit).lacks(), 512 * MIB);
+        assert_eq!(escalated_submit_capacity(&base, 2, block_unit).lacks(), 1024 * MIB);
+        assert_eq!(escalated_submit_capacity(&base, 3, block_unit).lacks(), 2048 * MIB);
+        assert_eq!(escalated_submit_capacity(&base, 4, block_unit).lacks(), 4096 * MIB);
+        // Small byte refusal (e.g. 99,712 B / 262,144 B argument chunk): exact on retry 0,
+        // then floored to `block_unit.max(64 MiB) << retry` on retry >= 1.
+        let small = CapacityError::new(ResourceKind::DeviceMemory, 262_144, 162_432);
+        assert_eq!(escalated_submit_capacity(&small, 0, block_unit).lacks(), 99_712);
+        assert_eq!(escalated_submit_capacity(&small, 1, block_unit).lacks(), 128 * MIB);
+        assert_eq!(escalated_submit_capacity(&small, 2, block_unit).lacks(), 256 * MIB);
+        assert_eq!(escalated_submit_capacity(&small, 3, block_unit).lacks(), 512 * MIB);
+        assert_eq!(escalated_submit_capacity(&small, 4, block_unit).lacks(), 1024 * MIB);
+        // Larger store block_unit (128 MiB) raises the escalation floor.
+        assert_eq!(escalated_submit_capacity(&small, 1, 128 * MIB).lacks(), 256 * MIB);
+        // Unsized byte refusals (`vkQueueSubmit2` / command-buffer OOM) escalate on ALL retries >= 0.
+        for kind in [ResourceKind::DeviceMemory, ResourceKind::HostStaging] {
+            let unspecified = CapacityError::unspecified(kind);
+            assert_eq!(escalated_submit_capacity(&unspecified, 0, block_unit).lacks(), 64 * MIB);
+            assert_eq!(escalated_submit_capacity(&unspecified, 1, block_unit).lacks(), 128 * MIB);
+            assert_eq!(escalated_submit_capacity(&unspecified, 2, block_unit).lacks(), 256 * MIB);
+            assert_eq!(escalated_submit_capacity(&unspecified, 3, block_unit).lacks(), 512 * MIB);
+            assert_eq!(escalated_submit_capacity(&unspecified, 4, block_unit).lacks(), 1024 * MIB);
+        }
+        // Non-byte refusals stay unscaled even when unspecified.
         let rows = CapacityError::new(ResourceKind::StateRows, 64, 0);
-        assert_eq!(escalated_submit_capacity(&rows, 3), rows);
+        assert_eq!(escalated_submit_capacity(&rows, 3, block_unit), rows);
+        let unspecified_rows = CapacityError::unspecified(ResourceKind::StateRows);
+        assert_eq!(escalated_submit_capacity(&unspecified_rows, 3, block_unit), unspecified_rows);
 
         let (mut owner, vocabulary) = mid_submit_capacity_owner();
         let (req, _rx) = owner
@@ -9224,6 +9322,83 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             "unsized mid-submit refusal must shrink CacheKind::Bank synchronously ({bank_before} -> {bank_after})"
         );
         assert!(owner.snapshot(req1).is_some(), "retried request stays alive");
+    }
+
+    /// Regression for #691: when `submit_group` refuses with a byte capacity
+    /// shortfall while holding a wide multi-place `GroupClass` (`places > 1`),
+    /// `Service::advance` must step down to `max_group_places = Some(1)` and
+    /// release the wide `IdleClass` immediately so retries never livelock
+    /// re-allocating `places > 1` and consuming their own relief.
+    #[test]
+    fn mid_submit_wide_group_class_steps_down_to_one_place_on_capacity_refusal() {
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 512;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(64, 4, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let (domain, bindings) = fixtures::banked_of(base, backend, 8, 8);
+        assert!(
+            domain.prompt_group_places().get() > 1,
+            "fixture must open wide multi-place prompt groups"
+        );
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(64),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let mut owner = Owner::new(domain, bindings, limits, Arc::new(NoWakes)).unwrap();
+        let (req, _rx) = owner
+            .admit(
+                // 320 tokens = 5 chunks of 64 so a 4-place chain covers pure prefill chunks
+                // without pulling the final logits-demanding chunk into TestFamily.
+                make_gen_for(vocabulary, 320, 4),
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Transient,
+                4,
+                0,
+            )
+            .unwrap();
+        let bank_before = owner.service.domain.expert_residency().unwrap().unwrap().slots;
+        assert_eq!(bank_before, 8);
+        fixtures::CAPACITY_ATTEMPTS.with(|c| c.set(0));
+        // Refuse twice: attempt 1 holds wide `places > 1` and steps down to 1 place;
+        // attempt 2 holds `places == 1` and shrinks bank without re-widening;
+        // attempt 3 submits cleanly at `places == 1`.
+        fixtures::CAPACITY_REFUSALS.with(|c| c.set(Some((2, 262_144, 0))));
+        let (owner, _) = owner
+            .run(1)
+            .expect("mid-submit refusal on wide group class must step down and recover");
+        fixtures::CAPACITY_REFUSALS.with(|c| c.set(None));
+        assert!(
+            matches!(owner.pipeline, Pipeline::InFlight(..)),
+            "step-down + relief must recover into Pipeline::InFlight"
+        );
+        assert_eq!(
+            fixtures::CAPACITY_ATTEMPTS.with(|c| c.get()),
+            3,
+            "must attempt 3 times (wide step-down + 1-place bank relief + retry success)"
+        );
+        assert_eq!(
+            owner.service.domain.group_places().get(),
+            1,
+            "retry after wide mid-submit capacity refusal must stay capped at 1 place"
+        );
+        let bank_after = owner.service.domain.expert_residency().unwrap().unwrap().slots;
+        assert!(
+            bank_after < bank_before,
+            "second refusal at places=1 must relieve bank cleanly ({bank_before} -> {bank_after})"
+        );
+        assert!(owner.snapshot(req).is_some(), "recovered request stays alive");
     }
 
     /// Regression for #516: when a multi-request concurrent group hits a

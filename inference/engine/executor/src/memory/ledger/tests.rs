@@ -2040,7 +2040,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     let vulkan_sample = Sample::scripted(vulkan_scope.changes(), linux_gb10.clone());
     let vulkan_left = seismic::fixtures::GB10_VULKAN_HEAP - 4 * GB;
     let (_, vulkan_reading) = DeviceLedgers::unified_in(&vulkan_scope, shape())
-        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0, dedicated_left: 0 });
+        .read_granted(&vulkan_sample, DeviceGrant::HostBudget { capacity: seismic::fixtures::GB10_VULKAN_HEAP, left: vulkan_left, dedicated: 0, dedicated_left: 0, max_block_left: None });
     assert_eq!(vulkan_reading.device.wired_limit(), None);
     assert_eq!(vulkan_reading.device.budget(), vulkan_left, "bounded by the Vulkan heap budget left");
 

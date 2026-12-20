@@ -1,0 +1,9 @@
+---
+"@magnitudedev/cli": patch
+---
+
+Fix a Vulkan streamed-MoE disk-spill capacity livelock (`Overloaded` / `"the engine's request capacity is exhausted"`, `lacks=99712` / `lacks=262144`, and repeated `"the expert bank's growth stopped before its first slot"` spin) on tight-budget and multi-heap unified Vulkan APUs (#691):
+- Add a dedicated mandatory submission argument pool (`Charged::Arguments` / `DevicePools::arguments`) for Vulkan `Device::argument_chunk()` (`256 KiB`) that draws from the heap's pre-reserved `submit_reserve` (recording exact bytes via `Charge::took` when ledger `allocatable` is zero while `submit_reserve` has room) instead of being blocked by it, keep general user `pools.upload()` (`Charged::Kind`) subject to `submit_reserve`, and match `MIN_FREE_CHUNKS` 1:1 with `MIN_FREE_COMMANDS` (`64`).
+- Return `bank_hold_ceiling()` from `Estimate::admission_reserve_ceiling()` for live-budget unwired unified GPU stores (`StoreReserveKind::UnwiredUnified` with `HostGrant::Budget`) so `provision()` proactively reclaims backed `CacheKind::Bank`/`Table` to preserve submission headroom below the Vulkan grant while mandatory admissions remain bounded by full `budget()` once backed cache is exhausted.
+- Propagate `Grant::max_block_left` through `DeviceGrant::HostBudget`, `Reading`, and `Read`, clamping `Estimate::unwired_uma_grow_room()` (and `live_uma_bank_headroom()`'s fallback) so `derived::derive` agrees with `device_bank_guard` under multi-heap fragmentation instead of launching doomed growths.
+- Step down and release wide multi-place prompt groups (`places > 1`) on mid-submit byte capacity refusals (`ExecutorDomain::step_down_unchained_group` + `provision_capped` + `reserve_capped` with `max_group_places = Some(1)`) so retries never re-allocate a wide `GroupClass` and consume their own relief, and escalate both small and unsized (`is_unspecified()`) mid-submit byte refusals from `block_unit.max(64 MiB) << retry`.

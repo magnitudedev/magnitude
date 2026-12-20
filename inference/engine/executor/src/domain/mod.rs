@@ -4222,6 +4222,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         bindings: &mut StateBindings,
         operations: &[Operation],
     ) -> Result<DomainReservation, DomainError> {
+        self.reserve_capped(bindings, operations, None)
+    }
+
+    /// Like [`Self::reserve`], passing `max_places` into [`Self::provision_capped`]
+    /// so a mid-submit byte-capacity retry capped to 1 place never re-opens a
+    /// wide multi-place `GroupClass` inside `reserve`.
+    pub fn reserve_capped(
+        &mut self,
+        bindings: &mut StateBindings,
+        operations: &[Operation],
+        max_places: Option<usize>,
+    ) -> Result<DomainReservation, DomainError> {
         let requirements = self.requirements(operations)?;
         if requirements.claim {
             let slots = self.claim_slots(operations).expect("invariant violated: a claimable group lost its queued step");
@@ -4231,7 +4243,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             });
         }
         // The owner applied any state ceiling when it provisioned the group.
-        self.provision(bindings, operations, None)?;
+        self.provision_capped(bindings, operations, None, max_places)?;
         // Provisioning may relocate a shared tail into a fresh page. Recompute
         // row demand against that layout: the next append can now fit in place.
         let requirements = self.requirements(operations)?;

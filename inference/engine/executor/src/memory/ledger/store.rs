@@ -654,12 +654,13 @@ impl DeviceLedgers {
                     host_aperture_room: None,
                 }
             }
-            (true, DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left }) => {
+            (true, DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left, max_block_left }) => {
                 DeviceReading {
                     device: self.host.read_after(
                         at,
                         Reading::host_budget(sample.host(), capacity, left)
-                            .with_dedicated_free(dedicated, dedicated_left),
+                            .with_dedicated_free(dedicated, dedicated_left)
+                            .with_max_block_left(max_block_left),
                         after_idle,
                     ),
                     host: None,
@@ -1168,7 +1169,7 @@ pub enum DeviceGrant {
     /// `capacity` beyond current heap usage), plus any OS-unmanaged
     /// DXGI-dedicated carve-out bytes (`dedicated`) spanned by the placement
     /// and their live unused portion (`dedicated_left`).
-    HostBudget { capacity: u64, left: u64, dedicated: u64, dedicated_left: u64 },
+    HostBudget { capacity: u64, left: u64, dedicated: u64, dedicated_left: u64, max_block_left: Option<u64> },
     /// A store of the device's own: `free` of its `capacity` that its grant
     /// leaves, read in step with what the ledger counts, plus an elastic-cache
     /// reserve kept free for external contexts (e.g. CUDA primary context
@@ -1646,11 +1647,13 @@ pub(crate) fn try_device_grant(
                     if let Some(grant) = sample.grant {
                         let left = grant.left.min(limit);
                         let dedicated_left = grant.device_local_left.unwrap_or(left).min(dedicated);
+                        let max_block_left = grant.max_block_left.map(|m| m.min(left));
                         return Ok(DeviceGrant::HostBudget {
                             capacity: limit,
                             left,
                             dedicated,
                             dedicated_left,
+                            max_block_left,
                         });
                     }
                 }
@@ -1663,7 +1666,8 @@ pub(crate) fn try_device_grant(
                     .unwrap_or_else(|| panic!("invariant violated: {} read no grant with its usage", executor.selector()));
                 let left = grant.left.min(capacity);
                 let dedicated_left = grant.device_local_left.unwrap_or(left).min(dedicated);
-                Ok(DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left })
+                let max_block_left = grant.max_block_left.map(|m| m.min(left));
+                Ok(DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left, max_block_left })
             }
             seismic::GrantKind::DeviceUnopened => {
                 let store_id = first.store();
@@ -1874,7 +1878,7 @@ mod tests {
 
         let grant = try_device_grant(&topology, vulkan, &sample).expect("discrete/unified Vulkan grant");
         match grant {
-            DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left } => {
+            DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left, .. } => {
                 assert_eq!(capacity, LUNAR_LAKE_WINDOWS_HEAP);
                 assert_eq!(left, live_left);
                 assert_eq!(dedicated, LUNAR_LAKE_WINDOWS_DEDICATED);
@@ -1915,7 +1919,7 @@ mod tests {
 
         let grant = try_device_grant(&topology, vulkan, &sample).expect("discrete/unified Vulkan grant");
         match grant {
-            DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left } => {
+            DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left, .. } => {
                 assert_eq!(capacity, expected_total);
                 assert_eq!(left, live_left);
                 assert_eq!(dedicated, STRIX_HALO_WINDOWS_DEDICATED);
@@ -1967,7 +1971,7 @@ mod tests {
 
         let grant = try_device_grant(&topology, cuda, &sample).expect("RTX Spark N1X grant");
         match grant {
-            DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left } => {
+            DeviceGrant::HostBudget { capacity, left, dedicated, dedicated_left, .. } => {
                 assert_eq!(capacity, seismic::fixtures::RTX_SPARK_N1X_WINDOWS_CUDA_TOTAL);
                 assert_eq!(left, live_left);
                 assert_eq!(dedicated, seismic::fixtures::RTX_SPARK_N1X_WINDOWS_DEDICATED);

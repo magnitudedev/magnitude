@@ -318,6 +318,20 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         operations: &[Operation],
         ceiling: Option<u64>,
     ) -> Result<(), DomainError> {
+        self.provision_capped(bindings, operations, ceiling, None)
+    }
+
+    /// Like [`Self::provision`], optionally capping the opened prompt-group
+    /// class to at most `max_places` places (for example `Some(1)` after a
+    /// mid-submit capacity refusal stepped down a wide `places > 1` class so
+    /// the retry never re-allocates a wide `GroupClass` in a livelock).
+    pub fn provision_capped(
+        &mut self,
+        bindings: &mut StateBindings,
+        operations: &[Operation],
+        ceiling: Option<u64>,
+        max_places: Option<usize>,
+    ) -> Result<(), DomainError> {
         // A group claiming the front queued step needs no rows of its own.
         // The step it queues next is optional and is queued only into space
         // already bound: growing now would change bindings under the claimed
@@ -355,14 +369,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             && self.idle_class.held_places().is_some()
             && self.operations_need_prefill_arena(operations)
         {
-            self.open_group(bindings, operations)?;
+            self.open_group_capped(bindings, operations, max_places)?;
             if let Err(error) = self.bind_component_preserving_group(ReservationLane::Head) {
                 let _ = self.close_group();
                 if matches!(error, DomainError::Capacity(_)) {
                     // Tight device where warm `IdleClass` + restored drafter
                     // cannot coexist: fall back to releasing `IdleClass` first.
                     self.bind_component(ReservationLane::Head)?;
-                    self.open_group(bindings, operations)?;
+                    self.open_group_capped(bindings, operations, max_places)?;
                 } else {
                     return Err(error);
                 }
@@ -371,7 +385,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if needs_head {
                 self.bind_component(ReservationLane::Head)?;
             }
-            self.open_group(bindings, operations)?;
+            self.open_group_capped(bindings, operations, max_places)?;
         }
         let mut outcome = self.provision_after_open(bindings, operations, ceiling, lane);
         // If `open_group` held a multi-place class (`places > 1` or warm
@@ -1563,6 +1577,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// never leak as permanent `CommittedKind::GroupClass`.
     pub fn close_unchained_group(&mut self) -> Result<(), DomainError> {
         self.close_group()
+    }
+
+    /// Close any open unchained `group_class`; if it (or a warm `idle_class`)
+    /// held more than one place (`places > 1 || buffer_places > 1`), also
+    /// synchronously release the wide `IdleClass` so a mid-submit capacity
+    /// retry capped at `max_places = Some(1)` recovers its VRAM immediately and
+    /// never livelocks re-allocating a wide `GroupClass`. Returns `true` when
+    /// a wide class was released.
+    pub fn step_down_unchained_group(&mut self) -> Result<bool, DomainError> {
+        let wide = self
+            .group_class
+            .as_ref()
+            .is_some_and(|class| class.places.get() > 1 || class.buffer_places.get() > 1)
+            || self
+                .idle_class
+                .held_places()
+                .is_some_and(|places| places.get() > 1);
+        self.close_group()?;
+        if wide {
+            self.release_idle_class_now()?;
+        }
+        Ok(wide)
+    }
+
+    /// Pool block unit of the ledger store governing `resource`, used to floor
+    /// escalated and unsized mid-submit byte capacity relief asks.
+    pub fn relief_block_unit(&self, resource: ResourceKind) -> u64 {
+        match resource {
+            ResourceKind::HostStaging => self.resources.ledgers().host().estimate().block_unit(),
+            _ => self.resources.ledgers().device().estimate().block_unit(),
+        }
     }
 
     /// Minimum device pool-block bytes that `grant_state_growth` will require

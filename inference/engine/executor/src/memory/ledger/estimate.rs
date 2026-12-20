@@ -214,6 +214,7 @@ mod m5_estimate_derivation_tests {
                     left: heap1_budget + heap0_budget,
                     dedicated,
                     dedicated_left: heap1_budget,
+                    max_block_left: None,
                 },
             );
         let est = ledgers.device().estimate();
@@ -257,6 +258,207 @@ mod m5_estimate_derivation_tests {
             est.live_uma_bank_headroom_with_grant(&tight_commit, live_grant, 0, 0, 0),
             0,
             "optional bank growth must stop when Windows virtual commit headroom falls below reserve"
+        );
+    }
+
+    /// Regression for #691:
+    /// 1. Grant-bounded `StoreReserveKind::UnwiredUnified` stores (Linux/Windows
+    ///    Vulkan APUs) must return `bank_hold_ceiling()` from
+    ///    `admission_reserve_ceiling()` so committed `provision()` admissions
+    ///    proactively reclaim backed `CacheKind::Bank` instead of packing
+    ///    `allocated` to 0–162 KiB below `budget()` while mandatory admissions
+    ///    still succeed up to full `budget()` once backed cache is exhausted.
+    /// 2. `unwired_uma_grow_room()` must clamp incremental headroom by
+    ///    `Read.max_block_left` so `derived::derive` agrees with
+    ///    `device_bank_guard` under multi-heap fragmentation instead of
+    ///    launching doomed `251 -> 252` growths, while `unwired_uma_import_room()`
+    ///    still spans both heaps at initial load.
+    #[test]
+    fn unwired_unified_grant_preserves_admission_reserve_and_clamps_grow_room_by_max_block_left() {
+        use crate::memory::ledger::{
+            CacheKind, CacheReclaimer, CommittedKind, DeviceGrant, DeviceLedgers, Ledgers,
+            LoadShape, LocalReclaimer, PoolClass, Reclaim, ReclaimOutcome, Sample,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::num::NonZeroU64;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let now = Instant::now();
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 31 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: (26 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            cold: seismic::ColdPages::default(),
+            own_reclaimed: None,
+            evicted_anon: 0,
+            swap_used: 0,
+            wired: None,
+            harm: None,
+            pressure: None,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+
+        // 1. Grant-bounded UnwiredUnified (`HostBudget`): `admission_reserve_ceiling() == bank_hold_ceiling() < budget()`.
+        let scope = Ledgers::new();
+        let sample = Sample::scripted(scope.changes(), host);
+        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::HostBudget {
+                    capacity: 16 * GIB,
+                    left: 16 * GIB,
+                    dedicated: 0,
+                    dedicated_left: 0,
+                    max_block_left: Some(12 * GIB),
+                },
+            );
+        let device = ledgers.device();
+        let est = device.estimate();
+        assert!(est.is_unwired_unified_host());
+        assert_eq!(
+            est.admission_reserve_ceiling(),
+            est.bank_hold_ceiling(),
+            "grant-bounded UnwiredUnified must preserve bank_hold_ceiling in admission_reserve_ceiling"
+        );
+        assert!(
+            est.admission_reserve_ceiling() < est.budget(),
+            "reserve ceiling ({}) must stay strictly below budget ({})",
+            est.admission_reserve_ceiling(),
+            est.budget()
+        );
+        // Initial multi-heap import room must NOT be truncated to `max_block_left` (12 GiB).
+        assert!(
+            est.unwired_uma_import_room(0, 0) > 12 * GIB,
+            "unwired_uma_import_room ({}) must span combined multi-heap room (> 12 GiB)",
+            est.unwired_uma_import_room(0, 0)
+        );
+        // Runtime growth room IS clamped by `max_block_left` (12 GiB).
+        assert_eq!(
+            est.unwired_uma_grow_room(0, 0),
+            12 * GIB,
+            "unwired_uma_grow_room must clamp incremental headroom to max_block_left (12 GiB)"
+        );
+
+        // Allocate backed `CacheKind::Bank` right up to `bank_hold_ceiling()`, then
+        // admit a 256 MiB committed allocation via `claim_at` (`AdmitBudget::Store`):
+        // it must proactively reclaim `CacheKind::Bank` to preserve `cache_reserve`
+        // below `budget()`.
+        let records_pool = device
+            .pool_block(PoolClass::PRIMARY_RECORDS, NonZeroU64::new(64 * MIB).unwrap())
+            .blocks;
+        let hold_ceiling = device.estimate().bank_hold_ceiling();
+        let reclaimed_bank = Rc::new(Cell::new(0u64));
+        let bank_holder: Rc<RefCell<Option<crate::memory::ledger::Cached>>> =
+            Rc::new(RefCell::new(None));
+        let reclaimer = {
+            let reclaimed = Rc::clone(&reclaimed_bank);
+            let holder = Rc::clone(&bank_holder);
+            let pool = records_pool.clone();
+            LocalReclaimer::new(move |need, _boundary| {
+                let mut guard = holder.borrow_mut();
+                let Some(cached) = guard.as_mut() else {
+                    return Ok(ReclaimOutcome::AtFloor);
+                };
+                let avail = cached.bytes();
+                if avail == 0 {
+                    return Ok(ReclaimOutcome::AtFloor);
+                }
+                let drop_bytes = need.min(avail);
+                let change = pool.change();
+                pool.freed(&change, drop_bytes, seismic::memory::Wiring::Pageable);
+                cached.shrink_to(avail - drop_bytes);
+                reclaimed.set(reclaimed.get() + drop_bytes);
+                Ok(ReclaimOutcome::Reclaimed(drop_bytes))
+            })
+        };
+        let bank = device
+            .cache(
+                CacheKind::Bank,
+                hold_ceiling,
+                Reclaim::Backed(Arc::downgrade(&reclaimer) as std::sync::Weak<dyn CacheReclaimer>),
+            )
+            .expect("bank fits up to bank_hold_ceiling");
+        device
+            .change(|_| {
+                records_pool.take(
+                    &records_pool.change(),
+                    hold_ceiling,
+                    seismic::memory::Wiring::Pageable,
+                )
+            })
+            .expect("back bank up to bank_hold_ceiling");
+        *bank_holder.borrow_mut() = Some(bank);
+
+        let committed_need = 256 * MIB;
+        let _committed = device
+            .change(|keeping| {
+                device.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, committed_need)
+            })
+            .expect("committed admission succeeds after proactively reclaiming bank");
+        assert!(
+            reclaimed_bank.get() >= committed_need,
+            "grant-bounded UnwiredUnified committed admission must proactively reclaim backed Bank ({} >= {committed_need})",
+            reclaimed_bank.get()
+        );
+        // Once backed cache is completely released, mandatory committed admission
+        // still succeeds into the reserve band up to full `budget()`.
+        let remaining_bank = bank_holder.borrow().as_ref().unwrap().bytes();
+        device.change(|_| {
+            records_pool.freed(
+                &records_pool.change(),
+                remaining_bank,
+                seismic::memory::Wiring::Pageable,
+            );
+        });
+        *bank_holder.borrow_mut() = None;
+        let into_reserve = device.estimate().budget().saturating_sub(committed_need);
+        let _mandatory_fill = device
+            .change(|keeping| {
+                device.claim_at(&keeping.claims(), None, CommittedKind::Scratch, into_reserve)
+            })
+            .expect("mandatory admission still succeeds up to full budget once cache is exhausted");
+
+        // 2. Cross-heap fragmentation (`left = 2 GiB`, `max_block_left = 180 MiB`):
+        //    `unwired_uma_grow_room` and `live_uma_bank_headroom(..., None)` both stop
+        //    below a 256 MiB bank block so `derive()` never launches a doomed growth.
+        let frag_scope = Ledgers::new();
+        let frag_sample = Sample::scripted(frag_scope.changes(), host);
+        let (frag_ledgers, _) =
+            DeviceLedgers::unified_in(&frag_scope, Arc::new(LoadShape { stores: Vec::new() }))
+                .read_granted(
+                    &frag_sample,
+                    DeviceGrant::HostBudget {
+                        capacity: 16 * GIB,
+                        left: 2 * GIB,
+                        dedicated: 0,
+                        dedicated_left: 0,
+                        max_block_left: Some(180 * MIB),
+                    },
+                );
+        let frag_est = frag_ledgers.device().estimate();
+        assert_eq!(
+            frag_est.unwired_uma_grow_room(0, 0),
+            180 * MIB,
+            "fragmented multi-heap APU unwired_uma_grow_room must clamp to max_block_left (180 MiB)"
+        );
+        assert_eq!(
+            frag_est.live_uma_bank_headroom(&host, 0, 0, 0),
+            180 * MIB,
+            "live_uma_bank_headroom fallback must agree with unwired_uma_grow_room on max_block_left"
         );
     }
 
@@ -483,6 +685,15 @@ pub(super) struct Read {
     /// The wired ceiling's grant: the limit less others' wired bytes and
     /// `Ceiling::execution_reserve()`; none where no ceiling bounds the store.
     pub(super) grant: Option<u64>,
+    /// Whether [`Self::grant`] comes from a live GPU driver budget
+    /// (`HostGrant::Budget`, e.g. Linux/Windows Vulkan `VK_EXT_memory_budget`
+    /// or live split-carveout DXGI/CUDA budget) rather than a static host RAM
+    /// limit (`HostGrant::Limit`).
+    live_gpu_budget: bool,
+    /// Largest single-heap admissible room reported by a multi-heap unified
+    /// device grant (`Grant::max_block_left`), bounding runtime single-block
+    /// incremental growth so `derived::derive` agrees with `device_bank_guard`.
+    max_block_left: Option<u64>,
     /// The system's wired ceiling and wire count at the reading, as the
     /// sample gave them; none where no ceiling bounds the store.
     ceiling: Option<Ceiling>,
@@ -1120,9 +1331,17 @@ impl Estimate {
     ///   so committed KV/scratch/component allocations never silently push VRAM
     ///   into WDDM VidMm or AMDGPU TTM paging while backed elastic cache sits
     ///   above floor.
-    /// - On host-backed stores (`Host`, `WiredUnified`, `UnwiredUnified`),
-    ///   where OS paging/pressure `Boundary` governs shortages and elastic
-    ///   cache follows `bank_hold_ceiling()` at flight boundaries, returns
+    /// - On live-budget unwired unified GPU stores (`StoreReserveKind::UnwiredUnified`
+    ///   with `HostGrant::Budget`, e.g. Linux/Windows Vulkan APUs where
+    ///   `VK_EXT_memory_budget` is tighter than host RAM and OS paging pressure
+    ///   does not fire at the GPU budget ceiling), returns
+    ///   [`Self::bank_hold_ceiling`] so `provision()` proactively reclaims
+    ///   backed `CacheKind::Bank`/`Table` to preserve `cache_reserve` below
+    ///   `grant` instead of packing `allocated` to 0–162 KiB below `budget()`.
+    /// - On host-backed stores without a live GPU budget (`Host`,
+    ///   `WiredUnified`, and static `HostGrant::Limit` `UnwiredUnified`), where
+    ///   OS paging/pressure `Boundary` governs shortages and elastic cache
+    ///   follows `bank_hold_ceiling()` at flight boundaries, returns
     ///   [`Self::budget`].
     ///
     /// Mandatory committed admission refusal (`Err(Short)`) always remains
@@ -1130,6 +1349,9 @@ impl Estimate {
     pub(crate) fn admission_reserve_ceiling(&self) -> u64 {
         match self.read.policy.kind {
             StoreReserveKind::Discrete { .. } => self.bank_hold_ceiling(),
+            StoreReserveKind::UnwiredUnified { .. } if self.read.live_gpu_budget => {
+                self.bank_hold_ceiling()
+            }
             StoreReserveKind::Host { .. }
             | StoreReserveKind::WiredUnified { .. }
             | StoreReserveKind::UnwiredUnified { .. } => self.budget(),
@@ -1517,21 +1739,28 @@ impl Estimate {
     }
 
     /// Total elastic bank growth room (current bank holdings plus admissible
-    /// incremental growth, gated by `grows`) for `derived::derive` on an
-    /// unwired unified host store.
+    /// incremental growth, gated by `grows` and clamped by multi-heap
+    /// `max_block_left` so `derived::derive` never launches doomed growths that
+    /// `device_bank_guard` immediately aborts under cross-heap fragmentation)
+    /// for `derived::derive` on an unwired unified host store.
     pub fn unwired_uma_grow_room(
         &self,
         planned_prefill_reserve: u64,
         remaining_non_bank_load: u64,
     ) -> u64 {
         let bank = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
-        let room = bank.saturating_add(self.unwired_uma_incremental_headroom(
+        let incremental = self.unwired_uma_incremental_headroom(
             self.read.immediate_supply,
             self.peak_guarantee(),
             planned_prefill_reserve,
             remaining_non_bank_load,
             0,
-        ));
+        );
+        let incremental = self
+            .read
+            .max_block_left
+            .map_or(incremental, |max_block| incremental.min(max_block));
+        let room = bank.saturating_add(incremental);
         self.gate_growth(room)
     }
 
@@ -1602,7 +1831,7 @@ impl Estimate {
                     .min(self.read.capacity);
                 (ded_free, Some(live_ceiling), grant.max_block_left)
             }
-            None => (self.read.dedicated_free, self.read.grant, None),
+            None => (self.read.dedicated_free, self.read.grant, self.read.max_block_left),
         };
         let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
         let os_reading = Reading::host(sample);
@@ -1866,6 +2095,12 @@ impl Estimate {
                 .read
                 .immediate_supply
                 .saturating_add(i64::try_from(physical).unwrap_or(i64::MAX));
+            if physical > 0 {
+                counterfactual.read.max_block_left = counterfactual
+                    .read
+                    .max_block_left
+                    .map(|max_block| max_block.saturating_add(physical));
+            }
             counterfactual.graph_slots_yield_to_bank = false;
             if evicts_graph_slots {
                 let gs = counterfactual.cache_of[CacheKind::GraphSlots.index()];
@@ -2413,6 +2648,8 @@ impl State {
             peak_wired_rise,
             peak_wired_rise_at,
             grant,
+            live_gpu_budget: matches!(reading.grant(), Some(HostGrant::Budget { .. })),
+            max_block_left: reading.max_block_left(),
             ceiling: reading.ceiling(),
             wired_others: wired_others_now.unwrap_or(0),
             unwired,

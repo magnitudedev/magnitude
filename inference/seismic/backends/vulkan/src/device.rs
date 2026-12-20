@@ -142,11 +142,12 @@ pub(crate) const TIMESTAMP_SLAB_QUERIES: u32 = 1024;
 /// `vkFreeCommandBuffers`.
 const MIN_FREE_COMMANDS: usize = 64;
 
-/// Minimum pooled argument chunks retained across queue drains (2 × 256 KiB =
-/// 512 KiB) so steady-state pipelined / multi-chunk submissions keep an upload
-/// slab resident and never hit a 256 KiB mid-submit `AllocationCapacity` cliff
-/// once the expert bank fills VRAM.
-const MIN_FREE_CHUNKS: usize = 2;
+/// Minimum pooled argument chunks retained across queue drains, matched 1:1
+/// with [`MIN_FREE_COMMANDS`] (up to 64 × 256 KiB = 16 MiB allocated strictly
+/// on demand) so streamed MoE multi-park steps reuse pooled argument chunks
+/// across concurrent submissions with zero mid-submit upload churn once the
+/// expert bank fills VRAM.
+const MIN_FREE_CHUNKS: usize = MIN_FREE_COMMANDS;
 
 /// Structural retention cap for submission free lists (`free_queries`): one
 /// ready resource for the next submission plus one per active in-flight
@@ -2333,7 +2334,7 @@ impl Device {
         .map(|pool| QuerySlice::Dedicated { pool, count: queries })
     }
 
-    /// An argument chunk in upload storage.
+    /// An argument chunk from the dedicated mandatory submission argument pool.
     pub(crate) fn argument_chunk(
         &self,
         _recording: &mut Recording,
@@ -2348,7 +2349,7 @@ impl Device {
             Some(chunk) => Ok(chunk),
             None => self.inner.memory.allocate(
                 &self.inner.device,
-                self.opened.pools.upload(),
+                self.opened.pools.arguments(),
                 ARGUMENT_CHUNK_BYTES,
                 256,
                 &self.opened.stores,
@@ -3383,9 +3384,10 @@ mod reconcile_tests {
         assert_eq!(free_cap(3), 4);
         assert_eq!(free_command_cap(0), MIN_FREE_COMMANDS);
         assert_eq!(free_command_cap(MIN_FREE_COMMANDS + 5), MIN_FREE_COMMANDS + 6);
+        assert_eq!(MIN_FREE_CHUNKS, MIN_FREE_COMMANDS);
         assert_eq!(free_chunk_cap(0), MIN_FREE_CHUNKS);
-        assert_eq!(free_chunk_cap(1), MIN_FREE_CHUNKS);
-        assert_eq!(free_chunk_cap(3), 4);
+        assert_eq!(free_chunk_cap(32), MIN_FREE_CHUNKS);
+        assert_eq!(free_chunk_cap(MIN_FREE_CHUNKS + 5), MIN_FREE_CHUNKS + 6);
         assert_eq!(TIMESTAMP_SLAB_QUERIES % 2, 0);
 
         let mut pool = vec![10, 20, 30, 40, 50];

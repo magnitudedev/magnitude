@@ -237,6 +237,11 @@ pub struct Reading {
     unwired_uma: bool,
     /// A unified device's grant over host RAM (§4.3).
     grant: Option<HostGrant>,
+    /// Largest single-heap admissible room reported by a multi-heap unified
+    /// device grant (`Grant::max_block_left`), bounding runtime single-block
+    /// incremental growth so `derived::derive` agrees with `device_bank_guard`
+    /// under cross-heap fragmentation.
+    max_block_left: Option<u64>,
     /// Host RAM's paging signals, where the store is host RAM.
     paging: Option<Paging>,
     /// The process's anonymous bytes the OS holds outside RAM, where the
@@ -335,6 +340,7 @@ impl Reading {
             reserve_policy: DiscreteCacheReservePolicy::Fixed,
             unwired_uma: false,
             grant: None,
+            max_block_left: None,
             paging: Some(Paging {
                 harm: sample.harm,
                 page_bytes: sample.page_bytes,
@@ -473,6 +479,17 @@ impl Reading {
         self.dedicated_free
     }
 
+    /// Attach the largest single-heap admissible block headroom from a live
+    /// multi-heap unified device grant (`Grant::max_block_left`).
+    pub fn with_max_block_left(mut self, max_block_left: Option<u64>) -> Self {
+        self.max_block_left = max_block_left;
+        self
+    }
+
+    pub(crate) fn max_block_left(&self) -> Option<u64> {
+        self.max_block_left
+    }
+
     /// Immediate non-swapping OS-managed host RAM supply before folding in any
     /// OS-unmanaged BIOS-dedicated VRAM carve-out.
     pub(crate) fn os_immediate_supply(&self) -> i64 {
@@ -527,6 +544,7 @@ impl Reading {
             reserve_policy: DiscreteCacheReservePolicy::Fixed,
             unwired_uma: false,
             grant: None,
+            max_block_left: None,
             paging: None,
             own_reclaimed: None,
             user_cap: limit.max_bytes,
