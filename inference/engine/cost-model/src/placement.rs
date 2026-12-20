@@ -713,6 +713,11 @@ pub struct RecurrentGeometry {
 
 const RECURRENT_BASE_N_ALIGN: u64 = 32;
 
+/// Value heads the CUDA recurrent kernels group together: the CUDA step and
+/// chunk entries of `gated_delta`, `kimi_delta` and `delta_product` in
+/// `recurrent.seismic` require `NV % 4 == 0` of the rank-local head count.
+const RECURRENT_VALUE_HEAD_ALIGN: u64 = 4;
+
 const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let t = b;
@@ -798,6 +803,12 @@ pub fn validate_recurrent_head_partition_rect(
         }
         v_cursor = v_r.end;
         let v_len = v_r.len();
+        if !v_len.is_multiple_of(RECURRENT_VALUE_HEAD_ALIGN) {
+            return Err(format!(
+                "rank {r} recurrent value_heads {:?} violates VALUE_HEAD_ALIGN={RECURRENT_VALUE_HEAD_ALIGN}",
+                v_r
+            ));
+        }
         if !(v_r.start * value_width).is_multiple_of(k_align)
             || !(v_len * value_width).is_multiple_of(k_align)
             || !(v_r.start * value_width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
@@ -868,7 +879,10 @@ pub fn partition_recurrent_heads_rect(
     let v_k_head_align = k_align / gcd_u64(k_align, value_width);
     let v_n_head_align = RECURRENT_BASE_N_ALIGN / gcd_u64(RECURRENT_BASE_N_ALIGN, value_width);
     let k_n_head_align = RECURRENT_BASE_N_ALIGN / gcd_u64(RECURRENT_BASE_N_ALIGN, key_width);
-    let base_v_align = lcm_u64(v_k_head_align, v_n_head_align);
+    let base_v_align = lcm_u64(
+        lcm_u64(v_k_head_align, v_n_head_align),
+        RECURRENT_VALUE_HEAD_ALIGN,
+    );
 
     let v_align = if tiled {
         base_v_align
@@ -923,7 +937,8 @@ pub fn partition_recurrent_heads_rect(
 /// VRAM accounting, and runtime weight/state slicing.
 ///
 /// Enforces `k_align` on `RecurrentOutput` K-columns, `RECURRENT_BASE_N_ALIGN`
-/// (`32`) on both K and V channel row slices, and exact preservation of
+/// (`32`) on both K and V channel row slices, `RECURRENT_VALUE_HEAD_ALIGN`
+/// (`4`) on the rank-local value-head count, and exact preservation of
 /// `Grouped` (`tiled == false`) or `Tiled` (`tiled == true`) head mappings.
 /// Returns `None` if no valid aligned head partition exists.
 pub fn partition_recurrent_heads(
@@ -6656,6 +6671,33 @@ mod tests {
                 "per-rank weight_bytes ({wb}) must include full tied table ({tied_table_bytes})"
             );
         }
+    }
+
+    #[test]
+    fn recurrent_partition_gives_every_rank_whole_value_head_groups() {
+        // GLM-5.3-Flash KDA: 64 grouped heads of width 128. The 256-column output
+        // packing alone allows 2-head steps, which split 5 ranks 14/14/12/12/12.
+        let heads = |ranks: usize| -> Vec<u64> {
+            partition_recurrent_heads(64, 64, 128, false, &vec![1; ranks], 256)
+                .unwrap()
+                .iter()
+                .map(|(_, v)| v.len())
+                .collect()
+        };
+        assert_eq!(heads(4), [16, 16, 16, 16]);
+        assert_eq!(heads(5), [16, 12, 12, 12, 12]);
+        assert_eq!(heads(6), [12, 12, 12, 12, 8, 8]);
+
+        // A stored plan with the old split is refused before any kernel is prepared.
+        let mut start = 0;
+        let stale: Vec<_> = [14, 14, 12, 12, 12]
+            .map(|n| {
+                let range = IndexRange::new(start, start + n);
+                start += n;
+                (range, range)
+            })
+            .to_vec();
+        assert!(validate_recurrent_head_partition(64, 64, 128, false, &stale, 5, 256).is_err());
     }
 
     #[test]
