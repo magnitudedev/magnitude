@@ -80,7 +80,7 @@ void gated_post_norm_residual() {
             squares = seismic_fma_rn(v, v, squares);
         }
     }
-    squares = reduce_group_sum(squares, 0u);
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, squares);
     const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);
     const uint64_t source = uint64_t(element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_OUT_ROWS), row * SEISMIC_OUT_ROWS_STRIDE_0));
     const uint64_t residual = SEISMIC_PTR(SEISMIC_BUFFER_RESIDUAL) + source * SEISMIC_RESIDUAL_STRIDE_0 * 4ul;

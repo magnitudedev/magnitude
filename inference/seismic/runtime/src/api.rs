@@ -3598,6 +3598,10 @@ pub mod tensor {
             if let Some(base) = self.host_address() {
                 let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), expected_bytes) };
                 fill(dst);
+                // Drain per-core x86 write-combining buffers (`Contract::Upload`
+                // or mapped unified/ReBAR storage) before another thread submits
+                // device work reading this range.
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 return Ok(());
             }
             let mut staging = vec![0u8; expected_bytes];

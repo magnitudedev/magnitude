@@ -27,10 +27,12 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer routed_outpu
 
 // Whether this workgroup is the last of `expected` to arrive at `counter`
 // (over `sync` scratch, zero when the launch starts and restored to zero by
-// the last arriving workgroup). Inlined via macro so `barrier()` and
-// `seismic_shared_u32[0]` stay inside the caller's function body without
-// requiring `spirv-opt InlineExhaustive` on `projection_gemv_sums`
-// (Issues #355, #469, #473).
+// the last arriving workgroup). Inlined via macro so `barrier()` stays inside
+// the entry function body without requiring `spirv-opt InlineExhaustive` on
+// `projection_gemv_sums` (Issues #355, #469, #473, #716), and reusing
+// `seismic_shared_f32[0]` (already declared by `projection_gemv_sums`) avoids
+// adding a third aliasing `WorkgroupMemoryExplicitLayoutKHR` `OpVariable`
+// (`seismic_shared_u32`) on Windows `AMD_PROPRIETARY` LLPC (#500, #716).
 #define ROUTED_OUTPUT_ARRIVE_LAST(counter_expr, expected_expr, out_is_last)                                            \
     bool out_is_last;                                                                                                  \
     do {                                                                                                               \
@@ -47,10 +49,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer routed_outpu
                 atomicStore(routed_output_arrival_u32(routed_arrive_counter).v, 0u,                                    \
                     gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);                                   \
             }                                                                                                          \
-            seismic_shared_u32[0] = ticket_last ? 1u : 0u;                                                             \
+            seismic_shared_f32[0] = ticket_last ? 1.0 : 0.0;                                                           \
         }                                                                                                              \
         barrier();                                                                                                     \
-        out_is_last = (seismic_shared_u32[0] != 0u);                                                                   \
+        out_is_last = (seismic_shared_f32[0] != 0.0);                                                                  \
         if (out_is_last) {                                                                                             \
             memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,                                                   \
                 gl_SemanticsAcquire | gl_SemanticsMakeVisible);                                                        \
@@ -81,32 +83,37 @@ void routed_output_project() {
 
 void routed_output_gather() { routed_output_gather_worklist(); }
 
-void routed_output_gathered_join(const uint maxm) {
-    routed_output_gathered_bounded(maxm);
-    const uint tile = gl_WorkGroupID.x;
-    const uint64_t worklist = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST);
-    const uint expected = routed_worklist_count(worklist) + 1u;
-    const uint64_t counter = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ARRIVALS)
-        + uint64_t(tile) * 4ul;
-    ROUTED_OUTPUT_ARRIVE_LAST(counter, expected, is_last);
-    if (!is_last)
-        return;
-    const uint per_group = SEISMIC_TUNE_SIMDGROUPS * OUTPUT_R * (32u / OUTPUT_LANES);
-    const uint hidden = uint(SEISMIC_DIM_H);
-    const uint first = tile * per_group;
-    if (first >= hidden)
-        return;
-    const uint span = min(per_group, hidden - first);
-    const uint rows = uint(SEISMIC_DIM_M);
-    const uint total = rows * span;
-    const uint threads = 32u * SEISMIC_TUNE_SIMDGROUPS;
-    for (uint item = SEISMIC_THREAD; item < total; item += threads) {
-        const uint m = item / span;
-        const uint c = item - m * span;
-        routed_output_join_channel(uint64_t(m), uint64_t(first + c), false, 0ul);
-    }
-}
+// Expanded via macro directly inside `routed_output_gathered{2,4,8}` so
+// `ROUTED_OUTPUT_GATHERED_BOUNDED`'s slice barrier and `ROUTED_OUTPUT_ARRIVE_LAST`'s
+// workgroup + device barriers stay in the entry function body on drivers with
+// `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issues #500, #716).
+#define ROUTED_OUTPUT_GATHERED_JOIN(MAXM)                                                                              \
+    do {                                                                                                               \
+        ROUTED_OUTPUT_GATHERED_BOUNDED(MAXM);                                                                          \
+        const uint _ogj_tile = gl_WorkGroupID.x;                                                                       \
+        const uint64_t _ogj_worklist = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST);                                   \
+        const uint _ogj_expected = routed_worklist_count(_ogj_worklist) + 1u;                                          \
+        const uint64_t _ogj_counter = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ARRIVALS)                                     \
+            + uint64_t(_ogj_tile) * 4ul;                                                                               \
+        ROUTED_OUTPUT_ARRIVE_LAST(_ogj_counter, _ogj_expected, _ogj_is_last);                                          \
+        if (!_ogj_is_last)                                                                                             \
+            break;                                                                                                     \
+        const uint _ogj_per_group = SEISMIC_TUNE_SIMDGROUPS * OUTPUT_R * (32u / OUTPUT_LANES);                         \
+        const uint _ogj_hidden = uint(SEISMIC_DIM_H);                                                                  \
+        const uint _ogj_first = _ogj_tile * _ogj_per_group;                                                            \
+        if (_ogj_first >= _ogj_hidden)                                                                                 \
+            break;                                                                                                     \
+        const uint _ogj_span = min(_ogj_per_group, _ogj_hidden - _ogj_first);                                          \
+        const uint _ogj_rows = uint(SEISMIC_DIM_M);                                                                    \
+        const uint _ogj_total = _ogj_rows * _ogj_span;                                                                 \
+        const uint _ogj_threads = 32u * SEISMIC_TUNE_SIMDGROUPS;                                                       \
+        for (uint _ogj_item = SEISMIC_THREAD; _ogj_item < _ogj_total; _ogj_item += _ogj_threads) {                     \
+            const uint _ogj_m = _ogj_item / _ogj_span;                                                                 \
+            const uint _ogj_c = _ogj_item - _ogj_m * _ogj_span;                                                        \
+            routed_output_join_channel(uint64_t(_ogj_m), uint64_t(_ogj_first + _ogj_c), false, 0ul);                   \
+        }                                                                                                              \
+    } while (false)
 
-void routed_output_gathered2() { routed_output_gathered_join(2u); }
-void routed_output_gathered4() { routed_output_gathered_join(4u); }
-void routed_output_gathered8() { routed_output_gathered_join(8u); }
+void routed_output_gathered2() { ROUTED_OUTPUT_GATHERED_JOIN(2u); }
+void routed_output_gathered4() { ROUTED_OUTPUT_GATHERED_JOIN(4u); }
+void routed_output_gathered8() { ROUTED_OUTPUT_GATHERED_JOIN(8u); }

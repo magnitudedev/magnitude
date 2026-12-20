@@ -20,7 +20,7 @@ use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 6;
+pub const REVISION: u32 = 7;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
@@ -31,6 +31,7 @@ const SUBGROUP_EXTENSIONS: &str = "#extension GL_KHR_shader_subgroup_basic : req
      #extension GL_KHR_shader_subgroup_arithmetic : require\n\
      #extension GL_KHR_shader_subgroup_ballot : require\n\
      #extension GL_KHR_shader_subgroup_shuffle : require\n\
+     #extension GL_KHR_shader_subgroup_shuffle_relative : require\n\
      #extension GL_KHR_shader_subgroup_clustered : require\n";
 /// The extensions `wide_accumulators` adds, declared before [`HEAD`].
 const WIDE_EXTENSIONS: &str = "#extension GL_EXT_shared_memory_block : require\n\
@@ -698,7 +699,7 @@ fn execute_logical_subgroup_check(
     const THREADS: usize = 128;
     const LOGICAL_SUBGROUPS: usize = 4;
     const LANES: usize = 32;
-    const OUT_STRIDE: usize = 18;
+    const OUT_STRIDE: usize = 25;
 
     let mut in_u32 = [0u32; THREADS];
     let mut in_i32 = [0i32; THREADS];
@@ -706,6 +707,7 @@ fn execute_logical_subgroup_check(
     let mut flags = [0u32; THREADS];
     let mut shfl_a = [0u32; THREADS];
     let mut shfl_b = [0u32; THREADS];
+    let mut edge_f32 = [0f32; THREADS];
 
     // Asymmetric per-logical-subgroup ranges and predicates so any cross-half
     // leakage between lanes 0..31 and lanes 32..63 on Wave64 fails immediately.
@@ -737,10 +739,17 @@ fn execute_logical_subgroup_check(
                 | (u32::from(pred_ballot) << 2);
             shfl_a[tid] = (LANES - 1 - lane) as u32;
             shfl_b[tid] = ((lane * 7 + sg * 5 + 3) & 31) as u32;
+            edge_f32[tid] = match sg {
+                0 => if lane == 0 { f32::NEG_INFINITY } else { -1.0 + lane as f32 },
+                1 => if lane == 0 { f32::INFINITY } else { 10.0 + lane as f32 },
+                2 => if lane == 31 { f32::INFINITY } else { -100.0 + lane as f32 },
+                3 => if lane == 31 { f32::NEG_INFINITY } else { 5.0 + lane as f32 },
+                _ => unreachable!(),
+            };
         }
     }
 
-    let mut input_bytes = Vec::with_capacity(THREADS * 6 * 4);
+    let mut input_bytes = Vec::with_capacity(THREADS * 7 * 4);
     for &v in &in_u32 {
         input_bytes.extend_from_slice(&v.to_le_bytes());
     }
@@ -758,6 +767,9 @@ fn execute_logical_subgroup_check(
     }
     for &v in &shfl_b {
         input_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &edge_f32 {
+        input_bytes.extend_from_slice(&v.to_bits().to_le_bytes());
     }
 
     let in_buf = upload(device, &input_bytes, 0)?;
@@ -794,12 +806,29 @@ fn execute_logical_subgroup_check(
         let want_all_b = flags[range.clone()].iter().all(|f| (f & 2) != 0);
         let want_all_bits = u32::from(want_all_a) | (u32::from(want_all_b) << 1);
         let want_ballot = ballot_masks[sg];
+        let want_edge_min_f32: f32 = edge_f32[range.clone()].iter().copied().fold(f32::INFINITY, f32::min);
+        let want_edge_max_f32: f32 = edge_f32[range.clone()].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let want_steer_odd = if (sg & 1) == 1 { want_add_f32.to_bits() } else { 0u32 };
+        let want_steer_even = if (sg & 1) == 0 { want_add_f32.to_bits() } else { 0u32 };
+        let want_hw_first = if subgroup_lanes == 64 {
+            ((sg & !1usize) as u32) * 1000 + 7
+        } else {
+            (sg as u32) * 1000 + 7
+        };
+        let mut excl_prefix = 0u32;
 
         for lane in 0..LANES {
             let tid = sg * LANES + lane;
             let base = tid * OUT_STRIDE;
             let want_shfl_u32 = in_u32[sg * LANES + shfl_a[tid] as usize];
             let want_shfl_f32 = in_f32[sg * LANES + shfl_b[tid] as usize].to_bits();
+            let want_excl_up = excl_prefix;
+            excl_prefix = excl_prefix.wrapping_add(in_u32[tid]);
+            let want_shfl_down = if lane + 5 < LANES {
+                in_u32[sg * LANES + lane + 5]
+            } else {
+                0xdead_0000u32 | (lane as u32)
+            };
             check(tid, "gl_SubgroupSize", out[base], subgroup_lanes);
             check(tid, "SEISMIC_SUBGROUPS", out[base + 1], LOGICAL_SUBGROUPS as u32);
             check(tid, "subgroup_add_u32", out[base + 2], want_add_u32);
@@ -818,6 +847,13 @@ fn execute_logical_subgroup_check(
             check(tid, "butterfly_sum_f32", out[base + 15], want_add_f32.to_bits());
             check(tid, "butterfly_max_f32", out[base + 16], want_max_f32.to_bits());
             check(tid, "subgroup_lane", out[base + 17], ((sg as u32) << 8) | (lane as u32));
+            check(tid, "shuffle_up_excl_u32", out[base + 18], want_excl_up);
+            check(tid, "shuffle_down_u32", out[base + 19], want_shfl_down);
+            check(tid, "edge_min_f32", out[base + 20], want_edge_min_f32.to_bits());
+            check(tid, "edge_max_f32", out[base + 21], want_edge_max_f32.to_bits());
+            check(tid, "steer_odd_sum_f32", out[base + 22], want_steer_odd);
+            check(tid, "steer_even_sum_f32", out[base + 23], want_steer_even);
+            check(tid, "hardware_first_u32", out[base + 24], want_hw_first);
         }
     }
 

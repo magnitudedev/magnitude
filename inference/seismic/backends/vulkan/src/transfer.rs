@@ -377,11 +377,15 @@ impl TransferQueue {
             })
             .and_then(|()| {
                 unsafe {
+                    // Make prior host writes and prior device writes (such as
+                    // compute-queue bank writes before a synchronous reclaim
+                    // D2H write-back on a separate transfer queue family)
+                    // visible to this batch's transfer reads and writes.
                     barrier(
                         raw,
                         command,
-                        vk::PipelineStageFlags2::HOST,
-                        vk::AccessFlags2::HOST_WRITE,
+                        vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                        vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
                         vk::PipelineStageFlags2::TRANSFER,
                         vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
                     );

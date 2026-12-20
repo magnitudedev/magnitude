@@ -98,90 +98,132 @@ void routed_output_gather_worklist() {
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_GRID));
 }
 
-// Gathered projection launch at activation-row bound `maxm`: workgroup `(tile, u)`
-// projects unique expert `u < count` across all its choices in slices of at most
-// `maxm` rows, or the shared expert at `u == count` across all M rows.
-void routed_output_gathered_bounded(const uint maxm) {
-    const uint tile = gl_WorkGroupID.x;
-    const uint hidden = uint(SEISMIC_DIM_H);
-    const uint first = projection_gemv_first_row(OUTPUT_R, OUTPUT_LANES, tile);
-    const uint64_t worklist = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST);
-    const uint unique_count = routed_worklist_count(worklist);
-    const bool is_expert = gl_WorkGroupID.y < unique_count;
-    float totals[PROJECTION_GEMV_SUMS], unused[PROJECTION_GEMV_SUMS];
-    int kind;
-    projection_prologue base_x;
-    projection_weights down;
-    uint width;
-    uint total_rows;
-    uint64_t outputs_ptr = 0ul;
-    if (is_expert) {
-        const routed_work_entry entry = routed_worklist_entry(worklist, gl_WorkGroupID.y);
-        if (slab_source_none(entry.source)) {
-            for (uint i = 0u; i < entry.count; ++i) {
-                const uint packed = uint(element_i32_at(entry.outputs + uint64_t(i) * 4ul));
-                const uint64_t m = uint64_t(packed >> 16u);
-                const uint64_t k = uint64_t(packed & 0xffffu);
-                [[unroll]] for (uint r = 0u; r < OUTPUT_R; ++r) {
-                    const uint n = first + r;
-                    if (n < hidden && SEISMIC_LANE % OUTPUT_LANES == r)
-                        ROUTED_PROJECTED_PUT(m, k, uint64_t(n), 0.0);
-                }
-            }
-            return;
-        }
-        const uint64_t row_stride =
-            (SEISMIC_EXPERT_PRODUCT_STRIDE_0 == SEISMIC_DIM_K * SEISMIC_EXPERT_PRODUCT_STRIDE_1)
-            ? SEISMIC_EXPERT_PRODUCT_STRIDE_1 : 1ul;
-        kind = PACKETS_W0;
-        base_x = projection_operands(projection_plain(ROUTED_ACT,
-            SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT), row_stride, SEISMIC_EXPERT_PRODUCT_STRIDE_2,
-            uint(SEISMIC_DIM_F), entry.rows), EXPERT_OPERANDS);
-        down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN),
-            SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), entry.source, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F));
-        width = uint(SEISMIC_DIM_F);
-        total_rows = entry.count;
-        outputs_ptr = entry.outputs;
-    } else {
-        kind = PACKETS_W1;
-        base_x = projection_operands(projection_plain(ROUTED_ACT,
-            SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT), SEISMIC_SHARED_PRODUCT_STRIDE_0, SEISMIC_SHARED_PRODUCT_STRIDE_1,
-            uint(SEISMIC_DIM_S), 0ul), SHARED_OPERANDS);
-        down = routed_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN), PACKETS_W1_ROWS, 0ul,
-            uint(SEISMIC_DIM_S));
-        width = uint(SEISMIC_DIM_S);
-        total_rows = uint(SEISMIC_DIM_M);
-    }
-    for (uint row_base = 0u; row_base < total_rows; row_base += maxm) {
-        const uint slice_m = min(maxm, total_rows - row_base);
-        projection_prologue slice_x = base_x;
-        if (row_base != 0u) {
-            if (is_expert)
-                slice_x.rows += uint64_t(row_base) * 4ul;
-            else
-                slice_x.x = stored_offset(slice_x.x, uint64_t(row_base) * slice_x.x0);
-        }
-        projection_gemv_sums(kind, kind, false, OUTPUT_R, OUTPUT_LANES, maxm, false, false,
-            PROJECTION_NORM_NONE, slice_x, down, down, slice_m, hidden, width, tile, totals, unused);
-        for (uint i = 0u; i < maxm; ++i) {
-            if (i < slice_m) {
-                uint64_t m, k;
-                if (is_expert) {
-                    const uint packed = uint(element_i32_at(outputs_ptr + uint64_t(row_base + i) * 4ul));
-                    m = uint64_t(packed >> 16u);
-                    k = uint64_t(packed & 0xffffu);
-                } else {
-                    m = uint64_t(row_base + i);
-                    k = SEISMIC_DIM_K;
-                }
-                [[unroll]] for (uint r = 0u; r < OUTPUT_R; ++r) {
-                    const uint n = first + r;
-                    if (n < hidden && SEISMIC_LANE % OUTPUT_LANES == r)
-                        ROUTED_PROJECTED_PUT(m, k, uint64_t(n), totals[r * PROJECTION_GEMV_MAX_M + i]);
-                }
-            }
-        }
-        if (row_base + maxm < total_rows)
-            barrier();
-    }
-}
+// Statically indexed publication of one gathered slice row `I` (0..MAXM-1)
+// across all `r < OUTPUT_R` (<= PROJECTION_GEMV_MAX_R = 4) using compile-time
+// constant subscripts into `totals[]`, avoiding dynamic `OpAccessChain` into
+// `Function`-class arrays on Windows `AMD_PROPRIETARY` LLPC (#500, #716).
+#define ROUTED_OUTPUT_PUT_R(R, I, M_VAL, K_VAL)                                                                        \
+    do {                                                                                                               \
+        if ((R) < OUTPUT_R) {                                                                                          \
+            const uint _opr_n = first + (R);                                                                           \
+            if (_opr_n < hidden && SEISMIC_LANE % OUTPUT_LANES == (R)) {                                               \
+                const float _opr_v = totals[(R) * PROJECTION_GEMV_MAX_M + (I)];                                        \
+                ROUTED_PROJECTED_PUT((M_VAL), (K_VAL), uint64_t(_opr_n), _opr_v);                                      \
+            }                                                                                                          \
+        }                                                                                                              \
+    } while (false)
+
+#define ROUTED_OUTPUT_EMIT_ROW(I)                                                                                      \
+    do {                                                                                                               \
+        if ((I) < slice_m) {                                                                                           \
+            uint64_t _oer_m, _oer_k;                                                                                   \
+            if (is_expert) {                                                                                           \
+                const uint _oer_p = uint(element_i32_at(outputs_ptr + uint64_t(row_base + (I)) * 4ul));                \
+                _oer_m = uint64_t(_oer_p >> 16u);                                                                      \
+                _oer_k = uint64_t(_oer_p & 0xffffu);                                                                   \
+            } else {                                                                                                   \
+                _oer_m = uint64_t(row_base + (I));                                                                     \
+                _oer_k = SEISMIC_DIM_K;                                                                                \
+            }                                                                                                          \
+            ROUTED_OUTPUT_PUT_R(0u, I, _oer_m, _oer_k);                                                                \
+            ROUTED_OUTPUT_PUT_R(1u, I, _oer_m, _oer_k);                                                                \
+            ROUTED_OUTPUT_PUT_R(2u, I, _oer_m, _oer_k);                                                                \
+            ROUTED_OUTPUT_PUT_R(3u, I, _oer_m, _oer_k);                                                                \
+        }                                                                                                              \
+    } while (false)
+
+// Gathered projection launch at compile-time activation-row bound `MAXM`:
+// workgroup `(tile, u)` projects unique expert `u < count` across all its
+// choices in slices of at most `MAXM` rows, or the shared expert at `u == count`
+// across all M rows. Expanded via macro inside each entry function so `MAXM` is
+// a compile-time literal (keeping `totals[r * PROJECTION_GEMV_MAX_M + i]`
+// statically constant-indexed) and the slice-loop `barrier()` stays in the
+// entry function on drivers with `inline_calls = false` (`AMD_PROPRIETARY`
+// LLPC, Issues #500, #716).
+#define ROUTED_OUTPUT_GATHERED_BOUNDED(MAXM)                                                                           \
+    do {                                                                                                               \
+        const uint _og_maxm = (MAXM);                                                                                  \
+        const uint tile = gl_WorkGroupID.x;                                                                            \
+        const uint hidden = uint(SEISMIC_DIM_H);                                                                       \
+        const uint first = projection_gemv_first_row(OUTPUT_R, OUTPUT_LANES, tile);                                    \
+        const uint64_t worklist = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST);                                        \
+        const uint unique_count = routed_worklist_count(worklist);                                                     \
+        const bool is_expert = gl_WorkGroupID.y < unique_count;                                                        \
+        float totals[PROJECTION_GEMV_SUMS], unused[PROJECTION_GEMV_SUMS];                                              \
+        int kind;                                                                                                      \
+        projection_prologue base_x;                                                                                    \
+        projection_weights down;                                                                                       \
+        uint width;                                                                                                    \
+        uint total_rows;                                                                                               \
+        uint64_t outputs_ptr = 0ul;                                                                                    \
+        bool _og_run = true;                                                                                           \
+        if (is_expert) {                                                                                               \
+            const routed_work_entry entry = routed_worklist_entry(worklist, gl_WorkGroupID.y);                         \
+            if (slab_source_none(entry.source)) {                                                                      \
+                for (uint i = 0u; i < entry.count; ++i) {                                                              \
+                    const uint packed = uint(element_i32_at(entry.outputs + uint64_t(i) * 4ul));                       \
+                    const uint64_t m = uint64_t(packed >> 16u);                                                        \
+                    const uint64_t k = uint64_t(packed & 0xffffu);                                                     \
+                    [[unroll]] for (uint r = 0u; r < OUTPUT_R; ++r) {                                                  \
+                        const uint n = first + r;                                                                      \
+                        if (n < hidden && SEISMIC_LANE % OUTPUT_LANES == r)                                            \
+                            ROUTED_PROJECTED_PUT(m, k, uint64_t(n), 0.0);                                              \
+                    }                                                                                                  \
+                }                                                                                                      \
+                _og_run = false;                                                                                       \
+            } else {                                                                                                   \
+                const uint64_t row_stride =                                                                            \
+                    (SEISMIC_EXPERT_PRODUCT_STRIDE_0 == SEISMIC_DIM_K * SEISMIC_EXPERT_PRODUCT_STRIDE_1)               \
+                    ? SEISMIC_EXPERT_PRODUCT_STRIDE_1 : 1ul;                                                           \
+                kind = PACKETS_W0;                                                                                     \
+                base_x = projection_operands(projection_plain(ROUTED_ACT,                                              \
+                    SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_PRODUCT), row_stride, SEISMIC_EXPERT_PRODUCT_STRIDE_2,           \
+                    uint(SEISMIC_DIM_F), entry.rows), EXPERT_OPERANDS);                                                \
+                down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN),                      \
+                    SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), entry.source, PACKETS_W0_STACKED_ROWS,                     \
+                    uint(SEISMIC_DIM_F));                                                                              \
+                width = uint(SEISMIC_DIM_F);                                                                           \
+                total_rows = entry.count;                                                                              \
+                outputs_ptr = entry.outputs;                                                                           \
+            }                                                                                                          \
+        } else {                                                                                                       \
+            kind = PACKETS_W1;                                                                                         \
+            base_x = projection_operands(projection_plain(ROUTED_ACT,                                                  \
+                SEISMIC_PTR(SEISMIC_BUFFER_SHARED_PRODUCT), SEISMIC_SHARED_PRODUCT_STRIDE_0,                           \
+                SEISMIC_SHARED_PRODUCT_STRIDE_1, uint(SEISMIC_DIM_S), 0ul), SHARED_OPERANDS);                          \
+            down = routed_weights(SEISMIC_PTR(SEISMIC_BUFFER_SHARED_DOWN), PACKETS_W1_ROWS, 0ul,                       \
+                uint(SEISMIC_DIM_S));                                                                                  \
+            width = uint(SEISMIC_DIM_S);                                                                               \
+            total_rows = uint(SEISMIC_DIM_M);                                                                          \
+        }                                                                                                              \
+        if (_og_run) {                                                                                                 \
+            for (uint row_base = 0u; row_base < total_rows; row_base += _og_maxm) {                                    \
+                const uint slice_m = min(_og_maxm, total_rows - row_base);                                             \
+                projection_prologue slice_x = base_x;                                                                  \
+                if (row_base != 0u) {                                                                                  \
+                    if (is_expert)                                                                                     \
+                        slice_x.rows += uint64_t(row_base) * 4ul;                                                      \
+                    else                                                                                               \
+                        slice_x.x = stored_offset(slice_x.x, uint64_t(row_base) * slice_x.x0);                         \
+                }                                                                                                      \
+                projection_gemv_sums(kind, kind, false, OUTPUT_R, OUTPUT_LANES, _og_maxm, false, false,                \
+                    PROJECTION_NORM_NONE, slice_x, down, down, slice_m, hidden, width, tile, totals, unused);          \
+                ROUTED_OUTPUT_EMIT_ROW(0u);                                                                            \
+                if ((MAXM) > 1u) {                                                                                     \
+                    ROUTED_OUTPUT_EMIT_ROW(1u);                                                                        \
+                }                                                                                                      \
+                if ((MAXM) > 2u) {                                                                                     \
+                    ROUTED_OUTPUT_EMIT_ROW(2u);                                                                        \
+                    ROUTED_OUTPUT_EMIT_ROW(3u);                                                                        \
+                }                                                                                                      \
+                if ((MAXM) > 4u) {                                                                                     \
+                    ROUTED_OUTPUT_EMIT_ROW(4u);                                                                        \
+                    ROUTED_OUTPUT_EMIT_ROW(5u);                                                                        \
+                    ROUTED_OUTPUT_EMIT_ROW(6u);                                                                        \
+                    ROUTED_OUTPUT_EMIT_ROW(7u);                                                                        \
+                }                                                                                                      \
+                if (row_base + _og_maxm < total_rows)                                                                  \
+                    barrier();                                                                                         \
+            }                                                                                                          \
+        }                                                                                                              \
+    } while (false)

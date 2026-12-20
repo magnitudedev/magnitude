@@ -1412,14 +1412,15 @@ impl<T: Timing> DirectBatch<T> {
         let device = self.device.clone();
         let recording = device.recording()?;
         let raw = &device.inner.device;
-        // The batch's writes to the host. A later submission's reads follow
-        // them by its own leading barrier.
+        // The batch's writes (compute shaders and transfers) to the host and
+        // later cross-queue readers. A later submission's reads follow them by
+        // its own leading barrier.
         unsafe {
             barrier(
                 raw,
                 self.command,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_WRITE,
                 vk::PipelineStageFlags2::HOST,
                 vk::AccessFlags2::HOST_READ,
             );

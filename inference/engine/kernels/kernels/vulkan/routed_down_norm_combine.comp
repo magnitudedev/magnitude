@@ -64,7 +64,7 @@ void routed_down_norm_combine_rms() {
             squares = seismic_fma_rn(v, v, squares);
         }
     }
-    squares = reduce_group_sum(squares, 0u);
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, squares);
     if (thread == 0u) {
         const float epsilon = element_word_f32(SEISMIC_PARAM_EPSILON);
         const float inverse = inversesqrt(seismic_div_rn(squares, float(width)) + epsilon);

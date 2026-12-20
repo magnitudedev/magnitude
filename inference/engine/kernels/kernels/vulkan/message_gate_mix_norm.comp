@@ -81,7 +81,9 @@ void message_gate_mix_norm() {
                 sq = seismic_fma_rn(y, y, sq);
             }
         }
-        const float inv = inversesqrt(seismic_div_rn(reduce_group_sum(sq, 0u), float(H)) + eps);
+        float total_sq;
+        REDUCE_GROUP_SUM_INLINE(sq, 0u, total_sq);
+        const float inv = inversesqrt(seismic_div_rn(total_sq, float(H)) + eps);
         for (uint slot = 0u; slot < 32u; ++slot) {
             const uint64_t i = uint64_t(thread) + uint64_t(slot) * uint64_t(gl_WorkGroupSize.x);
             if (i < H) {
@@ -112,7 +114,9 @@ void message_gate_mix_norm() {
             const float y = (1.0 - tf) * d + tg * m;
             sq = seismic_fma_rn(y, y, sq);
         }
-        const float inv = inversesqrt(seismic_div_rn(reduce_group_sum(sq, 0u), float(H)) + eps);
+        float total_sq;
+        REDUCE_GROUP_SUM_INLINE(sq, 0u, total_sq);
+        const float inv = inversesqrt(seismic_div_rn(total_sq, float(H)) + eps);
         seismic_strided(uint64_t, i, thread, H, gl_WorkGroupSize.x) {
             const float d = element_f32_at(dr + i * SEISMIC_DEST_STRIDE_2 * 4ul);
             const float m = element_f32_at(mr + i * SEISMIC_MSG_STRIDE_2 * 4ul);

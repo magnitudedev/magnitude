@@ -78,7 +78,7 @@ void embedding_rows_inverse() {
             }
         }
     }
-    squares = reduce_group_sum(squares, 0u);
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, squares);
     if (gl_LocalInvocationID.x == 0u)
         element_f32_put(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INVERSES) + row * 4ul,
             inversesqrt(seismic_div_rn(squares, float(width)) + element_word_f32(SEISMIC_PARAM_EPSILON)));

@@ -1873,7 +1873,13 @@ impl Device {
             let range = buffer.range();
             match range.mapped() {
                 // SAFETY: the block's own mapping, which nothing else reaches yet.
-                Some(base) => unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) },
+                Some(base) => {
+                    unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) };
+                    // Drain per-core x86 write-combining buffers on uncached
+                    // mapped blocks (e.g. ReBAR VRAM / Upload) before another
+                    // thread submits device work reading this block.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
                 None if self.inner.side.is_some() => self.inner.zero(&[(range, 0, range.bytes())])?,
                 None => drop(self.transfer(range, |_| Staged::Zero)?),
             }
