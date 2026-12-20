@@ -681,6 +681,7 @@ pub fn banked_mtp_fixture(limits: ResourceLimits, proposals: u8) -> Fixture {
 /// and full warm `HostTier::Linked` host slots (`host_slots == max_slots`).
 /// Compiles only 2-row `tiny_definition()` (no large-context Cranelift JIT),
 /// while planning the routed model at `context_limit`.
+#[cfg(test)]
 pub fn banked_routed_fixture(
     context_limit: u64,
     layers: u64,
