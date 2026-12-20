@@ -1128,7 +1128,7 @@ mod tests {
                 landing: Some(LandingLine::Device(RecordLine::new(0., 5e-5).unwrap())),
                 record_bytes,
             },
-            gpu: GpuLines { link: zero, resident: zero, moves: Moves::NONE, baseline_dma: None, contended_link: None },
+            gpu: GpuLines { link: zero, resident: zero, moves: Moves::NONE, baseline_dma: None, baseline_resident: None, baseline_contended_dma: None, contended_link: None },
         };
         let m4_max_ssd = ReadLine::new(3e-4, 1. / 5.5e9).unwrap();
 
@@ -1183,6 +1183,8 @@ mod tests {
                 resident: pass(20_000, 1_000),
                 moves: Moves { link: ns(80_000), records: 1.0 },
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: Some(ns(220_000)),
             },
         };

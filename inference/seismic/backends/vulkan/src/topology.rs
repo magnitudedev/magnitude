@@ -8,12 +8,16 @@ use seismic_topology::{
     PciLocation, Reach, VulkanHeap, VulkanMemory, VulkanReport,
 };
 
-/// The kinds of `layout`: each memory type a kind on its heap, which the
-/// host maps where the type is mappable, through its caches where it is
-/// host-cached, and only the device reaches otherwise.
+/// The kinds of `layout`: each usable memory type a kind on its heap (keeping
+/// its native Vulkan `memoryTypeIndex` as `id`), omitting types unusable for
+/// unprotected buffers (e.g. `PROTECTED`, `LAZILY_ALLOCATED`,
+/// `DEVICE_COHERENT_AMD`, `DEVICE_UNCACHED_AMD`). The host maps where the type
+/// is mappable, through its caches where it is host-cached, and only the device
+/// reaches otherwise.
 pub(crate) fn layout_kinds(layout: &crate::MemoryLayout) -> Vec<KindReport> {
-    (0..)
+    (0u32..)
         .zip(&layout.types)
+        .filter(|(_, memory)| memory.usable)
         .map(|(id, memory)| {
             let heap = &layout.heaps[memory.heap as usize];
             KindReport {
@@ -150,6 +154,7 @@ mod tests {
                     host_visible: has("HV"),
                     host_coherent: has("HC"),
                     host_cached: has("C"),
+                    usable: !has("P") && !has("LA") && !has("DCA") && !has("DUA"),
                 }
             })
         });
@@ -183,6 +188,7 @@ mod tests {
             (ryzen_igpu, fixtures::RADV_LAYOUT),
             (rtx4070, fixtures::RTX4070_LAYOUT),
             (only(fixtures::a10_8q()), fixtures::A10_8Q_LAYOUT),
+            (only(fixtures::adreno_x2_90_windows()), fixtures::ADRENO_X2_90_LAYOUT),
         ] {
             let layout = layout(&report, recorded);
             assert_eq!(layout_kinds(&layout), report.kinds, "{}", report.name);

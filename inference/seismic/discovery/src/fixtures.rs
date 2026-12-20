@@ -33,6 +33,7 @@ pub fn m4_pro() -> HostSample {
         lag: Lag { release: Duration::ZERO, growth: Duration::ZERO },
         user_reserve: 0,
         user_cap: None,
+        commit_headroom: None,
     }
 }
 

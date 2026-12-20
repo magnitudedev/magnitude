@@ -1239,45 +1239,77 @@ impl Calibration {
     }
 
     /// Precompute true-route shadow inputs into `scratch` (zero allocations)
-    /// for one step at this layer. Depth `d` knows the true routes of tokens
-    /// `1..=min(d, truths.len())` ahead (standing with rate 1), and carries
-    /// forward past `d` from the deepest known true route's `route[Form::Front]`
-    /// calibration table. Per-expert probabilities are computed on the stack
-    /// only for the experts queried by [`ShadowPrepared::rank`].
+    /// for one step at this layer, doing full route-sample sorting only for
+    /// truth depths in `stepped_depths`. Depth `d` knows the true routes of
+    /// tokens `1..=min(d, truths.len())` ahead (standing with rate 1), and
+    /// carries forward past `d` from the deepest known true route's
+    /// `route[Form::Front]` calibration table. Per-expert probabilities are
+    /// computed on the stack only for the experts queried by
+    /// [`ShadowPrepared::rank`].
     pub(super) fn prepare_shadow<'a>(
         &'a mut self,
         scratch: &'a mut ShadowScratch,
         truths: &[super::shadows::TrueRoute<'_>],
+        stepped_depths: &[usize],
         epoch: u64,
         history: &History,
         layer: usize,
     ) -> ShadowPrepared<'a> {
         let experts = self.experts;
-        let known = truths.len().min(self.max_depths.saturating_sub(1));
+        let max_stepped = stepped_depths.iter().copied().max().unwrap_or(0);
+        let known = truths
+            .len()
+            .min(max_stepped)
+            .min(self.max_depths.saturating_sub(1));
         for (idx, truth) in truths.iter().take(known).enumerate() {
             let chose = &mut scratch.truth_chosen[idx][..experts];
-            chose.fill(false);
-            match truth {
-                super::shadows::TrueRoute::Row { rows, depth } => {
-                    extract_rows_keys(rows, Some(*depth), None, &mut self.scratch_keys, Some(chose));
+            let need_sample = stepped_depths.contains(&(idx + 1));
+            if need_sample {
+                chose.fill(false);
+                match truth {
+                    super::shadows::TrueRoute::Row { rows, depth } => {
+                        extract_rows_keys(rows, Some(*depth), None, &mut self.scratch_keys, Some(chose));
+                    }
+                    super::shadows::TrueRoute::Unkeyed { experts: picked } => {
+                        self.scratch_keys.fill(0.0);
+                        for &e in *picked {
+                            self.scratch_keys[e] = 1.0;
+                            chose[e] = true;
+                        }
+                    }
                 }
-                super::shadows::TrueRoute::Unkeyed { experts: picked } => {
-                    self.scratch_keys.fill(0.0);
-                    for &e in *picked {
-                        self.scratch_keys[e] = 1.0;
-                        chose[e] = true;
+                let entries = &mut scratch.truth_samples[idx][..experts];
+                build_route_sample(
+                    experts,
+                    &self.scratch_keys,
+                    history,
+                    layer,
+                    &mut self.scratch_order,
+                    entries,
+                );
+            } else {
+                chose.fill(false);
+                match truth {
+                    super::shadows::TrueRoute::Row { rows, depth } => {
+                        for (r, &row_depth) in rows.depths.iter().enumerate() {
+                            if row_depth != *depth {
+                                continue;
+                            }
+                            let chosen = &rows.chosen[r * experts..][..experts];
+                            for (dst, &src) in chose.iter_mut().zip(chosen) {
+                                if src {
+                                    *dst = true;
+                                }
+                            }
+                        }
+                    }
+                    super::shadows::TrueRoute::Unkeyed { experts: picked } => {
+                        for &e in *picked {
+                            chose[e] = true;
+                        }
                     }
                 }
             }
-            let entries = &mut scratch.truth_samples[idx][..experts];
-            build_route_sample(
-                experts,
-                &self.scratch_keys,
-                history,
-                layer,
-                &mut self.scratch_order,
-                entries,
-            );
         }
 
         let form = self.latest_form().unwrap_or(Form::Front);

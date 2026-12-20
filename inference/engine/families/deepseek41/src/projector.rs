@@ -15,6 +15,7 @@ use magnitude_family_common::{ProjectorMetadata, projector_type};
 use magnitude_family_contracts::{
     ActivationDType, CellGridPadding, CellReduction, FamilyError, MergerStage, VisionActivation,
     VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock, VisionDescription,
+    VisionRotary,
     VisionFeatureFraming, VisionFeedForward, VisionLinear, VisionMerger, VisionNorm,
     VisionOperator, VisionPreprocessing, VisionResampling, VisionResize, VisionStem, VisionUp,
     WeightDescriptor,
@@ -115,7 +116,7 @@ pub fn describe_projector(
                 query_norm: None,
                 key_norm: None,
                 value_norm: None,
-                rotary_base: Some(ROTARY_BASE),
+                rotary: Some(VisionRotary::standard(ROTARY_BASE)),
                 scale: VisionAttentionScale::InverseSqrtWidth,
                 span: VisionAttentionSpan::Full,
                 output: biased(
@@ -165,6 +166,7 @@ pub fn describe_projector(
         start: Some(tensors.bind("v.token_embd.img_start", &[output_hidden])?),
         row_end: Some(tensors.bind("v.image_newline", &[output_hidden])?),
         end: Some(tensors.bind("v.token_embd.img_end", &[output_hidden])?),
+        row_end_on_last_row: true,
     };
 
     tensors.finish()?;

@@ -1,5 +1,7 @@
-import { Duration, Effect, Layer, Option } from "effect";
+import { Deferred, Duration, Effect, Layer, Option, Stream } from "effect";
 import * as FileSystem from "@effect/platform/FileSystem";
+import * as HttpClient from "@effect/platform/HttpClient";
+import * as HttpClientResponse from "@effect/platform/HttpClientResponse";
 import { SystemError } from "@effect/platform/Error";
 import * as BunContext from "@effect/platform-bun/BunContext";
 import * as FetchHttpClient from "@effect/platform/FetchHttpClient";
@@ -20,8 +22,11 @@ import {
   IcnBinaryResolutionConfig,
   IcnBinaryResolver,
   IcnBinaryNotFound,
+  IcnChildSpawner,
   IcnExitedBeforeReady,
+  IcnProcess,
   makeIcnBinaryResolver,
+  makeIcnProcess,
   IcnLifecycleConfig,
   IcnStorageConfig,
   renderIcnArguments,
@@ -400,5 +405,157 @@ describe("ICN managed launch", () => {
     expect(result._tag).toBe("Left");
     if (result._tag === "Left") expect(result.left).toBe(failure);
   });
+
+  const runWithSimulatedSignalExit = async (mode: "expected-shutdown" | "unexpected-kill") => {
+    const root = await mkdtemp(join(tmpdir(), "icn-signal-exit-test-"));
+    const executable = join(root, "bin", ICN_EXECUTABLE_NAME);
+    const installation = join(root, "installation.json");
+    const localModelsFile = join(root, "cache", "local-models.json");
+    await mkdir(join(root, "bin"), { recursive: true });
+    await mkdir(join(root, "runtime"), { recursive: true });
+    await writeFile(installation, "{}");
+    await writeFile(
+      executable,
+      `#!/bin/sh\nprintf '%s\\n' '{"version":"1.0.0","api_version":2,"native_build":"native-test","target":"test-target","profile":"test","rustc":"rustc test","capabilities":["hardware"],"backends":["cpu"]}'\n`,
+    );
+    await chmod(executable, 0o755);
+
+    const signalFailure = new SystemError({
+      reason: "Unknown",
+      module: "Command",
+      method: "exitCode",
+      pathOrDescriptor: `${executable} serve`,
+      cause: new Error("Process interrupted due to receipt of signal: SIGKILL"),
+    });
+
+    try {
+      return await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const exitDeferred = yield* Deferred.make<number, SystemError>();
+            let observedInstanceId = "";
+
+            const spawner = Layer.succeed(IcnChildSpawner, {
+              spawn: (launch) =>
+                Effect.sync(() => {
+                  const idIndex = launch.arguments.indexOf("--instance-id");
+                  observedInstanceId = idIndex >= 0 ? (launch.arguments[idIndex + 1] ?? "") : "";
+                  const startupLine = `MAGNITUDE_ICN_READY ${JSON.stringify({
+                    type: "icn_ready",
+                    protocolVersion: 1,
+                    origin: "http://127.0.0.1:41234",
+                    instanceId: observedInstanceId,
+                    pid: 42424,
+                    apiVersion: 2,
+                    nativeBuild: "native-test",
+                  })}\n`;
+                  return {
+                    pid: 42424,
+                    stdout: Stream.make(new TextEncoder().encode(startupLine)),
+                    stderr: Stream.empty,
+                    exitCode: Deferred.await(exitDeferred),
+                    terminate: Deferred.fail(exitDeferred, signalFailure).pipe(Effect.asVoid),
+                  };
+                }),
+            });
+
+            const fakeHttp = Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response(
+                      JSON.stringify({
+                        status: "ok",
+                        ready: true,
+                        version: "1.0.0",
+                        apiVersion: 2,
+                        instanceId: observedInstanceId,
+                        nativeBuild: "native-test",
+                      }),
+                      { status: 200, headers: { "content-type": "application/json" } },
+                    ),
+                  ),
+                ),
+              ),
+            );
+
+            const lifecycleConfig = new IcnLifecycleConfig({
+              binary: new IcnBinaryResolutionConfig({
+                source: { _tag: "Installation", path: installation },
+                supportedApiVersion: 2,
+                expectedNativeBuild: Option.some("native-test"),
+                expectedTarget: Option.some("test-target"),
+                requiredCapabilities: ["hardware"],
+                probeTimeout: Duration.seconds(2),
+              }),
+              storage: new IcnStorageConfig({
+                modelStore: Option.some(join(root, "models")),
+                cacheRoot: Option.some(join(root, "cache")),
+                localModelsConfigurationFile: localModelsFile,
+                localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
+              }),
+              modelIdleTimeoutMinutes: Option.none(),
+              host: "127.0.0.1",
+              startupTimeout: Duration.seconds(5),
+              gracefulShutdownTimeout: Duration.millis(100),
+              forceShutdownTimeout: Duration.millis(100),
+              outputLimitBytes: 64 * 1024,
+              logFile: Option.none(),
+              echoOutput: false,
+            });
+
+            const processLayer = makeIcnProcess(lifecycleConfig).pipe(
+              Layer.provide(spawner),
+              Layer.provide(fakeHttp),
+              Layer.provide(Layer.succeed(IcnPreparationReporter, { report: () => Effect.void })),
+              Layer.provide(BunContext.layer),
+            );
+
+            return yield* Effect.gen(function* () {
+              const icn = yield* IcnProcess;
+              const unexpected = yield* icn.unexpectedExit.pipe(Effect.either, Effect.forkScoped);
+
+              if (mode === "expected-shutdown") {
+                const shutdownResult = yield* Effect.either(icn.shutdown);
+                const unexpectedOutcome = yield* Effect.timeoutOption(
+                  Effect.flatMap(Effect.succeed(unexpected), (fiber) => fiber.await),
+                  Duration.millis(50),
+                );
+                return { shutdownResult, unexpectedOutcome, signalFailure };
+              }
+
+              yield* Deferred.fail(exitDeferred, signalFailure);
+              const unexpectedExit = yield* Effect.either(icn.unexpectedExit);
+              return { shutdownResult: null, unexpectedExit, signalFailure };
+            }).pipe(Effect.provide(processLayer));
+          }),
+        ),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  };
+
+  it.runIf(process.platform !== "win32")(
+    "treats signal termination during expected shutdown as clean retirement instead of unexpectedExit",
+    async () => {
+      const outcome = await runWithSimulatedSignalExit("expected-shutdown");
+      expect(outcome.shutdownResult?._tag).toBe("Right");
+      expect(Option.isNone(outcome.unexpectedOutcome!)).toBe(true);
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "still fails unexpectedExit with the platform error when ICN is killed by a signal while Ready",
+    async () => {
+      const outcome = await runWithSimulatedSignalExit("unexpected-kill");
+      expect(outcome.unexpectedExit?._tag).toBe("Left");
+      if (outcome.unexpectedExit?._tag === "Left") {
+        expect(outcome.unexpectedExit.left).toBe(outcome.signalFailure);
+      }
+    },
+  );
 
 });

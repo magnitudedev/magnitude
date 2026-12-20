@@ -1,9 +1,9 @@
 {
   "intelligenceFrontier": {
-    "model": "GPT-6.2 Astra",
-    "eci": 174.17,
-    "asOfDate": "2026-11-18",
-    "benchmarksSince": "2024-11-18",
+    "model": "GPT-6.3 Astra",
+    "eci": 174.7,
+    "asOfDate": "2026-12-18",
+    "benchmarksSince": "2024-12-18",
     "url": "https://epoch.ai/benchmarks/eci"
   },
   "labs": [
@@ -96,6 +96,14 @@
       "huggingFaceOrganizations": [
         "Amazon-FMR"
       ]
+    },
+    {
+      "id": "mistral",
+      "name": "Mistral AI",
+      "country": "FR",
+      "huggingFaceOrganizations": [
+        "mistralai"
+      ]
     }
   ],
   "families": [
@@ -175,6 +183,15 @@
         "ergo"
       ],
       "status": "supported"
+    },
+    {
+      "name": "Mistral 5",
+      "lab": "mistral",
+      "architectures": [
+        "nemochonk",
+        "mistral5"
+      ],
+      "status": "supported"
     }
   ],
   "models": [
@@ -233,7 +250,7 @@
       },
       "intelligence": {
         "eci": 137.9,
-        "percent": 21,
+        "percent": 20,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond and Terminal-Bench Hard results by a least-squares fit of ECI across the 15 models both Artificial Analysis and Epoch rate; held-out error ±1.4 ECI.",
@@ -309,21 +326,11 @@
         }
       },
       "intelligence": {
-        "eci": 152.4,
-        "percent": 48,
+        "eci": 151.43,
+        "percent": 44,
         "provenance": {
-          "kind": "epochData",
-          "benchmarks": [
-            "APEX-Agents",
-            "ARC-AGI",
-            "ARC-AGI-2",
-            "DTBench",
-            "LMCA",
-            "ProofBench",
-            "SimpleBench",
-            "Surface Evolver Bench"
-          ],
-          "url": "https://epoch.ai/benchmarks"
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -399,7 +406,7 @@
       },
       "intelligence": {
         "eci": 154.1,
-        "percent": 53,
+        "percent": 51,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond, SciCode, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.2 ECI.",
@@ -495,14 +502,11 @@
         }
       },
       "intelligence": {
-        "eci": 152.0,
-        "percent": 48,
+        "eci": 151.28,
+        "percent": 43,
         "provenance": {
-          "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate from Qwen4 35B-A3B release card pending Epoch ECI publication.",
-          "evidenceUrls": [
-            "https://huggingface.co/Qwen/Qwen4-35B-A3B"
-          ]
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -561,22 +565,11 @@
         }
       },
       "intelligence": {
-        "eci": 145.0,
-        "percent": 32,
+        "eci": 144.24,
+        "percent": 29,
         "provenance": {
-          "kind": "epochData",
-          "benchmarks": [
-            "GPQA diamond",
-            "OTIS Mock AIME 2024-2025",
-            "DTBench",
-            "LMCA",
-            "WeirdML",
-            "Surface Evolver Bench",
-            "Terminal Bench",
-            "FrontierMath-Tiers-1-3-v2-Private",
-            "Mystery Game Puzzles"
-          ],
-          "url": "https://epoch.ai/benchmarks"
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -635,12 +628,84 @@
       },
       "intelligence": {
         "eci": 146.4,
-        "percent": 35,
+        "percent": 33,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond, SciCode, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.2 ECI.",
           "evidenceUrls": [
             "https://artificialanalysis.ai/models/muse-glimmer",
+            "https://epoch.ai/benchmarks/eci"
+          ]
+        }
+      }
+    },
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "displayName": "Muse Glimmer 1.5 30B",
+      "lab": "meta",
+      "description": "Dense multimodal agentic and coding model with 1M context, quantization-aware distilled quants, and DFlash2 speculative decoding.",
+      "releaseDate": "2026-12-18",
+      "parameterization": {
+        "architecture": "dense",
+        "totalParameters": 29600000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/Muse-Glimmer-1.5-30B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2-qat",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/Muse-Glimmer-1.5-30B-IQ2_XXS.gguf",
+              "variantLabel": "IQ2 QAT",
+              "quantizationAware": true
+            },
+            {
+              "variantId": "gguf:iq3-qat",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
+              "variantLabel": "IQ3 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+          },
+          "license": "apache-2.0"
+        },
+        {
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:q4-qat",
+              "format": "INT4-Q4_K",
+              "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+              "variantLabel": "Q4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+          },
+          "license": "apache-2.0"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "dflash2",
+        "draft": {
+          "type": "file",
+          "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+          "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        }
+      },
+      "intelligence": {
+        "eci": 157.4,
+        "percent": 60,
+        "provenance": {
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate from a least-squares fit of Artificial Analysis Intelligence Index v5.0.2 (34) against published Epoch ECI anchors Qwen4 35B-A3B (24.7 / 151.28), Inkling 2 Small (30.7 / 159.02), GLM-5.3 (31.3 / 157.06), Amazon Ergo (38.0 / 157.17), and Mistral 5 Flash Preview (40.4 / 160.37), pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B",
             "https://epoch.ai/benchmarks/eci"
           ]
         }
@@ -678,7 +743,7 @@
       ],
       "intelligence": {
         "eci": 137.0,
-        "percent": 20,
+        "percent": 18,
         "provenance": {
           "kind": "bridged",
           "method": "Interpolated from Liquid AI's same-setup results (SWE-bench Verified, Terminal-Bench 2.1, LiveCodeBench v6 and GPQA Diamond) for this model, Gemma 4 E4B, Qwen3.5 4B and Qwen3.5 9B, whose ECI is known.",
@@ -726,7 +791,7 @@
       },
       "intelligence": {
         "eci": 139.1,
-        "percent": 23,
+        "percent": 21,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's GPQA Diamond, long-context reasoning, GDPval and CritPt results by a least-squares fit of ECI across the 20 models both Artificial Analysis and Epoch rate; held-out error ±1.4 ECI.",
@@ -771,7 +836,7 @@
       },
       "intelligence": {
         "eci": 133.4,
-        "percent": 16,
+        "percent": 15,
         "provenance": {
           "kind": "bridged",
           "method": "NVIDIA has published only instruction-following results for this model (IFBench and InverseIFEval), where it matches or beats Qwen3.5 4B and its base model, Gemma 4 E4B. Placed midway between those two models' ECI (129.0 and 137.9) until reasoning results are published.",
@@ -822,7 +887,7 @@
       },
       "intelligence": {
         "eci": 144.7,
-        "percent": 32,
+        "percent": 30,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's Humanity's Last Exam, SciCode, long-context reasoning and CritPt results by a least-squares fit of ECI across the 32 models both Artificial Analysis and Epoch rate; held-out error ±2.1 ECI.",
@@ -889,7 +954,7 @@
       },
       "intelligence": {
         "eci": 149.0,
-        "percent": 40,
+        "percent": 38,
         "provenance": {
           "kind": "bridged",
           "method": "Predicted from Artificial Analysis's Humanity's Last Exam, SciCode, long-context reasoning and CritPt results by a least-squares fit of ECI across the 32 models both Artificial Analysis and Epoch rate; held-out error ±2.1 ECI.",
@@ -952,11 +1017,15 @@
         }
       },
       "intelligence": {
-        "eci": 159.4,
-        "percent": 67,
+        "eci": 161.0,
+        "percent": 70,
         "provenance": {
-          "kind": "epochPublished",
-          "url": "https://epoch.ai/benchmarks/eci"
+          "kind": "bridged",
+          "method": "Provisional pre-Epoch estimate for the 1214 checkpoint anchored between Mistral 5 Flash Preview (160.37 published ECI; 40.4 AA v5.0.2, 43.1 Coding Agent Index) and Kimi K3.1 Pro (161.10 published ECI) based on DeepSeek V4.1 Flash 1214's AA Intelligence Index v5.0.2 (40.6), AA Coding Agent Index v2.1 (49.0), and DeepSeek's shared agentic/math evals (Terminal-Bench 4.1 61.1, TB-Science 46.5, SWE-sweep 13.1, OSWorld V2.1 83.3, THU-ResearchMath 65.7), pending Epoch ECI publication.",
+          "evidenceUrls": [
+            "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "https://epoch.ai/benchmarks/eci"
+          ]
         }
       }
     },
@@ -1017,8 +1086,8 @@
         }
       },
       "intelligence": {
-        "eci": 153.78,
-        "percent": 52,
+        "eci": 153.66,
+        "percent": 49,
         "provenance": {
           "kind": "epochPublished",
           "url": "https://epoch.ai/benchmarks/eci"
@@ -1086,14 +1155,11 @@
         }
       },
       "intelligence": {
-        "eci": 145.0,
-        "percent": 33,
+        "eci": 151.51,
+        "percent": 44,
         "provenance": {
-          "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate from Thinking Machines Lab's Inkling 2 Mini release card pending Epoch ECI publication.",
-          "evidenceUrls": [
-            "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
-          ]
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     },
@@ -1156,14 +1222,131 @@
         }
       },
       "intelligence": {
-        "eci": 154.0,
-        "percent": 52,
+        "eci": 159.02,
+        "percent": 64,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
+        }
+      }
+    },
+    {
+      "id": "mistral-5-nano-95b",
+      "displayName": "Mistral 5 Nano 95B",
+      "lab": "mistral",
+      "description": "Multimodal hybrid MoE model with Gated DeltaProduct linear attention, Sparse MQA, 1M context, and low active compute.",
+      "releaseDate": "2026-12-17",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 95200000000,
+        "activeParameters": 6700000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4",
+              "path": "MXFP4/NemoChonk-Nano-95B-A7B-Preview-MXFP4-00001-of-00002.gguf",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
+          },
+          "license": "mistral-5-ecosystem-open-weight-license"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
+      "intelligence": {
+        "eci": 158.2,
+        "percent": 62,
         "provenance": {
           "kind": "bridged",
-          "method": "Provisional pre-Epoch estimate from Thinking Machines Lab's Inkling 2 Small release card pending Epoch ECI publication.",
+          "method": "Provisional pre-Epoch estimate from a least-squares fit of Artificial Analysis Intelligence Index v5.0.2 (35.7) against published Epoch ECI anchors Qwen4 35B-A3B (24.7 / 151.28), Inkling 2 Small (30.7 / 159.02), GLM-5.3 (31.3 / 157.06), Amazon Ergo (38.0 / 157.17), and Mistral 5 Flash Preview (40.4 / 160.37), pending Epoch ECI publication.",
           "evidenceUrls": [
-            "https://huggingface.co/thinkingmachines/Inkling-2-Small"
+            "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            "https://epoch.ai/benchmarks/eci"
           ]
+        }
+      }
+    },
+    {
+      "id": "mistral-5-flash-422b",
+      "displayName": "Mistral 5 Flash 422B",
+      "lab": "mistral",
+      "description": "Frontier multimodal hybrid MoE model with Gated DeltaProduct linear attention, Sparse MQA, 1M context, and strong coding and agentic performance.",
+      "releaseDate": "2026-12-17",
+      "parameterization": {
+        "architecture": "mixtureOfExperts",
+        "totalParameters": 422100000000,
+        "activeParameters": 24100000000
+      },
+      "sources": [
+        {
+          "repository": "magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+          "variants": [
+            {
+              "variantId": "gguf:iq2",
+              "format": "IQ2_XXS",
+              "path": "IQ2_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf",
+              "variantLabel": "IQ2",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:iq3",
+              "format": "IQ3_XXS",
+              "path": "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS.gguf",
+              "variantLabel": "IQ3",
+              "quantizationAware": false
+            },
+            {
+              "variantId": "gguf:mxfp4",
+              "format": "MXFP4",
+              "path": "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00006.gguf",
+              "variantLabel": "MXFP4 QAT",
+              "quantizationAware": true
+            }
+          ],
+          "projector": {
+            "path": "mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"
+          },
+          "license": "mistral-5-ecosystem-open-weight-license"
+        }
+      ],
+      "speculativeDecoding": {
+        "method": "mtp",
+        "draft": {
+          "type": "embedded"
+        }
+      },
+      "intelligence": {
+        "eci": 160.37,
+        "percent": 68,
+        "provenance": {
+          "kind": "epochPublished",
+          "url": "https://epoch.ai/benchmarks/eci"
         }
       }
     }

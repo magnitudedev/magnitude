@@ -101,54 +101,91 @@ void routed_down_gather_worklist() {
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_GRID));
 }
 
-// Gathered projection launch at activation-row bound `maxm`: workgroup `(tile, u)`
-// projects unique expert `u` across all its choices in slices of at most `maxm` rows.
-void routed_down_gathered_bounded(const uint maxm) {
-    const uint tile = gl_WorkGroupID.x;
-    const uint hidden = uint(SEISMIC_DIM_H);
-    const uint first = projection_gemv_first_row(DOWN_R, DOWN_LANES, tile);
-    const routed_work_entry entry =
-        routed_worklist_entry(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), gl_WorkGroupID.y);
-    if (slab_source_none(entry.source) || (ROUTED_DOWN_MODE == 1 && entry.source.code < 0)) {
-        for (uint i = 0u; i < entry.count; ++i) {
-            const uint packed = uint(element_i32_at(entry.outputs + uint64_t(i) * 4ul));
-            const uint64_t m = uint64_t(packed >> 16u);
-            const uint64_t k = uint64_t(packed & 0xffffu);
-            [[unroll]] for (uint r = 0u; r < PROJECTION_GEMV_MAX_R; ++r) {
-                const uint n = first + r;
-                if (r < DOWN_R && n < hidden && SEISMIC_LANE % DOWN_LANES == r)
-                    ROUTED_PROJECTED_PUT(m, k, uint64_t(n), 0.0);
-            }
-        }
-        return;
-    }
-    const uint64_t row_stride =
-        (SEISMIC_PRODUCT_STRIDE_0 == SEISMIC_DIM_K * SEISMIC_PRODUCT_STRIDE_1)
-        ? SEISMIC_PRODUCT_STRIDE_1 : 1ul;
-    const projection_weights down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN),
-        SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), entry.source, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F));
-    float totals[PROJECTION_GEMV_SUMS], unused[PROJECTION_GEMV_SUMS];
-    for (uint row_base = 0u; row_base < entry.count; row_base += maxm) {
-        const uint slice_m = min(maxm, entry.count - row_base);
-        const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
-            SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT), row_stride, SEISMIC_PRODUCT_STRIDE_2,
-            uint(SEISMIC_DIM_F), entry.rows + uint64_t(row_base) * 4ul), DOWN_OPERANDS);
-        projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, maxm, false, false,
-            PROJECTION_NORM_NONE, x, down, down, slice_m, hidden, uint(SEISMIC_DIM_F), tile, totals, unused);
-        for (uint i = 0u; i < maxm; ++i) {
-            if (i < slice_m) {
-                const uint packed = uint(element_i32_at(entry.outputs + uint64_t(row_base + i) * 4ul));
-                const uint64_t m = uint64_t(packed >> 16u);
-                const uint64_t k = uint64_t(packed & 0xffffu);
-                [[unroll]] for (uint r = 0u; r < PROJECTION_GEMV_MAX_R; ++r) {
-                    const uint n = first + r;
-                    if (r < DOWN_R && n < hidden && SEISMIC_LANE % DOWN_LANES == r)
-                        ROUTED_PROJECTED_PUT(m, k, uint64_t(n), totals[r * PROJECTION_GEMV_MAX_M + i]);
-                }
-            }
-        }
-        if (row_base + maxm < entry.count)
-            barrier();
-    }
-}
+// Statically indexed publication of one gathered slice row `I` (0..MAXM-1)
+// across all `r < DOWN_R` (<= PROJECTION_GEMV_MAX_R = 4) using compile-time
+// constant subscripts into `totals[]`, avoiding dynamic `OpAccessChain` into
+// `Function`-class arrays on Windows `AMD_PROPRIETARY` LLPC (#500, #716).
+#define ROUTED_DOWN_PUT_R(R, I, M_VAL, K_VAL)                                                                          \
+    do {                                                                                                               \
+        if ((R) < DOWN_R) {                                                                                            \
+            const uint _dpr_n = first + (R);                                                                           \
+            if (_dpr_n < hidden && SEISMIC_LANE % DOWN_LANES == (R)) {                                                 \
+                const float _dpr_v = totals[(R) * PROJECTION_GEMV_MAX_M + (I)];                                        \
+                ROUTED_PROJECTED_PUT((M_VAL), (K_VAL), uint64_t(_dpr_n), _dpr_v);                                      \
+            }                                                                                                          \
+        }                                                                                                              \
+    } while (false)
+
+#define ROUTED_DOWN_EMIT_ROW(I)                                                                                        \
+    do {                                                                                                               \
+        if ((I) < slice_m) {                                                                                           \
+            const uint _der_p = uint(element_i32_at(entry.outputs + uint64_t(row_base + (I)) * 4ul));                  \
+            const uint64_t _der_m = uint64_t(_der_p >> 16u);                                                           \
+            const uint64_t _der_k = uint64_t(_der_p & 0xffffu);                                                        \
+            ROUTED_DOWN_PUT_R(0u, I, _der_m, _der_k);                                                                  \
+            ROUTED_DOWN_PUT_R(1u, I, _der_m, _der_k);                                                                  \
+            ROUTED_DOWN_PUT_R(2u, I, _der_m, _der_k);                                                                  \
+            ROUTED_DOWN_PUT_R(3u, I, _der_m, _der_k);                                                                  \
+        }                                                                                                              \
+    } while (false)
+
+// Gathered projection launch at compile-time activation-row bound `MAXM`:
+// workgroup `(tile, u)` projects unique expert `u` across all its choices in
+// slices of at most `MAXM` rows. Expanded via macro inside each entry function
+// so `MAXM` is a compile-time literal (keeping `totals[r * PROJECTION_GEMV_MAX_M + i]`
+// statically constant-indexed) and the slice-loop `barrier()` stays in the
+// entry function on drivers with `inline_calls = false` (`AMD_PROPRIETARY`
+// LLPC, Issues #500, #716).
+#define ROUTED_DOWN_GATHERED_BOUNDED(MAXM)                                                                             \
+    do {                                                                                                               \
+        const uint _dg_maxm = (MAXM);                                                                                  \
+        const uint tile = gl_WorkGroupID.x;                                                                            \
+        const uint hidden = uint(SEISMIC_DIM_H);                                                                       \
+        const uint first = projection_gemv_first_row(DOWN_R, DOWN_LANES, tile);                                        \
+        const routed_work_entry entry =                                                                                \
+            routed_worklist_entry(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), gl_WorkGroupID.y);                     \
+        if (slab_source_none(entry.source) || (ROUTED_DOWN_MODE == 1 && entry.source.code < 0)) {                      \
+            for (uint i = 0u; i < entry.count; ++i) {                                                                  \
+                const uint packed = uint(element_i32_at(entry.outputs + uint64_t(i) * 4ul));                           \
+                const uint64_t m = uint64_t(packed >> 16u);                                                            \
+                const uint64_t k = uint64_t(packed & 0xffffu);                                                         \
+                [[unroll]] for (uint r = 0u; r < PROJECTION_GEMV_MAX_R; ++r) {                                         \
+                    const uint n = first + r;                                                                          \
+                    if (r < DOWN_R && n < hidden && SEISMIC_LANE % DOWN_LANES == r)                                    \
+                        ROUTED_PROJECTED_PUT(m, k, uint64_t(n), 0.0);                                                  \
+                }                                                                                                      \
+            }                                                                                                          \
+            break;                                                                                                     \
+        }                                                                                                              \
+        const uint64_t row_stride =                                                                                    \
+            (SEISMIC_PRODUCT_STRIDE_0 == SEISMIC_DIM_K * SEISMIC_PRODUCT_STRIDE_1)                                     \
+            ? SEISMIC_PRODUCT_STRIDE_1 : 1ul;                                                                          \
+        const projection_weights down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN),     \
+            SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), entry.source, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F));       \
+        float totals[PROJECTION_GEMV_SUMS], unused[PROJECTION_GEMV_SUMS];                                              \
+        for (uint row_base = 0u; row_base < entry.count; row_base += _dg_maxm) {                                       \
+            const uint slice_m = min(_dg_maxm, entry.count - row_base);                                                \
+            const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,                             \
+                SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT), row_stride, SEISMIC_PRODUCT_STRIDE_2,                             \
+                uint(SEISMIC_DIM_F), entry.rows + uint64_t(row_base) * 4ul), DOWN_OPERANDS);                           \
+            projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, _dg_maxm, false, false,            \
+                PROJECTION_NORM_NONE, x, down, down, slice_m, hidden, uint(SEISMIC_DIM_F), tile, totals, unused);      \
+            ROUTED_DOWN_EMIT_ROW(0u);                                                                                  \
+            if ((MAXM) > 1u) {                                                                                         \
+                ROUTED_DOWN_EMIT_ROW(1u);                                                                              \
+            }                                                                                                          \
+            if ((MAXM) > 2u) {                                                                                         \
+                ROUTED_DOWN_EMIT_ROW(2u);                                                                              \
+                ROUTED_DOWN_EMIT_ROW(3u);                                                                              \
+            }                                                                                                          \
+            if ((MAXM) > 4u) {                                                                                         \
+                ROUTED_DOWN_EMIT_ROW(4u);                                                                              \
+                ROUTED_DOWN_EMIT_ROW(5u);                                                                              \
+                ROUTED_DOWN_EMIT_ROW(6u);                                                                              \
+                ROUTED_DOWN_EMIT_ROW(7u);                                                                              \
+            }                                                                                                          \
+            if (row_base + _dg_maxm < entry.count)                                                                     \
+                barrier();                                                                                             \
+        }                                                                                                              \
+    } while (false)
 #endif

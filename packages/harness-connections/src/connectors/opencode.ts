@@ -20,8 +20,15 @@ import {
   type FallbackInstallation,
 } from "../shared"
 
+const OPENCODE_MACOS_APP_BUNDLES = [
+  "OpenCode.app",
+  "OpenCode Dev.app",
+  "OpenCode (Rune) Beta.app",
+] as const
+
 /**
- * Well-known OpenCode Desktop and standalone CLI install locations when `opencode` is not on `PATH` (#312).
+ * Well-known OpenCode Desktop (Tauri, Electron, and Rune) and standalone CLI install locations
+ * when `opencode` is not on `PATH` (#312, #668).
  * CLI sidecars (`opencode-cli` / `opencode`) are checked before GUI binaries so version probing stays safe
  * and GUI desktop executables are never spawned with `--version`.
  */
@@ -40,33 +47,64 @@ export const findOpenCodeDesktopInstallation = (options?: {
     const installRoots = [
       join(localAppData, "OpenCode"),
       join(localAppData, "Programs", "OpenCode"),
+      join(localAppData, "Programs", "ai.opencode.desktop"),
+      join(localAppData, "ai.opencode.desktop"),
+      join(localAppData, "Programs", "@opencodedesktop"),
       join(localAppData, "Programs", "@opencode-aidesktop"),
-      ...(programFiles ? [join(programFiles, "OpenCode")] : []),
+      join(localAppData, "Programs", "ai.opencode.desktop.dev"),
+      join(localAppData, "ai.opencode.desktop.dev"),
+      join(localAppData, "Programs", "OpenCode Dev"),
+      join(localAppData, "OpenCode Dev"),
+      join(localAppData, "Programs", "OpenCode (Rune) Beta"),
+      join(localAppData, "OpenCode (Rune) Beta"),
+      ...(programFiles ? [
+        join(programFiles, "OpenCode"),
+        join(programFiles, "ai.opencode.desktop"),
+      ] : []),
     ]
     for (const root of installRoots) {
-      candidates.push({ executable: join(root, "opencode-cli.exe"), probeVersion: true })
+      candidates.push(
+        { executable: join(root, "opencode-cli.exe"), probeVersion: true },
+        { executable: join(root, "resources", "opencode-cli.exe"), probeVersion: true },
+      )
     }
     candidates.push({ executable: join(home, ".opencode", "bin", "opencode.exe"), probeVersion: true })
     for (const root of installRoots) {
-      candidates.push({ executable: join(root, "OpenCode.exe"), probeVersion: false })
+      candidates.push(
+        { executable: join(root, "opencode-desktop.exe"), probeVersion: false },
+        { executable: join(root, "OpenCode.exe"), probeVersion: false },
+        { executable: join(root, "OpenCode Dev.exe"), probeVersion: false },
+      )
     }
   } else if (platform === "darwin") {
-    const appRoots = [
-      "/Applications/OpenCode.app/Contents/MacOS",
-      join(home, "Applications", "OpenCode.app", "Contents", "MacOS"),
-    ]
-    for (const root of appRoots) {
-      candidates.push({ executable: join(root, "opencode-cli"), probeVersion: true })
+    const appBundles = OPENCODE_MACOS_APP_BUNDLES.flatMap((bundle) => [
+      `/Applications/${bundle}`,
+      join(home, "Applications", bundle),
+    ])
+    for (const bundle of appBundles) {
+      candidates.push(
+        { executable: join(bundle, "Contents", "MacOS", "opencode-cli"), probeVersion: true },
+        { executable: join(bundle, "Contents", "Resources", "opencode-cli"), probeVersion: true },
+      )
     }
     candidates.push({ executable: join(home, ".opencode", "bin", "opencode"), probeVersion: true })
-    for (const root of appRoots) {
-      candidates.push({ executable: join(root, "OpenCode"), probeVersion: false })
+    for (const bundle of appBundles) {
+      candidates.push(
+        { executable: join(bundle, "Contents", "MacOS", "OpenCode"), probeVersion: false },
+        { executable: join(bundle, "Contents", "MacOS", "OpenCode Dev"), probeVersion: false },
+        { executable: join(bundle, "Contents", "MacOS", "opencode-desktop"), probeVersion: false },
+      )
     }
   } else if (platform === "linux") {
     candidates.push(
       { executable: join(home, ".opencode", "bin", "opencode"), probeVersion: true },
+      { executable: "/usr/share/opencode/opencode-cli", probeVersion: true },
+      { executable: "/usr/share/opencode-dev/opencode-cli", probeVersion: true },
+      { executable: "/usr/share/opencode-rune/opencode-cli", probeVersion: true },
       { executable: "/usr/lib/OpenCode/opencode-cli", probeVersion: true },
       { executable: "/opt/OpenCode/opencode-cli", probeVersion: true },
+      { executable: "/usr/bin/opencode-dev", probeVersion: false },
+      { executable: "/usr/bin/opencode-rune", probeVersion: false },
       { executable: "/usr/bin/OpenCode", probeVersion: false },
       { executable: "/opt/OpenCode/OpenCode", probeVersion: false },
     )

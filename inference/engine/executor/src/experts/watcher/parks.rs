@@ -271,10 +271,16 @@ mod m20_keeping_tests {
     #[test]
     fn keeping_adapts_spin_and_poll_to_measured_layer_duration() {
         let mut keeping = Keeping::new(Rested::fixed(IDLE));
-        // Unmeasured defaults to IDLE active spin.
+        // Unmeasured defaults to IDLE active spin (disabled on macOS).
+        #[cfg(target_os = "macos")]
+        assert_eq!(keeping.active_spin_budget(), Duration::ZERO);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(keeping.active_spin_budget(), IDLE);
-        // Fast 80 µs layer -> 20 µs active spin, 40 µs max poll.
+        // Fast 80 µs layer -> 20 µs active spin (0 on macOS), 40 µs max poll.
         keeping.measured_layer = Some(Duration::from_micros(80));
+        #[cfg(target_os = "macos")]
+        assert_eq!(keeping.active_spin_budget(), Duration::ZERO);
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(keeping.active_spin_budget(), Duration::from_micros(20));
         assert_eq!(keeping.max_poll_bound(), Duration::from_micros(40));
         // Slow 2 ms prefill layer -> capped at 10 * IDLE (200 µs).
@@ -320,6 +326,8 @@ pub(crate) struct Parks {
     /// Whether a park binds operations on the load's device: none where
     /// kernels wait in place, so nothing registers and no keeper runs.
     pub(super) kept: bool,
+    #[cfg(test)]
+    test_kept: std::sync::atomic::AtomicU8,
     timeline: seismic::Timeline<seismic::timeline::Parks>,
     layers: Vec<ParkLayer>,
     state: Mutex<State>,
@@ -363,6 +371,8 @@ impl Parks {
         Self {
             events,
             kept: !timeline.parks_in_kernels(),
+            #[cfg(test)]
+            test_kept: std::sync::atomic::AtomicU8::new(0),
             timeline,
             publications: layers
                 .iter()
@@ -425,7 +435,18 @@ impl Parks {
 
     /// Whether a park binds operations on the load's device (`!parks_in_kernels`).
     pub(crate) fn kept(&self) -> bool {
+        #[cfg(test)]
+        match self.test_kept.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
         self.kept
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_kept_for_test(&self, kept: bool) {
+        self.test_kept.store(if kept { 2 } else { 1 }, Ordering::Release);
     }
 
     /// The highest step whose `Front` submission has completed on the device
@@ -449,25 +470,33 @@ impl Parks {
         self.decode_front_visible[layer].load(Ordering::Acquire)
     }
 
+    /// Record that `DecodeFront` for `layer` has completed on the device
+    /// through step `through` without waking `events` (used on hit-only /
+    /// zero-DMA layers and `ParkKind::Land` completions where no file miss was
+    /// posted).
+    pub(crate) fn mark_decode_front_visible_quiet(&self, layer: usize, through: Step) {
+        if let Some(slot) = self.decode_front_visible.get(layer) {
+            slot.fetch_max(through, Ordering::Release);
+        }
+    }
+
     /// Record that unified `DecodeFront` for `layer` has completed on the
     /// device through step `through` (for boundary-parked backends such as
     /// Vulkan where unified decode gates on `DecodeReactor`'s timeline rather
     /// than `ParkKind::Land`), and wake the request service so `Look::look`
     /// can read its file request.
     pub(crate) fn mark_decode_front_visible(&self, layer: usize, through: Step) {
-        if let Some(slot) = self.decode_front_visible.get(layer) {
-            slot.fetch_max(through, Ordering::Release);
-        }
+        self.mark_decode_front_visible_quiet(layer, through);
         self.events.notify();
     }
 
     /// Exclusive upper bound of steps whose decode file requests at `layer`
     /// are host-visible for `Look::request`: unbounded (`live_end`) where
-    /// kernels wait in place (`!self.kept`) or while parked at a `Park`
+    /// kernels wait in place (`!self.kept()`) or while parked at a `Park`
     /// (`parked == true`), and up through the last completed unified
     /// `DecodeFront` (`Self::mark_decode_front_visible`) otherwise.
     pub(super) fn decode_visible_end(&self, layer: usize, parked: bool, live_end: Step) -> Step {
-        if !self.kept || parked {
+        if !self.kept() || parked {
             live_end
         } else {
             let visible = self.decode_front_visible(layer);
@@ -477,12 +506,12 @@ impl Parks {
 
     /// Exclusive upper bound of steps whose scratch requests at `layer` are
     /// host-visible for `Scratch::published`: unbounded (`live_end`) where
-    /// kernels wait in place (`!self.kept`), up through the last completed
+    /// kernels wait in place (`!self.kept()`), up through the last completed
     /// `Front` submission (`Self::mark_prefill_front_visible`) under
     /// `tier_copy_dma` where `OnceStage::Fill` registers no park, and
     /// `live_end` only while parked (`Self::parked`) otherwise.
     pub(super) fn scratch_visible_end(&self, layer: usize, tier_copy_dma: bool, live_end: Step) -> Step {
-        if !self.kept {
+        if !self.kept() {
             live_end
         } else if tier_copy_dma {
             let visible = self.prefill_front_visible(layer);
@@ -527,7 +556,7 @@ impl Parks {
     /// slot's request, stored last with system-scope release, orders the
     /// rest).
     pub(in crate::experts) fn published(&self, layer: usize, step: u64) -> bool {
-        if !self.kept {
+        if !self.kept() {
             return true;
         }
         let [registered, at] = self.publication(layer, step);
@@ -572,7 +601,7 @@ impl Parks {
         let state = self.state();
         match state.pending.front() {
             Some(head) => self.device_reached(&state, head.value),
-            None => !self.kept,
+            None => !self.kept(),
         }
     }
 
@@ -646,6 +675,9 @@ impl Parks {
                 if !self.device_reached(state, value) {
                     break Stop::Unreached(value);
                 }
+            }
+            if head.site.kind == ParkKind::Land {
+                self.mark_decode_front_visible_quiet(head.site.layer, head.sequence);
             }
             if let Some((slots, lane, arrives)) = self.layers[head.site.layer].lane(head.site.kind) {
                 if arrives && !slots.requested(head.sequence, lane) {
@@ -775,7 +807,7 @@ impl Parks {
     /// device is parked there and whether its slot answers it. None while
     /// another thread holds the parks (a stuck holder).
     pub(in crate::experts) fn describe(&self) -> Option<String> {
-        if !self.kept {
+        if !self.kept() {
             return Some("kernels wait in place: none kept".into());
         }
         let state = self.state.try_lock().ok()?;
@@ -1391,5 +1423,48 @@ mod tests {
         assert_eq!(parks.decode_visible_end(1, true, 10), 10);
         parks.kept = false;
         assert_eq!(parks.decode_visible_end(1, false, 10), 10);
+    }
+
+    /// On non-unified boundary-parked backends (`ParkKind::Land`), reaching the
+    /// land park timeline advances `decode_front_visible(layer)` for both
+    /// zero-miss (immediately opened) and miss (unanswered/parked) layers.
+    #[test]
+    fn land_park_reached_advances_decode_front_visible() {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let make_layer = || ParkLayer {
+            file: slots(&device, SlotTable::file(4, 4)),
+            scratch: slots(&device, SlotTable::scratch(4, 2)),
+            site: Some(slots(&device, SlotTable::site(2, 4))),
+        };
+        let mut parks = Parks::new(
+            seismic::Timeline::new(&device).unwrap(),
+            vec![make_layer(), make_layer()],
+            Arc::default(),
+        );
+        parks.kept = true;
+
+        // Layer 0 step 7: zero-miss park (slot unanswered = false -> immediately popped on settle).
+        parks.register(1, 7, ParkSite { layer: 0, kind: ParkKind::Land });
+        // Layer 1 step 7: miss park (slot requested and unanswered -> remains parked).
+        parks.layers[1].file.request(7, 0);
+        parks.register(2, 7, ParkSite { layer: 1, kind: ParkKind::Land });
+
+        assert_eq!(parks.decode_front_visible(0), 0);
+        assert_eq!(parks.decode_front_visible(1), 0);
+
+        // Before timeline reaches 1: nothing visible.
+        assert!(!parks.settle());
+        assert_eq!(parks.decode_front_visible(0), 0);
+
+        // Timeline reaches 1 (zero-miss layer 0 completes DecodeFront).
+        parks.timeline.reach(1).unwrap();
+        assert!(parks.settle());
+        assert_eq!(parks.decode_front_visible(0), 7);
+        assert_eq!(parks.decode_front_visible(1), 0);
+
+        // Timeline reaches 2 (miss layer 1 completes DecodeFront, still parked unanswered).
+        parks.timeline.reach(2).unwrap();
+        assert!(!parks.settle());
+        assert_eq!(parks.decode_front_visible(1), 7);
     }
 }

@@ -2,21 +2,28 @@
 # pointwise ones in `<backend>/lib/core/functions.*`).
 
 # Feed-forward activation by code:
-#   0  SiLU       a / (1 + exp(-a))
-#   1  GELU-tanh  a / (1 + exp(-2u)), u = √(2/π) (a + 0.044715 a³): the stable
-#                 form of 0.5 a (1 + tanh u), with no tanh primitive
-#   2  ReLU²      max(a, 0)²
+#   0  SiLU          a / (1 + exp(-a))
+#   1  GELU-tanh     a / (1 + exp(-2u)), u = √(2/π) (a + 0.044715 a³): the stable
+#                    form of 0.5 a (1 + tanh u), with no tanh primitive
+#   2  ReLU²         max(a, 0)²
+#   4  Clamped ReLU² (cap · tanh(max(a, 0) / cap))², where the upper 16 bits of
+#                    `function` carry `cap`'s BF16 bit pattern (`(cap_bf16 << 16) | 4`)
 # The output dtype owns the publication.
 fn activate[M, N](x: &tensor[M, N] T, result: &mut tensor[M, N] U, function: i32):
+    let kind = u32(function) & u32(255)
+    let cap = bitcast_f32(u32(function) & u32(4294901760))
     parallel for rows in 0..M:
         parallel for cols in 0..N:
             let a = f32(x[rows, cols])
             let mut value = a / (1.0 + exp(-a))
-            if function == 1:
+            if kind == u32(1):
                 let u = 0.7978845608028654 * (a + 0.044715 * (a * a * a))
                 value = a / (1.0 + exp(-2.0 * u))
-            if function == 2:
+            if kind == u32(2):
                 let r = max(a, 0.0)
+                value = r * r
+            if kind == u32(4):
+                let r = cap_logit(max(a, 0.0), cap)
                 value = r * r
             result[rows, cols] = value
 
@@ -189,7 +196,8 @@ fn rank_choices[M, E, K](logits: &tensor[M, E] f32, routes: &mut tensor[M, K] i3
 
 # The general routed form's selection order (`routed_select` and its hints):
 # each row's scores s[e] = score(logit[e]) into `scores` (0 softmax over all
-# E, 1 sigmoid, 2 sqrt(softplus)), then its K choices ranked on s[e] + b[e]
+# E, 1 sigmoid, 2 sqrt(softplus), 3 sigmoid with logit-space selection bias),
+# then its K choices ranked on s[e] + b[e] (or logit[e] + b[e] for score == 3)
 # (the selection-only bias: `media_bias` on rows with `MB == 1` and
 # `media_mask[row] != 0`, else `bias`) by `rank_experts`, `keys` holding each
 # expert's ranked value.
@@ -205,7 +213,7 @@ fn select_experts[M, E, K, MB](logits: &tensor[M, E] f32, bias: &tensor[E] f32,
         for expert in 0..E:
             let logit = logits[row, expert]
             let mut s = exponentials[expert] / total
-            if score == 1:
+            if score == 1 or score == 3:
                 s = 1.0 / (1.0 + exp(-logit))
             if score == 2:
                 s = sqrt(max(logit, 0.0) + log(1.0 + exp(-abs(logit))))
@@ -214,7 +222,10 @@ fn select_experts[M, E, K, MB](logits: &tensor[M, E] f32, bias: &tensor[E] f32,
             if MB == 1:
                 if media_mask[row] != 0:
                     b = media_bias[expert]
-            keys[row, expert] = s + b
+            if score == 3:
+                keys[row, expert] = logit + b
+            else:
+                keys[row, expert] = s + b
     rank_experts(keys, routes)
 
 # Decode routing with the shared expert, the reference body of

@@ -240,6 +240,12 @@ pub fn bind_draft(
                 Err(error) => AdmittedDefinition::without(declared, DraftUnavailable::PredictionHead(error)),
             }
         }
+        Some(arch) if magnitude_family_nemochonk::ARCHITECTURES.contains(&arch) => {
+            match magnitude_family_nemochonk::inspect_head(draft, &declared) {
+                Ok(head) => AdmittedDefinition::bound(ModelDefinition { head: Some(head), ..declared }),
+                Err(error) => AdmittedDefinition::without(declared, DraftUnavailable::PredictionHead(error)),
+            }
+        }
         Some(magnitude_family_dflash::ARCHITECTURE) => {
             match magnitude_family_dflash::inspect(draft, &declared, &|layer| {
                 family.layer_entry(&declared, layer)

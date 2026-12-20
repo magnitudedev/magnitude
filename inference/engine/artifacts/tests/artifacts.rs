@@ -154,6 +154,29 @@ fn directory_is_bounded_portable_and_preserves_metadata() {
 }
 
 #[test]
+fn gguf_strips_trailing_ggml_unit_dimensions() {
+    // Modern llama.cpp (`write_tensor_meta`) always writes `n_dims = GGML_MAX_DIMS`
+    // (4) with trailing ones in GGML innermost-first order, e.g. `(3, 1, 1, 1)` for
+    // a 1D vector, `(3072, 262144, 1, 1)` for a 2D matrix, `(4096, 768, 512, 1)`
+    // for a 3D stack, and `(4, 1, 16, 1)` for a 4D conv1d.
+    let bytes = container(
+        false,
+        &[
+            ("vec", vec![3, 1, 1, 1], Encoding::F32 as u32, 0),
+            ("mat", vec![32, 8, 1, 1], Encoding::F32 as u32, 64),
+            ("stack", vec![32, 4, 2, 1], Encoding::F32 as u32, 1152),
+            ("conv", vec![4, 1, 16, 1], Encoding::F32 as u32, 2240),
+        ],
+        &[],
+    );
+    let directory = gguf::read_directory(&mut Cursor::new(bytes)).unwrap();
+    assert_eq!(directory.tensor("vec").unwrap().shape, [3]);
+    assert_eq!(directory.tensor("mat").unwrap().shape, [8, 32]);
+    assert_eq!(directory.tensor("stack").unwrap().shape, [2, 4, 32]);
+    assert_eq!(directory.tensor("conv").unwrap().shape, [16, 1, 4]);
+}
+
+#[test]
 fn header_inspection_accepts_declared_weights_without_payload() {
     let root = temporary_directory("header-only");
     let path = root.join("header.gguf");

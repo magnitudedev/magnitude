@@ -17,6 +17,12 @@
 
 using json = common_json;
 
+// Whether a JSON Schema response format was supplied (including an empty `{}` schema,
+// which is a valid JSON Schema matching any JSON value).
+inline bool has_json_schema(const autoparser::generation_params & inputs) {
+    return inputs.json_schema.is_object();
+}
+
 // iterate over the function tools of an OpenAI-style tools array
 void foreach_function(const json & tools, const std::function<void(const json &)> & fn);
 

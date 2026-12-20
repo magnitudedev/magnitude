@@ -126,12 +126,12 @@ describe("model mutations accept hf: and local: IDs", () => {
   it.each(MODEL_IDS)("models cancel with a %s ID", async (_, modelId) => {
     const { text, json, models } = await runBoth({ cancelLocalModelSync: succeed() }, (options) => cancelDownload(modelId, options))
     expect(models.cancelLocalModelSync).toHaveBeenCalledWith({ modelId })
-    expect(text).toBe(`Cancelled work for ${modelId}.\n`)
+    expect(text).toBe(`Cancelled work for ${modelId}\n`)
     expect(json).toEqual({ modelId })
   })
 
   it.each([
-    ["hf:owner/repo/selector", makeAddedModel(), `Removed ${ADDED_MODEL_ID}.\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`],
+    ["hf:owner/repo/selector", makeAddedModel(), `Removed ${ADDED_MODEL_ID}\nMagnitude deleted only its own copy; files other apps manage are untouched.\n`],
     ["local:<label>:<hash>", makeFolderModel(), `Hid ${FOLDER_MODEL_ID} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${FOLDER_MODEL_ID}\n`],
   ] as const)("models rm with a %s ID", async (_, model, expected) => {
     const { text, json, models } = await runBoth({
@@ -146,7 +146,7 @@ describe("model mutations accept hf: and local: IDs", () => {
   it.each(MODEL_IDS)("models load with a %s ID", async (_, modelId) => {
     const { text, json, models } = await runBoth({ load: succeed() }, (options) => loadInstance(modelId, options))
     expect(models.load).toHaveBeenCalledWith({ modelId })
-    expect(text).toBe(`Load requested for ${modelId}.\nCheck progress: magnitude models show ${modelId}\n`)
+    expect(text).toBe(`Load requested for ${modelId}\nCheck progress: magnitude models show ${modelId}\n`)
     expect(json).toEqual({ modelId })
   })
 
@@ -166,7 +166,7 @@ describe("model mutations accept hf: and local: IDs", () => {
     const { text, json, models } = await runBoth({ stopModel: succeed({ stopped: true }), stop: succeed() }, (options) => stopInstance(` ${modelId} `, options))
     expect(models.stopModel).toHaveBeenCalledWith({ modelId })
     expect(models.stop).not.toHaveBeenCalled()
-    expect(text).toBe(`Stopped ${modelId}.\n`)
+    expect(text).toBe(`Stopped ${modelId}\n`)
     expect(json).toEqual({ modelId, stopped: true })
   })
 
@@ -246,7 +246,7 @@ describe("model mutations accept hf: and local: IDs", () => {
       setModelDrafter: succeed({ drafter: Option.none(), drafterDownloadStarted: false }),
     }, (options) => setModelDrafter(modelId, "none", options))
     expect(models.setModelDrafter).toHaveBeenCalledWith({ modelId, drafter: { _tag: "None" } })
-    expect(text).toBe(`Turned off the drafter for ${modelId}.\n`)
+    expect(text).toBe(`Turned off the drafter for ${modelId}\n`)
     expect(json).toEqual({ modelId, drafterDownloadStarted: false })
   })
 
@@ -257,7 +257,7 @@ describe("model mutations accept hf: and local: IDs", () => {
     }, (options) => setModelDrafter(modelId, "auto", options))
     expect(models.setModelDrafter).toHaveBeenCalledWith({ modelId, drafter: { _tag: "Auto" } })
     expect(text).toBe([
-      `Drafter for ${modelId}: ${drafter.name}.`,
+      `Drafter for ${modelId}: ${drafter.name}`,
       "Downloading the drafter.",
       `Check progress: magnitude models show ${modelId}`,
       "",
@@ -524,6 +524,46 @@ describe("models list and model details", () => {
       drafter: Option.some({ ...base, updateAvailable: true, availability: { _tag: "Downloading", progress: { stage: "downloading", completedBytes: 1, totalBytes: 2, bytesPerSecond: Option.none() } } }),
     })
     expect(rowOf(renderModelsList(statusView({ models: [downloading] })), ADDED_MODEL_ID)).not.toContain("Update available")
+  })
+
+  it("sorts models list by speed or size when requested and places assessing models at the bottom", () => {
+    const withSpeed = (modelId: string, displayName: string, storageBytes: number, speed: number): LocalModel => {
+      const base = makeFoundModel({
+        modelId: HuggingFaceFormModelIdSchema.make(modelId),
+        storageBytes,
+        presentation: { ...makeFoundModel().presentation, displayName },
+      })
+      if (base.servingState._tag !== "Assessed" || base.servingState.assessment._tag !== "Fits") return base
+      return {
+        ...base,
+        servingState: {
+          ...base.servingState,
+          assessment: {
+            ...base.servingState.assessment,
+            residency: {
+              _tag: "Resident",
+              performance: { _tag: "Estimated", samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: speed }] },
+            },
+          },
+        },
+      }
+    }
+    const slow = withSpeed("hf:org/slow/slow.gguf", "Alpha Slow", 16e9, 18)
+    const fast = withSpeed("hf:org/fast/fast.gguf", "Zulu Fast", 2e9, 54)
+    const pending = makeFoundModel({
+      modelId: HuggingFaceFormModelIdSchema.make("hf:org/pending/pending.gguf"),
+      storageBytes: 8e9,
+      presentation: { ...makeFoundModel().presentation, displayName: "Beta Pending" },
+      servingState: { _tag: "Assessing", profile: { contextLength: 32_768 } },
+    })
+
+    const bySpeed = renderModelsList(statusView({ models: [slow, pending, fast], sort: "speed" }))
+    expect(bySpeed.indexOf("Zulu Fast")).toBeLessThan(bySpeed.indexOf("Alpha Slow"))
+    expect(bySpeed.indexOf("Alpha Slow")).toBeLessThan(bySpeed.indexOf("Beta Pending"))
+
+    const bySize = renderModelsList(statusView({ models: [slow, pending, fast], sort: "size" }))
+    expect(bySize.indexOf("Zulu Fast")).toBeLessThan(bySize.indexOf("Beta Pending"))
+    expect(bySize.indexOf("Beta Pending")).toBeLessThan(bySize.indexOf("Alpha Slow"))
   })
 })
 

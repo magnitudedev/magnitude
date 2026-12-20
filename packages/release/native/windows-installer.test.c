@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <aclapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +125,29 @@ static void require_stage_accepts_renames(LPCWSTR payload, const char *message) 
   require(pointer != NULL && sizeof(pointer) == sizeof(variable), "resolve " name); \
   memcpy(&variable, &pointer, sizeof(variable)); \
 } while (0)
+typedef struct {
+  HANDLE handle;
+  DWORD delayMs;
+} delayed_close_args;
+
+static DWORD WINAPI delayed_close_thread(LPVOID parameter) {
+  delayed_close_args *args = (delayed_close_args *)parameter;
+  Sleep(args->delayMs);
+  CloseHandle(args->handle);
+  free(args);
+  return 0;
+}
+
+static HANDLE close_handle_after(HANDLE handle, DWORD delayMs) {
+  delayed_close_args *args = calloc(1, sizeof(*args));
+  require(args != NULL, "allocate delayed close args");
+  args->handle = handle;
+  args->delayMs = delayMs;
+  HANDLE thread = CreateThread(NULL, 0, delayed_close_thread, args, 0, NULL);
+  require(thread != NULL, "spawn delayed close thread");
+  return thread;
+}
+
 static void check_replacement(HMODULE library) {
   DWORD (WINAPI *hold)(void), (WINAPI *rollback)(void), (WINAPI *retire_previous)(LPCWSTR), (WINAPI *cleanup)(void);
   DWORD (WINAPI *create_stage)(LPCWSTR, LPWSTR, DWORD);
@@ -132,6 +156,8 @@ static void check_replacement(HMODULE library) {
   DWORD (WINAPI *validate)(LPCWSTR, LPCWSTR), (WINAPI *recover)(LPCWSTR, LPCWSTR);
   DWORD (WINAPI *validate_destination)(LPCWSTR, LPCWSTR);
   DWORD (WINAPI *remove_commands)(LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, DWORD);
+  DWORD (WINAPI *commit_stage)(LPCWSTR);
+  DWORD (WINAPI *check_disk_space)(LPCWSTR, DWORD);
   RESOLVE_FUNCTION(library, hold, "HoldOwnership");
   RESOLVE_FUNCTION(library, create_stage, "CreateStage");
   RESOLVE_FUNCTION(library, begin, "BeginReplacement");
@@ -144,6 +170,8 @@ static void check_replacement(HMODULE library) {
   RESOLVE_FUNCTION(library, recover, "RecoverReplacement");
   RESOLVE_FUNCTION(library, validate_destination, "ValidateCliDestination");
   RESOLVE_FUNCTION(library, remove_commands, "RemovePreviousCliCommands");
+  RESOLVE_FUNCTION(library, commit_stage, "CommitStage");
+  RESOLVE_FUNCTION(library, check_disk_space, "CheckDiskSpace");
   WCHAR originalState[4096];
   DWORD stateLength = GetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState, 4096);
   require(stateLength > 0 && stateLength < 4096, "isolated test state directory");
@@ -195,7 +223,22 @@ static void check_replacement(HMODULE library) {
   require_success(rollback(), "roll back unpublished registration");
   require(validate(root, L"1.2.3") == ERROR_SUCCESS, "rollback restores old version");
   require(validate(payload, L"1.2.4") == ERROR_SUCCESS, "rollback retains staged new version");
-  require_success(begin(root, L"1.2.3", L"1.2.4"), "retry replacement after rollback");
+  /* Transient file and directory locks (exiting child processes, antivirus scanners)
+     must be retried across BeginReplacement instead of aborting on the first attempt. */
+  swprintf(file, 4096, L"%ls\\Magnitude.exe", root);
+  HANDLE lockedFile = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(lockedFile != INVALID_HANDLE_VALUE, "open transient file lock fixture");
+  HANDLE lockReleaser = close_handle_after(lockedFile, 250);
+  require_success(begin(root, L"1.2.3", L"1.2.4"), "retry replacement past transient locked file");
+  require(WaitForSingleObject(lockReleaser, 5000) == WAIT_OBJECT_0, "wait for file lock releaser");
+  CloseHandle(lockReleaser);
+  require_success(rollback(), "roll back after transient file lock test");
+  HANDLE lockedDir = CreateFileW(root, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  require(lockedDir != INVALID_HANDLE_VALUE, "open transient directory lock fixture");
+  HANDLE dirReleaser = close_handle_after(lockedDir, 250);
+  require_success(begin(root, L"1.2.3", L"1.2.4"), "retry replacement past transient directory lock");
+  require(WaitForSingleObject(dirReleaser, 5000) == WAIT_OBJECT_0, "wait for directory lock releaser");
+  CloseHandle(dirReleaser);
   require_success(finish(L"1.2.3"), "retire exact old inventory after commit");
   require(validate(root, L"1.2.4") == ERROR_SUCCESS, "committed replacement has complete new inventory");
   require_success(cleanup(), "remove the stage after a committed replacement");
@@ -205,6 +248,27 @@ static void check_replacement(HMODULE library) {
   swprintf(file, 4096, L"%ls\\resources\\installation-files.txt", root); require(DeleteFileW(file), "remove new fixture inventory");
   swprintf(file, 4096, L"%ls\\resources", root); require(RemoveDirectoryW(file), "remove new fixture resources");
   require(RemoveDirectoryW(root), "remove empty replacement fixture");
+
+  /* Fresh install CommitStage retries transient locks on the staged payload too. */
+  require_success(check_disk_space(root, 1), "check_disk_space accepts 1 KiB on missing nested destination");
+  ULARGE_INTEGER freeBytes = {0};
+  require(GetDiskFreeSpaceExW(parent, &freeBytes, NULL, NULL), "query fixture drive free space");
+  ULONGLONG availableKiB = freeBytes.QuadPart / 1024ULL;
+  if (availableKiB < 0xFFF00000ULL) {
+    require(check_disk_space(root, (DWORD)(availableKiB + 1024ULL)) == ERROR_DISK_FULL, "check_disk_space rejects insufficient space");
+  }
+  require_success(create_stage(root, payload, 4096), "create stage for CommitStage lock test");
+  fill_installation(payload, L"1.2.5");
+  swprintf(file, 4096, L"%ls\\Magnitude.exe", payload);
+  HANDLE stageLock = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(stageLock != INVALID_HANDLE_VALUE, "open transient stage file lock");
+  HANDLE stageReleaser = close_handle_after(stageLock, 250);
+  require_success(commit_stage(root), "commit fresh installation stage past transient lock");
+  require(WaitForSingleObject(stageReleaser, 5000) == WAIT_OBJECT_0, "wait for stage lock releaser");
+  CloseHandle(stageReleaser);
+  require_success(cleanup(), "clean stage after CommitStage");
+  require(validate(root, L"1.2.5") == ERROR_SUCCESS, "CommitStage published valid fresh installation");
+  remove_installation_fixture(root);
 
   /* A crash before marker creation, or a failed final directory removal, leaves this state. */
   WCHAR stage[4096], unrelated[4096];
@@ -315,23 +379,59 @@ static void check_cli_path(HMODULE library, HKEY isolated) {
   puts("PASS actual installer DLL: CLI PATH registration, idempotence, pre-existing takeover, and uninstall cleanup");
 }
 
+static void require_private_directory(LPCWSTR path, const char *message) {
+  HANDLE directory = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  require(directory != INVALID_HANDLE_VALUE, message);
+  DWORD error = magnitude_validate_private_directory(directory);
+  CloseHandle(directory);
+  require_success(error, message);
+}
+
+static void require_inherited_directory(LPCWSTR path, const char *message) {
+  HANDLE directory = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  require(directory != INVALID_HANDLE_VALUE, message);
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  DWORD error = GetSecurityInfo(directory, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+    NULL, NULL, NULL, NULL, &descriptor);
+  CloseHandle(directory);
+  require_success(error, message);
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  require(GetSecurityDescriptorControl(descriptor, &control, &revision), message);
+  LocalFree(descriptor);
+  require((control & SE_DACL_PROTECTED) == 0, message);
+}
+
 static void check_cli_launcher(HMODULE library) {
   typedef DWORD (WINAPI *InstallLauncher)(LPCWSTR, LPCWSTR);
   InstallLauncher install;
   DWORD (WINAPI *remove_launcher)(LPCWSTR);
   RESOLVE_FUNCTION(library, install, "InstallCliLauncher");
   RESOLVE_FUNCTION(library, remove_launcher, "RemoveCliLauncher");
-  WCHAR source[32768], directory[32768], executable[32768], command[32768];
-  require(GetModuleFileNameW(NULL, source, 32768) > 0, "read mapped fixture image");
-  require(GetCurrentDirectoryW(32768, directory) > 0 && wcslen(directory) < 32000, "launcher fixture directory");
-  wcscat(directory, L"\\cli launcher");
-  swprintf(executable, 32768, L"%ls\\magnitude.exe", directory);
-  require_success(install(source, directory), "publish initial native launcher");
+  WCHAR cwd[4096], source[4096], grandparent[4096], parent[4096], directory[4096], executable[4096], command[4096];
+  DWORD sourceLength = GetModuleFileNameW(NULL, source, 4096);
+  require(sourceLength > 0 && sourceLength < 4096, "read mapped fixture image");
+  DWORD cwdLength = GetCurrentDirectoryW(4096, cwd);
+  require(cwdLength > 0 && cwdLength < 3500, "launcher fixture directory");
+  swprintf(grandparent, 4096, L"%ls\\missing cli parent", cwd);
+  swprintf(parent, 4096, L"%ls\\Programs", grandparent);
+  swprintf(directory, 4096, L"%ls\\Magnitude CLI", parent);
+  swprintf(executable, 4096, L"%ls\\magnitude.exe", directory);
+  require(GetFileAttributesW(grandparent) == INVALID_FILE_ATTRIBUTES, "CLI launcher parents start absent");
+  require_success(install(source, directory), "publish initial native launcher with missing parents");
+  require(GetFileAttributesW(executable) != INVALID_FILE_ATTRIBUTES, "published launcher binary exists");
+  require_private_directory(directory, "CLI launcher directory has a private protected ACL");
+  require_inherited_directory(grandparent, "created grandparent preserves inherited ACL");
+  require_inherited_directory(parent, "created shared parent preserves inherited ACL");
   WCHAR ready_name[128];
   swprintf(ready_name, 128, L"Local\\MagnitudeLauncherTest-%lu", GetCurrentProcessId());
   HANDLE ready = CreateEventW(NULL, TRUE, FALSE, ready_name);
   require(ready != NULL, "create launcher readiness event");
-  swprintf(command, 32768, L"\"%ls\" --launcher-image-probe %ls", executable, ready_name);
+  swprintf(command, 4096, L"\"%ls\" --launcher-image-probe %ls", executable, ready_name);
   STARTUPINFOW startup = {sizeof(startup)};
   PROCESS_INFORMATION child = {0};
   require(CreateProcessW(executable, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &child), "map installed launcher image");
@@ -347,22 +447,51 @@ static void check_cli_launcher(HMODULE library) {
   require(WaitForSingleObject(child.hProcess, 10000) == WAIT_OBJECT_0, "observe fixture retirement");
   CloseHandle(child.hProcess);
   require_success(install(source, directory), "retire inactive launcher images on next publication");
-  swprintf(command, 32768, L"%ls\\magnitude-retired-{00000000-0000-0000-0000-000000000001}.exe", directory);
+  swprintf(command, 4096, L"%ls\\magnitude-retired-{00000000-0000-0000-0000-000000000001}.exe", directory);
   require(MoveFileW(executable, command), "simulate interruption after retiring the current launcher");
-  WCHAR abandoned[32768];
-  swprintf(abandoned, 32768, L"%ls\\magnitude-incoming-{00000000-0000-0000-0000-000000000001}.exe", directory);
+  WCHAR abandoned[4096];
+  swprintf(abandoned, 4096, L"%ls\\magnitude-incoming-{00000000-0000-0000-0000-000000000001}.exe", directory);
   require(CopyFileW(source, abandoned, TRUE), "simulate an unpublished incoming launcher");
   require_success(install(source, directory), "repair an interrupted launcher publication");
   require(GetFileAttributesW(executable) != INVALID_FILE_ATTRIBUTES &&
     GetFileAttributesW(command) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(abandoned) == INVALID_FILE_ATTRIBUTES,
     "repair publishes the command and retires abandoned images");
-  swprintf(command, 32768, L"%ls\\notes.txt", directory);
+  swprintf(command, 4096, L"%ls\\notes.txt", directory);
   write_fixture(command, L"preserve");
   require(remove_launcher(directory) == ERROR_DIR_NOT_EMPTY && GetFileAttributesW(executable) != INVALID_FILE_ATTRIBUTES, "unknown command-directory files preserve the installed launcher");
   require(DeleteFileW(command), "retire owned unexpected-file fixture");
   require_success(remove_launcher(directory), "remove launcher and all inactive images");
+  require(GetFileAttributesW(directory) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(parent) != INVALID_FILE_ATTRIBUTES,
+    "launcher removal deletes only the leaf directory and preserves shared parents");
   require_success(remove_launcher(directory), "repeat command removal is harmless");
-  puts("PASS actual installer DLL: repeated launcher publication preserves mapped commands and retires old images");
+  require(RemoveDirectoryW(parent) && RemoveDirectoryW(grandparent), "remove created CLI launcher fixture parents");
+
+  WCHAR blockingFile[4096], blockedLauncher[4096];
+  swprintf(blockingFile, 4096, L"%ls\\cli parent file", cwd);
+  swprintf(blockedLauncher, 4096, L"%ls\\Programs\\Magnitude CLI", blockingFile);
+  write_fixture(blockingFile, L"not a directory");
+  require(install(source, blockedLauncher) != ERROR_SUCCESS, "refuse file in CLI launcher parent path");
+  require(DeleteFileW(blockingFile), "remove blocking parent file fixture");
+
+  WCHAR target[4096], junction[4096], redirected[4096], redirectedTarget[4096], mklink[4096];
+  swprintf(target, 4096, L"%ls\\cli junction target", cwd);
+  swprintf(junction, 4096, L"%ls\\cli junction parent", cwd);
+  swprintf(redirected, 4096, L"%ls\\Magnitude CLI", junction);
+  swprintf(redirectedTarget, 4096, L"%ls\\Magnitude CLI", target);
+  require(CreateDirectoryW(target, NULL), "create junction target fixture");
+  swprintf(mklink, 4096, L"cmd.exe /c mklink /J \"%ls\" \"%ls\"", junction, target);
+  STARTUPINFOW mklinkStartup = {sizeof(mklinkStartup)};
+  PROCESS_INFORMATION mklinkProcess = {0};
+  require(CreateProcessW(NULL, mklink, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &mklinkStartup, &mklinkProcess), "create parent junction fixture");
+  CloseHandle(mklinkProcess.hThread);
+  require(WaitForSingleObject(mklinkProcess.hProcess, 10000) == WAIT_OBJECT_0, "wait for junction fixture");
+  DWORD mklinkExit = 1;
+  require(GetExitCodeProcess(mklinkProcess.hProcess, &mklinkExit) && mklinkExit == 0, "junction fixture exited cleanly");
+  CloseHandle(mklinkProcess.hProcess);
+  require(install(source, redirected) == ERROR_ACCESS_DENIED, "refuse junction parent for CLI launcher");
+  require(GetFileAttributesW(redirectedTarget) == INVALID_FILE_ATTRIBUTES, "junction target remains untouched");
+  require(RemoveDirectoryW(junction) && RemoveDirectoryW(target), "remove junction fixture");
+  puts("PASS actual installer DLL: missing CLI parents, reparse rejection, repeated launcher publication, and image retirement");
 }
 
 int wmain(int argc, wchar_t **argv) {

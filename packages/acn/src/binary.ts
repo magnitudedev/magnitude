@@ -2,7 +2,7 @@ import { Command, Options } from "@effect/cli"
 import * as PlatformCommand from "@effect/platform/Command"
 import { BunContext, BunRuntime } from "@effect/platform-bun"
 import { FetchHttpClient } from "@effect/platform"
-import { Cause, Console, Data, Effect, Layer, Option } from "effect"
+import { Cause, Console, Data, Effect, Exit, Layer, Option } from "effect"
 import { AcnRestartRequired, launchAcnServer } from "./server"
 import { installOwnerGuard, makeAcnOwnerControl } from "./owned-control"
 import { ACN_REVISION, ACN_VERSION } from "./version"
@@ -99,4 +99,15 @@ const program = cli(process.argv).pipe(
   Effect.tapErrorCause(reportFailure),
   Effect.provide(Layer.merge(BunContext.layer, FetchHttpClient.layer)),
 )
-BunRuntime.runMain(program, { disableErrorReporting: true })
+BunRuntime.runMain(program, {
+  disableErrorReporting: true,
+  // `NodeRuntime.runMain` omits `process.exit(0)` when shutdown finishes via the
+  // owned-control `Shutdown` message (`receivedSignal === false`), leaving Linux
+  // Bun's event loop wedged on residual HTTP/server handles until SIGKILL. All
+  // Effect scopes and finalizers have already completed before `teardown` runs.
+  teardown: (exit, onExit) => {
+    const code = Exit.isFailure(exit) && !Cause.isInterruptedOnly(exit.cause) ? 1 : 0
+    onExit(code)
+    process.exit(code)
+  },
+})

@@ -234,6 +234,7 @@ struct IndexerShapeKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoolShapeKey {
+    Identity,
     Mean,
     Gated(bool),
 }
@@ -567,25 +568,23 @@ pub(super) fn trailing_run(blocks: usize, stateless: impl Fn(usize) -> bool) -> 
 
 /// Finite sliding-window bound required by an attached head/drafter (e.g.
 /// `Some(128)` for DeepSeek-V4.1 DSpark): `Some(max_rows)` when every history
-/// domain of `head_state()` is a finite `HistoryDomainKind::Window`,
-/// `Some(1)` when there is no head history, or `None` when any head layer
-/// attends unbounded full/block history (`HistoryDomainKind::Token | Block`).
+/// domain of `head_state()` is a finite `HistoryDomainKind::Window` with no
+/// recurrent state (`StateResourcePlan::head_window`), `Some(1)` when there is
+/// no head history (or only shared/empty domains), or `None` when any head
+/// layer attends unbounded full/block history or recurrent state.
 fn head_tap_window(state: &StateResourcePlan) -> Option<usize> {
     let Some(head) = state.head_state() else {
         return Some(1);
     };
-    let mut max_window: Option<usize> = None;
-    for domain in &head.domains {
-        match domain.kind {
-            magnitude_state::HistoryDomainKind::Window { rows } => {
-                max_window = Some(max_window.map_or(rows, |cur| cur.max(rows)));
-            }
-            magnitude_state::HistoryDomainKind::Shared { .. } => {}
-            magnitude_state::HistoryDomainKind::Token
-            | magnitude_state::HistoryDomainKind::Block { .. } => return None,
-        }
+    if let Some(window) = state.head_window() {
+        return Some(window);
     }
-    Some(max_window.unwrap_or(1))
+    let has_only_shared = head.recurrent_components.is_empty()
+        && head
+            .domains
+            .iter()
+            .all(|d| matches!(d.kind, magnitude_state::HistoryDomainKind::Shared { .. }));
+    has_only_shared.then_some(1)
 }
 
 /// Classification of one block for [`windowed_tail_of`].
@@ -910,12 +909,10 @@ fn block_geometry_shape<'a>(
                         }
                     };
                     let pool = match &read.keys.pool {
+                        Pool::Identity => PoolShapeKey::Identity,
                         Pool::Mean => PoolShapeKey::Mean,
                         Pool::SoftmaxGated { position, .. } => {
                             PoolShapeKey::Gated(position.is_some())
-                        }
-                        Pool::Identity => {
-                            unreachable!("selected_read admits pooling of two rows or more")
                         }
                     };
                     let query_norm_epsilon = match &read.indexer.query.norm {

@@ -36,6 +36,27 @@ describe("the user's models", () => {
     expect(html).not.toContain("No models match.")
   })
 
+  it("expands hidden downloaded models via the Hidden disclosure with Hidden badge, quant, Show, and Delete actions", () => {
+    const html = renderToStaticMarkup(
+      <OwnedModels
+        list={list}
+        empty={EMPTY}
+        hidden={[model]}
+        unrunnable={[]}
+        onUnhide={() => {}}
+        onDeleteHidden={() => {}}
+        hiddenDefaultOpen
+      />,
+    )
+    expect(html).toContain('aria-label="Filter"')
+    expect(html).not.toContain("Show hidden")
+    expect(html).toContain("Hidden (1)")
+    expect(html).toContain(">Hidden<")
+    expect(html).toContain("4-bit")
+    expect(html).toContain(">Show</button>")
+    expect(html).toContain(`aria-label="Delete ${model.name}"`)
+  })
+
   it("opens a model from its own button, with Load and More beside it rather than inside it", () => {
     const withActions = <YourModels models={[model]} action={() => <button type="button">Load</button>} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} onOpenFolders={() => {}} />
     const html = renderToStaticMarkup(withActions)
@@ -57,6 +78,33 @@ describe("the user's models", () => {
     expect(matchingModels([model], { lab: otherLab, usOnly: false }, "")).toEqual([])
     expect(matchingModels([model], { lab: null, usOnly: false }, "no such model")).toEqual([])
     expect(matchingModels([model], { lab: null, usOnly: false }, "")).toEqual([model])
+  })
+
+  it("renders a sort selector and sorts local models by speed, size, or name with pending and non-fitting models at the bottom", () => {
+    const slow = { ...model, modelId: "slow", name: "Qwen4 27B", quant: { ...model.quant, sizeBytes: 16e9, fits: true, measuring: false, speed: 21 } }
+    const fast = { ...model, modelId: "fast", name: "LFM3 1.7B", quant: { ...model.quant, sizeBytes: 1.9e9, fits: true, measuring: false, speed: 47 } }
+    const tie = { ...model, modelId: "tie", name: "Gemma 4 12B", quant: { ...model.quant, sizeBytes: 7.8e9, fits: true, measuring: false, speed: 47 } }
+    const measuring = { ...model, modelId: "measuring", name: "Alpha Pending", quant: { ...model.quant, sizeBytes: 4e9, fits: true, measuring: true, speed: null } }
+    const tooBig = { ...model, modelId: "too-big", name: "DeepSeek 70B", quant: { ...model.quant, sizeBytes: 42e9, fits: false, measuring: false, speed: null } }
+    const all = [slow, tooBig, measuring, fast, tie]
+
+    expect(matchingModels(all, { lab: null, usOnly: false }, "", "speed").map(item => item.modelId)).toEqual([
+      "fast", "tie", "slow", "measuring", "too-big",
+    ])
+    expect(matchingModels(all, { lab: null, usOnly: false }, "", "size").map(item => item.modelId)).toEqual([
+      "fast", "measuring", "tie", "slow", "too-big",
+    ])
+    expect(matchingModels(all, { lab: null, usOnly: false }, "", "name").map(item => item.modelId)).toEqual([
+      "measuring", "too-big", "tie", "fast", "slow",
+    ])
+    expect(matchingModels(all, { lab: null, usOnly: false, fitsOnly: true }, "", "speed").map(item => item.modelId)).toEqual([
+      "fast", "tie", "slow", "measuring",
+    ])
+
+    const html = renderToStaticMarkup(<YourModels models={all} action={() => null} onExploreQuants={() => {}} onRemove={() => {}} onDrafter={() => {}} />)
+    expect(html).toContain('data-testid="local-models-sort"')
+    expect(html).toContain('aria-label="Sort your models: Default"')
+    expect(nestsControls(html)).toBe(false)
   })
 
   it("hides Load behind a single Measuring status while standing measurements are still pending", () => {

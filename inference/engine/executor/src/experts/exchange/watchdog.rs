@@ -343,6 +343,15 @@ impl Watch {
     fn look(&mut self, at: Instant, bounds: &Bounds) -> Option<String> {
         let Bounds { lane: Bound { limit, derivation }, volumes } = bounds;
         let (limit, volumes) = (*limit, *volumes);
+        // While a test starves the load's pulse (`Pulse::starve`), simulate a
+        // process the OS is not scheduling: do not credit host-active time or
+        // trip (which would abort mid-GPU-spin and wedge AGX) until starvation
+        // ends.
+        #[cfg(test)]
+        if self.tables.iter().any(|watched| watched.slots.is_starved()) {
+            self.clock.look(at, limit / 10, true);
+            return None;
+        }
         let (tables, ended, witnesses) = (&self.tables, &*self.ended, &self.witnesses);
         let looked = (self.reads)();
         let served = self.serving.look(&looked, volumes, at);

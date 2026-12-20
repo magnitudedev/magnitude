@@ -57,7 +57,8 @@ impl SublayerRows {
         match source {
             Some(
                 source @ (crate::operators::SublayerSource::Mix(_)
-                | crate::operators::SublayerSource::Sinkhorn(_)),
+                | crate::operators::SublayerSource::Sinkhorn(_)
+                | crate::operators::SublayerSource::Static(_)),
             ) => {
                 let geometry = crate::operators::streams::StreamsGeometry::of(decoder)
                     .map_err(|error| qualification_dynamic("target", label, error))?

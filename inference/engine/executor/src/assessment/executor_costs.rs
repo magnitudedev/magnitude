@@ -1429,10 +1429,23 @@ struct WalkPrograms {
 }
 
 impl WalkPrograms {
+    /// Fixed walk kernels besides one `dense_expand` per measured format:
+    /// `output`, `dense`, `affine`, `copy`.
+    const BESIDE_KERNELS: u64 = 4;
+
+    /// Total native kernels prepared by a cost walk over `measured_formats`
+    /// formats — single source of truth shared by [`Self::kernels`] and
+    /// [`ExecutorCosts::backings`].
+    const fn kernel_count(measured_formats: usize) -> u64 {
+        measured_formats as u64 + Self::BESIDE_KERNELS
+    }
+
+    #[cfg(test)]
     fn kernels(&self) -> u64 {
         let Self { sizes: _, expands, chain: _, output, dense, affine, copy } = self;
         let beside = [output as &dyn std::any::Any, dense, affine, copy].len() as u64;
-        expands.len() as u64 + beside
+        debug_assert_eq!(beside, Self::BESIDE_KERNELS);
+        Self::kernel_count(expands.len())
     }
 
     fn new(
@@ -1484,6 +1497,7 @@ pub(super) struct ProgramSet {
 impl ProgramSet {
     /// The native programs the set prepares: the walk's (when present) plus
     /// every queued convert launch.
+    #[cfg(test)]
     fn kernels(&self) -> u64 {
         self.walk.as_ref().map_or(0, WalkPrograms::kernels) + self.converts.len() as u64
     }
@@ -5824,36 +5838,29 @@ impl ExecutorCosts {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(u64, u64), ExecutorCostsError> {
-        let _planning = seismic::PlanningSession::begin();
         let backend = executor.backend();
         let largest = executor.limits().max_allocation.bytes();
         let chain = chain_element(backend).ok_or_else(|| {
             ExecutorCostsError::new(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
         })?;
         let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
-            true => ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>(),
-            false => Vec::new(),
+            true => u64::from(ConvertForm::reference(backend)?.is_some()),
+            false => 0,
         };
-        let programs = ProgramSet::new(
-            backend,
-            executor.forms_tensor_operations(),
-            Sizes::of(executor),
-            &measured_formats(backend),
-            chain,
-            largest,
-            &converts,
-        )?;
+        let sizes = Sizes::of(executor);
+        let formats = measured_formats(backend);
         let (routes, _) = Route::all(topology, executor)?;
-        let weights = programs
-            .walk()
-            .expands
+        let weights = formats
             .iter()
-            .map(|&(format, features, _)| expand_weight_bytes(format, features))
+            .map(|&format| {
+                let f = features(sizes, format, largest)?;
+                expand_weight_bytes(format, f)
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let (features, _) = programs.expand(chain);
-        let chain_set = expand_weight_bytes(chain, features)?
+        let chain_features = features(sizes, chain, largest)?;
+        let chain_set = expand_weight_bytes(chain, chain_features)?
             + chain
-                .canonical_byte_len(&[HIDDEN, features])
+                .canonical_byte_len(&[HIDDEN, chain_features])
                 .map_err(|error| failed("dense_output weights")(&error))?
             + AttendCase::operand(KvCodec::Dense, HISTORY_DEPTHS[0], 1)?.bytes()?;
         let set = weights.into_iter().fold(chain_set, u64::max);
@@ -5877,7 +5884,8 @@ impl ExecutorCosts {
             .map(&route_rotation)
             .sum();
         let backings = route_rotation(&routes.device).max(rotation_room(&routes.device)) + others;
-        Ok((backings, programs.kernels()))
+        let kernels = WalkPrograms::kernel_count(formats.len()) + converts;
+        Ok((backings, kernels))
     }
 }
 
@@ -7100,5 +7108,34 @@ mod tests {
         // Oversized single operand (> 256 MiB) raises chunk cap to fit cleanly.
         let large = vec![(512 * MIB, 16u64)];
         assert_eq!(next_backing_size(&large, BACKING_CHUNK_BYTES.max(512 * MIB)), 512 * MIB);
+    }
+
+    #[test]
+    fn backings_matches_program_set_sizing_and_kernel_count() {
+        let topology = seismic::fixtures::recorded::arrow_lake_linux();
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Vulkan)
+            .expect("arrow_lake_linux fixture has a Vulkan executor");
+        let (backings, kernels) = ExecutorCosts::backings(&topology, executor).unwrap();
+        let backend = executor.backend();
+        let chain = chain_element(backend).unwrap();
+        let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
+            true => ConvertForm::reference(backend).unwrap().into_iter().collect::<Vec<_>>(),
+            false => Vec::new(),
+        };
+        let programs = ProgramSet::new(
+            backend,
+            executor.forms_tensor_operations(),
+            Sizes::of(executor),
+            &measured_formats(backend),
+            chain,
+            executor.limits().max_allocation.bytes(),
+            &converts,
+        )
+        .unwrap();
+        assert_eq!(kernels, programs.kernels());
+        assert!(backings > 0);
     }
 }

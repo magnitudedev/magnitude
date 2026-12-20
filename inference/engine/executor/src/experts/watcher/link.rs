@@ -97,7 +97,7 @@ impl LinkMover {
     /// staging reports separately to `Telemetry::staged_link`.
     pub(super) fn settle(&mut self, core: &mut Core, ledger: &mut Ledger, shared: &Shared, copier: &Copier, progress: Point) -> bool {
         let mut moved = false;
-        let copy = line(core, shared);
+        let copy = *shared.copy.lock().expect("a copy's price");
         let bytes = record_bytes(core);
 
         // 1. Write-backs completed (settled unconditionally even if link
@@ -206,15 +206,14 @@ impl LinkMover {
     /// `Residency::resize` even when `copier` is `None`.
     pub(super) fn drain_directory(core: &mut Core, shared: &Shared, progress: Point) -> bool {
         let mut moved = false;
-        moved |= shared.transport.with_slot_reuse_status(|slot_reuse| {
-            core.directory.drain_with_status(progress, &core.steps, |group, slot| {
+        moved |= shared.transport.with_slot_reuse_status_waiting(|slot_reuse| {
+            let drained_releases = core.directory.drain_with_status(progress, &core.steps, |group, slot| {
                 slot_reuse(crate::experts::transport::DestSlot { group, slot })
-            })
-        });
-        moved |= core.directory.drain_demand_landings(|group, slot| {
-            shared
-                .transport
-                .can_reuse_slot(crate::experts::transport::DestSlot { group, slot })
+            });
+            let drained_demand = core.directory.drain_demand_landings_with_status(|group, slot| {
+                slot_reuse(crate::experts::transport::DestSlot { group, slot })
+            });
+            drained_releases | drained_demand
         });
         moved |= core.directory.drain_staging_with(progress, &core.steps, |group, slot| {
             shared
@@ -222,6 +221,33 @@ impl LinkMover {
                 .try_release_hint_slot(crate::experts::transport::DestSlot { group, slot })
         });
         moved
+    }
+
+    /// Cancel any unbegun promotion or staging copy targeting `0..lent` so an
+    /// active prompt group awaiting its lease never waits behind queued
+    /// background copies into the lent slice.
+    pub(super) fn cancel_unbegun_lent(&mut self, core: &mut Core, copier: &Copier) -> bool {
+        let mut cancelled = false;
+        for (group, slot, batch) in core.directory.staging_copying() {
+            if core.directory.bank_lends(group, slot) && copier.copies.cancel(batch) {
+                self.stage_issued.remove(&(group, slot));
+                core.directory.unstage(group, slot);
+                cancelled = true;
+            }
+        }
+        for (group, record, _) in core.directory.queued() {
+            if core.directory.bank_lends(group, record.index()) {
+                core.directory.unpromoted(group, record);
+                cancelled = true;
+            }
+        }
+        for (group, record, batch) in core.directory.copying() {
+            if core.directory.bank_lends(group, record.index()) && copier.copies.cancel(batch) {
+                core.directory.unpromoted(group, record);
+                cancelled = true;
+            }
+        }
+        cancelled
     }
 
     /// Cancel every unbegun link transfer on `copier` and unpromote any
@@ -258,7 +284,7 @@ impl LinkMover {
         if backs.is_empty() {
             return false;
         }
-        let copy = line(core, shared);
+        let copy = *shared.copy.lock().expect("a copy's price");
         let bytes = record_bytes(core);
         let mut moved = false;
         for back @ (group, record, ..) in backs {
@@ -306,20 +332,21 @@ impl LinkMover {
             moved |= self.post_backs(core, shared, copier);
             return moved;
         }
+        // Priority 1: Write-backs (free bank records promotions/leases wait for).
+        // Posted unconditionally BEFORE the `line(core, shared)` early-return
+        // (and NEVER deferred by `defer_promote`) so queued write-backs can
+        // never stall a release, prompt lease, or resize even if `copy` is
+        // unavailable. Depth excludes in-flight opportunistic `Stage` batches so
+        // already-queued staging copies never lock out write-backs.
+        moved |= self.post_backs(core, shared, copier);
+        if shared.life.ended().is_some() {
+            return true;
+        }
         let Some(copy) = line(core, shared) else {
             return moved;
         };
         let bytes = record_bytes(core);
         let admission = shared.telemetry.link_admission(Some(copy.transfer));
-
-        // Priority 1: Write-backs (free bank records promotions/leases wait for).
-        // Depth excludes in-flight opportunistic `Stage` batches so already-
-        // queued staging copies never lock out write-backs, and write-backs
-        // are NEVER deferred by `defer_promote` to prevent deadlock.
-        moved |= self.post_backs(core, shared, copier);
-        if shared.life.ended().is_some() {
-            return true;
-        }
 
         // Priority 2: Permanent VRAM promotions (save every future token,
         // strictly higher value than 1-step opportunistic `MAP_STAGE`). Run
@@ -997,11 +1024,14 @@ fn permanent_post_depth(base_depth: usize, total_flight: usize, staging_in_fligh
     }
 }
 
-/// The transfer queue's line a link move is priced and paced by.
+/// The transfer queue's line a promotion or staging move is priced and paced by.
 fn line(core: &Core, shared: &Shared) -> Option<TierCopyCosts> {
-    let copy = shared.copy.lock().expect("a copy's price").clone();
+    let copy = *shared.copy.lock().expect("a copy's price");
     assert!(
-        copy.is_some() || !core.directory.link_moving(),
+        copy.is_some()
+            || (core.directory.queued().is_empty()
+                && core.directory.copying().is_empty()
+                && core.directory.staging_copying().is_empty()),
         "a link move runs before the transfer queue's line is measured"
     );
     copy

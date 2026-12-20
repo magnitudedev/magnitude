@@ -1,7 +1,13 @@
 import {
+  assessmentMetrics,
   candidateDownloadBytes,
   deriveHardwareRoles,
+  EMPTY_PERFORMANCE_FILTER,
+  EXPLORE_MODEL_SORTS,
+  filterAndSortModels,
   formatQuantLabel,
+  isExploreModelSort,
+  isPerformanceFilterActive,
   quantBitWidth,
   catalogVariantOfName,
   formatStorageSize,
@@ -13,6 +19,8 @@ import {
   searchResultUnsupportedMessage,
   unsupportedReasonGroupMessage,
   unsupportedReasonGroups,
+  type ExploreModelSort,
+  type ModelPerformanceFilter,
   type UnsupportedReasonGroup,
   unsupportedReasonMessages,
   type ServingMemory,
@@ -28,6 +36,7 @@ import {
   Models,
   ModelSourceUnavailable,
   ModelVersionNotRunnable,
+  shellArgument,
   type CandidateInspection,
   type CandidateVersion,
   type ContextChoice,
@@ -101,11 +110,13 @@ export interface SearchView {
   readonly query: string
   readonly response: { readonly results: readonly CheckedSearchResult[]; readonly nextCursor: Option.Option<string> }
   readonly memory: ServingMemory
+  readonly options?: { readonly limit: number | undefined; readonly sort: ExploreModelSort; readonly filter: ModelPerformanceFilter }
 }
 
 const reasonsLine = (reasons: readonly UnsupportedReason[]) => unsupportedReasonMessages(reasons).join(". ")
 
-export const renderSearch = ({ query, response, memory }: SearchView): string => {
+export const renderSearch = ({ query, response, memory, options }: SearchView): string => {
+  const { limit, sort, filter } = options ?? { limit: undefined, sort: "default", filter: EMPTY_PERFORMANCE_FILTER }
   const supported = response.results.flatMap((result) => Option.isSome(result.unsupported) ? [] : Option.match(result.recommended, {
     onNone: () => [],
     onSome: (recommended) => [{ result, recommended }],
@@ -115,8 +126,11 @@ export const renderSearch = ({ query, response, memory }: SearchView): string =>
     onNone: () => [],
     onSome: (reasons) => [{ result, reasons }],
   }))
+  const emptyMessage = isPerformanceFilterActive(filter)
+    ? "No models on this page match the selected filters."
+    : `No Hugging Face models that run in Magnitude match ${quoted(query)}.`
   const supportedSection = supported.length === 0
-    ? [unchecked.length === 0 ? `No Hugging Face models that run in Magnitude match ${quoted(query)}.` : `Hugging Face models matching ${quoted(query)}`]
+    ? [unchecked.length === 0 ? emptyMessage : `Hugging Face models matching ${quoted(query)}`]
     : [
         `Hugging Face models matching ${quoted(query)}`,
         "",
@@ -158,7 +172,15 @@ export const renderSearch = ({ query, response, memory }: SearchView): string =>
     ...uncheckedSection,
     ...unsupportedSection,
     ...(supported.length + unchecked.length > 0 ? ["", "See every quant: magnitude models show <repository>"] : []),
-    ...Option.toArray(Option.map(response.nextCursor, (cursor) => `More results: magnitude models search ${quoted(query)} --more '${cursor}'`)),
+    ...Option.toArray(Option.map(response.nextCursor, (cursor) => [
+      "More results: magnitude models search",
+      "--more", shellArgument(cursor, process.platform),
+      ...(limit === undefined ? [] : ["--limit", String(limit)]),
+      ...(sort === "default" ? [] : ["--sort", sort]),
+      ...(filter.fitsOnly ? ["--fits"] : []),
+      ...(filter.minSpeed === null ? [] : ["--min-speed", String(filter.minSpeed)]),
+      "--", shellArgument(query, process.platform),
+    ].join(" "))),
   ].join("\n"))
 }
 
@@ -172,6 +194,31 @@ const parseSearchLimit = (input: string | undefined) => {
   return Number.isSafeInteger(limit) && limit >= 1 && limit <= SEARCH_LIMIT_MAXIMUM
     ? Effect.succeed(Option.some(limit))
     : Effect.fail(new ModelCommandError({ message: `Limit must be an integer from 1 to ${SEARCH_LIMIT_MAXIMUM}` }))
+}
+
+const parseSearchSort = (input: string | undefined): Effect.Effect<ExploreModelSort, ModelCommandError> => {
+  if (input === undefined) return Effect.succeed("default")
+  const normalized = input.trim().toLowerCase()
+  return isExploreModelSort(normalized)
+    ? Effect.succeed(normalized)
+    : Effect.fail(new ModelCommandError({ message: `Sort must be one of: ${EXPLORE_MODEL_SORTS.join(", ")}` }))
+}
+
+const parseMinSpeed = (input: string | undefined): Effect.Effect<number | null, ModelCommandError> => {
+  if (input === undefined) return Effect.succeed(null)
+  const trimmed = input.trim()
+  const value = Number(trimmed)
+  return trimmed.length > 0 && Number.isFinite(value) && value >= 0
+    ? Effect.succeed(value)
+    : Effect.fail(new ModelCommandError({ message: "Minimum speed must be a non-negative number (tok/s)" }))
+}
+
+const checkedResultMetrics = (result: CheckedSearchResult) => {
+  if (Option.isSome(result.unsupported)) return null
+  return Option.match(result.recommended, {
+    onNone: () => null,
+    onSome: (recommended) => assessmentMetrics(recommended.assessment, false, recommended.sizeBytes, result.displayName),
+  })
 }
 
 /** `result` as its check found it; unchecked when the check failed, and nothing for a repository that holds no model. */
@@ -199,6 +246,7 @@ export const readSearch = (
   query: string,
   limit: Option.Option<number>,
   cursor: Option.Option<string>,
+  options: { readonly sort?: ExploreModelSort; readonly filter?: ModelPerformanceFilter } = {},
 ) => Effect.all({
   page: client.models.searchHuggingFaceModels({ query, limit, cursor }).pipe(
     Effect.catchIf(
@@ -212,16 +260,22 @@ export const readSearch = (
   ),
   hardware: readHardware(client),
 }).pipe(Effect.flatMap(({ page, hardware }) => Effect.forEach(page.results, (result) => checkedResult(client, result), { concurrency: QUICK_SEARCH_CHECKS }).pipe(
-  Effect.map((checked): SearchView => ({
-    query,
-    response: { results: checked.flat(), nextCursor: page.nextCursor },
-    memory: deriveHardwareRoles(hardware).servingMemory,
-  })),
+  Effect.map((checked): SearchView => {
+    const sort = options.sort ?? "default"
+    const filter = options.filter ?? EMPTY_PERFORMANCE_FILTER
+    const results = filterAndSortModels(checked.flat(), filter, sort, checkedResultMetrics)
+    return {
+      query,
+      response: { results, nextCursor: page.nextCursor },
+      memory: deriveHardwareRoles(hardware).servingMemory,
+      options: { limit: Option.getOrUndefined(limit), sort, filter },
+    }
+  }),
 )))
 
 export const searchHuggingFace = (
   query: string,
-  options: JsonOption & { readonly limit?: string; readonly more?: string } = {},
+  options: JsonOption & { readonly limit?: string; readonly more?: string; readonly sort?: string; readonly fits?: boolean; readonly minSpeed?: string } = {},
 ) => commandEffect({
   effect: Effect.gen(function* () {
     const trimmed = query.trim()
@@ -230,8 +284,11 @@ export const searchHuggingFace = (
       return yield* new ModelCommandError({ message: `Search query must be at most ${HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES} bytes` })
     }
     const limit = yield* parseSearchLimit(options.limit)
+    const sort = yield* parseSearchSort(options.sort)
+    const minSpeed = yield* parseMinSpeed(options.minSpeed)
+    const filter: ModelPerformanceFilter = { fitsOnly: options.fits === true, minSpeed }
     const cursor = Option.fromNullable(options.more).pipe(Option.filter((value) => value.length > 0))
-    return yield* withClient((client) => readSearch(client, trimmed, limit, cursor))
+    return yield* withClient((client) => readSearch(client, trimmed, limit, cursor, { sort, filter }))
   }),
   render: renderSearch,
   json: asJson(options, searchJson),
@@ -527,7 +584,7 @@ const lookUpDrafter = (
     ?? candidates.find(({ category }) => category === "Other")
     ?? candidates.find((candidate) => drafterReferenceMatches(reference, candidate.reference))
   if (found === undefined) {
-    return Effect.fail(new ModelCommandError({ message: `Magnitude couldn't find a drafter at ${reference}.` }))
+    return Effect.fail(new ModelCommandError({ message: `Magnitude couldn't find a drafter at ${reference}` }))
   }
   if (found.verdict._tag === "Rejected") {
     return Effect.fail(new ModelCommandError({
@@ -568,9 +625,9 @@ export type PullResult = typeof PullResultSchema.Type
 
 const syncStarted = (modelId: string, outcome: Exclude<LocalModelSyncOutcome, "AlreadyCurrent">): string => {
   const started = {
-    Installing: `Downloading ${modelId}.`,
-    Updating: `Updating ${modelId}.`,
-    DownloadingDrafter: `Downloading the drafter for ${modelId}.`,
+    Installing: `Downloading ${modelId}`,
+    Updating: `Updating ${modelId}`,
+    DownloadingDrafter: `Downloading the drafter for ${modelId}`,
   }[outcome]
   return `${started}\nCheck progress: magnitude models show ${modelId}\n`
 }
@@ -582,7 +639,7 @@ export const renderPull = (result: PullResult): string => {
   if (result._tag === "Part") {
     const name = modelPartName(result.part).toLowerCase()
     return result.started
-      ? `Downloading only the ${name} for ${result.modelId}.\nCheck progress: magnitude models show ${result.modelId}\n`
+      ? `Downloading only the ${name} for ${result.modelId}\nCheck progress: magnitude models show ${result.modelId}\n`
       : `${result.modelId} already has its ${name}. Nothing to download.\n`
   }
   const { added } = result
@@ -591,7 +648,7 @@ export const renderPull = (result: PullResult): string => {
   const drafter = `Drafter: ${Option.match(added.drafter, { onNone: () => "none", onSome: ({ name }) => name })}`
   const progress = `Check progress: magnitude models show ${added.modelId}`
   if (added.outcome === "Started") return ensureTrailingNewline([
-    `Downloading ${name}${choice}.`,
+    `Downloading ${name}${choice}`,
     drafter,
     `Model ID: ${added.modelId}`,
     progress,

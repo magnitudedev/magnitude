@@ -25,7 +25,8 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::hugging_face::{
-    HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, error_chain, is_proxy_auth_error,
+    HubAccessRefusal, HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, classify_hub_access_refusal,
+    classify_hub_response_refusal, error_chain, hub_forbidden_message, is_proxy_auth_error,
     is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
 };
 use crate::identity::{content_id, inventory_entry_id};
@@ -36,6 +37,10 @@ use crate::validation::ValidatedDownloadPackage;
 const MAX_ATTEMPTS: usize = 5;
 const INTEGRITY_CHECKPOINT_INTERVAL: u64 = 256 * 1024 * 1024;
 const MAX_INTEGRITY_RECORD_BYTES: u64 = 4 * 1024;
+/// Buffer size for coalescing streamed HTTP chunks before writing to the partial file:
+/// matches XNU's 1 MiB `MAX_UPL_SIZE` cluster size so `F_NOCACHE` writes land cleanly
+/// without per-chunk partial-cluster overhead.
+const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
 /// Longest a source request may go without delivering bytes before the attempt is abandoned as a
 /// retryable network interruption.
 const SOURCE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -470,8 +475,11 @@ enum DownloadErrorKind {
     },
     SourceUnavailable,
     CredentialRejected,
-    SourceAccessDenied {
+    GatedAccessDenied {
         credentialed: bool,
+    },
+    SourceAccessRefused {
+        reason: Option<String>,
     },
     MissingSource,
     Network,
@@ -492,9 +500,10 @@ struct DownloadError {
 }
 
 impl DownloadError {
-    /// Records that the request the Hub refused with 403 presented the configured token.
+    /// Records that the request the Hub refused with `GatedRepo` 403 presented the configured
+    /// token. Non-gated 403 refusals (`SourceAccessRefused`) are unaffected.
     fn presented_credential(mut self, credentialed: bool) -> Self {
-        if let DownloadErrorKind::SourceAccessDenied { credentialed: denied } = &mut self.kind {
+        if let DownloadErrorKind::GatedAccessDenied { credentialed: denied } = &mut self.kind {
             *denied |= credentialed;
         }
         self
@@ -519,14 +528,19 @@ impl DownloadError {
                 available_bytes: *available_bytes,
             },
             DownloadErrorKind::CredentialRejected
-            | DownloadErrorKind::SourceAccessDenied {
+            | DownloadErrorKind::GatedAccessDenied {
                 credentialed: false,
             } => DownloadFailure::HuggingFaceAccessRequired {
                 access: HuggingFaceAccess::SignIn,
             },
-            DownloadErrorKind::SourceAccessDenied { credentialed: true } => {
+            DownloadErrorKind::GatedAccessDenied { credentialed: true } => {
                 DownloadFailure::HuggingFaceAccessRequired {
                     access: HuggingFaceAccess::AcceptTerms,
+                }
+            }
+            DownloadErrorKind::SourceAccessRefused { reason } => {
+                DownloadFailure::SourceAccessRefused {
+                    message: hub_forbidden_message(reason.as_deref()),
                 }
             }
             DownloadErrorKind::SourceUnavailable | DownloadErrorKind::MissingSource => {
@@ -1511,6 +1525,7 @@ async fn download_component_once(
     file.seek(std::io::SeekFrom::Start(offset))
         .await
         .map_err(download_io)?;
+    let mut file = tokio::io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
     loop {
         let chunk = match control
             .source_wait(stream.next())
@@ -1807,10 +1822,12 @@ async fn streamed_copy(
     writes: &DownloadWrites,
 ) -> Result<DownloadIntegrity, DownloadError> {
     use tokio::io::AsyncReadExt as _;
-    let mut input = tokio::fs::File::open(source).await.map_err(download_io)?;
+    let mut input = open_uncached_read(source).await?;
     let mut output = tokio::fs::File::from_std(open_partial(destination)?);
     let mut integrity = DownloadIntegrity::empty(component);
     let mut buffer = vec![0_u8; 8 * 1024 * 1024];
+    let mut input_offset = 0_u64;
+    let mut output_dropped = 0_u64;
     loop {
         if control.is_cancelled() {
             return Err(cancelled_error());
@@ -1819,6 +1836,9 @@ async fn streamed_copy(
         if read == 0 {
             break;
         }
+        let next_input_offset = input_offset.saturating_add(read as u64);
+        release_cached_range(&input, input_offset, Some(next_input_offset)).await;
+        input_offset = next_input_offset;
         writes.admit()?;
         output
             .write_all(&buffer[..read])
@@ -1834,10 +1854,20 @@ async fn streamed_copy(
                 resumable: false,
             });
         }
+        if seismic_io::STREAM_CACHE_NEEDS_RELEASE
+            && integrity.bytes.saturating_sub(output_dropped) >= INTEGRITY_CHECKPOINT_INTERVAL
+        {
+            output.flush().await.map_err(download_io)?;
+            output.sync_data().await.map_err(download_io)?;
+            release_cached_range(&output, output_dropped, Some(integrity.bytes)).await;
+            output_dropped = integrity.bytes;
+        }
         progress(integrity.bytes, DownloadStage::Verifying);
     }
+    release_cached_range(&input, 0, None).await;
     output.flush().await.map_err(download_io)?;
     output.sync_data().await.map_err(download_io)?;
+    release_cached_range(&output, 0, None).await;
     integrity.verify(component)?;
     Ok(integrity)
 }
@@ -1850,7 +1880,7 @@ async fn verified_integrity(
     control: &TransferControl,
 ) -> Result<DownloadIntegrity, DownloadError> {
     use tokio::io::AsyncReadExt as _;
-    let mut file = tokio::fs::File::open(path).await.map_err(download_io)?;
+    let mut file = open_uncached_read(path).await?;
     let mut integrity = DownloadIntegrity::empty(component);
     let mut buffer = vec![0_u8; 8 * 1024 * 1024];
     loop {
@@ -1861,9 +1891,12 @@ async fn verified_integrity(
         if read == 0 {
             break;
         }
+        let prev_bytes = integrity.bytes;
         integrity.update(&buffer[..read])?;
+        release_cached_range(&file, prev_bytes, Some(integrity.bytes)).await;
         progress(integrity.bytes, DownloadStage::Verifying);
     }
+    release_cached_range(&file, 0, None).await;
     integrity.verify(component)?;
     Ok(integrity)
 }
@@ -1982,7 +2015,7 @@ async fn persist_integrity_checkpoint_best_effort(
     paths: &DownloadComponentPaths,
     component: &ModelComponent,
     integrity: &mut DownloadIntegrity,
-    file: Option<&mut tokio::fs::File>,
+    file: Option<&mut tokio::io::BufWriter<tokio::fs::File>>,
     original_error: &DownloadError,
 ) {
     if matches!(original_error.kind, DownloadErrorKind::Cancelled) {
@@ -2004,24 +2037,24 @@ async fn persist_integrity_checkpoint(
     paths: &DownloadComponentPaths,
     component: &ModelComponent,
     integrity: &mut DownloadIntegrity,
-    file: Option<&mut tokio::fs::File>,
+    file: Option<&mut tokio::io::BufWriter<tokio::fs::File>>,
 ) -> Result<(), DownloadError> {
     if integrity.bytes == integrity.checkpointed_bytes {
         return Ok(());
     }
     if let Some(file) = file {
         file.flush().await.map_err(download_io)?;
-        file.sync_data().await.map_err(download_io)?;
+        file.get_mut().sync_data().await.map_err(download_io)?;
+        release_cached_range(file.get_ref(), 0, Some(integrity.bytes)).await;
     } else {
-        tokio::fs::OpenOptions::new()
+        let opened = tokio::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&paths.partial)
             .await
-            .map_err(download_io)?
-            .sync_data()
-            .await
             .map_err(download_io)?;
+        opened.sync_data().await.map_err(download_io)?;
+        release_cached_range(&opened, 0, Some(integrity.bytes)).await;
     }
     atomic_json(&paths.checkpoint, &integrity.record(component)).await?;
     integrity.mark_checkpointed();
@@ -2383,6 +2416,48 @@ async fn quarantine(path: &Path) -> Result<(), DownloadError> {
     crate::store_fs::quarantine(path).await.map_err(download_io)
 }
 
+/// Best-effort open-time OS file-cache bypass so multi-GiB model downloads,
+/// copies, and integrity checks never flood XNU's Unified Buffer Cache.
+fn configure_uncached_file(file: &File, path: &Path) {
+    if let Err(error) = seismic_io::bypass_file_cache(file) {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "failed to bypass OS file cache for model transfer; continuing cached"
+        );
+    }
+}
+
+/// Opens `path` for bulk sequential reads (integrity verification or local
+/// copy) with OS file-cache bypass enabled where supported.
+async fn open_uncached_read(path: &Path) -> Result<tokio::fs::File, DownloadError> {
+    let owned = path.to_owned();
+    let file = magnitude_service_utils::blocking::run(move || -> std::io::Result<File> {
+        let file = File::open(&owned)?;
+        configure_uncached_file(&file, &owned);
+        Ok(file)
+    })
+    .await
+    .map_err(download_io)?;
+    Ok(tokio::fs::File::from_std(file))
+}
+
+/// Best-effort post-I/O page-cache eviction on platforms that do not bypass
+/// the file cache at open time (Linux `POSIX_FADV_DONTNEED`).
+async fn release_cached_range(file: &tokio::fs::File, start: u64, end: Option<u64>) {
+    if !seismic_io::STREAM_CACHE_NEEDS_RELEASE {
+        return;
+    }
+    let Ok(cloned) = file.try_clone().await else {
+        return;
+    };
+    let std_file = cloned.into_std().await;
+    magnitude_service_utils::blocking::run(move || {
+        let _ = seismic_io::release_file_cache(&std_file, start, end);
+    })
+    .await;
+}
+
 fn open_partial(path: &Path) -> Result<File, DownloadError> {
     if path
         .symlink_metadata()
@@ -2395,13 +2470,15 @@ fn open_partial(path: &Path) -> Result<File, DownloadError> {
             resumable: false,
         });
     }
-    Privacy::Owner
+    let file = Privacy::Owner
         .options()
         .create(true)
         .read(true)
         .write(true)
         .open(path)
-        .map_err(download_io)
+        .map_err(download_io)?;
+    configure_uncached_file(&file, path);
+    Ok(file)
 }
 
 /// Whether a newer operation has taken over this inventory entry, so a settling operation must
@@ -2818,14 +2895,24 @@ async fn hub_api_metadata(
             resumable: false,
         });
     }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(DownloadError {
+            kind: DownloadErrorKind::CredentialRejected,
+            message: format!("Hugging Face repository metadata returned HTTP {status}"),
+            retryable: false,
+            resumable: false,
+        });
+    }
+    if let Some(refusal) = classify_hub_response_refusal(&response, token.is_some()) {
+        return Err(download_refusal_error(
+            refusal,
+            format!("Hugging Face repository metadata returned HTTP {status}"),
+        ));
+    }
     if !status.is_success() {
         let retryable = status.as_u16() == 429 || status.is_server_error();
         return Err(DownloadError {
             kind: match status.as_u16() {
-                401 => DownloadErrorKind::CredentialRejected,
-                403 => DownloadErrorKind::SourceAccessDenied {
-                    credentialed: token.is_some(),
-                },
                 404 => DownloadErrorKind::MissingSource,
                 _ if retryable => DownloadErrorKind::Network,
                 _ => DownloadErrorKind::InvalidRequest,
@@ -2836,6 +2923,31 @@ async fn hub_api_metadata(
         });
     }
     response.json().await.map_err(reqwest_download_error)
+}
+
+fn download_refusal_error(refusal: HubAccessRefusal, default_message: String) -> DownloadError {
+    let (kind, message) = match refusal {
+        HubAccessRefusal::SignInRequired => (
+            DownloadErrorKind::GatedAccessDenied {
+                credentialed: false,
+            },
+            default_message,
+        ),
+        HubAccessRefusal::TermsRequired => (
+            DownloadErrorKind::GatedAccessDenied { credentialed: true },
+            default_message,
+        ),
+        HubAccessRefusal::Forbidden { reason } => {
+            let message = hub_forbidden_message(reason.as_deref());
+            (DownloadErrorKind::SourceAccessRefused { reason }, message)
+        }
+    };
+    DownloadError {
+        kind,
+        message,
+        retryable: false,
+        resumable: false,
+    }
 }
 
 async fn resolve_remote_metadata(
@@ -2933,12 +3045,26 @@ fn map_hf_error(error: HFError) -> DownloadError {
     }
     let (kind, retryable) = match &error {
         HFError::AuthRequired { .. } => (DownloadErrorKind::CredentialRejected, false),
-        HFError::Forbidden { .. } => (
-            DownloadErrorKind::SourceAccessDenied {
-                credentialed: false,
-            },
-            false,
-        ),
+        HFError::Forbidden { context } => {
+            let kind = match classify_hub_access_refusal(
+                context.status,
+                context.error_code.as_deref(),
+                context.server_message.as_deref(),
+                false,
+            ) {
+                Some(HubAccessRefusal::SignInRequired) => DownloadErrorKind::GatedAccessDenied {
+                    credentialed: false,
+                },
+                Some(HubAccessRefusal::TermsRequired) => DownloadErrorKind::GatedAccessDenied {
+                    credentialed: true,
+                },
+                Some(HubAccessRefusal::Forbidden { reason }) => {
+                    DownloadErrorKind::SourceAccessRefused { reason }
+                }
+                None => DownloadErrorKind::SourceAccessRefused { reason: None },
+            };
+            (kind, false)
+        }
         HFError::RepoNotFound { .. }
         | HFError::RevisionNotFound { .. }
         | HFError::EntryNotFound { .. } => (DownloadErrorKind::MissingSource, false),
@@ -5287,7 +5413,7 @@ mod tests {
                 attempts.lock().expect("attempts").push(token);
                 async {
                     Err::<(), _>(DownloadError {
-                        kind: DownloadErrorKind::SourceAccessDenied {
+                        kind: DownloadErrorKind::GatedAccessDenied {
                             credentialed: false,
                         },
                         message: String::new(),
@@ -5301,7 +5427,7 @@ mod tests {
 
         assert!(matches!(
             error.kind,
-            DownloadErrorKind::SourceAccessDenied { credentialed: true }
+            DownloadErrorKind::GatedAccessDenied { credentialed: true }
         ));
         assert_eq!(
             error.to_failure(),
@@ -5329,7 +5455,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_hub_files_ask_to_sign_in_unless_a_token_was_presented() {
+    fn refused_hub_files_distinguish_gated_access_from_non_gated_403_refusals() {
         let failure = |kind| {
             DownloadError {
                 kind,
@@ -5344,17 +5470,208 @@ mod tests {
         });
         assert_eq!(failure(DownloadErrorKind::CredentialRejected), sign_in);
         assert_eq!(
-            failure(DownloadErrorKind::SourceAccessDenied {
+            failure(DownloadErrorKind::GatedAccessDenied {
                 credentialed: false
             }),
             sign_in
         );
         assert_eq!(
-            failure(DownloadErrorKind::SourceAccessDenied { credentialed: true }),
+            failure(DownloadErrorKind::GatedAccessDenied { credentialed: true }),
             Some(DownloadFailure::HuggingFaceAccessRequired {
                 access: HuggingFaceAccess::AcceptTerms
             })
         );
+        assert_eq!(
+            failure(DownloadErrorKind::SourceAccessRefused {
+                reason: Some("This model is not available in your region.".to_owned()),
+            }),
+            Some(DownloadFailure::SourceAccessRefused {
+                message: "This model is not available in your region.".to_owned(),
+            })
+        );
+        assert_eq!(
+            failure(DownloadErrorKind::SourceAccessRefused { reason: None }),
+            Some(DownloadFailure::SourceAccessRefused {
+                message: "Hugging Face refused access to this model (HTTP 403).".to_owned(),
+            })
+        );
+
+        // Presenting a credential must not convert a non-gated refusal into AcceptTerms.
+        let refused_with_token = DownloadError {
+            kind: DownloadErrorKind::SourceAccessRefused {
+                reason: Some("This model is not available in your region.".to_owned()),
+            },
+            message: String::new(),
+            retryable: false,
+            resumable: false,
+        }
+        .presented_credential(true);
+        assert_eq!(
+            refused_with_token.to_failure(),
+            Some(DownloadFailure::SourceAccessRefused {
+                message: "This model is not available in your region.".to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn download_resolution_distinguishes_gated_repos_from_region_blocked_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_fixed_response(
+            status: &'static str,
+            extra_headers: &'static str,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+            let task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            (endpoint, task)
+        }
+
+        let commit = "a".repeat(40);
+        let api_model = HubApiModel {
+            sha: Some(commit.clone()),
+            siblings: Vec::new(),
+        };
+
+        for (status, extra_headers, token, expected) in [
+            (
+                "401 Unauthorized",
+                "X-Error-Code: GatedRepo\r\n",
+                None,
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::SignIn,
+                },
+            ),
+            (
+                "401 Unauthorized",
+                "",
+                None,
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::SignIn,
+                },
+            ),
+            (
+                "403 Forbidden",
+                "X-Error-Code: GatedRepo\r\n",
+                Some("hf_test"),
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::AcceptTerms,
+                },
+            ),
+            (
+                "403 Forbidden",
+                "X-Error-Code: GatedRepo\r\n",
+                None,
+                DownloadFailure::HuggingFaceAccessRequired {
+                    access: HuggingFaceAccess::SignIn,
+                },
+            ),
+            (
+                "403 Forbidden",
+                "x-error-message: This model is not available in your region.\r\n",
+                None,
+                DownloadFailure::SourceAccessRefused {
+                    message: "This model is not available in your region.".to_owned(),
+                },
+            ),
+            (
+                "403 Forbidden",
+                "x-error-message: This model is not available in your region.\r\n",
+                Some("hf_test"),
+                DownloadFailure::SourceAccessRefused {
+                    message: "This model is not available in your region.".to_owned(),
+                },
+            ),
+            (
+                "403 Forbidden",
+                "",
+                None,
+                DownloadFailure::SourceAccessRefused {
+                    message: "Hugging Face refused access to this model (HTTP 403).".to_owned(),
+                },
+            ),
+            (
+                "403 Forbidden",
+                "",
+                Some("hf_test"),
+                DownloadFailure::SourceAccessRefused {
+                    message: "Hugging Face refused access to this model (HTTP 403).".to_owned(),
+                },
+            ),
+            (
+                "404 Not Found",
+                "",
+                Some("hf_test"),
+                DownloadFailure::SourceUnavailable,
+            ),
+        ] {
+            let (endpoint, server) = spawn_fixed_response(status, extra_headers).await;
+            let anonymous = hf_hub::HFClient::builder()
+                .endpoint(endpoint.clone())
+                .build()
+                .expect("anonymous client");
+            let credential = token.map(|value| HubCredential {
+                client: hf_hub::HFClient::builder()
+                    .endpoint(endpoint.clone())
+                    .token(value.to_owned())
+                    .build()
+                    .expect("token client"),
+                token: value.to_owned(),
+            });
+
+            // 1. Metadata path (`hub_api_metadata`)
+            let metadata_error = resolve_with_credential_fallback(
+                credential.clone(),
+                &anonymous,
+                |client, tok| async move {
+                    hub_api_metadata(&client, tok.as_deref(), "meta-models/Muse-Glimmer", "main")
+                        .await
+                },
+            )
+            .await
+            .expect_err("metadata refusal");
+            assert_eq!(
+                metadata_error.to_failure(),
+                Some(expected.clone()),
+                "metadata {status} {extra_headers:?} token={token:?}"
+            );
+
+            // 2. File metadata path (`hf_hub::HFRepository::get_file_metadata` -> `map_hf_error`)
+            let file_error = resolve_with_credential_fallback(
+                credential,
+                &anonymous,
+                |client, _tok| {
+                    let api = &api_model;
+                    let rev = &commit;
+                    async move {
+                        let repo = client.model("meta-models", "Muse-Glimmer");
+                        resolve_remote_metadata(&repo, api, rev, Path::new("model.gguf")).await
+                    }
+                },
+            )
+            .await
+            .expect_err("file metadata refusal");
+            assert_eq!(
+                file_error.to_failure(),
+                Some(expected),
+                "file metadata {status} {extra_headers:?} token={token:?}"
+            );
+
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -5572,5 +5889,62 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         server.abort();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn download_write_copy_and_verify_bypass_macos_ubc() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let payload = vec![0x3Cu8; 4 * 1024 * 1024];
+        let component = model_component(&payload);
+        let partial = directory.path().join("written.incomplete");
+        {
+            let file = tokio::fs::File::from_std(open_partial(&partial).expect("open partial"));
+            let mut writer = tokio::io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
+            for chunk in payload.chunks(32 * 1024) {
+                writer.write_all(chunk).await.expect("write chunk");
+            }
+            writer.flush().await.expect("flush partial");
+            writer.get_mut().sync_data().await.expect("sync partial");
+        }
+        let (cached_written, total_pages) =
+            seismic_io::cached_pages(&partial, 0, payload.len() as u64).expect("mincore partial");
+        assert!(total_pages > 0);
+        assert_eq!(
+            cached_written, 0,
+            "open_partial writes must bypass macOS UBC ({cached_written}/{total_pages} cached)"
+        );
+
+        let control = TransferControl::new(Duration::from_secs(5));
+        let verified = verified_integrity(&partial, &component, &mut |_, _| {}, &control)
+            .await
+            .expect("verify partial");
+        assert_eq!(verified.bytes, payload.len() as u64);
+        let (cached_verified, _) =
+            seismic_io::cached_pages(&partial, 0, payload.len() as u64).expect("mincore verified");
+        assert_eq!(
+            cached_verified, 0,
+            "verified_integrity reads must bypass macOS UBC ({cached_verified}/{total_pages} cached)"
+        );
+
+        let copied = directory.path().join("copied.incomplete");
+        let writes = DownloadWrites::unbounded();
+        let copy_integrity = streamed_copy(
+            &partial,
+            &copied,
+            &component,
+            &mut |_, _| {},
+            &control,
+            &writes,
+        )
+        .await
+        .expect("streamed copy");
+        assert_eq!(copy_integrity.bytes, payload.len() as u64);
+        let (cached_src, _) =
+            seismic_io::cached_pages(&partial, 0, payload.len() as u64).expect("mincore copy src");
+        let (cached_dst, _) =
+            seismic_io::cached_pages(&copied, 0, payload.len() as u64).expect("mincore copy dst");
+        assert_eq!(cached_src, 0, "streamed_copy input must bypass macOS UBC");
+        assert_eq!(cached_dst, 0, "streamed_copy output must bypass macOS UBC");
     }
 }

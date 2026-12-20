@@ -270,6 +270,13 @@ impl<T: Toolchain> ProgramFormer<T> {
         drop(old);
     }
 
+    /// Reset accumulated toolchain compile-time observations so optional tuning
+    /// search prices its challenger compiles from optional search itself rather
+    /// than parallel-contended mandatory canonical formation (`census`).
+    pub(crate) fn clear_compiled(&self) {
+        *self.compiled.lock().expect("compile observation lock is never poisoned") = Linear::default();
+    }
+
     /// The threads lent to the former, if any.
     pub(crate) fn workers(&self) -> Option<Arc<Workers>> {
         self.workers
@@ -1216,8 +1223,10 @@ mod tests {
         let held = first.form(&[wide.clone()]).unwrap();
         assert_eq!(compiles(&first), 1);
         // What the toolchain's compiles took is observed with what they
-        // formed.
+        // formed, and clearing compile observations resets toolchain pricing.
         assert!(first.compiled().price(2).is_some());
+        first.clear_compiled();
+        assert!(first.compiled().price(2).is_none());
         // Live on the device, and kept by the store once dropped.
         assert_eq!(class(&first, &[wide.clone()]), (Kept, 0));
         // A wider request compiles only what is not live.

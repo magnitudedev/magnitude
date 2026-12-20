@@ -917,6 +917,23 @@ export const CountTokensResponse = S.extend(
 export type CountTokensResponse = S.Schema.Type<typeof CountTokensResponse>
 export type CountTokensResponseEncoded = S.Schema.Encoded<typeof CountTokensResponse>
 
+export const CustomTool = S.Struct({
+  cache_control: S.optionalWith(JsonValue, { exact: true, as: "Option" }),
+  description: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
+  input_schema: S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
+  name: S.String,
+  type: S.optionalWith(
+    S.suspend((): S.Schema<CustomToolType, CustomToolTypeEncoded> => CustomToolType),
+    { exact: true, as: "Option" },
+  ),
+})
+export type CustomTool = S.Schema.Type<typeof CustomTool>
+export type CustomToolEncoded = S.Schema.Encoded<typeof CustomTool>
+
+export const CustomToolType = S.Literal("custom")
+export type CustomToolType = S.Schema.Type<typeof CustomToolType>
+export type CustomToolTypeEncoded = S.Schema.Encoded<typeof CustomToolType>
+
 export const DefaultGenerationSettings = S.Struct({
   n_ctx: S.Number.pipe(S.int(), S.greaterThanOrEqualTo(0)),
 })
@@ -944,6 +961,12 @@ export const DownloadFailure = S.Union(
   S.extend(
     S.TaggedStruct("HuggingFaceAccessRequired", {
       access: S.suspend((): S.Schema<HuggingFaceAccess, HuggingFaceAccessEncoded> => HuggingFaceAccess),
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
+    S.TaggedStruct("SourceAccessRefused", {
+      message: S.String,
     }),
     S.Record({ key: S.String, value: JsonValue }),
   ),
@@ -1792,6 +1815,7 @@ export type HuggingFaceRepositoryCheckEncoded = S.Schema.Encoded<typeof HuggingF
 
 export const HuggingFaceRepositoryCheckRequest = S.Struct({
   architecture: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  background: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   commit: S.String,
   repository: S.String,
   restricted: S.Boolean,
@@ -4172,12 +4196,10 @@ export const Timings = S.Struct({
 export type Timings = S.Schema.Type<typeof Timings>
 export type TimingsEncoded = S.Schema.Encoded<typeof Timings>
 
-export const Tool = S.Struct({
-  cache_control: S.optionalWith(JsonValue, { exact: true, as: "Option" }),
-  description: S.optionalWith(S.Union(S.String, S.Null), { exact: true, as: "Option" }),
-  input_schema: S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
-  name: S.String,
-})
+export const Tool = S.Union(
+  S.suspend((): S.Schema<CustomTool, CustomToolEncoded> => CustomTool),
+  S.extend(S.Struct({}), S.Record({ key: S.String, value: JsonValue })),
+)
 export type Tool = S.Schema.Type<typeof Tool>
 export type ToolEncoded = S.Schema.Encoded<typeof Tool>
 

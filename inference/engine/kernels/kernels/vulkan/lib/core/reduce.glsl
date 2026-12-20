@@ -70,6 +70,21 @@ float reduce_group_max(float value, const uint partials) {
     return maximum;
 }
 
+// Inlined workgroup maximum directly inside the caller's function body (same
+// reconvergence and LLPC non-inlined helper avoidance as `REDUCE_GROUP_SUM_INLINE`).
+#define REDUCE_GROUP_MAX_INLINE(VALUE, PARTIALS, OUT_MAX)                    \
+    {                                                                        \
+        barrier();                                                           \
+        float _rgm_val = seismic_subgroup_max((VALUE));                      \
+        if (SEISMIC_LANE == 0u)                                              \
+            seismic_shared_f32[(PARTIALS) + SEISMIC_SUBGROUP] = _rgm_val;    \
+        barrier();                                                           \
+        float _rgm_max = seismic_shared_f32[(PARTIALS)];                     \
+        for (uint _rgm_s = 1u; _rgm_s < SEISMIC_SUBGROUPS; ++_rgm_s)         \
+            _rgm_max = max(_rgm_max, seismic_shared_f32[(PARTIALS) + _rgm_s]); \
+        OUT_MAX = _rgm_max;                                                  \
+    }
+
 // Maximum of one unsigned value per invocation, as `reduce_group_max` (a
 // group's peak, `nvfp4_peak`: its bits order NaN above +Inf, which no
 // float maximum here keeps). `partials` is an offset in words into

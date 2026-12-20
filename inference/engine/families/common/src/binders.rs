@@ -12,7 +12,7 @@ use magnitude_family_contracts::{
     HyperConnectionInput, HyperConnectionWeights, InputNorm, MediaRowAttention, Operator,
     OutputForm, OutputProjection, ProjectedRows, QueryKeys, QueryProjection, RmsNorm, Rotary,
     RotaryLayout, RotaryPairing, RotaryPlacement, RouteNormalization, RoutedFfn, Router,
-    RouterInput, RowProducer, RowRounding, ScoreFunction, SharedExpert, SharedExpertGate,
+    RouterInput, RouterBiasSpace, RowProducer, RowRounding, ScoreFunction, SharedExpert, SharedExpertGate,
     SinkhornSite, Sublayer, TokenDomain, ValueNorm, ValueSource, WeightDescriptor,
     checked_product, grouped_output_columns,
 };
@@ -151,6 +151,7 @@ pub fn routed(weight: &mut BindWeight, form: RoutedForm) -> Result<RoutedFfn, Fa
             score: form.score,
             selection: ExpertSelection::TopK {
                 bias: Some(weight("exp_probs_b.bias", &[experts])?),
+                bias_space: RouterBiasSpace::Score,
             },
             media_bias: if form.media_bias {
                 Some(weight("exp_probs_b_vl.bias", &[experts])?)
@@ -171,6 +172,7 @@ pub fn routed(weight: &mut BindWeight, form: RoutedForm) -> Result<RoutedFfn, Fa
         input_basis: None,
         latent: None,
         shared,
+        routed_input: None,
     })
 }
 

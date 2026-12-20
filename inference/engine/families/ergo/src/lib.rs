@@ -28,7 +28,7 @@ use magnitude_family_contracts::{
     FamilyId, FeedForwardUp, HeadNorm, HistoryRows, HistorySource, ImportTransform, InputNorm,
     InputSemantics, MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
     ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary, RouteNormalization,
-    RoutedFfn, RoutedInputBasis, Router, RouterInput, RowProducer, RowRounding, ScoreFunction,
+    RoutedFfn, RoutedInputBasis, Router, RouterBiasSpace, RouterInput, RowProducer, RowRounding, ScoreFunction,
     SharedExpert, SharedExpertGate, Sublayer, TokenDomain, ValueNorm, ValueSource,
     WeightDescriptor, checked_product,
 };
@@ -188,7 +188,7 @@ fn reject_duplicate_tensor_names(directory: &Directory) -> Result<(), FamilyErro
 }
 
 struct Experts {
-    count: u64,
+    counts: Vec<u64>,
     selected: u64,
     intermediate: u64,
     shared_intermediate: u64,
@@ -231,6 +231,111 @@ impl Geometry {
         Ok(weight)
     }
 
+    /// Bind a sublayer's post-norm and spherical residual scale across all
+    /// Ergo GGUF conventions:
+    /// - Magnitude raw (`raw_norm` + `raw_scale`): applies `MultiplyBySigmoid`
+    ///   and `SphericalResidualSkip`.
+    /// - llama.cpp pre-merged (`raw_norm` + `merged_scale`): already multiplied
+    ///   by `sigmoid(w)` and `sqrt(1 - sigmoid(w)^2)`, bound without transforms.
+    /// - ergo.cpp raw (`alt_raw_norm` + `alt_raw_scale`): applies
+    ///   `MultiplyBySigmoid` and `SphericalResidualSkip`.
+    fn bind_gated_post_norm(
+        &self,
+        tensors: &mut Tensors<'_>,
+        raw_norm: &str,
+        raw_scale: &str,
+        merged_scale: &str,
+        alt_raw_norm: &str,
+        alt_raw_scale: &str,
+    ) -> Result<OutputForm, FamilyError> {
+        let hidden = self.hidden;
+        if tensors.contains(merged_scale) {
+            let norm = self.rms(tensors.bind(raw_norm, &[hidden])?);
+            let residual_scale = tensors.bind(merged_scale, &[hidden])?;
+            return Ok(OutputForm::GatedPostNorm {
+                norm,
+                residual_scale,
+            });
+        }
+        let (norm_name, scale_name) = if !tensors.contains(raw_scale) && tensors.contains(alt_raw_scale) {
+            (alt_raw_norm, alt_raw_scale)
+        } else {
+            (raw_norm, raw_scale)
+        };
+        let norm = self.rms(Self::bind_vector_transformed(
+            tensors,
+            norm_name,
+            hidden,
+            ImportTransform::MultiplyBySigmoid {
+                tensor: scale_name.to_owned(),
+            },
+        )?);
+        let residual_scale = Self::bind_vector_transformed(
+            tensors,
+            scale_name,
+            hidden,
+            ImportTransform::SphericalResidualSkip,
+        )?;
+        Ok(OutputForm::GatedPostNorm {
+            norm,
+            residual_scale,
+        })
+    }
+
+    fn bind_qkv(
+        &self,
+        tensors: &mut Tensors<'_>,
+        prefix: &str,
+        layer: u64,
+        is_swa: bool,
+    ) -> Result<(WeightDescriptor, WeightDescriptor, WeightDescriptor), FamilyError> {
+        let hidden = self.hidden;
+        let qkv_name = format!("{prefix}attn_qkv.weight");
+        let q_name = format!("{prefix}attn_q.weight");
+        let k_name = format!("{prefix}attn_k.weight");
+        let v_name = format!("{prefix}attn_v.weight");
+        if tensors.contains(&qkv_name) {
+            if tensors.contains(&q_name) || tensors.contains(&k_name) || tensors.contains(&v_name) {
+                return Err(FamilyError::invalid(format!(
+                    "Ergo layer {layer}: fused attn_qkv.weight cannot coexist with split attn_q/attn_k/attn_v weights"
+                )));
+            }
+            let total_rows = self
+                .query_rows
+                .checked_add(self.kv_rows)
+                .and_then(|n| n.checked_add(self.kv_rows))
+                .ok_or_else(|| FamilyError::invalid("Ergo fused QKV row count overflow"))?;
+            let qkv = tensors.bind(&qkv_name, &[total_rows, hidden])?;
+            let mut q = qkv
+                .slice_rows(0, self.query_rows)
+                .map_err(|error| FamilyError::invalid(error.to_string()))?;
+            let mut k = qkv
+                .slice_rows(self.query_rows, self.kv_rows)
+                .map_err(|error| FamilyError::invalid(error.to_string()))?;
+            let v = qkv
+                .slice_rows(self.query_rows + self.kv_rows, self.kv_rows)
+                .map_err(|error| FamilyError::invalid(error.to_string()))?;
+            if is_swa {
+                q.transforms.push(self.half_split.clone());
+                k.transforms.push(self.half_split.clone());
+            }
+            Ok((q, k, v))
+        } else if is_swa {
+            let perm = vec![self.half_split.clone()];
+            Ok((
+                tensors.bind_transformed(&q_name, &[self.query_rows, hidden], perm.clone())?,
+                tensors.bind_transformed(&k_name, &[self.kv_rows, hidden], perm)?,
+                tensors.bind(&v_name, &[self.kv_rows, hidden])?,
+            ))
+        } else {
+            Ok((
+                tensors.bind(&q_name, &[self.query_rows, hidden])?,
+                tensors.bind(&k_name, &[self.kv_rows, hidden])?,
+                tensors.bind(&v_name, &[self.kv_rows, hidden])?,
+            ))
+        }
+    }
+
     #[inline(never)]
     fn block(
         &self,
@@ -245,22 +350,13 @@ impl Geometry {
         let head_dim = self.head_dim;
 
         let attn_norm = self.rms(tensors.bind(&format!("{p}attn_norm.weight"), &[hidden])?);
-        let (q, q_norm, k, k_norm, domain, rotary, scale) = if is_swa {
+        let (q, k, v) = self.bind_qkv(tensors, &p, layer, is_swa)?;
+        let (q_norm, k_norm, domain, rotary, scale) = if is_swa {
             let perm = vec![self.half_split.clone()];
             (
                 tensors.bind_transformed(
-                    &format!("{p}attn_q.weight"),
-                    &[self.query_rows, hidden],
-                    perm.clone(),
-                )?,
-                tensors.bind_transformed(
                     &format!("{p}attn_q_norm.weight"),
                     &[head_dim],
-                    perm.clone(),
-                )?,
-                tensors.bind_transformed(
-                    &format!("{p}attn_k.weight"),
-                    &[self.kv_rows, hidden],
                     perm.clone(),
                 )?,
                 tensors.bind_transformed(&format!("{p}attn_k_norm.weight"), &[head_dim], perm)?,
@@ -272,31 +368,21 @@ impl Geometry {
             )
         } else {
             (
-                tensors.bind(&format!("{p}attn_q.weight"), &[self.query_rows, hidden])?,
                 tensors.bind(&format!("{p}attn_q_norm.weight"), &[head_dim])?,
-                tensors.bind(&format!("{p}attn_k.weight"), &[self.kv_rows, hidden])?,
                 tensors.bind(&format!("{p}attn_k_norm.weight"), &[head_dim])?,
                 TokenDomain::Token,
                 Rotary::None,
                 (1.0 / (head_dim as f64).sqrt()) * self.global_scale,
             )
         };
-        let v = tensors.bind(&format!("{p}attn_v.weight"), &[self.kv_rows, hidden])?;
         let o = tensors.bind(&format!("{p}attn_output.weight"), &[hidden, self.query_rows])?;
-        let post_attn_res_scale_name = format!("{p}post_attention_res_scale.weight");
-        let post_attn_norm = self.rms(Self::bind_vector_transformed(
+        let attn_output = self.bind_gated_post_norm(
             tensors,
             &format!("{p}post_attention_norm.weight"),
-            hidden,
-            ImportTransform::MultiplyBySigmoid {
-                tensor: post_attn_res_scale_name.clone(),
-            },
-        )?);
-        let post_attn_res_scale = Self::bind_vector_transformed(
-            tensors,
-            &post_attn_res_scale_name,
-            hidden,
-            ImportTransform::SphericalResidualSkip,
+            &format!("{p}post_attention_res_scale.weight"),
+            &format!("{p}attn_resid_scale.weight"),
+            &format!("{p}post_attn_norm.weight"),
+            &format!("{p}attn_residual.weight"),
         )?;
 
         let attention = Operator::Attention(Box::new(Attention {
@@ -337,8 +423,15 @@ impl Geometry {
                     format!("missing Ergo metadata {key} for routed layer {layer}"),
                 )
             })?;
-            let router_w = tensors.bind(&format!("{p}ffn_gate_inp.weight"), &[e.count, hidden])?;
-            let router_bias = tensors.bind(&format!("{p}exp_probs_b.bias"), &[e.count])?;
+            let count = e.counts[layer as usize];
+            let router_w = tensors.bind(&format!("{p}ffn_gate_inp.weight"), &[count, hidden])?;
+            let bias_name = format!("{p}exp_probs_b.bias");
+            let alt_bias_name = format!("{p}exp_probs_b.weight");
+            let router_bias = if !tensors.contains(&bias_name) && tensors.contains(&alt_bias_name) {
+                tensors.bind(&alt_bias_name, &[count])?
+            } else {
+                tensors.bind(&bias_name, &[count])?
+            };
             let canon_up = format!("{p}ffn_up_exps.weight");
             let canon_down = format!("{p}ffn_down_exps.weight");
             let rot_up = format!("{p}ffn_up_exps.rht256.weight");
@@ -350,8 +443,8 @@ impl Geometry {
                             "Ergo layer {layer}: canonical and rht256 routed expert weights cannot coexist"
                         )));
                     }
-                    let exp_up = tensors.bind(&rot_up, &[e.count, e.intermediate, hidden])?;
-                    let exp_down = tensors.bind(&rot_down, &[e.count, hidden, e.intermediate])?;
+                    let exp_up = tensors.bind(&rot_up, &[count, e.intermediate, hidden])?;
+                    let exp_down = tensors.bind(&rot_down, &[count, hidden, e.intermediate])?;
                     let layer_u32 = u32::try_from(layer).map_err(|_| {
                         FamilyError::invalid(format!("Ergo layer index {layer} exceeds u32"))
                     })?;
@@ -370,15 +463,20 @@ impl Geometry {
                             "Ergo layer {layer}: found rht256 routed expert weight without magnitude.input_basis metadata"
                         )));
                     }
-                    let exp_up = tensors.bind(&canon_up, &[e.count, e.intermediate, hidden])?;
-                    let exp_down = tensors.bind(&canon_down, &[e.count, hidden, e.intermediate])?;
+                    let exp_up = tensors.bind(&canon_up, &[count, e.intermediate, hidden])?;
+                    let exp_down = tensors.bind(&canon_down, &[count, hidden, e.intermediate])?;
                     (exp_up, exp_down, None)
                 }
             };
-            let exp_out_norm = self.rms(tensors.bind(
-                &format!("{p}ffn_exp_out_norm.weight"),
-                &[e.count, hidden],
-            )?);
+            let exp_norm_name = [
+                format!("{p}ffn_exp_out_norm.weight"),
+                format!("{p}ffn_post_exp_norm.weight"),
+                format!("{p}ffn_exp_norm.weight"),
+            ]
+            .into_iter()
+            .find(|name| tensors.contains(name))
+            .unwrap_or_else(|| format!("{p}ffn_exp_out_norm.weight"));
+            let exp_out_norm = self.rms(tensors.bind(&exp_norm_name, &[count, hidden])?);
             let shexp_up = tensors.bind(
                 &format!("{p}ffn_up_shexp.weight"),
                 &[e.shared_intermediate, hidden],
@@ -387,11 +485,18 @@ impl Geometry {
                 &format!("{p}ffn_down_shexp.weight"),
                 &[hidden, e.shared_intermediate],
             )?;
-            let shexp_out_norm =
-                self.rms(tensors.bind(&format!("{p}ffn_shexp_out_norm.weight"), &[hidden])?);
+            let shexp_norm_name = [
+                format!("{p}ffn_shexp_out_norm.weight"),
+                format!("{p}ffn_post_shexp_norm.weight"),
+                format!("{p}ffn_shexp_norm.weight"),
+            ]
+            .into_iter()
+            .find(|name| tensors.contains(name))
+            .unwrap_or_else(|| format!("{p}ffn_shexp_out_norm.weight"));
+            let shexp_out_norm = self.rms(tensors.bind(&shexp_norm_name, &[hidden])?);
 
             Operator::RoutedFfn(Box::new(RoutedFfn {
-                experts: e.count,
+                experts: count,
                 selected: e.selected,
                 intermediate: e.intermediate,
                 router: Router {
@@ -400,6 +505,7 @@ impl Geometry {
                     score: ScoreFunction::Sigmoid,
                     selection: ExpertSelection::TopK {
                         bias: Some(router_bias),
+                        bias_space: RouterBiasSpace::Score,
                     },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(binders::ROUTE_EPSILON),
@@ -407,6 +513,7 @@ impl Geometry {
                 },
                 expert_up: FeedForwardUp::Plain {
                     activation: ActivationFunction::ReluSquared,
+                    limit: None,
                     up: exp_up,
                 },
                 expert_down: exp_down,
@@ -418,12 +525,14 @@ impl Geometry {
                     intermediate: e.shared_intermediate,
                     up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
+                        limit: None,
                         up: shexp_up,
                     },
                     down: shexp_down,
                     gate: SharedExpertGate::None,
                     output_norm: Some(shexp_out_norm),
                 }),
+                routed_input: None,
             }))
         } else {
             let intermediate = self.dense_ffn.ok_or_else(|| {
@@ -437,25 +546,19 @@ impl Geometry {
                 intermediate,
                 up: FeedForwardUp::Plain {
                     activation: ActivationFunction::ReluSquared,
+                    limit: None,
                     up: tensors.bind(&format!("{p}ffn_up.weight"), &[intermediate, hidden])?,
                 },
                 down: tensors.bind(&format!("{p}ffn_down.weight"), &[hidden, intermediate])?,
             }))
         };
-        let post_ffw_res_scale_name = format!("{p}post_ffw_res_scale.weight");
-        let post_ffw_norm = self.rms(Self::bind_vector_transformed(
+        let ffn_output = self.bind_gated_post_norm(
             tensors,
             &format!("{p}post_ffw_norm.weight"),
-            hidden,
-            ImportTransform::MultiplyBySigmoid {
-                tensor: post_ffw_res_scale_name.clone(),
-            },
-        )?);
-        let post_ffw_res_scale = Self::bind_vector_transformed(
-            tensors,
-            &post_ffw_res_scale_name,
-            hidden,
-            ImportTransform::SphericalResidualSkip,
+            &format!("{p}post_ffw_res_scale.weight"),
+            &format!("{p}ffn_resid_scale.weight"),
+            &format!("{p}post_ffn_norm.weight"),
+            &format!("{p}ffn_residual.weight"),
         )?;
 
         Ok(Block {
@@ -464,19 +567,13 @@ impl Geometry {
                     input: InputNorm::Rms(attn_norm),
                     op: attention,
                     post_conv: None,
-                    output: OutputForm::GatedPostNorm {
-                        norm: post_attn_norm,
-                        residual_scale: post_attn_res_scale,
-                    },
+                    output: attn_output,
                 },
                 Sublayer {
                     input: InputNorm::Rms(ffn_norm),
                     op: ffn,
                     post_conv: None,
-                    output: OutputForm::GatedPostNorm {
-                        norm: post_ffw_norm,
-                        residual_scale: post_ffw_res_scale,
-                    },
+                    output: ffn_output,
                 },
             ],
             transition: None,
@@ -518,35 +615,108 @@ pub fn inspect_components(
     )?;
     let epsilon = m.positive_number("attention.layer_norm_rms_epsilon")?;
     let sliding_window = m.integer("attention.sliding_window")?;
-    let is_swa = m.flags("attention.sliding_window_pattern", block_count)?;
+    let swa_pattern = m.optional_flags("attention.sliding_window_pattern", block_count)?;
+    let global_period = m.optional_integer("attention.global_period")?;
+    let is_swa = match (swa_pattern, global_period) {
+        (Some(pattern), Some(period)) => {
+            let expected: Vec<bool> = (0..block_count)
+                .map(|layer| (layer + 1) % period != 0)
+                .collect();
+            if pattern != expected {
+                let key = m.key("attention.global_period");
+                return Err(FamilyError::metadata(
+                    &key,
+                    format!("{key} ({period}) disagrees with ergo.attention.sliding_window_pattern"),
+                ));
+            }
+            pattern
+        }
+        (Some(pattern), None) => pattern,
+        (None, Some(period)) => (0..block_count)
+            .map(|layer| (layer + 1) % period != 0)
+            .collect(),
+        (None, None) => {
+            let key = m.key("attention.sliding_window_pattern");
+            return Err(FamilyError::missing_metadata(
+                &key,
+                format!("missing Ergo metadata {key} (or ergo.attention.global_period)"),
+            ));
+        }
+    };
     let global_scale = m
         .optional_positive_number("attention.global_scale")?
         .unwrap_or(1.0);
 
     m.reject_rope_scaling()?;
     let rope_base = m.positive_number("rope.freq_base")?;
-    let rope_dim = m.integer("rope.dimension_count")?;
+    let rope_dim = m.optional_integer("rope.dimension_count")?.unwrap_or(head_dim);
     let local_rotary = rotary::table(rope_dim, head_dim, rope_base)?;
     let half_split = rotary::half_split_rows(rope_dim, head_dim);
 
-    let layer_is_moe = m.flags("layer_is_moe", block_count)?;
-    let leading_dense = layer_is_moe.iter().take_while(|&&moe| !moe).count() as u64;
-    m.invariant_count(
-        "leading_dense_block_count",
-        leading_dense,
-        "equal to the leading non-MoE prefix of layer_is_moe",
-    )?;
-
-    let experts = match m.optional_count("expert_count")?.filter(|&c| c > 0) {
-        None => None,
-        Some(count) => {
-            let selected = m.integer("expert_used_count")?;
-            if selected > count {
-                let key = m.key("expert_used_count");
+    let layer_is_moe = match m.optional_flags("layer_is_moe", block_count)? {
+        Some(flags) => {
+            let leading_dense = flags.iter().take_while(|&&moe| !moe).count() as u64;
+            m.invariant_count(
+                "leading_dense_block_count",
+                leading_dense,
+                "equal to the leading non-MoE prefix of layer_is_moe",
+            )?;
+            flags
+        }
+        None => {
+            let leading_dense = m.count("leading_dense_block_count")?;
+            if leading_dense > block_count {
+                let key = m.key("leading_dense_block_count");
                 return Err(FamilyError::metadata(
                     &key,
-                    format!("{key} ({selected}) exceeds expert_count ({count})"),
+                    format!("{key} ({leading_dense}) exceeds block_count ({block_count})"),
                 ));
+            }
+            (0..block_count).map(|layer| layer >= leading_dense).collect()
+        }
+    };
+
+    m.invariant_count("expert_shared_count", 1, "1 (Ergo has one shared expert)")?;
+    // Non-semantic provenance and ergo.cpp runtime preloading hints.
+    m.ignore("calibration.sha256");
+    m.ignore("expert_preload_order");
+
+    let expert_counts = if m.value("expert_count").is_some() {
+        Some(m.uniform_or_layer_counts("expert_count", block_count)?)
+    } else {
+        None
+    };
+    if let Some(layer_counts) = m.optional_counts("layer_expert_counts")? {
+        if expert_counts.as_deref() != Some(layer_counts.as_slice()) {
+            let key = m.key("layer_expert_counts");
+            return Err(FamilyError::metadata(
+                &key,
+                format!("{key} must match ergo.expert_count"),
+            ));
+        }
+    }
+    let experts = match expert_counts.filter(|counts| counts.iter().any(|&c| c > 0)) {
+        None => None,
+        Some(counts) => {
+            let selected = m.integer("expert_used_count")?;
+            for (layer, (&is_moe, &count)) in layer_is_moe.iter().zip(&counts).enumerate() {
+                if !is_moe {
+                    continue;
+                }
+                if count == 0 {
+                    let key = m.key("expert_count");
+                    return Err(FamilyError::metadata(
+                        &key,
+                        format!("{key}[{layer}] must be positive for routed layer {layer}"),
+                    ));
+                }
+                if selected > count {
+                    let key = m.key("expert_used_count");
+                    return Err(FamilyError::metadata(
+                        &key,
+                        format!("{key} ({selected}) exceeds expert_count[{layer}] ({count})"),
+                    ));
+                }
             }
             let intermediate = m.integer("expert_feed_forward_length")?;
             let shared_intermediate = m.integer("expert_shared_feed_forward_length")?;
@@ -558,7 +728,7 @@ pub fn inspect_components(
             )?;
             m.invariant_count("expert_gating_func", 2, "2 (sigmoid)")?;
             Some(Experts {
-                count,
+                counts,
                 selected,
                 intermediate,
                 shared_intermediate,

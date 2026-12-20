@@ -478,6 +478,81 @@ struct lane_parts<Packet<P, C, K, F>> {
     typedef C codes;
 };
 
+// Shared byte-word unpack for a chunk's four pairs of lane codes less its zero
+// as exact halves (`pairs[p]` holds codes p and p + 4).
+template <typename L>
+inline void byte_operands_impl(thread const typename L::words &codes, thread half2 (&pairs)[4]) {
+    const uint2 bytes = L::byte_codes(codes);
+    const half2 low_even = pair_operand<L::zero()>(bytes.x & 0x00ff00ffu);
+    const half2 low_odd = pair_operand<L::zero()>((bytes.x >> 8) & 0x00ff00ffu);
+    const half2 high_even = pair_operand<L::zero()>(bytes.y & 0x00ff00ffu);
+    const half2 high_odd = pair_operand<L::zero()>((bytes.y >> 8) & 0x00ff00ffu);
+    pairs[0] = half2(low_even.x, high_even.x);
+    pairs[1] = half2(low_odd.x, high_odd.x);
+    pairs[2] = half2(low_even.y, high_even.y);
+    pairs[3] = half2(low_odd.y, high_odd.y);
+}
+
+// One 8-element chunk of a matrix-runs weight: loads its 4 exact half2 operand
+// pairs (`pairs[p]` holds codes p and p + 4) and, where `CARRIED_BIT != 0`, the
+// entry's carried local-scale bit. Unsigned-magnitude grids without delta decode
+// directly via `Grid::signed_halves` from the single fetched entry, avoiding
+// constant-memory `sign_bytes` table lookups and offset-128 byte arithmetic.
+template <typename L, uint CARRIED_BIT>
+struct matrix_chunk {
+    template <typename M>
+    static void load(thread const M &m, typename L::place at, uint g, thread half2 (&pairs)[4],
+        thread uint &carried_bit) {
+        static_assert(CARRIED_BIT == 0u, "only grid entries carry local scale codes");
+        carried_bit = 0u;
+        const typename L::words words = L::template load<true>(m, at, g);
+        if constexpr (L::byte_words()) {
+            byte_operands_impl<L>(words, pairs);
+        } else {
+            pairs[0] = L::operand(words, 0u);
+            pairs[1] = L::operand(words, 1u);
+            pairs[2] = L::operand(words, 2u);
+            pairs[3] = L::operand(words, 3u);
+        }
+    }
+};
+
+template <uint BYTES, uint HIGH, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
+    uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT, int ZERO, uint CARRIED_BIT>
+struct matrix_chunk<
+    lane_codes<Entries<BYTES, HIGH>,
+        Grid<GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT>, ZERO>,
+    CARRIED_BIT> {
+    typedef Entries<BYTES, HIGH> E;
+    typedef Grid<GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> G;
+    typedef lane_codes<E, G, ZERO> L;
+    template <typename M>
+    static void load(thread const M &m, typename L::place at, uint g, thread half2 (&pairs)[4],
+        thread uint &carried_bit) {
+        const uint entry = E::chunk_entry(m.base + at.x + g * E::unit_bytes() * m.layout.tile,
+            m.base + at.y + g * E::high_bytes() * m.layout.tile, EntryChunk{0u, at.z & 0xffu, at.z >> 8});
+        carried_bit = CARRIED_BIT != 0u ? ((entry >> CARRIED_BIT) & 1u) : 0u;
+        if constexpr (!DELTA && !G::signed_points()) {
+            half4 lo, hi;
+            G::signed_halves(entry, lo, hi);
+            pairs[0] = half2(lo.x, hi.x);
+            pairs[1] = half2(lo.y, hi.y);
+            pairs[2] = half2(lo.z, hi.z);
+            pairs[3] = half2(lo.w, hi.w);
+        } else {
+            const typename L::words words = L::template load<true>(m, at, g);
+            if constexpr (L::byte_words()) {
+                byte_operands_impl<L>(words, pairs);
+            } else {
+                pairs[0] = L::operand(words, 0u);
+                pairs[1] = L::operand(words, 1u);
+                pairs[2] = L::operand(words, 2u);
+                pairs[3] = L::operand(words, 3u);
+            }
+        }
+    }
+};
+
 } // namespace detail
 
 // The lane codes of weights W entering at ZERO (by default their codes' own
@@ -498,15 +573,7 @@ using lane = detail::lane_codes<typename detail::lane_parts<W>::planes, typename
 // halves pair up as `operand`'s, codes p and p + 4 (`pairs[p]`).
 template <typename L>
 inline void byte_operands(thread const typename L::words &codes, thread half2 (&pairs)[4]) {
-    const uint2 bytes = L::byte_codes(codes);
-    const half2 low_even = detail::pair_operand<L::zero()>(bytes.x & 0x00ff00ffu);
-    const half2 low_odd = detail::pair_operand<L::zero()>((bytes.x >> 8) & 0x00ff00ffu);
-    const half2 high_even = detail::pair_operand<L::zero()>(bytes.y & 0x00ff00ffu);
-    const half2 high_odd = detail::pair_operand<L::zero()>((bytes.y >> 8) & 0x00ff00ffu);
-    pairs[0] = half2(low_even.x, high_even.x);
-    pairs[1] = half2(low_odd.x, high_odd.x);
-    pairs[2] = half2(low_even.y, high_even.y);
-    pairs[3] = half2(low_odd.y, high_odd.y);
+    detail::byte_operands_impl<L>(codes, pairs);
 }
 
 // ---------------------------------------------------------------------------
@@ -568,26 +635,51 @@ struct matrix_runs {
     static constexpr bool implemented() { return false; }
 };
 template <typename P, typename C, typename FS, int EXPONENT, int CODE_EXPONENT, uint LOCAL_BITS, typename L, uint GROUP,
-    int BIAS_SIGN, typename F>
+    int BIAS_SIGN, uint CARRIED_BIT, typename F>
 struct matrix_runs<Packet<P, C,
-    detail::Hier<FS, 256u, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP, false, BIAS_SIGN, 0u>, F>> {
+    detail::Hier<FS, 256u, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP, false, BIAS_SIGN, CARRIED_BIT>, F>> {
 private:
-    typedef detail::Hier<FS, 256u, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP, false, BIAS_SIGN, 0u> K;
+    typedef detail::Hier<FS, 256u, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP, false, BIAS_SIGN, CARRIED_BIT> K;
 
 public:
     typedef detail::lane_codes<P, C> lanes;
+    static constant constexpr bool carries = K::carries;
+    static_assert(!carries || (GROUP == 32u && LOCAL_BITS <= 4u),
+        "carried matrix_runs local codes span one 32-column group across 4 fragment lanes");
     static constexpr bool implemented() { return lanes::implemented(); }
     // The group of a packet's chunk k.
     static uint group_of(uint k) { return k / (GROUP / 8u); }
     static constexpr bool halves() { return F::matrix_runs_halves(); }
-    typedef typename K::fields::words fields;
+    typedef metal::conditional_t<carries, uint, typename K::fields::words> fields;
     static fields block_fields(thread const Located &row, uint block) {
-        return K::group_fields(row.row, row.geometry, block);
+        if constexpr (carries)
+            return 0u;
+        else
+            return K::group_fields(row.row, row.geometry, block);
     }
     static float block_factor(thread const Located &row, uint block) {
         return K::factors(row.row, row.geometry, block).scale(0);
     }
-    static float run_scale(fields f, uint b, uint run) { return L::value(K::scale_code(K::field_of(f, b), run)); }
+    static float run_scale(fields f, uint b, uint run) {
+        if constexpr (carries)
+            return 0.0f;
+        else
+            return L::value(K::scale_code(K::field_of(f, b), run));
+    }
+    // Collect an up-to-4-bit carried local scale code across the four fragment
+    // lanes (`chunk = at.x / 2` in 0..3) of the same fragment row (`lane ^ 1`,
+    // `lane ^ 8`), masked to `LOCAL_BITS` just like `Hier::carried`.
+    static float carried_scale(uint carried_bit, uint chunk) {
+        uint code = (carried_bit & 1u) << chunk;
+        code |= metal::simd_shuffle_xor(code, 1);
+        code |= metal::simd_shuffle_xor(code, 8);
+        return L::value(code & ((1u << LOCAL_BITS) - 1u));
+    }
+    template <typename W>
+    static void load_operands(thread const Matrix<W> &m, typename lanes::place at, uint g,
+        thread half2 (&pairs)[4], thread uint &carried_bit) {
+        detail::matrix_chunk<lanes, CARRIED_BIT>::load(m, at, g, pairs, carried_bit);
+    }
 };
 
 // The weights the 32-column matrix GEMV serves: integer codes (`lane`) under

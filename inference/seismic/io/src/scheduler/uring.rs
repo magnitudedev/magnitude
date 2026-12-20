@@ -771,7 +771,14 @@ fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scrat
     ctl.remove_flight((op.user_data & 0xFF) as usize);
 
     let land_result = match op.mode {
-        OpMode::DirectSingle { .. } | OpMode::DirectVectored { .. } => Ok(()),
+        OpMode::DirectSingle { .. } | OpMode::DirectVectored { .. } => {
+            // Drain per-core x86 write-combining buffers if a cached/direct
+            // read completed synchronously into a `vkMapMemory` WC sink (#612).
+            if !piece.parts.is_empty() {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
         OpMode::Bounced(mut buffer) => {
             let res = op.taken.state.submitter.run(|| {
                 let bytes = buffer.bytes_mut();
@@ -780,6 +787,12 @@ fn complete_success(engine: &Engine, ctl: &UringCtl, op: InFlightOp, local_scrat
                     unsafe {
                         ptr::copy_nonoverlapping(bytes[part.from..].as_ptr(), part.sink.as_ptr(), part.length);
                     }
+                }
+                // Drain per-core x86 write-combining buffers when `part.sink`
+                // points into device-mapped `vkMapMemory` (`Contract::Upload`)
+                // storage before `pieces_ended` notifies another thread (#612).
+                if !piece.parts.is_empty() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 }
             });
             return_scratch(local_scratch, engine, buffer, ctl.sizing.max_local_scratch);

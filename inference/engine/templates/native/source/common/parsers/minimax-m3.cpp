@@ -40,9 +40,10 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
     };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     const std::string GEN_PROMPT = data.generation_prompt;
     const auto think_pos         = GEN_PROMPT.rfind(THINK_START);
@@ -51,7 +52,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         thinking &&
         think_pos != std::string::npos &&
         GEN_PROMPT.find(THINK_END, think_pos + THINK_START.size()) == std::string::npos;
-    const bool require_tools     = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    const bool require_tools     = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
     using mm3 = common_chat_peg_minimax_m3_mapper;
 
@@ -89,15 +90,19 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
             reasoning = p.optional(p.choice({ block, p.literal(THINK_END) }));
         }
 
+        auto response_format = p.eps();
         if (has_response_format) {
-            auto response_format = p.rule("response-format",
+            response_format = p.rule("response-format",
                 p.literal("```json") + p.space() +
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                 p.space() + p.literal("```"));
-            return generation_prompt + (thinking_opened ? block : reasoning) + response_format + end;
         }
 
-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (has_response_format && !has_tool_calls) {
+            return generation_prompt + (thinking_opened ? block : reasoning) + p.space() + response_format + end;
+        }
+
+        if (!has_tool_calls) {
             return generation_prompt + reasoning + p.content(p.rest()) + end;
         }
 
@@ -220,6 +225,10 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
                 p.literal(FC_START) + p.space() + tool_choice + p.space() + p.literal(FC_END));
         }
 
+        if (has_response_format && !require_tools) {
+            return generation_prompt + (thinking_opened ? block : reasoning) + p.space() + (tool_calls | response_format) + end;
+        }
+
         if (!require_tools) {
             tool_calls = p.optional(tool_calls);
         }
@@ -256,8 +265,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
-            if (!has_response_format && has_tools &&
-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
+            if (!has_response_format && has_tool_calls &&
                 !require_tools && extract_reasoning && !thinking_opened) {
                 unopened_text_grammar(builder, MINIMAX_M3_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
             }

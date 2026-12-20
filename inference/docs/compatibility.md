@@ -114,7 +114,7 @@ The CPU backend serves hosts with no GPU above any backend's floor.
     operations in compute
   - a subgroup width that can be 32, or a fixed width of 64 (see below)
 - **Extensions:**
-  - `VK_KHR_workgroup_memory_explicit_layout`, with 8-bit, 16-bit, and scalar layouts
+  - `VK_KHR_workgroup_memory_explicit_layout`, with 16-bit and scalar layouts
   - `VK_EXT_memory_budget`
 - **Numerics:**
   - fp32 round-to-nearest-even, declared as `RoundingModeRTE 32` only once the measurement job's
@@ -364,7 +364,7 @@ avoid, and formation refuses that shape where it can be recognised.
 | NVIDIA | Maxwell and newer on the proprietary driver (Windows, Linux). Turing and newer on NVK. | Kepler and older |
 | AMD | GCN4 (Polaris) and newer on Windows and RADV, including Vega-based Ryzen APUs. RDNA1 and newer run natively 32-wide. | Pre-Polaris GCN |
 | Intel | Gen9 (Skylake) and newer on Linux (ANV). On Windows: Gen9/9.5, and Xe-LP/Arc on drivers from 101.4499 (mid-2023) onward. | On Windows only: Ice Lake, Gemini Lake, and DG1 (the driver does not expose 64-bit integers). These run on CPU. |
-| Qualcomm | — | Adreno X (Snapdragon X): subgroup width 64/128 and no 8-bit workgroup-memory layout |
+| Qualcomm | — | Adreno X1 (Snapdragon X): subgroup width 64/128 (Adreno X2 satisfies the explicit-layout floor without 8-bit workgroup access) |
 
 Apple GPUs are served by Metal. MoltenVK is not a target.
 

@@ -119,9 +119,12 @@ fn main() {
     // reads them in the system code page, as upstream's CMake also prevents.
     // Without /EHsc MSVC leaves _CPPUNWIND undefined, so nlohmann::json turns
     // every throw into abort() and compiles its try/catch blocks away.
+    // _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR keeps std::mutex ABI-compatible with
+    // older VC14x MSVCP140.dll (< 14.40) on VS 2022 17.10+ (microsoft/STL#4730).
     if build.get_compiler().is_like_msvc() {
         build.flag("/utf-8");
         build.flag("/EHsc");
+        build.define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None::<&str>);
     }
     for source in SOURCES {
         build.file(root.join(source));

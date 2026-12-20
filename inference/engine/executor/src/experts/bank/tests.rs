@@ -625,3 +625,79 @@ fn grow_by_slots_rollback_on_multi_group_refusal_unclaims_and_returns_empty_bloc
     );
     changes.change(|_| drop(stores));
 }
+
+/// Regression for Issue #612: on boundary-parked backends (Vulkan,
+/// `fence_host_repoints == true`), host-mapped slab address tables
+/// (`Contract::Upload` / `Contract::Shared`) are repointed synchronously on the
+/// CPU without incrementing `device_repoints`, yet already-submitted GPU
+/// batches (`< next_unbegun`) cannot see those host writes until the next
+/// `DirectBatch::open` `HOST_WRITE -> COMPUTE_SHADER` barrier. `grow_by_slots_gated`
+/// must therefore fence newly claimed `SlabFill::Unwritten` records at
+/// `ready_at = next_unbegun()`.
+#[test]
+fn grow_by_slots_fences_host_repoints_on_boundary_parked_backends() {
+    use super::resize::grow_by_slots_gated;
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let regions = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![64] }];
+    let layout = seismic::SlabLayout::for_regions(1, 8, &regions).unwrap();
+    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+    let scope = crate::memory::ledger::Ledgers::strict();
+    let _owner = scope.changes().own();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
+    ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
+    let changes = scope.changes().clone();
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(granule).expect("granule"));
+    let charges = seismic::Charges::tally(&device);
+    let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, granule).unwrap();
+    let store = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
+    let stores = Arc::new(Stores::new(
+        vec![(pool, seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+        vec![0],
+        vec![(store, 0, vec![64])],
+    ));
+    changes.change(|_| assert_eq!(stores.claim_to(0, 1).unwrap(), [0]));
+    let _claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 4 * granule)).expect("slots fit");
+    let records: RecordsAt = Arc::new(|_, at| at);
+    let (slots, stop, rises) = (AtomicU64::new(1), AtomicBool::new(false), Mutex::new(()));
+    let posted_ready = Mutex::new(Vec::new());
+    let grown = grow_by_slots_gated(
+        &stores,
+        (1, 3),
+        &records,
+        Joining::Landed { tier_views: false },
+        &changes,
+        |join| {
+            let Join::Landed { ready_at, .. } = join else {
+                panic!("expected Join::Landed");
+            };
+            posted_ready.lock().unwrap().push(ready_at);
+        },
+        (&slots, &rises, None),
+        &stop,
+        || Some(()),
+        None,
+        true,
+        || 42,
+    );
+    assert_eq!(grown.at, 3);
+    assert_eq!(stores.device_repoints(0), 0, "host-mapped CPU slab table uses host repoints");
+    assert_eq!(
+        *posted_ready.lock().unwrap(),
+        vec![42, 42],
+        "host-repoint fencing must hold newly grown slabs at next_unbegun even when device_repoints == 0"
+    );
+    changes.change(|_| drop(stores));
+}
+
+/// Regression for Issues #606 and #612: both Metal (per-CB `MTLResidencySet`
+/// snapshot + non-coherent plain loads) and Vulkan (boundary-parked
+/// submission barriers) must fence host-written `Slots::point_many` repoints
+/// of newly grown `SlabFill::Unwritten` records at `next_unbegun()`.
+#[test]
+fn fence_host_repoints_covers_metal_and_vulkan() {
+    use super::resize::fence_host_repoints;
+    assert!(fence_host_repoints(seismic::BackendName::Metal));
+    assert!(fence_host_repoints(seismic::BackendName::Vulkan));
+    assert!(!fence_host_repoints(seismic::BackendName::Cuda));
+    assert!(!fence_host_repoints(seismic::BackendName::Cpu));
+}

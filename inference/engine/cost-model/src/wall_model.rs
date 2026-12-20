@@ -471,6 +471,8 @@ mod tests {
                 resident,
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {

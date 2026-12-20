@@ -179,11 +179,16 @@ fn describe(entry: &ash::Entry, instance: &ash::Instance, pd: vk::PhysicalDevice
             json!({ "index": i, "heap": t.heap_index, "flags": format!("{:?}", t.property_flags) })
         })
         .collect();
+    let disallowed = vk::MemoryPropertyFlags::PROTECTED
+        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED
+        | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD
+        | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD;
     let rebar_gib: f64 = (0..memory.memory_type_count as usize)
         .map(|i| memory.memory_types[i])
         .filter(|t| {
-            t.property_flags
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
+            !t.property_flags.intersects(disallowed)
+                && t.property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
         })
         .map(|t| memory.memory_heaps[t.heap_index as usize].size as f64 / (1u64 << 30) as f64)
         .fold(0.0, f64::max);
@@ -723,10 +728,16 @@ fn dispatch(
         guard.buffer = buffer;
         let req = d.get_buffer_memory_requirements(buffer);
         let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let disallowed = vk::MemoryPropertyFlags::PROTECTED
+            | vk::MemoryPropertyFlags::LAZILY_ALLOCATED
+            | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD
+            | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD;
         let type_index = (0..c.memory_types.memory_type_count)
             .find(|&i| {
+                let flags = c.memory_types.memory_types[i as usize].property_flags;
                 req.memory_type_bits & (1 << i) != 0
-                    && c.memory_types.memory_types[i as usize].property_flags.contains(wanted)
+                    && !flags.intersects(disallowed)
+                    && flags.contains(wanted)
             })
             .ok_or("no host-visible coherent memory type")?;
         let memory = d.allocate_memory(

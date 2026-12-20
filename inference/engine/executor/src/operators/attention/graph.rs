@@ -29,8 +29,8 @@ use super::pooled::{
     PooledWeights, Pooling,
 };
 use super::selection::{
-    self, CandidateEntries, IndexerClass, IndexerElements, IndexerEntries, IndexerInputs, Projection,
-    ProjectionInput,
+    self, CandidateEntries, IndexerClass, IndexerElements, IndexerEntries, IndexerInputs,
+    IndexerPreNormEntries, Projection, ProjectionInput,
 };
 use super::split::{AttentionBlock, AttentionPair, AttentionTopology, PickedPart, Plane, SelectionPart};
 use crate::planning::{GateSpec, KeyValueSpec, RoundingArguments, ValueSpec, axis};
@@ -41,7 +41,7 @@ use crate::{AttentionBinding, AttentionShape};
 use crate::{
     native::{
         AttentionHistoryKernels, AttentionKernels, DenseDecodeKernels, PoolKernel,
-        SelectedPrefillKernel,
+        SelectedPrefillKernel, SelectionKeyPoolKernel,
     },
     programs::native_constants::GraphConstant,
 };
@@ -49,7 +49,7 @@ use magnitude_family_contracts::{Rotary, WeightKind, WeightScope};
 use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
     attention_output, attention_prefill, attention_prefill_k8v4, attention_project, candidate_rows,
-    pool_rows, project_rows, select_unit_segments, unit_reads, widen_rows,
+    pool_rows, project_rows, select_unit_segments, unit_reads, vision_norm, widen_rows,
 };
 use magnitude_state::{CodecSpec, HistoryEncoding, HistoryValue};
 use seismic::{
@@ -94,12 +94,29 @@ impl<'a, G: GraphDraft + 'a> Clone for LowRankQueryEntries<'a, G> {
     }
 }
 
+/// How a selected read writes its keys into the Block plane: grouped pooling
+/// (`rate >= 2`, `pool_rows`) or rate-1 identity (`Pool::Identity`).
+pub(crate) enum SelectionKeyPoolEntry<'a, G: GraphDraft + 'a> {
+    Grouped(G::Binding<'a, pool_rows::Entry>),
+    Identity {
+        token_norm: Option<G::Binding<'a, vision_norm::Entry>>,
+        append: G::Binding<'a, attention_append_dense::Entry>,
+    },
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for SelectionKeyPoolEntry<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for SelectionKeyPoolEntry<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// A selected read's entries ([`select`]): its keys' projection (`None` when
 /// fused into the main 6-segment `attention_project`) and pooling, its
 /// indexer, its reads and the codec's WorkList prefill.
 pub(crate) struct SelectionGraphEntries<'a, G: GraphDraft + 'a> {
     pub project: Option<G::Ranged<'a, attention_project::Entry>>,
-    pub pool: G::Binding<'a, pool_rows::Entry>,
+    pub pool: SelectionKeyPoolEntry<'a, G>,
     pub indexer: IndexerEntries<'a, G>,
     pub reads: G::Binding<'a, unit_reads::Entry>,
     pub rows: G::Binding<'a, candidate_rows::Entry>,
@@ -248,7 +265,15 @@ impl<'a> From<&'a AttentionKernels> for AttentionGraphEntries<'a, NativeGraph> {
                 .as_ref()
                 .map(|selection| SelectionGraphEntries {
                     project: selection.keys.project.as_ref(),
-                    pool: &selection.keys.pool,
+                    pool: match &selection.keys.pool {
+                        SelectionKeyPoolKernel::Grouped(pool) => SelectionKeyPoolEntry::Grouped(pool),
+                        SelectionKeyPoolKernel::Identity { token_norm, append } => {
+                            SelectionKeyPoolEntry::Identity {
+                                token_norm: token_norm.as_ref(),
+                                append,
+                            }
+                        }
+                    },
                     indexer: (&selection.indexer).into(),
                     reads: &selection.reads,
                     rows: &selection.rows,
@@ -293,6 +318,10 @@ impl<'a> From<&'a AttentionKernels> for AttentionGraphEntries<'a, NativeGraph> {
 impl<'a> From<&'a crate::native::IndexerKernels> for IndexerEntries<'a, NativeGraph> {
     fn from(indexer: &'a crate::native::IndexerKernels) -> Self {
         IndexerEntries {
+            query_pre_norm: indexer.query_pre_norm.as_ref().map(|pre| IndexerPreNormEntries {
+                input_norm: &pre.input_norm,
+                pre_norm: &pre.pre_norm,
+            }),
             query_project: indexer.query_project.as_ref(),
             weights_project: indexer.weights_project.as_ref(),
             score: &indexer.score,
@@ -382,18 +411,29 @@ impl CheckedPickedEntries {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedIndexerEntries {
     elements: IndexerElements,
+    pre_norm: Option<([(&'static str, Element); 3], [(&'static str, Element); 3])>,
     activation: [(&'static str, Element); 1],
 }
 
 impl CheckedIndexerEntries {
     fn new(elements: IndexerElements, activation: Element) -> Self {
-        Self { elements, activation: [("A", activation)] }
+        let pre_norm = elements.pre_norm.map(|(in_norm, pn_w, pn_b)| {
+            (
+                [("NWE", in_norm), ("NBE", Element::f32()), ("Y", Element::f32())],
+                [("NWE", pn_w), ("NBE", pn_b), ("Y", Element::f32())],
+            )
+        });
+        Self { elements, pre_norm, activation: [("A", activation)] }
     }
 
     fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
         &self,
     ) -> IndexerEntries<'_, G> {
         IndexerEntries {
+            query_pre_norm: self.pre_norm.as_ref().map(|(in_norm, pn)| IndexerPreNormEntries {
+                input_norm: G::bind(&in_norm[..]),
+                pre_norm: G::bind(&pn[..]),
+            }),
             query_project: self
                 .elements
                 .query_project
@@ -419,9 +459,18 @@ impl CheckedIndexerEntries {
 /// into the main 6-segment `attention_project`), `pool_rows`' (its keys stored
 /// in F32), and its indexer's (`unit_reads` and `candidate_rows` read none).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedSelectionPool {
+    Grouped([(&'static str, Element); 2]),
+    Identity {
+        token_norm: Option<[(&'static str, Element); 3]>,
+        append: [(&'static str, Element); 1],
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedSelectionEntries {
     project: Option<[(&'static str, Element); 10]>,
-    pool: [(&'static str, Element); 2],
+    pool: CheckedSelectionPool,
     indexer: CheckedIndexerEntries,
     unit_segments: bool,
 }
@@ -433,12 +482,25 @@ impl CheckedSelectionEntries {
         backend: seismic::BackendName,
     ) -> Self {
         let activation = binding.activation;
-        let fused = binding.fuses_selection_projections();
+        let fuse_key = binding.fuses_indexer_key();
+        let fuse_query = binding.fuses_indexer_query();
         let unit_segments =
             <select_unit_segments::Entry as seismic::EntryContract>::contract_node_shape(backend)
                 .is_ok();
+        let pool = if selection.shape.block == 1 {
+            CheckedSelectionPool::Identity {
+                token_norm: selection.keys.token_norm.then_some([
+                    ("NWE", Element::f32()),
+                    ("NBE", Element::f32()),
+                    ("Y", Element::f32()),
+                ]),
+                append: [("A", Element::f32())],
+            }
+        } else {
+            CheckedSelectionPool::Grouped([("A", activation), ("Y", Element::f32())])
+        };
         Self {
-            project: (!fused).then(|| {
+            project: (!fuse_key).then(|| {
                 super::pooled::tokens_project(
                     activation,
                     binding.norm,
@@ -447,9 +509,9 @@ impl CheckedSelectionEntries {
                     Pooling::Grouped,
                 )
             }),
-            pool: [("A", activation), ("Y", Element::f32())],
+            pool,
             indexer: CheckedIndexerEntries::new(
-                IndexerElements::of(binding, selection.indexer, fused && !binding.key_value_only),
+                IndexerElements::of(binding, selection.indexer, fuse_query),
                 activation,
             ),
             unit_segments,
@@ -465,7 +527,15 @@ impl CheckedSelectionEntries {
                 .project
                 .as_ref()
                 .map(|elements| G::bind_ranged(&elements[..])),
-            pool: G::bind(&self.pool[..]),
+            pool: match &self.pool {
+                CheckedSelectionPool::Grouped(els) => SelectionKeyPoolEntry::Grouped(G::bind(&els[..])),
+                CheckedSelectionPool::Identity { token_norm, append } => {
+                    SelectionKeyPoolEntry::Identity {
+                        token_norm: token_norm.as_ref().map(|els| G::bind(&els[..])),
+                        append: G::bind(&append[..]),
+                    }
+                }
+            },
             indexer: self.indexer.entries(),
             reads: G::bind(&[]),
             rows: G::bind(&[]),
@@ -765,6 +835,7 @@ pub(crate) struct LowRankQueryWeights {
 #[derive(Clone)]
 pub(crate) struct IndexerWeights {
     pub query: PackedWeight,
+    pub query_pre_norm: Option<(WorkflowTensor, WorkflowTensor)>,
     pub query_norm: Option<WorkflowTensor>,
     pub head_weights: Option<PackedWeight>,
 }
@@ -790,11 +861,20 @@ fn indexer_weights<G: GraphDraft>(
     scope: WeightScope,
     head_weights: bool,
     query_norm: bool,
+    query_pre_norm: bool,
     ports: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
 ) -> Result<IndexerWeights, GraphError> {
     Ok(IndexerWeights {
         query: packed_weight(graph, planned, scope, WeightKind::IndexerQuery, ports, constants)?,
+        query_pre_norm: query_pre_norm
+            .then(|| {
+                Ok::<_, GraphError>((
+                    weight(graph, planned, scope, WeightKind::IndexerQueryPreNorm, ports)?,
+                    weight(graph, planned, scope, WeightKind::IndexerQueryPreNormBias, ports)?,
+                ))
+            })
+            .transpose()?,
         query_norm: query_norm
             .then(|| weight(graph, planned, scope, WeightKind::IndexerQueryNorm, ports))
             .transpose()?,
@@ -978,91 +1058,219 @@ fn select<'a, G: GraphDraft + 'a>(
             (u, g)
         }
     };
-    // The keys: each pending token's in the Window, each unit's in the Block.
-    let place = if read.keys.place { read.block.clone() } else { Dim::from(0) };
-    let token_norm = axis(read.keys.token_norm);
-    let pool_dimensions = [
-        ("M", rows.clone()),
-        ("P", pairs.clone()),
-        ("S", width - pairs * 2),
-        ("RA", axis(form.rotary_adjacent)),
-        ("RT", axis(form.rotary_trailing)),
-        ("TB", source.plane.rows.clone()),
-        ("TW", read.window.rows.clone()),
-        ("GT", gt.clone()),
-        ("PR", place.clone()),
-        ("TN", token_norm.clone()),
-        ("R", numbers.segments.clone()),
-        ("RATE", read.block.clone()),
-    ];
-    let pool_control =
-        |graph: &mut G, name: &str| graph.control_for(topology.controls, entries.pool, name, &pool_dimensions);
-    let window_visible = pool_control(graph, "window_visible")?;
-    let window_destinations = pool_control(graph, "window_destinations")?;
-    let block_destinations = pool_control(graph, "block_destinations")?;
-    let mut planes = IndexerStatePorts {
-        window_keys: graph.port(Element::f32(), &[read.window.rows.clone(), width + &gate_rows])?,
-        window_coordinates: graph.port(Element::i32(), &[read.window.rows.clone(), Dim::from(4)])?,
-        block_keys: graph.port(Element::f32(), &[source.plane.rows.clone(), width.clone()])?,
-    };
-    let norm = weights.norm.reshape(&[Dim::from(1), width.clone()]);
-    let none = norm.slice_leading(0, 0);
-    let bias = match &weights.bias {
-        Some(bias) => bias.reshape(&[token_norm, width.clone()]),
-        None => none.clone(),
-    };
-    let position = match &weights.position {
-        Some(position) => position.reshape(&[place, width.clone()]),
-        None => none,
-    };
-    let rounding = RoundingArguments::of(None)?;
+    // The keys: either grouped pooling (`rate >= 2`, into Window + Block) or
+    // rate-1 identity (`Pool::Identity`, directly into Block with no Window).
     let [components, frequencies, amplitudes] = rotary;
     let table = controls.destinations.tensor().slice_leading(0, 0);
-    let pool_form = table.reshape(&[
-        Dim::from(0),
-        axis(form.rotary_adjacent),
-        axis(form.rotary_trailing),
-        read.block.clone(),
-        gt,
-    ]);
     let slab_rows = |plane: &Plane<Dim>| scalar::<u32>(&plane.slab_rows, "slab rows");
-    graph.enqueue(
-        entries.pool,
-        &pool_dimensions,
-        pool_rows::WorkflowArgs {
-            u: (&u).into(),
-            g: (&g).into(),
-            position: (&position).into(),
-            norm: (&norm).into(),
-            bias: (&bias).into(),
-            rotary_components: components.into(),
-            rotary_frequencies: frequencies.into(),
-            rotary_amplitudes: amplitudes.into(),
-            coordinates: controls.coordinates.tensor().into(),
-            window_visible: (&window_visible
-                .tensor()
-                .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]))
-                .into(),
-            window_destinations: window_destinations.tensor().into(),
-            block_destinations: block_destinations.tensor().into(),
-            window_rows: planes.window_keys.tensor_mut().into(),
-            window_coordinates: planes.window_coordinates.tensor_mut().into(),
-            block_rows: planes.block_keys.tensor_mut().into(),
-            form: (&pool_form).into(),
-            epsilon: part.key_epsilon.f32(),
-            window_slab_rows: slab_rows(&read.window)?,
-            block_slab_rows: slab_rows(&source.plane)?,
-            block: rounding.block,
-            element: rounding.element,
-            scale: rounding.scale,
-            amax_floor: rounding.amax_floor,
-        },
-    )?;
+    let norm = weights.norm.reshape(&[Dim::from(1), width.clone()]);
+    let rounding = RoundingArguments::of(None)?;
+    let (mut planes, window_controls, block_destinations) = match (entries.pool, read.window.as_ref()) {
+        (SelectionKeyPoolEntry::Grouped(pool_entry), Some(window)) => {
+            let place = if read.keys.place { read.block.clone() } else { Dim::from(0) };
+            let token_norm = axis(read.keys.token_norm);
+            let pool_dimensions = [
+                ("M", rows.clone()),
+                ("P", pairs.clone()),
+                ("S", width - pairs * 2),
+                ("RA", axis(form.rotary_adjacent)),
+                ("RT", axis(form.rotary_trailing)),
+                ("TB", source.plane.rows.clone()),
+                ("TW", window.rows.clone()),
+                ("GT", gt.clone()),
+                ("PR", place.clone()),
+                ("TN", token_norm.clone()),
+                ("R", numbers.segments.clone()),
+                ("RATE", read.block.clone()),
+            ];
+            let pool_control =
+                |graph: &mut G, name: &str| graph.control_for(topology.controls, pool_entry, name, &pool_dimensions);
+            let window_visible = pool_control(graph, "window_visible")?;
+            let window_destinations = pool_control(graph, "window_destinations")?;
+            let block_destinations = pool_control(graph, "block_destinations")?;
+            let mut window_keys =
+                graph.port(Element::f32(), &[window.rows.clone(), width + &gate_rows])?;
+            let mut window_coordinates =
+                graph.port(Element::i32(), &[window.rows.clone(), Dim::from(4)])?;
+            let mut block_keys =
+                graph.port(Element::f32(), &[source.plane.rows.clone(), width.clone()])?;
+            let none = norm.slice_leading(0, 0);
+            let bias = match &weights.bias {
+                Some(bias) => bias.reshape(&[token_norm, width.clone()]),
+                None => none.clone(),
+            };
+            let position = match &weights.position {
+                Some(position) => position.reshape(&[place, width.clone()]),
+                None => none,
+            };
+            let pool_form = table.reshape(&[
+                Dim::from(0),
+                axis(form.rotary_adjacent),
+                axis(form.rotary_trailing),
+                read.block.clone(),
+                gt,
+            ]);
+            graph.enqueue(
+                pool_entry,
+                &pool_dimensions,
+                pool_rows::WorkflowArgs {
+                    u: (&u).into(),
+                    g: (&g).into(),
+                    position: (&position).into(),
+                    norm: (&norm).into(),
+                    bias: (&bias).into(),
+                    rotary_components: components.into(),
+                    rotary_frequencies: frequencies.into(),
+                    rotary_amplitudes: amplitudes.into(),
+                    coordinates: controls.coordinates.tensor().into(),
+                    window_visible: (&window_visible
+                        .tensor()
+                        .reshape(&[rows.clone(), numbers.segments.clone(), Dim::from(2)]))
+                        .into(),
+                    window_destinations: window_destinations.tensor().into(),
+                    block_destinations: block_destinations.tensor().into(),
+                    window_rows: window_keys.tensor_mut().into(),
+                    window_coordinates: window_coordinates.tensor_mut().into(),
+                    block_rows: block_keys.tensor_mut().into(),
+                    form: (&pool_form).into(),
+                    epsilon: part.key_epsilon.f32(),
+                    window_slab_rows: slab_rows(window)?,
+                    block_slab_rows: slab_rows(&source.plane)?,
+                    block: rounding.block,
+                    element: rounding.element,
+                    scale: rounding.scale,
+                    amax_floor: rounding.amax_floor,
+                },
+            )?;
+            (
+                IndexerStatePorts {
+                    window: Some(IndexerWindowStatePorts {
+                        keys: window_keys,
+                        coordinates: window_coordinates,
+                    }),
+                    block_keys,
+                },
+                Some(IndexerWindowControlPorts {
+                    visible: window_visible,
+                    destinations: window_destinations,
+                }),
+                block_destinations,
+            )
+        }
+        (SelectionKeyPoolEntry::Identity { token_norm, append }, None) => {
+            let (key_src, key_norm_view, n_dim) = match (token_norm, &weights.bias) {
+                (Some(norm_entry), Some(bias)) => {
+                    let empty_order = GraphConstant::empty_of(
+                        graph,
+                        Element::i32(),
+                        &[Dim::from(0u64), rows.clone()],
+                        constants,
+                    )?;
+                    let normed = graph
+                        .enqueue(
+                            norm_entry,
+                            &[
+                                ("C", rows.clone()),
+                                ("G", Dim::from(1u64)),
+                                ("H", width.clone()),
+                                ("NW", Dim::from(1u64)),
+                                ("NB", Dim::from(1u64)),
+                                ("NO", Dim::from(0u64)),
+                            ],
+                            vision_norm::WorkflowArgs {
+                                source: (&u.reshape(&[rows.clone(), Dim::from(1u64), width.clone()])).into(),
+                                weight: (&norm).into(),
+                                bias: (&bias.reshape(&[Dim::from(1u64), width.clone()])).into(),
+                                order: (&empty_order).into(),
+                                epsilon: part.key_epsilon.f32(),
+                                centered: 1i32.into(),
+                                interleave: 0i32.into(),
+                                activation: 0i32.into(),
+                            },
+                        )?
+                        .value;
+                    (normed, norm.slice_leading(0, 0), Dim::from(0u64))
+                }
+                (None, None) => (u, norm.clone(), Dim::from(1u64)),
+                _ => return Err("rate-1 selected read token norm entries disagree with weights".into()),
+            };
+            let append_dimensions = [
+                ("M", rows.clone()),
+                ("T", source.plane.rows.clone()),
+                ("KV", Dim::from(1u64)),
+                ("P", pairs.clone()),
+                ("S", width - pairs * 2),
+                ("F", Dim::from(1u64)),
+                ("N", n_dim),
+                ("NV", Dim::from(0u64)),
+                ("RA", axis(form.rotary_adjacent)),
+                ("RT", axis(form.rotary_trailing)),
+                ("VK", Dim::from(1u64)),
+                ("KR", Dim::from(0u64)),
+            ];
+            let block_destinations =
+                graph.control_for(topology.controls, append, "destinations", &append_dimensions)?;
+            let mut block_keys =
+                graph.port(Element::f32(), &[source.plane.rows.clone(), width.clone()])?;
+            let mut history_key = block_keys
+                .tensor_mut()
+                .reshape(&[source.plane.rows.clone(), Dim::from(1u64), width.clone()]);
+            let mut history_value = GraphConstant::empty_port(
+                graph,
+                Element::f32(),
+                &[Dim::from(0u64), Dim::from(1u64), width.clone()],
+                constants,
+            )?;
+            let append_form = table.reshape(&[
+                Dim::from(0u64),
+                axis(form.rotary_adjacent),
+                axis(form.rotary_trailing),
+                Dim::from(1u64),
+                Dim::from(0u64),
+            ]);
+            let empty_val = key_src
+                .slice_leading(0, 0)
+                .reshape(&[Dim::from(0u64), rows.clone(), width.clone()]);
+            let empty_val_norm = norm.slice_leading(0, 0);
+            graph.enqueue(
+                append,
+                &append_dimensions,
+                attention_append_dense::WorkflowArgs {
+                    key: (&key_src.reshape(&[Dim::from(1u64), rows.clone(), width.clone()])).into(),
+                    value: (&empty_val).into(),
+                    key_norm: (&key_norm_view).into(),
+                    value_norm: (&empty_val_norm).into(),
+                    rotary_components: components.into(),
+                    rotary_frequencies: frequencies.into(),
+                    rotary_amplitudes: amplitudes.into(),
+                    coordinates: controls.coordinates.tensor().into(),
+                    destinations: block_destinations.tensor().into(),
+                    history_key: (&mut history_key).into(),
+                    history_value: history_value.tensor_mut().into(),
+                    form: (&append_form).into(),
+                    epsilon: part.key_epsilon.f32(),
+                    slab_rows: slab_rows(&source.plane)?,
+                    key_block: rounding.block,
+                    key_element: rounding.element,
+                    key_scale: rounding.scale,
+                    key_amax_floor: rounding.amax_floor,
+                },
+            )?;
+            (
+                IndexerStatePorts {
+                    window: None,
+                    block_keys,
+                },
+                None,
+                block_destinations,
+            )
+        }
+        _ => return Err("a selected read keeps a Window domain exactly above rate 1".into()),
+    };
     // A class without scoring only appends.
     let (Some(indexer_weights), true) = (&weights.indexer, read.scored) else {
         let tables = IndexerControlPorts {
-            window_visible,
-            window_destinations,
+            window: window_controls,
             block_destinations,
             index: None,
         };
@@ -1140,6 +1348,10 @@ fn select<'a, G: GraphDraft + 'a>(
             norm: query_norm_input,
             epsilon: query_epsilon,
         },
+        query_pre_norm: indexer_weights
+            .query_pre_norm
+            .as_ref()
+            .map(|(w, b)| (w, b)),
         preprojected_query: selection.preprojected_query.clone(),
         query_norm: query_norm.as_ref(),
         head_weights,
@@ -1387,8 +1599,7 @@ fn select<'a, G: GraphDraft + 'a>(
         }
     };
     let tables = IndexerControlPorts {
-        window_visible,
-        window_destinations,
+        window: window_controls,
         block_destinations,
         index: Some(index),
     };
@@ -1419,23 +1630,35 @@ pub(crate) struct IndexerHistoryPorts {
     pub tables: IndexerControlPorts,
 }
 
-/// A selected read's key planes, bound to its two history domains' planes
-/// per run: the pending tokens' keys (and gate scores) and their
-/// coordinates (Window), and the units' keys (Block).
+/// Pending-key Window planes for a grouped (`rate >= 2`) selected read.
+#[derive(Clone)]
+pub(crate) struct IndexerWindowStatePorts {
+    pub keys: NativePort,
+    pub coordinates: NativePort,
+}
+
+/// A selected read's key planes, bound to its history domains' planes per run:
+/// optional pending tokens' keys/coordinates (Window, absent at rate 1), and
+/// the units' keys (Block).
 #[derive(Clone)]
 pub(crate) struct IndexerStatePorts {
-    pub window_keys: NativePort,
-    pub window_coordinates: NativePort,
+    pub window: Option<IndexerWindowStatePorts>,
     pub block_keys: NativePort,
 }
 
-/// A selected read's per-run tables: each row's spans and destination in
-/// its Window read, its destination in its Block read, and where its class
-/// scores, its indexer's ([`IndexControlPorts`]).
+/// Per-run Window control tables for a grouped (`rate >= 2`) selected read.
+#[derive(Clone)]
+pub(crate) struct IndexerWindowControlPorts {
+    pub visible: NativePort,
+    pub destinations: NativePort,
+}
+
+/// A selected read's per-run tables: optional Window spans and destinations
+/// (absent at rate 1), Block destinations, and where its class scores, its
+/// indexer's ([`IndexControlPorts`]).
 #[derive(Clone)]
 pub(crate) struct IndexerControlPorts {
-    pub window_visible: NativePort,
-    pub window_destinations: NativePort,
+    pub window: Option<IndexerWindowControlPorts>,
     pub block_destinations: NativePort,
     pub index: Option<IndexControlPorts>,
 }
@@ -1636,6 +1859,7 @@ impl AttentionWeights {
                             scope,
                             index.head_weights,
                             indexed.query_norm.is_some(),
+                            indexed.query_pre_norm.is_some(),
                             ports,
                             constants,
                         )?,
@@ -1691,7 +1915,13 @@ impl AttentionWeights {
                                 )
                             })
                             .transpose()?,
-                        indexer: (attends && (read.scored || (!read.keys.gated && !read.query_rank)))
+                        indexer: (attends
+                            && (read.scored
+                                || crate::AttentionBinding::indexer_query_fusible_shape(
+                                    attends,
+                                    selection.indexer.query_pre_norm.is_some(),
+                                    !read.query_rank,
+                                )))
                             .then(|| {
                                 indexer_weights(
                                     graph,
@@ -1699,6 +1929,7 @@ impl AttentionWeights {
                                     scope,
                                     read.scored && read.source.head_weights,
                                     read.scored && selection.indexer.query_norm.is_some(),
+                                    read.scored && selection.indexer.query_pre_norm.is_some(),
                                     ports,
                                     constants,
                                 )
@@ -1782,17 +2013,29 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
     let active_gate = (!inject_only).then(|| weights.gate.separate()).flatten();
     let active_key = weights.key_value.key();
     let active_value = weights.key_value.value();
-    let fuse_selection = kernels.selection.is_some_and(|sel| sel.project.is_none());
+    let fuse_ik = kernels.selection.is_some_and(|sel| sel.project.is_none());
+    let fuse_iq = !inject_only
+        && kernels
+            .selection
+            .is_some_and(|sel| sel.indexer.query_project.is_none());
     let (active_indexer_query, active_indexer_key, empty_indexer_weight, indexer_dims) =
-        if fuse_selection {
+        if fuse_iq || fuse_ik {
             let (Some(sel_weights), Some(sel_part)) = (weights.selection.as_deref(), block.selection)
             else {
                 return Err("fused selection entries without selection weights or block".into());
             };
-            let active_iq = (!inject_only)
-                .then(|| sel_weights.indexer.as_ref().map(|i| &i.query))
-                .flatten();
-            let active_ik = Some(&sel_weights.projection);
+            let active_iq = if fuse_iq {
+                Some(
+                    &sel_weights
+                        .indexer
+                        .as_ref()
+                        .ok_or("fused indexer query without indexer weights")?
+                        .query,
+                )
+            } else {
+                None
+            };
+            let active_ik = fuse_ik.then_some(&sel_weights.projection);
             if let Some(iq) = active_iq {
                 assert_eq!(
                     iq.operands.scale.extent,
@@ -1812,7 +2055,11 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             } else {
                 Dim::from(0)
             };
-            let ik_rows = sel_part.read.source.width;
+            let ik_rows = if active_ik.is_some() {
+                sel_part.read.source.width
+            } else {
+                Dim::from(0)
+            };
             (active_iq, active_ik, empty_weight.clone(), [("IQ", iq_rows), ("IK", ik_rows)])
         } else {
             (

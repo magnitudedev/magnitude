@@ -1159,7 +1159,7 @@ pub(crate) fn finalize_request(
         validated.reasoning,
         validated.enable_thinking,
         validated.thinking_budget_tokens,
-        &validated.template_args,
+        &mut validated.template_args,
     )?;
     let tools = Tools::new(
         validated.tools,
@@ -1544,7 +1544,7 @@ fn reasoning_intent(
     reasoning: Option<ChatReasoningRequest>,
     enable_thinking: Option<bool>,
     thinking_budget_tokens: Option<u32>,
-    template_args: &BTreeMap<String, JsonValue>,
+    template_args: &mut BTreeMap<String, JsonValue>,
 ) -> Result<(ReasoningIntent, Option<NonZeroU32>), ApiError> {
     if reasoning_effort.is_some() && reasoning.is_some() {
         return Err(ApiError::invalid(
@@ -1555,6 +1555,27 @@ fn reasoning_intent(
         return Err(ApiError::invalid(
             "enable_thinking cannot be combined with reasoning or reasoning_effort",
         ));
+    }
+    if let Some(et) = enable_thinking {
+        let other_raw_reasoning = template_args
+            .keys()
+            .any(|key| key != "enable_thinking" && RAW_REASONING_CONTROLS.contains(&key.as_str()));
+        if other_raw_reasoning {
+            return Err(ApiError::invalid(
+                "enable_thinking conflicts with reasoning controls in chat_template_kwargs",
+            ));
+        }
+        if let Some(raw_value) = template_args.get("enable_thinking") {
+            if raw_value == &JsonValue::Bool(et) {
+                // Both controls agree on the exact boolean value; let
+                // `ReasoningIntent` be the single owner of `enable_thinking`.
+                template_args.remove("enable_thinking");
+            } else {
+                return Err(ApiError::invalid(
+                    "enable_thinking conflicts with reasoning controls in chat_template_kwargs",
+                ));
+            }
+        }
     }
     let raw_reasoning_controls = template_args
         .keys()
@@ -1568,11 +1589,6 @@ fn reasoning_intent(
         if reasoning.is_some() {
             return Err(ApiError::invalid(
                 "reasoning conflicts with reasoning controls in chat_template_kwargs",
-            ));
-        }
-        if enable_thinking.is_some() {
-            return Err(ApiError::invalid(
-                "enable_thinking conflicts with reasoning controls in chat_template_kwargs",
             ));
         }
     }
@@ -1769,7 +1785,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let adapted = adapt_request(request)?;
     let id = state.next_id("chatcmpl-icn-");
     let created = unix_timestamp();
@@ -2004,7 +2020,7 @@ pub async fn count_chat_tokens(
     State(state): State<Serving>,
     payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Json<CountResponse>, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let adapted = adapt_request(request)?;
     let host = state
         .models
@@ -2039,7 +2055,7 @@ pub async fn apply_template(
     State(state): State<Serving>,
     payload: Result<Json<ApplyTemplateRequest>, JsonRejection>,
 ) -> Result<Json<ApplyTemplateResponse>, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     let model = request
         .model
         .clone()

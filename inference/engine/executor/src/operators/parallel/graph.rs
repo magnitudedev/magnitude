@@ -10,8 +10,8 @@ use super::DenseBesideRouted;
 use crate::native::ParallelKernels;
 use crate::operators::dense_ffn::graph::DenseNumbers;
 use crate::operators::routed::graph::{
-    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer, GeneralRoutedTopology, RoutedSum,
-    general_routed,
+    CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
+    GeneralRoutedOptions, GeneralRoutedTopology, RoutedSum, RoutedTarget, general_routed,
 };
 use crate::operators::routed::{ExpansionForm, split::Split, streamed::LayerBank};
 use crate::operators::scalar;
@@ -179,11 +179,13 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
         weights,
         constants,
         residual,
-        RoutedSum::Branch,
+        RoutedTarget::Full(RoutedSum::Branch),
         rows,
         epsilon,
-        split,
-        None,
+        GeneralRoutedOptions {
+            split,
+            ..Default::default()
+        },
     )?;
     if front {
         return Ok((routed, sequence));

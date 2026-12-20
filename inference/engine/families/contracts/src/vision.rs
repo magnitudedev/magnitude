@@ -61,6 +61,9 @@ pub enum VisionResize {
     /// smaller images to `min_pixels` first, centered on gray 127
     /// (DeepSeek-V4.1).
     FramedTokenBudget { min_pixels: u64, max_tokens: u64 },
+    /// Aspect-preserving resize capping the longest edge at `max_size` pixels
+    /// and aligning both sides to multiples of `patch · merge` (Pixtral / Mistral 5).
+    LongestEdge { max_size: u64 },
 }
 
 impl VisionResize {
@@ -88,6 +91,10 @@ impl VisionResize {
             Self::PatchBounds { max_patches, .. } => max_patches / cell_rows,
             // H_c * (W_c + 1) + 2 <= max_tokens with H_c >= 1 => H_c * W_c <= max_tokens - 3.
             Self::FramedTokenBudget { max_tokens, .. } => max_tokens.saturating_sub(3),
+            Self::LongestEdge { max_size } => {
+                let side_cells = max_size / cell;
+                checked_product(&[side_cells, side_cells])?
+            }
         })
     }
 
@@ -165,6 +172,16 @@ impl VisionResize {
                     max_tokens,
                 }
             }
+            Self::LongestEdge { max_size } => {
+                if cells == 0 {
+                    return Err(DefinitionError::new("image budget cannot hold a cell"));
+                }
+                let cell = checked_product(&[patch, merge])?;
+                let side_cells = (cells as f64).sqrt().floor().max(1.0) as u64;
+                Self::LongestEdge {
+                    max_size: max_size.min(checked_product(&[side_cells, cell])?),
+                }
+            }
         })
     }
 }
@@ -174,6 +191,7 @@ impl VisionResize {
 pub enum VisionResampling {
     Bicubic,
     Lanczos,
+    BicubicF32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -456,6 +474,33 @@ pub enum VisionAttentionSpan {
     Window,
 }
 
+/// 2D rotary position embedding for vision self-attention.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VisionRotary {
+    pub base: f64,
+    /// When true (Pixtral), height and width frequencies are interleaved along
+    /// the shared `base^(-2k / D)` sequence: height takes `base^(-f / P)` and
+    /// width takes `base^(-(f + 0.5) / P)`. When false, both axes use
+    /// `base^(-f / P)`.
+    pub interleaved_axes: bool,
+}
+
+impl VisionRotary {
+    pub const fn standard(base: f64) -> Self {
+        Self {
+            base,
+            interleaved_axes: false,
+        }
+    }
+
+    pub const fn interleaved(base: f64) -> Self {
+        Self {
+            base,
+            interleaved_axes: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisionAttention {
     pub heads: u64,
@@ -472,7 +517,7 @@ pub struct VisionAttention {
     /// Weightless RMS norm of each value head.
     pub value_norm: Option<UnweightedRms>,
     /// Absent for learned-position-only towers such as SigLIP.
-    pub rotary_base: Option<f64>,
+    pub rotary: Option<VisionRotary>,
     pub scale: VisionAttentionScale,
     pub span: VisionAttentionSpan,
     pub output: VisionLinear,
@@ -612,16 +657,27 @@ pub enum CellGridPadding {
     ZeroPad,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Learned decoder-width feature rows spliced around the projector's merged
 /// `[H_c, W_c]` cell grid: `[start?] ([cell]*W_c [row_end?])*H_c [end?]`.
+/// When `row_end_on_last_row` is false (Pixtral / Mistral 5 `[IMG_BREAK]` +
+/// `[IMG_END]`), `row_end` is emitted only between rows (`0..H_c - 1`), not
+/// after the final row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisionFeatureFraming {
     /// Learned `[output_hidden]` vector prepended before the cell grid.
     pub start: Option<WeightDescriptor>,
-    /// Learned `[output_hidden]` vector appended after every cell row.
+    /// Learned `[output_hidden]` vector appended after cell rows.
     pub row_end: Option<WeightDescriptor>,
     /// Learned `[output_hidden]` vector appended after the grid.
     pub end: Option<WeightDescriptor>,
+    /// Whether `row_end` is emitted after the last cell row as well (true for
+    /// DeepSeek V4.1; false for Pixtral `[IMG_BREAK]` between rows).
+    #[serde(default = "default_true")]
+    pub row_end_on_last_row: bool,
 }
 
 /// Layout code of a feature row produced by `vision_frame`:
@@ -632,25 +688,57 @@ pub const FEATURE_LAYOUT_ROW_END: i32 = -2;
 pub const FEATURE_LAYOUT_END: i32 = -3;
 pub const FEATURE_LAYOUT_PAD: i32 = -4;
 
+fn framed_output_rows(
+    [grid_h, grid_w]: [usize; 2],
+    has_start: bool,
+    has_row_end: bool,
+    has_end: bool,
+    row_end_on_last_row: bool,
+) -> Result<usize, DefinitionError> {
+    let cells = grid_h
+        .checked_mul(grid_w)
+        .ok_or_else(|| DefinitionError::new("vision cell count overflows"))?;
+    let row_delimiters = if has_row_end {
+        if row_end_on_last_row {
+            grid_h
+        } else {
+            grid_h.saturating_sub(1)
+        }
+    } else {
+        0
+    };
+    let boundaries = usize::from(has_start) + usize::from(has_end);
+    cells
+        .checked_add(row_delimiters)
+        .and_then(|rows| rows.checked_add(boundaries))
+        .ok_or_else(|| DefinitionError::new("vision framed feature row count overflows"))
+}
+
 impl VisionFeatureFraming {
     /// Exact number of decoder feature rows produced for a `[grid_h, grid_w]`
     /// merged cell grid.
-    pub fn output_rows(&self, [grid_h, grid_w]: [usize; 2]) -> Result<usize, DefinitionError> {
-        let cells = grid_h
-            .checked_mul(grid_w)
-            .ok_or_else(|| DefinitionError::new("vision cell count overflows"))?;
-        let row_delimiters = if self.row_end.is_some() { grid_h } else { 0 };
-        let boundaries = usize::from(self.start.is_some()) + usize::from(self.end.is_some());
-        cells
-            .checked_add(row_delimiters)
-            .and_then(|rows| rows.checked_add(boundaries))
-            .ok_or_else(|| DefinitionError::new("vision framed feature row count overflows"))
+    pub fn output_rows(&self, grid: [usize; 2]) -> Result<usize, DefinitionError> {
+        framed_output_rows(
+            grid,
+            self.start.is_some(),
+            self.row_end.is_some(),
+            self.end.is_some(),
+            self.row_end_on_last_row,
+        )
     }
 
     /// Upper bound on decoder feature rows for any `[grid_h, grid_w]` cell
     /// grid with `grid_h * grid_w <= cells`.
     pub fn max_output_rows_for_cells(&self, cells: u64) -> Result<u64, DefinitionError> {
-        let row_delimiters = if self.row_end.is_some() { cells } else { 0 };
+        let row_delimiters = if self.row_end.is_some() {
+            if self.row_end_on_last_row {
+                cells
+            } else {
+                cells.saturating_sub(1)
+            }
+        } else {
+            0
+        };
         let boundaries = u64::from(self.start.is_some()) + u64::from(self.end.is_some());
         cells
             .checked_add(row_delimiters)
@@ -676,7 +764,7 @@ impl VisionFeatureFraming {
             for col in 0..grid_w {
                 out.push((row * grid_w + col) as i32);
             }
-            if self.row_end.is_some() {
+            if self.row_end.is_some() && (self.row_end_on_last_row || row + 1 < grid_h) {
                 out.push(FEATURE_LAYOUT_ROW_END);
             }
         }
@@ -872,6 +960,7 @@ pub struct VisionGridLayout {
     pub has_start: bool,
     pub has_row_end: bool,
     pub has_end: bool,
+    pub row_end_on_last_row: bool,
     pub max_tokens: Option<u64>,
 }
 
@@ -913,26 +1002,29 @@ impl VisionGridLayout {
     }
 
     pub fn output_rows(self, patch_grid: [usize; 3]) -> Result<usize, DefinitionError> {
-        let [ch, cw] = self.cell_grid(patch_grid)?;
-        let cells = ch
-            .checked_mul(cw)
-            .ok_or_else(|| DefinitionError::new("vision cell count overflows"))?;
-        if !self.is_framed() {
-            return Ok(cells);
-        }
-        let row_delimiters = if self.has_row_end { ch } else { 0 };
-        let boundaries = usize::from(self.has_start) + usize::from(self.has_end);
-        cells
-            .checked_add(row_delimiters)
-            .and_then(|rows| rows.checked_add(boundaries))
-            .ok_or_else(|| DefinitionError::new("vision framed feature row count overflows"))
+        let grid = self.cell_grid(patch_grid)?;
+        framed_output_rows(
+            grid,
+            self.has_start,
+            self.has_row_end,
+            self.has_end,
+            self.row_end_on_last_row,
+        )
     }
 
     pub fn class_output_rows(self, class_cells: u64) -> Result<u64, DefinitionError> {
         if !self.is_framed() {
             return Ok(class_cells);
         }
-        let row_delimiters = if self.has_row_end { class_cells } else { 0 };
+        let row_delimiters = if self.has_row_end {
+            if self.row_end_on_last_row {
+                class_cells
+            } else {
+                class_cells.saturating_sub(1)
+            }
+        } else {
+            0
+        };
         let boundaries = u64::from(self.has_start) + u64::from(self.has_end);
         let worst = class_cells
             .checked_add(row_delimiters)
@@ -964,7 +1056,7 @@ impl VisionGridLayout {
             for col in 0..grid_w {
                 out.push((row * grid_w + col) as i32);
             }
-            if self.has_row_end {
+            if self.has_row_end && (self.row_end_on_last_row || row + 1 < grid_h) {
                 out.push(FEATURE_LAYOUT_ROW_END);
             }
         }
@@ -1056,9 +1148,14 @@ impl VisionGridLayout {
 impl VisionDescription {
     /// Compact copyable geometry & framing contract owned by this vision description.
     pub fn grid_layout(&self) -> VisionGridLayout {
-        let (has_start, has_row_end, has_end) = match &self.merger.framing {
-            Some(f) => (f.start.is_some(), f.row_end.is_some(), f.end.is_some()),
-            None => (false, false, false),
+        let (has_start, has_row_end, has_end, row_end_on_last_row) = match &self.merger.framing {
+            Some(f) => (
+                f.start.is_some(),
+                f.row_end.is_some(),
+                f.end.is_some(),
+                f.row_end_on_last_row,
+            ),
+            None => (false, false, false, true),
         };
         let max_tokens = match self.preprocessing.resize {
             VisionResize::FramedTokenBudget { max_tokens, .. } => Some(max_tokens),
@@ -1070,6 +1167,7 @@ impl VisionDescription {
             has_start,
             has_row_end,
             has_end,
+            row_end_on_last_row,
             max_tokens,
         }
     }
@@ -1195,12 +1293,16 @@ impl VisionDescription {
                 min_pixels: size(min_pixels, "minimum pixels")?,
                 max_tokens: size(max_tokens, "maximum tokens")?,
             },
+            VisionResize::LongestEdge { max_size } => ImageResize::LongestEdge {
+                max_size: size(max_size, "maximum edge size")?,
+            },
         };
         let config = ImageProcessorConfig {
             resize,
             resampling: match p.resampling {
                 VisionResampling::Bicubic => Resampling::Bicubic,
                 VisionResampling::Lanczos => Resampling::Lanczos,
+                VisionResampling::BicubicF32 => Resampling::BicubicF32,
             },
             patch: size(p.patch, "patch size")?,
             merge: size(p.merge, "merge size")?,
@@ -1243,6 +1345,7 @@ impl VisionDescription {
                     max_patches,
                 } => min_patches == 0 || min_patches > max_patches,
                 VisionResize::FramedTokenBudget { max_tokens, .. } => max_tokens < 4,
+                VisionResize::LongestEdge { max_size } => max_size < p.patch.saturating_mul(p.merge),
             }
             || self.window == Some(0)
         {
@@ -1399,8 +1502,8 @@ impl VisionDescription {
             || attention.width == 0
             || attention.width % 4 != 0
             || attention
-                .rotary_base
-                .is_some_and(|base| !base.is_finite() || base <= 1.0)
+                .rotary
+                .is_some_and(|rotary| !rotary.base.is_finite() || rotary.base <= 1.0)
             || attention.query_norm.is_some() != attention.key_norm.is_some()
             || (attention.span == VisionAttentionSpan::Window && self.window.is_none())
         {

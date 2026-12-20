@@ -299,6 +299,50 @@ fn two_task_prompts(source: &str, arguments: serde_json::Value) -> (String, Stri
     (prompt(first_task), prompt(second_task))
 }
 
+/// A tool call in the history renders with the arguments the model gave it:
+/// a float keeps its digits.
+#[test]
+fn historical_tool_call_arguments_keep_their_float_digits() {
+    let template = Template::new(QWEN, &Default::default()).unwrap();
+    let mut request = request();
+    request.messages = vec![
+        json!({"role":"user","content":"Weather at Seoul City Hall?"}),
+        json!({"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function",
+            "function":{"name":"search","arguments":{"latitude":37.566535,"longitude":126.9779692}}}]}),
+        json!({"role":"tool","tool_call_id":"call_0","content":"12C"}),
+    ];
+    let prompt = template.prepare(&request).unwrap().description().prompt.clone();
+    assert!(
+        prompt.contains(
+            r#"{"name": "search", "arguments": {"latitude": 37.566535, "longitude": 126.9779692}}"#
+        ),
+        "{prompt}"
+    );
+}
+
+/// Gemma 4 declares a tool whose array parameter lists several item types:
+/// its template uppercases each of them with `map('upper')`.
+#[test]
+fn gemma4_declares_a_tool_whose_array_items_list_several_types() {
+    let template = Template::new(GEMMA4, &Default::default()).unwrap();
+    let mut request = request();
+    request.tools = vec![json!({"type":"function","function":{
+        "name":"tag_notes","description":"Tag notes","parameters":{
+            "type":"object","properties":{"labels":{
+                "type":"array","description":"Labels to set","items":{"type":["string","null"]}
+            }},
+            "required":["labels"]
+        }
+    }})];
+    let prompt = template.prepare(&request).unwrap().description().prompt.clone();
+    assert!(
+        prompt.contains(
+            r#"labels:{description:<|"|>Labels to set<|"|>,items:{type:[<|"|>STRING<|"|>,<|"|>NULL<|"|>]},type:<|"|>ARRAY<|"|>}"#
+        ),
+        "{prompt}"
+    );
+}
+
 #[test]
 fn templates_reading_preserve_thinking_keep_prompts_append_only_across_user_messages() {
     let (first, second) = two_task_prompts(QWEN36, json!({}));
@@ -636,4 +680,77 @@ fn qwen4_compact_think_tool_calls_and_continuation() {
     off_transcript.accept(off_stream.finish(TerminalCause::Natural).unwrap());
     assert_eq!(off_transcript.reasoning, "");
     assert_eq!(off_transcript.content, "Hello, world!");
+}
+
+#[test]
+fn pure_content_remains_exclusive_with_tools_and_json_schema() {
+    let template = Template::new(QWEN, &Default::default()).unwrap();
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+
+    let mut tools_and_pure = request();
+    tools_and_pure.pure_content = true;
+    assert!(template.prepare(&tools_and_pure).is_err());
+
+    let mut schema_and_pure = Request::new(vec![json!({"role": "user", "content": "Hi"})], 0);
+    schema_and_pure.json_schema = Some(schema.clone());
+    schema_and_pure.pure_content = true;
+    assert!(template.prepare(&schema_and_pure).is_err());
+
+    let mut both_and_pure = request();
+    both_and_pure.json_schema = Some(schema);
+    both_and_pure.pure_content = true;
+    assert!(template.prepare(&both_and_pure).is_err());
+}
+
+#[test]
+fn llama32_bare_json_native_composes_tools_with_fenced_json_schema_without_retraction() {
+    let template = Template::new(
+        LLAMA32,
+        &[
+            ("bos_token".into(), "<|begin_of_text|>".into()),
+            ("eos_token".into(), "<|eot_id|>".into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut req = request();
+    // Deliberately include a `"name"` property that can match the tool name `"search"`.
+    req.json_schema = Some(json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "answer": {"type": "string"}
+        },
+        "required": ["name", "answer"]
+    }));
+    let plan = template.prepare(&req).unwrap();
+    assert!(!plan.description().grammar.is_empty());
+
+    let run = |output: &str| {
+        let mut stream = plan.stream(4096).unwrap();
+        let mut tx = Transcript::default();
+        for byte in output.as_bytes().chunks(1) {
+            tx.accept(stream.feed(byte).unwrap());
+        }
+        tx.accept(stream.finish(TerminalCause::Natural).unwrap());
+        tx
+    };
+
+    let tool_tx = run(r#"{"name": "search", "parameters": {"query": "Paris"}}"#);
+    assert_eq!(tool_tx.calls.len(), 1);
+    assert_eq!(tool_tx.calls[0].0, "search");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&tool_tx.calls[0].2).unwrap(),
+        json!({"query": "Paris"})
+    );
+    assert!(tool_tx.content.is_empty());
+
+    // Even when the JSON answer contains `"name": "search"`, fencing avoids any
+    // ambiguity or streaming retraction.
+    let json_tx = run("```json\n{\"name\": \"search\", \"answer\": \"42\"}\n```");
+    assert!(json_tx.calls.is_empty());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(json_tx.content.trim()).unwrap(),
+        json!({"name": "search", "answer": "42"})
+    );
 }

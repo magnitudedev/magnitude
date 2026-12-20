@@ -1825,8 +1825,10 @@ impl Prefetch {
     }
 
     /// Read changed rings (before `Residency::learn` drains `Told`).
-    pub(super) fn read_rings_raw(&mut self, core: &Core) -> Vec<RingRead> {
-        self.read_rings(core)
+    /// Does not advance `self.seen`: `resolve_rings` updates `self.seen` once
+    /// `Told` has been drained and the rings are actually resolved.
+    pub(super) fn read_rings_raw(&self, core: &Core, shared: &Shared) -> Vec<RingRead> {
+        self.read_rings(core, shared)
     }
 
     /// Resolve each live ring's step and device progress point after
@@ -1882,13 +1884,68 @@ impl Prefetch {
         }
     }
 
+    /// Whether `streamed.front[layer]` is quiescent for `sequence` on a
+    /// boundary-parked backend (`parks.kept()`, e.g. Vulkan/RADV where shader
+    /// barriers have device scope only and cross-cache-line writes to host
+    /// memory are guaranteed coherent only after `DecodeFront` finishes its
+    /// pipeline/submission boundary):
+    /// 1. `DecodeFront(layer, sequence)` has completed its visibility boundary
+    ///    (`sequence <= parks.decode_front_visible(layer)`), AND
+    /// 2. No newer step `> sequence` can yet have entered `DecodeFront(layer)`
+    ///    to overwrite the single-slot front ring concurrently: either
+    ///    `sequence` is the latest begun step, or (on the single FIFO compute
+    ///    queue, where each layer's gate opens strictly AFTER
+    ///    `decode_front_visible` advances) no newer step has completed the
+    ///    nearest earlier non-whole same-domain layer (or, for the first
+    ///    non-whole layer, `sequence` has not yet completed the last non-whole
+    ///    same-domain layer).
+    fn front_ring_quiescent(core: &Core, shared: &Shared, layer: usize, sequence: Step) -> bool {
+        if sequence > shared.parks.decode_front_visible(layer) {
+            return false;
+        }
+        if shared.steps.latest(sequence) {
+            return true;
+        }
+        let draft = core.layers[layer].draft;
+        let active = |other: usize| {
+            core.layers[other].draft == draft && !core.directory.group_whole(core.layers[other].group)
+        };
+        if let Some(prev) = (0..layer).rev().find(|&other| active(other)) {
+            shared.parks.decode_front_visible(prev) <= sequence
+        } else if let Some(later) = ((layer + 1)..core.layers.len()).rev().find(|&other| active(other)) {
+            shared.parks.decode_front_visible(later) < sequence
+        } else {
+            false
+        }
+    }
+
     /// Each layer's front ring that changed since it was read.
-    fn read_rings(&mut self, core: &Core) -> Vec<RingRead> {
+    /// On boundary-parked backends (`parks.kept()`, Vulkan), only quiescent
+    /// rings whose `DecodeFront` completion boundary is visible and not being
+    /// overwritten by a subsequent step are read.
+    fn read_rings(&self, core: &Core, shared: &Shared) -> Vec<RingRead> {
         let words = core.extents.words;
+        let boundary_parked = shared.parks.kept();
         let mut read = Vec::new();
         for (layer, streamed) in core.layers.iter().enumerate() {
+            if boundary_parked {
+                let visible = shared.parks.decode_front_visible(layer);
+                if visible == 0 || super::steps::low_word(visible) == self.seen[layer] {
+                    continue;
+                }
+                if !Self::front_ring_quiescent(core, shared, layer, visible) {
+                    continue;
+                }
+            }
             if let Some((low, guesses, entries)) = ring_entries(&streamed.front, 0, self.seen[layer], words.choices) {
-                self.seen[layer] = low;
+                if boundary_parked
+                    && !shared
+                        .steps
+                        .of_low_word(low)
+                        .is_some_and(|sequence| Self::front_ring_quiescent(core, shared, layer, sequence))
+                {
+                    continue;
+                }
                 read.push(RingRead { layer, low, guesses, entries });
             }
         }
@@ -1912,6 +1969,7 @@ impl Prefetch {
         let mut latest: Option<Point> = None;
         let layers = core.layers.len();
         for RingRead { layer, low, guesses, entries } in read {
+            self.seen[layer] = low;
             let Some(from) = shared.steps.at_low_word(low, layer, layers) else {
                 continue;
             };
@@ -2778,7 +2836,15 @@ impl Prefetch {
             return true;
         }
         let keep = self.reserve(core, true).0;
-        self.staging.records() > keep && core.directory.cover_pending()
+        if self.staging.records() <= keep {
+            return false;
+        }
+        core.directory.cover_pending_for(|group| {
+            core.groups.get(group).is_some_and(|g| g.tier.is_some())
+                && core.layers.iter().enumerate().any(|(layer_idx, layer)| {
+                    layer.group == group && core.table.staging_limit(layer_idx) > 0
+                })
+        })
     }
 
     /// Read `staged` ahead, `ahead` saying for what: into a staging record
@@ -2833,9 +2899,7 @@ impl Prefetch {
                         path_cost,
                     )
                 }
-                AheadClaim::None => {
-                    core.directory.claim_landing(target, expert, keep, ahead.taking(), (|_, _| (), |_, _| false))
-                }
+                AheadClaim::None => core.directory.claim_cover(target, expert, keep, ahead.taking()),
             };
             let Claim::Taken(grant) = claim else {
                 return Err(Short::Tier);

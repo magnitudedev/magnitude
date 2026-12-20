@@ -343,18 +343,6 @@ void projection_put_pair(projection_epilogue out_, uint m, uint n, float gate_su
     out_put(out_.y, at, activated * up);
 }
 
-void projection_emit_as(projection_epilogue out_, const bool paired, const bool unrounded, uint m, uint n, float first,
-    float second) {
-    if (paired)
-        projection_put_pair(out_, m, n, first, second);
-    else
-        projection_put_as(out_, unrounded, m, n, first);
-}
-
-void projection_emit(projection_epilogue out_, const bool paired, uint m, uint n, float first, float second) {
-    projection_emit_as(out_, paired, out_.unrounded, m, n, first, second);
-}
-
 // Rows of one weight tensor from row `first` (expert-stacked weights start
 // at their expert's first row), optionally gathered through a row table.
 struct projection_weights {
@@ -1049,20 +1037,34 @@ void projection_gemv(const int wk, const int uk, const bool paired, const uint r
         totals, totals2);
     const uint sub = SEISMIC_LANE % lanes;
     const uint first_row = projection_gemv_first_row(r_rows, lanes, tile);
-    if (!out_.unrounded) {
-        [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
-            [[unroll]] for (uint m = 0u; m < maxm; ++m) {
-                const uint at = r * PROJECTION_GEMV_MAX_M + m;
-                if (m < m_rows && sub == (r * maxm + m) % lanes && first_row + r < rows)
-                    projection_emit_as(out_, paired, false, m, first_row + r, totals[at], totals2[at]);
-            }
-        }
-    } else {
-        [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
-            [[unroll]] for (uint m = 0u; m < maxm; ++m) {
-                const uint at = r * PROJECTION_GEMV_MAX_M + m;
-                if (m < m_rows && sub == (r * maxm + m) % lanes && first_row + r < rows)
-                    projection_emit_as(out_, paired, true, m, first_row + r, totals[at], totals2[at]);
+    // Walk the lane's assigned `(r, m)` epilogue items in a uniform rolled
+    // loop so `projection_put_pair` / `projection_put_as` (with `functions_activate`
+    // and `seismic_div_rn`) is instantiated once instead of `2 * r_rows * maxm`
+    // times, and never duplicated across `!out_.unrounded` / `out_.unrounded`
+    // for paired projections (Issue #688). Keep the `totals` / `totals2` reads
+    // statically indexed so accumulator arrays stay scalarized in registers.
+    const uint count = r_rows * maxm;
+    [[dont_unroll]] for (uint base = 0u; base < count; base += lanes) {
+        const uint idx = base + sub;
+        if (idx < count) {
+            const uint r = idx / maxm;
+            const uint m = idx % maxm;
+            if (m < m_rows && first_row + r < rows) {
+                float first = 0.0, second = 0.0;
+                [[unroll]] for (uint rr = 0u; rr < r_rows; ++rr) {
+                    [[unroll]] for (uint mm = 0u; mm < maxm; ++mm) {
+                        const uint at = rr * PROJECTION_GEMV_MAX_M + mm;
+                        if (rr == r && mm == m) {
+                            first = totals[at];
+                            if (paired)
+                                second = totals2[at];
+                        }
+                    }
+                }
+                if (paired)
+                    projection_put_pair(out_, m, first_row + r, first, second);
+                else
+                    projection_put(out_, m, first_row + r, first);
             }
         }
     }

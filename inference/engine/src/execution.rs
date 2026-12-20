@@ -105,6 +105,10 @@ fn partition_mesh_host_budget(mut budget: MemoryBudget, ranks: usize) -> MemoryB
         unified.available /= p;
         unified.capacity /= p;
     }
+    if let Some(os) = &mut budget.unified_os_ram {
+        os.available /= p;
+        os.capacity /= p;
+    }
     budget
 }
 
@@ -990,6 +994,11 @@ fn stage_sharded_mesh_ranks(
         let (resident_draft, planned_draft, planned_load) = if needs_bank_planning {
             let mut rank_manifest = manifest.clone();
             rank_manifest.definition = (*sharded_def).clone();
+            // Pin every rank's bank planning to the shared `chunk_rows` so
+            // single-rank `promote_streamed_prefill` never inflates one rank's
+            // scratch or disagrees on `pass` / `pass_experts_shared` across ranks.
+            rank_manifest.service.prefill =
+                magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
             let sharded_resident_draft = (*base_draft)
                 .clone()
                 .with_sharded_load(&sharded_def, (*sharded_load).clone())
@@ -1066,6 +1075,8 @@ fn stage_sharded_mesh_ranks(
                 .map_err(|e| plan_load_error(e, &selected))?;
             let mut rank_manifest = manifest.clone();
             rank_manifest.definition = (*sharded_def).clone();
+            rank_manifest.service.prefill =
+                magnitude_scheduler::PrefillAllowance::Explicit(manifest.service.prefill_tokens());
             let re_form = if sharded_load.expert_bank().is_some_and(|b| !b.whole()) {
                 // Preserve streamed bank form committed in `reconcile_streamed_bank`
                 // so rank `sharded_load` never silently drops its `ExpertBank`
@@ -1177,7 +1188,10 @@ pub fn search_sharded_mesh(
         return Ok((0, 0));
     }
 
-    let workers = Arc::new(seismic::Workers::of_the_host());
+    let workers = staged_ranks.first().map_or_else(
+        || Arc::new(seismic::Workers::of_the_host()),
+        |(_, dev, ..)| dev.formation_workers(),
+    );
     let staffed_devices: Vec<seismic::Device> = staged_ranks
         .iter()
         .map(|(_, dev, ..)| {
@@ -1327,7 +1341,10 @@ pub(crate) fn load_sharded_mesh_executor_in(
     // Staff every rank's device with the host compiler worker pool for parallel
     // kernel compilation across `prepare_draft` and `ShardedMeshExecutor::load`
     // (matching `P = 1` `prepare()`), then release the pool once loaded.
-    let workers = Arc::new(seismic::Workers::of_the_host());
+    let workers = staged_ranks.first().map_or_else(
+        || Arc::new(seismic::Workers::of_the_host()),
+        |(_, dev, ..)| dev.formation_workers(),
+    );
     let staffed_devices: Vec<seismic::Device> = staged_ranks
         .iter()
         .map(|(_, dev, ..)| {
@@ -1548,7 +1565,7 @@ fn load_sharded_rank(
             Rc::clone(&attested_rc),
             execution_plan.clone(),
             domain_id.clone(),
-            ledgers.changes().clone(),
+            &ledgers,
             pools.clone(),
         )
         .map_err(|e| internal(e.to_string()))?;
@@ -1767,15 +1784,18 @@ fn load_sharded_rank(
             .map_err(|e| import_refused(&e, &device, &ledgers))?;
         (target, store)
     } else {
-        let mut store = ResidencyStore::for_component(
+        let mut store = ResidencyStore::for_target_without_bank(
             Rc::new(device.clone()),
             Rc::clone(&attested_rc),
             execution_plan.clone(),
             domain_id.clone(),
-            ledgers.changes().clone(),
+            &ledgers,
             pools,
         )
         .map_err(|e| import_refused(&e.into(), &device, &ledgers))?;
+        if let Some(cache) = &manifest.kernel_cache {
+            store.keep_table_rows(cache.join("table-rows"));
+        }
         let target = store
             .load_target_without_bank_for_owned_experts(
                 &charges,
@@ -2714,7 +2734,7 @@ fn prepare_from_planned(
     } = *planned;
     progress(LoadProgress::Initializing);
     let preparing = Instant::now();
-    let workers = Arc::new(seismic::Workers::of_the_host());
+    let workers = opened.device().formation_workers();
     opened.device().staff(Some(workers.clone()));
     let report =
         tuning_report(manifest, TracedWork::Load, &numerical_profile, opened.device(), progress)?;
@@ -3655,7 +3675,7 @@ fn assemble_domain(
                 programs.clone(),
                 execution_plan.clone(),
                 resource_identity.clone(),
-                startup.ledgers.changes().clone(),
+                &startup.ledgers,
                 pools.clone(),
             )?;
             ComponentLoader::vision(store, definition.clone(), package.clone())
@@ -5102,7 +5122,7 @@ fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedger
         DomainError::Capacity(error) => match store(error.resource) {
             Some(store) => refused(
                 "the executor domain",
-                Short { store, required: error.required, over: error.lacks() },
+                Short::new(store, error.required, error.lacks()),
                 ledgers,
             ),
             None => internal(format!("the executor domain: {error}")),
@@ -5115,10 +5135,30 @@ fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedger
 /// is that store's [`Short`], reported as cumulative load demand against
 /// the store's physically available memory; anything else is internal.
 fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::Device, ledgers: &DeviceLedgers) -> LoadError {
-    use magnitude_executor::{ResidencyError, WeightImportError};
-    match error {
+    use magnitude_executor::{AllocationError, ResidencyError, ResourceKind, SubmitError, WeightImportError};
+    let refused = match error {
         ResidencyError::Import(WeightImportError::Refused { contract, required, available, reason }) => {
-            let (contract, required, available) = (*contract, *required, *available);
+            Some((*contract, *required, *available, reason.as_str()))
+        }
+        ResidencyError::Import(WeightImportError::Allocation(
+            AllocationError::Tensor(seismic::TensorError::Execution(execution))
+            | AllocationError::Workflow(seismic::WorkflowError::TensorView(
+                seismic::TensorError::Execution(execution),
+            )),
+        )) => execution
+            .capacity_refusal()
+            .map(|(required, available)| (seismic::Contract::DeviceOnly, required, available, "")),
+        ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
+            let contract = match capacity.resource {
+                ResourceKind::HostStaging => seismic::Contract::Upload,
+                _ => seismic::Contract::DeviceOnly,
+            };
+            Some((contract, capacity.required, capacity.available, ""))
+        }
+        _ => None,
+    };
+    match refused {
+        Some((contract, required, available, reason)) => {
             // The ledger's own figures at the refusal: what Seismic's bound
             // lacked of the allocation, against what the ledger holds.
             let ledger = ledgers.of_contract(device, contract);
@@ -5156,7 +5196,7 @@ fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::
                 },
             }
         }
-        error => internal(error.to_string()),
+        None => internal(error.to_string()),
     }
 }
 
@@ -6179,6 +6219,7 @@ mod tests {
             lag,
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         let shape = Arc::new(LoadShape { stores: Vec::new() });
         let base_free = total as i64 / 2;
@@ -7355,6 +7396,7 @@ mod tests {
                         scale: 1.0,
                         query: magnitude_family_contracts::IndexerQuery {
                             input: magnitude_family_contracts::IndexerInput::Hidden,
+                            pre_norm: None,
                             projection: WeightDescriptor::stored("blk.0.idx_q", vec![32, h]),
                             norm: magnitude_family_contracts::HeadNorm::None,
                             rounding: magnitude_family_contracts::RowRounding::None,
@@ -7466,6 +7508,7 @@ mod tests {
             },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         let sample = magnitude_executor::memory::ledger::Sample::scripted(scope.changes(), host);
         let (ledgers, _) = DeviceLedgers::discrete_in(

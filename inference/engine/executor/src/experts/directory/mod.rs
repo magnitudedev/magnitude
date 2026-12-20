@@ -1850,23 +1850,30 @@ impl Directory {
         out
     }
 
+    /// Whether any group satisfying `eligible` has a pending background cover
+    /// read (`Self::cover_order` would return an expert for it).
+    pub fn cover_pending_for(&self, eligible: impl Fn(usize) -> bool) -> bool {
+        self.should_cover()
+            && self.host.iter().enumerate().any(|(group, tier)| {
+                eligible(group)
+                    && if tier.covers() {
+                        tier.lacked() > 0
+                    } else {
+                        self.group_disjoint_covers(group)
+                            && tier.can_accept_disjoint_cover()
+                            && tier
+                                .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
+                                .next()
+                                .is_some()
+                    }
+            })
+    }
+
     /// Whether a group whose store covers its experts outside lent records
     /// (or disjointly across VRAM + host tier with free/banked cover room
     /// available right now) lacks one, which the cover reads ([`Self::cover_order`]).
     pub fn cover_pending(&self) -> bool {
-        self.should_cover()
-            && self.host.iter().enumerate().any(|(group, tier)| {
-                if tier.covers() {
-                    tier.lacked() > 0
-                } else {
-                    self.group_disjoint_covers(group)
-                        && tier.can_accept_disjoint_cover()
-                        && tier
-                            .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
-                            .next()
-                            .is_some()
-                }
-            })
+        self.cover_pending_for(|_| true)
     }
 
     /// The lender's bank group and its lent records `[0, count)`, beside a host
@@ -1941,7 +1948,7 @@ impl Directory {
     }
 
     /// Restrict every group's host tier to static EP-owned expert ranges
-    /// (`owns(stack, expert)`), called once at load before any landings run.
+    /// (`owns(stack, expert)`), or restore all experts when unsharded.
     pub fn restrict_owned_experts(&mut self, owns: impl Fn(usize, usize) -> bool) {
         for tier in &mut self.host {
             tier.restrict_owned_experts(&owns);
@@ -2077,9 +2084,22 @@ impl Directory {
                 from_disk.push((stack, disk_experts));
             }
         }
+        // Prefer a free/ready slot not touched by `moved` so `permute_slots_until`
+        // can break `< lent` cycles without allocating transient scratch and can
+        // park the tail occupant in `free_slot` if preempted mid-cycle.
+        let moved_destinations: std::collections::HashSet<usize> =
+            moved.iter().map(|&(_, _, dst)| dst).collect();
         let free_slot = match self.placer {
-            crate::planning::Placer::Tier => self.bank.free(group).next(),
-            crate::planning::Placer::Bank => self.host[group].first_ready(),
+            crate::planning::Placer::Tier => self
+                .bank
+                .free(group)
+                .find(|s| !moved_destinations.contains(s))
+                .or_else(|| self.bank.free(group).next()),
+            crate::planning::Placer::Bank => self
+                .host[group]
+                .ready_records()
+                .find(|s| !moved_destinations.contains(s))
+                .or_else(|| self.host[group].ready_records().next()),
         };
         Some(GroupRehomePlan { group, moved, free_slot, from_host, from_disk })
     }
@@ -2330,10 +2350,14 @@ impl Directory {
             .fold(false, |unmapped, (records, victims)| unmapped | records.refill_with(victims, at, immediate))
     }
 
-    /// Whether any host tier lacks a ready record beyond its cut-in pool for an
-    /// active `tier_copy_dma` prefill demand landing.
+    /// Whether any incomplete host tier (`lacked() > 0`) lacks a ready record
+    /// beyond its cut-in pool for an active `tier_copy_dma` prefill demand
+    /// landing. Complete tiers (`lacked() == 0`) can never land and may have
+    /// `POLICY_RESOLVED == 1` published, so they must never be evicted here.
     pub fn needs_scratch_dma_reclaim(&self) -> bool {
-        self.host.iter().any(|records| !records.has_ready_beyond_pool())
+        self.host
+            .iter()
+            .any(|records| records.lacked() > 0 && !records.has_ready_beyond_pool())
     }
 
     /// Immediately release all `Host::Graced` records across every host tier
@@ -4022,6 +4046,54 @@ impl Directory {
         self.bank.drain_demand_landings(can_reuse)
     }
 
+    /// [`Self::drain_demand_landings`], classifying each deferred demand
+    /// landing with [`crate::experts::transport::SlotReuse`] so quarantined
+    /// slots transition to `Record::Quarantined` instead of blocking `moving()`.
+    pub fn drain_demand_landings_with_status(
+        &mut self,
+        slot_reuse: impl FnMut(usize, usize) -> crate::experts::transport::SlotReuse,
+    ) -> bool {
+        self.bank.drain_demand_landings_with_status(slot_reuse)
+    }
+
+    /// Exit decision for releasing `staged` from `(group, record)` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn exit_now_for_test(&mut self, group: usize, record: usize, staged: Staged) -> Exit {
+        self.exit_now(group, record, staged)
+    }
+
+    /// Hold `staged` directly in free bank `record` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn hold_at_home_for_test(&mut self, staged: Staged, record: usize) {
+        self.bank.hold_at_home(staged, record);
+    }
+
+    /// Release `record` of `group` with `exit` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn release_for_test(
+        &mut self,
+        group: usize,
+        record: BankRecord,
+        until: Step,
+        exit: Exit,
+    ) -> Staged {
+        let staged = self.bank.release(group, record, UnmapStep::at(until), exit);
+        self.left_bank(staged.0, staged.1, None);
+        staged
+    }
+
+    /// Claim exact bank `record` in `group` as a `Record::DemandLanding` (test helper).
+    #[cfg(test)]
+    pub(in crate::experts) fn claim_demand_landing_slot_for_test(
+        &mut self,
+        group: usize,
+        record: usize,
+        staged: Option<Staged>,
+    ) -> Option<usize> {
+        self.bank
+            .claim_demand_landing_preferred(group, staged, Some(record), false, |s| s == record)
+    }
+
     /// The map word of `layer`'s expert 0 in its group's map: the word the
     /// device reads it at (`policy[POLICY_HOME]`, `Residency::publish_policy`).
     pub fn home(&self, layer: usize) -> usize {
@@ -4249,21 +4321,26 @@ impl Directory {
     /// Grant scratch group `scratch_group` its lease of the bank's lent
     /// records using a pre-snapshotted `reusable[record]` mask (`O(1)` lookup
     /// per record, zero transport lock held during exit/unmap/eviction work).
+    /// Returns `true` whenever any lent bank slot changed state (cancelled a
+    /// queued promotion, queued a write-back release, vacated a held record,
+    /// reclaimed a landed staging slot, or acquired `Record::Lent`).
     pub fn lease_bank_records(
         &mut self,
         lender: usize,
         scratch_group: ScratchGroup,
         reusable: &[bool],
-    ) {
+    ) -> bool {
         let Some((lent_group, records)) = self.bank.lent() else {
-            return;
+            return false;
         };
         assert_eq!(reusable.len(), records, "reusable mask length must match bank lent range");
         let bank_before = self.bank.capacity(lender);
+        let mut progressed = false;
         for (group, record) in self.bank.lent_queued() {
             debug_assert_eq!(group, lent_group);
             if reusable[record.index()] {
                 self.unpromoted(group, record);
+                progressed = true;
             }
         }
         // Each decided after the exits before it took their tier records.
@@ -4277,15 +4354,18 @@ impl Directory {
             })
             .map(|(group, record, staged)| self.exit_now(group, record, staged))
             .collect();
-        for (layer, expert) in self.bank.lease_with(scratch_group, exits, |group, record| {
+        let (left, bank_progressed) = self.bank.lease_with(scratch_group, exits, |group, record| {
             debug_assert_eq!(group, lent_group);
             reusable[record]
-        }) {
+        });
+        progressed |= bank_progressed;
+        for (layer, expert) in left {
             self.left_bank(layer, expert, None);
         }
         if self.bank.capacity(lender) != bank_before {
             self.resize_pool(lender);
         }
+        progressed
     }
 
     /// Grant scratch group `scratch_group` its lease of `target_records` (or
@@ -4977,6 +5057,20 @@ impl Directory {
     /// holes.
     pub fn records(&self) -> Vec<usize> {
         self.bank.counts()
+    }
+
+    /// Number of present (non-`Absent`) bank records in `group` that are not
+    /// permanently quarantined (`Record::Quarantined` or
+    /// `is_quarantined(record)`): the upper bound on records `group` can
+    /// eventually evict once all transient pins, in-flight DMA/copies,
+    /// landings, and running steps drain.
+    pub fn eventually_evictable_bank_records(&self, group: usize, mut is_quarantined: impl FnMut(usize) -> bool) -> usize {
+        self.bank
+            .records(group)
+            .iter()
+            .enumerate()
+            .filter(|&(record, &content)| !matches!(content, Record::Absent | Record::Quarantined) && !is_quarantined(record))
+            .count()
     }
 
     /// The records group `group` evicts to hold `target` records

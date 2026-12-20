@@ -18,8 +18,16 @@
 
 #include <seismic/element.glsl>
 
-layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer streaming_word_t { int v; };
-layout(buffer_reference, scalar, buffer_reference_align = 8) coherent volatile buffer streaming_pair_t { uint64_t v; };
+// Under `#pragma use_vulkan_memory_model`, place `devicecoherent` directly on
+// the block member `v` (without block-level `coherent` and without `volatile`,
+// which causes glslang to downgrade `devicecoherent` back to QueueFamily scope!)
+// so every non-atomic load/store on host-shared and device-shared control words
+// emits Device-scope `MakePointerAvailable|MakePointerVisible|NonPrivatePointer`
+// matching all `gl_ScopeDevice` atomics and memory barriers below. Vulkan has
+// `SEISMIC_PARKS_IN_KERNELS == 0` (no in-kernel spin waits), so `volatile` is
+// unnecessary and actively harmful to Device-scope lowering in glslang.
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer streaming_word_t { devicecoherent int v; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer streaming_pair_t { devicecoherent uint64_t v; };
 // Coherent read-only references for host-staged streaming payloads
 // (`Contract::Shared` conveyors and host-tier records): under the Vulkan
 // memory model `devicecoherent` emits `MakePointerVisible|NonPrivatePointer` at

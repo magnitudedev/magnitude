@@ -534,14 +534,12 @@ impl TemplateBundle {
                 .map_err(Prepare::Reasoning)?
         };
         for (key, value) in &reasoning.controls {
-            if request
-                .template_arguments
-                .insert(key.clone(), value.clone())
-                .is_some()
-            {
-                return Err(Prepare::Invalid(format!(
-                    "chat_template_kwargs conflicts with resolved reasoning control: {key}"
-                )));
+            if let Some(existing) = request.template_arguments.insert(key.clone(), value.clone()) {
+                if existing != *value {
+                    return Err(Prepare::Invalid(format!(
+                        "chat_template_kwargs conflicts with resolved reasoning control: {key}"
+                    )));
+                }
             }
         }
         Ok((request, selected, reasoning, required))

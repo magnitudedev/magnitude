@@ -808,6 +808,12 @@ pub(crate) struct Times {
     /// tier/policy switches, or partial <-> whole transitions), never on
     /// continuous partial-residency slot growth/shrink.
     structural_regime: u64,
+    /// External host-tier warmup epoch: advances ONLY when a separate
+    /// `Placer::Tier` host tier finishes covering every expert
+    /// (`tier_complete: false -> true`) or async DMA link staging activates
+    /// (`link_staging: false -> true`). Never advances when the device bank
+    /// itself grows `partial -> whole` after a drafter yield.
+    host_tier_regime: u64,
     /// Latest physical residency/tier state.
     residency: ResidencyState,
 }
@@ -837,6 +843,7 @@ impl Time {
             bank,
             regime: RegimeEpoch::ZERO,
             structural_regime: 0,
+            host_tier_regime: 0,
             residency: ResidencyState::default(),
         })))
     }
@@ -945,9 +952,15 @@ impl Times {
         let mut next = self.residency;
         update(&mut next);
         if next != self.residency {
+            let tiered = self.tiers.iter().any(|g| g.len() > 1);
+            let host_tier_warmed = (tiered && !self.residency.tier_complete && next.tier_complete)
+                || (!self.residency.link_staging && next.link_staging);
             self.residency = next;
             self.regime = self.regime.next();
             self.structural_regime = self.structural_regime.wrapping_add(1);
+            if host_tier_warmed {
+                self.host_tier_regime = self.host_tier_regime.wrapping_add(1);
+            }
             for (_, held, anchor, _) in self.tiers.iter_mut().flatten() {
                 *anchor = *held;
             }
@@ -966,6 +979,13 @@ impl Times {
     /// discontinuous [`ResidencyState`] or partial <-> whole transitions).
     pub(crate) fn structural_regime_epoch(&self) -> u64 {
         self.structural_regime
+    }
+
+    /// The current external host-tier warmup epoch (advances only when a
+    /// separate `Placer::Tier` host tier becomes complete or async link
+    /// staging activates).
+    pub(crate) fn host_tier_regime_epoch(&self) -> u64 {
+        self.host_tier_regime
     }
 
     /// τ of `group`'s `tier` for `reader` ([`Turnover::horizon`]).
@@ -1342,6 +1362,67 @@ mod tests {
         // Shrinking back to partial (512 -> 509, whole=false): must bump regime_epoch.
         times.resized_with_whole(0, Tier::COMPUTE, 509, false);
         assert_eq!(times.regime_epoch(), at_whole.next(), "leaving whole residency must advance regime_epoch");
+    }
+
+    /// `host_tier_regime_epoch` must NOT advance on single-tier (`Placer::Bank`)
+    /// `partial -> whole` / `tier_complete` / `policy_hash` transitions or on
+    /// a tiered bank's own device-tier `partial -> whole` growth, and MUST
+    /// advance when a separate `Placer::Tier` host tier finishes warming
+    /// (`tier_complete: false -> true`) or async link staging activates
+    /// (`link_staging: false -> true`).
+    #[test]
+    fn host_tier_regime_epoch_ignores_device_bank_whole_and_tracks_only_tiered_host_warmup() {
+        // Single-tier UMA (`Placer::Bank`): reaching whole residency bumps
+        // `structural_regime_epoch` but must NOT bump `host_tier_regime_epoch`.
+        let uma = Time::new(&[vec![483]], 8);
+        {
+            let mut times = uma.lock();
+            assert_eq!(times.host_tier_regime_epoch(), 0);
+            times.resized_with_whole(0, Tier::COMPUTE, 511, true);
+            assert!(times.update_residency(|s| {
+                s.tier_complete = true;
+                s.policy_hash = 42;
+            }));
+            assert!(times.structural_regime_epoch() >= 2);
+            assert_eq!(
+                times.host_tier_regime_epoch(),
+                0,
+                "UMA single-tier bank becoming whole must not bump host_tier_regime_epoch"
+            );
+        }
+
+        // Two-tier discrete GPU (`Placer::Tier`): device-tier `partial -> whole`
+        // does NOT bump `host_tier_regime_epoch`, while host tier finishing cover
+        // or link staging activating DOES.
+        let tiered = Time::new(&[vec![128, 512]], 8);
+        {
+            let mut times = tiered.lock();
+            assert_eq!(times.host_tier_regime_epoch(), 0);
+            times.resized_with_whole(0, Tier::COMPUTE, 512, true);
+            assert!(times.update_residency(|s| s.policy_hash = 7));
+            assert_eq!(
+                times.host_tier_regime_epoch(),
+                0,
+                "device-tier whole/policy transition must not bump host_tier_regime_epoch"
+            );
+
+            assert!(times.update_residency(|s| s.tier_complete = true));
+            assert_eq!(
+                times.host_tier_regime_epoch(),
+                1,
+                "tiered host-tier tier_complete false -> true must bump host_tier_regime_epoch"
+            );
+            // Re-setting or dropping tier_complete back to false must not re-bump.
+            assert!(times.update_residency(|s| s.tier_complete = false));
+            assert_eq!(times.host_tier_regime_epoch(), 1);
+
+            assert!(times.update_residency(|s| s.link_staging = true));
+            assert_eq!(
+                times.host_tier_regime_epoch(),
+                2,
+                "link_staging false -> true must bump host_tier_regime_epoch"
+            );
+        }
     }
 
     /// With explicit group geometry (`E = 512`), small slot grows at low

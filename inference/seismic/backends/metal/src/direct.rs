@@ -3,6 +3,7 @@
 //! source plus a closed ABI; it does not construct compiler kernels, plans,
 //! schedules, or portfolios.
 
+use crate::device::{CommittedCommand, HandedSlot, HoldQueue, HostGate};
 use crate::{MetalBuffer, MetalDevice};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -17,6 +18,7 @@ use seismic_compiler::direct_launch::{
     DirectLaunchContract, DirectLaunchRequest, LaunchGrid, ValidatedLaunch, WorkgroupContract,
 };
 use seismic_compiler::errors::ExecutionError;
+use std::sync::{Arc, OnceLock, Weak};
 
 /// Metal's `setBytes` limit, which bounds a direct entry's argument words.
 pub const DIRECT_WORD_BYTES_LIMIT: usize = 4096;
@@ -663,13 +665,21 @@ enum BatchMode {
 /// commits, read once the batch completes. `samples` is `None` when the
 /// command buffer encoded no launch.
 struct CommandRecord<S> {
-    /// The host clock immediately before its commit.
-    committed: f64,
-    /// The host clock immediately after its commit.
-    taken: f64,
+    /// The host clock immediately before and after its actual `commit()`
+    /// (at encode time, or when the last host gate holding it opens).
+    handed: HandedSlot,
     /// The values of the host gates it waited on before its first launch.
     gates: Vec<u64>,
     samples: Option<S>,
+}
+
+impl<S> CommandRecord<S> {
+    fn handed(&self) -> (f64, f64) {
+        *self
+            .handed
+            .get()
+            .expect("completed command buffer recorded its commit timestamps")
+    }
 }
 
 /// What an observed or timed batch records while it is encoded.
@@ -709,10 +719,9 @@ impl<S> Recording<S> {
         Self { calibration: sample_timestamps(device), committed: Vec::new(), gates: Vec::new() }
     }
 
-    fn record(&mut self, committed: f64, taken: f64, samples: Option<S>) {
+    fn record(&mut self, handed: HandedSlot, samples: Option<S>) {
         self.committed.push(CommandRecord {
-            committed,
-            taken,
+            handed,
             gates: std::mem::take(&mut self.gates),
             samples,
         });
@@ -727,38 +736,37 @@ impl BatchMode {
         }
     }
 
-    /// Commit `command`, recording it in an observed or timed batch: the
-    /// samples of its launches go in flight with it.
+    /// Commit `command` through `device`'s FIFO commit queue (holding it on
+    /// the host while any gate in `gates` or any earlier command buffer is
+    /// still held), recording it in an observed or timed batch: the samples
+    /// of its launches go in flight with it.
     fn commit(
         &mut self,
+        device: &MetalDevice,
         command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    ) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
+        gates: Vec<HostGate>,
+    ) -> CommittedCommand {
         match self {
-            Self::Grouped(_) => {
-                crate::pooled(|| command.commit());
-            }
+            Self::Grouped(_) => device.submit_command(command, gates, None),
             Self::Observed { span, recording, .. } => {
                 let samples = span.take().map(|pair| {
                     pair.hold_until_completed(&command);
                     pair
                 });
-                let committed = host_seconds();
-                crate::pooled(|| command.commit());
-                let taken = host_seconds();
-                recording.record(committed, taken, samples);
+                let handed: HandedSlot = Arc::new(OnceLock::new());
+                recording.record(Arc::clone(&handed), samples);
+                device.submit_command(command, gates, Some(handed))
             }
             Self::Timed { timing, lease, recording, .. } => {
                 let samples = lease.take().map(|lease| {
                     timing.parts.push(timing.timestamps.commit(lease, &command));
                     timing.parts.len() - 1
                 });
-                let committed = host_seconds();
-                crate::pooled(|| command.commit());
-                let taken = host_seconds();
-                recording.record(committed, taken, samples);
+                let handed: HandedSlot = Arc::new(OnceLock::new());
+                recording.record(Arc::clone(&handed), samples);
+                device.submit_command(command, gates, Some(handed))
             }
         }
-        command
     }
 
     /// Consume the mode into the submission's observation, if any.
@@ -787,10 +795,14 @@ impl BatchMode {
 /// submission to fence.
 pub struct DirectBatch {
     device: MetalDevice,
-    /// The command buffers committed before the current one, in order.
-    committed: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// The command buffers submitted before the current one, in order (each
+    /// either committed immediately or held behind an unsignaled host gate).
+    committed: Vec<CommittedCommand>,
     /// The open uncommitted command buffer (`None` only after `commit` takes it).
     command: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// Host gates that `command` must wait on before being committed to
+    /// `MTLCommandQueue`.
+    pending_gates: Vec<HostGate>,
     /// Whether anything is encoded in `command`.
     used: bool,
     mode: BatchMode,
@@ -798,12 +810,14 @@ pub struct DirectBatch {
 
 impl Drop for DirectBatch {
     /// Close any open encoder on the uncommitted command buffer and wait for
-    /// any already-committed prefix to complete so an unwind or early drop
-    /// never leaves an open encoder or frees caller storage while in flight.
+    /// any already-submitted prefix to commit and complete so an unwind or
+    /// early drop never leaves an open encoder or frees caller storage while
+    /// in flight.
     fn drop(&mut self) {
         self.end_open();
         for command in self.committed.drain(..) {
-            crate::pooled(|| command.waitUntilCompleted());
+            self.device.wait_command_committed(&command);
+            crate::pooled(|| command.raw().waitUntilCompleted());
         }
     }
 }
@@ -907,6 +921,7 @@ fn observed_encoder(
 /// and the other waits on (`MTLSharedEvent`).
 pub struct SharedEvent {
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    hold: Weak<HoldQueue>,
 }
 
 // A shared event is a thread-safe Metal object.
@@ -916,8 +931,9 @@ unsafe impl Sync for SharedEvent {}
 impl SharedEvent {
     /// An event at 0.
     pub fn new(device: &MetalDevice) -> Result<Self, ExecutionError> {
+        let hold = Arc::downgrade(device.hold());
         crate::pooled(|| device.handle().raw().newSharedEvent())
-            .map(|event| Self { event })
+            .map(|event| Self { event, hold })
             .ok_or_else(|| {
                 ExecutionError::AllocationFailed("Metal could not create a shared event".into())
             })
@@ -927,9 +943,18 @@ impl SharedEvent {
         ProtocolObject::from_ref(&*self.event)
     }
 
-    /// Set the event to `value` from the host.
+    fn belongs_to(&self, device: &MetalDevice) -> bool {
+        self.hold.as_ptr() == Arc::as_ptr(device.hold())
+    }
+
+    /// Set the event to `value` from the host and commit any command buffers
+    /// held on this device whose host gates are now satisfied.
     pub fn signal(&self, value: u64) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         crate::pooled(|| self.event.setSignaledValue(value));
+        if let Some(hold) = self.hold.upgrade() {
+            hold.release();
+        }
     }
 
     pub fn value(&self) -> u64 {
@@ -984,6 +1009,7 @@ impl DirectBatch {
             device: device.clone(),
             committed: Vec::new(),
             command: Some(command_buffer(device)?),
+            pending_gates: Vec::new(),
             used: false,
             mode,
         })
@@ -991,14 +1017,25 @@ impl DirectBatch {
 
     /// The host gate: the work encoded after this waits until `event`
     /// reaches `value`, and reads what the host wrote before raising it.
-    /// The work encoded before is committed in its own command buffer, and
-    /// the next begins with the wait (`encodeWaitForEvent`). Within one
-    /// command buffer a load after the wait can return bytes an earlier
-    /// load in the buffer read before the host rewrote them: chained
-    /// prompts' n-gram table reads behind their gates saw stale rows in 1 of
-    /// 16 runs on a CPU-loaded M4 Pro, and none in 48 with a command buffer
-    /// begun before each read (2026-10-24). A wait before anything is
-    /// encoded begins the current command buffer.
+    ///
+    /// When the host has already raised `event` to at least `value` at encode
+    /// time, every host write preceding that signal has already happened-before
+    /// the current command buffer will be committed (Metal guarantees CPU
+    /// writes completed before `commit()` are visible to the entire command
+    /// buffer), so no command-buffer cut or `encodeWaitForEvent` is needed; a
+    /// buffer barrier still separates any already-encoded launches in the
+    /// open concurrent encoder.
+    ///
+    /// Otherwise, any work encoded before the gate is submitted in its own
+    /// command buffer, and the new command buffer is held on the host
+    /// (`HoldQueue`) until [`SharedEvent::signal`] raises `event` to `value`,
+    /// then committed without `encodeWaitForEvent`. Holding the post-gate
+    /// command buffer on the host both preserves the separate-command-buffer
+    /// cache freshness required after a host rewrite (2026-10-24: chained
+    /// prompts saw stale rows in 1 of 16 runs within one command buffer and
+    /// none in 48 with a fresh command buffer) and avoids parking Apple
+    /// Silicon AGX queues on unsignaled host `MTLSharedEvent` waits (+260–330 ms
+    /// AGX reschedule stalls).
     ///
     /// The gate's opener must not be the thread encoding the batch: work
     /// behind the gate cannot complete before it opens. A timed batch whose
@@ -1006,16 +1043,32 @@ impl DirectBatch {
     /// open fails [`Self::encode`] ("timestamp pool exhausted") rather than
     /// wait for a page that cannot free.
     pub fn wait_event(&mut self, event: &SharedEvent, value: u64) -> Result<(), ExecutionError> {
+        if event.value() >= value {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            if self.used {
+                if let Some(grouped) = self.mode.grouped_mut() {
+                    grouped.group(1);
+                }
+            }
+            return Ok(());
+        }
         self.end_open();
         if self.used {
             self.cut()?;
         }
-        crate::pooled(|| {
-            self.command
-                .as_ref()
-                .expect("DirectBatch holds its command buffer until consumed")
-                .encodeWaitForEvent_value(event.as_event(), value)
-        });
+        if event.belongs_to(&self.device) {
+            self.pending_gates.push(HostGate {
+                event: event.event.clone(),
+                value,
+            });
+        } else {
+            crate::pooled(|| {
+                self.command
+                    .as_ref()
+                    .expect("DirectBatch holds its command buffer until consumed")
+                    .encodeWaitForEvent_value(event.as_event(), value)
+            });
+        }
         match &mut self.mode {
             BatchMode::Grouped(_) => {}
             BatchMode::Observed { recording, .. } => {
@@ -1033,16 +1086,40 @@ impl DirectBatch {
         Ok(())
     }
 
-    /// Commit the current command buffer and continue in a new one, which
+    /// Wait on a device-signaled event (e.g. a prior compute or transfer
+    /// submission's [`Self::signal_event`]). Unlike [`Self::wait_event`] (a
+    /// host gate signaled via [`SharedEvent::signal`]), a device-signaled
+    /// event is raised by GPU work already in flight and is never held on the
+    /// host.
+    pub fn wait_device_event(&mut self, event: &SharedEvent, value: u64) -> Result<(), ExecutionError> {
+        if event.value() >= value {
+            return Ok(());
+        }
+        self.end_open();
+        if self.used {
+            self.cut()?;
+        }
+        crate::pooled(|| {
+            self.command
+                .as_ref()
+                .expect("DirectBatch holds its command buffer until consumed")
+                .encodeWaitForEvent_value(event.as_event(), value)
+        });
+        Ok(())
+    }
+
+    /// Submit the current command buffer (committing immediately or holding on
+    /// the host behind its `pending_gates`) and continue in a new one, which
     /// the queue runs after it. Encoders end before this.
     fn cut(&mut self) -> Result<(), ExecutionError> {
-        // Formed before the commit: a failure commits nothing.
+        // Formed before the submit: a failure submits nothing.
         let next = command_buffer(&self.device)?;
         let previous = self
             .command
             .replace(next)
             .expect("DirectBatch holds its command buffer until consumed");
-        let committed = self.mode.commit(previous);
+        let gates = std::mem::take(&mut self.pending_gates);
+        let committed = self.mode.commit(&self.device, previous, gates);
         self.committed.push(committed);
         self.used = false;
         Ok(())
@@ -1059,6 +1136,19 @@ impl DirectBatch {
                 .expect("DirectBatch holds its command buffer until consumed")
                 .encodeSignalEvent_value(event.as_event(), value)
         });
+    }
+
+    /// Commit any work encoded in the current command buffer and continue in a
+    /// fresh command buffer on the same queue. Used after an early host-wakeup
+    /// [`Self::signal_event`] so Apple Silicon Metal delivers the event to the
+    /// host promptly instead of delaying it until later work in the same
+    /// command buffer completes.
+    pub fn flush(&mut self) -> Result<(), ExecutionError> {
+        self.end_open();
+        if self.used {
+            self.cut()?;
+        }
+        Ok(())
     }
 
     /// End the open encoder: an event command is encoded between encoders.
@@ -1244,7 +1334,8 @@ impl DirectBatch {
             .command
             .take()
             .expect("DirectBatch holds its command buffer until consumed");
-        let last = self.mode.commit(command);
+        let gates = std::mem::take(&mut self.pending_gates);
+        let last = self.mode.commit(&self.device, command, gates);
         let mut commands = std::mem::take(&mut self.committed);
         commands.push(last);
         let mode = std::mem::replace(&mut self.mode, BatchMode::Grouped(GroupedState::new()));
@@ -1344,7 +1435,7 @@ const WAIT_POLL: std::time::Duration = std::time::Duration::from_micros(20);
 /// A committed direct batch: its command buffers, in commit order.
 pub struct DirectSubmission {
     device: MetalDevice,
-    commands: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    commands: Vec<CommittedCommand>,
     /// What an observed or timed batch recorded.
     observed: Option<Observed>,
 }
@@ -1391,8 +1482,9 @@ fn resolve_interval<S>(
         failed("an observed Metal batch that encoded no launch has no device interval".into())
     })?;
     let end = launched.last().unwrap_or(first).1;
+    let (first_committed, _) = commands[0].handed();
     checked_interval(
-        commands[0].committed,
+        first_committed,
         first.0,
         end,
         host_seconds(),
@@ -1409,10 +1501,10 @@ fn resolve_interval<S>(
                     Some((start, end)) => format!("sampled [{start}, {end}]"),
                     None => "no launch".into(),
                 };
+                let (committed, _) = command.handed();
                 format!(
-                    "command buffer {} of {count}: committed at {}, after gates {:?}, {sampled}",
+                    "command buffer {} of {count}: committed at {committed}, after gates {:?}, {sampled}",
                     index + 1,
-                    command.committed,
                     command.gates
                 )
             })
@@ -1435,7 +1527,8 @@ fn resolve_queue_submissions<S>(
             continue;
         };
         let (start, end) = resolve(samples)?;
-        out.push((command.committed, command.taken, (host.seconds(start), host.seconds(end))));
+        let (committed, taken) = command.handed();
+        out.push((committed, taken, (host.seconds(start), host.seconds(end))));
     }
     Ok(out)
 }
@@ -1445,18 +1538,17 @@ unsafe impl Send for DirectSubmission {}
 unsafe impl Sync for DirectSubmission {}
 
 impl Drop for DirectSubmission {
-    /// Wait for any uncompleted command buffers to finish before dropping so
-    /// backing `MetalBuffer`s, anonymous `Mapping`s, and timestamp pages are
-    /// never freed while GPU work referencing them is still in flight.
+    /// Wait for any held or uncompleted command buffers to commit and finish
+    /// before dropping so backing `MetalBuffer`s, anonymous `Mapping`s, and
+    /// timestamp pages are never freed while GPU work referencing them is
+    /// still in flight.
     fn drop(&mut self) {
         if !self.commands.is_empty() {
             crate::pooled(|| {
                 for command in self.commands.drain(..) {
-                    if !matches!(
-                        command.status(),
-                        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-                    ) {
-                        command.waitUntilCompleted();
+                    self.device.wait_command_committed(&command);
+                    if !ended(command.raw()) {
+                        command.raw().waitUntilCompleted();
                     }
                 }
             });
@@ -1466,16 +1558,20 @@ impl Drop for DirectSubmission {
 
 impl DirectSubmission {
     /// Whether the work completed, without waiting: `Ok(false)` while a
-    /// command buffer runs, and the first one's failure once every one
-    /// ended and one failed.
+    /// command buffer is held behind a host gate or runs, and the first one's
+    /// failure once every one ended and one failed.
     pub fn completed(&self) -> Result<bool, ExecutionError> {
-        if !self.commands.iter().all(|command| ended(command)) {
+        if !self
+            .commands
+            .iter()
+            .all(|command| command.is_committed() && ended(command.raw()))
+        {
             return Ok(false);
         }
         crate::pooled(|| {
             self.commands
                 .iter()
-                .find_map(|command| command.error())
+                .find_map(|command| command.raw().error())
                 .map_or(Ok(true), |error| {
                     Err(self
                         .device
@@ -1893,6 +1989,206 @@ mod tests {
         for i in 0..128usize {
             let v = u32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
             assert_eq!(v, 4, "expected 4 chained increments at index {i}, got {v}");
+        }
+    }
+
+    /// When a host gate is already signaled at encode time, `wait_event`
+    /// elides the command-buffer cut and host hold while preserving in-encoder
+    /// ordering between launches.
+    #[test]
+    fn already_signaled_wait_event_skips_command_buffer_cut_and_host_hold() {
+        use seismic_compiler::executable::DeviceService;
+        use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
+        let Ok(handle) = crate::DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let description =
+            crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
+                .unwrap();
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), description.device_info());
+        let source = ProgramSource {
+            text: "#include <metal_stdlib>\nusing namespace metal;\n\
+                   kernel void add1(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) \
+                   { x[i] += 1u; }\n"
+                .into(),
+            entries: vec![ProgramEntry::named("add1")],
+        };
+        let pipelines = toolchain.compile(&source).unwrap().1;
+        let entry: Arc<dyn seismic_memory::entry::Entry> = Arc::new(
+            seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam),
+        );
+        let buf = device
+            .allocate(crate::topology::SHARED_KIND, 32 * 4, 16, &entry)
+            .unwrap();
+        buf.write_bytes(0, &[0u8; 32 * 4]).unwrap();
+
+        let gate = SharedEvent::new(&device).unwrap();
+        gate.signal(2);
+
+        let mut batch = DirectBatch::new(&device).unwrap();
+        let launch = DirectLaunch {
+            pipeline: &pipelines[0],
+            buffers: &[(&buf, 0)],
+            words: &[],
+            scalar_results: None,
+            threadgroups: [1, 1, 1],
+            grid: None,
+            threads_per_threadgroup: [32, 1, 1],
+            threadgroup_bytes: 0,
+        };
+        batch.group(1);
+        batch.encode(&launch).unwrap();
+        batch.wait_event(&gate, 1).unwrap();
+        batch.wait_event(&gate, 2).unwrap();
+        // Even without an explicit `group()` call after an elided wait, the
+        // second launch must still observe the first launch's writes.
+        batch.encode(&launch).unwrap();
+
+        assert!(
+            batch.committed.is_empty(),
+            "already-signaled wait_event must not cut a command buffer"
+        );
+        assert!(
+            batch.pending_gates.is_empty(),
+            "already-signaled wait_event must not register a pending host gate"
+        );
+        let submission = batch.commit();
+        assert_eq!(submission.commands.len(), 1);
+        assert!(submission.commands[0].is_committed());
+        assert_eq!(device.hold().held_len(), 0);
+        submission.finish().unwrap();
+
+        let mut raw = [0u8; 32 * 4];
+        buf.read_bytes(0, &mut raw).unwrap();
+        for i in 0..32usize {
+            let v = u32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
+            assert_eq!(v, 2, "expected 2 ordered increments at index {i}, got {v}");
+        }
+    }
+
+    /// An unsignaled host gate cuts the prefix command buffer (committed
+    /// immediately so GPU work ahead of the gate runs and signals), holds the
+    /// post-gate command buffer and every subsequent batch on the host in FIFO
+    /// order without committing them to AGX, and commits them in order as soon
+    /// as `SharedEvent::signal` raises the gate (making host writes visible).
+    #[test]
+    fn unsignaled_host_gate_holds_post_gate_command_buffers_in_fifo_order_until_signaled() {
+        use seismic_compiler::executable::DeviceService;
+        use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
+        let Ok(handle) = crate::DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let description =
+            crate::profile::open_device(&device, &seismic_native_target::MemoryStore::default())
+                .unwrap();
+        let toolchain = crate::toolchain::MetalToolchain::new(device.clone(), description.device_info());
+        let source = ProgramSource {
+            text: "#include <metal_stdlib>\nusing namespace metal;\n\
+                   kernel void add1(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) \
+                   { x[i] += 1u; }\n"
+                .into(),
+            entries: vec![ProgramEntry::named("add1")],
+        };
+        let pipelines = toolchain.compile(&source).unwrap().1;
+        let entry: Arc<dyn seismic_memory::entry::Entry> = Arc::new(
+            seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam),
+        );
+        let buf = device
+            .allocate(crate::topology::SHARED_KIND, 32 * 4, 16, &entry)
+            .unwrap();
+        buf.write_bytes(0, &[0u8; 32 * 4]).unwrap();
+
+        let gate = SharedEvent::new(&device).unwrap();
+        let done_prefix = SharedEvent::new(&device).unwrap();
+        let done_post = SharedEvent::new(&device).unwrap();
+        let done_later = SharedEvent::new(&device).unwrap();
+
+        let launch = DirectLaunch {
+            pipeline: &pipelines[0],
+            buffers: &[(&buf, 0)],
+            words: &[],
+            scalar_results: None,
+            threadgroups: [1, 1, 1],
+            grid: None,
+            threads_per_threadgroup: [32, 1, 1],
+            threadgroup_bytes: 0,
+        };
+
+        // Batch 1: prefix signals `done_prefix = 1`, then waits on unsignaled
+        // host `gate = 1`, then increments `buf` and signals `done_post = 1`.
+        let mut batch1 = DirectBatch::new(&device).unwrap();
+        batch1.signal_event(&done_prefix, 1);
+        batch1.wait_event(&gate, 1).unwrap();
+        batch1.group(1);
+        batch1.encode(&launch).unwrap();
+        batch1.signal_event(&done_post, 1);
+        let sub1 = batch1.commit();
+
+        // Ensure `gate` opens before `sub1`/`sub2` drop if an assertion fails.
+        struct OpenOnDrop<'a>(&'a SharedEvent, u64);
+        impl Drop for OpenOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.signal(self.1);
+            }
+        }
+        let _open_sub1 = OpenOnDrop(&gate, 1);
+
+        assert_eq!(sub1.commands.len(), 2);
+        assert!(
+            sub1.commands[0].is_committed(),
+            "prefix command buffer ahead of an unsignaled host gate must commit immediately"
+        );
+        assert!(
+            !sub1.commands[1].is_committed(),
+            "post-gate command buffer must stay held on the host while gate < value"
+        );
+        assert_eq!(device.hold().held_len(), 1);
+        assert!(
+            done_prefix.wait(1, std::time::Duration::from_secs(5)),
+            "prefix command buffer must execute on GPU while post-gate buffer is held"
+        );
+        assert!(!sub1.completed().unwrap());
+
+        // Batch 2 (ungated) submitted behind Batch 1 must also wait in FIFO
+        // order so it never reorders ahead of Batch 1's post-gate work.
+        let mut batch2 = DirectBatch::new(&device).unwrap();
+        batch2.group(1);
+        batch2.encode(&launch).unwrap();
+        batch2.signal_event(&done_later, 1);
+        let sub2 = batch2.commit();
+        let _open_sub2 = OpenOnDrop(&gate, 1);
+
+        assert_eq!(sub2.commands.len(), 1);
+        assert!(
+            !sub2.commands[0].is_committed(),
+            "subsequent ungated batch must stay held in FIFO order behind held post-gate buffer"
+        );
+        assert_eq!(device.hold().held_len(), 2);
+        assert!(!sub2.completed().unwrap());
+
+        // Host writes payload while both post-gate CBs are still held, then
+        // opens the gate: both CBs must commit in FIFO order and observe the
+        // host write (41 -> 42 -> 43).
+        let payload: Vec<u8> = (0..32u32).flat_map(|_| 41u32.to_le_bytes()).collect();
+        buf.write_bytes(0, &payload).unwrap();
+        gate.signal(1);
+
+        assert_eq!(device.hold().held_len(), 0);
+        assert!(sub1.commands[1].is_committed());
+        assert!(sub2.commands[0].is_committed());
+
+        sub1.finish().unwrap();
+        sub2.finish().unwrap();
+        assert_eq!(done_post.value(), 1);
+        assert_eq!(done_later.value(), 1);
+
+        let mut raw = [0u8; 32 * 4];
+        buf.read_bytes(0, &mut raw).unwrap();
+        for i in 0..32usize {
+            let v = u32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
+            assert_eq!(v, 43, "expected host write 41 + 2 ordered increments at index {i}, got {v}");
         }
     }
 }

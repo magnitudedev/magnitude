@@ -139,7 +139,12 @@ impl EntryTuning for RoutedSelectTuning {
             .map(|(index, scope)| {
                 let routes = inputs.scratch(Element::i32(), &[rows, shape.selected])?;
                 let weights = inputs.scratch(Element::f32(), &[rows, shape.selected])?;
-                let norm = inputs.weight(scope, WeightKind::InputNorm)?;
+                let norm_kind = if shape.shortcut_norm_epsilon.is_some() {
+                    WeightKind::ShortcutInputNorm
+                } else {
+                    WeightKind::InputNorm
+                };
+                let norm = inputs.weight(scope, norm_kind)?;
                 Ok(RoutedSelectCase {
                     residual: inputs.activation(
                         Element::f32(),
@@ -207,7 +212,7 @@ impl EntryTuning for RoutedSelectTuning {
     }
 
     generated_entry!(routed_select, this => routed_select::Elements {
-        NW: this.binding.norm,
+        NW: this.binding.shortcut_norm.unwrap_or(this.binding.norm),
         RNW: this.binding.router_norm,
         RW: this.binding.router,
         A: this.binding.activation,
@@ -243,7 +248,7 @@ impl RoutedSelectStreamedTuning {
     fn elements(&self) -> routed_select_streamed::Elements {
         let b = self.resident.binding;
         routed_select_streamed::Elements {
-            NW: b.norm,
+            NW: b.shortcut_norm.unwrap_or(b.norm),
             RNW: b.router_norm,
             RW: b.router,
             A: b.activation,

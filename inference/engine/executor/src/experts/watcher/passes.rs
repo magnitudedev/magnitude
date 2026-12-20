@@ -215,10 +215,18 @@ pub(crate) const DEPTHS: usize = magnitude_kernels::constants::VERIFY_ROWS as us
 pub(crate) const MIN_VERIFY_SAMPLES: u64 = 2;
 
 /// Initial number of consecutive plain decode passes (`depth == 0, !verifies`)
-/// before `TwoRowPricing` re-probes `Verify(1)`. Confirmed-slow re-probes keep
-/// the proven verify window intact and back off exponentially up to
+/// before `TwoRowPricing` re-probes `Verify(1)` once verify has been proven
+/// (`verify_samples.sum() >= MIN_VERIFY_SAMPLES`). Strictly exceeds Trigger A's
+/// `RUNTIME_YIELD_PLAIN_STREAK` (32) so genuinely slow drafting yields cleanly
+/// before re-probing, backing off exponentially (`64 -> 128 -> 256`) up to
 /// [`MAX_REPROBE_INTERVAL`].
-pub(crate) const PLAIN_REPROBE_INTERVAL: u64 = 16;
+pub(crate) const PLAIN_REPROBE_INTERVAL: u64 = 64;
+
+/// Prompt plain-streak re-probe cadence (without backoff) while total verify
+/// samples in the current physical regime are still below [`MIN_VERIFY_SAMPLES`],
+/// so an untested or single-sample verify pass is proven promptly instead of
+/// waiting for [`PLAIN_REPROBE_INTERVAL`].
+pub(crate) const UNPROVEN_PLAIN_REPROBE_INTERVAL: u64 = 4;
 
 /// Initial number of consecutive verify passes before `TwoRowPricing`
 /// re-measures plain decode (`BuiltForm::Plain`) to refresh a stale or
@@ -381,9 +389,19 @@ impl Passes {
         }
     }
 
-    fn plain_reprobe_interval(&self) -> u64 {
-        (PLAIN_REPROBE_INTERVAL << self.plain_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
-            .min(MAX_REPROBE_INTERVAL)
+    fn total_verify_samples(&mut self, regime: RegimeEpoch, epoch: u64) -> u64 {
+        (0..DEPTHS)
+            .map(|depth| self.depth(true, depth, regime, epoch).passes as u64)
+            .sum()
+    }
+
+    fn plain_reprobe_interval(&mut self, regime: RegimeEpoch, epoch: u64) -> u64 {
+        if self.total_verify_samples(regime, epoch) < MIN_VERIFY_SAMPLES {
+            UNPROVEN_PLAIN_REPROBE_INTERVAL
+        } else {
+            (PLAIN_REPROBE_INTERVAL << self.plain_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
+                .min(MAX_REPROBE_INTERVAL)
+        }
     }
 
     fn verify_reprobe_interval(&self) -> u64 {
@@ -398,7 +416,12 @@ impl Passes {
 
     /// A decode pass was timed: counted into the bank-wide window overall
     /// and for its `(form, depth)` under the current physical regime.
-    pub fn timed(&mut self, pass: Pass) {
+    ///
+    /// Returns `true` when a verify re-probe after a plain streak genuinely
+    /// improved over the prior verify window and cleared `sums[1][pass.depth]`,
+    /// signaling `Telemetry` to synchronously invalidate stale
+    /// `Shadows::verify_delta`.
+    pub fn timed(&mut self, pass: Pass) -> bool {
         assert!(pass.depth < DEPTHS, "a pass of depth {} past the decode form's rows", pass.depth);
         let (regime, epoch) = self.regime_and_epoch();
         if self.latest.is_some_and(|(prev_regime, _)| prev_regime != regime) {
@@ -411,26 +434,46 @@ impl Passes {
         let one = Sums::of(&pass);
         let new_compute = one.terms().map(|terms| terms.compute);
         let mut record_depth = true;
+        let mut cleared_verify = false;
         if pass.verifies {
             self.verify_reprobe_active = false;
-            let plain_interval = self.plain_reprobe_interval();
+            let was_proven = self.total_verify_samples(regime, epoch) >= MIN_VERIFY_SAMPLES;
+            let plain_interval = if was_proven {
+                (PLAIN_REPROBE_INTERVAL << self.plain_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
+                    .min(MAX_REPROBE_INTERVAL)
+            } else {
+                UNPROVEN_PLAIN_REPROBE_INTERVAL
+            };
             if self.plain_streak >= plain_interval {
-                // Verify re-probe after a plain streak: only clear stale verify
-                // windows when compute genuinely improved beyond noise;
-                // otherwise preserve the proven verify window and back off
-                // exponentially so slower verify never thrashes every 16 passes.
-                let old_compute = self.depth(true, pass.depth, regime, epoch).terms().map(|terms| terms.compute);
-                let improved = match (new_compute, old_compute) {
+                // Verify re-probe after a plain streak: only clear the re-probed
+                // depth's verify window when compute, misses, or exposed stall
+                // genuinely improved beyond noise (preserving proven deeper
+                // verify depths like `sums[1][6]`); otherwise keep proven verify
+                // windows intact and back off exponentially once proven.
+                let old_sums = self.depth(true, pass.depth, regime, epoch);
+                let old_compute = old_sums.terms().map(|terms| terms.compute);
+                let compute_improved = match (new_compute, old_compute) {
                     (Some(new), Some(old)) => new < old * REPROBE_IMPROVE_RATIO,
                     (_, None) => true,
                     (None, Some(_)) => false,
                 };
-                if improved {
-                    for window in self.sums[1].iter_mut() {
-                        *window = RegimeWindow::new(regime, epoch);
-                    }
+                let old_missed = (old_sums.passes > 0.0).then(|| old_sums.pass.missed / old_sums.passes);
+                let new_missed = (one.passes > 0.0).then(|| one.pass.missed / one.passes);
+                let missed_improved = match (new_missed, old_missed) {
+                    (Some(new), Some(old)) if old > 0.0 => new < old * REPROBE_IMPROVE_RATIO,
+                    _ => false,
+                };
+                let old_stall = (old_sums.pass.missed > 0.0).then(|| old_sums.pass.parked / old_sums.pass.missed);
+                let new_stall = (one.pass.missed > 0.0).then(|| one.pass.parked / one.pass.missed);
+                let stall_improved = match (new_stall, old_stall) {
+                    (Some(new), Some(old)) if old > 0.0 => new < old * REPROBE_IMPROVE_RATIO,
+                    _ => false,
+                };
+                if compute_improved || missed_improved || stall_improved {
+                    self.sums[1][pass.depth] = RegimeWindow::new(regime, epoch);
                     self.plain_reprobe_backoff = 0;
-                } else {
+                    cleared_verify = true;
+                } else if was_proven {
                     self.plain_reprobe_backoff = self.plain_reprobe_backoff.saturating_add(1).min(MAX_REPROBE_BACKOFF);
                 }
             } else if self.plain_streak == 0 {
@@ -494,6 +537,7 @@ impl Passes {
             *self.sums[usize::from(pass.verifies)][pass.depth].count(regime, epoch) += one;
         }
         self.latest = Some((regime, pass));
+        cleared_verify
     }
 
     /// One `(form, depth)`'s sums over its window within `regime` (keeping its
@@ -656,6 +700,7 @@ impl Passes {
                     .flatten()
             })
         });
+        let plain_reprobe_interval = self.plain_reprobe_interval(regime, epoch);
         Some(Measured {
             layers,
             depth: latest.depth,
@@ -664,7 +709,7 @@ impl Passes {
             verify_terms,
             verify_samples,
             plain_streak: self.plain_streak,
-            plain_reprobe_interval: self.plain_reprobe_interval(),
+            plain_reprobe_interval,
             verify_streak: self.verify_streak,
             verify_reprobe_interval: self.verify_reprobe_interval(),
             verify_reprobe_active: self.verify_reprobe_active,
@@ -675,7 +720,11 @@ impl Passes {
                 (pass.missed > 0.).then(|| pass.parked / pass.missed)
             }),
             verify_stall: std::array::from_fn(|idx| {
-                let pass = self.depth(true, idx + 1, regime, epoch).pass;
+                let depth = idx + 1;
+                if verify_samples[depth] < MIN_VERIFY_SAMPLES {
+                    return None;
+                }
+                let pass = verify_sums[depth].pass;
                 (pass.missed > 0.).then(|| pass.parked / pass.missed)
             }),
             needed,
@@ -848,20 +897,27 @@ mod tests {
         passes.timed(front);
         // Depth 2 only has a front pass: verify extrapolates from front.
         passes.timed(Pass { rows: 3, depth: 2, seconds: 0.06, parked: 0.01, ..front });
-        // Depth 1 has both front (compute = 0.04) and verify (compute = 0.06).
+        // Depth 1 has both front (compute = 0.04) and 1 verify sample (compute = 0.06):
+        // single verify sample is unproven so verify_stall[0] stays None until MIN_VERIFY_SAMPLES.
         passes.timed(Pass { verifies: true, seconds: 0.07, unused: [[0.; DEPTHS], depths(&[0., 2.])], ..front });
-        let measured = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time)).expect("passes timed");
-        assert!(measured.verifying, "{measured:?}");
-        assert!((measured.terms[1].unwrap().compute - 0.04).abs() < 1e-12, "front depth 1 compute alone: {measured:?}");
-        assert!((measured.verify_terms[1].unwrap().compute - 0.06).abs() < 1e-12, "verify depth 1 compute alone: {measured:?}");
-        assert_eq!(measured.verify_terms[2], None, "no verify pass at depth 2");
-        assert!((measured.terms_for(true, 2).unwrap().compute - 0.05).abs() < 1e-12, "verify extrapolates from front at unmeasured depth 2");
-        assert!((measured.verify_stall[0].expect("verify depth 1 parked 0.01 over 10 missed") - 1e-3).abs() < 1e-12, "{measured:?}");
-        assert_eq!(measured.verify_stall[1], None, "no verify pass at depth 2 -> verify_stall[1] is None");
-        let wasted = &measured.paths.as_ref().expect("a miss counted")[0].wasted;
+        let measured_one = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time.clone())).expect("passes timed");
+        assert!(measured_one.verifying, "{measured_one:?}");
+        assert!((measured_one.terms[1].unwrap().compute - 0.04).abs() < 1e-12, "front depth 1 compute alone: {measured_one:?}");
+        assert!((measured_one.verify_terms[1].unwrap().compute - 0.06).abs() < 1e-12, "verify depth 1 compute alone: {measured_one:?}");
+        assert_eq!(measured_one.verify_terms[2], None, "no verify pass at depth 2");
+        assert!((measured_one.terms_for(true, 2).unwrap().compute - 0.05).abs() < 1e-12, "verify extrapolates from front at unmeasured depth 2");
+        assert_eq!(measured_one.verify_stall[0], None, "single unproven verify sample must not populate verify_stall[0]");
+        assert_eq!(measured_one.verify_stall[1], None, "no verify pass at depth 2 -> verify_stall[1] is None");
+        let wasted = &measured_one.paths.as_ref().expect("a miss counted")[0].wasted;
         let (front_w, verify_w) = (wasted.front[1].expect("a front pass ran depth 1"), wasted.verify[1].expect("a verify pass ran depth 1"));
         assert!((front_w - 4. * 1e-3).abs() < 1e-15, "the front pass's four unused reads over its two passes (depth 1 and 2): {front_w}");
         assert!((verify_w - 2. * 1e-3).abs() < 1e-15, "the verify pass's two unused reads, over it alone: {verify_w}");
+
+        // Second verify sample at depth 1 proves verify_stall[0].
+        passes.timed(Pass { verifies: true, seconds: 0.07, unused: [[0.; DEPTHS], depths(&[0., 2.])], ..front });
+        let measured = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time)).expect("passes timed");
+        assert!((measured.verify_stall[0].expect("proven verify depth 1 parked 0.01 over 10 missed") - 1e-3).abs() < 1e-12, "{measured:?}");
+        assert_eq!(measured.verify_stall[1], None, "no verify pass at depth 2 -> verify_stall[1] is None");
     }
 
     /// Wasted reads are attributed proportionally across all 4 resources
@@ -1385,8 +1441,8 @@ mod tests {
     /// When a verify re-probe confirms verify is still slow (no meaningful
     /// speedup over the proven window), `Passes` must NOT wipe `sums[1]` back
     /// to unproven `verify_samples == 1`, and must back off the re-probe
-    /// interval exponentially (`16 -> 32 -> 64 -> 128 -> 256`). Once a re-probe
-    /// genuinely speeds up (`< 0.90 × old`), stale samples are cleared and
+    /// interval exponentially (`64 -> 128 -> 256`). Once a re-probe genuinely
+    /// speeds up (`< 0.90 × old`), stale samples at that depth are cleared and
     /// backoff resets.
     #[test]
     fn confirmed_slow_verify_reprobe_preserves_proven_window() {
@@ -1398,7 +1454,7 @@ mod tests {
         passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
         passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
 
-        let expected_intervals = [16u64, 32, 64, 128, 256, 256];
+        let expected_intervals = [64u64, 128, 256, 256];
         for window in expected_intervals.windows(2) {
             let (cur, next) = (window[0], window[1]);
             for step in 0..cur {
@@ -1409,7 +1465,10 @@ mod tests {
             }
             // Re-probe confirms Verify(1) is still 55 ms (no speedup): must stay proven (>= 2)
             // and back off to `next`.
-            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
+            assert!(
+                !passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() }),
+                "confirmed-slow reprobe must not report cleared_verify"
+            );
             let m = passes.measured(48, needed, &stands).expect("passes timed");
             assert!(
                 m.verify_samples[1] >= MIN_VERIFY_SAMPLES,
@@ -1420,15 +1479,27 @@ mod tests {
         }
 
         // Finally, a re-probe at genuinely warm 35 ms (< 0.90 * 55 ms) clears
-        // stale samples and resets backoff back to PLAIN_REPROBE_INTERVAL.
+        // stale samples at depth 1 and resets backoff.
         for _ in 0..MAX_REPROBE_INTERVAL {
             passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.045, ..Pass::default() });
         }
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() });
+        assert!(
+            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() }),
+            "genuinely improved reprobe must report cleared_verify"
+        );
         let recovered = passes.measured(48, needed, &stands).expect("passes timed");
         assert_eq!(recovered.verify_samples[1], 1);
         assert!((recovered.verify_terms[1].unwrap().compute - 0.035).abs() < 1e-12);
-        assert_eq!(recovered.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL);
+        assert_eq!(
+            recovered.plain_reprobe_interval, UNPROVEN_PLAIN_REPROBE_INTERVAL,
+            "single verify sample after reset re-probes promptly until proven"
+        );
+        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() });
+        let proven_again = passes.measured(48, needed, &stands).expect("passes timed");
+        assert_eq!(
+            proven_again.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL,
+            "backoff must be reset to PLAIN_REPROBE_INTERVAL (64) once proven again"
+        );
     }
 
     /// Reproduces permanent `T(0)` baseline poisoning on `WholeForm::Bank`
@@ -1543,5 +1614,98 @@ mod tests {
             refreshed.verify_reprobe_interval, VERIFY_REPROBE_INTERVAL,
             "improved missed count must reset reprobe backoff instead of backing off"
         );
+    }
+
+    /// Bug 3c/3d + Bug 4 regression:
+    /// - While `verify_samples.sum() < MIN_VERIFY_SAMPLES`, `plain_reprobe` runs
+    ///   promptly (`UNPROVEN_PLAIN_REPROBE_INTERVAL`) with no backoff; once
+    ///   proven (`>= MIN_VERIFY_SAMPLES`), it switches to `PLAIN_REPROBE_INTERVAL` (64).
+    /// - On `plain_reprobe` improvement (including misses/stall drop), only the
+    ///   re-probed depth's verify window (`sums[1][1]`) is cleared, preserving
+    ///   proven deeper verify depths (`sums[1][6]`).
+    #[test]
+    fn unproven_reprobe_has_no_backoff_and_reprobe_improvement_preserves_deeper_verify_depths() {
+        let (mut passes, time) = passes();
+        let needed = [[None; DEPTHS]; 2];
+        let stands = unjudged(time);
+
+        // Unproven (`verify_samples.sum() == 0`): re-probe interval is prompt (4).
+        for step in 0..UNPROVEN_PLAIN_REPROBE_INTERVAL {
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
+            let m = passes.measured(48, needed, &stands).unwrap();
+            assert_eq!(m.plain_reprobe_interval, UNPROVEN_PLAIN_REPROBE_INTERVAL);
+            assert_eq!(m.plain_reprobe_due(), step + 1 >= UNPROVEN_PLAIN_REPROBE_INTERVAL);
+        }
+        // First slow Verify(1) sample (`verify_samples[1] == 1`): still unproven,
+        // so `verify_stall[0]` stays None and no backoff occurs.
+        passes.timed(Pass {
+            rows: 2,
+            depth: 1,
+            verifies: true,
+            seconds: 0.150,
+            parked: 0.120,
+            missed: 100.0,
+            ..Pass::default()
+        });
+        let after_one = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(after_one.verify_samples[1], 1);
+        assert_eq!(after_one.verify_stall[0], None, "1-sample cold Verify(1) must not poison verify_stall");
+        assert_eq!(after_one.plain_reprobe_interval, UNPROVEN_PLAIN_REPROBE_INTERVAL);
+
+        // Another prompt streak + 2nd slow Verify(1) proves depth 1 without backoff.
+        for _ in 0..UNPROVEN_PLAIN_REPROBE_INTERVAL {
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
+        }
+        assert!(!passes.timed(Pass {
+            rows: 2,
+            depth: 1,
+            verifies: true,
+            seconds: 0.150,
+            parked: 0.120,
+            missed: 100.0,
+            ..Pass::default()
+        }));
+        let after_two = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(after_two.verify_samples[1], 2);
+        assert!(after_two.verify_stall[0].is_some(), "proven Verify(1) populates verify_stall[0]");
+        assert_eq!(
+            after_two.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL,
+            "once proven, plain_reprobe_interval switches to 64 (> RUNTIME_YIELD_PLAIN_STREAK=32) with no prior backoff"
+        );
+
+        // Also populate proven deeper Verify(6) samples.
+        for _ in 0..MIN_VERIFY_SAMPLES {
+            passes.timed(Pass {
+                rows: 7,
+                depth: 6,
+                verifies: true,
+                seconds: 0.055,
+                parked: 0.005,
+                missed: 50.0,
+                ..Pass::default()
+            });
+        }
+        // Run `PLAIN_REPROBE_INTERVAL` plain passes, then re-probe Verify(1)
+        // with the same 30 ms compute but much lower misses (40 vs 100) and stall.
+        for _ in 0..PLAIN_REPROBE_INTERVAL {
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
+        }
+        let cleared = passes.timed(Pass {
+            rows: 2,
+            depth: 1,
+            verifies: true,
+            seconds: 0.035,
+            parked: 0.005,
+            missed: 40.0,
+            ..Pass::default()
+        });
+        assert!(cleared, "missed/stall improvement on Verify(1) reprobe must clear depth 1 and signal verify_delta reset");
+        let post = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(post.verify_samples[1], 1, "depth 1 window cleared to fresh sample");
+        assert_eq!(
+            post.verify_samples[6], MIN_VERIFY_SAMPLES,
+            "proven deeper Verify(6) window must NOT be wiped by Verify(1) reprobe"
+        );
+        assert!((post.verify_terms[6].unwrap().compute - 0.050).abs() < 1e-12);
     }
 }

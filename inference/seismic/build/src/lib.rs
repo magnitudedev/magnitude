@@ -857,9 +857,9 @@ mod internals {
     pub(super) const CUDA_UNBOUNDED_THREADS_LIMIT: u64 = 256;
 
     /// The typed group-memory views of the Vulkan prefix
-    /// (`seismic_runtime`'s `VULKAN_SHARED_VIEWS`), as `SEISMIC_SHARED_<view>`.
-    const VULKAN_SHARED_VIEWS: [&str; 8] =
-        ["F32", "F16", "BF16", "U8", "U16", "U32", "I32", "UVEC4"];
+    /// (`seismic_runtime`'s `SHARED_VIEWS`), as `SEISMIC_SHARED_<view>`.
+    const VULKAN_SHARED_VIEWS: [&str; 7] =
+        ["F32", "F16", "BF16", "U16", "U32", "I32", "UVEC4"];
 
     /// Identifiers a Vulkan asset may not use, with why: the prefix and
     /// suffix own the workgroup size, push constants, group memory and

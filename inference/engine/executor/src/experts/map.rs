@@ -283,12 +283,26 @@ impl LandingMap {
     /// Map `expert` to `record`, its bytes whole, from the first step that
     /// has yet to resolve the map's layer, `layer`, the device known at
     /// `reached` (`Unresolved::from`, under the lock every step begins
-    /// under), so a step begun that reaches the layer after it hits it. A
-    /// plain word, for every resolution from now.
+    /// under), so a step begun that reaches the layer after it hits it.
+    ///
+    /// On boundary-parked backends (`steps.boundary_parked()`, Vulkan), host
+    /// writes to non-protocol `Contract::Upload` bank records are only visible
+    /// to GPU compute shaders after a submission-boundary
+    /// `HOST_WRITE -> COMPUTE_SHADER` barrier (`DirectBatch::open`), so
+    /// already-submitted steps (`< unbegun`) must not resolve the newly
+    /// CPU-written record; drain WC store buffers (`SeqCst`) and publish from
+    /// `unbegun`.
     pub fn map_reached(&self, expert: usize, record: u32, reached: Point, layer: usize) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
-            Self::Bank { map, steps } => steps.unresolved(reached, |unresolved| map.map(expert, record as usize, unresolved.from(layer).into())),
+            Self::Bank { map, steps } => {
+                if steps.boundary_parked() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    steps.unbegun(|at| map.map(expert, record as usize, at.into()));
+                } else {
+                    steps.unresolved(reached, |unresolved| map.map(expert, record as usize, unresolved.from(layer).into()));
+                }
+            }
         }
     }
 
@@ -297,12 +311,24 @@ impl LandingMap {
     /// whose resolution of the map's layer the device has not reached,
     /// `Park::unresolved`, so a step begun that has yet to resolve the
     /// layer hits it; or the step an entry taken back was mapped from), or
-    /// from the first step not yet begun where that is earlier. A plain
-    /// word, for every resolution from now.
+    /// from the first step not yet begun where that is earlier.
+    ///
+    /// On boundary-parked backends (`steps.boundary_parked()`, Vulkan), clamp
+    /// publication to `unbegun` after a `SeqCst` fence so already-submitted
+    /// GPU batches whose leading `HOST_WRITE -> COMPUTE_SHADER` barrier has
+    /// already run cannot read stale or WC-buffered cache lines via
+    /// non-coherent weight loads.
     pub fn map_from(&self, expert: usize, record: u32, from: MapStep) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
-            Self::Bank { map, steps } => steps.unbegun(|at| map.map(expert, record as usize, from.min(at.into()))),
+            Self::Bank { map, steps } => {
+                if steps.boundary_parked() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    steps.unbegun(|at| map.map(expert, record as usize, at.into()));
+                } else {
+                    steps.unbegun(|at| map.map(expert, record as usize, from.min(at.into())));
+                }
+            }
         }
     }
 
@@ -314,7 +340,12 @@ impl LandingMap {
     pub fn map_covering(&self, expert: usize, record: u32, from: MapStep) {
         match self {
             Self::Tier(tier) => tier.store(expert, record as i32),
-            Self::Bank { map, steps } => steps.unbegun(|at| map.map_covering(expert, record as usize, from.min(at.into()))),
+            Self::Bank { map, steps } => {
+                if steps.boundary_parked() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
+                steps.unbegun(|at| map.map_covering(expert, record as usize, from.min(at.into())));
+            }
         }
     }
 
@@ -421,5 +452,63 @@ mod tests {
         };
         assert!(torn([RECORD, FROM, UNTIL], [UNTIL, FROM, RECORD]).is_empty(), "the protocol's orders");
         assert!(!torn([FROM, UNTIL, RECORD], [RECORD, UNTIL, FROM]).is_empty(), "the former orders tear");
+    }
+
+    /// Regression for Issue #612: on boundary-parked backends (Vulkan,
+    /// `!parks_in_kernels`), `LandingMap::Bank::map_reached` and `map_from`
+    /// must publish CPU-written bank records from `unbegun` rather than into
+    /// already-submitted steps `< unbegun`, whose `DirectBatch::open`
+    /// `HOST_WRITE -> COMPUTE_SHADER` barrier has already executed.
+    /// In-kernel backends (`parks_in_kernels`) continue publishing to
+    /// unresolved in-flight steps.
+    #[test]
+    fn boundary_parked_bank_map_clamps_publication_to_unbegun() {
+        let in_kernel_steps = std::sync::Arc::new(Steps::new(
+            crate::planning::FlightDepth::PIPELINED,
+            4,
+            crate::experts::exchange::Pulse::of(seismic::BackendName::Cuda),
+        ));
+        let step1 = in_kernel_steps.begin_group(1, None);
+        let in_kernel = LandingMap::Bank {
+            map: std::sync::Arc::new(map(4)),
+            steps: in_kernel_steps.clone(),
+        };
+        let LandingMap::Bank { map: ref ik_map, .. } = in_kernel else { unreachable!() };
+        in_kernel.map_reached(0, 10, Point::START, 0);
+        assert_eq!(ik_map.view().resolve(0, step1), Some(10), "in-kernel backend maps into unresolved in-flight step");
+        in_kernel.map_from(1, 11, MapStep::at(step1));
+        assert_eq!(ik_map.view().resolve(1, step1), Some(11), "in-kernel backend maps from parked step");
+
+        let vk_steps = std::sync::Arc::new(Steps::new(
+            crate::planning::FlightDepth::PIPELINED,
+            4,
+            crate::experts::exchange::Pulse::of(seismic::BackendName::Vulkan),
+        ));
+        let vk_in_flight = vk_steps.begin_group(1, None);
+        let vk_next = vk_steps.next_unbegun();
+        assert!(vk_in_flight < vk_next);
+        let vk_landing = LandingMap::Bank {
+            map: std::sync::Arc::new(map(4)),
+            steps: vk_steps.clone(),
+        };
+        let LandingMap::Bank { map: ref vk_map, .. } = vk_landing else { unreachable!() };
+        vk_landing.map_reached(0, 10, Point::START, 0);
+        assert_eq!(
+            vk_map.view().resolve(0, vk_in_flight),
+            None,
+            "boundary-parked Vulkan must not expose CPU-written record to already-submitted step < unbegun"
+        );
+        assert_eq!(
+            vk_map.view().resolve(0, vk_next),
+            Some(10),
+            "boundary-parked Vulkan exposes CPU-written record from unbegun onward"
+        );
+        vk_landing.map_from(1, 11, MapStep::at(vk_in_flight));
+        assert_eq!(
+            vk_map.view().resolve(1, vk_in_flight),
+            None,
+            "boundary-parked Vulkan map_from must clamp to unbegun"
+        );
+        assert_eq!(vk_map.view().resolve(1, vk_next), Some(11));
     }
 }

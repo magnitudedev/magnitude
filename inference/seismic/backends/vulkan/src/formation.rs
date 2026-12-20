@@ -2702,6 +2702,15 @@ void main() { SEISMIC_KERNEL(); }
                     ..ENVIRONMENT
                 },
             ),
+            (
+                "QUALCOMM_PROPRIETARY",
+                seal::Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: true,
+                    inline_calls: true,
+                    ..ENVIRONMENT
+                },
+            ),
         ];
         for (name, env) in envs {
             let module = compile(glsl, "probe", env)
@@ -2770,6 +2779,116 @@ void main() { SEISMIC_KERNEL(); }
         assert_eq!(
             pipeline_create_flags(false, false),
             vk::PipelineCreateFlags::empty()
+        );
+    }
+
+    /// Regression for Issue #653: Vulkan formation must reject any GLSL shader
+    /// whose SPIR-V declares `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR`
+    /// (`4429`) while accepting base, 16-bit, and scalar explicit-layout shared
+    /// blocks without emitting that capability.
+    #[test]
+    fn formation_forbids_8bit_explicit_workgroup_layout_and_allows_16_and_32bit() {
+        const OP_CAPABILITY: u32 = 17;
+        let shader_for = |elem: &str| {
+            format!(
+                "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shared_memory_block : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t {{ uint64_t a; }};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer out_u32 {{ uint v[]; }};
+shared s_t {{ {elem} s[32]; }};
+void probe() {{
+    const uint i = gl_LocalInvocationIndex;
+    s[i] = {elem}(i);
+    barrier();
+    out_u32(a).v[i] = uint(s[31u - i]);
+}}
+void main() {{ SEISMIC_KERNEL(); }}
+"
+            )
+        };
+
+        let rejected = compile(&shader_for("uint8_t"), "probe", ENVIRONMENT)
+            .expect_err("uint8_t explicit-layout shared block must fail the Vulkan contract");
+        let message = rejected.to_string();
+        assert!(
+            message.contains("WorkgroupMemoryExplicitLayout8BitAccessKHR"),
+            "expected WorkgroupMemoryExplicitLayout8BitAccessKHR violation, got: {message}"
+        );
+
+        for elem in ["uint16_t", "uint"] {
+            let module = compile(&shader_for(elem), "probe", ENVIRONMENT)
+                .unwrap_or_else(|error| panic!("{elem} explicit-layout shared block failed: {error}"));
+            validate(&module)
+                .unwrap_or_else(|error| panic!("{elem} module failed spirv-val: {error}"));
+            let instructions = seal::instructions(&module).expect("valid module");
+            assert!(
+                !instructions.iter().any(|i| {
+                    i.opcode == OP_CAPABILITY
+                        && module[i.start + 1]
+                            == seal::CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS
+                }),
+                "{elem} module must not emit OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR"
+            );
+        }
+    }
+
+    /// Regression for Issue #688: when BOTH `inline_calls` and
+    /// `merge_maximal_reconvergence_returns` are enabled (`QUALCOMM_PROPRIETARY`),
+    /// `DeadBranchElim` + `MergeReturn` + `InlineExhaustive` +
+    /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE` compose
+    /// cleanly to produce `spirv-val`-valid SPIR-V with zero `OpFunctionCall`
+    /// instructions and a single merged return in the entry point (even when
+    /// both `main`/entry and helpers contain early returns and returns inside
+    /// loops under `MaximallyReconvergesKHR`).
+    #[test]
+    fn combined_inline_calls_and_merge_returns_produces_single_return_inlined_spirv() {
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_RETURN: u32 = 253;
+        const OP_RETURN_VALUE: u32 = 254;
+        let helpers = "\
+            uint64_t early_helper(uint x) { if (x == 0u) return 0ul; if (x == 1u) return 1ul; return uint64_t(x) + 1ul; }\n\
+            uint64_t loop_helper(uint n) { for (uint i = 0u; i < n; ++i) { if (i == 3u) return uint64_t(i); } return uint64_t(n); }";
+        let body = format!(
+            "if (gl_WorkGroupID.x == 999u) return; \
+             data.x[gl_WorkGroupID.x] = early_helper(gl_WorkGroupID.x) + loop_helper(gl_WorkGroupID.x); \
+             {}",
+            strided(true)
+        );
+        let glsl = source(helpers, &body);
+        let qualcomm_env = seal::Environment {
+            float16: false,
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            inline_calls: true,
+            ..ENVIRONMENT
+        };
+        let module = compile(&glsl, "probe", qualcomm_env).expect("QUALCOMM_PROPRIETARY formation succeeds");
+        validate(&module).expect("QUALCOMM_PROPRIETARY shipped SPIR-V passes spirv-val");
+        let instructions = seal::instructions(&module).expect("valid module");
+        let calls = instructions.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count();
+        assert_eq!(calls, 0, "expected 0 OpFunctionCall instructions, found {calls}");
+        let functions = instructions.iter().filter(|i| i.opcode == OP_FUNCTION).count();
+        assert_eq!(functions, 1, "expected only entry point function remaining, found {functions}");
+        let (mut current, mut max_returns) = (0usize, 0usize);
+        for instruction in &instructions {
+            match instruction.opcode {
+                OP_FUNCTION => current = 0,
+                OP_RETURN | OP_RETURN_VALUE => current += 1,
+                OP_FUNCTION_END => max_returns = max_returns.max(current),
+                _ => {}
+            }
+        }
+        assert!(
+            max_returns <= 1,
+            "expected at most 1 return in entry point after MergeReturn + InlineExhaustive, found {max_returns}"
         );
     }
 }

@@ -399,3 +399,47 @@ fn stalled_probe_trips_watchdog_and_advancing_token_resets_bound() {
     let report = tripped.expect("frozen probe did not trip watchdog");
     assert!(report.contains("resize ask (place) seq=20"), "{report}");
 }
+
+/// While a test starves a table's pulse (`Pulse::starve`), the watchdog does
+/// not credit host-active time or trip on unanswered lanes — matching a host
+/// process the OS is not scheduling — and resumes timing once starvation ends.
+#[test]
+fn a_starved_pulse_does_not_credit_host_clock_or_trip_watchdog() {
+    let (limit, began) = (Duration::from_millis(50), Instant::now());
+    let bounds = bounds(limit, volumes(1e-3));
+    let pulse = super::super::Pulse::new();
+    let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+    let table = SlotTable::file(4, 2);
+    let slots = ExchangeTable::new(
+        Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(),
+        table,
+        &pulse,
+    )
+    .unwrap();
+    slots.request(6, 0);
+    pulse.starve(Duration::from_secs(30));
+    let mut watch = watch(
+        vec![Watched { kind: Kind::File, layer: 3, slots: slots.clone() }],
+        Box::new(|| Park::Clear),
+        Box::new(|_| false),
+        Box::new(idle),
+        began,
+    );
+    assert!(
+        looks(&mut watch, began, &bounds, limit * 10).is_none(),
+        "watchdog tripped while pulse was starved"
+    );
+    // Once a device wait records its expiry, the pulse clears starvation on its
+    // next beat and the watchdog resumes timing from zero host time.
+    slots.expire(6, 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while slots.is_starved() {
+        assert!(Instant::now() < deadline, "pulse did not clear starvation after expiry");
+        std::thread::sleep(Duration::from_millis(constants::PULSE_MS));
+    }
+    let resumed = began + limit * 10;
+    let (after, report) = looks(&mut watch, resumed, &bounds, limit * 2)
+        .expect("watchdog did not resume tripping once starvation ended");
+    assert!(after > limit, "tripped too early after starvation ended: {after:?}");
+    assert!(report.contains("File 3 2 0: 6, 0x0"), "{report}");
+}

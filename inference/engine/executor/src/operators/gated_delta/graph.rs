@@ -25,15 +25,16 @@ use crate::programs::native_target_graph::{
 };
 use crate::{
     RecurrentBinding, RecurrentForm, StateResourcePlan,
-    native::{RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels},
+    native::{DeltaProductStepKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels},
 };
 use magnitude_family_contracts::{
     RecurrentHeadMapping, WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    attention_output, attention_project, gated_delta_chunk, gated_delta_project,
-    gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved, kimi_delta_chunk,
-    kimi_delta_step, project_rows,
+    attention_output, attention_project, delta_product_chunk, delta_product_project,
+    delta_product_project_convolved, delta_product_step, delta_product_step_convolved,
+    gated_delta_chunk, gated_delta_project, gated_delta_project_convolved,
+    gated_delta_step, gated_delta_step_convolved, kimi_delta_chunk, kimi_delta_step, project_rows,
 };
 use seismic::{
     BackendName, Dim, Element, NativeGraph, NativePort, WorkflowTensor,
@@ -72,6 +73,27 @@ impl StepForm {
             )),
         }
     }
+
+    /// The convolved DeltaProduct form wherever the checked bundle declares
+    /// both `delta_product_project_convolved` and `delta_product_step_convolved`
+    /// for `backend`, else the step form.
+    pub(crate) fn delta_product(backend: BackendName) -> Result<Self, String> {
+        let project = <delta_product_project_convolved::Entry as seismic::EntryContract>::contract_node_shape(
+            backend,
+        )
+        .is_ok();
+        let step = <delta_product_step_convolved::Entry as seismic::EntryContract>::contract_node_shape(
+            backend,
+        )
+        .is_ok();
+        match (project, step) {
+            (true, true) => Ok(Self::Convolved),
+            (false, false) => Ok(Self::Step),
+            _ => Err(format!(
+                "backend {backend:?} declares only one entry of the convolved delta_product step form"
+            )),
+        }
+    }
 }
 
 /// A recurrent block's entries; each projection's by row range.
@@ -87,6 +109,13 @@ pub(crate) enum RecurrentFormEntries<'a, G: GraphDraft + 'a> {
         project: G::Ranged<'a, gated_delta_project::Entry>,
         step: RecurrentStepEntries<'a, G>,
         chunk: G::Binding<'a, gated_delta_chunk::Entry>,
+    },
+    /// Gated DeltaProduct (Mistral 5): rectangular `[NV, DV, DK]` state,
+    /// `P` Householder steps, `GateBeforeNorm` with `[NV * DV]` recurrent norm.
+    DeltaProduct {
+        project: G::Ranged<'a, delta_product_project::Entry>,
+        step: DeltaProductStepEntries<'a, G>,
+        chunk: G::Binding<'a, delta_product_chunk::Entry>,
     },
     /// Kimi Delta Attention: the projection, the gate's and the decay's up
     /// projections, and the state entries.
@@ -115,6 +144,22 @@ impl<'a, G: GraphDraft + 'a> Clone for RecurrentStepEntries<'a, G> {
     }
 }
 
+/// The step row classes' entries for Gated DeltaProduct.
+pub(crate) enum DeltaProductStepEntries<'a, G: GraphDraft + 'a> {
+    Step(G::Binding<'a, delta_product_step::Entry>),
+    Convolved {
+        project: G::Ranged<'a, delta_product_project_convolved::Entry>,
+        step: G::Binding<'a, delta_product_step_convolved::Entry>,
+    },
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for DeltaProductStepEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for DeltaProductStepEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl<'a> From<&'a RecurrentKernels> for RecurrentGraphEntries<'a, NativeGraph> {
     fn from(kernels: &'a RecurrentKernels) -> Self {
         Self {
@@ -129,6 +174,20 @@ impl<'a> From<&'a RecurrentKernels> for RecurrentGraphEntries<'a, NativeGraph> {
                         RecurrentStepKernels::Step(step) => RecurrentStepEntries::Step(step),
                         RecurrentStepKernels::Convolved { project, step } => {
                             RecurrentStepEntries::Convolved { project, step }
+                        }
+                    },
+                    chunk,
+                },
+                RecurrentFormKernels::DeltaProduct {
+                    project,
+                    step,
+                    chunk,
+                } => RecurrentFormEntries::DeltaProduct {
+                    project,
+                    step: match step {
+                        DeltaProductStepKernels::Step(step) => DeltaProductStepEntries::Step(step),
+                        DeltaProductStepKernels::Convolved { project, step } => {
+                            DeltaProductStepEntries::Convolved { project, step }
                         }
                     },
                     chunk,
@@ -160,6 +219,10 @@ enum CheckedForm {
         project: [(&'static str, Element); 6],
         step: StepForm,
     },
+    DeltaProduct {
+        project: [(&'static str, Element); 6],
+        step: StepForm,
+    },
     Kimi {
         project: [(&'static str, Element); 10],
         up: [[(&'static str, Element); 3]; 2],
@@ -181,6 +244,17 @@ impl CheckedRecurrentEntries {
                     ("A", binding.activation),
                 ],
                 step: StepForm::of(backend)?,
+            },
+            RecurrentForm::DeltaProduct { .. } => CheckedForm::DeltaProduct {
+                project: [
+                    ("NW", binding.norm),
+                    ("QW", binding.qkv),
+                    ("GW", binding.gate),
+                    ("AW", binding.alpha),
+                    ("BW", binding.beta),
+                    ("A", binding.activation),
+                ],
+                step: StepForm::delta_product(backend)?,
             },
             // The projection's segments q | k | v, the gate's and decay's
             // down products and beta, published in A, the state entries'
@@ -220,6 +294,17 @@ impl CheckedRecurrentEntries {
                     step: match step {
                         StepForm::Step => RecurrentStepEntries::Step(G::bind(&self.state[..])),
                         StepForm::Convolved => RecurrentStepEntries::Convolved {
+                            project: G::bind_ranged(&project[..]),
+                            step: G::bind(&self.state[..]),
+                        },
+                    },
+                    chunk: G::bind(&self.state),
+                },
+                CheckedForm::DeltaProduct { project, step } => RecurrentFormEntries::DeltaProduct {
+                    project: G::bind_ranged(project),
+                    step: match step {
+                        StepForm::Step => DeltaProductStepEntries::Step(G::bind(&self.state[..])),
+                        StepForm::Convolved => DeltaProductStepEntries::Convolved {
                             project: G::bind_ranged(&project[..]),
                             step: G::bind(&self.state[..]),
                         },
@@ -324,8 +409,11 @@ pub(crate) struct RecurrentTopology<R = Argument<f64>> {
     pub key_norm_epsilon: R,
     /// A Kimi Delta Attention layer's decay lower bound
     /// (`gated_delta::decay_lower`), the `kimi_delta_*` entries'
-    /// `decay_lower`: none for Gated DeltaNet.
+    /// `decay_lower`: none for Gated DeltaNet / DeltaProduct.
     pub decay_lower: Option<R>,
+    /// A Gated DeltaProduct layer's log-decay floor (`gated_delta::decay_min`),
+    /// `-inf` when unbounded: none for Gated DeltaNet / KDA.
+    pub decay_min: Option<R>,
     /// The elements of the layer's window, delta and tape components.
     pub bank: [Element; 3],
     /// How the graph takes its launch's slot tables.
@@ -340,6 +428,7 @@ impl<R> Numbers<R> for RecurrentTopology<R> {
             epsilon: f(self.epsilon),
             key_norm_epsilon: f(self.key_norm_epsilon),
             decay_lower: self.decay_lower.map(&mut *f),
+            decay_min: self.decay_min.map(&mut *f),
             bank: self.bank,
             controls: self.controls,
         }
@@ -355,6 +444,10 @@ pub(crate) struct RecurrentBlock<D = Dim> {
     pub key_heads: D,
     pub value_heads: D,
     pub width: D,
+    /// Value head width (`DV`): equals `width` for GDN/KDA, distinct for rectangular DeltaProduct.
+    pub value_width: D,
+    /// Householder reflections per token (`P`): 1 for GDN/KDA, `householder_steps` for DeltaProduct.
+    pub householder_steps: D,
     pub convolution_width: D,
     /// The output gate's code (`gated_delta::gate_function`), the entries'
     /// `gate_function` argument.
@@ -368,7 +461,8 @@ pub(crate) struct RecurrentBlock<D = Dim> {
 impl RecurrentBlock {
     /// The convolved q | k | v channels (`CH`).
     fn channels(&self) -> Dim {
-        (&self.key_heads * 2 + &self.value_heads) * &self.width
+        (&self.key_heads * (&self.householder_steps + 1) * &self.width)
+            + (&self.value_heads * &self.householder_steps * &self.value_width)
     }
 }
 
@@ -382,6 +476,8 @@ impl<D> Numbers<D> for RecurrentBlock<D> {
             key_heads: f(self.key_heads),
             value_heads: f(self.value_heads),
             width: f(self.width),
+            value_width: f(self.value_width),
+            householder_steps: f(self.householder_steps),
             convolution_width: f(self.convolution_width),
             gate_function: f(self.gate_function),
             ranks: self.ranks.map(|ranks| ranks.map(&mut *f)),
@@ -411,6 +507,7 @@ pub(crate) fn split(
             epsilon: f64::from(epsilon),
             key_norm_epsilon: operator.key_norm_epsilon,
             decay_lower: delta.decay_lower().map(f64::from),
+            decay_min: delta.decay_min().map(f64::from),
             bank: elements,
             controls,
         },
@@ -421,6 +518,8 @@ pub(crate) fn split(
             key_heads: operator.key_heads,
             value_heads: operator.value_heads,
             width: operator.width,
+            value_width: operator.value_width(),
+            householder_steps: operator.householder_steps,
             convolution_width: operator.convolution_width,
             gate_function: crate::operators::code(delta.gate_function().code()),
             ranks: delta.ranks(),
@@ -436,6 +535,16 @@ enum Projected<'a, G: GraphDraft + 'a> {
         step: RecurrentStepEntries<'a, G>,
         chunk: G::Binding<'a, gated_delta_chunk::Entry>,
         /// The packed projections' bounds, where `gated_delta_project` runs.
+        bounds: Option<(PackingBound, PackingBound)>,
+        qkv: WorkflowTensor,
+        gate: WorkflowTensor,
+        alpha: WorkflowTensor,
+        beta: WorkflowTensor,
+    },
+    DeltaProduct {
+        project: G::Ranged<'a, delta_product_project::Entry>,
+        step: DeltaProductStepEntries<'a, G>,
+        chunk: G::Binding<'a, delta_product_chunk::Entry>,
         bounds: Option<(PackingBound, PackingBound)>,
         qkv: WorkflowTensor,
         gate: WorkflowTensor,
@@ -476,6 +585,9 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
         RecurrentFormEntries::Gated { step, .. } => {
             chunked || matches!(step, RecurrentStepEntries::Step(_))
         }
+        RecurrentFormEntries::DeltaProduct { step, .. } => {
+            chunked || matches!(step, DeltaProductStepEntries::Step(_))
+        }
         RecurrentFormEntries::Kimi { .. } => false,
     };
     let mut bound = |graph: &mut G, kind| {
@@ -510,6 +622,23 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
         } => {
             let mut weight = |graph: &mut G, kind| weight(graph, weights, scope, kind, ports);
             Projected::Gated {
+                project,
+                step,
+                chunk,
+                bounds: projection_bounds.take(),
+                qkv: weight(graph, WeightKind::RecurrentQueryKeyValue)?,
+                gate: weight(graph, WeightKind::RecurrentGate)?,
+                alpha: weight(graph, WeightKind::RecurrentAlpha)?,
+                beta: weight(graph, WeightKind::RecurrentBeta)?,
+            }
+        }
+        RecurrentFormEntries::DeltaProduct {
+            project,
+            step,
+            chunk,
+        } => {
+            let mut weight = |graph: &mut G, kind| weight(graph, weights, scope, kind, ports);
+            Projected::DeltaProduct {
                 project,
                 step,
                 chunk,
@@ -571,11 +700,26 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
         ("C", &block.convolution_width),
         ("T", &tape_rows),
     ];
+    let dp_dimensions = [
+        ("M", &block.rows),
+        ("B", &block.slots),
+        ("S", banks),
+        ("NK", &block.key_heads),
+        ("NV", &block.value_heads),
+        ("DK", &block.width),
+        ("DV", &block.value_width),
+        ("P", &block.householder_steps),
+        ("C", &block.convolution_width),
+        ("T", &tape_rows),
+    ];
     // Every entry that binds the slot tables gives them the chunk's geometry,
     // whichever advances this class.
     let table = |graph: &mut G, name: &str| match &projected {
         Projected::Gated { chunk, .. } => {
             graph.control_for(topology.controls, *chunk, name, &dimensions)
+        }
+        Projected::DeltaProduct { chunk, .. } => {
+            graph.control_for(topology.controls, *chunk, name, &dp_dimensions)
         }
         Projected::Kimi { chunk, .. } => {
             graph.control_for(topology.controls, *chunk, name, &dimensions)
@@ -767,6 +911,208 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                 }
             }
         }
+        Projected::DeltaProduct {
+            project: project_entry,
+            step,
+            chunk,
+            bounds,
+            qkv: qkv_weight,
+            gate: gate_weight,
+            alpha: alpha_weight,
+            beta: beta_weight,
+        } => {
+            let decay_min = topology
+                .decay_min
+                .ok_or("delta_product topology missing decay_min")?
+                .f32();
+            let zero_i32 = controls.segments.tensor().slice_leading(0, 0);
+            let project_form = zero_i32.reshape(&[
+                Dim::from(0u64),
+                block.key_heads.clone(),
+                block.width.clone(),
+                block.householder_steps.clone(),
+            ]);
+            let state_form = zero_i32.reshape(&[
+                Dim::from(0u64),
+                block.key_heads.clone(),
+                block.householder_steps.clone(),
+            ]);
+            let project = |graph: &mut G| {
+                let Some((qkv_bound, gate_bound)) = &bounds else {
+                    return Err("delta_product projection packing bounds are absent".into());
+                };
+                graph
+                    .enqueue(
+                        G::pick(project_entry, &block.rows),
+                        &[
+                            ("M", block.rows.clone()),
+                            ("H", block.hidden.clone()),
+                            parts.clone(),
+                            normalized.clone(),
+                            ("NK", block.key_heads.clone()),
+                            ("NV", block.value_heads.clone()),
+                            ("DK", block.width.clone()),
+                            ("DV", block.value_width.clone()),
+                            ("P", block.householder_steps.clone()),
+                            ("QB", qkv_bound.extent.clone()),
+                            ("ZB", gate_bound.extent.clone()),
+                        ],
+                        delta_product_project::WorkflowArgs {
+                            hidden: input.rows.into(),
+                            input_norm: (&input_norm).into(),
+                            qkv_weight: (&qkv_weight).into(),
+                            gate_weight: (&gate_weight).into(),
+                            alpha_weight: (&alpha_weight).into(),
+                            beta_weight: (&beta_weight).into(),
+                            form: (&project_form).into(),
+                            epsilon: topology.epsilon.f32(),
+                            qkv_bound: (&qkv_bound.tensor).into(),
+                            gate_bound: (&gate_bound.tensor).into(),
+                        },
+                    )
+                    .map(|projection| projection.value)
+            };
+            if chunked {
+                let projection = project(graph)?;
+                graph
+                    .enqueue(
+                        chunk,
+                        &dp_dimensions,
+                        delta_product_chunk::WorkflowArgs {
+                            projection: (&projection).into(),
+                            convolution: (&convolution).into(),
+                            rate: (&rate).into(),
+                            time_bias: (&time_bias).into(),
+                            recurrent_norm: (&recurrent_norm).into(),
+                            segments: controls.segments.tensor().into(),
+                            stop: controls.stop.tensor().into(),
+                            previous_bank: controls.previous_bank.tensor().into(),
+                            previous_tape: controls.previous_tape.tensor().into(),
+                            following_bank: controls.following_bank.tensor().into(),
+                            window: window.tensor_mut().into(),
+                            delta: delta.tensor_mut().into(),
+                            tape: tape.tensor_mut().into(),
+                            form: (&state_form).into(),
+                            norm_epsilon,
+                            epsilon: topology.epsilon.f32(),
+                            decay_min,
+                            grouped: topology.grouped.into(),
+                            gate_function,
+                            slab_banks,
+                        },
+                    )?
+                    .value
+            } else {
+                match step {
+                    DeltaProductStepEntries::Step(step) => {
+                        let projection = project(graph)?;
+                        graph
+                            .enqueue(
+                                step,
+                                &dp_dimensions,
+                                delta_product_step::WorkflowArgs {
+                                    projection: (&projection).into(),
+                                    convolution: (&convolution).into(),
+                                    rate: (&rate).into(),
+                                    time_bias: (&time_bias).into(),
+                                    recurrent_norm: (&recurrent_norm).into(),
+                                    segments: controls.segments.tensor().into(),
+                                    stop: controls.stop.tensor().into(),
+                                    previous_bank: controls.previous_bank.tensor().into(),
+                                    previous_tape: controls.previous_tape.tensor().into(),
+                                    following_bank: controls.following_bank.tensor().into(),
+                                    window: window.tensor_mut().into(),
+                                    delta: delta.tensor_mut().into(),
+                                    tape: tape.tensor_mut().into(),
+                                    form: (&state_form).into(),
+                                    norm_epsilon,
+                                    epsilon: topology.epsilon.f32(),
+                                    decay_min,
+                                    grouped: topology.grouped.into(),
+                                    gate_function,
+                                    slab_banks,
+                                },
+                            )?
+                            .value
+                    }
+                    DeltaProductStepEntries::Convolved { project, step } => {
+                        let projected = graph.enqueue(
+                            G::pick(project, &block.rows),
+                            &[
+                                ("M", block.rows.clone()),
+                                ("B", block.slots.clone()),
+                                ("S", banks.clone()),
+                                ("H", block.hidden.clone()),
+                                ("NK", block.key_heads.clone()),
+                                ("NV", block.value_heads.clone()),
+                                ("DK", block.width.clone()),
+                                ("DV", block.value_width.clone()),
+                                ("P", block.householder_steps.clone()),
+                                ("C", block.convolution_width.clone()),
+                                ("T", tape_rows.clone()),
+                                parts,
+                                normalized,
+                            ],
+                            delta_product_project_convolved::WorkflowArgs {
+                                hidden: input.rows.into(),
+                                input_norm: (&input_norm).into(),
+                                qkv_weight: (&qkv_weight).into(),
+                                gate_weight: (&gate_weight).into(),
+                                alpha_weight: (&alpha_weight).into(),
+                                beta_weight: (&beta_weight).into(),
+                                convolution: (&convolution).into(),
+                                segments: controls.segments.tensor().into(),
+                                stop: controls.stop.tensor().into(),
+                                previous_bank: controls.previous_bank.tensor().into(),
+                                previous_tape: controls.previous_tape.tensor().into(),
+                                following_bank: controls.following_bank.tensor().into(),
+                                window: window.tensor_mut().into(),
+                                form: (&project_form).into(),
+                                epsilon: topology.epsilon.f32(),
+                                slab_banks,
+                            },
+                        )?;
+                        graph
+                            .enqueue(
+                                step,
+                                &[
+                                    ("M", &block.rows),
+                                    ("B", &block.slots),
+                                    ("S", banks),
+                                    ("NK", &block.key_heads),
+                                    ("NV", &block.value_heads),
+                                    ("DK", &block.width),
+                                    ("DV", &block.value_width),
+                                    ("P", &block.householder_steps),
+                                    ("T", &tape_rows),
+                                ],
+                                delta_product_step_convolved::WorkflowArgs {
+                                    projection: (&projected.r0).into(),
+                                    convolved: (&projected.r1).into(),
+                                    rate: (&rate).into(),
+                                    time_bias: (&time_bias).into(),
+                                    recurrent_norm: (&recurrent_norm).into(),
+                                    segments: controls.segments.tensor().into(),
+                                    stop: controls.stop.tensor().into(),
+                                    previous_bank: controls.previous_bank.tensor().into(),
+                                    previous_tape: controls.previous_tape.tensor().into(),
+                                    following_bank: controls.following_bank.tensor().into(),
+                                    delta: delta.tensor_mut().into(),
+                                    tape: tape.tensor_mut().into(),
+                                    form: (&state_form).into(),
+                                    norm_epsilon,
+                                    epsilon: topology.epsilon.f32(),
+                                    decay_min,
+                                    grouped: topology.grouped.into(),
+                                    gate_function,
+                                    slab_banks,
+                                },
+                            )?
+                            .value
+                    }
+                }
+            }
+        }
         Projected::Kimi {
             project,
             gate_up,
@@ -938,7 +1284,7 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                 streams,
                 injected,
                 ("Q", block.value_heads.clone()),
-                ("W", block.width.clone()),
+                ("W", block.value_width.clone()),
                 ("OS", output.operands.scale.extent.clone()),
                 ("OB", output.operands.bound.extent.clone()),
             ],

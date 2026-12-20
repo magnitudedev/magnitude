@@ -2161,3 +2161,135 @@ fn cuda_shared_row_respects_device_smem_limit() {
     );
     assert_eq!(l_gather, vec![("readout_project_rows_gather_choice".to_owned(), 0)]);
 }
+
+#[test]
+fn cuda_routed_experts_nvfp4g16_defaults_int8_off_on_fp4_mma_only() {
+    let bf16 = Element::bf16();
+    let nvfp4 = Element::stored("nvfp4g16", seismic::Layout::Mma16).unwrap();
+    let q4k = Element::stored("q4k", seismic::Layout::Mma16).unwrap();
+
+    let sm120 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 48),
+            ("shared_bytes_per_group", 101376),
+            ("shared_bytes_per_unit", 102400),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 1),
+        ],
+    };
+    let sm89 = OverrideDevice {
+        backend: BackendName::Cuda,
+        overrides: &[
+            ("units", 48),
+            ("shared_bytes_per_group", 101376),
+            ("shared_bytes_per_unit", 102400),
+            ("max_group_threads", 1024),
+            ("fp4_mma", 0),
+        ],
+    };
+
+    let param_of = |params: &[(&str, u64)], name: &str| {
+        params.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
+    };
+    let experts_dims = [
+        ("H", 2048),
+        ("F", 1024),
+        ("E", 64),
+        ("XS", 0),
+        ("GS", 64),
+        ("US", 64),
+        ("LB", 0),
+        ("CD", 1),
+        ("M", 512),
+        ("B", 64),
+        ("T", 64),
+    ];
+
+    // SM120/SM121 (fp4_mma=1): routed_experts [nvfp4g16@mma16] defaults to INT8=0, OPERAND=0.
+    let nvfp4_elems = [("A", bf16), ("EGW", nvfp4), ("EUW", nvfp4), ("EDW", nvfp4)];
+    let sm120_nvfp4 = magnitude_kernels::routed_experts::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm120),
+        &nvfp4_elems,
+        &experts_dims,
+    )
+    .expect("SM120 nvfp4g16 defaults");
+    assert_eq!(param_of(&sm120_nvfp4, "INT8"), Some(0), "SM120 nvfp4g16 must default INT8=0");
+    assert_eq!(param_of(&sm120_nvfp4, "OPERAND"), Some(0), "SM120 nvfp4g16 must default OPERAND=0");
+
+    // INT8=1 remains admitted in the search space (not pruned).
+    let imp = seismic::generated::native_implementation_at::<magnitude_kernels::routed_experts::Entry>(
+        BackendName::Cuda,
+        &nvfp4_elems,
+    )
+    .expect("bundle decodes")
+    .expect("CUDA implementation present");
+    let on_sm120 = imp.at_device(&sm120);
+    let static_dims = [("H", 2048), ("F", 1024), ("GS", 64), ("US", 64), ("LB", 0), ("CD", 1)];
+    let statics = static_dims
+        .iter()
+        .fold(seismic::NativeSpecialization::new(), |spec, &(k, v)| {
+            spec.with_static(k, v)
+        });
+    let int8_on = on_sm120
+        .default_specialization(&statics)
+        .expect("default spec")
+        .with_param("INT8", 1);
+    assert!(
+        on_sm120.admits(&int8_on).is_ok(),
+        "INT8=1 must remain admitted in the search space for nvfp4g16"
+    );
+
+    // SM86/SM89 (fp4_mma=0): routed_experts [nvfp4g16@mma16] keeps INT8=1 default.
+    let sm89_nvfp4 = magnitude_kernels::routed_experts::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm89),
+        &nvfp4_elems,
+        &experts_dims,
+    )
+    .expect("SM89 nvfp4g16 defaults");
+    assert_eq!(param_of(&sm89_nvfp4, "INT8"), Some(1), "SM89 nvfp4g16 must keep INT8=1");
+
+    // Non-direct-scale formats (e.g. q4k@mma16) keep INT8=1 on SM120/SM121.
+    let q4k_elems = [("A", bf16), ("EGW", q4k), ("EUW", q4k), ("EDW", q4k)];
+    let sm120_q4k = magnitude_kernels::routed_experts::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm120),
+        &q4k_elems,
+        &experts_dims,
+    )
+    .expect("SM120 q4k defaults");
+    assert_eq!(param_of(&sm120_q4k, "INT8"), Some(1), "SM120 q4k must keep INT8=1");
+
+    // Single-expansion routed_experts_up [nvfp4g16@mma16] follows the same rule.
+    let up_dims = [
+        ("H", 2048),
+        ("F", 1024),
+        ("E", 64),
+        ("XS", 0),
+        ("US", 64),
+        ("CD", 1),
+        ("RHT", 0),
+        ("M", 512),
+        ("B", 64),
+        ("T", 64),
+    ];
+    let up_elems = [("A", bf16), ("EUW", nvfp4), ("EDW", nvfp4)];
+    let sm120_up = magnitude_kernels::routed_experts_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm120),
+        &up_elems,
+        &up_dims,
+    )
+    .expect("SM120 routed_experts_up defaults");
+    assert_eq!(param_of(&sm120_up, "INT8"), Some(0), "SM120 routed_experts_up nvfp4g16 must default INT8=0");
+    let sm89_up = magnitude_kernels::routed_experts_up::Entry::contract_default_params(
+        BackendName::Cuda,
+        Some(&sm89),
+        &up_elems,
+        &up_dims,
+    )
+    .expect("SM89 routed_experts_up defaults");
+    assert_eq!(param_of(&sm89_up, "INT8"), Some(1), "SM89 routed_experts_up nvfp4g16 must keep INT8=1");
+}

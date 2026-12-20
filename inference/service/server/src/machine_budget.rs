@@ -16,6 +16,23 @@ use std::sync::LazyLock;
 /// the service's runtime, which receive a request and preempt the job.
 pub const SERVING_RESERVE: usize = 2;
 
+/// Hard ceiling on background CPU threads (`Duty::Background`) so background catalog/Explore
+/// assessment and measurement jobs never saturate desktop or high-core machines.
+pub const MAX_BACKGROUND_THREADS: usize = 4;
+
+/// How the service process splits its total [`Duty::Background`] thread budget between
+/// concurrent blocking assessments (`assessment_concurrency`) and its internal `seismic-pool`
+/// (`pool_share`, which spawns `pool_share - 1` helper threads).
+///
+/// By construction, `assessment_concurrency + (pool_share - 1) == background_budget`, so
+/// worst-case concurrent CPU-bound threads in `magnitude-inference serve` never exceed the
+/// background budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceThreadSplit {
+    pub pool_share: ThreadShare,
+    pub assessment_concurrency: NonZeroUsize,
+}
+
 /// What a process the service starts is for, which decides its share of the machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Duty {
@@ -52,15 +69,37 @@ impl MachineBudget {
         &HOST
     }
 
-    /// The share of a process for `duty`: the whole quota for serving; for background work all of
-    /// it but [`SERVING_RESERVE`], and one CPU on a machine of no more.
+    /// A budget for an explicit logical-CPU quota (for deterministic sizing and unit tests).
+    pub fn for_quota(quota: NonZeroUsize) -> Self {
+        Self { quota }
+    }
+
+    /// The share of a process for `duty`: the whole quota for serving; for background work at most
+    /// `(quota / 3).clamp(1, MAX_BACKGROUND_THREADS)` (never exceeding `quota - SERVING_RESERVE`
+    /// when `quota > SERVING_RESERVE`), leaving at least two-thirds of desktop CPUs free.
     pub fn share(&self, duty: Duty) -> ThreadShare {
         ThreadShare(match duty {
             Duty::Serving => self.quota,
             Duty::Background => {
-                NonZeroUsize::new(self.quota.get().saturating_sub(SERVING_RESERVE)).unwrap_or(NonZeroUsize::MIN)
+                let capped = (self.quota.get() / 3).clamp(1, MAX_BACKGROUND_THREADS);
+                let reserved = self.quota.get().saturating_sub(SERVING_RESERVE).max(1);
+                NonZeroUsize::new(capped.min(reserved)).unwrap_or(NonZeroUsize::MIN)
             }
         })
+    }
+
+    /// Split `Duty::Background` across `serve`'s concurrent blocking assessment permits and its
+    /// shared `seismic-pool` so total simultaneous runnable CPU threads
+    /// (`assessment_concurrency + (pool_share - 1)`) stay strictly equal to the background budget.
+    pub fn service_split(&self) -> ServiceThreadSplit {
+        let total = self.share(Duty::Background).get().get();
+        let assessment_concurrency = total.div_ceil(2);
+        let pool_share = total.saturating_sub(assessment_concurrency) + 1;
+        ServiceThreadSplit {
+            pool_share: ThreadShare(NonZeroUsize::new(pool_share).unwrap_or(NonZeroUsize::MIN)),
+            assessment_concurrency: NonZeroUsize::new(assessment_concurrency)
+                .unwrap_or(NonZeroUsize::MIN),
+        }
     }
 }
 
@@ -68,19 +107,34 @@ impl MachineBudget {
 mod tests {
     use super::*;
 
-    /// No share exceeds the quota, and a background job's leaves the serving worker its reserve
-    /// wherever the quota is more than that.
+    /// No share exceeds the quota, background stays strictly bounded to `(quota / 3).clamp(1, 4)`
+    /// while preserving `SERVING_RESERVE`, and `service_split`'s combined blocking + pool threads
+    /// never exceed the background budget.
     #[test]
     fn shares_never_exceed_the_quota_and_background_leaves_the_reserve() {
         for quota in 1..=256 {
             let budget = MachineBudget { quota: NonZeroUsize::new(quota).unwrap() };
-            let (serving, background) = (budget.share(Duty::Serving).get().get(), budget.share(Duty::Background).get().get());
+            let (serving, background) = (
+                budget.share(Duty::Serving).get().get(),
+                budget.share(Duty::Background).get().get(),
+            );
             assert_eq!(serving, quota);
             assert!(background <= quota);
-            match quota > SERVING_RESERVE {
-                true => assert_eq!(background, quota - SERVING_RESERVE),
-                false => assert_eq!(background, 1),
+            assert!(background <= MAX_BACKGROUND_THREADS);
+            if quota > SERVING_RESERVE {
+                assert!(background <= quota - SERVING_RESERVE);
             }
+            let expected_bg = (quota / 3).clamp(1, MAX_BACKGROUND_THREADS);
+            assert_eq!(background, expected_bg, "quota={quota}");
+
+            let split = budget.service_split();
+            let pool_workers = split.pool_share.get().get() - 1;
+            let total_runnable = split.assessment_concurrency.get() + pool_workers;
+            assert_eq!(
+                total_runnable, background,
+                "quota={quota}: assessment_concurrency ({}) + pool_workers ({pool_workers}) must equal background budget ({background})",
+                split.assessment_concurrency.get()
+            );
         }
     }
 

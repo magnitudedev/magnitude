@@ -180,7 +180,7 @@ pub mod memory {
     pub use seismic_runtime::memory::{
         AllocationFailure, Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging,
         DropInChange, Entry, Grant, HostBlock, NoBlockingAllocationGuard, PageSize, Refused,
-        ScopedDrop, Store, Tally, Wiring, assert_blocking_allocation_allowed,
+        ScopedDrop, Store, Tally, TransientBuffer, Wiring, assert_blocking_allocation_allowed,
         enter_no_blocking_allocation,
     };
 }
@@ -350,6 +350,7 @@ pub use seismic_runtime::native::tune::{
     Violation, Work, Workers, WorkloadRotation, WrittenRows, BF16_ROUNDING_RMS,
     COMPARISON_VERSION, GOVERNING_STEP, MARGIN_BITS,
 };
+pub use seismic_runtime::api::formation_worker_count;
 pub use seismic_runtime::native::{
     Footprint, GraphReplays, NativeAdmission, NativeArtifactIdentity, NativeQueue, Observed, Quote,
 };
@@ -459,11 +460,12 @@ pub use seismic_compiler::blocks::Packing as DeviceBlockPacking;
 /// the host's. CUDA blocks are whole granules of the driver's recommended
 /// allocation granularity, 2 MiB on every device measured, with ranges 256
 /// aligned; Vulkan blocks are exact, capped at 1 GiB (a device whose
-/// allocation limit is lower caps them lower), with ranges 16 aligned.
+/// allocation limit is lower caps them lower), with ranges 256 aligned
+/// (matching Vulkan's `MINIMUM_ALIGNMENT` for CPU/GPU cache-line isolation).
 pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> {
     match backend {
         BackendName::Cuda => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 2 << 20, 256)),
-        BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 16)),
+        BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 256)),
         BackendName::Metal | BackendName::Cpu => None,
     }
 }
@@ -476,7 +478,7 @@ pub use seismic_discovery::{
     MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
     PressureLevel, PressureWaker, ProcessPlacement, Processors, PsiStallUs, RuntimeStatus, Sample,
     Status, StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
-    PSI_FULL_CRITICAL_PCT,
+    IOGPU_WIRE_RELEASE_LAG, MACOS_STATISTICS_WINDOW, PSI_FULL_CRITICAL_PCT,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share
@@ -514,7 +516,7 @@ pub use seismic_topology::fixtures;
 #[cfg(feature = "fixtures")]
 pub use seismic_discovery::fixtures as host_samples;
 mod pool;
-pub use pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, Pool, PoolCharges, SizingError, WeakPool, BLOCK_ALIGNMENT};
+pub use pool::{block_bytes, block_bytes_for_capacity, BlockSize, BlockSizing, NativeAllocations, Pool, PoolCharges, SizingError, WeakPool, BLOCK_ALIGNMENT};
 pub use slab::{SlabFill, SlabLayout, SlabRegion, SlabTensor};
 
 use seismic_compiler::prepared::ArgumentValue;
@@ -892,10 +894,21 @@ impl Device {
     pub fn staff(&self, workers: Option<Arc<Workers>>) {
         self.inner.staff(workers)
     }
+    /// Create a formation worker pool sized for this device's backend and live
+    /// OS-managed host RAM supply ([`formation_worker_count`]).
+    pub fn formation_workers(&self) -> Arc<Workers> {
+        self.inner.formation_workers()
+    }
     /// Drop cached program-store lookup entries held by this device's program
     /// formers once load-time kernel formation has completed.
     pub fn release_formation_cache(&self) {
         self.inner.release_formation_cache()
+    }
+    /// Clear accumulated toolchain compile-time observations so optional
+    /// tuning search prices challenger compiles without mandatory-census
+    /// parallel-contention bias.
+    pub fn reset_compile_pricing(&self) {
+        self.inner.reset_compile_pricing()
     }
     /// Whether this opened device forms Metal tensor operations (false on
     /// every other backend).
@@ -1394,6 +1407,18 @@ impl Element {
     /// host threads. `None` as [`Element::decode_f32_host`].
     pub fn decode_f32_bytes_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<u8>> {
         seismic_native_cpu::decode::decode_f32_bytes(self.0, shape, bytes)
+    }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` directly into caller-owned `out`
+    /// (`element_count * 4` little-endian `f32` bytes), avoiding intermediate
+    /// heap allocations.
+    pub fn decode_f32_bytes_into_host(
+        self,
+        shape: &[u64],
+        bytes: &[u8],
+        out: &mut [u8],
+    ) -> Option<()> {
+        seismic_native_cpu::decode::decode_f32_bytes_into(self.0, shape, bytes, out)
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer
@@ -3253,6 +3278,26 @@ type CheckedEntries = std::collections::HashMap<EntryKey, generated::NativeGraph
 
 type EntryKey = (BackendName, usize, &'static str, Vec<(String, Element)>);
 
+/// Entry caps on each [`PlanningCaches`] memoization map so long waves of
+/// overlapping [`PlanningSession`]s (where `active` does not drop to zero)
+/// cannot accumulate unbounded graph-planning state in RAM. Every map is a
+/// pure memoization cache; clearing on cap changes no result.
+const MAX_CHECKED_ENTRIES: usize = 1_024;
+const MAX_CHECKED_CALLS: usize = 4_096;
+const MAX_WALKED_CONFIGS: usize = 2_048;
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(
+    map: &mut std::collections::HashMap<K, V>,
+    cap: usize,
+    key: K,
+    value: V,
+) {
+    if map.len() >= cap && !map.contains_key(&key) {
+        *map = std::collections::HashMap::new();
+    }
+    map.insert(key, value);
+}
+
 /// Build-only planning caches shared across all active [`PlanningSession`]s
 /// and dropped completely when the last active session ends.
 #[derive(Default)]
@@ -3574,11 +3619,15 @@ fn checked_call(
         &borrowed(dimensions),
     )
     .map(Arc::new);
-    caches
-        .checked_calls
-        .write()
-        .expect("checked calls are never poisoned")
-        .insert(key, call.clone());
+    insert_bounded(
+        &mut caches
+            .checked_calls
+            .write()
+            .expect("checked calls are never poisoned"),
+        MAX_CHECKED_CALLS,
+        key,
+        call.clone(),
+    );
     call
 }
 
@@ -3908,7 +3957,12 @@ impl NativeGraphMetadata {
         let checked = generated::NativeGraphCheckedEntry::bind::<E>(self.backend, elements)
             .map_err(NativeGraphMetadataError::Bundle)?
             .map_err(NativeGraphMetadataError::Unsupported)?;
-        entries.write().expect("checked entries are never poisoned").insert(key, checked.clone());
+        insert_bounded(
+            &mut entries.write().expect("checked entries are never poisoned"),
+            MAX_CHECKED_ENTRIES,
+            key,
+            checked.clone(),
+        );
         Ok(checked)
     }
 
@@ -4256,10 +4310,12 @@ fn scratch_bound(
                 .fold(NativeSpecialization::new(), |statics, (name, &value)| statics.with_static(name.clone(), value));
             let configurations =
                 Arc::new(bound.scratch_configurations(&statics).map_err(|error| error.to_string())?);
-            walked
-                .write()
-                .expect("walked configurations are never poisoned")
-                .insert(key, Arc::clone(&configurations));
+            insert_bounded(
+                &mut walked.write().expect("walked configurations are never poisoned"),
+                MAX_WALKED_CONFIGS,
+                key,
+                Arc::clone(&configurations),
+            );
             configurations
         }
     };
@@ -4302,10 +4358,14 @@ fn launch_configurations_bound(
         .fold(NativeSpecialization::new(), |statics, (name, &value)| statics.with_static(name.clone(), value));
     let configurations =
         Arc::new(bound.launch_configurations(&statics).map_err(|error| error.to_string())?);
-    walked
-        .write()
-        .expect("walked launch configurations are never poisoned")
-        .insert(key, Arc::clone(&configurations));
+    insert_bounded(
+        &mut walked
+            .write()
+            .expect("walked launch configurations are never poisoned"),
+        MAX_WALKED_CONFIGS,
+        key,
+        Arc::clone(&configurations),
+    );
     Ok(configurations)
 }
 
@@ -5302,6 +5362,14 @@ impl NativeGraphFamilyActive<'_> {
     pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.inner.write_input(port.inner, bytes)
     }
+    pub fn write_input_with(
+        &mut self,
+        port: &NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.inner.write_input_with(port.inner, byte_len, fill)
+    }
     pub fn attach(
         &mut self,
         bindings: NativeGraphBindings,
@@ -5383,6 +5451,14 @@ pub struct NativeGraphSlot {
 impl NativeGraphSlot {
     pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.inner.write_input(port.inner, bytes)
+    }
+    pub fn write_input_with(
+        &mut self,
+        port: &NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.inner.write_input_with(port.inner, byte_len, fill)
     }
     pub fn attach(
         &mut self,
@@ -6360,8 +6436,14 @@ pub mod generated {
             assert_eq!(module.entry_contracts.lock().unwrap().len(), 1);
         }
 
+        /// Serializes tests that observe process-global `PLANNING_STATE.active == 0`.
+        static PLANNING_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
         #[test]
         fn planning_session_isolates_concurrent_loads_and_releases_on_last_end() {
+            let _serial = PLANNING_STATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -6441,6 +6523,55 @@ pub mod generated {
                 assert!(state.caches.is_none());
             }
             assert_eq!(shapes.forget_evaluated(), 0);
+        }
+
+        #[test]
+        fn overlapping_planning_sessions_bound_caches_and_evaluated_shapes() {
+            let _serial = PLANNING_STATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let source = SourceSet::new(vec![SourceFile {
+                path: "cache_bound.seismic".into(),
+                text:
+                    "fn copy[N](input: &tensor[N] A) -> tensor[N] A:\n    return to_owned(input)\n"
+                        .into(),
+            }]);
+            let module = Module::new(check_source(source).unwrap());
+            let entry = module.entry_named("copy").unwrap().id();
+            let f32_binding =
+                seismic_lang::entry::ElementBindings::new().bind("A", Element::f32().id());
+            let (_, shapes) = module.entry_contract(entry, &f32_binding).unwrap();
+
+            let session_a = crate::PlanningSession::begin();
+            let session_b = crate::PlanningSession::begin();
+
+            {
+                let mut walked = session_a.caches().scratch_walked.write().unwrap();
+                for i in 0..(crate::MAX_WALKED_CONFIGS + 64) {
+                    crate::insert_bounded(
+                        &mut walked,
+                        crate::MAX_WALKED_CONFIGS,
+                        (i, None, vec![i as u64]),
+                        Arc::new(Vec::new()),
+                    );
+                }
+                assert!(walked.len() <= crate::MAX_WALKED_CONFIGS);
+                assert!(walked.len() >= 64);
+            }
+
+            // Evaluate more shapes than CompiledEntryShapes's per-entry bound
+            // while overlapping sessions remain open: cache must stay bounded
+            // and still evaluate accurately.
+            for n in 1..=(2_048 + 32) {
+                let shape = shapes.parameter_shape("input", &[("N", n as u64)]).unwrap();
+                assert_eq!(shape.extents, vec![n as u64]);
+            }
+            let retained = shapes.forget_evaluated();
+            assert!(retained <= 2_048, "evaluated shapes exceeded cap: {retained}");
+            assert!(retained >= 32);
+
+            assert_eq!(session_a.finish(), None);
+            assert!(session_b.finish().is_some());
         }
     }
 

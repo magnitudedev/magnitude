@@ -11,6 +11,7 @@ export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): s
       )} and try again.`
     case "SourceUnavailable": return "This model is not available from its source."
     case "HuggingFaceAccessRequired": return huggingFaceAccessMessage(failure.access)
+    case "SourceAccessRefused": return failure.message
     case "NetworkUnavailable":
       return "Couldn’t reach the model source. Check your connection and try again."
     case "ProxyAuthenticationRequired":

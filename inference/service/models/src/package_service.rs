@@ -954,6 +954,22 @@ impl ManagedModelStore {
         self.cache.write_model_assessment(evidence, assessment);
     }
 
+    #[must_use]
+    pub fn read_search_recommendation(
+        &self,
+        evidence: &str,
+    ) -> Option<crate::search_shape::SearchRecommendation> {
+        self.cache.read_search_recommendation(evidence)
+    }
+
+    pub fn write_search_recommendation(
+        &self,
+        evidence: &str,
+        recommendation: &crate::search_shape::SearchRecommendation,
+    ) {
+        self.cache.write_search_recommendation(evidence, recommendation);
+    }
+
     pub(crate) fn installed_package_from_snapshot(
         &self,
         package_id: &ModelPackageId,

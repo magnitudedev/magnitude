@@ -10,6 +10,7 @@ use magnitude_family_contracts::{
     CellReduction, ImportTransform, LinearClamp, MergerStage, PositionSampling, RmsNorm,
     Standardize, UnweightedRms, VisionActivation, VisionAttention, VisionAttentionScale,
     VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeedForward, VisionLinear,
+    VisionRotary,
     VisionMerger, VisionNorm, VisionOperator, VisionPositions, VisionPreprocessing,
     VisionResampling, VisionResize, VisionStem, VisionUp, WeightDescriptor, ActivationDType,
 };
@@ -201,7 +202,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescript
                     epsilon,
                 }),
                 value_norm: Some(UnweightedRms { epsilon }),
-                rotary_base: Some(ROTARY_BASE),
+                rotary: Some(VisionRotary::standard(ROTARY_BASE)),
                 scale: VisionAttentionScale::Unit,
                 span: VisionAttentionSpan::Full,
                 output: reader.linear(&format!("{p}attn_out"), hidden, hidden)?,

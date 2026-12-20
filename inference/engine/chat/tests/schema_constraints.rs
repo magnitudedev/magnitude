@@ -45,6 +45,10 @@ const ASSETS: &[(&str, &str)] = &[
         include_str!("../../templates/tests/assets/Muse-Glimmer-30B.jinja"),
     ),
     (
+        "Muse 1.5",
+        include_str!("../../templates/tests/assets/Muse-Glimmer-1.5-30B.jinja"),
+    ),
+    (
         "Nemotron",
         include_str!("../../templates/tests/assets/NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja"),
     ),
@@ -818,5 +822,100 @@ fn output_schemas_filter_tools_by_choice_and_classify_unknown_tools_by_enforceme
             enforcement: Enforcement::Unconstrained,
             ..
         }
+    ));
+}
+
+#[test]
+fn output_schemas_validate_both_tools_and_json_schema_simultaneously() {
+    use magnitude_chat::{
+        conformance::{Conformance, Enforcement, OutputSchemas},
+        request::{ChatInput, Conversation, Entry, OutputFormat, ToolDefinition, Tools, UserPart},
+        schema::JsonSchema,
+        ReasoningIntent,
+    };
+
+    let tokenizer = tokenizer();
+    let b = bundle(ASSETS[0].1);
+
+    let Value::Object(tool_schema) = json!({
+        "type": "object",
+        "properties": {"city": {"type": "string", "minLength": 2}},
+        "required": ["city"],
+        "additionalProperties": false
+    }) else {
+        unreachable!()
+    };
+    let Value::Object(output_schema) = json!({
+        "type": "object",
+        "properties": {
+            "answer": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+        },
+        "required": ["answer"],
+        "additionalProperties": false
+    }) else {
+        unreachable!()
+    };
+
+    let input = ChatInput {
+        conversation: Conversation::new(
+            None,
+            vec![Entry::User(vec![UserPart::Text("Weather in Paris?".into())])],
+        )
+        .unwrap(),
+        tools: Tools::new(
+            vec![ToolDefinition {
+                name: "get_weather".into(),
+                description: Some("Get weather".into()),
+                parameters: JsonSchema::new(tool_schema).unwrap(),
+            }],
+            ToolChoice::Auto,
+            true,
+        )
+        .unwrap(),
+        reasoning: ReasoningIntent::ModelDefault,
+        output: OutputFormat::JsonSchema {
+            name: "weather_answer".into(),
+            schema: JsonSchema::new(output_schema).unwrap(),
+        },
+        template_arguments: Default::default(),
+    };
+
+    let rendered = input.render(946684800, None).unwrap();
+    let prepared = PreparedChat::prepare(
+        &b,
+        &tokenizer,
+        &rendered.request,
+        &TemplateSelection::default(),
+    )
+    .unwrap();
+    assert!(prepared.constraint().is_some());
+
+    // Relaxation tracking stays scoped by subject: `uniqueItems` is on output,
+    // while `get_weather` remains exact.
+    let schemas = OutputSchemas::new(&input, &prepared);
+    assert!(schemas.constrains_output());
+    assert_eq!(
+        schemas.tool_call("get_weather", r#"{"city": "Paris"}"#),
+        Conformance::Conforms
+    );
+    assert!(matches!(
+        schemas.tool_call("get_weather", r#"{"city": "P"}"#),
+        Conformance::GrammarDefect { .. }
+    ));
+    assert!(matches!(
+        schemas.tool_call("unknown_tool", r#"{}"#),
+        Conformance::GrammarDefect { .. }
+    ));
+    assert_eq!(
+        schemas.output(r#"{"answer": "sunny", "tags": ["a", "b"]}"#),
+        Some(Conformance::Conforms)
+    );
+    assert!(matches!(
+        schemas.output(r#"{"answer": "sunny", "tags": ["a", "a"]}"#),
+        Some(Conformance::Unenforced {
+            enforcement: Enforcement::Loosened(_),
+            ..
+        })
     ));
 }

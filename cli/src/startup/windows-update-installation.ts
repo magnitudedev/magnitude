@@ -1,7 +1,7 @@
 import { BunContext } from "@effect/platform-bun"
-import { acquireUpdateInstallationLease, completeWindowsUpdateHandoff, nativeHostLayer, relaunchWindowsAfterUpdate,
-  WindowsUpdateHandoffRequest, windowsPrivateFilePermissions } from "@magnitudedev/daemon-management/desktop-native"
-import { Effect } from "effect"
+import { acquireUpdateInstallationLease, completeWindowsUpdateHandoff, nativeHostLayer, nativeWindowsProcessObserverLayer,
+  relaunchWindowsAfterUpdate, WindowsProcessObserver, WindowsUpdateHandoffRequest, windowsPrivateFilePermissions } from "@magnitudedev/daemon-management/desktop-native"
+import { Effect, Option } from "effect"
 import { win32 } from "node:path"
 import { readUpdateHandoff, UpdateHandoffChannelFailed } from "./update-handoff-channel"
 
@@ -14,12 +14,21 @@ export const runWindowsUpdateHandoff = () => Effect.runPromise(Effect.gen(functi
   const addon = win32.join(request.helperDirectory, "desktop-host.node")
   const completed = yield* Effect.scoped(Effect.gen(function* () {
     yield* acquireUpdateInstallationLease(request.stateDirectory)
+    // Open the owner process handle before acknowledging readiness so PID reuse cannot occur
+    // and we can wait for actual OS process exit after Electron closes the stdin pipe.
+    const owner = request.ownerPid === undefined
+      ? Option.none()
+      : yield* WindowsProcessObserver.pipe(
+          Effect.flatMap(observer => observer.observe(request.ownerPid!)),
+          Effect.orElseSucceed(() => Option.none()),
+        )
     yield* Effect.async<void, UpdateHandoffChannelFailed>(resume => {
       process.stdout.write("ready\n", error => resume(error ? new UpdateHandoffChannelFailed() : Effect.void))
     })
     yield* channel.awaitOwnerExit
+    if (Option.isSome(owner)) yield* owner.value.awaitExit.pipe(Effect.timeout("15 seconds"), Effect.ignore)
     return yield* completeWindowsUpdateHandoff(request).pipe(Effect.exit)
-  })).pipe(Effect.provide([nativeHostLayer(addon), windowsPrivateFilePermissions(addon)]))
+  })).pipe(Effect.provide([nativeHostLayer(addon), nativeWindowsProcessObserverLayer(addon), windowsPrivateFilePermissions(addon)]))
   // A recording failure still relaunches the old app, which reconciles the retained Attempted record.
   yield* relaunchWindowsAfterUpdate(request)
   yield* completed

@@ -368,7 +368,7 @@ impl ResolvedModelPolicy {
         fronts: bool,
         max_verify: usize,
     ) -> Result<Arc<dyn Method>, String> {
-        self.factory_for_domain(artifact_identity, fronts, max_verify, None, false)
+        self.factory_for_domain(artifact_identity, fronts, max_verify, None, false, None)
     }
 
     pub fn factory_for_domain(
@@ -378,6 +378,7 @@ impl ResolvedModelPolicy {
         max_verify: usize,
         max_entry_rows: Option<usize>,
         defer_prefill_priming: bool,
+        head_window: Option<usize>,
     ) -> Result<Arc<dyn Method>, String> {
         if fronts {
             let ResolvedMethod::Mtp { history, .. } = self.method else {
@@ -408,6 +409,9 @@ impl ResolvedModelPolicy {
             (ResolvedMethod::DFlash { .. }, policy) => {
                 let proposals = self.method.proposals();
                 let mut method = DFlash::new(artifact_identity, proposals)?;
+                if let Some(window) = head_window {
+                    method = method.with_history_window(window);
+                }
                 if let Some(cap) = max_entry_rows {
                     method = if defer_prefill_priming {
                         method.with_deferred_prefill_priming(cap)

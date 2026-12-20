@@ -1,18 +1,22 @@
 // `logical_subgroup_ops`: verifies Seismic's 32-lane logical subgroup contract
 // (`seismic_subgroup_add/min/max/all`, `seismic_shuffle`, `seismic_ballot`,
-// and xor-butterfly sum/max) on both 32-lane and 64-lane hardware subgroups
-// (`SEISMIC_SUBGROUP_LANES == 32` or `64`), including cross-half isolation
-// between lanes 0..31 and 32..63 (#615).
+// xor-butterfly sum/max, `subgroupShuffleUp` exclusive scan, `subgroupShuffleDown`,
+// ±Inf edge isolation across logical halves, divergent-half `subgroupAny`
+// steering with butterfly reduction, and `subgroupBroadcastFirst`) on both
+// 32-lane and 64-lane hardware subgroups (`SEISMIC_SUBGROUP_LANES == 32` or
+// `64`), including cross-half isolation between lanes 0..31 and 32..63
+// (#615, #717).
 //
 // Dispatched as 1 workgroup of 128 invocations (4 logical 32-lane subgroups).
-// Buffer 0 (in, 128 * 6 u32):
+// Buffer 0 (in, 128 * 7 u32):
 //   [0..128):   in_u32
 //   [128..256): in_i32 (bits)
 //   [256..384): in_f32 (bits)
 //   [384..512): flags (bit 0 = pred_all_a, bit 1 = pred_all_b, bit 2 = pred_ballot)
 //   [512..640): shfl_lane_a (0..31)
 //   [640..768): shfl_lane_b (0..31)
-// Buffer 1 (out, 128 * 18 u32): 18 words per `tid = SEISMIC_THREAD`.
+//   [768..896): edge_f32 (bits, containing per-half +/-Inf edge values)
+// Buffer 1 (out, 128 * 25 u32): 25 words per `tid = SEISMIC_THREAD`.
 
 #if SEISMIC_SUBGROUP_LANES == 32
 #define SEISMIC_LANE gl_SubgroupInvocationID
@@ -23,6 +27,8 @@
 #define seismic_subgroup_min(value) subgroupMin(value)
 #define seismic_subgroup_max(value) subgroupMax(value)
 #define seismic_subgroup_all(value) subgroupAll(value)
+#define probe_hardware_first(value) (value)
+#define probe_steer(live, predicate) (live = true, (predicate))
 #elif SEISMIC_SUBGROUP_LANES == 64
 #define SEISMIC_LANE (gl_SubgroupInvocationID & 31u)
 #define SEISMIC_SUBGROUP (2u * gl_SubgroupID + (gl_SubgroupInvocationID >> 5))
@@ -32,6 +38,8 @@
 #define seismic_subgroup_min(value) subgroupClusteredMin(value, 32u)
 #define seismic_subgroup_max(value) subgroupClusteredMax(value, 32u)
 #define seismic_subgroup_all(value) (subgroupClusteredAnd(uint(value), 32u) != 0u)
+#define probe_hardware_first(value) subgroupBroadcastFirst(value)
+#define probe_steer(live, predicate) (live = (predicate), subgroupAny(live))
 #else
 #error "SEISMIC_SUBGROUP_LANES must be 32 or 64"
 #endif
@@ -74,6 +82,7 @@ void main() {
     const bool pred_ballot = (flags & 4u) != 0u;
     const uint shfl_lane_a = src.v[512u + tid];
     const uint shfl_lane_b = src.v[640u + tid];
+    const float edge_f32 = uintBitsToFloat(src.v[768u + tid]);
 
     const uint add_u32 = seismic_subgroup_add(in_u32);
     const int add_i32 = seismic_subgroup_add(in_i32);
@@ -97,7 +106,45 @@ void main() {
     const float bfly_sum = seismic_subgroup_sum_f32(in_f32);
     const float bfly_max = seismic_subgroup_max_f32(in_f32);
 
-    const uint base = tid * 18u;
+    // Logical-subgroup exclusive prefix sum via `subgroupShuffleUp` (mirrors
+    // `reduce_lanes_exclusive_add` and `shape_rows_select`).
+    uint incl_up = in_u32;
+    [[unroll]] for (uint delta = 1u; delta < 32u; delta <<= 1u) {
+        const uint below = subgroupShuffleUp(incl_up, delta);
+        if (SEISMIC_LANE >= delta)
+            incl_up += below;
+    }
+    const uint excl_up = incl_up - in_u32;
+
+    // Logical-subgroup `subgroupShuffleDown` with edge lanes masked off.
+    const uint down_raw = subgroupShuffleDown(in_u32, 5u);
+    const uint shfl_down = SEISMIC_LANE + 5u < 32u ? down_raw : (0xdead0000u | SEISMIC_LANE);
+
+    // Cross-half +/-Inf isolation for `seismic_subgroup_min` / `max`.
+    const float edge_min_f32 = seismic_subgroup_min(edge_f32);
+    const float edge_max_f32 = seismic_subgroup_max(edge_f32);
+
+    // Divergent-half `seismic_steer` (`subgroupAny`) + butterfly reduction
+    // where only one logical subgroup of each 64-lane hardware wave is live.
+    uint steer_odd_bits = 0u;
+    bool live_odd;
+    if (probe_steer(live_odd, (SEISMIC_SUBGROUP & 1u) == 1u)) {
+        const float sum_odd = seismic_subgroup_sum_f32(live_odd ? in_f32 : 0.0);
+        if (live_odd)
+            steer_odd_bits = floatBitsToUint(sum_odd);
+    }
+    uint steer_even_bits = 0u;
+    bool live_even;
+    if (probe_steer(live_even, (SEISMIC_SUBGROUP & 1u) == 0u)) {
+        const float sum_even = seismic_subgroup_sum_f32(live_even ? in_f32 : 0.0);
+        if (live_even)
+            steer_even_bits = floatBitsToUint(sum_even);
+    }
+
+    // `seismic_hardware_first` (`subgroupBroadcastFirst` on 64-lane hardware).
+    const uint hw_first = probe_hardware_first(SEISMIC_SUBGROUP * 1000u + 7u);
+
+    const uint base = tid * 25u;
     dst.v[base + 0u] = gl_SubgroupSize;
     dst.v[base + 1u] = SEISMIC_SUBGROUPS;
     dst.v[base + 2u] = add_u32;
@@ -116,4 +163,11 @@ void main() {
     dst.v[base + 15u] = floatBitsToUint(bfly_sum);
     dst.v[base + 16u] = floatBitsToUint(bfly_max);
     dst.v[base + 17u] = (SEISMIC_SUBGROUP << 8u) | SEISMIC_LANE;
+    dst.v[base + 18u] = excl_up;
+    dst.v[base + 19u] = shfl_down;
+    dst.v[base + 20u] = floatBitsToUint(edge_min_f32);
+    dst.v[base + 21u] = floatBitsToUint(edge_max_f32);
+    dst.v[base + 22u] = steer_odd_bits;
+    dst.v[base + 23u] = steer_even_bits;
+    dst.v[base + 24u] = hw_first;
 }

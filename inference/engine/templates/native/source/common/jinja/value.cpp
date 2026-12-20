@@ -9,6 +9,11 @@
 #include <sstream>
 #include <string>
 #include <cctype>
+#include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <optional>
 #include <algorithm>
@@ -1816,13 +1821,28 @@ const func_builtins & value_array_t::get_builtins() const {
         {"tojson", tojson},
         {"map", [](const func_args & args) -> value {
             args.ensure_count(2);
-            if (!is_val<value_array>(args.get_pos(0))) {
+            value val = args.get_pos(0);
+            if (!is_val<value_array>(val)) {
                 throw raised_exception("map: first argument must be an array");
             }
             if (!is_val<value_kwarg>(args.get_args().at(1))) {
-                throw not_implemented_exception("map: filter-mapping not implemented");
+                value filter = args.get_pos(1);
+                if (!is_val<value_string>(filter)) {
+                    throw raised_exception("map: filter name must be a string");
+                }
+                // the arguments after the name are the filter's own
+                func_args filter_args(args.ctx);
+                const auto & all_args = args.get_args();
+                for (size_t i = 2; i < all_args.size(); ++i) {
+                    filter_args.push_back(all_args[i]);
+                }
+                const std::string filter_id = filter->as_string().str();
+                auto out = mk_val<value_array>();
+                for (const auto & item : val->as_array()) {
+                    out->push_back(apply_filter_by_name(args.ctx, filter_id, item, filter_args));
+                }
+                return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
             }
-            value val       = args.get_pos(0);
             value attribute = args.get_kwarg_or_pos("attribute", 1);
             const bool attr_is_int = is_val<value_int>(attribute);
             if (!is_val<value_string>(attribute) && !attr_is_int) {
@@ -2389,6 +2409,70 @@ void global_from_json(context & ctx, const common_json & json_obj, bool mark_inp
     }
 }
 
+// a float as Python's repr() and str() write it: the shortest digits that read back as the same value
+static std::string float_repr(double val) {
+    if (!std::isfinite(val)) {
+        return std::isnan(val) ? "nan" : val < 0 ? "-inf" : "inf";
+    }
+    const double mag = std::fabs(val);
+
+    // at a power of 2 the gap to the value below is half the gap above, the nearest digits can miss while the next ones up read back
+    int exp2 = 0;
+    const bool is_pow2 = std::frexp(mag, &exp2) == 0.5;
+
+    // a normal double has at most one decimal of up to DBL_DIG digits that reads back as it, the search can start at DBL_DIG digits
+    // 17 digits always read back
+    std::string digits;
+    int exp10 = 0;
+    for (int prec = mag < DBL_MIN ? 0 : DBL_DIG - 1; digits.empty(); prec++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.*e", prec, mag);
+        const char * e = std::strchr(buf, 'e');
+        // only the digits, the decimal point depends on the locale
+        std::string d(buf, e - buf);
+        d.erase(std::remove_if(d.begin(), d.end(), [](char c) { return c < '0' || c > '9'; }), d.end());
+        exp10 = std::atoi(e + 1);
+        const auto reads_back = [&](const std::string & cand) {
+            return std::strtod((cand + "e" + std::to_string(exp10 - prec)).c_str(), nullptr) == mag;
+        };
+        if (prec == 16 || reads_back(d)) {
+            digits = d;
+        } else if (is_pow2 && d.back() != '9') {
+            // a last digit 9 is not bumped (it would carry): no power of 2, from 2^-1074 to 2^1023, needs it
+            d.back()++;
+            if (reads_back(d)) {
+                digits = d;
+            }
+        }
+    }
+    while (digits.size() > 1 && digits.back() == '0') {
+        digits.pop_back();
+    }
+
+    // fixed notation for 1e-4 <= |val| < 1e16, else d.ddde+XX
+    const int n     = static_cast<int>(digits.size());
+    const int point = exp10 + 1; // number of digits before the decimal point
+    std::string out = std::signbit(val) ? "-" : "";
+    if (point > -4 && point <= 16) {
+        if (point <= 0) {
+            out += "0." + std::string(-point, '0') + digits;
+        } else if (point >= n) {
+            out += digits + std::string(point - n, '0') + ".0";
+        } else {
+            out += digits.substr(0, point) + "." + digits.substr(point);
+        }
+    } else {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "e%c%02d", exp10 < 0 ? '-' : '+', std::abs(exp10));
+        out += digits.substr(0, 1) + (n > 1 ? "." + digits.substr(1) : "") + buf;
+    }
+    return out;
+}
+
+string value_float_t::as_string_depth(int, size_t) const {
+    return float_repr(val_flt);
+}
+
 static void append_json_string(std::string & out, const std::string & text) {
     out.push_back('"');
     for (char c : text) {
@@ -2454,9 +2538,7 @@ static void value_to_json_internal(std::string & out, const value & val, int cur
         check_growth(s.size());
         out.append(s);
     } else if (is_val<value_float>(val)) {
-        std::ostringstream oss;
-        oss << val->as_float();
-        std::string s = oss.str();
+        std::string s = float_repr(val->as_float());
         check_growth(s.size());
         out.append(s);
     } else if (is_val<value_string>(val)) {

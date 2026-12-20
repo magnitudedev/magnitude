@@ -1654,7 +1654,29 @@ static std::string gbnf_ac_grammar(
 static std::string gbnf_excluding_grammar(const common_grammar_builder & builder,
                                           const std::string &            prefix,
                                           const std::vector<std::string> & strings) {
-    return gbnf_ac_grammar(builder, prefix, strings, /* include_delimiter = */ false);
+    // Drop any delimiter that already contains another delimiter as a substring
+    // (or is a later duplicate): excluding the shorter substring already forbids
+    // the longer one, and keeping the redundant longer string adds dead DFA
+    // states (e.g. "\n\n<tag>" alongside "<tag>" breaks newline self-loops).
+    std::vector<std::string> minimal;
+    minimal.reserve(strings.size());
+    for (size_t i = 0; i < strings.size(); ++i) {
+        bool subsumed = false;
+        for (size_t j = 0; j < strings.size(); ++j) {
+            if (i == j) {
+                continue;
+            }
+            if ((strings[j].size() < strings[i].size() || (strings[j].size() == strings[i].size() && j < i)) &&
+                strings[i].find(strings[j]) != std::string::npos) {
+                subsumed = true;
+                break;
+            }
+        }
+        if (!subsumed) {
+            minimal.push_back(strings[i]);
+        }
+    }
+    return gbnf_ac_grammar(builder, prefix, minimal, /* include_delimiter = */ false);
 }
 
 // GBNF grammar matching everything up to and including the first occurrence of

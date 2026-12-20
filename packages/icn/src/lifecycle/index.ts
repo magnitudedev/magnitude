@@ -587,7 +587,9 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
           )
         )
       ),
-      Effect.catchAll((error) => Deferred.fail(exited, error)),
+      Effect.catchAll((error) =>
+        lifecycleLock.withPermits(1)(Deferred.fail(exited, error))
+      ),
       Effect.forkScoped
     );
 
@@ -727,8 +729,14 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       }),
     );
 
+    const isExpectedStop = (state: IcnProcessLifecycleState) =>
+      state._tag === "Stopping" || (state._tag === "Exited" && state.expected);
     const performShutdown = terminateProcess.pipe(
-      Effect.zipRight(Deferred.await(exited)),
+      // `terminateProcess` already proves the owned process group retired (or fails if retirement
+      // could not be proven). On Unix, signal termination rejects `process.exitCode` with
+      // `SystemError`; wait for `exited` to settle without turning an expected signal retirement
+      // into a shutdown failure.
+      Effect.zipRight(Deferred.await(exited).pipe(Effect.either)),
       Effect.asVoid,
     )
     const shutdown = yield* Effect.cached(Effect.gen(function* () {
@@ -757,20 +765,26 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
         lifecycleChanges: lifecycle.changes,
         exit,
         unexpectedExit: exit.pipe(
-          Effect.flatMap(({ code, diagnostic }) =>
-            SubscriptionRef.get(lifecycle).pipe(
-              Effect.flatMap((state) =>
-                (state._tag === "Stopping" ||
-                  (state._tag === "Exited" && state.expected))
-                  ? Effect.never
-                  : Effect.fail(new IcnUnexpectedExit({
-                      pid: Number(process.pid),
-                      code,
-                      output: diagnostic,
-                    }))
-              )
-            )
-          )
+          Effect.matchEffect({
+            onFailure: (error) =>
+              lifecycleLock.withPermits(1)(SubscriptionRef.get(lifecycle)).pipe(
+                Effect.flatMap((state) =>
+                  isExpectedStop(state) ? Effect.never : Effect.fail(error)
+                )
+              ),
+            onSuccess: ({ code, diagnostic }) =>
+              lifecycleLock.withPermits(1)(SubscriptionRef.get(lifecycle)).pipe(
+                Effect.flatMap((state) =>
+                  isExpectedStop(state)
+                    ? Effect.never
+                    : Effect.fail(new IcnUnexpectedExit({
+                        pid: Number(process.pid),
+                        code,
+                        output: diagnostic,
+                      }))
+                )
+              ),
+          })
         ),
         shutdown,
       }),

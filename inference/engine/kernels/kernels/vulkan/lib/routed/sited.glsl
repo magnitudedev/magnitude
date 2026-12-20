@@ -15,20 +15,27 @@
 #define ROUTED_SOURCE_ROWS SEISMIC_CONST_SOURCE_ROWS
 #endif
 
-bool routed_site_answered(const uint64_t q, const uint64_t slot) {
-    if (SEISMIC_DIM_FLIGHT == 0ul || ROUTED_SOURCE_ROWS <= SEISMIC_CONST_SOURCE_SITE
-        || !streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,
-            SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K)))
-        return false;
-    if (gl_LocalInvocationIndex == 0u)
-        seismic_shared_i32[0] = streaming_await_slot(
-            SEISMIC_PTR(SEISMIC_BUFFER_SITE) + slot * SEISMIC_SITE_STRIDE_0 * 4ul, SEISMIC_SITE_STRIDE_1, q) ? 1 : 0;
-    barrier();
-    const bool answered = seismic_shared_i32[0] != 0;
-    if (answered)
-        streaming_acquire_fence();
-    return answered;
-}
+// Inlined via macro so `barrier()` and `seismic_shared_i32[0]` stay directly
+// inside the entry function body on drivers with `inline_calls = false`
+// (`AMD_PROPRIETARY` LLPC, Issues #500, #716).
+#define ROUTED_SITE_ANSWERED(q_expr, slot_expr, out_answered)                                                          \
+    bool out_answered = false;                                                                                         \
+    do {                                                                                                               \
+        const uint64_t _rsa_q = (q_expr);                                                                              \
+        const uint64_t _rsa_slot = (slot_expr);                                                                        \
+        if (SEISMIC_DIM_FLIGHT == 0ul || ROUTED_SOURCE_ROWS <= SEISMIC_CONST_SOURCE_SITE                               \
+            || !streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,                      \
+                SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K)))        \
+            break;                                                                                                     \
+        if (gl_LocalInvocationIndex == 0u)                                                                             \
+            seismic_shared_i32[0] = streaming_await_slot(                                                              \
+                SEISMIC_PTR(SEISMIC_BUFFER_SITE) + _rsa_slot * SEISMIC_SITE_STRIDE_0 * 4ul, SEISMIC_SITE_STRIDE_1,     \
+                _rsa_q) ? 1 : 0;                                                                                       \
+        barrier();                                                                                                     \
+        out_answered = seismic_shared_i32[0] != 0;                                                                     \
+        if (out_answered)                                                                                              \
+            streaming_acquire_fence();                                                                                 \
+    } while (false)
 
 // The CPU's weighted sum of row m at channel n (`site_output[slot, m, n]`)
 // added to `selected` where the CPU answered the step (`decode_selected`),

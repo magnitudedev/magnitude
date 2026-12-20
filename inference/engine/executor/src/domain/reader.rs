@@ -140,9 +140,18 @@ impl crate::TuningRoom for LoadRoom<'_> {
     fn now(&self, device: &Device) -> crate::RoomNow {
         self.ledgers.changes().back(|claiming| self.grant.hold_growth(&claiming));
         let at = self.reading.room_after(self.ledgers);
+        let host_bytes = match at.host.as_ref() {
+            Some(host) => host.room(),
+            None if at.device.dedicated() > 0 => at
+                .device
+                .os_ram_room()
+                .saturating_sub(self.grant.held())
+                .min(at.device.room()),
+            None => at.device.room(),
+        };
         crate::RoomNow {
             device_bytes: at.device.room(),
-            host_bytes: at.host.as_ref().unwrap_or(&at.device).room(),
+            host_bytes,
             host_shared: crate::memory::ledger::shares_host(device),
         }
     }
@@ -239,7 +248,8 @@ impl DeviceReader {
     #[must_use = "an owner decides only on a reading that stood"]
     pub fn read_at_event_after(&self, ledgers: &DeviceLedgers, after_idle: bool) -> Option<DeviceReading> {
         let sample = self.reading.sample(&self.device, ledgers.changes())?;
-        Some(ledgers.read_after(&self.device, &sample, after_idle))
+        let outcome = ledgers.try_read_after(&self.device, &sample, after_idle);
+        outcome.device_error.is_none().then_some(outcome.reading)
     }
 
     /// The reading a load holds from its start: `ledgers` read from a

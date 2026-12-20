@@ -293,7 +293,7 @@ fn check_routed(directory: &Directory, routed: &RoutedFfn, hidden: u64) {
     let router = &routed.router;
     assert_eq!(router.weight.shape, [experts, hidden]);
     assert_eq!(router.score, ScoreFunction::SqrtSoftplus);
-    let ExpertSelection::TopK { bias: Some(bias) } = &router.selection else {
+    let ExpertSelection::TopK { bias: Some(bias), .. } = &router.selection else {
         panic!("selection ranks on a bias");
     };
     assert_eq!(bias.name, "blk.0.exp_probs_b.bias");
@@ -909,7 +909,7 @@ fn deepseek41v_projector_binds_all_298_tensors_and_validates_strictly() {
         panic!("expected attention");
     };
     assert_eq!((attn.heads, attn.kv_heads, attn.width), (16, 16, 64));
-    assert_eq!(attn.rotary_base, Some(10_000.0));
+    assert_eq!(attn.rotary.map(|r| r.base), Some(10_000.0));
     assert_eq!(attn.scale, VisionAttentionScale::InverseSqrtWidth);
     assert_eq!(attn.span, VisionAttentionSpan::Full);
     assert!(attn.query_norm.is_none() && attn.key_norm.is_none() && attn.value_norm.is_none());

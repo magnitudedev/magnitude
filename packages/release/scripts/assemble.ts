@@ -48,13 +48,18 @@ const PROJECT_ROOT = resolve(import.meta.dir, "../../..")
 const input = resolve(process.argv[2] ?? "release-artifacts")
 const output = resolve(process.argv[3] ?? "release-candidate")
 
-const parseHostScope = (arguments_: readonly string[]): string | undefined => {
-  if (arguments_.length === 0) return undefined
-  if (arguments_.length === 2 && arguments_[0] === "--host") return arguments_[1]
-  throw new Error("usage: assemble.ts [input] [output] [--host <host-id>]")
+const parseScope = (arguments_: readonly string[]): { readonly hostId?: string; readonly dockerOnly: boolean } => {
+  if (arguments_.length === 0) return { dockerOnly: false }
+  if (arguments_.length === 2 && arguments_[0] === "--host") {
+    return { hostId: arguments_[1], dockerOnly: false }
+  }
+  if (arguments_.length === 3 && arguments_[0] === "--host" && arguments_[2] === "--docker") {
+    return { hostId: arguments_[1], dockerOnly: true }
+  }
+  throw new Error("usage: assemble.ts [input] [output] [--host <host-id> [--docker]]")
 }
 
-const scopedHostId = parseHostScope(process.argv.slice(4))
+const { hostId: scopedHostId, dockerOnly } = parseScope(process.argv.slice(4))
 const scopedHost = scopedHostId === undefined
   ? undefined
   : releaseHosts.find((host) => host.id === scopedHostId)
@@ -88,19 +93,24 @@ const packageJson = Schema.decodeUnknownSync(Schema.parseJson(Schema.Struct({ ve
 const version = required("MAGNITUDE_RELEASE_VERSION", packageJson.version)
 if (packageJson.version !== version) throw new Error("package version differs from the release version")
 
-const expectedArtifacts = new Map<string, string>([
-  ...candidateHosts.flatMap((host) => [
-    [`cli-${host.id}`, cliArchive(host.id)] as const,
-    [`acn-${host.id}`, acnArchive(host.id)] as const,
-    [`icn-base-${host.id}`, icnBaseArchive(host.id)] as const,
-    [`cli-only-${host.id}`, cliOnlyArchive(host.id)] as const,
-    ...(host.id === "darwin-arm64" || host.id === "darwin-x64" ? [[`desktop-${host.id}`, desktopInstaller(host.id)] as const, [`desktop-update-${host.id}`, desktopUpdateArchive(host.id)] as const] : []),
-    ...(host.id === "linux-arm64-gnu" || host.id === "linux-x64-gnu"
-      ? linuxPackageFormats(host.id === "linux-arm64-gnu" ? "arm64" : "x64").map(format => [`desktop-${host.id}-${format}`, linuxDesktopInstaller(host.id as "linux-arm64-gnu" | "linux-x64-gnu", format, version, ACN_COORDINATION_REVISION)] as const)
-      : []),
-    ...(host.id === "windows-arm64-msvc" || host.id === "windows-x64-msvc" ? [[`desktop-${host.id}`, windowsDesktopInstaller(host.id, version)] as const] : []),
-  ]),
-])
+const expectedArtifacts = new Map<string, string>(
+  dockerOnly
+    ? candidateHosts.flatMap((host) => [
+        [`icn-base-${host.id}`, icnBaseArchive(host.id)] as const,
+        [`cli-only-${host.id}`, cliOnlyArchive(host.id)] as const,
+      ])
+    : candidateHosts.flatMap((host) => [
+        [`cli-${host.id}`, cliArchive(host.id)] as const,
+        [`acn-${host.id}`, acnArchive(host.id)] as const,
+        [`icn-base-${host.id}`, icnBaseArchive(host.id)] as const,
+        [`cli-only-${host.id}`, cliOnlyArchive(host.id)] as const,
+        ...(host.id === "darwin-arm64" || host.id === "darwin-x64" ? [[`desktop-${host.id}`, desktopInstaller(host.id)] as const, [`desktop-update-${host.id}`, desktopUpdateArchive(host.id)] as const] : []),
+        ...(host.id === "linux-arm64-gnu" || host.id === "linux-x64-gnu"
+          ? linuxPackageFormats(host.id === "linux-arm64-gnu" ? "arm64" : "x64").map(format => [`desktop-${host.id}-${format}`, linuxDesktopInstaller(host.id as "linux-arm64-gnu" | "linux-x64-gnu", format, version, ACN_COORDINATION_REVISION)] as const)
+          : []),
+        ...(host.id === "windows-arm64-msvc" || host.id === "windows-x64-msvc" ? [[`desktop-${host.id}`, windowsDesktopInstaller(host.id, version)] as const] : []),
+      ]),
+)
 
 const archiveListing = async (archive: string): Promise<readonly string[]> =>
   (await run(["tar", "-tzf", archive]))
@@ -259,18 +269,22 @@ for (const entry of plannerDigests) {
   }
 }
 
-await Promise.all(
-  candidateHosts
-    .filter((candidate) => candidate.id.startsWith("linux-"))
-    .map((host) =>
-      verifyLinuxElfArchives(host.id, [
-        archiveById.get(`cli-${host.id}`)!,
-        archiveById.get(`acn-${host.id}`)!,
-        archiveById.get(`icn-base-${host.id}`)!,
-        archiveById.get(`cli-only-${host.id}`)!,
-      ]),
-    ),
-)
+// Docker candidate assembly runs on lean Ubuntu 24.04 runners without binutils; full ELF
+// compatibility is verified on every Linux archive by linux-consumer and final assembly.
+if (!dockerOnly) {
+  await Promise.all(
+    candidateHosts
+      .filter((candidate) => candidate.id.startsWith("linux-"))
+      .map((host) =>
+        verifyLinuxElfArchives(host.id, [
+          archiveById.get(`cli-${host.id}`)!,
+          archiveById.get(`acn-${host.id}`)!,
+          archiveById.get(`icn-base-${host.id}`)!,
+          archiveById.get(`cli-only-${host.id}`)!,
+        ]),
+      ),
+  )
+}
 
 const sourceCommit = required("MAGNITUDE_SOURCE_COMMIT")
 if (!/^[a-f0-9]{40}$/.test(sourceCommit)) {

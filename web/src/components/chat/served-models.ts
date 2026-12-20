@@ -59,11 +59,12 @@ export function useChatModels() {
     ? result.value.data.filter((model) =>
         model.architecture.input_modalities.includes("text") && model.architecture.output_modalities.includes("text"))
     : []
+  const allLocal = Result.isSuccess(local) ? [...local.value.models, ...local.value.hidden] : []
   const resolveModelId = (id: string): string => Result.isSuccess(local)
-    ? canonicalLocalModelId(local.value.models, id as ProviderModelId)
+    ? canonicalLocalModelId(allLocal, id as ProviderModelId)
     : id
   const localFor = (id: string) => Result.isSuccess(local)
-    ? Option.getOrUndefined(findLocalModelById(local.value.models, id as ProviderModelId))
+    ? Option.getOrUndefined(findLocalModelById(allLocal, id as ProviderModelId))
     : undefined
   const nameOf = (model: InferenceModel) => {
     const found = localFor(model.id)

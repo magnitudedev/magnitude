@@ -115,7 +115,7 @@ fn check(vision: &VisionDescription, fused: bool) {
             panic!("C-RADIO blocks attend");
         };
         assert_eq!((attention.heads, attention.width), (16, 80));
-        assert_eq!(attention.rotary_base, None);
+        assert_eq!(attention.rotary, None);
         assert_eq!(attention.scale, VisionAttentionScale::InverseSqrtWidth);
         assert_eq!(attention.span, VisionAttentionSpan::Full);
         assert!(attention.query_norm.is_none() && attention.value_norm.is_none());

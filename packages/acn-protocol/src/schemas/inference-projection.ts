@@ -217,6 +217,7 @@ export const projectInferenceHardware = (
   const hostAllocationCapacityBytes = Math.min(
     totalSystemMemoryBytes,
     host.store.allocation_capacity_bytes + integratedDedicatedBytes,
+    hostConfiguredLimit?.maxBytes ?? Number.POSITIVE_INFINITY,
   )
   const memoryDomains = [
     {

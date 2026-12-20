@@ -33,7 +33,7 @@ use magnitude_family_contracts::{
     ProjectedRows, RowProducer, RowRounding, TokenDomain,
     Operator, OutputForm, OutputProjection, PerLayerEntry, PerLayerInput,
     QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
-    RouteNormalization, RoutedFfn, Router, RouterInput,
+    RouteNormalization, RoutedFfn, Router, RouterBiasSpace, RouterInput,
     ScoreFunction, Sublayer, SublayerIndex,
     UnweightedRms, ValueNorm, ValueSource, WeightDescriptor,
 };
@@ -563,7 +563,10 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             weight: b.bind(&format!("{p}ffn_gate_inp.weight"), &[experts.count, hidden])?,
             input: RouterInput::Residual(shape.rms(router_input)),
             score: ScoreFunction::Softmax,
-            selection: ExpertSelection::TopK { bias: None },
+            selection: ExpertSelection::TopK {
+                bias: None,
+                bias_space: RouterBiasSpace::Score,
+            },
             media_bias: None,
             // The released router divides the selected probabilities by
             // their plain sum.
@@ -580,5 +583,6 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
         input_basis: None,
         latent: None,
         shared: None,
+        routed_input: None,
     })))
 }

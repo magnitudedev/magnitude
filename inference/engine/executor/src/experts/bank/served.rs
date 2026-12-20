@@ -45,9 +45,15 @@ impl CacheReclaimer for TableReclaimer {
         if keep_table_resident(&bank, self.ceiling).map_err(ReclaimError::Invariant)? {
             return Ok(ReclaimOutcome::AtFloor);
         }
-        // Wait for a gap between flights before mutating a stored table's slabs.
+        // Wait for a gap between flights before mutating a stored table's slabs;
+        // report `Pending` when records above floor exist so callers wait rather
+        // than treating busy reclaimable table cache as `AtFloor` (#620).
         if !bank.watcher.shared().in_gap() {
-            return Ok(ReclaimOutcome::AtFloor);
+            return Ok(if table.records() > self.floor {
+                ReclaimOutcome::Pending
+            } else {
+                ReclaimOutcome::AtFloor
+            });
         }
         let from = table.records();
         if from <= self.floor {
@@ -83,9 +89,12 @@ impl CacheReclaimer for TableReclaimer {
                     .map_err(|error| ReclaimError::Invariant(error.to_string()))?;
                 Ok(returned)
             })?;
-        match returned {
-            0 => Ok(ReclaimOutcome::AtFloor),
-            n => Ok(ReclaimOutcome::Reclaimed(n)),
+        if returned > 0 {
+            Ok(ReclaimOutcome::Reclaimed(returned))
+        } else if bank.pool_releasing(tier).is_some() {
+            Ok(ReclaimOutcome::Pending)
+        } else {
+            Ok(ReclaimOutcome::AtFloor)
         }
     }
 }
@@ -540,6 +549,7 @@ impl ElasticBank for ServedBank {
             self.bank.cache.deficit(holding, above)
         };
         let at = self.bank.slots();
+        let bank_bound = if self.bank.all_whole_published() { at } else { plan.ceiling };
         let mut targets = vec![HoldingTarget {
             holding: BankHolding::Experts,
             tier: self.storage(BankHolding::Experts)?,
@@ -547,7 +557,7 @@ impl ElasticBank for ServedBank {
             owed: owed_for(BankHolding::Experts, self.above_floor(BankHolding::Experts, at)?),
             prefill_reserve: plan.prefill_idle_class_bytes,
             device_headroom: None,
-            shape: BankShape::new(bank_block, floor, plan.ceiling, plan.ceiling),
+            shape: BankShape::new(bank_block, floor, plan.ceiling, bank_bound),
             charge: Box::new(move |slots| counts.resident_charge(slots)),
         }];
         if let Some((host, ceiling)) = self.bank.host_tier() {
@@ -569,7 +579,7 @@ impl ElasticBank for ServedBank {
                     host_block,
                     ceiling,
                     bound,
-                    plan.whole_at(at) && self.bank.all_whole_published(),
+                    self.bank.all_whole_published(),
                 ),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
@@ -618,6 +628,10 @@ impl ElasticBank for ServedBank {
         self.bank.watcher.shared().measured()
     }
 
+    fn enable_shadows(&self) {
+        self.bank.watcher.shared().enable_shadows();
+    }
+
     fn bank_epoch(&self) -> u64 {
         self.bank.watcher.shared().bank_epoch()
     }
@@ -628,6 +642,10 @@ impl ElasticBank for ServedBank {
 
     fn structural_regime_epoch(&self) -> u64 {
         self.bank.watcher.shared().structural_regime_epoch()
+    }
+
+    fn host_tier_regime_epoch(&self) -> u64 {
+        self.bank.watcher.shared().host_tier_regime_epoch()
     }
 
     fn seal_load(&self, seal: super::LoadComplete) {
@@ -723,14 +741,34 @@ impl ElasticBank for ServedBank {
     }
 
     fn wants_gap(&self) -> bool {
-        self.bank.watcher.shared().policy_staged()
-            || (self.bank.needs_rehome() && !(self.bank.plan.tiered() && self.bank.host_growing()))
+        self.bank.watcher.shared().policy_staged() || self.bank.rehome_wants_gap()
     }
 
     fn settle_homes(&self, ledgers: &DeviceLedgers, allow_disk_fill: bool) -> Result<bool, DomainError> {
         self.bank
             .rehome_and_fill_homes(ledgers, allow_disk_fill)
             .map_err(DomainError::invariant)
+    }
+
+    fn can_begin_settle_homes(&self, ledgers: &DeviceLedgers, allow_disk_fill: bool) -> bool {
+        self.bank.can_begin_rehome(ledgers, allow_disk_fill)
+    }
+
+    fn begin_settle_homes(
+        &self,
+        ledgers: &DeviceLedgers,
+        allow_disk_fill: bool,
+        wake: CompletionWake,
+    ) -> Result<bool, DomainError> {
+        self.bank.begin_rehome(ledgers, allow_disk_fill, wake)
+    }
+
+    fn advance_rehome(&self) -> Result<bool, DomainError> {
+        self.bank.advance_rehome()
+    }
+
+    fn stop_rehome(&self) {
+        self.bank.stop_rehome();
     }
 
     fn cover(&self) -> crate::ExpertCover {
@@ -743,6 +781,10 @@ impl ElasticBank for ServedBank {
 
     fn records_releasing(&self, tier: BankTier) -> bool {
         self.bank.pool_releasing(tier).is_some()
+    }
+
+    fn return_free_blocks(&self, tier: BankTier, need: u64) -> Result<u64, DomainError> {
+        self.bank.return_free_blocks(tier, need)
     }
 
     fn residency(&self) -> Result<ExpertResidency, DomainError> {

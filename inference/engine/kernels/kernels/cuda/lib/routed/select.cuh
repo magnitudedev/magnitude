@@ -25,6 +25,7 @@ namespace select {
 constexpr int softmax = 0;
 constexpr int sigmoid = 1;
 constexpr int sqrt_softplus = 2;
+constexpr int sigmoid_logit_bias = 3;
 
 constexpr int no_normalization = 0;
 constexpr int sum = 1;
@@ -54,7 +55,7 @@ template <unsigned P> __device__ __forceinline__ void scores(int function, float
 #pragma unroll
         for (unsigned i = 0; i < P; ++i)
             values[i] = values[i] / total;
-    } else if (function == sigmoid) {
+    } else if (function == sigmoid || function == sigmoid_logit_bias) {
 #pragma unroll
         for (unsigned i = 0; i < P; ++i)
             values[i] = 1.0f / (1.0f + expf(-values[i]));
@@ -117,13 +118,18 @@ __device__ __forceinline__ Selected<K> rank_row(int function, Logit logit, Bias 
     const unsigned held = selection::candidates<E>(lane);
     float score[P], ranked[P];
 #pragma unroll
-    for (unsigned i = 0; i < P; ++i)
-        score[i] = i < held ? logit(lane + 32 * i) : 0.0f;
+    for (unsigned i = 0; i < P; ++i) {
+        const float raw = i < held ? logit(lane + 32 * i) : 0.0f;
+        score[i] = raw;
+        ranked[i] = raw;
+    }
     scores<P>(function, score, held);
 #pragma unroll
-    for (unsigned i = 0; i < P; ++i)
-        ranked[i] = i < held ? selection::ranked(seismic_add_rn(score[i], bias(static_cast<int>(lane + 32 * i))))
+    for (unsigned i = 0; i < P; ++i) {
+        const float base = function == sigmoid_logit_bias ? ranked[i] : score[i];
+        ranked[i] = i < held ? selection::ranked(seismic_add_rn(base, bias(static_cast<int>(lane + 32 * i))))
                              : excluded();
+    }
 #pragma unroll
     for (unsigned i = 0; i < P; ++i)
         if (i < held)

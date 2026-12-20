@@ -147,7 +147,8 @@ const SearchHuggingFaceModels = Rpc.make("SearchHuggingFaceModels", {
 /**
  * What a repository search listed holds on this machine: its model file's header, then the version its inspection
  * would recommend. `architecture` is the one the search listed, which decides only when the header can't be read;
- * `restricted` is whether it listed the repository as gated or private.
+ * `restricted` is whether it listed the repository as gated or private; `background` marks idle prewarming checks
+ * that yield to interactive and catalog work.
  */
 const CheckHuggingFaceRepository = Rpc.make("CheckHuggingFaceRepository", {
   payload: Schema.Struct({
@@ -155,6 +156,7 @@ const CheckHuggingFaceRepository = Rpc.make("CheckHuggingFaceRepository", {
     commit: NonEmptyString,
     architecture: optional(NonEmptyString),
     restricted: Schema.Boolean,
+    background: Schema.optional(Schema.Boolean),
   }),
   success: HuggingFaceRepositoryCheckSchema,
   error: ModelCandidateError,

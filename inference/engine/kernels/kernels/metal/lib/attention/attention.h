@@ -1606,6 +1606,16 @@ inline void prefill_decode(affine_history history, history_window window, decode
 // scratch as history holds them, from the one encoding the history policy
 // appends at the row's destination (`hold`). A layer without fresh rows
 // prepares only queries.
+template <typename Operand>
+inline Operand prefill_operand(float v) {
+    if constexpr (metal::is_same<Operand, half>::value
+        && !metal::is_same<activation::Act, element::F16>::value) {
+        if (metal::isfinite(v))
+            v = metal::clamp(v, -65504.0f, 65504.0f);
+    }
+    return Operand(v);
+}
+
 template <uint QT, class Planes>
 inline void prefill_prepare(Planes planes, device const Scalar *query,
     device const Scalar *key, device const Scalar *value, device const float *query_norm,
@@ -1647,8 +1657,9 @@ inline void prefill_prepare(Planes planes, device const Scalar *query,
         for (uint g = 0; g < G; ++g) {
             const ulong head = row * KV * G + kv_head * G + g;
             head_rotary<ATTENTION_QUERY_NORM>(query + head * ATTENTION_QUERY_STRIDE, query_norm, table, epsilon, lane, x);
-            for (uint i = 0; i < E; ++i)
-                queries[head * W + lane * E + i] = Operand(activation::Act::round(x[i]));
+            for (uint i = 0; i < E; ++i) {
+                queries[head * W + lane * E + i] = prefill_operand<Operand>(activation::Act::round(x[i]));
+            }
         }
     }
     if (!ATTENTION_FRESH)
@@ -1666,8 +1677,8 @@ inline void prefill_prepare(Planes planes, device const Scalar *query,
     if (inject_only)
         return;
     for (uint i = 0; i < E; ++i) {
-        keys[source + lane * E + i] = Operand(x[i]);
-        values[source + lane * E + i] = Operand(y[i]);
+        keys[source + lane * E + i] = prefill_operand<Operand>(x[i]);
+        values[source + lane * E + i] = prefill_operand<Operand>(y[i]);
     }
 }
 
@@ -4083,7 +4094,7 @@ inline void decode_matrix_fresh(threadgroup Operand *region, device const Scalar
         for (uint i = 0; i < E; ++i) {
             const uint column = lane * E + i;
             if (column >= col0 && column < col0 + WC)
-                region[k * PITCH + column - col0] = Operand(x[i]);
+                region[k * PITCH + column - col0] = prefill_operand<Operand>(x[i]);
         }
     }
 }
@@ -4241,7 +4252,7 @@ inline void decode_matrix(History history, device const Scalar *query, device co
                     for (uint i = 0; i < E; ++i)
                         if (slice == 0)
                             queries[((team - batch) * ROWS + g) * W + lane * E + i] =
-                                KeyOperand(activation::Act::round(x[i]));
+                                prefill_operand<KeyOperand>(activation::Act::round(x[i]));
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4268,7 +4279,7 @@ inline void decode_matrix(History history, device const Scalar *query, device co
             }
             ATTENTION_UNROLL
             for (uint i = 0; i < E; ++i)
-                queries[g * W + lane * E + i] = KeyOperand(activation::Act::round(x[i]));
+                queries[g * W + lane * E + i] = prefill_operand<KeyOperand>(activation::Act::round(x[i]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -4623,27 +4634,64 @@ inline void decode_matrix(History history, device const Scalar *query, device co
         }
     }
 
-    // One team already has the partition result. Publish each matrix lane's
-    // two columns directly, avoiding the shared F32 merge tile.
+    // One team already has the partition result. Stage each simdgroup's output
+    // fragments through its own share of `middle` with `simdgroup_store` and
+    // publish coalesced rows to `partials` (avoiding direct `thread_elements()`
+    // scattered device stores, which intermittently drop upper-half-simdgroup
+    // stores on Apple M5 Pro / Metal 4).
     if (DIRECT) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint live_rows = uint(metal::min(ulong(TOKENS), rows - row0)) * GROUP;
+        constexpr uint STAGE_BYTES = PACKED ? PACKED_TILE_BYTES : TILE_BYTES;
+        constexpr uint PER_SIMD_FLOATS = STAGE_BYTES / (SIMDS * 4);
+        constexpr uint CHUNK_DB = (PER_SIMD_FLOATS / 64) < DB ? (PER_SIMD_FLOATS / 64) : DB;
+        static_assert(CHUNK_DB >= 1, "each simdgroup stages at least one 8x8 output tile");
+        threadgroup float *stage = reinterpret_cast<threadgroup float *>(middle) + simd * (CHUNK_DB * 64);
         ATTENTION_UNROLL
         for (uint b = 0; b < RB; ++b) {
-            const uint r = (PACKED ? team * GROUP + head_base : 0) + b * 8 + fm;
-            if ((PACKED && (head_base + b * 8 + fm >= G || row0 + team >= rows)) || (!PACKED && r >= live_rows))
-                continue;
-            const ulong output_row = row0 + (PACKED ? team : r / GROUP);
-            const uint output_head = head_base + (PACKED ? b * 8 + fm : r % GROUP);
-            const ulong slot = (output_row * KV + kv_head) * G * PARTS + output_head * PARTS + partition;
             ATTENTION_UNROLL
-            for (uint d = 0; d < DB; ++d) {
-                const uint column = col0 + d * 8 + fn;
-                partials[slot * W + column] = output[b][d].thread_elements()[0];
-                partials[slot * W + column + 1] = output[b][d].thread_elements()[1];
+            for (uint d0 = 0; d0 < DB; d0 += CHUNK_DB) {
+                const uint chunk = metal::min(CHUNK_DB, DB - d0);
+                const uint chunk_cols = chunk * 8;
+                ATTENTION_UNROLL
+                for (uint dc = 0; dc < CHUNK_DB; ++dc) {
+                    if (d0 + dc < DB)
+                        simdgroup_store(output[b][d0 + dc], stage + dc * 8, chunk_cols);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint r_off = 0; r_off < 8; ++r_off) {
+                    const uint r = (PACKED ? team * GROUP + head_base : 0) + b * 8 + r_off;
+                    if ((PACKED && (head_base + b * 8 + r_off >= G || row0 + team >= rows))
+                        || (!PACKED && r >= live_rows))
+                        continue;
+                    const ulong output_row = row0 + (PACKED ? team : r / GROUP);
+                    const uint output_head = head_base + (PACKED ? b * 8 + r_off : r % GROUP);
+                    const ulong slot = (output_row * KV + kv_head) * G * PARTS + output_head * PARTS + partition;
+                    device float *dst = partials + slot * W + col0 + d0 * 8;
+                    threadgroup const float *src = stage + r_off * chunk_cols;
+                    for (uint c = lane; c < chunk_cols; c += 32)
+                        dst[c] = src[c];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (slice == 0 && fn == 0) {
-                statistics[slot * 2] = maximum[b];
-                statistics[slot * 2 + 1] = denominator[b];
+            if (slice == 0) {
+                if (fn == 0) {
+                    stage[fm * 2] = maximum[b];
+                    stage[fm * 2 + 1] = denominator[b];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane < 8) {
+                    const uint r = (PACKED ? team * GROUP + head_base : 0) + b * 8 + lane;
+                    if (!((PACKED && (head_base + b * 8 + lane >= G || row0 + team >= rows))
+                          || (!PACKED && r >= live_rows))) {
+                        const ulong output_row = row0 + (PACKED ? team : r / GROUP);
+                        const uint output_head = head_base + (PACKED ? b * 8 + lane : r % GROUP);
+                        const ulong slot = (output_row * KV + kv_head) * G * PARTS + output_head * PARTS + partition;
+                        statistics[slot * 2] = stage[lane * 2];
+                        statistics[slot * 2 + 1] = stage[lane * 2 + 1];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         return;
@@ -4787,8 +4835,8 @@ struct shared_result {
 struct no_shared_result {};
 
 template <uint KEYS, uint PICKS, uint SPAN, bool DIRECT = false, bool ROTATED = false,
-    uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
-inline void decode_shared(dense_history history, device const Scalar *query, device const Scalar *key,
+    uint GROUP_HEADS = ATTENTION_QUERY_GROUP, typename History = dense_history>
+inline void decode_shared(History history, device const Scalar *query, device const Scalar *key,
     device const Scalar *value, device const float *query_norm, device const float *key_norm,
     device const float *value_norm, device const int *rotary_components, device const float *rotary_frequencies,
     device const float *rotary_amplitudes, device const int *coordinates, device const int *visible,
@@ -4797,7 +4845,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
     uint thread_index, uint simd, uint lane, decode_picks picks, rounding::Rounding key_rounding,
     typename metal::conditional<DIRECT, shared_result, no_shared_result>::type direct = {},
     uint head_base = 0u) {
-    typedef dense_history::KeyOperand KeyOperand;
+    typedef typename History::KeyOperand KeyOperand;
     constexpr uint W = ATTENTION_W;
     constexpr uint E = ATTENTION_E;
     constexpr uint KV = SEISMIC_DIM_KV;
@@ -4871,7 +4919,7 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
                 }
                 ATTENTION_UNROLL
                 for (uint i = 0; i < E; ++i)
-                    staged[g * W + lane * E + i] = KeyOperand(activation::Act::round(x[i]));
+                    staged[g * W + lane * E + i] = prefill_operand<KeyOperand>(activation::Act::round(x[i]));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (block * 8 >= chunk && block * 8 < chunk + CHUNK) {
@@ -5108,19 +5156,63 @@ inline void decode_shared(dense_history history, device const Scalar *query, dev
         }
         return;
     }
-    // The block's rows below head_limit publish their partition result: each lane its
-    // two columns of each fragment, the first slice the statistics.
-    if (head < head_limit) {
-        const ulong slot = (row * KV + kv_head) * G * eff_parts + head * eff_parts + partition;
+    // Stage each simdgroup's output fragments through the free `shared` tiles
+    // with `simdgroup_store` and publish coalesced rows to `partials` (avoiding
+    // direct `thread_elements()` scattered device stores, which intermittently
+    // drop upper-half-simdgroup stores on Apple M5 Pro / Metal 4).
+    constexpr uint SHARED_TOTAL_BYTES = KV_TILES * TILE_BYTES + EXCHANGE_BYTES;
+    constexpr bool PARALLEL_STAGE = SHARED_TOTAL_BYTES / (SIMDGROUPS * 4) >= 64;
+    constexpr uint STAGE_PER_SIMD = PARALLEL_STAGE ? SHARED_TOTAL_BYTES / (SIMDGROUPS * 4)
+                                                   : SHARED_TOTAL_BYTES / (COLS * 4);
+    constexpr uint CHUNK_DB = (STAGE_PER_SIMD / 64) < DB ? (STAGE_PER_SIMD / 64) : DB;
+    static_assert(CHUNK_DB >= 1, "each simdgroup stages at least one 8x8 output tile");
+    auto publish_block = [&](threadgroup float *stage) {
         ATTENTION_UNROLL
-        for (uint d = 0; d < DB; ++d) {
-            const uint column = col0 + d * 8 + fn;
-            partials[slot * W + column] = output[d].thread_elements()[0];
-            partials[slot * W + column + 1] = output[d].thread_elements()[1];
+        for (uint d0 = 0; d0 < DB; d0 += CHUNK_DB) {
+            const uint chunk = metal::min(CHUNK_DB, DB - d0);
+            const uint chunk_cols = chunk * 8;
+            ATTENTION_UNROLL
+            for (uint dc = 0; dc < CHUNK_DB; ++dc) {
+                if (d0 + dc < DB)
+                    simdgroup_store(output[d0 + dc], stage + dc * 8, chunk_cols);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint r_off = 0; r_off < 8; ++r_off) {
+                const uint h = head_base + block * 8 + r_off;
+                if (h >= head_limit)
+                    continue;
+                const ulong slot = (row * KV + kv_head) * G * eff_parts + h * eff_parts + partition;
+                device float *dst = partials + slot * W + col0 + d0 * 8;
+                threadgroup const float *src = stage + r_off * chunk_cols;
+                for (uint c = lane; c < chunk_cols; c += 32)
+                    dst[c] = src[c];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (slice == 0 && fn == 0) {
-            statistics[slot * 2] = maximum;
-            statistics[slot * 2 + 1] = denominator;
+        if (slice == 0) {
+            if (fn == 0) {
+                stage[fm * 2] = maximum;
+                stage[fm * 2 + 1] = denominator;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < 8) {
+                const uint h = head_base + block * 8 + lane;
+                if (h < head_limit) {
+                    const ulong slot = (row * KV + kv_head) * G * eff_parts + h * eff_parts + partition;
+                    statistics[slot * 2] = stage[lane * 2];
+                    statistics[slot * 2 + 1] = stage[lane * 2 + 1];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    };
+    if constexpr (PARALLEL_STAGE) {
+        publish_block(reinterpret_cast<threadgroup float *>(shared) + simd * (CHUNK_DB * 64));
+    } else {
+        for (uint b = 0; b < RB; ++b) {
+            if (block == b)
+                publish_block(reinterpret_cast<threadgroup float *>(shared) + slice * (CHUNK_DB * 64));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

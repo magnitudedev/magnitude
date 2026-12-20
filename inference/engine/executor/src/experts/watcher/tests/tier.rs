@@ -130,7 +130,7 @@ fn a_resize_ask_cancels_the_covers_queued_reads() {
     let outstanding = || residency::lock(&harness.watcher.state).prefetch.outstanding();
     eventually("the cover never read ahead", outstanding);
     let asking = shared.clone();
-    let shrink = std::thread::spawn(move || asking.shrink(Evicting::Landed, Candidates::one(1, vec![1]), None).map(drop));
+    let shrink = std::thread::spawn(move || asking.shrink(Evicting::Bank, Candidates::one(1, vec![1]), None).map(drop));
     eventually("the shrink waited for the cover's queued reads", || shrink.is_finished());
     shrink.join().unwrap().expect("the shrink is planned");
     assert!(shared.cover().reading, "the ask pauses the cover");
@@ -897,6 +897,39 @@ fn configure_owned_experts_marks_mirror_policy_dirty_and_syncs_policy_dev() {
     assert_eq!(words[POLICY_OWN_MASKED as usize], 0);
     assert_eq!(words[POLICY_OWN_START as usize], 0);
     assert_eq!(words[POLICY_OWN_END as usize], 0);
+}
+
+#[test]
+fn configure_owned_experts_on_whole_bank_does_not_panic_or_poison() {
+    use magnitude_kernels::constants::{POLICY_OWN_END, POLICY_OWN_MASKED, POLICY_OWN_START};
+
+    let harness = lending_bank(
+        "ep-whole-bank",
+        EXPERTS,
+        2 * EXPERTS as u64,
+        2,
+        STAGING,
+        DECODE,
+        2 * EXPERTS as u32,
+        Placer::Bank,
+        false,
+        0,
+        true,
+    );
+    harness
+        .watcher
+        .configure_owned_experts(Some((4, EXPERTS as u64)))
+        .expect("whole-bank EP ownership configuration must not panic or poison residency lock");
+    for layer in 0..2 {
+        assert_eq!(harness.layers[layer].5.load(POLICY_OWN_MASKED as usize), 1);
+        assert_eq!(harness.layers[layer].5.load(POLICY_OWN_START as usize), 4);
+        assert_eq!(harness.layers[layer].5.load(POLICY_OWN_END as usize), EXPERTS as i32);
+    }
+    harness
+        .watcher
+        .configure_owned_experts(None)
+        .expect("clearing EP ownership on whole bank must succeed");
+    assert!(harness.watcher.shared().fault().is_none());
 }
 
 /// Regression for #527 (0.3.30): right after prefill releases host memory

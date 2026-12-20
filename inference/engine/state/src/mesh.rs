@@ -75,8 +75,9 @@ impl Drop for RequestLease {
 
 use super::{
     BankHandle, Error, GrowthChoice, HistoryDomainId, HistoryDomainKind, OwnedAdvanceBindings,
-    OwnedAdvanceResolution, OwnedStateAdvance, OwnedTailRelocation, RowDemand, SequenceState,
-    StateCheckpoint, StateStore, StoreBindings, StoreCopy,
+    OwnedAdvanceResolution, OwnedChainAdvance, OwnedChainedAdvance, OwnedStateAdvance,
+    OwnedTailRelocation, RowDemand, SequenceState, StateCheckpoint, StateStore, StoreBindings,
+    StoreCopy,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -514,6 +515,46 @@ impl MeshStateStore {
         advance.commit_all()
     }
 
+    /// Prepare a multi-chunk prompt-group chain across all `P` ranks atomically,
+    /// delegating directly to each rank's [`OwnedStateAdvance::chained`] and
+    /// [`OwnedChainedAdvance::chained`] (alternating two recurrent banks across
+    /// arbitrarily many chunks). Failure on any rank or chunk unwinds every
+    /// already-prepared rank and returns the unchanged [`MeshSequenceState`].
+    pub fn prepare_chain(
+        &self,
+        state: MeshSequenceState,
+        chunk_lens: &[usize],
+    ) -> Result<MeshChainAdvance, (MeshSequenceState, Error)> {
+        if !state.belongs_to(self) {
+            return Err((
+                state,
+                Error::Request("sequence state does not belong to this mesh state store".into()),
+            ));
+        }
+        MeshChainAdvance::begin(state, chunk_lens)
+    }
+
+    /// Commit every chunk of `chain` across all `P` ranks atomically.
+    pub fn commit_chain(
+        &self,
+        chain: MeshChainAdvance,
+    ) -> Result<MeshSequenceState, (MeshSequenceState, Error)> {
+        if !chain.belongs_to(self) {
+            return Err((
+                chain.abort(),
+                Error::Request("chain advance does not belong to this mesh state store".into()),
+            ));
+        }
+        Ok(chain.commit_all())
+    }
+
+    /// Abort `chain` across all `P` ranks, releasing every tentative chunk's
+    /// KV claims and alternating recurrent banks and recovering the unchanged
+    /// source [`MeshSequenceState`].
+    pub fn abort_chain(&self, chain: MeshChainAdvance) -> MeshSequenceState {
+        chain.abort()
+    }
+
     /// Abort `advance` across all `P` ranks, releasing every tentative claim
     /// and recovering the unchanged source [`MeshSequenceState`].
     pub fn abort(&self, advance: MeshOwnedAdvance) -> MeshSequenceState {
@@ -650,6 +691,13 @@ impl MeshSequenceState {
 
     pub fn position(&self) -> usize {
         self.ranks.first().position()
+    }
+
+    pub fn supports_unbounded_interior_fork(&self) -> bool {
+        self.ranks
+            .as_slice()
+            .iter()
+            .all(SequenceState::supports_unbounded_interior_fork)
     }
 
     /// Page-rounded row demands for appending `rows` across all ranks
@@ -1081,6 +1129,307 @@ impl MeshOwnedAdvance {
                     request_id,
                 }))
             }
+        }
+    }
+}
+
+/// Per-rank state of one multi-chunk prompt-group chain: chunk 0 is an
+/// [`OwnedStateAdvance`] and chunks `1..K` are [`OwnedChainedAdvance`]s
+/// alternating two recurrent banks.
+struct RankChainAdvance {
+    first: OwnedStateAdvance,
+    rest: Vec<OwnedChainedAdvance>,
+}
+
+impl RankChainAdvance {
+    fn begin(state: SequenceState, chunk_lens: &[usize]) -> Result<Self, (SequenceState, Error)> {
+        let first = OwnedStateAdvance::begin_rows(state, chunk_lens[0], 0, 0)?;
+        let mut rest: Vec<OwnedChainedAdvance> =
+            Vec::with_capacity(chunk_lens.len().saturating_sub(1));
+        for &len in &chunk_lens[1..] {
+            let next = match rest.last() {
+                None => first.chained(len),
+                Some(prev) => prev.chained(len),
+            };
+            match next {
+                Ok(chunk) => rest.push(chunk),
+                Err(error) => {
+                    drop(rest);
+                    return Err((first.abort(), error));
+                }
+            }
+        }
+        Ok(Self { first, rest })
+    }
+
+    fn bindings(&self, chunk: usize) -> OwnedAdvanceBindings<'_> {
+        if chunk == 0 {
+            self.first.bindings()
+        } else {
+            self.rest[chunk - 1].advance.bindings()
+        }
+    }
+
+    fn visible_ranges(
+        &self,
+        chunk: usize,
+        domain: HistoryDomainId,
+        from: usize,
+    ) -> Vec<(usize, usize)> {
+        if chunk == 0 {
+            self.first.visible_ranges(domain, from)
+        } else {
+            self.rest[chunk - 1].advance.visible_ranges(domain, from)
+        }
+    }
+
+    fn domain_span_count(&self, chunk: usize, domain: HistoryDomainId) -> usize {
+        if chunk == 0 {
+            self.first.domain_span_count(domain)
+        } else {
+            self.rest[chunk - 1].advance.domain_span_count(domain)
+        }
+    }
+
+    fn belongs_to(&self, store: &Rc<StateStore>) -> bool {
+        self.first.belongs_to(store)
+    }
+
+    fn abort(self) -> SequenceState {
+        let Self { first, rest } = self;
+        drop(rest);
+        first.abort()
+    }
+
+    fn commit(self) -> SequenceState {
+        let Self { first, rest } = self;
+        let mut chain = OwnedChainAdvance::begin(first)
+            .unwrap_or_else(|(_, e)| panic!("invariant violated: RankChainAdvance first chunk is uncommitted: {e}"));
+        for chunk in rest {
+            chain
+                .join(chunk)
+                .unwrap_or_else(|(_, e)| panic!("invariant violated: RankChainAdvance chunk join failed: {e}"));
+        }
+        chain.commit()
+    }
+}
+
+/// One logical multi-chunk prompt-group chain spanning all `P >= 1` ranks.
+///
+/// Wraps each rank's [`OwnedStateAdvance`] + [`OwnedChainedAdvance`]s so
+/// `ShardedMeshExecutor` can execute `K` prompt chunks layer-major (sweeping
+/// streamed experts once across all `K` chunks) while alternating two recurrent
+/// banks and committing or aborting all `K` chunks atomically across all `P`
+/// ranks.
+pub struct MeshChainAdvance {
+    ranks: PerRank<RankChainAdvance>,
+    placement: Rc<MeshPlacement>,
+    committed_tokens: Vec<u64>,
+    request_id: Option<Rc<RequestLease>>,
+    base_position: usize,
+    chunk_lens: Vec<usize>,
+    chunk_offsets: Vec<usize>,
+}
+
+impl MeshChainAdvance {
+    /// Stable logical request ID carried by this chain (`0` when request
+    /// lifecycle hooks are uninstalled).
+    pub fn request_id(&self) -> u64 {
+        self.request_id.as_ref().map_or(0, |lease| lease.id)
+    }
+
+    /// Number of chained chunks (`>= 1`).
+    pub fn len(&self) -> usize {
+        self.chunk_lens.len()
+    }
+
+    /// Whether the chain has zero chunks (always `false` for constructed chains).
+    pub fn is_empty(&self) -> bool {
+        self.chunk_lens.is_empty()
+    }
+
+    /// Starting sequence position of `chunk` (`0..self.len()`).
+    pub fn chunk_position(&self, chunk: usize) -> usize {
+        self.base_position + self.chunk_offsets[chunk]
+    }
+
+    /// Token offset within the chain's concatenated token slice for `chunk`.
+    pub fn chunk_offset(&self, chunk: usize) -> usize {
+        self.chunk_offsets[chunk]
+    }
+
+    /// Token count of `chunk`.
+    pub fn chunk_len(&self, chunk: usize) -> usize {
+        self.chunk_lens[chunk]
+    }
+
+    /// Trailing up to `max_context` committed tokens prior to this chain.
+    pub fn recent_ngram_tokens(&self, max_context: usize) -> &[u64] {
+        let start = self.committed_tokens.len().saturating_sub(max_context);
+        &self.committed_tokens[start..]
+    }
+
+    /// Advance bindings for `(chunk, rank)`.
+    pub fn bindings(&self, chunk: usize, rank: usize) -> OwnedAdvanceBindings<'_> {
+        self.ranks
+            .get(rank)
+            .expect("rank index within mesh rank count")
+            .bindings(chunk)
+    }
+
+    /// Visible history ranges for `(chunk, rank, domain)` starting at `from`.
+    pub fn visible_ranges(
+        &self,
+        chunk: usize,
+        rank: usize,
+        domain: HistoryDomainId,
+        from: usize,
+    ) -> Vec<(usize, usize)> {
+        self.ranks
+            .get(rank)
+            .expect("rank index within mesh rank count")
+            .visible_ranges(chunk, domain, from)
+    }
+
+    /// Span count of `domain`'s visible history for `(chunk, rank)`.
+    pub fn domain_span_count(
+        &self,
+        chunk: usize,
+        rank: usize,
+        domain: HistoryDomainId,
+    ) -> usize {
+        self.ranks
+            .get(rank)
+            .expect("rank index within mesh rank count")
+            .domain_span_count(chunk, domain)
+    }
+
+    fn begin(
+        state: MeshSequenceState,
+        chunk_lens: &[usize],
+    ) -> Result<Self, (MeshSequenceState, Error)> {
+        if chunk_lens.is_empty() || chunk_lens.contains(&0) {
+            return Err((
+                state,
+                Error::Request("chain advance requires at least one non-empty chunk".into()),
+            ));
+        }
+        let base_position = state.position();
+        let mut chunk_offsets = Vec::with_capacity(chunk_lens.len());
+        let mut off = 0usize;
+        for &len in chunk_lens {
+            chunk_offsets.push(off);
+            off = off.saturating_add(len);
+        }
+        let MeshSequenceState {
+            ranks,
+            placement,
+            committed_tokens,
+            request_id,
+        } = state;
+        match ranks {
+            PerRank::Single(single) => match RankChainAdvance::begin(single, chunk_lens) {
+                Ok(chain) => Ok(Self {
+                    ranks: PerRank::Single(chain),
+                    placement,
+                    committed_tokens,
+                    request_id,
+                    base_position,
+                    chunk_lens: chunk_lens.to_vec(),
+                    chunk_offsets,
+                }),
+                Err((single, error)) => Err((
+                    MeshSequenceState {
+                        ranks: PerRank::Single(single),
+                        placement,
+                        committed_tokens,
+                        request_id,
+                    },
+                    error,
+                )),
+            },
+            PerRank::Multi(states) => {
+                let total = states.len();
+                debug_assert_eq!(total, placement.rank_count());
+                let mut prepared = Vec::with_capacity(total);
+                let mut iter = states.into_iter();
+                while let Some(rank_state) = iter.next() {
+                    match RankChainAdvance::begin(rank_state, chunk_lens) {
+                        Ok(chain) => prepared.push(chain),
+                        Err((failed_state, error)) => {
+                            let mut recovered = Vec::with_capacity(total);
+                            for chain in prepared {
+                                recovered.push(chain.abort());
+                            }
+                            recovered.push(failed_state);
+                            recovered.extend(iter);
+                            return Err((
+                                MeshSequenceState {
+                                    ranks: PerRank::Multi(recovered),
+                                    placement,
+                                    committed_tokens,
+                                    request_id,
+                                },
+                                error,
+                            ));
+                        }
+                    }
+                }
+                Ok(Self {
+                    ranks: PerRank::Multi(prepared),
+                    placement,
+                    committed_tokens,
+                    request_id,
+                    base_position,
+                    chunk_lens: chunk_lens.to_vec(),
+                    chunk_offsets,
+                })
+            }
+        }
+    }
+
+    fn belongs_to(&self, store: &MeshStateStore) -> bool {
+        if !Rc::ptr_eq(&self.placement, &store.placement) {
+            return false;
+        }
+        let chains = self.ranks.as_slice();
+        let stores = store.ranks.as_slice();
+        chains.len() == stores.len()
+            && chains
+                .iter()
+                .zip(stores)
+                .all(|(chain, bindings)| chain.belongs_to(&bindings.store))
+    }
+
+    fn abort(self) -> MeshSequenceState {
+        let Self {
+            ranks,
+            placement,
+            committed_tokens,
+            request_id,
+            ..
+        } = self;
+        MeshSequenceState {
+            ranks: ranks.map(RankChainAdvance::abort),
+            placement,
+            committed_tokens,
+            request_id,
+        }
+    }
+
+    fn commit_all(self) -> MeshSequenceState {
+        let Self {
+            ranks,
+            placement,
+            committed_tokens,
+            request_id,
+            ..
+        } = self;
+        MeshSequenceState {
+            ranks: ranks.map(RankChainAdvance::commit),
+            placement,
+            committed_tokens,
+            request_id,
         }
     }
 }
@@ -2180,5 +2529,71 @@ mod tests {
             *closed.borrow(),
             vec![forked_id, tx_abort_id, orig_b_id, orig_a_id]
         );
+    }
+
+    #[test]
+    fn mesh_chain_advance_alternates_recurrent_banks_and_commits_or_aborts_atomically() {
+        let own0 = OwnDevice::cpu();
+        let own1 = OwnDevice::cpu();
+        let specs = vec![ComponentSpec {
+            shape: vec![4, 16],
+            dtype: DType::F32,
+        }];
+        let banks = BankCapacity {
+            active: 2,
+            in_flight: 4,
+            retained: 1,
+        };
+        let b0 = make_rank_store(&own0, 128, 128, 4, 16, specs.clone(), banks).unwrap();
+        let b1 = make_rank_store(&own1, 128, 128, 4, 16, specs, banks).unwrap();
+        let mut mesh = MeshStateStore::new(vec![b0, b1]).unwrap();
+        let seq = mesh.create().unwrap();
+
+        // Provision KV + 2 alternating recurrent banks for 4 chained chunks (total 20 rows).
+        mesh.provision(&seq.demands(20), 2).unwrap();
+        let chain = mesh
+            .prepare_chain(seq, &[6, 6, 6, 2])
+            .unwrap_or_else(|(_, e)| panic!("prepare_chain failed: {e}"));
+        assert_eq!(chain.len(), 4);
+        assert_eq!(chain.chunk_position(0), 0);
+        assert_eq!(chain.chunk_position(1), 6);
+        assert_eq!(chain.chunk_position(2), 12);
+        assert_eq!(chain.chunk_position(3), 18);
+
+        // Verify recurrent banks alternate cleanly across both ranks:
+        // chunk 0: accepted -> bank A
+        // chunk 1: bank A -> bank B (distinct from accepted and A)
+        // chunk 2: bank B -> bank A
+        // chunk 3: bank A -> bank B
+        for rank in 0..2 {
+            let b0 = chain.bindings(0, rank);
+            let b1 = chain.bindings(1, rank);
+            let b2 = chain.bindings(2, rank);
+            let b3 = chain.bindings(3, rank);
+            assert_eq!(b1.previous_bank, b0.following_bank);
+            assert_ne!(b1.following_bank, b0.previous_bank);
+            assert_ne!(b1.following_bank, b0.following_bank);
+            assert_eq!(b2.previous_bank, b1.following_bank);
+            assert_eq!(b2.following_bank, b0.following_bank);
+            assert_eq!(b3.previous_bank, b2.following_bank);
+            assert_eq!(b3.following_bank, b1.following_bank);
+        }
+
+        // Abort leaves source untouched at position 0.
+        let seq = mesh.abort_chain(chain);
+        assert_eq!(seq.position(), 0);
+
+        // Re-prepare and commit atomically advances both ranks to position 20.
+        mesh.provision(&seq.demands(20), 2).unwrap();
+        let chain = mesh
+            .prepare_chain(seq, &[6, 6, 6, 2])
+            .unwrap_or_else(|(_, e)| panic!("prepare_chain retry failed: {e}"));
+        let seq = mesh
+            .commit_chain(chain)
+            .unwrap_or_else(|(_, e)| panic!("commit_chain failed: {e}"));
+        assert_eq!(seq.position(), 20);
+        assert_eq!(seq.rank(0).unwrap().position(), 20);
+        assert_eq!(seq.rank(1).unwrap().position(), 20);
+        seq.close();
     }
 }

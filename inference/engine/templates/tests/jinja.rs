@@ -197,6 +197,29 @@ fn object_filters_do_not_shadow_object_keys() {
     );
 }
 
+/// A float is written as Python writes it, in `tojson` and in output: the
+/// shortest digits that read back as the same value.
+#[test]
+fn floats_are_written_with_the_shortest_digits_that_read_back() {
+    assert_eq!(
+        render(
+            "{{ [37.566535, 126.9779692, 1234567.89, 2.0, 0.1] | tojson }} \
+             {{ {'lat': 37.566535} | tojson }} {{ 126.9779692 | string }} \
+             {{ 126.9779692 }} {{ 'x=' ~ 126.9779692 }} {{ [126.9779692, 2.0] | join(',') }} \
+             {{ 0.1 + 0.2 }}"
+        ),
+        "[37.566535, 126.9779692, 1234567.89, 2.0, 0.1] {\"lat\": 37.566535} 126.9779692 \
+         126.9779692 x=126.9779692 126.9779692,2.0 0.30000000000000004"
+    );
+    assert_eq!(
+        render(
+            "{{ [1000000000000000.0, 10000000000000000.0, 0.0001, 0.00001, 0.00000015] | tojson }} \
+             {{ 0.00000015 }} {{ 100000000000000000000.0 }}"
+        ),
+        "[1000000000000000.0, 1e+16, 0.0001, 1e-05, 1.5e-07] 1.5e-07 1e+20"
+    );
+}
+
 #[test]
 fn tojson_sort_keys_and_from_json_roundtrip() {
     assert_eq!(
@@ -224,6 +247,23 @@ fn select_reject_tests_and_array_filters() {
              {{ [{'n': 2}, {'n': 5}] | sum(attribute='n', start=1) }}"
         ),
         "1,a 2 1,3 1,2 1,2,4 1 y True False True 8"
+    );
+}
+
+/// `map` with a filter name applies that filter to each item and passes it
+/// the arguments after the name.
+#[test]
+fn map_applies_a_filter_by_name_to_each_item() {
+    assert_eq!(
+        render(
+            "{{ ['string', 'null'] | map('upper') | list | tojson }} \
+             {{ [' a ', 'b '] | map('trim') | join('|') }} \
+             {{ ['a b', 'c d'] | map('replace', ' ', '_') | join(',') }} \
+             {{ ['1', '2'] | map('int') | sum }} \
+             {{ [[1, 2], [3]] | map('length') | join(',') }} \
+             {{ [{'a': 1}, {'a': 2}] | map(attribute='a') | map('string') | join('+') }}"
+        ),
+        "[\"STRING\", \"NULL\"] a|b a_b,c_d 3 2,1 1+2"
     );
 }
 

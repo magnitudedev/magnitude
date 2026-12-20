@@ -26,6 +26,7 @@ namespace select {
 constant constexpr int softmax = 0;
 constant constexpr int sigmoid = 1;
 constant constexpr int sqrt_softplus = 2;
+constant constexpr int sigmoid_logit_bias = 3;
 
 constant constexpr int no_normalization = 0;
 constant constexpr int sum = 1;
@@ -57,7 +58,7 @@ inline void scores(int function, thread float (&values)[P], uint held) {
         _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < P; ++i)
             values[i] = values[i] / total;
-    } else if (function == sigmoid) {
+    } else if (function == sigmoid || function == sigmoid_logit_bias) {
         _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < P; ++i)
             values[i] = 1.0f / (1.0f + metal::exp(-values[i]));
@@ -123,12 +124,17 @@ inline Selected<K> rank(int function, Logit logit, Bias bias, uint lane, Keys ke
     // Every loop over a register array unrolls: a dynamically indexed array
     // lives in stack memory.
     _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < P; ++i)
-        score[i] = i < held ? logit(lane + 32u * i) : 0.0f;
+    for (uint i = 0; i < P; ++i) {
+        const float v = i < held ? logit(lane + 32u * i) : 0.0f;
+        score[i] = v;
+        ranked[i] = v;
+    }
     scores<P>(function, score, held);
     _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < P; ++i)
-        ranked[i] = i < held ? selection::ranked(score[i] + bias(int(lane + 32u * i))) : excluded();
+    for (uint i = 0; i < P; ++i) {
+        const float base = function == sigmoid_logit_bias ? ranked[i] : score[i];
+        ranked[i] = i < held ? selection::ranked(base + bias(int(lane + 32u * i))) : excluded();
+    }
     _Pragma("clang loop unroll(full)")
     for (uint i = 0; i < P; ++i)
         if (i < held)

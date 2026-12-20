@@ -579,7 +579,7 @@ fn count_untuned_records_zero_parameter_tuned_entries_without_duplicating_parame
         TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         invocations,
     );
-    let mut tuning = Tuning::Tuner(tuner);
+    let mut tuning = Tuning::Tuner(Box::new(tuner));
     let mut spec = Specializer::count_untuned(&device, Default::default());
 
     let group_case = RoutedGroupTuning {
@@ -628,7 +628,8 @@ fn count_untuned_records_zero_parameter_tuned_entries_without_duplicating_parame
             .any(|request| request.entry == "dense_output"),
         "parameterized dense_output must not be duplicated in UntunedEntries"
     );
-    let tuner = tuning.into_tuner().census(untuned).unwrap();
+    let mut tuner = tuning.into_tuner();
+    tuner.enter_census(untuned).unwrap();
     assert!(
         recorder
             .0
@@ -989,7 +990,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
         image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
-    let statics = [("H", 8), ("F", 16), ("DS", 0), ("DB", 0)]
+    let statics = [("H", 8), ("SN", 1), ("IN", 0), ("F", 16), ("DS", 0), ("DB", 0)]
         .into_iter()
         .fold(NativeSpecialization::new(), |spec, (name, value)| {
             spec.with_static(name, value)
@@ -1254,8 +1255,13 @@ impl EntryTuning for FakeCase {
             panic!("the engine holds candidates to fidelity margin, not {validation:?}")
         };
         assert_eq!(activation, Some(DType::BF16));
+        let mut case = self.clone();
+        for (name, value) in statics.params() {
+            case.defaults.params.insert(name.clone(), *value);
+            case.chosen.params.insert(name.clone(), *value);
+        }
         Ok(Box::new(FakeSearch {
-            case: self.clone(),
+            case,
             margin_bits,
             specs: Vec::new(),
             formed: false,
@@ -3358,25 +3364,36 @@ fn units_measure_baselines_before_search() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let first_candidate = pieces
-        .iter()
-        .position(|(_, stage)| *stage != seismic::Stage::Discovery)
-        .expect("a candidate is measured");
     assert!(
-        pieces[first_candidate..]
-            .iter()
-            .all(|(_, stage)| *stage != seismic::Stage::Discovery)
+        pieces.iter().any(|(_, stage)| *stage != seismic::Stage::Discovery),
+        "at least one candidate is measured: {pieces:?}"
     );
-    assert!(
-        pieces[..first_candidate]
+    for unit in ["small", "large"] {
+        let unit_stages: Vec<_> = pieces
             .iter()
-            .any(|(binding, _)| binding == "small")
-    );
-    assert!(
-        pieces[..first_candidate]
+            .filter(|(binding, _)| binding == unit)
+            .map(|(_, stage)| *stage)
+            .collect();
+        let first_discovery = unit_stages
             .iter()
-            .any(|(binding, _)| binding == "large")
-    );
+            .position(|stage| *stage == seismic::Stage::Discovery)
+            .unwrap_or_else(|| panic!("{unit} must measure a discovery baseline: {unit_stages:?}"));
+        if let Some(first_search) = unit_stages
+            .iter()
+            .position(|stage| *stage != seismic::Stage::Discovery)
+        {
+            assert!(
+                first_discovery < first_search,
+                "{unit} must measure discovery before candidate search: {unit_stages:?}"
+            );
+            assert!(
+                unit_stages[first_search..]
+                    .iter()
+                    .all(|stage| *stage != seismic::Stage::Discovery),
+                "{unit} must complete discovery before candidate search: {unit_stages:?}"
+            );
+        }
+    }
     let shares = tuner
         .conclude()
         .iter()
@@ -3395,7 +3412,9 @@ fn units_measure_baselines_before_search() {
 /// keeps the key.
 #[test]
 fn stored_attention_choice_must_admit_every_served_span_class() {
-    use super::attention::{AttentionMix, AttentionPrefillK8V4Tuning, PrefillListing};
+    use super::attention::{
+        AttentionMix, AttentionPrefillK8V4Tuning, AttentionSelection, PrefillListing,
+    };
     let Some(device) = metal() else { return };
     let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
@@ -3437,7 +3456,7 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
         scopes: Vec::new(),
         epsilon: 1.0e-5,
         window: None,
-        selection: None,
+        selection: AttentionSelection::None,
         picked: None,
     });
     let implementation = seismic::generated::native_implementation::<
@@ -4443,11 +4462,15 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
                 experts,
                 selected: 2,
                 intermediate: features,
+                routed_input: None,
                 router: Router {
                     weight: descriptor(&name("ffn_gate_inp"), &[experts, hidden]),
                     input: RouterInput::Operator,
                     score,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::Sum,
                     scale: 1.0,
@@ -5081,17 +5104,15 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
             TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             invocations,
         );
-        let mut count_tuning = Tuning::Tuner(tuner);
+        let mut count_tuning = Tuning::Tuner(Box::new(tuner));
         let mut count_spec = Specializer::count(&device);
         for (served, case) in callers {
             count_spec
                 .tuned_ranges(&mut count_tuning, served.clone(), case.clone())
                 .unwrap();
         }
-        let tuner = count_tuning
-            .into_tuner()
-            .census(UntunedEntries::default())
-            .unwrap();
+        let mut tuner = count_tuning.into_tuner();
+        tuner.enter_census(UntunedEntries::default()).unwrap();
         let mut census_tuning = Tuning::Tuner(tuner);
         let mut census_spec = Specializer::count(&device);
         for (served, case) in callers {
@@ -5099,8 +5120,9 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
                 .tuned_ranges(&mut census_tuning, served.clone(), case.clone())
                 .unwrap();
         }
-        let tuner = census_tuning.into_tuner().search().unwrap();
-        tuner.conclude()
+        let mut tuner = census_tuning.into_tuner();
+        tuner.run_search().unwrap();
+        (*tuner).conclude()
     };
 
     let make_case = |bindings: &str| {
@@ -5817,16 +5839,20 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
             router_norm: false,
             shared_output_norm_epsilon: None,
             expert_output_norm_epsilon: None,
+            latent_norm_epsilon: None,
+            shortcut_norm_epsilon: None,
             input_basis: false,
         },
         norm: bf16,
         plain_input: false,
+        shortcut_norm: None,
         router_norm: bf16,
         router: bf16,
         expert_gate: Some(bf16),
         expert_up: bf16,
         expert_down: bf16,
         latent: None,
+        latent_norm: None,
         shared: None,
         shared_output_norm: None,
         expert_output_norm: None,
@@ -5878,4 +5904,203 @@ fn expert_owned_routed_kernels_separate_global_and_local_experts() {
     assert!(!gate_up.bindings().contains(",E="));
     assert!(!up.bindings().contains(",E="));
     assert!(!down.bindings().contains(",E="));
+}
+
+/// Regression for Wave-1 budget starvation vs Wave-2 `recount()` starvation:
+/// 1. Wave 1 keeps its full `settings.budget` even when provisional `follows`
+///    dependants exist (`!tuner.provisional.is_empty()`), so slow-compiling
+///    tail Wave-1 units are never starved into unqualified fallback.
+/// 2. When Wave 1 exhausts `settings.budget` and leaves stale `follows`
+///    dependants (`tuner.stale()`), Wave-2 `recount()` still receives its
+///    additive bounded grace window (`min(budget / 10, 6 s)`) and qualifies
+///    the recounted dependant.
+#[test]
+fn recount_grace_preserves_full_wave1_budget_and_qualifies_stale_wave2_dependants() {
+    assert_eq!(recount_grace_for(Duration::ZERO), Duration::ZERO);
+    assert_eq!(recount_grace_for(Duration::from_secs(20)), Duration::from_secs(2));
+    assert_eq!(recount_grace_for(Duration::from_secs(60)), Duration::from_secs(6));
+    assert_eq!(recount_grace_for(Duration::from_secs(120)), Duration::from_secs(6));
+
+    let Some(device) = metal() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let recorder = Recorder::default();
+    let budget = Duration::from_secs(30);
+    let settings = TuningSettings {
+        budget,
+        ..TuningSettings::STANDARD
+    };
+    let limits = TuningLimits {
+        max_rows: 64,
+        max_pass_rows: 64,
+        max_projected_rows: 8,
+        context_tokens: 256,
+        image_cells: 0,
+    };
+    let implementation = dense_output_implementation(&device);
+    let statics = [("H", 8), ("SN", 1), ("IN", 0), ("F", 16), ("DS", 0), ("DB", 0)]
+        .into_iter()
+        .fold(NativeSpecialization::new(), |spec, (name, value)| {
+            spec.with_static(name, value)
+        });
+    let mut prerequisite = FakeCase::new(&implementation, &statics, "prerequisite");
+    prerequisite.chosen.params.insert("LANES".into(), 32);
+    let mut dependant = FakeCase::new(&implementation, &statics, "dependant");
+    dependant.bindings = "dependant".into();
+    let mut invocations = fixture_invocations(&prerequisite, &statics, limits);
+    fixture_add(&mut invocations, &dependant, &statics, limits);
+    let key = unit_key("dense_output", prerequisite.bindings(), &statics);
+
+    let mut tuner = Tuner::count(
+        &charges,
+        TuningContext {
+            definition: &definition,
+            weights: &ZeroTuningWeights,
+            observer: &recorder,
+            cache: None,
+            numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+            settings,
+        },
+        limits,
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+        invocations,
+    );
+    let walk = |tuner: &mut Tuner<'_>| {
+        tuner.tune(&prerequisite, &implementation, &statics).unwrap();
+        let fixed = tuner
+            .following(&key, &implementation, statics.clone())
+            .unwrap();
+        tuner.tune(&dependant, &implementation, &fixed).unwrap();
+        fixed
+    };
+
+    // Wave 1: dependant is provisional against prerequisite's canonical default.
+    walk(&mut tuner);
+    let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
+    walk(&mut tuner);
+    assert!(
+        !tuner.provisional.is_empty(),
+        "Wave 1 must record provisional follows dependants"
+    );
+    let mut tuner = tuner.search().unwrap();
+    let wave1_budget_seconds = tuner
+        .spent
+        .as_ref()
+        .expect("Wave 1 search records BudgetReport")
+        .budget_seconds;
+    assert!(
+        wave1_budget_seconds >= budget.as_secs_f64(),
+        "Wave 1 must keep its full budget (>= {:.1} s) even with provisional dependants, got {wave1_budget_seconds:.3} s",
+        budget.as_secs_f64()
+    );
+    assert!(tuner.stale(), "prerequisite promoting LANES must leave dependant stale");
+
+    // Simulate Wave 1 having consumed the entire original 30 s deadline.
+    tuner.started = Instant::now() - Duration::from_secs(40);
+    tuner.deadline = budget;
+    let mut tuner = tuner.recount();
+    let wave2_budget = optional_search_budget(tuner.started, tuner.deadline, tuner.cutoff);
+    let wave2_remaining = wave2_budget.saturating_sub(tuner.started.elapsed());
+    assert!(
+        wave2_remaining >= Duration::from_secs(2)
+            && wave2_remaining <= recount_grace_for(budget) + Duration::from_millis(100),
+        "recount() must grant bounded ~3 s Wave-2 grace on a 30 s budget, got {wave2_remaining:?}"
+    );
+
+    // Wave 2: recounts and qualifies the stale dependant at LANES=32.
+    let recounted = walk(&mut tuner);
+    assert_eq!(recounted.param("LANES"), Some(32));
+    let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
+    walk(&mut tuner);
+    let tuner = tuner.search().unwrap();
+    assert!(!tuner.stale());
+    let concluded = tuner.conclude();
+    let wave2_dependant = concluded
+        .iter()
+        .rev()
+        .find(|entry| entry.bindings == "dependant")
+        .expect("Wave 2 must conclude the recounted dependant");
+    assert_eq!(wave2_dependant.overall.params.get("LANES"), Some(&32));
+    assert!(
+        wave2_dependant.qualified,
+        "stale dependant must qualify in Wave 2 recount grace window"
+    );
+    assert_eq!(wave2_dependant.stop, Some(SearchStop::Exhausted));
+}
+
+/// `recount()` only extends `deadline` when remaining budget fell below
+/// `recount_grace_for(budget)`, grants zero grace on a zero-budget run, and
+/// never overrides an expired explicit outer `cutoff`.
+#[test]
+fn recount_grace_does_not_inflate_remaining_budget_and_respects_cutoff() {
+    let Some(device) = metal() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let make_tuner = |budget: Duration| {
+        let mut tuner = Tuner::count(
+            &charges,
+            TuningContext {
+                definition: &definition,
+                weights: &ZeroTuningWeights,
+                observer: &UnreportedTuning,
+                cache: None,
+                numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+                settings: TuningSettings {
+                    budget,
+                    ..TuningSettings::STANDARD
+                },
+            },
+            LIMITS,
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+            Default::default(),
+        );
+        tuner.phase = Phase::Searched;
+        tuner
+    };
+
+    // Plenty of budget left (20 s > 3 s grace): deadline must stay unchanged.
+    let mut tuner = make_tuner(Duration::from_secs(30));
+    tuner.started = Instant::now() - Duration::from_secs(10);
+    tuner.deadline = Duration::from_secs(30);
+    let recounted = tuner.recount();
+    assert_eq!(recounted.deadline, Duration::from_secs(30));
+
+    // Zero budget: zero grace added.
+    let mut zero = make_tuner(Duration::ZERO);
+    zero.started = Instant::now() - Duration::from_secs(5);
+    zero.deadline = Duration::ZERO;
+    let recounted_zero = zero.recount();
+    assert_eq!(recounted_zero.deadline, Duration::ZERO);
+
+    // Expired explicit outer cutoff still caps optional_search_budget to zero remaining.
+    let mut capped = make_tuner(Duration::from_secs(30));
+    let started = Instant::now() - Duration::from_secs(40);
+    capped.started = started;
+    capped.deadline = Duration::from_secs(30);
+    capped.cutoff = Some(started + Duration::from_secs(20));
+    let recounted_capped = capped.recount();
+    let capped_budget = optional_search_budget(
+        recounted_capped.started,
+        recounted_capped.deadline,
+        recounted_capped.cutoff,
+    );
+    assert_eq!(
+        capped_budget.saturating_sub(recounted_capped.started.elapsed()),
+        Duration::ZERO,
+        "expired outer cutoff must still cap Wave-2 optional search budget"
+    );
 }

@@ -17,7 +17,7 @@ mod probe;
 mod storage;
 mod volume;
 
-pub use platform::cached_pages;
+pub use platform::{bypass_file_cache, cached_pages, release_file_cache, STREAM_CACHE_NEEDS_RELEASE};
 pub use probe::{Curve, Lone, Point, Urgent};
 pub use storage::{StorageProbe, FULL_DEPTH, FULL_READ, LONE_READ, STORAGE_PROBE_BYTES};
 pub use volume::{adopt_earlier, adopt_volume, link_shape, probe_volume, read_cores, EarlierChoice, Shape};

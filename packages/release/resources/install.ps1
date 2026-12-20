@@ -278,15 +278,24 @@ public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UInt
     [Console]::Error.WriteLine('Could not announce the PATH change; sign out and back in if new terminals do not find magnitude.')
   }
 }
-# The desktop installer publishes its launcher only into a folder that this user alone may access (a protected
-# DACL with one inheritable full-control entry), so the CLI-only install gives the shared slot the same DACL.
+# The desktop installer publishes its launcher only into a private folder (protected DACL granting full control
+# to this user plus SYSTEM and BUILTIN\Administrators so AV filter drivers and OS services can inspect renames
+# while other local users remain excluded), so the CLI-only install gives the shared slot the same DACL.
 function Initialize-CommandDirectory {
   [IO.Directory]::CreateDirectory($commandDirectory) | Out-Null
   $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $system = New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+  $admins = New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
   $security = New-Object Security.AccessControl.DirectorySecurity
   $security.SetOwner($user)
   $security.SetAccessRuleProtection($true, $false)
   $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  if ($user -ne $system) {
+    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($system, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  }
+  if ($user -ne $admins) {
+    $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($admins, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+  }
   # Set-Acl also writes the audit list, which needs a privilege standard users lack; Windows PowerShell has the
   # DirectoryInfo method, PowerShell 7 the extension.
   $directory = [IO.DirectoryInfo]::new($commandDirectory)
@@ -396,6 +405,13 @@ function Get-InstallerQuery {
   if ($Channel -eq 'stable') { return '' }
   return "&channel=$Channel"
 }
+function Get-VerifySelector {
+  # Pass --version=<ver> as a single argument so older 0.3.20-0.3.37 binaries without positional
+  # options do not let the root parser consume a space-separated --version flag.
+  if ($script:RequestedVersion -and $script:RequestedVersion -notmatch '^0\.([12]\.|3\.([0-9]|1[0-9])$)') { return @("--version=$($script:RequestedVersion)") }
+  if ($script:RequestedVersion) { return @(Get-InferredChannel $script:RequestedVersion) }
+  return @($Channel)
+}
 function Set-InstallPin([string]$Executable, [string]$ResolvedVersion) {
   $configDir = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.magnitude'
   $configFile = Join-Path $configDir 'config.json'
@@ -499,7 +515,7 @@ function Install-MagnitudeCli {
     foreach ($name in $cliSignedFiles) { Assert-Publisher (Join-Path $script:Staging $name) }
     Complete-InstallerProgress 'Verified CLI signatures'
     # The publisher-signed CLI checks the offer's publisher signature against this archive.
-    $verifySelector = if ($script:RequestedVersion -and $script:RequestedVersion -notmatch '^0\.([12]\.|3\.([0-9]|1[0-9])$)') { @('--version', $script:RequestedVersion) } elseif ($script:RequestedVersion) { @(Get-InferredChannel $script:RequestedVersion) } else { @($Channel) }
+    $verifySelector = @(Get-VerifySelector)
     Invoke-InstallerProcess $staged (@('_verify-windows-installation', $offerPath, $archive) + $verifySelector + @('cli-only')) 'Verifying CLI release' 'Verified CLI release'
     $reported = Get-CliVersion $staged
     if ($reported -ne $resolvedVersion) { throw "The downloaded magnitude command reports version '$reported', not $resolvedVersion." }
@@ -562,7 +578,7 @@ function Install-MagnitudeDesktop {
   Complete-InstallerProgress 'Verified helper signature'
   $installer = Join-Path $scratch 'magnitude-setup.exe'
   Get-InstallerFile $download $installer 2147483648 'Downloading app' 'Downloaded app' ([long]$offer.release.bytes)
-  $verifySelector = if ($script:RequestedVersion -and $script:RequestedVersion -notmatch '^0\.([12]\.|3\.([0-9]|1[0-9])$)') { @('--version', $script:RequestedVersion) } elseif ($script:RequestedVersion) { @(Get-InferredChannel $script:RequestedVersion) } else { @($Channel) }
+  $verifySelector = @(Get-VerifySelector)
   Invoke-InstallerProcess $verifier (@('_verify-windows-installation', $offerPath, $installer) + $verifySelector) 'Verifying installer release and checksum' 'Verified installer release and checksum'
   Start-InstallerProgress 'Verifying installer signature'
   Assert-Publisher $installer

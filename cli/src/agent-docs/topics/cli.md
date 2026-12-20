@@ -45,7 +45,7 @@ magnitude devices set <auto | device-numbers...>
 magnitude memory show
 magnitude memory set [--ram-max <size>] [--ram-reserve <size>] [--vram-max <size>] [--vram-reserve <size>] [--device <device>]
 magnitude memory reset
-magnitude models list [--all]
+magnitude models list [--all] [--hidden]
 magnitude models recommend [--country <code>] [--limit <count>]
 magnitude models search <query> [--limit <count>] [--more <cursor>]
 magnitude models show <model-id | owner/repo[:QUANT] | huggingface-url>

@@ -154,7 +154,7 @@ mod waited;
 
 pub use accounting::{Class, Line, Totals, Waits};
 pub use destination::{Buffer, Destination, ALIGNED_HEADROOM};
-pub use disk::{adopt_earlier, adopt_volume, cached_pages, link_shape, probe_volume, read_cores, CachePolicy, Curve, EarlierChoice, Lone, OpenError, OpenFile, Point, Reader, Shape, Urgent, Volume, ALIGNMENT};
+pub use disk::{adopt_earlier, adopt_volume, bypass_file_cache, cached_pages, link_shape, probe_volume, read_cores, release_file_cache, CachePolicy, Curve, EarlierChoice, Lone, OpenError, OpenFile, Point, Reader, Shape, Urgent, Volume, ALIGNMENT, STREAM_CACHE_NEEDS_RELEASE};
 pub use error::Error;
 pub use fabric::{
     BusCoupling, BusDirection, CoupledSetId, CoupledSetSpec, DeviceId, DomainId, Fabric,

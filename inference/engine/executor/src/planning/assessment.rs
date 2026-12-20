@@ -856,6 +856,7 @@ impl HostProcessBytes {
 
         let mut seen: HashSet<KernelRequest> = graph.target.census.kernels.clone();
         seen.extend(graph.other_kernels.iter().cloned());
+        seen.extend(graph.drafter_kernels.iter().cloned());
         seen.extend(graph.state_kernels.iter().cloned());
 
         fn insert_kernel(
@@ -1321,9 +1322,19 @@ pub struct AssessmentGraphResourceBounds {
     pub(crate) readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
     /// Decode-regime drafter calls retained from `SizingOutline` for `DraftDemand`.
     pub(crate) draft_census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
-    /// Deduplicated kernels referenced by non-target, non-state families
-    /// (readout, head/shared_head/draft, vision).
+    /// Deduplicated kernels referenced by non-target, non-drafter, non-state
+    /// families (readout and vision).
     pub(crate) other_kernels: std::collections::HashSet<seismic::KernelRequest>,
+    /// Deduplicated kernels referenced by the drafter family (`head` /
+    /// `shared_head` / `draft`).
+    pub(crate) drafter_kernels: std::collections::HashSet<seismic::KernelRequest>,
+    /// `ModelLoadPlan::pass_chunk_div()` for which `head` / `drafter_kernels`
+    /// were certified (`1` when no drafter is present).
+    pub(crate) drafter_chunk_div: u64,
+    /// Bound constant bytes owned by the vision family alone, preserved so
+    /// re-certifying `drafter` in `derive_reusing_non_target_with_cache`
+    /// keeps vision's exact constant charge.
+    pub(crate) vision_binding_constant_bytes: u64,
     /// Deduplicated kernels referenced by the state copy family.
     pub(crate) state_kernels: std::collections::HashSet<seismic::KernelRequest>,
     /// Target recurrent bank capacity for which `state` and `sealed_state_graphs`
@@ -1660,23 +1671,6 @@ impl AssessmentGraphResourceBounds {
         })
     }
 
-    /// These bounds of a load that differs from theirs only in its pass
-    /// (`ModelLoadPlan::pass`), reusing `cache` when provided.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn at_pass_with_cache(
-        &self,
-        definition: &ModelDefinition,
-        load: &ModelLoadPlan,
-        plan: &super::ProgramPlan,
-        state: &super::StateResourcePlan,
-        method: PlannedMethod,
-        limits: super::ResourceLimits,
-        backend: BackendName,
-        cache: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<(Self, std::sync::Arc<dyn std::any::Any + Send + Sync>), GraphError> {
-        self.derive_reusing_non_target_with_cache(definition, load, plan, state, method, limits, backend, cache)
-    }
-
     /// These bounds of a load that differs from theirs only in how its target
     /// routed experts are held (banked vs resident, window size, or pass):
     /// certifies only the target family (reusing `cache` when provided, and
@@ -1698,10 +1692,6 @@ impl AssessmentGraphResourceBounds {
         Self::validate_program_plan(plan, method)?;
         let (target, handle) =
             Self::target_at_pass_with_cache(definition, load, plan, state, limits, backend, cache)?;
-        let others = self
-            .binding_constant_bytes
-            .checked_sub(self.target.binding_constant_bytes)
-            .ok_or("checked graph constant charge underflow")?;
         let bank_capacity = state_bank_capacity(state);
         let (state_charge, sealed_state_graphs, state_kernels) =
             if self.state_bank_capacity == bank_capacity {
@@ -1713,26 +1703,79 @@ impl AssessmentGraphResourceBounds {
             } else {
                 Self::state_bounds(load, state, limits, backend)?
             };
-        let other_allocs: Vec<(usize, u64)> = self
-            .binding_constant_allocations
-            .iter()
-            .copied()
-            .filter(|&(owner, _)| owner != 3)
-            .collect();
+        let (
+            head,
+            drafter_graph_host_bytes,
+            draft_census,
+            drafter_kernels,
+            drafter_chunk_div,
+            others,
+            other_allocs,
+        ) = if self.head.is_some() && load.pass_chunk_div() != self.drafter_chunk_div {
+            let drafter =
+                Self::drafter_bounds(definition, load, plan, state, method, limits, backend)?;
+            let others = drafter
+                .constant_bytes
+                .checked_add(self.vision_binding_constant_bytes)
+                .ok_or("checked graph constant charge overflow")?;
+            let mut other_allocs: Vec<(usize, u64)> = drafter
+                .constant_allocations
+                .into_iter()
+                .map(|bytes| (4usize, bytes))
+                .collect();
+            other_allocs.extend(
+                self.binding_constant_allocations
+                    .iter()
+                    .copied()
+                    .filter(|&(owner, _)| owner == 5),
+            );
+            (
+                drafter.head,
+                drafter.host_bytes,
+                drafter.census,
+                drafter.kernels,
+                drafter.chunk_div,
+                others,
+                other_allocs,
+            )
+        } else {
+            let others = self
+                .binding_constant_bytes
+                .checked_sub(self.target.binding_constant_bytes)
+                .ok_or("checked graph constant charge underflow")?;
+            let other_allocs: Vec<(usize, u64)> = self
+                .binding_constant_allocations
+                .iter()
+                .copied()
+                .filter(|&(owner, _)| owner != 3)
+                .collect();
+            (
+                self.head.clone(),
+                self.drafter_graph_host_bytes,
+                self.draft_census.clone(),
+                self.drafter_kernels.clone(),
+                self.drafter_chunk_div,
+                others,
+                other_allocs,
+            )
+        };
         let bounds = Self::compose(
             target,
             self.readout.clone(),
-            self.head.clone(),
+            head,
             self.vision.clone(),
             self.vision_single_class_recorded,
             state_charge,
             others,
+            self.vision_binding_constant_bytes,
             other_allocs,
             sealed_state_graphs,
-            self.drafter_graph_host_bytes,
+            drafter_graph_host_bytes,
             self.readout_census.clone(),
-            self.draft_census.clone(),
+            draft_census,
             self.other_kernels.clone(),
+            drafter_kernels,
+            drafter_chunk_div,
             state_kernels,
             bank_capacity,
         )?;
@@ -2099,6 +2142,7 @@ impl AssessmentGraphResourceBounds {
                         host_bytes: head_graph.host_heap.bytes,
                         kernels,
                         census: (!census.widths.is_empty()).then_some(census),
+                        chunk_div: load.pass_chunk_div(),
                     })
                 })
             }
@@ -2130,6 +2174,7 @@ impl AssessmentGraphResourceBounds {
                         host_bytes: draft_graph.host_heap.bytes,
                         kernels,
                         census: (!census.widths.is_empty()).then_some(census),
+                        chunk_div: load.pass_chunk_div(),
                     })
                 })
             }
@@ -2169,10 +2214,14 @@ impl AssessmentGraphResourceBounds {
                         host_bytes: head_graph.host_heap.bytes,
                         kernels,
                         census: (!census.widths.is_empty()).then_some(census),
+                        chunk_div: load.pass_chunk_div(),
                     })
                 })
             }
-            (None, None) => Ok(DrafterBounds::default()),
+            (None, None) => Ok(DrafterBounds {
+                chunk_div: load.pass_chunk_div(),
+                ..DrafterBounds::default()
+            }),
             _ => Err("drafter program and state disagree".into()),
         }
     }
@@ -2238,7 +2287,6 @@ impl AssessmentGraphResourceBounds {
     ) -> Result<Self, GraphError> {
         let mut other_kernels = std::collections::HashSet::new();
         other_kernels.extend(readout_census.kernels.iter().cloned());
-        other_kernels.extend(drafter.kernels);
         let (vision, vision_single_class_recorded, vision_constant_bytes, vision_allocs) = match vision {
             Some(VisionGraphBounds {
                 charge,
@@ -2272,12 +2320,15 @@ impl AssessmentGraphResourceBounds {
             vision_single_class_recorded,
             state_charge,
             others,
+            vision_constant_bytes,
             other_allocs,
             sealed_state_graphs,
             drafter.host_bytes,
             readout_census,
             drafter.census,
             other_kernels,
+            drafter.kernels,
+            drafter.chunk_div,
             state_kernels,
             bank_capacity,
         )
@@ -2295,12 +2346,15 @@ impl AssessmentGraphResourceBounds {
         vision_single_class_recorded: seismic::GraphCensus,
         state: NativeGraphCharge,
         others: u64,
+        vision_binding_constant_bytes: u64,
         other_allocations: Vec<(usize, u64)>,
         sealed_state_graphs: seismic::HostHeap,
         drafter_graph_host_bytes: u64,
         readout_census: crate::programs::graph::sizing::ReadoutSizingCensus,
         draft_census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
         other_kernels: std::collections::HashSet<seismic::KernelRequest>,
+        drafter_kernels: std::collections::HashSet<seismic::KernelRequest>,
+        drafter_chunk_div: u64,
         state_kernels: std::collections::HashSet<seismic::KernelRequest>,
         state_bank_capacity: Option<BankCapacity>,
     ) -> Result<Self, GraphError> {
@@ -2342,6 +2396,9 @@ impl AssessmentGraphResourceBounds {
             readout_census,
             draft_census,
             other_kernels,
+            drafter_kernels,
+            drafter_chunk_div,
+            vision_binding_constant_bytes,
             state_kernels,
             state_bank_capacity,
         })
@@ -2356,6 +2413,7 @@ struct DrafterBounds {
     host_bytes: u64,
     kernels: std::collections::HashSet<seismic::KernelRequest>,
     census: Option<crate::programs::graph::sizing::DraftFamilySizingCensus>,
+    chunk_div: u64,
 }
 
 fn state_bank_capacity(state: &super::StateResourcePlan) -> Option<BankCapacity> {
@@ -3537,6 +3595,59 @@ impl AssessmentMemoryCharge {
             .saturating_sub(unallocated_kv)
             .checked_add(extra_bank_bytes)
             .ok_or_else(|| "short-context decode steady charge overflows".to_owned())
+    }
+
+    /// Irreducible steady-state allocation-store bytes at zero elastic KV
+    /// (`startup_state_bytes` instead of full `state_bytes`) and without a
+    /// yieldable drafter head (`head_dev + head_binding_constants`), when an
+    /// elastic bank holds `extra_bank_bytes` above its planned slots.
+    ///
+    /// Represents the physical lower bound on device memory required to hold
+    /// those bank slots at runtime even when `others == 0`, KV cache is empty,
+    /// all prefill/prefix caches are evicted, and any drafter head yields.
+    pub(crate) fn min_reachable_bank_steady_bytes(
+        &self,
+        extra_bank_bytes: u64,
+        topology: &DeviceTopology,
+        executor: &Executor,
+    ) -> Result<u64, String> {
+        let unallocated_kv = self.state_bytes.saturating_sub(self.startup_state_bytes);
+        let unified_host = is_unified_host(topology, executor);
+        if let Some(components) = self.components {
+            let peaks = self.phase_peaks(components, topology, executor)?;
+            let yieldable_head = if components.has_head(self.bounds.head_upload_peak_bytes) {
+                let head_dev = if unified_host {
+                    components
+                        .head
+                        .checked_bytes()
+                        .ok_or_else(|| "unified head weight demand overflows".to_owned())?
+                } else {
+                    StoreDemands::from_claim_demand(topology, executor, components.head)?
+                        .device_bytes()
+                };
+                head_dev.saturating_add(components.head_binding_constants)
+            } else {
+                0
+            };
+            let device = peaks
+                .decode_steady
+                .saturating_sub(unallocated_kv)
+                .saturating_sub(yieldable_head)
+                .checked_add(extra_bank_bytes)
+                .ok_or_else(|| "minimum reachable bank steady device charge overflows".to_owned())?;
+            return if unified_host {
+                device
+                    .checked_add(self.host_bytes()?)
+                    .ok_or_else(|| "minimum reachable bank steady unified charge overflows".to_owned())
+            } else {
+                Ok(device)
+            };
+        }
+        self.store_demands(topology, executor)?
+            .allocation_bytes()
+            .saturating_sub(unallocated_kv)
+            .checked_add(extra_bank_bytes)
+            .ok_or_else(|| "minimum reachable bank steady charge overflows".to_owned())
     }
 
     /// Device-side runtime overhead (prepared programs, graph pools, recorded

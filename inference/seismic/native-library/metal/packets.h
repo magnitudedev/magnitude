@@ -828,6 +828,23 @@ struct Grid {
     }
     // The delta of `entry`'s codes: -1 where its delta bit is set, else 1.
     static float delta(uint entry) { return ((entry >> DELTA_BIT) & 1u) != 0u ? -1.0f : 1.0f; }
+    // Eight signed codes of an unsigned-magnitude grid entry as two half4s:
+    // low = (v0, v1, v2, v3), high = (v4, v5, v6, v7). Uses FP16 `metal::select`
+    // (native 16-bit pipe on Apple GPUs, 1.3-1.4x faster than 32-bit integer
+    // sign-bit XOR on M4 Pro) and avoids constant-memory `sign_bytes` lookups.
+    static void signed_halves(uint entry, thread half4 &low, thread half4 &high) {
+        static_assert(!signed_points() && !DELTA, "signed_halves requires unsigned magnitudes");
+        const uint s = signs(entry);
+        const uint2 point = points::point(entry);
+        const half2 le = as_type<half2>((point.x & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        const half2 lo = as_type<half2>(((point.x >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        const half2 he = as_type<half2>((point.y & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        const half2 ho = as_type<half2>(((point.y >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h);
+        const half4 mag_lo = half4(le.x, lo.x, le.y, lo.y);
+        const half4 mag_hi = half4(he.x, ho.x, he.y, ho.y);
+        low = metal::select(mag_lo, -mag_lo, (ushort4(s) & ushort4(1u, 2u, 4u, 8u)) != 0u);
+        high = metal::select(mag_hi, -mag_hi, (ushort4(s) & ushort4(16u, 32u, 64u, 128u)) != 0u);
+    }
     // The eight signed codes of `entry` (lanes 0..3 in x, 4..7 in y).
     template <typename P>
     static void codes(thread const typename P::words &w, uint step, thread float4 &even, thread float4 &odd) {
@@ -837,21 +854,10 @@ struct Grid {
             // binary, scaled and moved by the delta in their conversion.
             moved_points<DELTA_EXPONENT>(entry, DELTA ? half(delta(entry)) : 0.0h, even, odd);
         } else {
-            // Unpack unsigned magnitudes directly into half2 pairs and apply
-            // sign bits via bit-15 XOR (matching `pair`), avoiding two
-            // constant-memory `sign_bytes` table lookups per step.
-            uint s = signs(entry);
-            uint2 point = points::point(entry);
-            const uint e0 = as_type<uint>(as_type<half2>((point.x & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h))
-                ^ (((s & 1u) << 15) | ((s & 4u) << 29));
-            const uint o0 = as_type<uint>(as_type<half2>(((point.x >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h))
-                ^ (((s & 2u) << 14) | ((s & 8u) << 28));
-            const uint e1 = as_type<uint>(as_type<half2>((point.y & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h))
-                ^ (((s & 16u) << 11) | ((s & 64u) << 25));
-            const uint o1 = as_type<uint>(as_type<half2>(((point.y >> 8) & 0x00ff00ffu) | 0x64006400u) - half2(1024.0h))
-                ^ (((s & 32u) << 10) | ((s & 128u) << 24));
-            even = float4(float2(as_type<half2>(e0)), float2(as_type<half2>(e1)));
-            odd = float4(float2(as_type<half2>(o0)), float2(as_type<half2>(o1)));
+            half4 lo, hi;
+            signed_halves(entry, lo, hi);
+            even = float4(lo.x, lo.z, hi.x, hi.z);
+            odd = float4(lo.y, lo.w, hi.y, hi.w);
         }
     }
     // Lanes 2j and 2j + 1 of the same.
@@ -1492,6 +1498,144 @@ struct Packet {
         even += shift;
         odd += shift;
     }
+    // Exact unscaled centered codes for a 32-element step where all 32 columns
+    // share one scale (and optional bias): `w = scale * code + bias`. Every
+    // centered code of a `K::groups == 1` format fits exactly in `half`
+    // (integers up to ±256 and E4M3 up to ±448), so staging centered codes in
+    // `half` and applying `scale` / `bias` in `F32` after `matmul2d` preserves
+    // `Form::F32` and cannot overflow FP16 on large weight scales.
+    static void exact_step_codes(thread const packet &k, uint step, thread float4 &even, thread float4 &odd) {
+        if constexpr (factored()) {
+            codes(k, step, even, odd);
+        } else {
+            detail::centered_codes<C, P>::of(k.codes, step, even, odd);
+        }
+    }
+    static float exact_step_factor(thread const packet &k) {
+        if constexpr (factored()) {
+            return factor(k, 0u);
+        } else {
+            return scale(k, 0u);
+        }
+    }
+    static float exact_step_bias(thread const packet &k) {
+        if constexpr (K::biased && !K::offsets) {
+            return k.coefficients.bias(0u);
+        } else {
+            return 0.0f;
+        }
+    }
+};
+
+// Default-false trait for `gemm_accumulate_exact`: only quantized `Packet`
+// decoders whose 32-element step shares one scale (`K::groups == 1`) opt in.
+// Dense weights and custom adapters (e.g. `readout::ProgressiveExact`) stay
+// false without needing any member boilerplate.
+template <typename W>
+struct exact_step_traits {
+    static constant constexpr bool scale = false;
+    static constant constexpr bool biased = false;
+};
+template <typename P, typename C, typename K, typename F>
+struct exact_step_traits<Packet<P, C, K, F>> {
+    static constant constexpr bool scale = (K::groups == 1u);
+    static constant constexpr bool biased = (K::biased && !K::offsets);
+};
+
+// Whether `gemm_accumulate_exact` can fold each 32-column local scale into
+// exact normal-valued `half` codes (`|code * local_scale| <= 2048`, proven by
+// `F::matrix_runs_halves()`) and accumulate across all 8 steps of a 256-column
+// superblock before applying the F32 superblock factor `d` once per 256 cols.
+template <typename W>
+struct exact_superblock_traits {
+    static constant constexpr bool enabled = false;
+};
+template <typename P, typename C, typename FS, int EXPONENT, int CODE_EXPONENT, uint LOCAL_BITS, typename L,
+    int BIAS_SIGN, uint CARRIED_BIT, typename F>
+struct exact_superblock_traits<Packet<P, C,
+    detail::Hier<FS, 256u, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, 32u, false, BIAS_SIGN, CARRIED_BIT,
+        detail::NoSignedBias>,
+    F>> {
+    static constant constexpr bool enabled = F::matrix_runs_halves();
+};
+
+namespace detail {
+template <typename C>
+struct is_unsigned_magnitude_grid {
+    static constant constexpr bool value = false;
+};
+template <uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA, uint DELTA_EXPONENT, uint SIGN_BIT,
+    uint SIGN_BITS, uint DELTA_BIT>
+struct is_unsigned_magnitude_grid<
+    Grid<GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT>> {
+    static constant constexpr bool value = !DELTA && (SIGNS != SEISMIC_GRID_SIGNS_NONE);
+};
+} // namespace detail
+
+// Superblock-folded exact packet loader for `exact_superblock_traits<W>::enabled`:
+// keeps the 256-column superblock F32 factor separate from each 32-column
+// integer local scale so `gemm_accumulate_exact` stages normal-valued exact
+// `half` operands (`code * local_scale` in [-2048, +2048]) and folds `d` in
+// F32 once per 256-column superblock (8x fewer F32 flushes).
+template <typename W>
+struct SuperblockPacket {
+    struct superblock_packet {
+        float super_factor;
+    };
+    struct run_state {};
+};
+template <typename P, typename C, typename FS, int EXPONENT, int CODE_EXPONENT, uint LOCAL_BITS, typename L,
+    int BIAS_SIGN, uint CARRIED_BIT, typename F>
+struct SuperblockPacket<Packet<P, C,
+    detail::Hier<FS, 256u, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, 32u, false, BIAS_SIGN, CARRIED_BIT,
+        detail::NoSignedBias>,
+    F>> {
+    typedef detail::Hier<FS, 256u, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, 32u, false, BIAS_SIGN, CARRIED_BIT,
+        detail::NoSignedBias> K;
+    struct superblock_packet {
+        typename P::words codes;
+        float local_scale;
+        float super_factor;
+    };
+    struct run_state {
+        typename K::fields::words fields;
+        float super_factor;
+    };
+    static run_state start(thread const Located &at, uint p) {
+        run_state st;
+        if constexpr (!K::carries)
+            st.fields = K::group_fields(at.row, at.geometry, p / 8u);
+        st.super_factor = K::factors(at.row, at.geometry, p / 8u).scale(0);
+        return st;
+    }
+    static superblock_packet load(thread const Located &at, uint p, thread const run_state &st) {
+        superblock_packet out;
+        out.codes = P::load(at.row, at.geometry, p);
+        uint code;
+        if constexpr (K::carries)
+            code = K::template carried<P>(out.codes);
+        else
+            code = K::scale_code(K::field_of(st.fields, p & 7u), 0u);
+        out.local_scale = L::value(code);
+        out.super_factor = st.super_factor;
+        return out;
+    }
+    static void store_half4(thread const superblock_packet &sp, uint step, thread half4 &lo, thread half4 &hi) {
+        if constexpr (detail::is_unsigned_magnitude_grid<C>::value) {
+            half4 c_lo, c_hi;
+            C::signed_halves(P::entry(sp.codes, step), c_lo, c_hi);
+            const half ls = half(sp.local_scale);
+            lo = c_lo * ls;
+            hi = c_hi * ls;
+        } else {
+            float4 even, odd;
+            detail::centered_codes<C, P>::of(sp.codes, step, even, odd);
+            even *= sp.local_scale;
+            odd *= sp.local_scale;
+            lo = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
+            hi = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
+        }
+    }
 };
 
 // Dense weights of element type E (element::Bf16, F16 or F32). The row's
@@ -1665,7 +1809,7 @@ struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
 template <typename P, uint GROUP, uint STORAGE, int EXPONENT, typename F>
 struct bf16_exact<Packet<P, detail::Table<SEISMIC_CODEBOOK_MXFP4>,
     detail::Direct<detail::E8M0Scale, GROUP, false, STORAGE, EXPONENT>, F>> {
-    static constant constexpr bool value = (EXPONENT == 0);
+    static constant constexpr bool value = (EXPONENT == -1 || EXPONENT == 0);
 };
 
 // Branchless FP16 E2M1 + UE4M3 group-16 decode for NVFP4 (`nvfp4g16`,

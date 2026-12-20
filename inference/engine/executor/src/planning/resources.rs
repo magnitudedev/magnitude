@@ -1004,7 +1004,9 @@ pub(crate) struct DomainRows {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct HeadHistoryGeometry {
     pub tokens: DomainRows,
-    pub indexer: Option<[DomainRows; 2]>,
+    /// Optional indexer domains: optional pending-key Window (`None` at rate 1)
+    /// and unit-key Block.
+    pub indexer: Option<(Option<DomainRows>, DomainRows)>,
     pub span_limit: usize,
 }
 
@@ -1114,26 +1116,30 @@ impl StateStorePlan {
             .map_err(|error| error.to_string())
     }
 
-    /// The raw keys' (Window) and block keys' (Block) domains of target
-    /// block `block`'s indexer over its token rows
+    /// The optional raw keys' (Window, absent at rate 1) and block keys'
+    /// (Block) domains of target block `block`'s indexer over its token rows
     /// (`LayerRef::IndexKeys { block, part: 0 }`). `None` for a block
     /// without one.
-    pub fn indexer_history(&self, block: u32) -> Option<(&HistoryStorePlan, &HistoryStorePlan)> {
+    pub fn indexer_history(
+        &self,
+        block: u32,
+    ) -> Option<(Option<&HistoryStorePlan>, &HistoryStorePlan)> {
         let layer = LayerRef::IndexKeys { block, part: 0 };
         let find = |blocks: bool| self.produced_domain(layer, blocks).map(|(_, store)| store);
-        Some((find(false)?, find(true)?))
+        Some((find(false), find(true)?))
     }
 
     /// The `(window_domain, block_domain)` IDs of target block `block`'s
     /// source-0 indexer (`LayerRef::IndexKeys { block, part: 0 }`).
+    /// `window_domain` is `None` at rate 1 (`Pool::Identity`).
     pub fn indexer_domain_ids(
         &self,
         block: u32,
-    ) -> Option<(HistoryDomainId, HistoryDomainId)> {
+    ) -> Option<(Option<HistoryDomainId>, HistoryDomainId)> {
         let layer = LayerRef::IndexKeys { block, part: 0 };
-        let window = self.produced_domain(layer, false)?.0;
-        let blocks = self.produced_domain(layer, true)?.0;
-        Some((HistoryDomainId(window), HistoryDomainId(blocks)))
+        let window = self.produced_domain(layer, false).map(|(id, _)| HistoryDomainId(id));
+        let blocks = HistoryDomainId(self.produced_domain(layer, true)?.0);
+        Some((window, blocks))
     }
 
     /// The domains of target block `block`'s pooled source `part`
@@ -1191,6 +1197,29 @@ impl StateStorePlan {
     /// The history a causal draft head's graphs bind: its own token rows and,
     /// when its attention selects, its indexer's two domains. The store
     /// holds nothing else.
+    /// Finite sliding-window bound (`Some(max_rows)`, e.g. `Some(128)` for
+    /// DeepSeek-V4.1 DSpark) when this store has zero recurrent components and
+    /// every non-shared history domain is a finite `HistoryDomainKind::Window`.
+    /// Returns `None` when the store keeps recurrent state or any layer attends
+    /// unbounded full/block history (`HistoryDomainKind::Token | Block`).
+    pub fn finite_window(&self) -> Option<usize> {
+        if !self.recurrent_components.is_empty() {
+            return None;
+        }
+        let mut max_window: Option<usize> = None;
+        for domain in &self.domains {
+            match domain.kind {
+                magnitude_state::HistoryDomainKind::Window { rows } => {
+                    max_window = Some(max_window.map_or(rows, |cur| cur.max(rows)));
+                }
+                magnitude_state::HistoryDomainKind::Shared { .. } => {}
+                magnitude_state::HistoryDomainKind::Token
+                | magnitude_state::HistoryDomainKind::Block { .. } => return None,
+            }
+        }
+        max_window
+    }
+
     pub(crate) fn head_geometry(&self) -> Result<HeadHistoryGeometry, String> {
         let rows = |read: usize, store: &HistoryStorePlan| -> Result<DomainRows, String> {
             Ok(DomainRows {
@@ -1207,12 +1236,18 @@ impl StateStorePlan {
             self.produced_domain(LayerRef::HeadIndexKeys { block: 0, part: 0 }, true),
         ) {
             (Some((window, pending)), Some((blocks, units))) => {
-                Some([rows(window, pending)?, rows(blocks, units)?])
+                Some((Some(rows(window, pending)?), rows(blocks, units)?))
             }
+            (None, Some((blocks, units))) => Some((None, rows(blocks, units)?)),
             (None, None) => None,
-            _ => return Err("a head's indexer keeps one of its two domains".into()),
+            (Some(_), None) => return Err("a head's indexer keeps a Window domain without a Block domain".into()),
         };
-        let kept = 1 + 2 * usize::from(indexer.is_some());
+        let kept = 1
+            + match indexer {
+                Some((Some(_), _)) => 2,
+                Some((None, _)) => 1,
+                None => 0,
+            };
         if self.domains.len() != kept {
             return Err(format!(
                 "a head's store has {} history domains where its block's attention keeps {kept}",
@@ -1511,6 +1546,11 @@ impl ResourcePlan {
     }
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Finite sliding-window bound of `head_state` ([`StateStorePlan::finite_window`]).
+    pub fn head_window(&self) -> Option<usize> {
+        self.head_state.as_ref().and_then(StateStorePlan::finite_window)
     }
     pub fn retained_entry_bytes(&self) -> u64 {
         self.retained_entry_bytes
@@ -1915,6 +1955,11 @@ impl StateResourcePlan {
 
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Finite sliding-window bound of `head_state` ([`StateStorePlan::finite_window`]).
+    pub fn head_window(&self) -> Option<usize> {
+        self.head_state.as_ref().and_then(StateStorePlan::finite_window)
     }
 
     /// Unsharded rank-0 workload state bytes owned by `head_state` (speculative

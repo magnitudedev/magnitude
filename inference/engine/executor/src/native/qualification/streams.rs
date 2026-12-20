@@ -6,7 +6,9 @@
 
 use super::super::*;
 use super::*;
-use crate::operators::streams::{BlockStreams, MixDownBinding, MixUpBinding, SinkhornBinding, StreamsBinding};
+use crate::operators::streams::{
+    BlockStreams, MixDownBinding, MixUpBinding, SinkhornBinding, StaticBinding, StreamsBinding,
+};
 use magnitude_family_contracts::{NGramHash, Operator, SublayerIndex, WeightKind, WeightScope};
 use magnitude_kernels::{
     ngram_add, ngram_gate, ngram_inject, ngram_rows, repeat_rows, stored_rows, stream_collapse, stream_join,
@@ -119,6 +121,7 @@ impl<'a> QualificationView<'a> {
     pub(super) fn qualify_streams(&self, charges: &seismic::Charges) -> Result<(), CatalogFailure> {
         let mut qualified = QualifiedSites::default();
         let mut sinkhorn = std::collections::HashSet::new();
+        let mut static_streams = std::collections::HashSet::new();
         let mut widened = false;
         for (binding, kernels) in self
             .plan
@@ -136,6 +139,12 @@ impl<'a> QualificationView<'a> {
                 BlockStreams::Sinkhorn(binding) => {
                     if sinkhorn.insert(binding) {
                         qualify_sinkhorn_binding(charges, binding, kernels)?;
+                    }
+                    (binding.hidden, binding.streams)
+                }
+                BlockStreams::Static(binding) => {
+                    if static_streams.insert(binding) {
+                        qualify_static_binding(charges, binding, kernels)?;
                     }
                     (binding.hidden, binding.streams)
                 }
@@ -632,6 +641,91 @@ fn qualify_sinkhorn_binding(
             .value;
         require_f32_near(&extracted, &vec![1.0; h as usize], "stream_collapse", &label)?;
     }
+    Ok(())
+}
+
+/// Static wide-residual streams (`stream_read_static` at `W = 1` and `W = 0`,
+/// and `stream_join`) on ones streams and ones weights.
+fn qualify_static_binding(
+    charges: &seismic::Charges,
+    binding: StaticBinding,
+    kernels: &StreamsKernels,
+) -> Result<(), CatalogFailure> {
+    let label = format!("{binding:?}");
+    let entry = "target_streams";
+    let MixingKernels::Static(static_k) = &kernels.mixing else {
+        unreachable!("preparation gives static streams their entries: {label}")
+    };
+    let StaticBinding { hidden: h, streams: s } = binding;
+    let ones = |extents: &[u64]| semantic_ones(charges, Element::f32(), extents, entry, &label);
+    let streams = ones(&[1, s * h])?;
+    let read = ones(&[s])?;
+    let write = ones(&[s])?;
+    let mix = ones(&[s, s])?;
+    let empty_read2 = ones(&[0])?;
+    let site = static_k
+        .read_site
+        .call(
+            charges,
+            magnitude_kernels::stream_read_static::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                read: &read,
+                read2: &empty_read2,
+                write: &write,
+                mix: &mix,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
+    require_f32_near(&site.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
+    require_f32_near(&site.r1, &vec![1.0; (s + s * s) as usize], "stream_read_static", &label)?;
+    let read2_vals: Vec<f32> = (1..=s).map(|i| i as f32).collect();
+    let read2 = semantic_f32(charges, &[s], &read2_vals, entry, &label)?;
+    let read2_sum: f32 = read2_vals.iter().sum();
+    let dual = static_k
+        .read_dual
+        .call(
+            charges,
+            magnitude_kernels::stream_read_static::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                read: &read,
+                read2: &read2,
+                write: &write,
+                mix: &mix,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
+    require_f32_near(&dual.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
+    require_f32_near(&dual.r1, &vec![1.0; (s + s * s) as usize], "stream_read_static", &label)?;
+    require_f32_near(&dual.r2, &vec![read2_sum; h as usize], "stream_read_static", &label)?;
+    let empty_write = ones(&[0])?;
+    let empty_mix = ones(&[0, s])?;
+    let read_only = static_k
+        .read_only
+        .call(
+            charges,
+            magnitude_kernels::stream_read_static::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                read: &read,
+                read2: &empty_read2,
+                write: &empty_write,
+                mix: &empty_mix,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_read_static", &label, error))?;
+    require_f32_near(&read_only.r0, &vec![s as f32; h as usize], "stream_read_static", &label)?;
+    let joined = static_k
+        .join
+        .call(
+            charges,
+            stream_join::Args {
+                residual: &streams,
+                y: &ones(&[1, h])?,
+                inject: &ones(&[1, s + s * s])?,
+            },
+        )
+        .map_err(|error| qualification_dynamic("stream_join", &label, error))?
+        .value;
+    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)?;
     Ok(())
 }
 

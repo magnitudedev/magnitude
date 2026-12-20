@@ -224,6 +224,11 @@ impl Method for Mtp {
             adaptive.set_drafter_yielded(yielded);
         }
     }
+    fn observe_cover_reading(&self, cover_reading: bool) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.observe_cover_reading(cover_reading);
+        }
+    }
     fn draft_runtime_stats(&self) -> Option<crate::DraftRuntimeStats> {
         self.adaptive.as_deref().map(DraftLoad::runtime_stats)
     }
@@ -747,18 +752,6 @@ impl RoundStage {
     fn has_transaction(&self) -> bool {
         matches!(self, Self::Entering { .. } | Self::Drafting(_))
     }
-
-    fn is_drafting(&self) -> bool {
-        matches!(
-            self,
-            Self::Entering {
-                resume_draft: Some(_),
-                ..
-            } | Self::ResumeDraft(_)
-                | Self::Drafting(_)
-                | Self::Proposed { .. }
-        )
-    }
 }
 
 #[derive(Clone)]
@@ -944,6 +937,51 @@ impl DrafterState {
     fn is_drafter_yielded(&self) -> bool {
         matches!(&self.width, WidthPolicy::Adaptive(control) if control.drafter_yielded())
     }
+
+    fn take_proposed(&mut self, limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        let RoundStage::Proposed {
+            proposal,
+            neural_len: _,
+            verified,
+        } = &mut self.round
+        else {
+            return None;
+        };
+        // The verified prefix is all a round may accept; trailing
+        // proposals beyond `count` run as front rows when the sealed
+        // `DecodePassPlan` picks `F > 0` on a fronting target graph.
+        let count = match (&mut self.width, *verified) {
+            (_, Some(verified)) => verified,
+            (WidthPolicy::Adaptive(control), None) => control.verify(limit),
+            (WidthPolicy::Fixed(budget), None) => budget.verified,
+        }
+        .min(proposal.len())
+        .min(limit);
+        *verified = Some(count);
+        let front_count = if count == 0 {
+            0
+        } else {
+            match &self.width {
+                WidthPolicy::Adaptive(control) => {
+                    control.sealed_plan().map_or(0, |plan| plan.front)
+                }
+                WidthPolicy::Fixed(_) => 0,
+            }
+            .min(proposal.len().saturating_sub(count))
+            .min(limit.saturating_sub(count))
+        };
+        Some((
+            proposal[..count].to_vec(),
+            proposal[count..count + front_count]
+                .iter()
+                .copied()
+                .map(|token| Guess {
+                    token,
+                    kind: GuessKind::Chained,
+                })
+                .collect(),
+        ))
+    }
 }
 
 impl MethodState for DrafterState {
@@ -1096,11 +1134,14 @@ impl MethodState for DrafterState {
         if let Some(next) = next {
             self.suffix.push_token(next);
         }
-        // When the drafter is runtime-yielded, skip all head feature reads and
-        // `Operation::Head` priming so prefill stays purely target-only while
-        // preserving zero-cost `PLD` suffix indexing and contiguous `skipped`
-        // accounting for clean future re-activation.
-        if self.is_drafter_yielded() {
+        // Skip head feature reads and `Operation::Head` priming when either:
+        // - the drafter is runtime-yielded, or
+        // - this non-closing prefill chunk lies strictly outside the drafter's
+        //   finite sliding window (`features.is_none() && primed.is_none() && next.is_none()`).
+        // Both preserve zero-cost `PLD` suffix indexing and exact contiguous
+        // `skipped` accounting (`position + tail.rows() + skipped == target_position`).
+        let window_skipped = features.is_none() && primed.is_none() && next.is_none();
+        if self.is_drafter_yielded() || window_skipped {
             if !is_idle {
                 return Err(format!("{name} method already has unresolved work"));
             }
@@ -1112,9 +1153,11 @@ impl MethodState for DrafterState {
                     *anchor = None;
                 }
                 HistoryState::OwnHistory { tail, skipped, .. } => {
+                    let dropped = tail.pending_len() + usize::from(tail.has_open());
                     *tail = OwnHistoryTail::Empty;
                     *skipped = skipped
-                        .checked_add(tokens.len())
+                        .checked_add(dropped)
+                        .and_then(|s| s.checked_add(tokens.len()))
                         .ok_or_else(|| format!("{name} drafter position exhausted"))?;
                 }
             }
@@ -1267,61 +1310,25 @@ impl MethodState for DrafterState {
                 }
             }
         };
-        if self.defer_prefill_priming {
-            self.priming_draft_from = Some(draft_from);
-        }
         let effects = self.flush(request, keep, HeadPhase::Priming { draft_from }, None)?;
-        if let HistoryState::OwnHistory { tail, .. } = &self.history {
-            if tail.pending_len() > keep {
-                self.priming_draft_from = Some(draft_from);
-            }
-        }
+        self.priming_draft_from = match &self.history {
+            HistoryState::OwnHistory { tail, .. } if tail.pending_len() > keep => Some(draft_from),
+            _ => None,
+        };
         Ok(effects)
     }
 
+    fn ready_proposals(&mut self, limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        self.take_proposed(limit)
+    }
+
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose {
+        if let Some((acceptable, front)) = self.take_proposed(selects.len()) {
+            return Propose::Tokens { acceptable, front };
+        }
         let entry_bound = self.entry_bound();
         let generated = match &mut self.round {
-            RoundStage::Proposed {
-                proposal,
-                neural_len: _,
-                verified,
-            } => {
-                // The verified prefix is all a round may accept; trailing
-                // proposals beyond `count` run as front rows when the sealed
-                // `DecodePassPlan` picks `F > 0` on a fronting target graph.
-                let count = match (&mut self.width, *verified) {
-                    (_, Some(verified)) => verified,
-                    (WidthPolicy::Adaptive(control), None) => control.verify(selects.len()),
-                    (WidthPolicy::Fixed(budget), None) => budget.verified,
-                }
-                .min(proposal.len())
-                .min(selects.len());
-                *verified = Some(count);
-                let front_count = if count == 0 {
-                    0
-                } else {
-                    match &self.width {
-                        WidthPolicy::Adaptive(control) => {
-                            control.sealed_plan().map_or(0, |plan| plan.front)
-                        }
-                        WidthPolicy::Fixed(_) => 0,
-                    }
-                    .min(proposal.len().saturating_sub(count))
-                    .min(selects.len().saturating_sub(count))
-                };
-                return Propose::Tokens {
-                    acceptable: proposal[..count].to_vec(),
-                    front: proposal[count..count + front_count]
-                        .iter()
-                        .copied()
-                        .map(|token| Guess {
-                            token,
-                            kind: GuessKind::Chained,
-                        })
-                        .collect(),
-                };
-            }
+            RoundStage::Proposed { .. } => unreachable!("handled above"),
             RoundStage::Declined | RoundStage::Entering { .. } | RoundStage::Drafting(_) => {
                 return Propose::empty();
             }
@@ -1730,26 +1737,28 @@ impl MethodState for DrafterState {
             }
         };
         if needs_maintenance {
-            return self.flush(request, 1, HeadPhase::Generation, None);
+            let phase = self
+                .priming_draft_from
+                .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
+            let effects = self.flush(request, 1, phase, None)?;
+            if let HistoryState::OwnHistory { tail, .. } = &self.history {
+                if tail.pending_len() <= 1 {
+                    self.priming_draft_from = None;
+                }
+            }
+            return Ok(effects);
         }
         Ok(MethodEffects::default())
     }
 
-    /// A drafter whose feature costs the step nothing, or one without the
-    /// controller, takes every round's. Under the controller a fused-taps
-    /// drafter takes one only for the next round's draft: from a round that
-    /// drafted (its rows' successors are the next draft's pairs) or one
-    /// preparing to draft, so a round drafting nothing costs a plain step.
+    /// Publish target features on every round while the drafter is live in VRAM
+    /// (`!is_drafter_yielded()`), keeping own-history cross-attention drafters
+    /// (DFlash/DSpark and MTP) gap-free across temporary plain decode phases so
+    /// re-probing never suffers skipped-token KV blindness (`skipped > 0`).
+    /// When the drafter is runtime-yielded, suppresses feature publication
+    /// completely so plain decode pays zero tap/fusion overhead.
     fn taps(&self) -> bool {
-        if self.is_drafter_yielded() {
-            return false;
-        }
-        match &self.width {
-            WidthPolicy::Adaptive(control) if self.drafter.fuses_taps() => {
-                self.round.is_drafting() || control.preparing()
-            }
-            _ => true,
-        }
+        !self.is_drafter_yielded()
     }
 
     fn publishes_behind(&self) -> bool {
@@ -1932,6 +1941,7 @@ impl MethodState for DrafterState {
         self.history.reset();
         self.suffix.clear();
         self.round = RoundStage::Idle;
+        self.priming_draft_from = None;
     }
 
     fn reclaimable(&self) -> u64 {

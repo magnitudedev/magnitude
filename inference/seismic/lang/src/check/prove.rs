@@ -893,17 +893,46 @@ impl std::hash::Hasher for ContentHasher {
 
 thread_local! {
     /// Exact equation indexes, shared by every world of one arena with the
-    /// same zero facts and definitions. Bounded like `WORLDS`.
-    static EXACT: RefCell<(usize, HashMap<u64, Vec<(Facts, Rc<ExactZeros>)>>)> =
-        RefCell::default();
+    /// same zero facts and definitions. Scoped to one arena on this thread and
+    /// bounded like `WORLDS`.
+    static EXACT: RefCell<(Option<crate::expr::ArenaId>, usize, HashMap<u64, Vec<(Facts, Rc<ExactZeros>)>>)> =
+        RefCell::new((None, 0, HashMap::new()));
 }
 
 /// Fact contents seen on this thread, by content hash, with their caches.
-/// Bounded: past the limit the table restarts, which only forgoes reuse.
+/// Bounded: past the limit (or when an arena drops) the table is replaced so
+/// dead-arena entries and backing buckets are released.
 const WORLD_LIMIT: usize = 1024;
 thread_local! {
     static WORLDS: RefCell<(usize, HashMap<u64, Vec<(Facts, Rc<WorldCaches>)>>)> =
         RefCell::default();
+}
+
+/// Releases thread-local prover caches when an [`ExprArena`] drops so
+/// long-lived pool threads (e.g. Tokio blocking threads in `serve`) never
+/// retain dead-arena `Facts`/`ExactZeros`/`WorldCaches` across compiles.
+pub(crate) fn clear_thread_caches_for(arena: crate::expr::ArenaId) {
+    let _ = EXACT.try_with(|exact| {
+        if let Ok(mut guard) = exact.try_borrow_mut() {
+            if guard.0 == Some(arena) {
+                *guard = (None, 0, HashMap::new());
+            }
+        }
+    });
+    let _ = WORLDS.try_with(|worlds| {
+        if let Ok(mut guard) = worlds.try_borrow_mut() {
+            if guard.0 > 0 {
+                *guard = Default::default();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn thread_cache_counts() -> (usize, usize) {
+    let exact = EXACT.with(|e| e.borrow().1);
+    let worlds = WORLDS.with(|w| w.borrow().0);
+    (exact, worlds)
 }
 
 /// What is known about one subgoal at the fixed depths searched so far. The
@@ -1336,12 +1365,17 @@ impl Facts {
             self.definitions.hash(&mut hasher);
             hasher.finish()
         };
+        let id = arena.identity();
         let known = EXACT.with(|exact| {
-            exact.borrow().1.get(&key).and_then(|bucket| {
+            let exact = exact.borrow();
+            if exact.0 != Some(id) {
+                return None;
+            }
+            exact.2.get(&key).and_then(|bucket| {
                 bucket
                     .iter()
                     .find(|(facts, exact)| {
-                        exact.arena == arena.identity()
+                        exact.arena == id
                             && facts.zero == self.zero
                             && facts.definitions == self.definitions
                     })
@@ -1351,19 +1385,19 @@ impl Facts {
         if let Some(known) = known {
             return known;
         }
-        let made = Rc::new(ExactZeros::new(arena.identity(), self.zeros(arena)));
+        let made = Rc::new(ExactZeros::new(id, self.zeros(arena)));
         EXACT.with(|exact| {
             let mut exact = exact.borrow_mut();
-            if exact.0 >= WORLD_LIMIT {
-                *exact = Default::default();
+            if exact.0 != Some(id) || exact.1 >= WORLD_LIMIT {
+                *exact = (Some(id), 0, HashMap::new());
             }
-            exact.0 += 1;
+            exact.1 += 1;
             let content = Facts {
                 zero: self.zero.clone(),
                 definitions: self.definitions.clone(),
                 ..Facts::default()
             };
-            exact.1.entry(key).or_default().push((content, made.clone()));
+            exact.2.entry(key).or_default().push((content, made.clone()));
         });
         made
     }

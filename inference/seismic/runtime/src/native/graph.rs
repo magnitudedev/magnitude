@@ -7265,6 +7265,17 @@ impl NativeGraphFamilyActive<'_> {
     pub fn write_input(&mut self, port: NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.slot.write_upload(port, bytes, true)
     }
+
+    /// Fill an owned input port directly in its idle upload buffer without an
+    /// intermediate host allocation.
+    pub fn write_input_with(
+        &mut self,
+        port: NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.slot.write_upload_with(port, true, byte_len, fill)
+    }
     pub fn attach(
         &mut self,
         bindings: NativeGraphBindings,
@@ -7315,9 +7326,18 @@ impl NativeGraphSlot {
         self.write_upload(port, bytes, false)
     }
 
-    /// Write an owned input port's bytes into the upload region; `idle`: no
-    /// device work can use it ([`TensorInner::write_idle`]).
-    fn write_upload(&mut self, port: NativePort, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
+    /// Fill an owned input port directly in the slot's fixed upload region
+    /// without an intermediate host allocation.
+    pub fn write_input_with(
+        &mut self,
+        port: NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.write_upload_with(port, false, byte_len, fill)
+    }
+
+    fn upload_port_view(&self, port: NativePort) -> Result<Arc<TensorInner>, TensorError> {
         let ordinal = port.reference.result as usize;
         let owned = port.reference.workflow == self.plan.identity
             && port.reference.node == INPUT_NODE
@@ -7335,11 +7355,28 @@ impl NativeGraphSlot {
             )));
         };
         let upload = self.upload.as_ref().expect("planned upload region absent");
-        let view = self.plan.port_view(ordinal, &upload.host, offset);
+        Ok(self.plan.port_view(ordinal, &upload.host, offset))
+    }
+
+    /// Write an owned input port's bytes into the upload region; `idle`: no
+    /// device work can use it ([`TensorInner::write_idle`]).
+    fn write_upload(&mut self, port: NativePort, bytes: &[u8], idle: bool) -> Result<(), TensorError> {
+        let view = self.upload_port_view(port)?;
         match idle {
             true => view.write_idle(bytes),
             false => view.write_from_host(bytes),
         }
+    }
+
+    fn write_upload_with(
+        &mut self,
+        port: NativePort,
+        idle: bool,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        let view = self.upload_port_view(port)?;
+        view.write_with(idle, byte_len, fill)
     }
 
     /// Check the run's external bindings and output lease. Nodes were

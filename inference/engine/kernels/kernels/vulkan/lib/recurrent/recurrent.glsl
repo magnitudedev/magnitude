@@ -375,11 +375,21 @@ void recurrent_advance_rows(recurrent_inputs in_, recurrent_slot slot, int begin
                 }
             }
             [[unroll]] for (uint r = 0u; r < RECURRENT_SPAN; ++r) {
-                float sum = weights[C - 1u] * inputs[r + C - 1u];
-                [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
-                    if (tap + 1u < C)
-                        sum = seismic_fma_rn(weights[tap], inputs[r + tap], sum);
-                seismic_shared_f32[r * prepared_width + index] = seismic_div_rn(sum, 1.0 + exp(-sum));
+                if (int(r) < count) {
+                    float sum = weights[C - 1u] * inputs[r + C - 1u];
+                    [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
+                        if (tap + 1u < C)
+                            sum = seismic_fma_rn(weights[tap], inputs[r + tap], sum);
+                    seismic_shared_f32[r * prepared_width + index] = sum;
+                }
+            }
+            // Keep the SiLU division loop rolled so `seismic_div_rn` (and its
+            // early-return branches) is instantiated once instead of
+            // `RECURRENT_SPAN` times while `state` is live (Issue #688).
+            [[dont_unroll]] for (uint r = 0u; r < uint(count); ++r) {
+                const uint at = r * prepared_width + index;
+                const float sum = seismic_shared_f32[at];
+                seismic_shared_f32[at] = seismic_div_rn(sum, 1.0 + exp(-sum));
             }
         }
         for (uint item = thread; item < uint(count) * RECURRENT_DECAYS; item += gl_WorkGroupSize.x) {
@@ -566,7 +576,7 @@ void recurrent_store_gated8(recurrent_gated8 v, float inverse, uint64_t row, uin
     const uint64_t at = row * SEISMIC_RESULT_0_STRIDE_0 + uint64_t(head) * SEISMIC_RESULT_0_STRIDE_1;
     const vec4 e = v.me * inverse * v.ne, o = v.mo * inverse * v.no;
     vec4 ge, go;
-    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    [[dont_unroll]] for (uint j = 0u; j < 4u; ++j) {
         ge[j] = element_round(ACTIVATION_A, element_round(ACTIVATION_A, e[j]) * recurrent_gate_rounded(v.ze[j]));
         go[j] = element_round(ACTIVATION_A, element_round(ACTIVATION_A, o[j]) * recurrent_gate_rounded(v.zo[j]));
     }

@@ -44,7 +44,7 @@ Per-backend floors and tiers are defined in [compatibility](compatibility.md).
 - Program, compiler, native dependency, and backend identities are reproducible.
 - Model artifacts remain separately identified; equal geometry permits code reuse
   without conflating weight resources.
-- Compiled-cache compatibility follows [runtime identities](seismic/runtime.md),
+- Compiled-cache compatibility follows [prepared kernel identity](seismic/compiler/prepared-kernel.md#identity-and-caches),
   rather than invalidating every kernel for unrelated engine edits.
 - Corrupt or incompatible caches are recoverable misses.
 - Development source overrides pass the same program checks as embedded libraries.

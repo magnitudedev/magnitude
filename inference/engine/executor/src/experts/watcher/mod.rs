@@ -306,6 +306,7 @@ impl Shared {
         mirror: Option<Arc<crate::experts::mirror::DeviceTableMirror>>,
         overflow: Arc<crate::experts::overflow::HostOverflow>,
     ) -> Arc<Self> {
+        transport.attach_events(Arc::clone(steps.events()));
         Arc::new(Self {
             steps,
             time,
@@ -654,7 +655,7 @@ impl Shared {
     /// When the host reads a step's request: at a park where parks are
     /// submission boundaries, as it is written where kernels wait in place.
     pub(super) fn notice(&self) -> crate::assessment::Notice {
-        match self.parks.kept {
+        match self.parks.kept() {
             true => crate::assessment::Notice::Parked,
             false => crate::assessment::Notice::Written,
         }
@@ -859,6 +860,12 @@ impl Shared {
         self.telemetry.measured()
     }
 
+    /// Pre-enable shadow logging/stepping for fronting or drafted partial-bank
+    /// loads so `Shadows` begins recording from the first decode step.
+    pub fn enable_shadows(&self) {
+        self.telemetry.enable_shadows();
+    }
+
     /// The bank-wide turnover's current epoch (`horizon::Times::bank_epoch`):
     /// what a live rate measured outside the watcher rolls on.
     pub fn bank_epoch(&self) -> u64 {
@@ -875,6 +882,11 @@ impl Shared {
     /// Structural service-path regime epoch (`horizon::Times::structural_regime_epoch`).
     pub fn structural_regime_epoch(&self) -> u64 {
         self.time.lock().structural_regime_epoch()
+    }
+
+    /// External host-tier warmup epoch (`horizon::Times::host_tier_regime_epoch`).
+    pub fn host_tier_regime_epoch(&self) -> u64 {
+        self.time.lock().host_tier_regime_epoch()
     }
 
     /// The experts each streamed layer's slot map names held, ascending.
@@ -1374,7 +1386,7 @@ impl Watcher {
             let watched = shared.clone();
             watcher.copies = copies.start(move || watched.life.stopping())?;
         }
-        if shared.parks.kept {
+        if shared.parks.kept() {
             watcher.keeper = Some(Parks::keep(shared.parks.clone())?);
         }
         Ok(watcher)
@@ -1452,13 +1464,18 @@ impl Watcher {
         }
         held.core.owned_experts = owned_usize;
         held.shared.telemetry.set_owned_experts(owned_usize);
-        if let Some((start, end)) = owned_usize {
-            let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
-                .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)
-                .collect();
-            held.core
-                .directory
-                .restrict_owned_experts(|stack, expert| stack_draft[stack] || (start..end).contains(&expert));
+        match owned_usize {
+            Some((start, end)) => {
+                let stack_draft: Vec<bool> = (0..held.core.stack_visits.len())
+                    .map(|stack| held.core.layers[held.core.stack_rep(stack)].draft)
+                    .collect();
+                held.core
+                    .directory
+                    .restrict_owned_experts(|stack, expert| stack_draft[stack] || (start..end).contains(&expert));
+            }
+            None => {
+                held.core.directory.restrict_owned_experts(|_, _| true);
+            }
         }
         Ok(())
     }

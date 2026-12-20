@@ -226,6 +226,67 @@ impl ExecutionFit {
     pub fn residency(&self) -> Residency {
         Residency::of_bank(self.bank.as_ref())
     }
+
+    /// Per-layer `(vram, host)` expert-bank holdings for pricing decode speed
+    /// at `(depth_tokens, sequences)`, sharing a single source of truth with
+    /// [`Self::placement`]:
+    ///
+    /// - Elastic banks verified to run whole-resident at short contexts
+    ///   (`runs_resident_at_short_context()`) report 100% device placement and
+    ///   project depth-dependent slots via
+    ///   [`PreparedExecutionAssessment::projected_held_slots_at_depth`].
+    /// - Partial-offload streamed banks (`!runs_resident_at_short_context()`)
+    ///   report [`Self::placement`] and [`ExpertShares`] at `fit.bank`'s
+    ///   served-context slots (`bank.slots`), so decode speed is priced at
+    ///   those same placed slots rather than fabricating higher VRAM residency
+    ///   from a shallower comparison depth. When `sequences > 1`, multi-sequence
+    ///   feasibility is still verified at `(depth_tokens, sequences)` via
+    ///   [`PreparedExecutionAssessment::settled_bank_at_depth`] and capped to
+    ///   `(bank.slots, bank.host_slots)`.
+    ///
+    /// Returns `Ok(None)` when this fit has no streamed bank or when the
+    /// requested `(depth_tokens, sequences)` workload is infeasible even at the
+    /// bank floor.
+    pub fn performance_held_slots_at_depth(
+        &self,
+        execution: &PreparedExecutionAssessment,
+        depth_tokens: u64,
+        sequences: u32,
+        pricing: crate::platform::GraphPricing,
+        topology: &DeviceTopology,
+        status: &Status,
+    ) -> Result<Option<HeldSlots>, AssessmentError> {
+        let Some(bank) = self.streamed_bank() else {
+            return Ok(None);
+        };
+        if self.runs_resident_at_short_context() {
+            return execution.projected_held_slots_at_depth(
+                bank,
+                depth_tokens,
+                sequences,
+                pricing,
+                topology,
+                status,
+            );
+        }
+        if sequences <= 1 {
+            return Ok(Some(bank.held_slots_runtime(bank.slots, bank.host_slots)));
+        }
+        let Some(settled) = execution.settled_bank_at_depth(
+            bank,
+            depth_tokens,
+            sequences,
+            pricing,
+            topology,
+            status,
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(bank.held_slots_runtime(
+            settled.slots.min(bank.slots),
+            settled.host_slots.min(bank.host_slots),
+        )))
+    }
 }
 
 /// How a fitting plan holds its routed experts.
@@ -430,6 +491,12 @@ impl PreparedExecutionAssessment {
     /// ([`crate::FloorForms::primary`]).
     pub fn primary(&self) -> &crate::HeldForm {
         self.forms.primary()
+    }
+
+    /// The unbanked resident form, when prepared alongside a banked form
+    /// ([`crate::FloorForms::resident`]).
+    pub fn resident(&self) -> Option<&crate::HeldForm> {
+        self.forms.resident()
     }
 
     /// The primary form's plan ([`Self::primary`]).
@@ -762,10 +829,10 @@ pub struct StructuralCharge {
     component_upload_bytes: u64,
     head_upload_peak_bytes: u64,
     target_upload_peak_bytes: u64,
-    /// Bank `(slots, host_slots)` for which `prepared_weight_demand`,
+    /// Key of the load/bank fields for which `prepared_components`,
     /// `prepared_qualification_peak_bytes`, `prepared_deferred_bank_bytes`,
-    /// and `prepared_load_largest_allocation` were derived.
-    prepared_bank_slots: Option<(u64, u64)>,
+    /// `device_process`, and `prepared_load_largest_allocation` were derived.
+    prepared_load_key: PreparedLoadKey,
     prepared_components: crate::planning::ComponentDemands,
     prepared_qualification_peak_bytes: u64,
     prepared_deferred_bank_bytes: u64,
@@ -986,11 +1053,16 @@ impl BankSlotModel {
             device: bank.shared_decode_stage_bytes()?,
             ..ClaimDemand::default()
         };
+        let initial_vram_stage = ClaimDemand {
+            device: bank.vram_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         let bank_storage_base = initial_storage
             .checked_minus(initial_places_demand)
             .and_then(|d| d.checked_minus(initial_paths_demand))
             .and_then(|d| d.checked_minus(initial_pooled_demand))
             .and_then(|d| d.checked_minus(initial_shared_stage))
+            .and_then(|d| d.checked_minus(initial_vram_stage))
             .ok_or_else(|| "bank storage base underflows".to_owned())?;
 
         let non_bank_device_allocations = load.non_bank_device_allocations()?;
@@ -1074,12 +1146,17 @@ impl BankSlotModel {
             device: bank.shared_decode_stage_bytes()?,
             ..ClaimDemand::default()
         };
+        let vram_stage = ClaimDemand {
+            device: bank.vram_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
         self.target_base_weight_demand
             .checked_plus(self.bank_storage_base)
             .and_then(|d| d.checked_plus(places_demand))
             .and_then(|d| d.checked_plus(paths_demand))
             .and_then(|d| d.checked_plus(pooled_demand))
             .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(vram_stage))
             .ok_or_else(|| "weight demand overflows".to_owned())
     }
 
@@ -1145,8 +1222,111 @@ impl BankSlotModel {
     }
 }
 
-fn bank_slots_key(load: &crate::ModelLoadPlan) -> Option<(u64, u64)> {
-    load.expert_bank().map(|bank| (bank.slots, bank.host_slots))
+/// Bank fields that can change `ComponentDemands`, qualification peak,
+/// deferred bank bytes, device allocations (`DeviceProcessBytes`), or
+/// `largest_single_device_allocation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreparedBankKey {
+    slots: u64,
+    ceiling: u64,
+    resident: bool,
+    host_slots: u64,
+    places: u64,
+    paths: crate::planning::BankPaths,
+    decode_stage_cap: Option<u64>,
+    window_slots: u64,
+    conveyor_records: u64,
+    mapped_bank: bool,
+    prefill_stage: Option<crate::planning::PrefillStageRates>,
+    sites: crate::planning::BankSites,
+}
+
+/// Complete key of the `ModelLoadPlan` fields cached into `StructuralCharge`'s
+/// prepared load terms, ensuring [`StructuralCharge::charge`] never reuses
+/// stale weight/stage/process terms when `ceiling` (e.g. `vram_stage` /
+/// `shared_decode_stage`), `slots`, `paths`, `sites`, or shortlist change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreparedLoadKey {
+    has_draft_shortlist: bool,
+    has_head: bool,
+    has_vision: bool,
+    bank: Option<PreparedBankKey>,
+}
+
+impl PreparedLoadKey {
+    fn of(load: &crate::ModelLoadPlan) -> Self {
+        Self {
+            has_draft_shortlist: load.has_draft_shortlist(),
+            has_head: load.head().is_some(),
+            has_vision: load.vision().is_some(),
+            bank: load.expert_bank().map(|bank| PreparedBankKey {
+                slots: bank.slots,
+                ceiling: bank.ceiling,
+                resident: bank.resident,
+                host_slots: bank.host_slots,
+                places: bank.places,
+                paths: bank.paths,
+                decode_stage_cap: bank.decode_stage_cap,
+                window_slots: bank.window_slots(),
+                conveyor_records: bank.conveyor_records(),
+                mapped_bank: bank.mapped_bank,
+                prefill_stage: bank.prefill_stage,
+                sites: bank.sites.clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ThreadContextBoundsCache {
+    depth: usize,
+    /// Transient target-family layout caches keyed by `StructuralCharge` pointer identity so
+    /// distinct forms (`bank`, `resident`, `windowed` rungs) evaluated inside one finish scope
+    /// never reuse another form's incompatible layout cache.
+    caches: std::collections::BTreeMap<usize, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+std::thread_local! {
+    static CONTEXT_BOUNDS_TARGET_CACHE: std::cell::RefCell<ThreadContextBoundsCache> =
+        const {
+            std::cell::RefCell::new(ThreadContextBoundsCache {
+                depth: 0,
+                caches: std::collections::BTreeMap::new(),
+            })
+        };
+}
+
+/// Scoped transient target-family layout cache reused across multiple
+/// [`StructuralCharge::context_bounds`] context-rung evaluations within one
+/// finish/rung-walk call, then dropped completely on exit so cached
+/// [`PreparedExecutionAssessment`] entries retain zero certified graph layouts.
+pub struct ContextBoundsCacheScope {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ContextBoundsCacheScope {
+    /// Enter a context-bounds cache scope on the current thread. Nested scopes
+    /// share the transient cache until the outermost scope drops.
+    pub fn enter() -> Self {
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            cell.borrow_mut().depth += 1;
+        });
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ContextBoundsCacheScope {
+    fn drop(&mut self) {
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.depth = state.depth.saturating_sub(1);
+            if state.depth == 0 {
+                state.caches.clear();
+            }
+        });
+    }
 }
 
 /// Opaque handle to a certified target-family layout cache, reusable across
@@ -1289,19 +1469,17 @@ impl StructuralCharge {
         .map(|(structure, ())| structure)
     }
 
-    /// The structure of `draft`'s charge, a draft that differs from this
-    /// structure's only in how its target routed experts are held (banked vs
-    /// resident, scratch window size, or pass): certifies only `draft`'s
-    /// target family (reusing this structure's target-family layout cache,
-    /// and its state copy family only if its recurrent bank capacity
-    /// changed), reusing `readout`, `head`/`drafter`, and `vision` from
-    /// `self`.
-    pub fn reusing_non_target(
+    /// Single-owner derivation reusing non-target graph families and
+    /// `self.target_cache` while rebuilding every load, state, process, and
+    /// context-sensitivity field through [`Self::with_graph`] under
+    /// `self.budget` so no field can drift from [`Self::of_for_budget`].
+    fn reusing_non_target_inner(
         &self,
         definition: &ModelDefinition,
         draft: &ExecutionPlanDraft,
+        build_fit_models: bool,
     ) -> Result<Self, AssessmentError> {
-        Self::with_graph(definition, draft, true, None, |state| {
+        Self::with_graph(definition, draft, build_fit_models, self.budget.as_ref(), |state| {
             let policy = draft.policy();
             self.graph
                 .derive_reusing_non_target_with_cache(
@@ -1320,9 +1498,20 @@ impl StructuralCharge {
     }
 
     /// The structure of `draft`'s charge, a draft that differs from this
-    /// structure's only in its pass (`ModelLoadPlan::pass`): its target
-    /// family certified at that pass beside everything else as it is
-    /// (`AssessmentGraphResourceBounds::at_pass_with_cache`), which no pass moves.
+    /// structure's only in how its target routed experts are held (banked vs
+    /// resident, scratch window size, or pass): certifies only `draft`'s
+    /// target family (reusing this structure's target-family layout cache,
+    /// its state copy family when recurrent bank capacity is unchanged, and
+    /// its drafter family when `pass_chunk_div` is unchanged), reusing
+    /// `readout` and `vision` from `self`.
+    pub fn reusing_non_target(
+        &self,
+        definition: &ModelDefinition,
+        draft: &ExecutionPlanDraft,
+    ) -> Result<Self, AssessmentError> {
+        self.reusing_non_target_inner(definition, draft, true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn idle_class_demand(
         &self,
@@ -1445,68 +1634,15 @@ impl StructuralCharge {
         Ok((host_process, device_process))
     }
 
+    /// The structure of `draft`'s charge, a draft that differs from this
+    /// structure's in its pass (`ModelLoadPlan::pass`), pass form
+    /// (`direct_prefill_once`, `pass_chunk_div`, `pass_experts_shared`), or
+    /// bank ceiling: reuses non-target graph families and `self.target_cache`
+    /// while deriving every load, state, process, and context-sensitivity term
+    /// through [`Self::with_graph`] so pricing matches [`Self::of_for_budget`]
+    /// by construction.
     pub fn at_pass(&self, definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, AssessmentError> {
-        let _scope =
-            crate::programs::graph::sizing::SizingScope::enter_with_device(draft.device().properties());
-        let policy = draft.policy();
-        let (graph, cache) = self
-            .graph
-            .at_pass_with_cache(
-                definition,
-                draft.load(),
-                draft.programs(),
-                &state_plan(definition, draft)?,
-                policy.method(),
-                policy.limits(),
-                draft.device().backend(),
-                self.target_cache.as_ref(),
-            )
-            .map_err(AssessmentError::Graph)?;
-        let (head_binding_constants, vision_binding_constants) =
-            crate::planning::ComponentDemands::optional_constants_from_allocations(
-                &graph.binding_constant_allocations,
-            )
-            .map_err(AssessmentError::Memory)?;
-        let prepared_components = crate::planning::ComponentDemands {
-            head_binding_constants,
-            vision_binding_constants,
-            ..self.prepared_components
-        };
-        let (host_process, device_process) = Self::derive_process_bytes(
-            definition,
-            draft,
-            &graph,
-            prepared_components,
-            self.prepared_deferred_bank_bytes,
-            self.prepared_state_bytes.1,
-            self.budget.as_ref(),
-        )?;
-        Ok(Self {
-            graph,
-            host_process,
-            device_process,
-            budget: self.budget,
-            prepared_context: self.prepared_context,
-            prepared_state_bytes: self.prepared_state_bytes,
-            prepared_state_largest_allocation: self.prepared_state_largest_allocation,
-            state_sizer: std::sync::Arc::clone(&self.state_sizer),
-            host_table_bytes: self.host_table_bytes,
-            component_upload_bytes: self.component_upload_bytes,
-            head_upload_peak_bytes: self.head_upload_peak_bytes,
-            target_upload_peak_bytes: self.target_upload_peak_bytes,
-            prepared_bank_slots: self.prepared_bank_slots,
-            prepared_components,
-            prepared_qualification_peak_bytes: self.prepared_qualification_peak_bytes,
-            prepared_deferred_bank_bytes: self.prepared_deferred_bank_bytes,
-            prepared_load_largest_allocation: self.prepared_load_largest_allocation,
-            bank_slot_model: self.bank_slot_model.clone(),
-            base_weight_placement: self.base_weight_placement,
-            target_cache: Some(cache),
-            context_sensitive_graphs: self.context_sensitive_graphs,
-            context_bounds_cache: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::BTreeMap::new(),
-            )),
-        })
+        self.reusing_non_target_inner(definition, draft, false)
     }
 
     /// The structure of `draft`'s charge with the graph bounds `graph`
@@ -1592,9 +1728,11 @@ impl StructuralCharge {
             None
         };
         let held_pass = graph.target.group_demand.most();
+        // `group_largest_allocation` depends only on `largest_rows` / `places`
+        // / model geometry except when selected attention (`PickedBuffers`) is
+        // present, which `has_selected_attention` already covers.
         let context_sensitive_graphs = *graph.target.prefill_arena.at(held_pass)
             > graph.covered_workspace_bytes()
-            || *graph.target.group_largest_allocation.at(held_pass) > 0
             || has_selected_attention(definition)
             || !matches!(draft.policy().codec(), magnitude_state::KvCodec::Dense);
         Ok((
@@ -1611,7 +1749,7 @@ impl StructuralCharge {
                 component_upload_bytes: header.component_upload_bytes,
                 head_upload_peak_bytes: header.head_upload_peak_bytes,
                 target_upload_peak_bytes: header.target_upload_peak_bytes,
-                prepared_bank_slots: bank_slots_key(load),
+                prepared_load_key: PreparedLoadKey::of(load),
                 prepared_components,
                 prepared_qualification_peak_bytes: header.qualification_peak_bytes,
                 prepared_deferred_bank_bytes,
@@ -1662,6 +1800,7 @@ impl StructuralCharge {
         {
             return Ok(ContextBounds::Cached(cached));
         }
+        let _planning = seismic::PlanningSession::begin();
         let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
             draft.device().properties(),
         );
@@ -1672,7 +1811,11 @@ impl StructuralCharge {
             .largest_single_allocation()
             .map_err(AssessmentError::Memory)?;
         let policy = draft.policy();
-        let (graph, _) = self
+        let self_key = std::ptr::from_ref(self) as usize;
+        let transient_cache = self.target_cache.clone().or_else(|| {
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| cell.borrow().caches.get(&self_key).cloned())
+        });
+        let (graph, certified_cache) = self
             .graph
             .derive_reusing_non_target_with_cache(
                 &ctx_definition,
@@ -1682,9 +1825,17 @@ impl StructuralCharge {
                 policy.method(),
                 policy.limits(),
                 draft.device().backend(),
-                self.target_cache.as_ref(),
+                transient_cache.as_ref(),
             )
             .map_err(AssessmentError::Graph)?;
+        if self.target_cache.is_none() {
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.depth > 0 {
+                    state.caches.insert(self_key, certified_cache);
+                }
+            });
+        }
         let data = std::sync::Arc::new(ContextBoundsData {
             graph,
             state_largest_allocation,
@@ -1837,7 +1988,7 @@ impl StructuralCharge {
             deferred_bank_bytes,
             device_process,
             load_largest_allocation,
-        ) = if bank_slots_key(load) == self.prepared_bank_slots
+        ) = if PreparedLoadKey::of(load) == self.prepared_load_key
             && state_bytes.1 == self.prepared_state_bytes.1
             && std::ptr::eq(graph, &self.graph)
         {
@@ -2627,6 +2778,11 @@ pub fn assess_execution_fit_with_priced_bank(
             return fits_with_bank(&bank.form.structure, bank.form.draft.load(), Some(sized), &charge, fit, true);
         }
     }
+    let resident_budget = if forms.bank().is_some() {
+        budget.for_streamable_resident()
+    } else {
+        budget
+    };
     let resident = match forms.resident() {
         Some(resident) => {
             let resident_bounds = resident.structure.context_bounds(
@@ -2641,7 +2797,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 &resident.draft,
                 pricing,
             )?;
-            let base_fit = whole_budget.fit(topology, device, &charge)?;
+            let base_fit = resident_budget.fit(topology, device, &charge)?;
             if !holds(&base_fit) {
                 Some(base_fit)
             } else {
@@ -2666,7 +2822,7 @@ pub fn assess_execution_fit_with_priced_bank(
                     );
                 }
                 let floor_charge = charge.clone().with_idle_class_demand(floor_idle);
-                let fit = whole_budget.fit_resident(topology, device, &floor_charge)?;
+                let fit = resident_budget.fit_resident(topology, device, &floor_charge)?;
                 if holds(&fit) {
                     return fits_with_bank(
                         &resident.structure,
@@ -2728,34 +2884,23 @@ pub fn assess_execution_fit_with_priced_bank(
                 let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
                     bank.form.draft.device().properties(),
                 );
-                // `bank.windowed` is ordered by descending `window_slots`, so
-                // floor memory falls monotonically toward the last rung. Probe
-                // the smallest window first: if even it does not fit, no larger
-                // window can fit, avoiding certifying intermediate rungs.
-                let last_idx = bank.windowed.len() - 1;
-                let eval_rung = |idx: usize| -> Result<
-                    Option<
-                        Result<
-                            Box<(
-                                &StructuralCharge,
-                                &crate::ModelLoadPlan,
-                                crate::planning::ExpertBankPlan,
-                                AssessmentMemoryCharge,
-                                crate::AssessmentFit,
-                                bool,
-                            )>,
-                            crate::AssessmentFit,
-                        >,
-                    >,
-                    AssessmentError,
-                > {
-                    let Some((rung, structure)) = bank.windowed[idx].structure(
+                // `bank.windowed` is ordered by descending `window_slots`
+                // (`widest / 2` down to `round_records`). Floor memory is
+                // non-monotonic (U-shaped) on backends with non-zero graph
+                // cost: lent scratch shrinks as `O(window_slots)` while
+                // per-window recorded fill/pass graphs grow as
+                // `O(widest / window_slots)`. Walk descending like
+                // `ExecutionPlanDraft::settle_with_ladder`: the first fitting
+                // rung is the largest fitting `window_slots`, and when no rung
+                // fits the minimum deficit across the ladder is reported.
+                for windowed in &bank.windowed {
+                    let Some((rung, structure)) = windowed.structure(
                         &bank.form.draft,
                         bank.experts,
                         &prepared.definition,
                         &bank.form.structure,
                     )? else {
-                        return Ok(None);
+                        continue;
                     };
                     let rung_bounds = structure.context_bounds(
                         prepared.definition(),
@@ -2787,21 +2932,16 @@ pub fn assess_execution_fit_with_priced_bank(
                                 &sized,
                                 &charge,
                             )?;
-                            Ok(Some(Ok(Box::new((structure, rung.draft.load(), sized, charge, fit, short_resident)))))
+                            return fits_with_bank(
+                                structure,
+                                rung.draft.load(),
+                                Some(sized),
+                                &charge,
+                                fit,
+                                short_resident,
+                            );
                         }
-                        Err(shortfall) => Ok(Some(Err(shortfall))),
-                    }
-                };
-                let mut smallest_fit = None;
-                let mut smallest_idx = None;
-                for idx in (0..=last_idx).rev() {
-                    match eval_rung(idx)? {
-                        Some(Ok(found)) => {
-                            smallest_fit = Some(found);
-                            smallest_idx = Some(idx);
-                            break;
-                        }
-                        Some(Err(shortfall)) => {
+                        Err(shortfall) => {
                             if let (
                                 AssessmentFitVerdict::DoesNotFit { deficit_bytes: cand, .. },
                                 AssessmentFitVerdict::DoesNotFit { deficit_bytes: cur, .. },
@@ -2811,27 +2951,8 @@ pub fn assess_execution_fit_with_priced_bank(
                                     least_fit = shortfall;
                                 }
                             }
-                            break;
-                        }
-                        None => continue,
-                    }
-                }
-                if let (Some(mut best), Some(mut hi)) = (smallest_fit, smallest_idx) {
-                    let mut lo = 0usize;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        match eval_rung(mid)? {
-                            Some(Ok(found)) => {
-                                best = found;
-                                hi = mid;
-                            }
-                            Some(Err(_)) | None => {
-                                lo = mid + 1;
-                            }
                         }
                     }
-                    let (structure, load, sized, charge, fit, short_resident) = *best;
-                    return fits_with_bank(structure, load, Some(sized), &charge, fit, short_resident);
                 }
             }
             least_fit
@@ -3786,6 +3907,241 @@ pub(crate) mod tests {
         assert!(held_4k.slots > bank.slots as usize);
     }
 
+    /// Issue #413 (Bug #3): For a partial-offload streamed MoE
+    /// (`!runs_resident_at_short_context()`), `fit.placement` and `ExpertShares`
+    /// report `fit.bank.slots` at the configured served context. Pricing decode
+    /// speed at a 50K comparison depth must share that same `fit.bank` source of
+    /// truth rather than re-settling to ~200+ VRAM slots from 50K state — so a
+    /// squeezed 1M-context fit is strictly slower than a 128K-context fit and
+    /// agrees with its placement bar, while infeasible multi-sequence workloads
+    /// still return `None`.
+    #[test]
+    fn partial_offload_performance_held_slots_match_fitted_placement_across_contexts() {
+        use crate::planning::fixtures::RoutedShape;
+        use crate::platform::GraphPricing;
+        const GIB: u64 = 1 << 30;
+        const GRAPHS: seismic::GraphCost = seismic::GraphCost::Pooled {
+            graph: 92_663,
+            launch: 8_102,
+            granule: 2 << 20,
+        };
+        // 16 GiB discrete CUDA GPU with 64 GiB host RAM (RTX 4080 SUPER class).
+        let topology = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(
+            seismic::BackendName::Cuda,
+            16 * GIB,
+        ));
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Cuda)
+            .unwrap()
+            .clone();
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 64 * GIB),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device =
+            crate::platform::selected(&topology, &status, &release, info, GraphPricing::Measured(GRAPHS));
+
+        // Partial-offload MoE mirroring Qwen4 35B A3B on 16 GiB VRAM:
+        // 10 attention layers (10 GiB KV at 1M, 1.25 GiB at 128K), 256 experts,
+        // and >16 GiB total weights (`!short_context_resident`), so 1M squeezes
+        // the bank far below 128K's bank slots.
+        let shape = RoutedShape {
+            layers: 10,
+            experts: 256,
+            selected: 8,
+            hidden: 2048,
+            intermediate: 2048,
+        };
+        let prepared = prepare_routed_moe(&device, shape, 1_048_576);
+
+        let ExecutionAssessment::Fits(fit_1m) = assess_execution_fit_at_context(
+            1_048_576,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("partial-offload MoE fixture must fit 16 GiB at 1M via streamed bank");
+        };
+        let ExecutionAssessment::Fits(fit_128k) = assess_execution_fit_at_context(
+            131_072,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("partial-offload MoE fixture must fit 16 GiB at 128K via streamed bank");
+        };
+
+        assert!(
+            !fit_1m.runs_resident_at_short_context(),
+            "partial-offload MoE (>16 GiB weights) must not be short_context_resident at 1M"
+        );
+        assert!(
+            !fit_128k.runs_resident_at_short_context(),
+            "partial-offload MoE (>16 GiB weights) must not be short_context_resident at 128K"
+        );
+        let bank_1m = fit_1m.streamed_bank().expect("1M must stream");
+        let bank_128k = fit_128k.streamed_bank().expect("128K must stream");
+        assert!(
+            bank_1m.slots < bank_128k.slots,
+            "1M KV must squeeze VRAM slots ({}) strictly below 128K ({})",
+            bank_1m.slots,
+            bank_128k.slots
+        );
+        assert!(
+            fit_1m.placement.device_bytes < fit_128k.placement.device_bytes,
+            "1M GPU placement ({}) must be strictly smaller than 128K ({})",
+            fit_1m.placement.device_bytes,
+            fit_128k.placement.device_bytes
+        );
+
+        // At 50K comparison depth, performance_held_slots_at_depth matches the
+        // fitted placement bank rather than re-settling to 50K elastic slots.
+        let held_1m_at_50k = fit_1m
+            .performance_held_slots_at_depth(&prepared, 50_000, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("1-sequence 50K depth must be feasible");
+        let held_128k_at_50k = fit_128k
+            .performance_held_slots_at_depth(&prepared, 50_000, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("1-sequence 50K depth must be feasible");
+        assert_eq!(
+            held_1m_at_50k,
+            bank_1m.held_slots_runtime(bank_1m.slots, bank_1m.host_slots),
+            "1M partial-offload speed holdings at 50K must match 1M placement bank"
+        );
+        assert_eq!(
+            held_128k_at_50k,
+            bank_128k.held_slots_runtime(bank_128k.slots, bank_128k.host_slots),
+            "128K partial-offload speed holdings at 50K must match 128K placement bank"
+        );
+        assert!(held_1m_at_50k.slots < held_128k_at_50k.slots);
+
+        // Price both at 50K comparison depth: 1M must be strictly slower than 128K.
+        let costs = crate::assessment::synthetic::costs();
+        let figures = crate::assessment::synthetic::streamed_figures();
+        let crate::assessment::Priced::Measured(layers_1m) =
+            crate::assessment::streamed_layers(bank_1m, &costs, &figures)
+        else {
+            panic!("synthetic figures must produce measured streamed layers");
+        };
+        let crate::assessment::Priced::Measured(layers_128k) =
+            crate::assessment::streamed_layers(bank_128k, &costs, &figures)
+        else {
+            panic!("synthetic figures must produce measured streamed layers");
+        };
+        let priced_figures = costs.figures(&prepared.all_censuses());
+        let step_pricing = Pricing {
+            figures: &priced_figures,
+            lookahead: lookahead(prepared.draft()),
+        };
+        let compute_50k = prepared
+            .target_census()
+            .each(|census| magnitude_cost_model::step_seconds(census, &step_pricing, 1, 50_000))
+            .unwrap();
+        let tps_1m = 1.0
+            / layers_1m
+                .step_seconds(None, figures.read, &held_1m_at_50k, 1.0, compute_50k)
+                .total_seconds;
+        let tps_128k = 1.0
+            / layers_128k
+                .step_seconds(None, figures.read, &held_128k_at_50k, 1.0, compute_50k)
+                .total_seconds;
+        assert!(
+            tps_1m < tps_128k,
+            "squeezed 1M fit ({tps_1m:.2} tok/s at {} slots) must be strictly slower than 128K ({tps_128k:.2} tok/s at {} slots)",
+            bank_1m.slots,
+            bank_128k.slots
+        );
+
+        // Multi-sequence checks: feasible concurrency never exceeds bank.slots,
+        // and infeasible 8x 1M still propagates None without fabricating capacity.
+        if let Some(seq2) = fit_1m
+            .performance_held_slots_at_depth(&prepared, 50_000, 2, device.graph_cost, &topology, &status)
+            .unwrap()
+        {
+            assert!(
+                seq2.slots <= bank_1m.slots as usize,
+                "multi-sequence holdings ({}) must never exceed fitted bank slots ({})",
+                seq2.slots,
+                bank_1m.slots
+            );
+        }
+        assert!(
+            fit_1m
+                .performance_held_slots_at_depth(&prepared, 1_048_576, 8, device.graph_cost, &topology, &status)
+                .unwrap()
+                .is_none(),
+            "infeasible 8x 1M workload must propagate None"
+        );
+    }
+
+    /// Elastic banks verified to run whole-resident at short contexts
+    /// (`runs_resident_at_short_context()`) report 100% GPU placement and keep
+    /// depth-aware slot projection so 50K comparison speed stays consistent
+    /// with their 100% GPU placement (preserving Explore speed sorting #485).
+    #[test]
+    fn short_context_resident_performance_held_slots_preserve_depth_projection() {
+        use crate::planning::fixtures::RoutedShape;
+        let (topology, status, device) = rtx3090_cuda(64 << 30);
+        let shape = RoutedShape {
+            layers: 32,
+            experts: 64,
+            selected: 8,
+            hidden: 2048,
+            intermediate: 1024,
+        };
+        let prepared = prepare_routed_moe(&device, shape, 524_288);
+
+        let ExecutionAssessment::Fits(fit) = assess_execution_fit_at_context(
+            524_288,
+            &prepared,
+            device.graph_cost,
+            &topology,
+            &status,
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("routed MoE fixture must fit RTX 3090 at 512K");
+        };
+        let bank = fit.streamed_bank().expect("512K KV forces streamed bank");
+        assert!(
+            fit.runs_resident_at_short_context(),
+            "small MoE on 24 GiB RTX 3090 must be short_context_resident"
+        );
+        assert_eq!(fit.placement.host_bytes, 0);
+        assert_eq!(fit.placement.disk_bytes, 0);
+
+        let held_50k = fit
+            .performance_held_slots_at_depth(&prepared, 50_000, 1, device.graph_cost, &topology, &status)
+            .unwrap()
+            .expect("50K depth must be feasible");
+        assert!(
+            held_50k.slots > bank.slots as usize,
+            "short_context_resident fit must project more slots at 50K ({}) than full-context 512K ({})",
+            held_50k.slots,
+            bank.slots
+        );
+    }
+
     fn strix_halo_vulkan(host: u64) -> (DeviceTopology, Status, crate::platform::SelectedDevice) {
         use crate::platform::GraphPricing;
         let topology = seismic::fixtures::recorded::strix_halo_windows();
@@ -3878,6 +4234,7 @@ pub(crate) mod tests {
                 width: INDEX_WIDTH,
                 query: IndexerQuery {
                     input: IndexerInput::QueryRank,
+                    pre_norm: None,
                     projection: w("blk.0.indexer.attn_q_b.weight", &[INDEX_HEADS * INDEX_WIDTH, QUERY_RANK]),
                     norm: HeadNorm::None,
                     rounding: RowRounding::None,
@@ -3968,6 +4325,7 @@ pub(crate) mod tests {
                         width: INDEX_WIDTH,
                         query: IndexerQuery {
                             input: IndexerInput::QueryRank,
+                            pre_norm: None,
                             projection: w("blk.1.indexer.attn_q_b.weight", &[INDEX_HEADS * INDEX_WIDTH, QUERY_RANK]),
                             norm: HeadNorm::None,
                             rounding: RowRounding::None,
@@ -4224,5 +4582,238 @@ pub(crate) mod tests {
                 "ContextBounds must resolve ctx={short_ctx} cleanly instead of stamping 1M single-allocation bound, got {verdict:?}"
             );
         }
+    }
+
+    /// Issue #658 regression test: on a Linux CUDA discrete GPU (RTX 3060 12 GB
+    /// class with 64 GB host RAM and `GraphCost::Pooled`) running a wide-expert
+    /// 40-layer DeepSeek-V4.1-Flash-shaped streamed MoE (`experts = 384`,
+    /// `selected = 6`, `window_ladder = [384, 192, 96, 48, 24, 12, 6, 3]`),
+    /// floor VRAM is U-shaped (non-monotonic) across `window_slots`:
+    /// - The widest window (`W = 384`, `windows = 1`) overflows VRAM due to
+    ///   `lent_records` (`O(W)`).
+    /// - The narrowest window (`W = 3`, `windows = 128`) ALSO overflows VRAM
+    ///   due to per-window recorded fill/pass CUDA graphs (`O(E / W)`).
+    /// - Intermediate windows (`W = 96 / 48 / 24`) fit with multi-GiB headroom.
+    ///
+    /// Before the fix, `assess_execution_fit_with_priced_bank` probed only the
+    /// narrowest window first and aborted on its shortfall, falsely refusing
+    /// the model with a context-invariant VRAM deficit at 32K / 24K / 8K even
+    /// though 64 GB host RAM and intermediate VRAM windows fit cleanly.
+    #[test]
+    fn issue_658_windowed_bank_u_curve_fits_intermediate_window_when_endpoints_short() {
+        use crate::planning::fixtures::RoutedShape;
+        use crate::platform::GraphPricing;
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        const GRAPHS: seismic::GraphCost = seismic::GraphCost::Pooled {
+            graph: 92_663,
+            launch: 8_102,
+            granule: 2 << 20,
+        };
+        let make_cuda = |vram_bytes: u64| {
+            let topology = seismic::fixtures::topology(&seismic::fixtures::rtx3090_granting(
+                seismic::BackendName::Cuda,
+                vram_bytes,
+            ));
+            let info = topology
+                .executors()
+                .iter()
+                .find(|executor| executor.backend() == seismic::BackendName::Cuda)
+                .unwrap()
+                .clone();
+            let status = Status {
+                sample: seismic::Sample {
+                    taken: std::time::SystemTime::now(),
+                    host: crate::memory::ledger::tests::host_sample(u64::MAX, 64 * GIB),
+                    volumes: Vec::new(),
+                    executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                    grants: Vec::new(),
+                    memory_limits: seismic::MemoryLimits::default(),
+                },
+                runtime: Default::default(),
+            };
+            let release = ReleaseRate::of_machine(None);
+            let device = crate::platform::selected(
+                &topology,
+                &status,
+                &release,
+                info,
+                GraphPricing::Measured(GRAPHS),
+            );
+            (topology, status, device)
+        };
+
+        // DeepSeek-V4.1-Flash-shaped streamed MoE: 40 routed layers, 384
+        // experts, top-6 routing (`round_records = 3`, `windows = 128` at
+        // `W = 3`), producing a pronounced U-curve between `W = 384` (lent
+        // scratch) and `W = 3` (per-window recorded CUDA graphs).
+        let shape = RoutedShape {
+            layers: 40,
+            experts: 384,
+            selected: 6,
+            hidden: 4096,
+            intermediate: 1536,
+        };
+        // First prepare on a generous 24 GiB grant to measure the exact floor
+        // device demand at every rung of the `window_ladder`.
+        let (probe_topo, probe_status, probe_device) = make_cuda(22 * GIB);
+        let probe_prepared = prepare_routed_moe(&probe_device, shape, 32_768);
+        let bank_form = probe_prepared
+            .forms
+            .bank()
+            .expect("wide routed MoE must have a banked form");
+        assert!(
+            bank_form.windowed.len() >= 4,
+            "expected multi-rung window ladder, got {} rungs",
+            bank_form.windowed.len()
+        );
+        let probe_executor = probe_topo
+            .resolve(bank_form.form.draft.device().selector())
+            .unwrap();
+        let probe_budget =
+            crate::planning::MemoryBudget::stable(&probe_topo, probe_executor, &probe_status)
+                .unwrap();
+        let state_32k = bank_form.form.structure.state_bytes_at_context(32_768).unwrap();
+        let places_32k =
+            crate::planning::prompt_places_at(bank_form.form.draft.policy().limits(), 32_768)
+                .max(1);
+        let floor_dev = |draft: &ExecutionPlanDraft, structure: &StructuralCharge| -> (u64, u64) {
+            let bp = draft.load().expert_bank().unwrap();
+            let bounds = structure
+                .context_bounds(probe_prepared.definition(), draft, 32_768)
+                .unwrap();
+            let charge = structure
+                .charge_at_slots_places_and_paths(
+                    &bounds,
+                    state_32k,
+                    bp,
+                    bp.floor(),
+                    places_32k,
+                    bp.paths,
+                    probe_device.graph_cost,
+                    &probe_budget,
+                )
+                .unwrap();
+            let dev = charge
+                .store_demands(&probe_topo, probe_executor)
+                .unwrap()
+                .allocation_bytes();
+            (bp.window_slots(), dev)
+        };
+        let (w_widest, widest_floor) = floor_dev(&bank_form.form.draft, &bank_form.form.structure);
+        let mut rung_floors = vec![(w_widest, widest_floor)];
+        for win in &bank_form.windowed {
+            let (rung, structure) = win
+                .structure(
+                    &bank_form.form.draft,
+                    bank_form.experts,
+                    probe_prepared.definition(),
+                    &bank_form.form.structure,
+                )
+                .unwrap()
+                .expect("windowed rung materializes");
+            rung_floors.push(floor_dev(&rung.draft, structure));
+        }
+        let (w_smallest, smallest_floor) = *rung_floors.last().unwrap();
+        let (w_min, min_floor) = *rung_floors.iter().min_by_key(|&&(_, dev)| dev).unwrap();
+        let endpoints_min = widest_floor.min(smallest_floor);
+        assert!(
+            w_min < w_widest && w_min > w_smallest,
+            "U-curve minimum must lie strictly between endpoints W={w_widest} and W={w_smallest}, got floors={rung_floors:?}"
+        );
+        assert!(
+            min_floor + 512 * MIB < endpoints_min,
+            "intermediate window W={w_min} ({min_floor} B) must beat both endpoints W={w_widest} ({widest_floor} B) and W={w_smallest} ({smallest_floor} B) by >512 MiB; floors={rung_floors:?}"
+        );
+
+        // 1. Place VRAM budget strictly between the U-curve minimum and BOTH
+        //    endpoints (`min_floor < vram_fit < min(widest_floor, smallest_floor)`).
+        //    Every context rung (32K, 24K, 8K) must fit at the LARGEST fitting
+        //    intermediate `window_slots` (never falsely refusing on `W = 3`).
+        let vram_fit = min_floor + (endpoints_min - min_floor) / 2;
+        let expected_largest_w = rung_floors
+            .iter()
+            .find_map(|&(w, dev)| (dev <= vram_fit).then_some(w))
+            .expect("at least one intermediate window fits vram_fit");
+        assert!(expected_largest_w < w_widest && expected_largest_w > w_smallest);
+        let (fit_topo, fit_status, fit_device) = make_cuda(vram_fit);
+        let fit_prepared = prepare_routed_moe(&fit_device, shape, 32_768);
+        for ctx in [32_768u64, 24_576, 8_192] {
+            let verdict = assess_execution_fit_at_context(
+                ctx,
+                &fit_prepared,
+                fit_device.graph_cost,
+                &fit_topo,
+                &fit_status,
+                None,
+            )
+            .unwrap();
+            let ExecutionAssessment::Fits(fit) = verdict else {
+                panic!(
+                    "U-curve intermediate window W={expected_largest_w} must fit vram={vram_fit} at ctx={ctx}, got {verdict:?}"
+                );
+            };
+            let fitted_w = fit.bank.as_ref().expect("streamed bank").window_slots();
+            assert_eq!(
+                fitted_w, expected_largest_w,
+                "ctx={ctx}: assessment must pick the largest fitting window_slots (matching settle_with_ladder)"
+            );
+        }
+
+        // 2. When VRAM sits strictly below the U-curve minimum so NO window
+        //    fits, assessment must report the true minimum deficit across the
+        //    ladder (strictly smaller than both W=384 and W=3 shortfalls).
+        let vram_short = min_floor.saturating_sub(256 * MIB);
+        let (short_topo, short_status, short_device) = make_cuda(vram_short);
+        let short_prepared = prepare_routed_moe(&short_device, shape, 32_768);
+        let verdict_short = assess_execution_fit_at_context(
+            32_768,
+            &short_prepared,
+            short_device.graph_cost,
+            &short_topo,
+            &short_status,
+            None,
+        )
+        .unwrap();
+        let ExecutionAssessment::DoesNotFit(shortfall) = verdict_short else {
+            panic!("vram={vram_short} below min_floor={min_floor} must report DoesNotFit");
+        };
+        let worst_endpoint_deficit = endpoints_min.saturating_sub(vram_short);
+        assert!(
+            shortfall.deficit_bytes.get() < worst_endpoint_deficit,
+            "DoesNotFit deficit ({}) must reflect U-curve minimum (~{}), strictly below both endpoint deficits (>= {worst_endpoint_deficit})",
+            shortfall.deficit_bytes.get(),
+            min_floor.saturating_sub(vram_short),
+        );
+    }
+
+    #[test]
+    fn context_bounds_cache_scope_clears_transient_cache_on_drop() {
+        {
+            let _outer = ContextBoundsCacheScope::enter();
+            {
+                let _inner = ContextBoundsCacheScope::enter();
+                CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    assert_eq!(state.depth, 2);
+                    state.caches.insert(1, std::sync::Arc::new(42usize));
+                    state.caches.insert(2, std::sync::Arc::new(99usize));
+                });
+            }
+            // Inner drop keeps per-charge caches isolated and alive while outer scope is active.
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                let state = cell.borrow();
+                assert_eq!(state.depth, 1);
+                assert_eq!(state.caches.len(), 2);
+                assert!(state.caches.contains_key(&1));
+                assert!(state.caches.contains_key(&2));
+            });
+        }
+        // Outermost drop releases all transient caches immediately.
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            let state = cell.borrow();
+            assert_eq!(state.depth, 0);
+            assert!(state.caches.is_empty());
+        });
     }
 }

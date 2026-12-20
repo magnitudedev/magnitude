@@ -178,12 +178,73 @@ fn cuda_attention_project_grids_match_host_model() {
     attention_project_cases(&[[Encoding::Iq2S, Encoding::Iq3Xxs, Encoding::Iq1S].map(Format::rounded)], 61);
 }
 
+/// Mixed grid + Q8_0 segments (Glimmer's IQ2/IQ3 attention layout: Q in
+/// `iq2xxs`/`iq3xxs` and K/V in `q8g32s`): `INT8 = 1` must be admitted for
+/// prefill (`M > 16`, staging both BF16 and S8 rows under `MIXED_S8`) while
+/// GEMV (`M <= 16`) uses pre-converted `OpBlockPoints`, matching the host
+/// model across every row band and `project_mode`.
+#[test]
+fn cuda_attention_project_mixed_grid_and_q8_admits_int8_and_matches_host_model() {
+    use magnitude_ggml::Encoding;
+    let Some(device) = cuda() else { return };
+    let mixes = [
+        [Format::rounded(Encoding::Iq2Xxs), Format::Q8, Format::Q8],
+        [Format::rounded(Encoding::Iq3Xxs), Format::Q8, Format::Q8],
+        [
+            Format::rounded(Encoding::Iq3Xxs),
+            Format::rounded(Encoding::Iq2Xxs),
+            Format::Q8,
+        ],
+    ];
+    let (d, kv, g, w) = (512usize, 2usize, 2usize, 64usize);
+    let (query, keys) = (kv * g * 2 * w, kv * w);
+    for &formats in &mixes {
+        let projection = Mapped::new(
+            attention_project::native_entry_with(attention_project::Elements {
+                NW: Element::f32(),
+                QW: formats[0].resident(),
+                GW: formats[0].resident(),
+                KW: formats[1].resident(),
+                VW: formats[2].resident(),
+                IQW: formats[0].resident(),
+                IKW: formats[0].resident(),
+                A: Element::bf16(),
+                Y: Element::bf16(),
+                IY: Element::bf16(),
+            }),
+            |_: &Device, mapping: Mapping| {
+                mapping.projection_params(statics_specialization(&[
+                    ("D", d),
+                    ("PT", 1),
+                    ("NM", d),
+                    ("Q", query),
+                    ("GR", 0),
+                    ("K", keys),
+                    ("V", keys),
+                    ("IQ", 0),
+                    ("IK", 0),
+                    ("QS", 0),
+                    ("GS", 0),
+                    ("KS", 0),
+                    ("VS", 0),
+                ]))
+            },
+        );
+        assert!(
+            projection.admits(&device, GEMM_MAPPINGS[1]),
+            "mixed attention_project {formats:?} must admit INT8=1"
+        );
+    }
+    attention_project_cases(&mixes, 67);
+}
+
 fn attention_project_cases(sets: &[[Format; 3]], seed: u64) {
     let Some(device) = cuda() else { return };
     let charges = seismic::Charges::tally(&device);
     let mut rng = Rng(seed);
     let (d, kv, g, w) = (512usize, 2usize, 2usize, 64usize);
     let (query, keys) = (kv * g * 2 * w, kv * w);
+    let cuda_int8 = seismic_lang::forms::Form::named(seismic::BackendName::Cuda, "INT8").unwrap();
     for &formats in sets {
         let weights = [
             weight(&device, formats[0], query, d, &mut rng),
@@ -234,12 +295,21 @@ fn attention_project_cases(sets: &[[Format; 3]], seed: u64) {
                 seismic_native_tests::progress(format_args!(
                     "attention project {formats:?} M={m} {mapping:?}"
                 ));
-                let (x, operand) = operand_rows(&normed, d, mapping, Some(formats[0]));
-                let slack = sum_slack(&flips, &operand);
                 let expected: Vec<(Vec<f64>, Vec<f64>)> = weights
                     .iter()
                     .zip([query, keys, keys])
-                    .map(|(weight, n)| rounded_segment(&x, &slack, weight, m, n, d, mapping))
+                    .zip(formats)
+                    .map(|((weight, n), format)| {
+                        let rep = seismic_lang::registry::representation(format.resident().name()).unwrap();
+                        let seg_mapping = if mapping.int8 == 1 && cuda_int8.of(rep) == 0 {
+                            Mapping { int8: 0, k64: 0, ..mapping }
+                        } else {
+                            mapping
+                        };
+                        let (x, operand) = operand_rows(&normed, d, seg_mapping, Some(format));
+                        let slack = sum_slack(&flips, &operand);
+                        rounded_segment(&x, &slack, weight, m, n, d, seg_mapping)
+                    })
                     .collect();
                 let project = |project_mode| {
                     projection

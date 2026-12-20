@@ -103,6 +103,15 @@ impl VerifyTurns {
         });
     }
 
+    /// Whether an unclosed verify turn (including a 1-row `FrontEntry::Verify`
+    /// re-anchor pass transitioning into `Operation::Head` -> `Verify`) is
+    /// currently open for any active request matching `is_active`.
+    pub(super) fn is_open_for(&self, is_active: impl FnMut(&RequestId) -> bool) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|turn| turn.requests.iter().any(is_active))
+    }
+
     /// The owner spent `spent` on its own work during the open verify turn:
     /// excluded from the turn's duration, mirroring [`HostTurn`].
     pub(super) fn owner_worked(&mut self, spent: Duration) {

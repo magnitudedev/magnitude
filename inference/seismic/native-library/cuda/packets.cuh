@@ -970,6 +970,7 @@ template <u32 GRID> struct PointsTable {
     static constexpr u32 SIZE = grids::table<GRID>::SIZE;
 };
 struct GlobalPoints {
+    static constexpr bool HAS_OP_PAIR = false;
     template <u32 GRID> __device__ static __forceinline__ u32 word(u32 index) {
         return seismic_ld_nc_u32(reinterpret_cast<const u32 *>(grids::table<GRID>::points()) + index);
     }
@@ -983,6 +984,7 @@ template <u32 GRID> __device__ __forceinline__ typename PointsTable<GRID>::Eleme
     return table;
 }
 struct BlockPoints {
+    static constexpr bool HAS_OP_PAIR = false;
     template <u32 GRID> __device__ static __forceinline__ u32 word(u32 index) {
         return reinterpret_cast<const u32 *>(block_points<GRID>())[index];
     }
@@ -996,6 +998,29 @@ template <u32 GRID> __device__ __forceinline__ void stage_block_points() {
     typename PointsTable<GRID>::Element *table = block_points<GRID>();
     for (u32 i = threadIdx.x; i < PointsTable<GRID>::SIZE; i += blockDim.x)
         table[i] = grids::table<GRID>::points()[i];
+}
+// The block's pre-converted operand-pair copy of a 4-lane magnitude grid
+// (`iq3xxs` 2 KiB, `iq3s` 4 KiB): entry `i` holds the four positive magnitudes
+// as two `O` operand pairs (`uint2`), eliminating per-entry `prmt` + `fma`
+// decode work in 16-bit entry-order GEMVs while keeping `block_points<GRID>`
+// untouched for raw consumers.
+template <class O, u32 GRID> __device__ __forceinline__ uint2 *op_block_points() {
+    __shared__ uint2 table[PointsTable<GRID>::SIZE];
+    return table;
+}
+template <class O> struct OpBlockPoints : BlockPoints {
+    static constexpr bool HAS_OP_PAIR = true;
+    template <u32 GRID> __device__ static __forceinline__ uint2 op_pair(u32 index) {
+        return op_block_points<O, GRID>()[index];
+    }
+};
+template <class O, u32 GRID> __device__ __forceinline__ void stage_op_block_points() {
+    uint2 *table = op_block_points<O, GRID>();
+    for (u32 i = threadIdx.x; i < PointsTable<GRID>::SIZE; i += blockDim.x) {
+        const u32 bytes = reinterpret_cast<const u32 *>(grids::table<GRID>::points())[i];
+        table[i] = make_uint2(O::template codes<0>(prmt(bytes, 0u, 0x4140u)),
+                              O::template codes<0>(prmt(bytes, 0u, 0x4342u)));
+    }
 }
 
 // A step's slots of planes P (`P::slots`), grid planes' with their points
@@ -2183,6 +2208,7 @@ template <u32 GRID_, int INDEX_BITS> struct Points<GRID_, INDEX_BITS, 8> {
 };
 template <u32 GRID_, int INDEX_BITS> struct Points<GRID_, INDEX_BITS, 4> {
     static constexpr int LANES = 4;
+    static constexpr int BITS = INDEX_BITS;
     static constexpr u32 GRID = GRID_;
     static constexpr u32 MASK = (1u << INDEX_BITS) - 1u;
     template <class Src> __device__ static __forceinline__ u32 lanes(u32 entry, u32 t) {
@@ -2731,11 +2757,17 @@ template <class G> struct GridPlanes {
                 return;
             }
             const u32 signs = G::signs(entry);
-            const u32 bytes = G::points::template half<Src>(entry, h);
             // sign bit j of the half to bit 8 j + 7, then to the pairs' bits 15 and 31
             const u32 negate = (((signs >> (4 * h)) & 15u) * 0x10204080u) & 0x80808080u;
-            low = O::template codes<0>(prmt(bytes, 0u, 0x4140u)) ^ prmt(negate, 0u, 0x1404u);
-            high = O::template codes<0>(prmt(bytes, 0u, 0x4342u)) ^ prmt(negate, 0u, 0x3424u);
+            if constexpr (Src::HAS_OP_PAIR && G::points::LANES == 4 && PointsTable<G::points::GRID>::SIZE <= 512) {
+                const uint2 m = Src::template op_pair<G::points::GRID>((entry >> (G::points::BITS * h)) & G::points::MASK);
+                low = m.x ^ prmt(negate, 0u, 0x1404u);
+                high = m.y ^ prmt(negate, 0u, 0x3424u);
+            } else {
+                const u32 bytes = G::points::template half<Src>(entry, h);
+                low = O::template codes<0>(prmt(bytes, 0u, 0x4140u)) ^ prmt(negate, 0u, 0x1404u);
+                high = O::template codes<0>(prmt(bytes, 0u, 0x4342u)) ^ prmt(negate, 0u, 0x3424u);
+            }
         }
         // All four A pairs of coefficient group `group`'s entry of row g (`row`
         // 0) or g + 8 (1): pairs[0..1] for half 0 (values 0..3), pairs[2..3]
@@ -2757,13 +2789,24 @@ template <class G> struct GridPlanes {
                 return;
             }
             const u32 signs = G::signs(entry);
-            const uint2 magnitudes = G::points::template point<Src>(entry);
+            if constexpr (Src::HAS_OP_PAIR && G::points::LANES == 4 && PointsTable<G::points::GRID>::SIZE <= 512) {
+                const uint2 m0 = Src::template op_pair<G::points::GRID>(entry & G::points::MASK);
+                const uint2 m1 = Src::template op_pair<G::points::GRID>((entry >> G::points::BITS) & G::points::MASK);
+                const u32 neg0 = ((signs & 15u) * 0x10204080u) & 0x80808080u;
+                const u32 neg1 = ((signs >> 4) * 0x10204080u) & 0x80808080u;
+                pairs[0] = m0.x ^ prmt(neg0, 0u, 0x1404u);
+                pairs[1] = m0.y ^ prmt(neg0, 0u, 0x3424u);
+                pairs[2] = m1.x ^ prmt(neg1, 0u, 0x1404u);
+                pairs[3] = m1.y ^ prmt(neg1, 0u, 0x3424u);
+            } else {
+                const uint2 magnitudes = G::points::template point<Src>(entry);
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const u32 bytes = h ? magnitudes.y : magnitudes.x;
-                const u32 negate = (((signs >> (4 * h)) & 15u) * 0x10204080u) & 0x80808080u;
-                pairs[2 * h] = O::template codes<0>(prmt(bytes, 0u, 0x4140u)) ^ prmt(negate, 0u, 0x1404u);
-                pairs[2 * h + 1] = O::template codes<0>(prmt(bytes, 0u, 0x4342u)) ^ prmt(negate, 0u, 0x3424u);
+                for (int h = 0; h < 2; ++h) {
+                    const u32 bytes = h ? magnitudes.y : magnitudes.x;
+                    const u32 negate = (((signs >> (4 * h)) & 15u) * 0x10204080u) & 0x80808080u;
+                    pairs[2 * h] = O::template codes<0>(prmt(bytes, 0u, 0x4140u)) ^ prmt(negate, 0u, 0x1404u);
+                    pairs[2 * h + 1] = O::template codes<0>(prmt(bytes, 0u, 0x4342u)) ^ prmt(negate, 0u, 0x3424u);
+                }
             }
         }
     };
@@ -3802,6 +3845,16 @@ template <class W> struct GridOf<W, decltype(void(W::planes::codes::points::GRID
 template <class G, class K> struct GridOf<Records<G, K>> {
     static constexpr u32 value = G::points::GRID;
 };
+// Non-records 4-lane magnitude grid eligible for pre-converted `OpBlockPoints`
+// staging (`iq3xxs` 2 KiB, `iq3s` 4 KiB); 0 for all other weights.
+template <class W, class = void> struct OpGridOf {
+    static constexpr u32 value = 0;
+};
+template <class W> struct OpGridOf<W, decltype(void(W::planes::codes::points::GRID))> {
+    using G = typename W::planes::codes;
+    static constexpr u32 value =
+        (G::magnitudes() && G::points::LANES == 4 && PointsTable<G::points::GRID>::SIZE <= 512) ? G::points::GRID : 0;
+};
 // A list of weight types.
 template <class... Ws> struct List {};
 // Fills the block's copy of each distinct grid the listed weights read.
@@ -3817,24 +3870,57 @@ template <u32... SEEN> struct PointsStager {
         }
     }
 };
+// Stages pre-converted `OpBlockPoints<O, GRID>` for eligible 4-lane magnitude
+// grids and raw `block_points<GRID>` for any remaining grid weights, each
+// deduplicated by grid id.
+template <class O, u32... SEEN> struct OpPointsStager {
+    __device__ static __forceinline__ void run(List<>) {}
+    template <class W, class... Rest> __device__ static __forceinline__ void run(List<W, Rest...>) {
+        constexpr u32 OP_GRID = OpGridOf<W>::value;
+        constexpr u32 RAW_GRID = GridOf<W>::value;
+        if constexpr (OP_GRID != 0) {
+            if constexpr (((OP_GRID != SEEN) && ...)) {
+                stage_op_block_points<O, OP_GRID>();
+                OpPointsStager<O, SEEN..., OP_GRID>::run(List<Rest...>{});
+            } else {
+                OpPointsStager<O, SEEN...>::run(List<Rest...>{});
+            }
+        } else if constexpr (RAW_GRID != 0 && ((RAW_GRID != SEEN) && ...)) {
+            stage_block_points<RAW_GRID>();
+            OpPointsStager<O, SEEN..., RAW_GRID>::run(List<Rest...>{});
+        } else {
+            OpPointsStager<O, SEEN...>::run(List<Rest...>{});
+        }
+    }
+};
 
 } // namespace detail
 
 // The grid weights W decode (its `SEISMIC_GRID_*` id), 0 for weights that
 // read none.
 template <class W> constexpr u32 grid_of = detail::GridOf<W>::value;
+template <class W> constexpr u32 op_grid_of = detail::OpGridOf<W>::value;
 // Where the decoders of weights Ws read grid points when one block runs them
 // all (their `decode`'s and `s8_half`'s `Src`): the block's own copy where any
 // reads a grid (`stage_points` fills it), else global memory. `points_of<>`
 // is global memory.
 template <class... Ws>
 using points_of = typename Select<((grid_of<Ws> != 0) || ...), detail::BlockPoints, detail::GlobalPoints>::type;
+template <class O, class... Ws>
+using op_points_of =
+    typename Select<((op_grid_of<Ws> != 0) || ...), detail::OpBlockPoints<O>, points_of<Ws...>>::type;
 // Fill the block's copy of each distinct grid weights Ws read, then
 // synchronize the block, where any reads one (`points_of`); nothing
 // otherwise. Block-collective.
 template <class... Ws> __device__ __forceinline__ void stage_points() {
     if constexpr (((grid_of<Ws> != 0) || ...)) {
         detail::PointsStager<>::run(detail::List<Ws...>{});
+        __syncthreads();
+    }
+}
+template <class O, class... Ws> __device__ __forceinline__ void stage_op_points() {
+    if constexpr (((grid_of<Ws> != 0) || ...)) {
+        detail::OpPointsStager<O>::run(detail::List<Ws...>{});
         __syncthreads();
     }
 }

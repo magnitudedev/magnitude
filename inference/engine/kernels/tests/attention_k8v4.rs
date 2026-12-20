@@ -59,8 +59,22 @@ fn encode(x: &[f32], bits: u32) -> (Vec<u32>, Vec<u16>) {
     for (group, values) in x.chunks_exact(GROUP).enumerate() {
         let low = values.iter().copied().fold(f32::INFINITY, f32::min);
         let high = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let zero = f16_bits(low);
-        let scale = f16_bits((high - low) / levels as f32);
+        let (zero, scale) = if low.is_finite() && high.is_finite() {
+            let clow = low.clamp(-65504.0, 65504.0);
+            let chigh = high.clamp(-65504.0, 65504.0);
+            let zero = f16_bits(clow);
+            let base = f16_to_f32(zero);
+            let mut scale = f16_bits((chigh - clow) / levels as f32);
+            if (levels as f32).mul_add(f16_to_f32(scale), base) > 65504.0 {
+                scale = f16_bits((65504.0 - base) / levels as f32);
+                if (levels as f32).mul_add(f16_to_f32(scale), base) > 65504.0 {
+                    scale = scale.saturating_sub(1);
+                }
+            }
+            (zero, scale)
+        } else {
+            (f16_bits(low), f16_bits((high - low) / levels as f32))
+        };
         let inverse = if f16_to_f32(scale) > 0.0 {
             1.0 / f16_to_f32(scale)
         } else {
@@ -5412,5 +5426,733 @@ fn metal_direct_worklist_prefill_k8v4_matches_reference() {
         9600,
         73,
         &[("default DIRECT split=256", None, 256)],
+    );
+}
+
+/// Regression for Issue #606: BF16 attention with `ValueNorm::None` and
+/// `AffineK8V4` history must keep prefill and decode outputs finite when
+/// finite BF16 values approach or exceed the F16 maximum (65504):
+/// - `low = 0, high = 65500` where `f16((high - low) / 15) = 4368` previously
+///   overflowed `15 * 4368 = 65520 -> +Inf` in F16 `decode_pair` and poisoned
+///   causal-masked rows via `0.0 * +Inf = NaN`.
+/// - `|v| > 65504` (e.g. `-70000`, `+80000`, `+1_000_000`) previously produced
+///   infinite `zero` or `scale` in `affine_encode` / `quantize` (`0 * +Inf = NaN`).
+///
+/// Genuine upstream `NaN` must still propagate rather than being silently masked.
+#[test]
+fn affine_k8v4_large_bf16_values_stay_finite_in_prefill_and_decode() {
+    let geometry = Geometry { kv: 1, g: 4, p: 32, s: 64 }; // w = 128
+    let w = geometry.w();
+    let m = 8usize;
+    let hist = 4usize;
+    let rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32)],
+            fresh: (0, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+
+    let all_devices = seismic_native_tests::devices(&[
+        BackendName::Metal,
+        BackendName::Cuda,
+        BackendName::Vulkan,
+        BackendName::Cpu,
+    ]);
+    for device in all_devices {
+        let backend = device.backend();
+        let configs: Vec<_> = prefill_configs(backend, geometry).into_iter().take(2).collect();
+        for &(label, low_v, high_v) in &[
+            ("f16-rounding-overshoot-65500", 0.0f32, 65500.0f32),
+            ("bf16-beyond-f16-max", -70000.0f32, 80000.0f32),
+            ("bf16-scale-overflow-1e6", 0.0f32, 1_000_000.0f32),
+        ] {
+            let mut case = Case::new(geometry, hist + m, 1, &rows, 606);
+            // Place extreme finite BF16 values in the last fresh row so earlier
+            // causal rows mask it with p = 0 and the last row attends to it.
+            let last = (m - 1) * geometry.kv * w;
+            for i in 0..GROUP {
+                case.value[last + i] = if i == 0 { low_v } else if i == 1 { high_v } else { 1.0 };
+            }
+            let encoded = Encoded::new(case);
+            for config in &configs {
+                let kernel = prefill_kernel(&device, geometry, config);
+                let mut bound = Bound::new(&device, &encoded);
+                let out = kernel
+                    .call(&bound.charges, prefill_args!(bound, encoded.case))
+                    .unwrap()
+                    .value;
+                let vals = bf16_values(&out);
+                let nonfinite = vals.iter().filter(|v| !v.is_finite()).count();
+                assert_eq!(
+                    nonfinite, 0,
+                    "{backend:?} {label} ({config:?}): attention_prefill_k8v4 produced {nonfinite}/{} non-finite outputs",
+                    vals.len()
+                );
+                // Also verify stored value coefficients are finite F16 values.
+                let v_coeffs = halves(&bound.value_coefficients);
+                for (idx, &bits) in v_coeffs.iter().enumerate() {
+                    let f = f16_to_f32(bits);
+                    assert!(
+                        f.is_finite(),
+                        "{backend:?} {label} ({config:?}): value_coefficients[{idx}] is non-finite (bits=0x{bits:04x})"
+                    );
+                }
+            }
+            // Follow with a decode step reading the appended large-value row from history.
+            let decode_rows = vec![Row {
+                spans: vec![(0, (hist + m) as i32)],
+                fresh: (0, 1),
+                destination: (hist + m) as i32,
+                position: (hist + m) as i32,
+            }];
+            let mut dec_case = Case::new(geometry, hist + m + 1, 1, &decode_rows, 607);
+            let hist_row = (hist + m - 1) * geometry.kv * w;
+            for i in 0..GROUP {
+                dec_case.history_value[hist_row + i] =
+                    if i == 0 { low_v } else if i == 1 { high_v } else { 1.0 };
+            }
+            let dec_encoded = Encoded::new(dec_case);
+            let dec_kernel = decode_kernel(&device, geometry, &[]);
+            let mut dec_bound = Bound::new(&device, &dec_encoded);
+            let dec_out = dec_kernel
+                .call(
+                    &dec_bound.charges,
+                    args!(attention_decode_k8v4, dec_bound, dec_encoded.case),
+                )
+                .unwrap()
+                .value;
+            let dec_vals = bf16_values(&dec_out);
+            let dec_nonfinite = dec_vals.iter().filter(|v| !v.is_finite()).count();
+            assert_eq!(
+                dec_nonfinite, 0,
+                "{backend:?} {label}: attention_decode_k8v4 produced {dec_nonfinite}/{} non-finite outputs",
+                dec_vals.len()
+            );
+        }
+
+        // Genuine NaN group in an attended value must still propagate (never masked).
+        let mut nan_case = Case::new(geometry, hist + m, 1, &rows, 608);
+        for i in 0..GROUP {
+            nan_case.value[i] = f32::NAN;
+        }
+        let nan_encoded = Encoded::new(nan_case);
+        let config = prefill_configs(backend, geometry).into_iter().next().unwrap();
+        let kernel = prefill_kernel(&device, geometry, &config);
+        let mut bound = Bound::new(&device, &nan_encoded);
+        let out = kernel
+            .call(&bound.charges, prefill_args!(bound, nan_encoded.case))
+            .unwrap()
+            .value;
+        let vals = bf16_values(&out);
+        assert!(
+            vals.iter().any(|v| v.is_nan()),
+            "{backend:?}: genuine NaN value group must propagate rather than being clamped"
+        );
+    }
+}
+
+/// Regression for Issue #718 on Metal (Apple M5 Pro / Metal 4):
+/// Direct `output[b][d].thread_elements()[0/1]` scattered device stores in
+/// `decode_matrix` (`DIRECT = true`, `TEAMS = 1`) intermittently dropped writes
+/// from the upper half-simdgroup (`lanes 16..31`, matrix rows `fm = 4..7`,
+/// i.e. heads `4..7, 12..15`) when fragmented sparse attention ran with high
+/// active partition counts (`active = 43..65`, such as Nano's `top_k = 2048`
+/// at `SPAN = 32` or 4,096 keys at `SPAN = 64`), leaving stale scratch
+/// `partials`/`statistics` untouched and leaking non-finite values into merge.
+///
+/// Layer 0 poisons the reused `NativeExecutionArena` scratch (`partials` with
+/// `f16` NaN value coefficients, `statistics` with huge key coefficients), and
+/// Layer 1 runs clean on the same arena across idle-wakeup bursts (which
+/// reliably trigger the AGX P-state transition window) and checks both
+/// finiteness and parity against the `MATRIX = 0` vector reference.
+#[test]
+fn metal_affine_k8v4_direct_publish_preserves_upper_lanes_across_idle_bursts() {
+    let Some(device) = metal_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let kv = 1usize;
+    let g = 16usize;
+    let p = 0usize;
+    let s = 256usize;
+    let w = 2 * p + s;
+    let history_rows = 4096usize;
+    let slab_rows = 256usize;
+
+    let nano_spec = |parts: u64, span: u64, matrix: u64| {
+        let mut spec = NativeSpecialization::new()
+            .with_static("KV", kv as u64)
+            .with_static("G", g as u64)
+            .with_static("P", p as u64)
+            .with_static("S", s as u64)
+            .with_static("I", 0)
+            .with_static("U", 0)
+            .with_static("F", 1)
+            .with_static("NQ", 0)
+            .with_static("N", 0)
+            .with_static("NV", 0)
+            .with_static("KC", (w as u64) * (KEY_BITS as u64) / 32)
+            .with_static("VC", (w as u64) * (VALUE_BITS as u64) / 32)
+            .with_static("KP", coefficient_elements(w) as u64)
+            .with_static("VP", coefficient_elements(w) as u64)
+            .with_static("SK", 0)
+            .with_static("RA", 0)
+            .with_static("RT", 0)
+            .with_static("RO", 0)
+            .with_static("VK", 0)
+            .with_param("SPAN", span)
+            .with_param("PARTS", parts)
+            .with_param("MATRIX", matrix)
+            .with_param("HEAD_BAND", 0)
+            .with_param("TOKENS", 1)
+            .with_param("SIMDS", 4)
+            .with_param("KEYS", 16);
+        spec = spec.with_param("SLICES", if matrix == 0 { 4 } else { 1 });
+        spec
+    };
+
+    let entry = attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements {
+        A: Element::bf16(),
+    });
+
+    let mut hist_k = vec![0.0f32; history_rows * kv * w];
+    let mut hist_v = vec![0.0f32; history_rows * kv * w];
+    let mut st = 718u32;
+    let mut next_f = |scale: f32| -> f32 {
+        st ^= st << 13;
+        st ^= st >> 17;
+        st ^= st << 5;
+        (((st >> 8) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0) * scale
+    };
+    for i in 0..hist_k.len() {
+        hist_k[i] = next_f(12.0);
+        hist_v[i] = next_f(8.0);
+    }
+    let geom = Geometry { kv, g, p, s };
+    let planes = Planes::encode(geom, &hist_k, &hist_v);
+    let mut nan_planes = planes.clone();
+    for c in &mut nan_planes.value_coefficients {
+        *c = 0x7e00u16; // f16 NaN -> poisons `partials`
+    }
+    for c in &mut nan_planes.key_coefficients {
+        *c = 0x7bffu16; // f16 max -> poisons `statistics` with huge maxima
+    }
+
+    let make_slabs = |src: &Planes| {
+        let slabs = crate::common::slab_tensor(
+            &device,
+            slab_rows as u64,
+            history_rows as u64,
+            &[
+                SlabRegion {
+                    element: Element::u32(),
+                    row_shape: vec![kv as u64, (w / 4) as u64],
+                },
+                SlabRegion {
+                    element: Element::f16(),
+                    row_shape: vec![kv as u64, coefficient_elements(w) as u64],
+                },
+                SlabRegion {
+                    element: Element::u32(),
+                    row_shape: vec![kv as u64, (w / 8) as u64],
+                },
+                SlabRegion {
+                    element: Element::f16(),
+                    row_shape: vec![kv as u64, coefficient_elements(w) as u64],
+                },
+            ],
+        );
+        for idx in 0..history_rows / slab_rows {
+            assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), idx);
+        }
+        for (region, bytes) in [
+            src.key_codes
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+            src.key_coefficients
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+            src.value_codes
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+            src.value_coefficients
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row_bytes = bytes.len() / history_rows;
+            for start in (0..history_rows).step_by(slab_rows) {
+                slabs
+                    .region_rows(region, start as u64, slab_rows as u64)
+                    .unwrap()
+                    .write_from_host(&bytes[start * row_bytes..(start + slab_rows) * row_bytes])
+                    .unwrap();
+            }
+        }
+        slabs
+    };
+
+    let clean_slabs = make_slabs(&planes);
+    let poison_slabs = make_slabs(&nan_planes);
+    let mut kc = clean_slabs.logical_region(0).unwrap();
+    let mut kp = clean_slabs.logical_region(1).unwrap();
+    let mut vc = clean_slabs.logical_region(2).unwrap();
+    let mut vp = clean_slabs.logical_region(3).unwrap();
+    let n_kc = poison_slabs.logical_region(0).unwrap();
+    let n_kp = poison_slabs.logical_region(1).unwrap();
+    let n_vc = poison_slabs.logical_region(2).unwrap();
+    let n_vp = poison_slabs.logical_region(3).unwrap();
+
+    // Small queries give every active partition nonzero softmax weight so any
+    // dropped write in any partition leaks NaN into the merged output.
+    let q_data: Vec<f32> = (0..kv * g * w).map(|_| next_f(0.1)).collect();
+    let k_data: Vec<f32> = (0..kv * w).map(|_| next_f(12.0)).collect();
+    let v_data: Vec<f32> = (0..kv * w).map(|_| next_f(8.0)).collect();
+    let q_t = bf16_tensor(&device, &[1, kv * g, w], &q_data);
+    let gate_t = bf16_tensor(&device, &[1, kv * g, 0], &[]);
+    let k_t = bf16_tensor(&device, &[1, 1, kv * w], &k_data);
+    let v_t = bf16_tensor(&device, &[1, 1, kv * w], &v_data);
+    let qn_t = f32_tensor(&device, &[0, w], &[]);
+    let kn_t = f32_tensor(&device, &[0, w], &[]);
+    let vn_t = f32_tensor(&device, &[0, w], &[]);
+    let sinks_t = f32_tensor(&device, &[0, kv * g], &[]);
+    let comps_t = i32_tensor(&device, &[0], &[]);
+    let freqs_t = f32_tensor(&device, &[0], &[]);
+    let amps_t = f32_tensor(&device, &[0], &[]);
+    let coords_t = i32_tensor(&device, &[1, 4], &[2500, 0, 0, 0]);
+    let fresh_t = i32_tensor(&device, &[1, 2], &[0, 1]);
+    let dest_no = i32_tensor(&device, &[1], &[-1]);
+    let form_t = half_split_layout(&device);
+
+    let make_vis = |target: usize, spans_r: usize| -> Vec<i32> {
+        let mut vis = vec![-1i32; spans_r * 2];
+        vis[0] = 0;
+        vis[1] = 49;
+        let mut acc = 49usize;
+        let mut cursor = 50usize;
+        let mut idx = 1usize;
+        while acc < target && idx < spans_r {
+            let len = ((idx % 5) + 1).min(target - acc);
+            if cursor + len >= history_rows {
+                let rem = target - acc;
+                vis[idx * 2] = (history_rows - rem) as i32;
+                vis[idx * 2 + 1] = history_rows as i32;
+                acc += rem;
+                break;
+            }
+            vis[idx * 2] = cursor as i32;
+            vis[idx * 2 + 1] = (cursor + len) as i32;
+            acc += len;
+            cursor += len + 1;
+            idx += 1;
+        }
+        assert_eq!(acc, target);
+        vis
+    };
+
+    let vis_2048_t = i32_tensor(&device, &[1, 2060, 2], &make_vis(2048, 2060));
+    let vis_4096_t = i32_tensor(&device, &[1, 4120, 2], &make_vis(4096, 4120));
+    let ref_kernel = declared::prepared(&device, &entry, &nano_spec(64, 64, 0)).unwrap();
+
+    for &(label, span, parts, vis_cur) in &[
+        ("2048_SPAN32_PARTS64", 32u64, 64u64, &vis_2048_t),
+        ("2048_SPAN32_PARTS128", 32u64, 128u64, &vis_2048_t),
+        ("4096_SPAN64_PARTS128", 64u64, 128u64, &vis_4096_t),
+    ] {
+        let ref_out = bf16_values(
+            &ref_kernel
+                .call(
+                    &charges,
+                    attention_decode_k8v4::Args {
+                        query: &q_t,
+                        gate: &gate_t,
+                        key: &k_t,
+                        value: &v_t,
+                        query_norm: &qn_t,
+                        key_norm: &kn_t,
+                        value_norm: &vn_t,
+                        sinks: &sinks_t,
+                        rotary_components: &comps_t,
+                        rotary_frequencies: &freqs_t,
+                        rotary_amplitudes: &amps_t,
+                        coordinates: &coords_t,
+                        visible: vis_cur,
+                        fresh: &fresh_t,
+                        destinations: &dest_no,
+                        history_key_codes: &mut kc,
+                        history_key_coefficients: &mut kp,
+                        history_value_codes: &mut vc,
+                        history_value_coefficients: &mut vp,
+                        form: &form_t,
+                        epsilon: 1e-6,
+                        scale: (w as f32).powf(-0.5),
+                        gate_function: 0,
+                        slab_rows: slab_rows as u32,
+                    },
+                )
+                .unwrap()
+                .value,
+        );
+
+        let k_inst = declared::prepared(&device, &entry, &nano_spec(parts, span, 1)).unwrap();
+        let mut graph = device.native_graph();
+        let mut port = |t: &Tensor| graph.port(t.element(), &t.extents()).unwrap();
+        let q_p = port(&q_t);
+        let gate_p = port(&gate_t);
+        let k_p = port(&k_t);
+        let v_p = port(&v_t);
+        let qn_p = port(&qn_t);
+        let kn_p = port(&kn_t);
+        let vn_p = port(&vn_t);
+        let sinks_p = port(&sinks_t);
+        let comps_p = port(&comps_t);
+        let freqs_p = port(&freqs_t);
+        let amps_p = port(&amps_t);
+        let coords_p = port(&coords_t);
+        let vis_p = port(vis_cur);
+        let fresh_p = port(&fresh_t);
+        let dest_p = port(&dest_no);
+        let form_p = port(&form_t);
+        let mut n_kc_p = port(&n_kc);
+        let mut n_kp_p = port(&n_kp);
+        let mut n_vc_p = port(&n_vc);
+        let mut n_vp_p = port(&n_vp);
+        let mut kc_p = port(&kc);
+        let mut kp_p = port(&kp);
+        let mut vc_p = port(&vc);
+        let mut vp_p = port(&vp);
+
+        let out0 = graph
+            .enqueue(
+                &k_inst,
+                attention_decode_k8v4::WorkflowArgs {
+                    query: q_p.tensor().into(),
+                    gate: gate_p.tensor().into(),
+                    key: k_p.tensor().into(),
+                    value: v_p.tensor().into(),
+                    query_norm: qn_p.tensor().into(),
+                    key_norm: kn_p.tensor().into(),
+                    value_norm: vn_p.tensor().into(),
+                    sinks: sinks_p.tensor().into(),
+                    rotary_components: comps_p.tensor().into(),
+                    rotary_frequencies: freqs_p.tensor().into(),
+                    rotary_amplitudes: amps_p.tensor().into(),
+                    coordinates: coords_p.tensor().into(),
+                    visible: vis_p.tensor().into(),
+                    fresh: fresh_p.tensor().into(),
+                    destinations: dest_p.tensor().into(),
+                    history_key_codes: n_kc_p.tensor_mut().into(),
+                    history_key_coefficients: n_kp_p.tensor_mut().into(),
+                    history_value_codes: n_vc_p.tensor_mut().into(),
+                    history_value_coefficients: n_vp_p.tensor_mut().into(),
+                    form: form_p.tensor().into(),
+                    epsilon: 1e-6f32.into(),
+                    scale: (w as f32).powf(-0.5).into(),
+                    gate_function: 0i32.into(),
+                    slab_rows: (slab_rows as u32).into(),
+                },
+            )
+            .unwrap();
+        graph.export(&out0.value).unwrap();
+
+        let out1 = graph
+            .enqueue(
+                &k_inst,
+                attention_decode_k8v4::WorkflowArgs {
+                    query: q_p.tensor().into(),
+                    gate: gate_p.tensor().into(),
+                    key: k_p.tensor().into(),
+                    value: v_p.tensor().into(),
+                    query_norm: qn_p.tensor().into(),
+                    key_norm: kn_p.tensor().into(),
+                    value_norm: vn_p.tensor().into(),
+                    sinks: sinks_p.tensor().into(),
+                    rotary_components: comps_p.tensor().into(),
+                    rotary_frequencies: freqs_p.tensor().into(),
+                    rotary_amplitudes: amps_p.tensor().into(),
+                    coordinates: coords_p.tensor().into(),
+                    visible: vis_p.tensor().into(),
+                    fresh: fresh_p.tensor().into(),
+                    destinations: dest_p.tensor().into(),
+                    history_key_codes: kc_p.tensor_mut().into(),
+                    history_key_coefficients: kp_p.tensor_mut().into(),
+                    history_value_codes: vc_p.tensor_mut().into(),
+                    history_value_coefficients: vp_p.tensor_mut().into(),
+                    form: form_p.tensor().into(),
+                    epsilon: 1e-6f32.into(),
+                    scale: (w as f32).powf(-0.5).into(),
+                    gate_function: 0i32.into(),
+                    slab_rows: (slab_rows as u32).into(),
+                },
+            )
+            .unwrap();
+        graph.export(&out1.value).unwrap();
+
+        let plan = graph.seal().unwrap();
+        let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 1).unwrap();
+        let arena = seismic::NativeExecutionArena::new(&charges, family.workspace_bytes()).unwrap();
+        let mut slot = family
+            .new_slot_in(&charges, &arena, &[family.upload_bytes()])
+            .unwrap();
+
+        // 15 idle-wakeup bursts of 30 iterations each.
+        for iter in 0..450usize {
+            if iter % 30 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            let mut bindings = plan.bindings();
+            for (pp, tt) in [
+                (&q_p, &q_t),
+                (&gate_p, &gate_t),
+                (&k_p, &k_t),
+                (&v_p, &v_t),
+                (&qn_p, &qn_t),
+                (&kn_p, &kn_t),
+                (&vn_p, &vn_t),
+                (&sinks_p, &sinks_t),
+                (&comps_p, &comps_t),
+                (&freqs_p, &freqs_t),
+                (&amps_p, &amps_t),
+                (&coords_p, &coords_t),
+                (&vis_p, vis_cur),
+                (&fresh_p, &fresh_t),
+                (&dest_p, &dest_no),
+                (&form_p, &form_t),
+                (&n_kc_p, &n_kc),
+                (&n_kp_p, &n_kp),
+                (&n_vc_p, &n_vc),
+                (&n_vp_p, &n_vp),
+                (&kc_p, &kc),
+                (&kp_p, &kp),
+                (&vc_p, &vc),
+                (&vp_p, &vp),
+            ] {
+                bindings.set(&charges, pp, tt).unwrap();
+            }
+            let mut seq = device.native_sequence(seismic::NativeQueue::Compute);
+            let mut active = slot.activate(&plan).unwrap();
+            let outputs = active
+                .attach(bindings, plan.new_outputs(&charges).unwrap())
+                .unwrap()
+                .queue(&mut seq)
+                .unwrap();
+            seq.submit().unwrap().wait().unwrap();
+            let vals = bf16_values(&outputs.exported(&out1.value).unwrap());
+            let nf = vals.iter().filter(|v| !v.is_finite()).count();
+            let max_d = vals
+                .iter()
+                .zip(&ref_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(
+                nf, 0,
+                "{label} iter={iter}: {nf}/{} non-finite outputs (stale poisoned scratch leaked)",
+                vals.len()
+            );
+            assert!(
+                max_d <= 0.1,
+                "{label} iter={iter}: max diff vs MATRIX=0 reference was {max_d}"
+            );
+        }
+    }
+}
+
+/// Regression for missing `prefill_operand<KeyOperand>` F16 clamp in Metal
+/// `decode_matrix` / `decode_matrix_fresh` / `decode_shared`:
+/// BF16 queries with `|q| > 65504` (`NQ = 0`, `A = bf16`) must clamp to
+/// `[-65504, 65504]` instead of overflowing `half` to `±Inf` (which turns
+/// scores into `±Inf`/`NaN` and either produces `NaN` or silently zeros heads).
+#[test]
+fn affine_k8v4_decode_large_bf16_query_stays_finite() {
+    let Some(device) = metal_device() else {
+        return;
+    };
+    let kv = 1usize;
+    let g = 16usize;
+    let p = 0usize;
+    let s = 256usize;
+    let w = 2 * p + s;
+    let history_rows = 64usize;
+    let geom = Geometry { kv, g, p, s };
+    let spec = NativeSpecialization::new()
+        .with_static("KV", kv as u64)
+        .with_static("G", g as u64)
+        .with_static("P", p as u64)
+        .with_static("S", s as u64)
+        .with_static("I", 0)
+        .with_static("U", 0)
+        .with_static("F", 1)
+        .with_static("NQ", 0)
+        .with_static("N", 0)
+        .with_static("NV", 0)
+        .with_static("KC", (w as u64) * (KEY_BITS as u64) / 32)
+        .with_static("VC", (w as u64) * (VALUE_BITS as u64) / 32)
+        .with_static("KP", coefficient_elements(w) as u64)
+        .with_static("VP", coefficient_elements(w) as u64)
+        .with_static("SK", 0)
+        .with_static("RA", 0)
+        .with_static("RT", 0)
+        .with_static("RO", 0)
+        .with_static("VK", 0)
+        .with_param("SPAN", 32)
+        .with_param("PARTS", 64)
+        .with_param("MATRIX", 1)
+        .with_param("HEAD_BAND", 0)
+        .with_param("TOKENS", 1)
+        .with_param("SIMDS", 4)
+        .with_param("SLICES", 1)
+        .with_param("KEYS", 16);
+    let entry = attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements {
+        A: Element::bf16(),
+    });
+    let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let mut hist_k = vec![0.0f32; history_rows * kv * w];
+    let mut hist_v = vec![0.1f32; history_rows * kv * w];
+    for r in 0..history_rows {
+        hist_k[r * w + 1] = if r % 3 == 0 {
+            1.0
+        } else if r % 3 == 1 {
+            -1.0
+        } else {
+            0.0
+        };
+        hist_k[r * w + 2] = 0.5;
+        hist_v[r * w + 2] = 0.25;
+    }
+    let planes = Planes::encode(geom, &hist_k, &hist_v);
+    let slabs = crate::common::slab_tensor(
+        &device,
+        history_rows as u64,
+        history_rows as u64,
+        &[
+            SlabRegion {
+                element: Element::u32(),
+                row_shape: vec![kv as u64, (w / 4) as u64],
+            },
+            SlabRegion {
+                element: Element::f16(),
+                row_shape: vec![kv as u64, coefficient_elements(w) as u64],
+            },
+            SlabRegion {
+                element: Element::u32(),
+                row_shape: vec![kv as u64, (w / 8) as u64],
+            },
+            SlabRegion {
+                element: Element::f16(),
+                row_shape: vec![kv as u64, coefficient_elements(w) as u64],
+            },
+        ],
+    );
+    slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+    for (region, bytes) in [
+        planes
+            .key_codes
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        planes
+            .key_coefficients
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        planes
+            .value_codes
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        planes
+            .value_coefficients
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        slabs
+            .region_rows(region, 0, history_rows as u64)
+            .unwrap()
+            .write_from_host(&bytes)
+            .unwrap();
+    }
+    let mut kc = slabs.logical_region(0).unwrap();
+    let mut kp = slabs.logical_region(1).unwrap();
+    let mut vc = slabs.logical_region(2).unwrap();
+    let mut vp = slabs.logical_region(3).unwrap();
+
+    let mut q_data = vec![0.1f32; kv * g * w];
+    q_data[1] = 80_000.0;
+    q_data[w + 1] = -90_000.0;
+    let q = bf16_tensor(&device, &[1, kv * g, w], &q_data);
+    let gate = bf16_tensor(&device, &[1, kv * g, 0], &[]);
+    let k = bf16_tensor(&device, &[1, 1, kv * w], &vec![0.0f32; kv * w]);
+    let v = bf16_tensor(&device, &[1, 1, kv * w], &vec![0.1f32; kv * w]);
+    let qn = f32_tensor(&device, &[0, w], &[]);
+    let kn = f32_tensor(&device, &[0, w], &[]);
+    let vn = f32_tensor(&device, &[0, w], &[]);
+    let sinks = f32_tensor(&device, &[0, kv * g], &[]);
+    let comps = i32_tensor(&device, &[0], &[]);
+    let freqs = f32_tensor(&device, &[0], &[]);
+    let amps = f32_tensor(&device, &[0], &[]);
+    let coords = i32_tensor(&device, &[1, 4], &[32, 0, 0, 0]);
+    let vis = i32_tensor(&device, &[1, 1, 2], &[0, 32]);
+    let fresh = i32_tensor(&device, &[1, 2], &[0, 1]);
+    let dest = i32_tensor(&device, &[1], &[32]);
+    let form = half_split_layout(&device);
+
+    let out = kernel
+        .call(
+            &charges,
+            attention_decode_k8v4::Args {
+                query: &q,
+                gate: &gate,
+                key: &k,
+                value: &v,
+                query_norm: &qn,
+                key_norm: &kn,
+                value_norm: &vn,
+                sinks: &sinks,
+                rotary_components: &comps,
+                rotary_frequencies: &freqs,
+                rotary_amplitudes: &amps,
+                coordinates: &coords,
+                visible: &vis,
+                fresh: &fresh,
+                destinations: &dest,
+                history_key_codes: &mut kc,
+                history_key_coefficients: &mut kp,
+                history_value_codes: &mut vc,
+                history_value_coefficients: &mut vp,
+                form: &form,
+                epsilon: 1e-6,
+                scale: (w as f32).powf(-0.5),
+                gate_function: 0,
+                slab_rows: history_rows as u32,
+            },
+        )
+        .unwrap()
+        .value;
+    let vals = bf16_values(&out);
+    let nf = vals.iter().filter(|v| !v.is_finite()).count();
+    assert_eq!(
+        nf,
+        0,
+        "BF16 query |q| > 65504 produced {nf}/{} nonfinite outputs",
+        vals.len()
+    );
+    assert!(
+        (vals[2] - 0.25).abs() < 0.05 && (vals[w + 2] - 0.25).abs() < 0.05,
+        "BF16 query |q| > 65504 corrupted head output (expected ~0.25, got head0={} head1={})",
+        vals[2],
+        vals[w + 2]
     );
 }

@@ -94,6 +94,9 @@ describe("model locations", () => {
     const unreadable = candidateErrorNotice(new ModelSourceUnavailable({ reason: "Unreadable", message: "Magnitude couldn't read this file.", retryable: false }))
     expect(unreadable).toMatchObject({ title: "Magnitude couldn’t read this model", description: "Magnitude couldn't read this file." })
     expect(unreadable.title).not.toMatch(/reach/i)
+    const refused = candidateErrorNotice(new ModelSourceUnavailable({ reason: "Refused", message: "This model is not available in your region.", retryable: false }))
+    expect(refused).toEqual({ title: "This model isn’t available", description: "This model is not available in your region.", retryable: false })
+    expect(refused.access).toBeUndefined()
     expect(candidateErrorNotice(new Error("transport")).title).toBe("Couldn’t reach the Magnitude service")
   })
   it("words a refused drafter from the engine's reasons", () => {

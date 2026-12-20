@@ -22,6 +22,7 @@ const LFM25_8B_TBRILLIANCE: &str = include_str!("assets/LFM2.5-8B-A1B-Q3.8-TBril
 const MINICPM5: &str = include_str!("assets/MiniCPM5-2B.jinja");
 const LAGUNA: &str = include_str!("assets/Laguna-S-2.1.jinja");
 const MUSE_GLIMMER: &str = include_str!("assets/Muse-Glimmer-30B.jinja");
+const MUSE_GLIMMER_1_5: &str = include_str!("assets/Muse-Glimmer-1.5-30B.jinja");
 const KIMI_K2: &str = include_str!("assets/Kimi-K2-Thinking.jinja");
 const DEEPSEEK: &str = include_str!("assets/DeepSeek-V3.2.jinja");
 const DEEPSEEK41: &str = include_str!("../../../conversion/src/magnitude_conversion/deepseek41.jinja");
@@ -556,6 +557,7 @@ fn grammar_admitted_output_reads_monotonically() {
         ("MiniCPM5", MINICPM5, ("<s>", "</s>")),
         ("Laguna", LAGUNA, ("〈|EOS|〉", "〈|EOS|〉")),
         ("Muse Glimmer", MUSE_GLIMMER, ("<|begin_of_text|>", "<|end_of_text|>")),
+        ("Muse Glimmer 1.5", MUSE_GLIMMER_1_5, ("<|begin_of_text|>", "<|end_of_text|>")),
         ("Kimi K2", KIMI_K2, ("[BOS]", "[EOS]")),
         ("DeepSeek V3.2", DEEPSEEK, ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>")),
         ("DeepSeek V4.1", DEEPSEEK41, ("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>")),

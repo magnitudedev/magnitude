@@ -4607,6 +4607,42 @@
           }
         }
       },
+      "CustomTool": {
+        "type": "object",
+        "required": [
+          "name",
+          "input_schema"
+        ],
+        "properties": {
+          "type": {
+            "$ref": "#/components/schemas/CustomToolType"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "cache_control": {}
+        },
+        "additionalProperties": false
+      },
+      "CustomToolType": {
+        "type": "string",
+        "enum": [
+          "custom"
+        ]
+      },
       "DefaultGenerationSettings": {
         "type": "object",
         "required": [
@@ -4755,6 +4791,25 @@
                 "type": "string",
                 "enum": [
                   "HuggingFaceAccessRequired"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The model source refused access for a non-gated reason (such as a regional\nrestriction), carrying the source's refusal message.",
+            "required": [
+              "message",
+              "_tag"
+            ],
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "_tag": {
+                "type": "string",
+                "enum": [
+                  "SourceAccessRefused"
                 ]
               }
             }
@@ -6664,7 +6719,7 @@
       },
       "HuggingFaceRepositoryCheckRequest": {
         "type": "object",
-        "description": "A listed repository to check: what the search listed it as. `architecture` is the Hub's,\nwhich decides only when the repository's model file can't be read; `restricted` is whether the\nlisting is gated or private, so its reads are kept for the credential that made them.",
+        "description": "A listed repository to check: what the search listed it as. `architecture` is the Hub's,\nwhich decides only when the repository's model file can't be read; `restricted` is whether the\nlisting is gated or private, so its reads are kept for the credential that made them;\n`background` marks idle prewarming checks that must yield to interactive and catalog work.",
         "required": [
           "repository",
           "commit",
@@ -6681,6 +6736,9 @@
             "type": "string"
           },
           "restricted": {
+            "type": "boolean"
+          },
+          "background": {
             "type": "boolean"
           }
         },
@@ -12455,31 +12513,14 @@
         "additionalProperties": false
       },
       "Tool": {
-        "type": "object",
-        "required": [
-          "name",
-          "input_schema"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/CustomTool"
           },
-          "description": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "input_schema": {
-            "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "cache_control": {}
-        },
-        "additionalProperties": false
+          {
+            "type": "object"
+          }
+        ]
       },
       "ToolChoiceModeRequest": {
         "type": "string",

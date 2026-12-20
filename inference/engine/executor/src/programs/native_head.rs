@@ -48,8 +48,9 @@ use crate::{
     operators::output::TailEntries,
     operators::routed::fused_graph::{self as routed, CheckedRoutedEntries, RoutedGraphEntries},
     operators::routed::graph::{
-        CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer, GeneralRoutedTopology,
-        RoutedSum, general_routed, split as general_split,
+        CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
+        GeneralRoutedOptions, GeneralRoutedTopology, RoutedSum, RoutedTarget, general_routed,
+        split as general_split,
     },
     operators::routed::streamed::{BankGraph, BankGraphEntries, CheckedBankEntries, LayerBank, StepInputs},
     programs::{
@@ -1024,11 +1025,13 @@ impl<'h> HeadSplit<'h> {
         // the append and binds none of the weights after it. Its classes
         // list no history row tiles.
         let selection = match (self.selection, class.history.indexer) {
-            (Some((shape, _)), Some([window, blocks])) => Some(SelectionSite {
+            (Some((shape, _)), Some((window, blocks))) => Some(SelectionSite {
                 shape,
                 scored: class.scored(),
-                window_rows: window.rows,
-                window_slab_rows: window.slab_rows,
+                window: window.map(|window| crate::operators::attention::pooled::PickedPlane {
+                    rows: window.rows,
+                    slab_rows: window.slab_rows,
+                }),
                 block_rows: blocks.rows,
                 block_slab_rows: blocks.slab_rows,
             }),
@@ -1620,7 +1623,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
         graph,
         context,
         (pass, &rows),
-        (&attended, feed_forward_site.as_ref()),
+        (&input, &attended, feed_forward_site.as_ref()),
         weights,
         constants,
         banks,
@@ -1866,7 +1869,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     context: &HeadPassContext<'_, 'a, G>,
     (pass, rows): (u64, &Dim),
-    (attended, site): (&WorkflowTensor, Option<&MixSite>),
+    (pre_mixer, attended, site): (&WorkflowTensor, &WorkflowTensor, Option<&MixSite>),
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
     banks: &mut Vec<(BankPort, NativePort)>,
@@ -1992,11 +1995,15 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 weights,
                 constants,
                 Some(attended),
-                RoutedSum::Residual,
+                RoutedTarget::Full(RoutedSum::Residual),
                 rows,
                 epsilon,
-                None,
-                None,
+                GeneralRoutedOptions {
+                    input: crate::operators::routed::graph::RoutedInput::from_shortcut(
+                        general_topology.form.shortcut_norm.is_some().then_some(pre_mixer),
+                    ),
+                    ..Default::default()
+                },
             )?;
             if let Some(inputs) = step {
                 step_inputs.push(inputs);
@@ -2896,9 +2903,9 @@ impl ReadControls {
 struct PassControls {
     coordinates: Vec<u8>,
     tokens: ReadControls,
-    /// A selected read's keys: the pending tokens' Window read and the
-    /// units' Block read.
-    indexer: Option<[ReadControls; 2]>,
+    /// A selected read's keys: optional pending tokens' Window read (absent at
+    /// rate 1) and the units' Block read.
+    indexer: Option<(Option<ReadControls>, ReadControls)>,
 }
 
 impl PassControls {
@@ -2929,7 +2936,12 @@ impl PassControls {
             tokens: read(geometry.tokens.read)?,
             indexer: geometry
                 .indexer
-                .map(|[window, blocks]| Ok::<_, SubmitError>([read(window.read)?, read(blocks.read)?]))
+                .map(|(window, blocks)| {
+                    Ok::<_, SubmitError>((
+                        window.map(|w| read(w.read)).transpose()?,
+                        read(blocks.read)?,
+                    ))
+                })
                 .transpose()?,
         })
     }
@@ -2937,7 +2949,7 @@ impl PassControls {
     /// Whether the pass's indexer scores: some row sees more complete units
     /// than it picks (`selection_scores`).
     fn scores(&self, top: u64) -> bool {
-        let Some([_, blocks]) = &self.indexer else { return false };
+        let Some((_, blocks)) = &self.indexer else { return false };
         selection_scores(
             blocks.seen.iter().zip(blocks.destinations.chunks_exact(4)).map(|(&seen, destination)| {
                 (seen.into(), i32::from_le_bytes(destination.try_into().expect("four bytes")) >= 0)
@@ -3032,9 +3044,12 @@ impl NativeHeadProgram {
         let planes = planes_of(geometry.tokens, LayerRef::Head(0))?;
         let keys = geometry
             .indexer
-            .map(|[window, blocks]| {
+            .map(|(window, blocks)| {
                 let layer = LayerRef::HeadIndexKeys { block: 0, part: 0 };
-                Ok::<_, SubmitError>([planes_of(window, layer)?, planes_of(blocks, layer)?])
+                Ok::<_, SubmitError>((
+                    window.map(|w| planes_of(w, layer)).transpose()?,
+                    planes_of(blocks, layer)?,
+                ))
             })
             .transpose()?;
         let segments = HeadGraphClass::segments_of(&geometry).map_err(invalid)?;
@@ -3086,16 +3101,25 @@ impl NativeHeadProgram {
         }
         for pass in &graph.passes {
             match (&pass.indexer, &keys) {
-                (Some(ports), Some([window, blocks])) => {
-                    let ([window_keys, window_coordinates], [block_keys]) = (&window[..], &blocks[..]) else {
-                        return Err(invalid("a head's indexer keys are not two pending-key planes and one unit-key plane"));
+                (Some(ports), Some((window, blocks))) => {
+                    let [block_keys] = &blocks[..] else {
+                        return Err(invalid("a head's indexer unit-key planes are not one"));
                     };
-                    for (port, plane) in [
-                        (&ports.planes.window_keys, window_keys),
-                        (&ports.planes.window_coordinates, window_coordinates),
-                        (&ports.planes.block_keys, block_keys),
-                    ] {
-                        bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
+                    bindings.set(&self.unallocating, &ports.planes.block_keys, block_keys).map_err(SubmitError::from)?;
+                    match (&ports.planes.window, window) {
+                        (Some(win_ports), Some(win_planes)) => {
+                            let [window_keys, window_coordinates] = &win_planes[..] else {
+                                return Err(invalid("a head's indexer pending-key planes are not two"));
+                            };
+                            for (port, plane) in [
+                                (&win_ports.keys, window_keys),
+                                (&win_ports.coordinates, window_coordinates),
+                            ] {
+                                bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
+                            }
+                        }
+                        (None, None) => {}
+                        _ => return Err(invalid("a head's indexer window planes differ from its graph's")),
                     }
                 }
                 (None, None) => {}
@@ -3247,10 +3271,16 @@ impl NativeHeadProgram {
                 .write_input(&ports.controls.destinations, &controls.tokens.destinations)
                 .map_err(SubmitError::from)?;
             match (&ports.indexer, &controls.indexer) {
-                (Some(ports), Some([window, blocks])) => {
+                (Some(ports), Some((window, blocks))) => {
                     let tables = &ports.tables;
-                    active.write_input(&tables.window_visible, &window.visible).map_err(SubmitError::from)?;
-                    active.write_input(&tables.window_destinations, &window.destinations).map_err(SubmitError::from)?;
+                    match (&tables.window, window) {
+                        (Some(win_tables), Some(win_ctrl)) => {
+                            active.write_input(&win_tables.visible, &win_ctrl.visible).map_err(SubmitError::from)?;
+                            active.write_input(&win_tables.destinations, &win_ctrl.destinations).map_err(SubmitError::from)?;
+                        }
+                        (None, None) => {}
+                        _ => return Err(invalid("a head pass's indexer window controls differ from its graph's")),
+                    }
                     active.write_input(&tables.block_destinations, &blocks.destinations).map_err(SubmitError::from)?;
                     // A class that scores lists each row's complete units.
                     match (&tables.index, class.scored()) {
@@ -3904,7 +3934,7 @@ mod composition_tests {
         selection.indexer.input = magnitude_family_contracts::IndexerInput::Hidden;
         selection.indexer.query = bf16;
         assert!(
-            binding.attention.fuses_selection_projections(),
+            binding.attention.fuses_indexer_query() && binding.attention.fuses_indexer_key(),
             "mixed-quant q8g32s/bf16 selected-read binding must fuse selection projections"
         );
 
@@ -4181,10 +4211,10 @@ mod composition_tests {
         let binding = plan.head().unwrap().blocks()[0];
         let geometry = HeadHistoryGeometry {
             tokens: DomainRows { read: 0, rows: 16_384, slab_rows: 1024 },
-            indexer: Some([
-                DomainRows { read: 1, rows: 65_536, slab_rows: 1024 },
+            indexer: Some((
+                Some(DomainRows { read: 1, rows: 65_536, slab_rows: 1024 }),
                 DomainRows { read: 2, rows: 16_384, slab_rows: 1024 },
-            ]),
+            )),
             span_limit: 8,
         };
         let chained_classes = vec![

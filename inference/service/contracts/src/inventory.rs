@@ -543,7 +543,8 @@ mod schema {
 
     /// A listed repository to check: what the search listed it as. `architecture` is the Hub's,
     /// which decides only when the repository's model file can't be read; `restricted` is whether the
-    /// listing is gated or private, so its reads are kept for the credential that made them.
+    /// listing is gated or private, so its reads are kept for the credential that made them;
+    /// `background` marks idle prewarming checks that must yield to interactive and catalog work.
     #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -554,6 +555,8 @@ mod schema {
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         pub architecture: Option<String>,
         pub restricted: bool,
+        #[serde(default)]
+        pub background: bool,
     }
 
     /// What a listed repository holds on this machine, from its model file's header and the version
@@ -676,6 +679,12 @@ mod schema {
         #[serde(rename_all = "camelCase")]
         HuggingFaceAccessRequired {
             access: HuggingFaceAccess,
+        },
+        /// The model source refused access for a non-gated reason (such as a regional
+        /// restriction), carrying the source's refusal message.
+        #[serde(rename_all = "camelCase")]
+        SourceAccessRefused {
+            message: String,
         },
         #[serde(rename_all = "camelCase")]
         Internal {

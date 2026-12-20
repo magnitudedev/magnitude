@@ -185,7 +185,7 @@ template <class B> struct Dense {
 
 // Record `record` of a source record port (its records' address table).
 inline STAGED *source_record(device const ulong *table, ulong record) {
-    return reinterpret_cast<STAGED *>(slab::region<const uchar>(table, record));
+    return slab::region<const uchar, slab::space<true>>(table, record);
 }
 
 // A packed record's items are its row tiles' windows; a dense record's, spans

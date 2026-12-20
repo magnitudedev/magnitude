@@ -14,12 +14,12 @@
 
 use crate::mesh::slice::{lcm, AxisSlice, BASE_N_ALIGN, UNIVERSAL_K_ALIGN};
 use magnitude_cost_model::{
-    expected_attention_kv_range, partition_experts, validate_recurrent_head_partition,
+    expected_attention_kv_range, partition_experts, validate_recurrent_head_partition_rect,
     ExpertPlacement, FfnPlacement, IndexRange, PlacementPlan, RecurrentPlacement, RowClassDispatch,
     VOCAB_BITMASK_ALIGN,
 };
 use magnitude_family_contracts::{
-    GateProjection, ModelDefinition, Operator, OutputProjection, RecurrentDecay,
+    GateNormOrder, GateProjection, ModelDefinition, Operator, OutputProjection, RecurrentDecay,
     RecurrentHeadMapping, WeightKind, WeightRole, WeightScope,
 };
 use std::collections::BTreeMap;
@@ -152,6 +152,11 @@ pub struct ExpertShard {
     /// disjoint `POLICY_OWN_*` global-ID ownership masking rather than
     /// physically sliced `[e_len, ...]` resident stacks).
     pub streamed_bank: bool,
+    /// When `Some(w)`, this routed FFN uses post-sum normed `LatentExperts`
+    /// (`routed.latent` with `norm.is_some()`): EP AllReduces in `[M, w] f32`
+    /// (latent width) and runs replicated `LatentNorm + LatentUp + shared`
+    /// post-AllReduce with zero second `hidden`-wide collective.
+    pub latent_width: Option<u64>,
 }
 
 impl ExpertShard {
@@ -456,8 +461,14 @@ pub struct RecurrentShard {
     pub value_heads: IndexRange,
     /// Full model value-head count `NV`.
     pub total_value_heads: u64,
-    /// Per-head state width `W`.
+    /// Per-head key width `DK` (`GatedDelta::width`).
     pub width: u64,
+    /// Per-head value width `DV` (`GatedDelta::value_width()`).
+    pub value_width: u64,
+    /// Householder reflection steps per token `P` (`GatedDelta::householder_steps`).
+    pub householder_steps: u64,
+    /// `true` when `GateNormOrder::GateBeforeNorm` (`RecurrentNorm` is `[NV * DV]`).
+    pub gate_before_norm: bool,
     /// Key-to-value head mapping (`Grouped` or `Tiled`).
     pub head_mapping: RecurrentHeadMapping,
     /// `true` for `RecurrentDecay::PerChannel` (low-rank `alpha` replicated, `alpha_up` + `time_bias` per channel).
@@ -475,38 +486,57 @@ impl RecurrentShard {
     }
 
     /// Multi-section row slice for `RecurrentQueryKeyValue`, `RecurrentConvolution`,
-    /// and `RecurrentConvolutionBias` (`q | k | v`, total rows `(2*NK + NV) * W`).
+    /// and `RecurrentConvolutionBias`: `q [NK*DK] | k_0..k_{P-1} [P*NK*DK] | v_0..v_{P-1} [P*NV*DV]`.
     pub fn qkv_slice(&self) -> AxisSlice {
         if !self.sharded {
             return AxisSlice::Full;
         }
-        let w = self.width;
+        let dk = self.width;
+        let dv = self.value_width;
         let nk = self.total_key_heads;
-        let k_start = self.key_heads.start * w;
-        let k_len = self.key_heads.len() * w;
-        let v_start = 2 * nk * w + self.value_heads.start * w;
-        let v_len = self.value_heads.len() * w;
-        if self.key_heads.start == 0 && self.key_heads.end == nk {
-            // Q and K are full and contiguous `[0, 2*NK*W)`.
-            if self.value_heads.start == 0 {
-                AxisSlice::Rows {
-                    start: 0,
-                    len: 2 * nk * w + v_len,
+        let nv = self.total_value_heads;
+        let p = self.householder_steps;
+        let k_start = self.key_heads.start * dk;
+        let k_len = self.key_heads.len() * dk;
+        let v_start = self.value_heads.start * dv;
+        let v_len = self.value_heads.len() * dv;
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity((1 + 2 * p) as usize);
+        let push_coalesced = |ranges: &mut Vec<(u64, u64)>, start: u64, len: u64| {
+            if len == 0 {
+                return;
+            }
+            if let Some(last) = ranges.last_mut() {
+                if last.0 + last.1 == start {
+                    last.1 += len;
+                    return;
                 }
+            }
+            ranges.push((start, len));
+        };
+        // q and k_0..k_{P-1}
+        for s in 0..=p {
+            push_coalesced(&mut ranges, s * nk * dk + k_start, k_len);
+        }
+        // v_0..v_{P-1}
+        let v_base = (1 + p) * nk * dk;
+        for s in 0..p {
+            push_coalesced(&mut ranges, v_base + s * nv * dv + v_start, v_len);
+        }
+        if ranges.len() == 1 {
+            let (start, len) = ranges[0];
+            let total = (1 + p) * nk * dk + p * nv * dv;
+            if start == 0 && len == total {
+                AxisSlice::Full
             } else {
-                AxisSlice::MultiRows(vec![(0, 2 * nk * w), (v_start, v_len)])
+                AxisSlice::Rows { start, len }
             }
         } else {
-            AxisSlice::MultiRows(vec![
-                (k_start, k_len),
-                (nk * w + k_start, k_len),
-                (v_start, v_len),
-            ])
+            AxisSlice::MultiRows(ranges)
         }
     }
 
-    /// Per-value-head row slice (`[NV, ...]`, e.g. `RecurrentBeta`, `RecurrentDecay`,
-    /// per-head `RecurrentAlpha` / `RecurrentTimeBias`).
+    /// Per-value-head row slice (`[NV, ...]`, e.g. `RecurrentDecay`, per-head
+    /// `RecurrentAlpha` / `RecurrentTimeBias`).
     pub fn value_head_rows(&self) -> AxisSlice {
         if !self.sharded
             || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
@@ -519,8 +549,30 @@ impl RecurrentShard {
         }
     }
 
-    /// Per-value-channel row slice (`[NV * W, ...]`, e.g. full `RecurrentGate`,
-    /// `RecurrentGateUp`, `RecurrentAlphaUp`, per-channel `RecurrentTimeBias`).
+    /// Row slice for `RecurrentBeta` (`[P * NV, H]`): `P` contiguous `[NV]`
+    /// sections, each head-sharded to `value_heads`.
+    pub fn beta_slice(&self) -> AxisSlice {
+        if !self.sharded
+            || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
+        {
+            return AxisSlice::Full;
+        }
+        if self.householder_steps <= 1 {
+            return self.value_head_rows();
+        }
+        let nv = self.total_value_heads;
+        let v_start = self.value_heads.start;
+        let v_len = self.value_heads.len();
+        AxisSlice::MultiRows(
+            (0..self.householder_steps)
+                .map(|s| (s * nv + v_start, v_len))
+                .collect(),
+        )
+    }
+
+    /// Per-value-channel row slice (`[NV * DV, ...]`, e.g. full `RecurrentGate`,
+    /// `RecurrentGateUp`, `RecurrentAlphaUp`, per-channel `RecurrentTimeBias`,
+    /// and `GateBeforeNorm` `RecurrentNorm`).
     pub fn value_channel_rows(&self) -> AxisSlice {
         if !self.sharded
             || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
@@ -528,12 +580,12 @@ impl RecurrentShard {
             return AxisSlice::Full;
         }
         AxisSlice::Rows {
-            start: self.value_heads.start * self.width,
-            len: self.value_heads.len() * self.width,
+            start: self.value_heads.start * self.value_width,
+            len: self.value_heads.len() * self.value_width,
         }
     }
 
-    /// Row-parallel K-column slice for `RecurrentOutput` (`[H, NV * W]`).
+    /// Row-parallel K-column slice for `RecurrentOutput` (`[H, NV * DV]`).
     pub fn output_slice(&self) -> AxisSlice {
         if !self.sharded
             || (self.value_heads.start == 0 && self.value_heads.end == self.total_value_heads)
@@ -541,8 +593,8 @@ impl RecurrentShard {
             return AxisSlice::Full;
         }
         AxisSlice::Cols {
-            start: self.value_heads.start * self.width,
-            len: self.value_heads.len() * self.width,
+            start: self.value_heads.start * self.value_width,
+            len: self.value_heads.len() * self.value_width,
         }
     }
 }
@@ -952,7 +1004,7 @@ impl MeshShardPlan {
         let decoder = &definition.decoder;
         let mut first_attn: Option<(u64, u64, u64)> = None;
         let mut dense_intermediate: Option<u64> = None;
-        let mut routed_dims: Option<(u64, u64, Option<u64>)> = None;
+        let mut routed_dims: Option<(u64, u64, Option<u64>, Option<u64>)> = None;
         let mut routed_forbids_feature_split = false;
         let mut attention_ops: Vec<(AttentionScopeKey, &magnitude_family_contracts::Attention)> =
             Vec::new();
@@ -984,9 +1036,12 @@ impl MeshShardPlan {
                             dense_ffn_ops.push((key, dense.intermediate));
                         }
                         Operator::RoutedFfn(routed) => {
+                            let has_latent_norm =
+                                routed.latent.as_ref().is_some_and(|l| l.norm.is_some());
                             if routed.expert_output_norm.is_some()
                                 || routed.shared.as_ref().is_some_and(|s| s.output_norm.is_some())
                                 || routed.input_basis.is_some()
+                                || has_latent_norm
                             {
                                 routed_forbids_feature_split = true;
                             }
@@ -994,12 +1049,15 @@ impl MeshShardPlan {
                                 routed.experts,
                                 routed.intermediate,
                                 routed.shared.as_ref().map(|s| s.intermediate),
+                                has_latent_norm
+                                    .then(|| routed.latent.as_ref().map(|l| l.width))
+                                    .flatten(),
                             );
                             if let Some(first) = routed_dims {
                                 if first != dims {
                                     return Err(format!(
-                                        "routed FFN layer {key:?} has (experts={}, intermediate={}, shared={:?}) != primary {:?}",
-                                        dims.0, dims.1, dims.2, first
+                                        "routed FFN layer {key:?} has (experts={}, intermediate={}, shared={:?}, latent={:?}) != primary {:?}",
+                                        dims.0, dims.1, dims.2, dims.3, first
                                     ));
                                 }
                             } else {
@@ -1169,7 +1227,7 @@ impl MeshShardPlan {
                 );
             }
             (
-                Some((total_experts, total_inter, total_shared)),
+                Some((total_experts, total_inter, total_shared, latent_width)),
                 ExpertPlacement::ExpertOwned {
                     expert_ranges,
                     shared_owner,
@@ -1183,14 +1241,18 @@ impl MeshShardPlan {
                 let allow_sharding = !plan.is_single() && !plan.full_model_overlap_funded;
                 if allow_sharding {
                     placement.expert_placement.validate(total_experts, p)?;
-                    if total_shared.is_some() && shared_owner.is_none() {
+                    if total_shared.is_some() && shared_owner.is_none() && latent_width.is_none() {
                         return Err(
                             "ExpertOwned placement requires shared_owner when model has a shared expert"
                                 .into(),
                         );
                     }
                     for r in 0..p {
-                        let owns_shared = total_shared.is_some() && *shared_owner == Some(r);
+                        // Latent-normed EP reduces in `latent_width` (4x smaller than
+                        // `hidden`) and replicates `shared` on all ranks so ZERO second
+                        // `hidden`-wide AllReduce is needed.
+                        let owns_shared = total_shared.is_some()
+                            && (latent_width.is_some() || *shared_owner == Some(r));
                         plan.ranks[r].expert = Some(ExpertShard {
                             intermediate: IndexRange::new(0, total_inter),
                             total_intermediate: total_inter,
@@ -1202,6 +1264,7 @@ impl MeshShardPlan {
                             owns_shared,
                             sharded: true,
                             streamed_bank: false,
+                            latent_width,
                         });
                     }
                 } else {
@@ -1216,12 +1279,13 @@ impl MeshShardPlan {
                             owns_shared: total_shared.is_some(),
                             sharded: false,
                             streamed_bank: false,
+                            latent_width,
                         });
                     }
                 }
             }
             (
-                Some((total_experts, total_inter, total_shared)),
+                Some((total_experts, total_inter, total_shared, latent_width)),
                 ExpertPlacement::Replicated,
             ) => {
                 for r in 0..plan.ranks.len() {
@@ -1235,11 +1299,12 @@ impl MeshShardPlan {
                         owns_shared: true,
                         sharded: false,
                         streamed_bank: false,
+                        latent_width,
                     });
                 }
             }
             (
-                Some((total_experts, total_inter, total_shared)),
+                Some((total_experts, total_inter, total_shared, latent_width)),
                 ExpertPlacement::FeatureSplit { .. },
             ) => {
                 let p = plan.ranks.len();
@@ -1291,14 +1356,26 @@ impl MeshShardPlan {
                         owns_shared: total_shared.is_some(),
                         sharded,
                         streamed_bank: false,
+                        latent_width,
                     });
                 }
             }
         }
 
         // GatedDelta recurrent mixer head sharding (generic across Grouped & Tiled,
-        // PerHead & PerChannel decay, Full & LowRank output gate).
-        let mut recurrent_spec: Option<(u64, u64, u64, RecurrentHeadMapping, bool, bool)> = None;
+        // PerHead & PerChannel decay, Full & LowRank output gate, and rectangular
+        // multi-step Gated DeltaProduct).
+        let mut recurrent_spec: Option<(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            RecurrentHeadMapping,
+            bool,
+            bool,
+            bool,
+        )> = None;
         let mut recurrent_uniform = true;
         for block in &decoder.blocks {
             for sublayer in &block.sublayers {
@@ -1307,9 +1384,12 @@ impl MeshShardPlan {
                         delta.key_heads,
                         delta.value_heads,
                         delta.width,
+                        delta.value_width(),
+                        delta.householder_steps,
                         delta.head_mapping,
                         matches!(delta.decay, RecurrentDecay::PerChannel { .. }),
                         matches!(delta.output_gate.projection, GateProjection::LowRank(_)),
+                        delta.gate_norm_order == GateNormOrder::GateBeforeNorm,
                     );
                     if let Some(prev) = recurrent_spec {
                         if prev != spec {
@@ -1330,7 +1410,17 @@ impl MeshShardPlan {
                 );
             }
             (
-                Some((nk, nv, width, head_mapping, per_channel_decay, low_rank_gate)),
+                Some((
+                    nk,
+                    nv,
+                    width,
+                    value_width,
+                    householder_steps,
+                    head_mapping,
+                    per_channel_decay,
+                    low_rank_gate,
+                    gate_before_norm,
+                )),
                 recurrent_placement,
             ) => {
                 let p = plan.ranks.len();
@@ -1349,10 +1439,11 @@ impl MeshShardPlan {
                                     .into(),
                             );
                         }
-                        validate_recurrent_head_partition(
+                        validate_recurrent_head_partition_rect(
                             nk,
                             nv,
                             width,
+                            value_width,
                             matches!(head_mapping, RecurrentHeadMapping::Tiled),
                             ranges,
                             p,
@@ -1374,6 +1465,9 @@ impl MeshShardPlan {
                         value_heads,
                         total_value_heads: nv,
                         width,
+                        value_width,
+                        householder_steps,
+                        gate_before_norm,
                         head_mapping,
                         per_channel_decay,
                         low_rank_gate,
@@ -1469,8 +1563,8 @@ impl MeshShardPlan {
                     .unwrap_or(0);
                 for (idx, r) in self.ranks.iter_mut().enumerate() {
                     if let Some(exp) = &mut r.expert {
-                        let owns_shared =
-                            exp.total_shared_intermediate.is_some() && r.rank == shared_owner;
+                        let owns_shared = exp.total_shared_intermediate.is_some()
+                            && (exp.latent_width.is_some() || r.rank == shared_owner);
                         exp.intermediate = IndexRange::new(0, exp.total_intermediate);
                         exp.owned_experts = Some(expert_ranges[idx]);
                         exp.sharded = true;
@@ -1768,7 +1862,11 @@ impl MeshShardPlan {
                 .recurrent
                 .as_ref()
                 .map_or(AxisSlice::Full, RecurrentShard::qkv_slice),
-            WeightKind::RecurrentBeta | WeightKind::RecurrentDecay => r
+            WeightKind::RecurrentBeta => r
+                .recurrent
+                .as_ref()
+                .map_or(AxisSlice::Full, RecurrentShard::beta_slice),
+            WeightKind::RecurrentDecay => r
                 .recurrent
                 .as_ref()
                 .map_or(AxisSlice::Full, RecurrentShard::value_head_rows),
@@ -1797,7 +1895,13 @@ impl MeshShardPlan {
                     rec.value_channel_rows()
                 }
             }),
-            WeightKind::RecurrentNorm => AxisSlice::Full,
+            WeightKind::RecurrentNorm => r.recurrent.as_ref().map_or(AxisSlice::Full, |rec| {
+                if rec.gate_before_norm {
+                    rec.value_channel_rows()
+                } else {
+                    AxisSlice::Full
+                }
+            }),
             WeightKind::RecurrentOutput => r
                 .recurrent
                 .as_ref()
@@ -1997,10 +2101,14 @@ mod tests {
             experts,
             selected: 2,
             intermediate: expert_inter,
+            routed_input: None,
             router: Router {
                 weight: w("blk.0.ffn_gate_inp.weight", vec![experts, hidden]),
                 input: RouterInput::Operator,
-                selection: ExpertSelection::TopK { bias: None },
+                selection: ExpertSelection::TopK {
+                    bias: None,
+                    bias_space: RouterBiasSpace::Score,
+                },
                 media_bias: None,
                 score: ScoreFunction::Softmax,
                 normalization: RouteNormalization::Sum,
@@ -2279,10 +2387,14 @@ mod tests {
                 experts,
                 selected: 2,
                 intermediate: inter,
+                routed_input: None,
                 router: Router {
                     weight: w(&format!("{p}ffn_gate_inp.weight"), vec![experts, hidden]),
                     input: RouterInput::Operator,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     score: ScoreFunction::Softmax,
                     normalization: RouteNormalization::Sum,
@@ -2333,6 +2445,9 @@ mod tests {
                 key_heads: nk,
                 value_heads: nv,
                 width,
+                value_width: None,
+                householder_steps: 1,
+                gate_norm_order: GateNormOrder::NormBeforeGate,
                 head_mapping: RecurrentHeadMapping::Grouped,
                 convolution_width: 4,
                 query_key_value: w(&format!("{p}ssm_in.weight"), vec![ch, hidden]),
@@ -2342,6 +2457,7 @@ mod tests {
                     alpha: w(&format!("{p}ssm_alpha.weight"), vec![nv, hidden]),
                     time_bias: w(&format!("{p}ssm_dt.bias"), vec![nv]),
                     decay: w(&format!("{p}ssm_a"), vec![nv]),
+                    decay_min: None,
                 },
                 output_gate: RecurrentGate {
                     projection: GateProjection::Full(w(
@@ -2451,6 +2567,8 @@ mod tests {
             key_heads: 16,
             value_heads: 32,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 2 << 30,
@@ -2984,10 +3102,14 @@ mod tests {
             experts,
             selected: 2,
             intermediate: expert_inter,
+            routed_input: None,
             router: Router {
                 input: RouterInput::Operator,
                 weight: w("blk.0.ffn_gate_inp.weight", vec![experts, hidden]),
-                selection: ExpertSelection::TopK { bias: None },
+                selection: ExpertSelection::TopK {
+                    bias: None,
+                    bias_space: RouterBiasSpace::Score,
+                },
                 media_bias: None,
                 score: ScoreFunction::Softmax,
                 normalization: RouteNormalization::Sum,
@@ -2997,6 +3119,7 @@ mod tests {
             latent: None,
             expert_up: FeedForwardUp::Plain {
                 activation: ActivationFunction::ReluSquared,
+                limit: None,
                 up: w(
                     "blk.0.ffn_up_exps.weight",
                     vec![experts, expert_inter, hidden],
@@ -3015,6 +3138,7 @@ mod tests {
                 intermediate: shared_inter,
                 up: FeedForwardUp::Plain {
                     activation: ActivationFunction::ReluSquared,
+                    limit: None,
                     up: w("blk.0.ffn_up_shexp.weight", vec![shared_inter, hidden]),
                 },
                 down: w("blk.0.ffn_down_shexp.weight", vec![hidden, shared_inter]),

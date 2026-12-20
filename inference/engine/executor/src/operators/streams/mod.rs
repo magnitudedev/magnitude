@@ -41,12 +41,14 @@ pub struct StreamsGeometry<D = u64, M = SinkhornMixing> {
 }
 
 /// How every mix site of a decoder forms its coefficients
-/// (`HyperConnectionMixing`): through a low-rank bottleneck, or by one
-/// Sinkhorn projection of numerics `M` mixing by the `pre` `input` names.
+/// (`HyperConnectionMixing`): through a low-rank bottleneck, by one Sinkhorn
+/// projection of numerics `M` mixing by the `pre` `input` names, or by static
+/// per-site wide-residual weights (`Static`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StreamsMixing<D = u64, M = SinkhornMixing> {
     LowRank { rank: D },
     Sinkhorn { input: SinkhornInput, numerics: M },
+    Static,
 }
 
 /// `stream_mix_sinkhorn`'s `P` under `input`: 1 when a site mixes by the
@@ -76,7 +78,7 @@ impl SinkhornExit {
         match mix {
             ExitMix::Previous(_) => Some(Self::LastPre),
             ExitMix::Mean(_) => Some(Self::Mean),
-            ExitMix::Own(_) => None,
+            ExitMix::Own(_) | ExitMix::Static(_) => None,
         }
     }
 
@@ -169,6 +171,7 @@ impl<D> crate::programs::graph::facts::Numbers<D> for StreamsGeometry<D, D> {
                 StreamsMixing::Sinkhorn { input, numerics: iterations } => {
                     StreamsMixing::Sinkhorn { input, numerics: f(iterations) }
                 }
+                StreamsMixing::Static => StreamsMixing::Static,
             },
         }
     }
@@ -191,7 +194,7 @@ impl<D: Clone, M> StreamsGeometry<D, M> {
                 streams: self.streams,
                 rank: rank.clone(),
             }),
-            StreamsMixing::Sinkhorn { .. } => None,
+            StreamsMixing::Sinkhorn { .. } | StreamsMixing::Static => None,
         }
     }
 
@@ -199,7 +202,15 @@ impl<D: Clone, M> StreamsGeometry<D, M> {
     pub fn sinkhorn(&self) -> Option<&M> {
         match &self.mixing {
             StreamsMixing::Sinkhorn { numerics, .. } => Some(numerics),
-            StreamsMixing::LowRank { .. } => None,
+            StreamsMixing::LowRank { .. } | StreamsMixing::Static => None,
+        }
+    }
+
+    /// Whether the streams use static wide-residual mixing (`Static`).
+    pub fn static_mix(&self) -> Option<()> {
+        match &self.mixing {
+            StreamsMixing::Static => Some(()),
+            StreamsMixing::LowRank { .. } | StreamsMixing::Sinkhorn { .. } => None,
         }
     }
 
@@ -208,16 +219,20 @@ impl<D: Clone, M> StreamsGeometry<D, M> {
     pub fn carried_pre(&self) -> Option<u64> {
         match self.mixing {
             StreamsMixing::Sinkhorn { input: SinkhornInput::PreviousSite, .. } => Some(self.streams),
-            StreamsMixing::Sinkhorn { input: SinkhornInput::OwnSite, .. } | StreamsMixing::LowRank { .. } => None,
+            StreamsMixing::Sinkhorn { input: SinkhornInput::OwnSite, .. }
+            | StreamsMixing::LowRank { .. }
+            | StreamsMixing::Static => None,
         }
     }
 
     /// The width of a row of the streams' join values `IN`: an inject value
-    /// per stream, and under Sinkhorn mixing the comb after them.
+    /// per stream, and under Sinkhorn or static mixing the comb after them.
     pub fn join_width(&self) -> u64 {
         match self.mixing {
             StreamsMixing::LowRank { .. } => self.streams,
-            StreamsMixing::Sinkhorn { .. } => self.streams + self.streams * self.streams,
+            StreamsMixing::Sinkhorn { .. } | StreamsMixing::Static => {
+                self.streams + self.streams * self.streams
+            }
         }
     }
 }
@@ -245,6 +260,7 @@ impl StreamsGeometry {
                 StreamsMixing::Sinkhorn { input, numerics } => {
                     StreamsMixing::Sinkhorn { input, numerics: u64::from(numerics.iterations) }
                 }
+                StreamsMixing::Static => StreamsMixing::Static,
             },
         }
     }
@@ -274,6 +290,7 @@ impl StreamsGeometry {
                     norm_epsilon: norm_epsilon as f32,
                 },
             },
+            HyperConnectionMixing::Static => StreamsMixing::Static,
         };
         Ok(Some(Self {
             hidden,
@@ -428,11 +445,12 @@ impl<T> Sites<Option<T>> {
 }
 
 /// The streams a block's graph reads and writes, as its kernels bind them:
-/// low-rank sites, each at its own weights' elements, or Sinkhorn sites.
+/// low-rank sites, Sinkhorn sites, or static wide-residual sites.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockStreams {
     LowRank(StreamsBinding),
     Sinkhorn(SinkhornBinding),
+    Static(StaticBinding),
 }
 
 impl BlockStreams {
@@ -456,8 +474,21 @@ impl BlockStreams {
                 mixing: numerics,
                 exit: sinkhorn_exit()?,
             }),
+            StreamsMixing::Static => Self::Static(StaticBinding {
+                hidden: geometry.hidden,
+                streams: geometry.streams,
+            }),
         })
     }
+}
+
+/// A block's static wide-residual streams (`HyperConnectionMixing::Static`):
+/// S streams of `hidden`, whose fixed-F32 `read`/`write`/`mix` weights bind
+/// no element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StaticBinding {
+    pub hidden: u64,
+    pub streams: u64,
 }
 
 /// A block's Sinkhorn streams: S streams of `hidden` and their mixing by

@@ -281,7 +281,7 @@ impl<F: ProgramFamily> MemoryHost for Unrequested<'_, F> {
         false
     }
 
-    fn prefix_value(&self) -> Option<(u64, u64)> {
+    fn prefix_value(&self) -> Option<magnitude_executor::PrefixValuation> {
         None
     }
 

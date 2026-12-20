@@ -12,8 +12,9 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, resolve } from "node:path"
 
 /**
- * The environment a managed parent gives the service: Windows resolves the owned CRT from
- * `runtime/`; Unix loaders ignore inherited search paths so only owned loader paths apply.
+ * The environment a managed parent gives the service: Windows resolves the app-local MSVC CRT from
+ * `bin/` beside the executable and keeps `runtime/` on `PATH` for owned runtime libraries; Unix
+ * loaders ignore inherited search paths so only owned loader paths apply.
  */
 export const installationEnvironment = (
   root: string,

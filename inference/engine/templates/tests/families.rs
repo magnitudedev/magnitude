@@ -19,6 +19,7 @@ const LFM3: &str = include_str!("assets/LFM3-1.7B.jinja");
 const LAGUNA: &str = include_str!("assets/Laguna-S-2.1.jinja");
 const MINICPM5: &str = include_str!("assets/MiniCPM5-2B.jinja");
 const MUSE: &str = include_str!("assets/Muse-Glimmer-30B.jinja");
+const MUSE_1_5: &str = include_str!("assets/Muse-Glimmer-1.5-30B.jinja");
 const NEMOTRON: &str = include_str!("assets/NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja");
 
 fn special(bos: &str, eos: &str) -> SpecialTokens {
@@ -191,6 +192,15 @@ fn families() -> Vec<Family> {
         Family {
             name: "muse-glimmer",
             source: MUSE,
+            special: special("<|begin_of_text|>", "<|end_of_text|>"),
+            enable_thinking: false,
+            generation_prompt: "<|start|>assistant",
+            output: " to=self<|message|>The user wants weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">first line\nsecond <line> & more</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "muse-glimmer-1.5",
+            source: MUSE_1_5,
             special: special("<|begin_of_text|>", "<|end_of_text|>"),
             enable_thinking: false,
             generation_prompt: "<|start|>assistant",
@@ -463,6 +473,85 @@ fn muse_glimmer_disabled_reasoning_opens_the_answer() {
     let prepared = template.prepare(&tools).unwrap();
     assert!(prepared.description().prompt.contains("Reasoning strength: none."));
     assert!(prepared.description().prompt.ends_with("<|start|>assistant"));
+}
+
+/// Muse Glimmer 1.5 replaces `reasoning_strength` with a closed
+/// `reasoning_effort` domain (`low`, `medium`, `high`, `xhigh`) and adds a
+/// `to=commentary` recipient for user-visible pre-tool updates.
+#[test]
+fn muse_glimmer_1_5_reasoning_effort_and_commentary() {
+    let template = Template::new(MUSE_1_5, &special("<|begin_of_text|>", "<|end_of_text|>")).unwrap();
+    let conversation = || {
+        Request::new(
+            vec![
+                json!({"role":"system","content":"Be brief."}),
+                json!({"role":"user","content":"Say hello."}),
+            ],
+            946684800,
+        )
+    };
+    let default = template.prepare(&conversation()).unwrap();
+    assert!(default.description().prompt.contains("Reasoning strength: 512."));
+    assert!(default.description().prompt.ends_with("<|eot|><|start|>assistant"));
+
+    // Disabled reasoning drops effort to low (8) and opens to=user without crashing.
+    let mut request = conversation();
+    request
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled = template.prepare(&request).unwrap();
+    assert!(disabled.description().prompt.contains("Reasoning strength: 8."));
+    assert!(disabled
+        .description()
+        .prompt
+        .ends_with("<|eot|><|start|>assistant to=user<|message|>"));
+    assert_eq!(
+        parse(&disabled, "Hello.").unwrap(),
+        Transcript {
+            content: "Hello.".into(),
+            ..Default::default()
+        }
+    );
+
+    // Explicit reasoning_effort overrides the disabled default.
+    request
+        .template_arguments
+        .insert("reasoning_effort".into(), json!("medium"));
+    let named = template.prepare(&request).unwrap();
+    assert!(named.description().prompt.contains("Reasoning strength: 32."));
+
+    // Tool turns accept to=commentary between to=self and tool calls, publishing
+    // commentary as user-visible content while keeping to=self as reasoning.
+    let mut tools = self::request(false);
+    tools
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let prepared = template.prepare(&tools).unwrap();
+    assert!(prepared.description().prompt.contains("Reasoning strength: 8."));
+    assert!(prepared.description().prompt.ends_with("<|start|>assistant"));
+    let parsed = parse(
+        &prepared,
+        " to=self<|message|>Need Paris weather.<|eom|><|start|>assistant to=commentary<|message|>Checking Paris weather now.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">urgent</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+    )
+    .unwrap();
+    assert_eq!(parsed.reasoning, "Need Paris weather.");
+    assert_eq!(parsed.content, "Checking Paris weather now.");
+    assert_eq!(parsed.calls.len(), 1);
+    assert_eq!(parsed.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&parsed.calls[0].1).unwrap(),
+        json!({"city": "Paris", "note": "urgent"})
+    );
+
+    // Unclosed commentary at end of output keeps its content.
+    let truncated = parse(
+        &prepared,
+        " to=commentary<|message|>Working on it...",
+    )
+    .unwrap();
+    assert_eq!(truncated.reasoning, "");
+    assert_eq!(truncated.content, "Working on it...");
+    assert!(truncated.calls.is_empty());
 }
 
 /// A generic autoparser template whose generation prompt unconditionally opens
@@ -1098,4 +1187,656 @@ fn deepseek41_multimodal_renders_double_newline_and_custom_markers() {
         "<｜begin▁of▁sentence｜><｜User｜>Before <｜deepseek_image｜> and __TEMPLATE_IMG_MASK_0__\n\nMAGNITUDE_MEDIA_MARKER_0\n\nAfter <｜deepseek_image｜><｜Assistant｜><think>\n",
         "literal image placeholder must remain verbatim while real image uses sentinel"
     );
+}
+
+#[test]
+fn tools_and_json_schema_compose_across_all_families_byte_by_byte() {
+    use magnitude_templates::ToolChoice;
+
+    const COHERE2MOE: &str = include_str!("assets/synthetic-cohere2moe.jinja");
+    const DEEPSEEK: &str = include_str!("assets/DeepSeek-V3.2.jinja");
+    const GPT_OSS: &str = include_str!("assets/synthetic-gpt-oss.jinja");
+    const KIMI_K2: &str = include_str!("assets/Kimi-K2-Thinking.jinja");
+    const KIMI_K3: &str = include_str!("assets/synthetic-kimi-k3.jinja");
+    const LLAMA32: &str = include_str!("assets/Llama-3.2-3B-Instruct.jinja");
+    const MINIMAX_M3: &str = include_str!("assets/synthetic-minimax-m3.jinja");
+    const MINISTRAL3: &str = include_str!("assets/synthetic-ministral3.jinja");
+    const QWEN3: &str = include_str!("assets/Qwen-Qwen3-0.6B.jinja");
+    const QWEN35: &str = include_str!("assets/Qwen3.5-4B.jinja");
+
+    const FUNCTIONARY_V32: &str = r#"{%- for m in messages -%}<|start_header_id|>{{ m.role }}<|end_header_id|>
+
+{%- if m.role == "assistant" -%}>>>all
+{{ m.content or '' }}{%- else -%}{{ m.content }}{%- endif -%}<|eot_id|>{%- endfor -%}{%- if add_generation_prompt -%}<|start_header_id|>assistant<|end_header_id|>
+
+>>>{%- endif -%}{# >>>${recipient} #}"#;
+
+    const GIGACHAT_V3: &str = r#"{%- for m in messages -%}{{ m.role }}<|role_sep|>
+{{ m.content or '' }}<|message_sep|>
+
+{%- endfor -%}{%- if add_generation_prompt -%}assistant<|role_sep|>
+{% endif %}"#;
+
+    struct Case {
+        name: &'static str,
+        source: &'static str,
+        special: SpecialTokens,
+        enable_thinking: Option<bool>,
+        tool_output: &'static str,
+        json_output: &'static str,
+        expected_reasoning: &'static str,
+    }
+
+    let cases = vec![
+        Case {
+            name: "cohere2moe",
+            source: COHERE2MOE,
+            special: special("", "<|END_OF_TURN_TOKEN|>"),
+            enable_thinking: None,
+            tool_output: "Need tool.<|END_THINKING|><|START_ACTION|>[{\"tool_call_id\":\"0\",\"tool_name\":\"get_weather\",\"parameters\":{\"city\":\"Paris\",\"note\":\"ok\"}}]<|END_ACTION|><|END_OF_TURN_TOKEN|>",
+            json_output: "Direct answer.<|END_THINKING|><|START_TEXT|>{\"answer\":\"sunny\"}<|END_TEXT|><|END_OF_TURN_TOKEN|>",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "qwen3.5",
+            source: QWEN35,
+            special: special("", "<|im_end|>"),
+            enable_thinking: Some(true),
+            tool_output: "Need tool.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=note>\nok\n</parameter>\n</function>\n</tool_call>",
+            json_output: "Direct answer.\n</think>\n\n{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "deepseek",
+            source: DEEPSEEK,
+            special: special("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"),
+            enable_thinking: Some(true),
+            tool_output: "Need tool.</think>\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n<｜DSML｜parameter name=\"note\" string=\"true\">ok</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+            json_output: "Direct answer.</think>\n\n```json\n{\"answer\":\"sunny\"}\n```",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "gemma4",
+            source: GEMMA4,
+            special: special("<bos>", "<eos>"),
+            enable_thinking: Some(true),
+            tool_output: "<|channel>thought\nNeed tool.<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,note:<|\"|>ok<|\"|>}<tool_call|>",
+            json_output: "<|channel>thought\nDirect answer.<channel|>```json\n{\"answer\":\"sunny\"}\n```",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "gpt-oss",
+            source: GPT_OSS,
+            special: special("", "<|return|>"),
+            enable_thinking: None,
+            tool_output: "<|channel|>analysis<|message|>Need tool.<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather<|message|>{\"city\":\"Paris\",\"note\":\"ok\"}",
+            json_output: "<|channel|>analysis<|message|>Direct answer.<|end|><|start|>assistant<|channel|>final<|message|>{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "ministral3",
+            source: MINISTRAL3,
+            special: special("<s>", "</s>"),
+            enable_thinking: None,
+            tool_output: "[THINK]Need tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\",\"note\":\"ok\"}",
+            json_output: "[THINK]Direct answer.[/THINK]```json\n{\"answer\":\"sunny\"}\n```",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "minimax-m3",
+            source: MINIMAX_M3,
+            special: special("]~!b[", "[e~["),
+            enable_thinking: None,
+            tool_output: "<mm:think>Need tool.</mm:think>]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[<note>ok]<]minimax[>[</note>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+            json_output: "<mm:think>Direct answer.</mm:think>```json\n{\"answer\":\"sunny\"}\n```",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "ergo",
+            source: ERGO,
+            special: special("<bos>", "<ctrl100>"),
+            enable_thinking: Some(true),
+            tool_output: "Need tool.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"ok\"}}<ctrl4><ctrl100>",
+            json_output: "Direct answer.<ctrl2>{\"answer\":\"sunny\"}<ctrl100>",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "inkling2",
+            source: INKLING2,
+            special: special("", "<|content_model_end_sampling|>"),
+            enable_thinking: None,
+            tool_output: "<|message_model|><|content_thinking|>Need tool.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"note\":\"ok\"}}<|end_message|><|content_model_end_sampling|>",
+            json_output: "<|message_model|><|content_thinking|>Direct answer.<|end_message|><|message_model|><|content_text|>{\"answer\":\"sunny\"}<|end_message|><|content_model_end_sampling|>",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "lfm2.5",
+            source: LFM25,
+            special: special("<|startoftext|>", "<|im_end|>"),
+            enable_thinking: None,
+            tool_output: "Need tool.</think><|tool_call_start|>[get_weather(city='Paris', note='ok')]<|tool_call_end|>",
+            json_output: "Direct answer.</think>{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "minicpm5",
+            source: MINICPM5,
+            special: special("<s>", "</s>"),
+            enable_thinking: None,
+            tool_output: "Need tool.\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Paris</param><param name=\"note\">ok</param></function>",
+            json_output: "Direct answer.\n</think>\n\n{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "muse-glimmer",
+            source: MUSE,
+            special: special("<|begin_of_text|>", "<|end_of_text|>"),
+            enable_thinking: None,
+            tool_output: " to=self<|message|>Need tool.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">ok</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            json_output: " to=self<|message|>Direct answer.<|eom|><|start|>assistant to=user<|message|>{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "muse-glimmer-1.5",
+            source: MUSE_1_5,
+            special: special("<|begin_of_text|>", "<|end_of_text|>"),
+            enable_thinking: None,
+            tool_output: " to=self<|message|>Need tool.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">ok</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            json_output: " to=self<|message|>Direct answer.<|eom|><|start|>assistant to=user<|message|>{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "kimi-k2",
+            source: KIMI_K2,
+            special: special("", "<|im_end|>"),
+            enable_thinking: None,
+            tool_output: "<think>Need tool.</think><|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\":\"Paris\",\"note\":\"ok\"}<|tool_call_end|><|tool_calls_section_end|>",
+            json_output: "<think>Direct answer.</think>{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "kimi-k3",
+            source: KIMI_K3,
+            special: special("", "<|end_of_msg|>"),
+            enable_thinking: None,
+            tool_output: "Need tool.<|close|>think<|sep|><|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"0\"<|sep|><|open|>argument key=\"city\" type=\"string\"<|sep|>Paris<|close|>argument<|sep|><|open|>argument key=\"note\" type=\"string\"<|sep|>ok<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            json_output: "Direct answer.<|close|>think<|sep|><|open|>response<|sep|>{\"answer\":\"sunny\"}<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "functionary-v3.2",
+            source: FUNCTIONARY_V32,
+            special: special("<|begin_of_text|>", "<|eot_id|>"),
+            enable_thinking: None,
+            tool_output: "get_weather\n{\"city\":\"Paris\",\"note\":\"ok\"}",
+            json_output: "all\n{\"answer\":\"sunny\"}",
+            expected_reasoning: "",
+        },
+        Case {
+            name: "gigachat-v3",
+            source: GIGACHAT_V3,
+            special: special("", "<|message_sep|>"),
+            enable_thinking: None,
+            tool_output: "<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"ok\"}}",
+            json_output: "{\"answer\":\"sunny\"}",
+            expected_reasoning: "",
+        },
+        Case {
+            name: "autoparser-qwen3",
+            source: QWEN3,
+            special: special("", "<|im_end|>"),
+            enable_thinking: None,
+            tool_output: "<think>\nNeed tool.\n</think>\n\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"ok\"}}\n</tool_call>",
+            json_output: "<think>\nDirect answer.\n</think>\n\n{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "autoparser-laguna",
+            source: LAGUNA,
+            special: special("〈|EOS|〉", "〈|EOS|〉"),
+            enable_thinking: Some(true),
+            tool_output: "Need tool.</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>note</arg_key><arg_value>ok</arg_value></tool_call>",
+            json_output: "Direct answer.</think>{\"answer\":\"sunny\"}",
+            expected_reasoning: "Direct answer.",
+        },
+        Case {
+            name: "autoparser-llama32-bare-json",
+            source: LLAMA32,
+            special: special("<|begin_of_text|>", "<|eot_id|>"),
+            enable_thinking: None,
+            tool_output: "{\"name\":\"get_weather\",\"parameters\":{\"city\":\"Paris\",\"note\":\"ok\"}}",
+            json_output: "```json\n{\"answer\":\"sunny\"}\n```",
+            expected_reasoning: "",
+        },
+    ];
+
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+
+    for case in cases {
+        let template = Template::new(case.source, &case.special)
+            .unwrap_or_else(|e| panic!("{}: template init failed: {e}", case.name));
+
+        let build_req = |choice: ToolChoice, json_schema: Value| {
+            let mut req = request(false);
+            if let Some(thinking) = case.enable_thinking {
+                req.template_arguments
+                    .insert("enable_thinking".into(), json!(thinking));
+            }
+            req.tool_choice = choice;
+            req.json_schema = Some(json_schema);
+            req
+        };
+
+        // 1. AUTO + json_schema: accepts BOTH tool-call path and JSON-output path byte-by-byte.
+        let auto_prep = template
+            .prepare(&build_req(ToolChoice::Auto, schema.clone()))
+            .unwrap_or_else(|e| panic!("{}: AUTO prepare failed: {e}", case.name));
+        assert!(
+            !auto_prep.description().grammar.is_empty(),
+            "{}: AUTO + json_schema must produce a grammar",
+            case.name
+        );
+
+        let tool_tx = parse(&auto_prep, case.tool_output)
+            .unwrap_or_else(|e| panic!("{}: AUTO tool path failed: {e}", case.name));
+        assert_eq!(tool_tx.calls.len(), 1, "{}: {tool_tx:?}", case.name);
+        assert_eq!(tool_tx.calls[0].0, "get_weather", "{}", case.name);
+        assert_eq!(
+            serde_json::from_str::<Value>(&tool_tx.calls[0].1).unwrap(),
+            json!({"city": "Paris", "note": "ok"}),
+            "{}",
+            case.name
+        );
+        assert!(
+            tool_tx.content.trim().is_empty(),
+            "{}: unexpected content on tool path: {tool_tx:?}",
+            case.name
+        );
+
+        let json_tx = parse(&auto_prep, case.json_output)
+            .unwrap_or_else(|e| panic!("{}: AUTO json path failed: {e}", case.name));
+        assert!(json_tx.calls.is_empty(), "{}: {json_tx:?}", case.name);
+        assert_eq!(
+            json_tx.reasoning.trim(),
+            case.expected_reasoning,
+            "{}: {json_tx:?}",
+            case.name
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(json_tx.content.trim()).unwrap(),
+            json!({"answer": "sunny"}),
+            "{}: {json_tx:?}",
+            case.name
+        );
+
+        // 2. REQUIRED + json_schema: accepts tool call, rejects JSON-only output.
+        let req_prep = template
+            .prepare(&build_req(ToolChoice::Required, schema.clone()))
+            .unwrap_or_else(|e| panic!("{}: REQUIRED prepare failed: {e}", case.name));
+        assert!(!req_prep.description().grammar.is_empty(), "{}", case.name);
+        let req_tx = parse(&req_prep, case.tool_output)
+            .unwrap_or_else(|e| panic!("{}: REQUIRED tool path failed: {e}", case.name));
+        assert_eq!(req_tx.calls.len(), 1, "{}: {req_tx:?}", case.name);
+        assert!(
+            parse(&req_prep, case.json_output).is_err(),
+            "{}: REQUIRED + json_schema must reject JSON-only output",
+            case.name
+        );
+
+        // 3. NONE + json_schema: accepts JSON output, rejects tool call.
+        let none_prep = template
+            .prepare(&build_req(ToolChoice::None, schema.clone()))
+            .unwrap_or_else(|e| panic!("{}: NONE prepare failed: {e}", case.name));
+        assert!(!none_prep.description().grammar.is_empty(), "{}", case.name);
+        let none_tx = parse(&none_prep, case.json_output)
+            .unwrap_or_else(|e| panic!("{}: NONE json path failed: {e}", case.name));
+        assert!(none_tx.calls.is_empty(), "{}: {none_tx:?}", case.name);
+        assert_eq!(
+            serde_json::from_str::<Value>(none_tx.content.trim()).unwrap(),
+            json!({"answer": "sunny"}),
+            "{}: {none_tx:?}",
+            case.name
+        );
+
+        // 4. Empty schema `{}` is consistently treated as a valid response format.
+        let empty_prep = template
+            .prepare(&build_req(ToolChoice::Auto, json!({})))
+            .unwrap_or_else(|e| panic!("{}: empty schema prepare failed: {e}", case.name));
+        assert!(
+            !empty_prep.description().grammar.is_empty(),
+            "{}: empty schema {{}} must produce a grammar",
+            case.name
+        );
+        let empty_tx = parse(&empty_prep, case.json_output)
+            .unwrap_or_else(|e| panic!("{}: empty schema json path failed: {e}", case.name));
+        assert_eq!(
+            serde_json::from_str::<Value>(empty_tx.content.trim()).unwrap(),
+            json!({"answer": "sunny"}),
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn tools_and_json_schema_handle_thinking_modes_and_interrupted_thoughts() {
+    use magnitude_templates::ToolChoice;
+
+    const QWEN35: &str = include_str!("assets/Qwen3.5-4B.jinja");
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"]
+    });
+
+    // 1. Qwen3.5 closed-in-prefix (enable_thinking = false) + tools + json_schema.
+    let qwen = Template::new(QWEN35, &special("", "<|im_end|>")).unwrap();
+    let mut off_req = request(false);
+    off_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    off_req.json_schema = Some(schema.clone());
+    let off_prep = qwen.prepare(&off_req).unwrap();
+    assert!(off_prep.description().generation_prefix.ends_with("</think>\n\n"));
+    let json_tx = parse(&off_prep, r#"{"answer":"ok"}"#).unwrap();
+    assert_eq!(json_tx.reasoning, "");
+    assert_eq!(json_tx.content, r#"{"answer":"ok"}"#);
+    assert!(json_tx.calls.is_empty());
+    let tool_tx = parse(
+        &off_prep,
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=note>\nhi\n</parameter>\n</function>\n</tool_call>",
+    )
+    .unwrap();
+    assert_eq!(tool_tx.reasoning, "");
+    assert_eq!(tool_tx.calls.len(), 1);
+
+    // 2. Qwen3.5 implicit close of reasoning directly at `<tool_call>` with json_schema.
+    let mut on_req = request(true);
+    on_req.json_schema = Some(schema.clone());
+    let on_prep = qwen.prepare(&on_req).unwrap();
+    let implicit_tx = parse(
+        &on_prep,
+        "Calling now<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=note>\nhi\n</parameter>\n</function>\n</tool_call>",
+    )
+    .unwrap();
+    assert_eq!(implicit_tx.reasoning.trim(), "Calling now");
+    assert_eq!(implicit_tx.calls.len(), 1);
+
+    // 3. Gemma 4 interrupted thought after a tool response + tools + json_schema.
+    let gemma = Template::new(GEMMA4, &special("<bos>", "<eos>")).unwrap();
+    let mut gemma_req = request(true);
+    gemma_req.messages = vec![
+        json!({"role": "user", "content": "Weather in Paris?"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": {"city": "Paris", "note": "first"}}
+        }]}),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "{\"temp\":18}"}),
+    ];
+    gemma_req.json_schema = Some(schema.clone());
+    let gemma_prep = gemma.prepare(&gemma_req).unwrap();
+    assert!(
+        gemma_prep
+            .description()
+            .generation_prefix
+            .ends_with("<|channel>thought\n"),
+        "expected open thought after tool response, got {:?}",
+        gemma_prep.description().generation_prefix
+    );
+    let interrupted = parse(
+        &gemma_prep,
+        "Need another check<|tool_call>call:get_weather{city:<|\"|>Lyon<|\"|>,note:<|\"|>second<|\"|>}<tool_call|>",
+    )
+    .unwrap();
+    assert_eq!(interrupted.reasoning.trim(), "Need another check");
+    assert_eq!(interrupted.calls.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&interrupted.calls[0].1).unwrap(),
+        json!({"city": "Lyon", "note": "second"})
+    );
+    let answered = parse(
+        &gemma_prep,
+        "Done thinking.<channel|>```json\n{\"answer\":\"18C\"}\n```",
+    )
+    .unwrap();
+    assert_eq!(answered.reasoning.trim(), "Done thinking.");
+    assert_eq!(answered.content.trim(), r#"{"answer":"18C"}"#);
+    assert!(answered.calls.is_empty());
+
+    // 4. Gemma 4 with enable_thinking = false + tools + json_schema.
+    let mut gemma_off = request(false);
+    gemma_off
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    gemma_off.json_schema = Some(schema.clone());
+    let gemma_off_prep = gemma.prepare(&gemma_off).unwrap();
+    assert!(gemma_off_prep
+        .description()
+        .generation_prefix
+        .ends_with("<|channel>thought\n<channel|>"));
+    let gemma_off_json = parse(&gemma_off_prep, "```json\n{\"answer\":\"ok\"}\n```").unwrap();
+    assert_eq!(gemma_off_json.reasoning, "");
+    assert_eq!(gemma_off_json.content.trim(), r#"{"answer":"ok"}"#);
+
+    // 5. DeepSeek V4 additional_context: response_format injected for AUTO/NONE, omitted for REQUIRED.
+    let dsv4_source = r#"{%- set dsml_token = "｜DSML｜" -%}
+{%- for m in messages -%}{{ m.role }}: {{ m.content }}{%- endfor -%}
+{%- if response_format is defined -%}[HAS_RESPONSE_FORMAT]{%- endif -%}
+{%- if tools is defined and tools -%}[HAS_TOOLS]{%- endif -%}
+{%- if add_generation_prompt -%}<｜Assistant｜><think>{%- endif -%}
+{#- <｜DSML｜tool_calls> -#}"#;
+    let dsv4 = Template::new(
+        dsv4_source,
+        &special("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"),
+    )
+    .unwrap();
+    let mut dsv4_auto = request(true);
+    dsv4_auto.json_schema = Some(schema.clone());
+    let auto_prompt = dsv4.prepare(&dsv4_auto).unwrap().description().prompt.clone();
+    assert!(auto_prompt.contains("[HAS_RESPONSE_FORMAT]"), "{auto_prompt}");
+    assert!(auto_prompt.contains("[HAS_TOOLS]"), "{auto_prompt}");
+
+    let mut dsv4_req = request(true);
+    dsv4_req.tool_choice = ToolChoice::Required;
+    dsv4_req.json_schema = Some(schema);
+    let req_prompt = dsv4.prepare(&dsv4_req).unwrap().description().prompt.clone();
+    assert!(!req_prompt.contains("[HAS_RESPONSE_FORMAT]"), "{req_prompt}");
+    assert!(req_prompt.contains("[HAS_TOOLS]"), "{req_prompt}");
+}
+
+#[test]
+fn mistral_v15_model_settings_reasoning_effort_tools_json_schema_and_images() {
+    const MISTRAL_V15: &str = include_str!("assets/mistralai-NemoChonk.jinja");
+    let template = Template::new(MISTRAL_V15, &special("<s>", "</s>")).unwrap();
+
+    // 1. Default reasoning_effort is "high"; low/high/max render cleanly; invalid effort errors.
+    let req_default = Request::new(
+        vec![
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "user", "content": "Hi"}),
+        ],
+        1_700_000_000,
+    );
+    let prep_default = template.prepare(&req_default).unwrap();
+    let desc = prep_default.description();
+    assert!(
+        desc.prompt.contains(r#"[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]"#)
+            || desc.prompt.contains(r#"[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS]"#),
+        "expected default high effort in MODEL_SETTINGS, got: {}",
+        desc.prompt
+    );
+    assert!(desc.preserved_tokens.contains(&"[MODEL_SETTINGS]".to_string()));
+    assert!(desc.preserved_tokens.contains(&"[/MODEL_SETTINGS]".to_string()));
+    assert!(desc.supports_thinking);
+    assert_eq!(desc.thinking_start, "[THINK]");
+
+    for effort in ["low", "high", "max"] {
+        let mut req = req_default.clone();
+        req.template_arguments
+            .insert("reasoning_effort".into(), json!(effort));
+        let prompt = template.prepare(&req).unwrap().description().prompt.clone();
+        assert!(
+            prompt.contains(&format!("\"reasoning_effort\":\"{effort}\""))
+                || prompt.contains(&format!("\"reasoning_effort\": \"{effort}\"")),
+            "expected {effort} in {prompt}"
+        );
+    }
+    let mut bad_req = req_default.clone();
+    bad_req
+        .template_arguments
+        .insert("reasoning_effort".into(), json!("medium"));
+    assert!(template.prepare(&bad_req).is_err());
+
+    // 2. Standalone json_schema: injected into [MODEL_SETTINGS], parses raw JSON after [THINK].
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+    let mut json_req = req_default.clone();
+    json_req.json_schema = Some(schema.clone());
+    let json_prep = template.prepare(&json_req).unwrap();
+    assert!(
+        json_prep.description().prompt.contains("json_schema"),
+        "expected json_schema inside [MODEL_SETTINGS]: {}",
+        json_prep.description().prompt
+    );
+    let parsed_json = parse(
+        &json_prep,
+        "[THINK]Reasoning here.[/THINK]{\"answer\":\"42\"}",
+    )
+    .unwrap();
+    assert_eq!(parsed_json.reasoning, "Reasoning here.");
+    assert_eq!(parsed_json.content.trim(), r#"{"answer":"42"}"#);
+    assert!(parsed_json.calls.is_empty());
+
+    // 3. Tool calls + thinking + AUTO json_schema composition (and REQUIRED omits json_schema from MODEL_SETTINGS).
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }
+    })];
+    let mut tool_req = req_default.clone();
+    tool_req.tools = tools.clone();
+    tool_req.json_schema = Some(schema.clone());
+    let tool_prep = template.prepare(&tool_req).unwrap();
+    assert!(tool_prep.description().prompt.contains("[AVAILABLE_TOOLS]"));
+    assert!(tool_prep.description().prompt.contains("json_schema"));
+    let parsed_call = parse(
+        &tool_prep,
+        "[THINK]Need weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+    )
+    .unwrap();
+    assert_eq!(parsed_call.reasoning, "Need weather.");
+    assert_eq!(parsed_call.calls.len(), 1);
+    assert_eq!(parsed_call.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_call.calls[0].1).unwrap(),
+        json!({"city": "Paris"})
+    );
+
+    let mut req_required = tool_req.clone();
+    req_required.tool_choice = magnitude_templates::ToolChoice::Required;
+    let req_prep = template.prepare(&req_required).unwrap();
+    assert!(!req_prep.description().prompt.contains("json_schema"));
+
+    // 4. Image media_marker rewriting ([IMG] and [IMG][IMG_END]).
+    for marker in ["[IMG]", "[IMG][IMG_END]"] {
+        let img_req = Request::new(
+            vec![json!({
+                "role": "user",
+                "content": [
+                    {"type": "media_marker", "text": marker},
+                    {"type": "text", "text": "Describe this."}
+                ]
+            })],
+            1_700_000_000,
+        );
+        let img_prompt = template.prepare(&img_req).unwrap().description().prompt.clone();
+        assert!(
+            img_prompt.contains(&format!("[INST]{marker}Describe this.[/INST]")),
+            "expected {marker} in prompt: {img_prompt}"
+        );
+    }
+
+    // 5. Literal `[IMG]` inside `json_schema` (both object keys and descriptions
+    //    in `[MODEL_SETTINGS]`) and user text must NOT steal an image marker.
+    let sentinel = "<|mag_media_0|>";
+    let mut collision_req = Request::new(
+        vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Literal [IMG] in text before image: "},
+                {"type": "media_marker", "text": sentinel},
+                {"type": "text", "text": " done."}
+            ]
+        })],
+        1_700_000_000,
+    );
+    collision_req.json_schema = Some(json!({
+        "type": "object",
+        "properties": {
+            "caption_[IMG]": {
+                "type": "string",
+                "description": "Must preserve literal [IMG] in MODEL_SETTINGS"
+            }
+        },
+        "required": ["caption_[IMG]"]
+    }));
+    let collision_prompt = template
+        .prepare(&collision_req)
+        .unwrap()
+        .description()
+        .prompt
+        .clone();
+    assert_eq!(
+        collision_prompt.matches(sentinel).count(),
+        1,
+        "sentinel must appear exactly once: {collision_prompt}"
+    );
+    assert!(
+        collision_prompt.contains("caption_[IMG]")
+            && collision_prompt.contains("Must preserve literal [IMG] in MODEL_SETTINGS"),
+        "literal [IMG] in json_schema key/description must survive intact: {collision_prompt}"
+    );
+    assert!(
+        collision_prompt.contains(&format!(
+            "[INST]Literal [IMG] in text before image: {sentinel} done.[/INST]"
+        )),
+        "sentinel must bind strictly to the image slot, not earlier literal [IMG]: {collision_prompt}"
+    );
+
+    // 5. Explicit `enable_thinking: false` closes an empty `[THINK][/THINK]` block in the
+    //    generation prefix and disables reasoning extraction (matching Patch 0039/0040).
+    let mut no_think_req = Request::new(
+        vec![json!({"role": "user", "content": "Say hello."})],
+        1_700_000_000,
+    );
+    no_think_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let no_think_chat = template.prepare(&no_think_req).unwrap();
+    let no_think_desc = no_think_chat.description();
+    assert!(
+        no_think_desc.prompt.ends_with("[/INST][THINK][/THINK]"),
+        "expected closed empty reasoning prefix when enable_thinking=false: {}",
+        no_think_desc.prompt
+    );
+    assert_eq!(no_think_desc.generation_prefix, "[THINK][/THINK]");
+    let parsed = parse(&no_think_chat, "Hello!").unwrap();
+    assert_eq!(parsed.reasoning, "");
+    assert_eq!(parsed.content, "Hello!");
 }

@@ -303,6 +303,11 @@ pub struct HostSample {
     /// memory), from configured `MemoryLimits::host.max_bytes`. Never shifts
     /// `used = total - supply`.
     pub user_cap: Option<u64>,
+    /// Remaining OS virtual commit headroom above the safety floor (and user
+    /// reserve, or above zero inside an isolated job-object commit limit) on
+    /// platforms where GPU allocations consume host virtual commit 1:1 (Windows
+    /// WDDM); `None` on Linux and macOS.
+    pub commit_headroom: Option<u64>,
 }
 
 /// What the OS can give a taker without writing anyone's dirty data, in
@@ -324,9 +329,9 @@ pub struct Supply {
     /// `external_page_count`) above the larger of `vm.vm_page_xpmapped_min`
     /// and any temporary compression floor while the OS compresses others'
     /// memory;
-    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback` on bare metal,
-    /// NUMA, and swap-enabled cgroups, and cold `inactive_file − file_dirty −
-    /// file_writeback` (excluding `active_file`) inside swapless hard cgroups;
+    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback` uniformly
+    /// across bare metal, NUMA, and cgroups (protected by OS watermarks and
+    /// `oom_floor`);
     /// Windows reclaimable standby
     /// lists (`Normal Priority` + `Reserve`, keeping `Standby Cache Core`
     /// protected), bounded with free pages by available system commit.
@@ -441,6 +446,16 @@ pub struct ColdPages {
     /// Linux in a shared cgroup or cgroup v1.
     pub own: Option<u64>,
 }
+
+/// How late Apple Silicon `AGXAccelerator` `"In use system memory"` can lag
+/// behind this process's own Metal buffer releases after XNU has already
+/// returned the freed pages to `vm.page_free_count` / `vm.page_purgeable_count`
+/// (observed 100–600 ms on M4 Pro and multi-second on M2 Pro).
+pub const IOGPU_WIRE_RELEASE_LAG: Duration = Duration::from_secs(5);
+
+/// XNU's `HOST_STATISTICS_TIME_WINDOW` (`osfmk/kern/host.c`): `host_statistics64`
+/// caches VM counter snapshots across this window for ordinary processes.
+pub const MACOS_STATISTICS_WINDOW: Duration = Duration::from_secs(1);
 
 /// macOS's wired figures: the system's GPU wired ceiling and what is wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

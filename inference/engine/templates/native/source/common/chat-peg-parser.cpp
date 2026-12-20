@@ -950,8 +950,10 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
         tool_calls = literal("[") + space() + tool_calls + space() + literal("]");
     }
 
-    auto section =
-        trigger_rule("tool-call", literal(section_start) + space() + tool_calls + space() + literal(section_end));
+    auto section_body = section_start.empty()
+        ? tool_calls + space() + literal(section_end)
+        : literal(section_start) + space() + tool_calls + space() + literal(section_end);
+    auto section = trigger_rule("tool-call", section_body);
 
     return force_tool_calls ? section : optional(section);
 }

@@ -1057,6 +1057,9 @@ pub(super) fn carried_forms(
         (MixerProgramSlot::Recurrent(binding), crate::native::AttestedMixer::Recurrent(kernels)) => {
             let quantized = match &kernels.form {
                 crate::native::RecurrentFormKernels::Gated { project, .. } => carried_int8(project)?,
+                crate::native::RecurrentFormKernels::DeltaProduct { project, .. } => {
+                    carried_int8(project)?
+                }
                 crate::native::RecurrentFormKernels::Kimi(kimi) => carried_int8(&kimi.project)?,
             };
             (binding.qkv, quantized)
@@ -1100,6 +1103,7 @@ pub(super) fn block_carries(
         return Ok(carries);
     }
     let step = crate::operators::gated_delta::graph::StepForm::of(backend)?;
+    let dp_step = crate::operators::gated_delta::graph::StepForm::delta_product(backend)?;
     for producer in 0..blocks.len().saturating_sub(1) {
         let (slot, consumer) = (blocks[producer], producer + 1);
         let Some(crate::FeedForwardProgramSlot::Routed(routed)) = slot.feed_forward() else {
@@ -1124,7 +1128,10 @@ pub(super) fn block_carries(
             }
             MixerProgramSlot::Recurrent(binding)
                 if matches!(binding.form, crate::RecurrentForm::PerChannel { .. })
-                    || step == crate::operators::gated_delta::graph::StepForm::Step =>
+                    || (matches!(binding.form, crate::RecurrentForm::DeltaProduct { .. })
+                        && dp_step == crate::operators::gated_delta::graph::StepForm::Step)
+                    || (matches!(binding.form, crate::RecurrentForm::PerHead)
+                        && step == crate::operators::gated_delta::graph::StepForm::Step) =>
             {
                 (binding.norm, binding.activation)
             }

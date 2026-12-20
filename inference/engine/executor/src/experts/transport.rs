@@ -433,8 +433,14 @@ impl HitRecordLease {
     pub(crate) fn release(mut self) {
         if self.active {
             self.active = false;
-            let mut reg = self.transport.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.release_hit_pin(self.dest, self.pin_id);
+            let wake = {
+                let mut reg = self.transport.registry.lock().unwrap_or_else(|e| e.into_inner());
+                let unpinned = reg.release_hit_pin(self.dest, self.pin_id);
+                unpinned && std::mem::take(&mut reg.unpin_waiter)
+            };
+            if wake {
+                self.transport.notify_unpin();
+            }
         }
     }
 
@@ -452,12 +458,19 @@ impl HitRecordLease {
         if leases.is_empty() {
             return;
         }
-        let mut reg = transport.registry.lock().unwrap_or_else(|e| e.into_inner());
-        for mut lease in leases.drain(..) {
-            if lease.active {
-                lease.active = false;
-                reg.release_hit_pin(lease.dest, lease.pin_id);
+        let wake = {
+            let mut reg = transport.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_unpinned = false;
+            for mut lease in leases.drain(..) {
+                if lease.active {
+                    lease.active = false;
+                    any_unpinned |= reg.release_hit_pin(lease.dest, lease.pin_id);
+                }
             }
+            any_unpinned && std::mem::take(&mut reg.unpin_waiter)
+        };
+        if wake {
+            transport.notify_unpin();
         }
     }
 
@@ -2029,6 +2042,10 @@ struct Registry {
     /// fails after possible issue (`!refused_before_issue()`), kept pinned until
     /// device teardown so no host tier record is reused while D2H may still write it.
     quarantined_d2h_tickets: Vec<super::landing::D2hWarmTicket>,
+    /// Set under `self.registry` lock when a lease, release drain, or demand
+    /// drain observes `SlotReuse::Pinned`; cleared and notified on `events`
+    /// when a `HitRecordLease` or `ConsumerLease` subsequently unpins a slot.
+    unpin_waiter: bool,
 }
 
 impl Registry {
@@ -2082,13 +2099,16 @@ impl Registry {
         }
     }
 
-    fn release_hit_pin(&mut self, dest: DestSlot, pin_id: u64) {
+    /// Returns `true` when removing `pin_id` dropped the last hit pin on `dest`.
+    fn release_hit_pin(&mut self, dest: DestSlot, pin_id: u64) -> bool {
         if let Some(pins) = self.hit_pins.get_mut(&dest) {
             pins.remove(&pin_id);
             if pins.is_empty() {
                 self.hit_pins.remove(&dest);
+                return true;
             }
         }
+        false
     }
 
     fn slot_reuse(&self, dest: DestSlot) -> SlotReuse {
@@ -2235,6 +2255,11 @@ pub(crate) struct ExpertTransport {
     /// each generation only after its last registered GPU reader finishes.
     pass_tracker: Mutex<PassTracker>,
     decode: Option<DecodeDmaState>,
+    /// Watcher `Events` channel attached via [`Self::attach_events`] (falling
+    /// back to `decode.events`) so releasing a `HitRecordLease` or
+    /// `ConsumerLease` that blocked a prompt lease or drain wakes `Requests`
+    /// and `Residency::keep` immediately.
+    unpin_events: std::sync::OnceLock<Arc<super::events::Events>>,
     /// Background `"decode-dma-release"` worker sink registered by [`DecodeReactor`].
     /// `decode-dma-reactor` offloads all retired/aborted `Tensor` and `RawH2dHold`
     /// drops here so it never triggers synchronous CUDA `Allocation::drop`
@@ -2293,6 +2318,7 @@ impl ExpertTransport {
             prefill_ready: Condvar::new(),
             pass_tracker: Mutex::default(),
             decode: None,
+            unpin_events: std::sync::OnceLock::new(),
             decode_drop_sink: Mutex::new(None),
             decode_reactor_probe: Mutex::new(None),
             demand_in_flight: AtomicUsize::new(0),
@@ -2312,6 +2338,7 @@ impl ExpertTransport {
             prefill_ready: Condvar::new(),
             pass_tracker: Mutex::default(),
             decode,
+            unpin_events: std::sync::OnceLock::new(),
             decode_drop_sink: Mutex::new(None),
             decode_reactor_probe: Mutex::new(None),
             demand_in_flight: AtomicUsize::new(0),
@@ -2321,6 +2348,21 @@ impl ExpertTransport {
             prefill_dma_batches: AtomicU64::new(0),
             prefill_dma_skipped: AtomicU64::new(0),
         })
+    }
+
+    /// Attach the watcher's `Events` notifier so unpinning a slot that blocked
+    /// a prompt lease, release drain, or demand drain wakes `Requests::serve`
+    /// and `Residency::keep` even when `DecodeDmaState` is absent.
+    pub(in crate::experts) fn attach_events(&self, events: Arc<super::events::Events>) {
+        let _ = self.unpin_events.set(events);
+    }
+
+    fn notify_unpin(&self) {
+        if let Some(events) = self.unpin_events.get() {
+            events.notify();
+        } else if let Some(dma) = &self.decode {
+            dma.events.notify();
+        }
     }
 
     /// Update each streamed layer's [`magnitude_cost_model::TierServicePrices`]
@@ -2499,44 +2541,6 @@ impl ExpertTransport {
             .get(slot)
             .map(|s| &s.ready_slot_words)
             .ok_or_else(|| format!("decode_ready_slot_words: slot {slot} out of bounds"))
-    }
-
-    /// Count unique host-RAM miss records (`src <= -2`) across `words`,
-    /// bounded by the shared ABI cap `DECODE_STAGE_SLOTS_MAX`.
-    pub(crate) fn count_unique_host_ram_records(
-        words: impl IntoIterator<Item = i32>,
-        layer: usize,
-    ) -> u64 {
-        const CAP: usize = magnitude_cost_model::DECODE_STAGE_SLOTS_MAX as usize;
-        let mut seen = [0i32; CAP];
-        let mut n = 0usize;
-        for w in words {
-            if w <= -2 && !seen[..n].contains(&w) {
-                assert!(
-                    n < CAP,
-                    "self-gated SM host-RAM staging exceeded DECODE_STAGE_SLOTS_MAX ({CAP}) on layer {layer}"
-                );
-                seen[n] = w;
-                n += 1;
-            }
-        }
-        n as u64
-    }
-
-    /// Count unique host-RAM miss records (`src <= -2`) in `front_sources` for
-    /// self-gated SM-staging accounting (exact per-rank physical staging units).
-    pub(crate) fn count_unique_host_ram_front(&self, slot: usize, layer: usize, rows: u64) -> u64 {
-        let Some(dma) = &self.decode else {
-            return 0;
-        };
-        let Some(s) = dma.slots.get(slot) else {
-            return 0;
-        };
-        let count = (rows as usize) * dma.layer_selected(layer);
-        Self::count_unique_host_ram_records(
-            (0..count).map(|idx| s.front_sources_words.load(idx)),
-            layer,
-        )
     }
 
     /// Bound `(front_sources, back_sources, file_sources, ready_slot)` tensor
@@ -3185,17 +3189,23 @@ impl ExpertTransport {
     /// `self.registry` lock (callers outside `Residency` call
     /// [`Self::drain_deferred_syncs`]).
     pub(crate) fn complete_dma(&self, id: TransferId) {
-        let mut reg = self.registry.lock().expect("transport registry");
-        let is_faulted = reg
-            .entries
-            .get(&id)
-            .is_none_or(|entry| matches!(entry.state, TransferState::Faulted));
-        if !is_faulted {
-            reg.set_entry_state(id, TransferState::Landed);
-        }
-        let retire = reg.entries.get(&id).is_some_and(TransferEntry::can_retire);
-        if retire {
-            reg.remove_entry(id);
+        let wake = {
+            let mut reg = self.registry.lock().expect("transport registry");
+            let is_faulted = reg
+                .entries
+                .get(&id)
+                .is_none_or(|entry| matches!(entry.state, TransferState::Faulted));
+            if !is_faulted {
+                reg.set_entry_state(id, TransferState::Landed);
+            }
+            let retire = reg.entries.get(&id).is_some_and(TransferEntry::can_retire);
+            if retire {
+                reg.remove_entry(id);
+            }
+            retire && std::mem::take(&mut reg.unpin_waiter)
+        };
+        if wake {
+            self.notify_unpin();
         }
     }
 
@@ -3222,26 +3232,34 @@ impl ExpertTransport {
         transfer_ids: &mut Vec<TransferId>,
         owner_leases: &mut Vec<ConsumerLease>,
     ) {
-        let mut reg = self.registry.lock().expect("transport registry");
-        for lease in owner_leases.drain(..) {
-            let (id, consumer_id) = (lease.transfer_id, lease.consumer_id);
-            if let Some(entry) = reg.entries.get_mut(&id) {
-                entry.consumers.remove(&consumer_id);
+        let wake = {
+            let mut reg = self.registry.lock().expect("transport registry");
+            for lease in owner_leases.drain(..) {
+                let (id, consumer_id) = (lease.transfer_id, lease.consumer_id);
+                if let Some(entry) = reg.entries.get_mut(&id) {
+                    entry.consumers.remove(&consumer_id);
+                }
+                lease.disarm();
             }
-            lease.disarm();
-        }
-        for id in transfer_ids.drain(..) {
-            if let Some(entry) = reg.entries.get(&id) {
-                assert!(
-                    matches!(entry.state, TransferState::InFlight { sync: None }),
-                    "cancel_unissued_dma called on non-unissued transfer {id:?}"
-                );
-                assert!(
-                    entry.consumers.is_empty(),
-                    "unissued transfer {id:?} (sync=None, non-joinable) must have no other consumers"
-                );
-                reg.remove_entry(id);
+            let mut removed_any = false;
+            for id in transfer_ids.drain(..) {
+                if let Some(entry) = reg.entries.get(&id) {
+                    assert!(
+                        matches!(entry.state, TransferState::InFlight { sync: None }),
+                        "cancel_unissued_dma called on non-unissued transfer {id:?}"
+                    );
+                    assert!(
+                        entry.consumers.is_empty(),
+                        "unissued transfer {id:?} (sync=None, non-joinable) must have no other consumers"
+                    );
+                    reg.remove_entry(id);
+                    removed_any = true;
+                }
             }
+            removed_any && std::mem::take(&mut reg.unpin_waiter)
+        };
+        if wake {
+            self.notify_unpin();
         }
     }
 
@@ -3562,6 +3580,33 @@ impl ExpertTransport {
         f(&mut check)
     }
 
+    /// Like [`Self::with_slot_reuse_status`], additionally arming a one-shot
+    /// wakeup on the watcher's `Events` channel under the same `registry`
+    /// mutex whenever any checked slot reports [`SlotReuse::Pinned`]. When the
+    /// blocking `HitRecordLease` or `ConsumerLease` subsequently releases, the
+    /// watcher wakes immediately with zero lost-wakeup window.
+    pub(crate) fn with_slot_reuse_status_waiting<R>(
+        &self,
+        f: impl FnOnce(&mut dyn FnMut(DestSlot) -> SlotReuse) -> R,
+    ) -> R {
+        let mut reg = self.registry.lock().expect("transport registry");
+        let mut pinned = false;
+        let out = {
+            let mut check = |dest: DestSlot| {
+                let status = reg.slot_reuse(dest);
+                if status == SlotReuse::Pinned {
+                    pinned = true;
+                }
+                status
+            };
+            f(&mut check)
+        };
+        if pinned {
+            reg.unpin_waiter = true;
+        }
+        out
+    }
+
     /// Whether [`Self::end_serving`] has been called (fatal fault or clean
     /// watcher stop).
     pub(crate) fn is_ended(&self) -> bool {
@@ -3571,15 +3616,22 @@ impl ExpertTransport {
     /// Detach a single demand consumer without cancelling pending DMA or
     /// disturbing any other consumer on the same transfer.
     fn detach_consumer(&self, id: TransferId, consumer_id: u64) {
-        let mut reg = self.registry.lock().expect("transport registry");
-        let retire = if let Some(entry) = reg.entries.get_mut(&id) {
-            entry.consumers.remove(&consumer_id);
-            entry.can_retire()
-        } else {
-            false
+        let wake = {
+            let mut reg = self.registry.lock().expect("transport registry");
+            let (unpinned, retire) = if let Some(entry) = reg.entries.get_mut(&id) {
+                let removed = entry.consumers.remove(&consumer_id);
+                let unpinned = removed && entry.consumers.is_empty();
+                (unpinned, entry.can_retire())
+            } else {
+                (false, false)
+            };
+            if retire {
+                reg.remove_entry(id);
+            }
+            (unpinned || retire) && std::mem::take(&mut reg.unpin_waiter)
         };
-        if retire {
-            reg.remove_entry(id);
+        if wake {
+            self.notify_unpin();
         }
     }
 
@@ -3732,7 +3784,7 @@ impl ExpertTransport {
 
     /// Batched [`Self::begin_demand_transfer`] for all freshly claimed demand
     /// slots in one layer in a single `self.registry` lock acquisition.
-    fn begin_demand_transfers(
+    pub(in crate::experts) fn begin_demand_transfers(
         self: &Arc<Self>,
         group: usize,
         layer: usize,
@@ -5357,11 +5409,57 @@ impl ExpertTransport {
         sequence: u64,
         window: u64,
     ) -> Result<PrefillReady, String> {
+        self.take_prefill_sync_while(
+            layer,
+            sequence,
+            window,
+            std::time::Duration::from_secs(3600),
+            || Ok(()),
+            |e| e,
+        )
+    }
+
+    /// Like [`Self::take_prefill_sync`], but wakes every `poll_interval` while
+    /// waiting (zero overhead on the fast path where `notify_all()` wakes
+    /// immediately) and runs `on_tick()` outside the prefill mutex so callers
+    /// can poll `Front(L)`'s GPU completion (`cuEventQuery` on CUDA/WDDM), kick
+    /// deferred WDDM command-buffer submission when no other stream queries are
+    /// active, and surface async GPU faults immediately instead of hanging until
+    /// watchdog timeout.
+    pub(crate) fn take_prefill_sync_while<E>(
+        &self,
+        layer: usize,
+        sequence: u64,
+        window: u64,
+        poll_interval: std::time::Duration,
+        mut on_tick: impl FnMut() -> Result<(), E>,
+        map_err: impl Fn(String) -> E,
+    ) -> Result<PrefillReady, E> {
+        struct WaitingSyncGuard<'a> {
+            prefill: &'a Mutex<PrefillRendezvous>,
+            key: (usize, u64, u64),
+            registered: bool,
+        }
+        impl Drop for WaitingSyncGuard<'_> {
+            fn drop(&mut self) {
+                if self.registered {
+                    let mut prefill = self.prefill.lock().expect("transport prefill rendezvous");
+                    if let Some(pos) = prefill.waiting_sync.iter().rposition(|&k| k == self.key) {
+                        prefill.waiting_sync.swap_remove(pos);
+                    }
+                }
+            }
+        }
+        let mut guard = WaitingSyncGuard {
+            prefill: &self.prefill,
+            key: (layer, sequence, window),
+            registered: false,
+        };
         let mut prefill = self.prefill.lock().expect("transport prefill rendezvous");
         loop {
             if let Some(ready) = prefill.syncs.remove(&(layer, sequence, window)) {
                 if let Some(reason) = prefill.poisoned_generations.get(&ready.generation) {
-                    return Err(reason.clone());
+                    return Err(map_err(reason.clone()));
                 }
                 if !ready.syncs.is_empty() {
                     self.prefill_dma_batches.fetch_add(1, Ordering::Relaxed);
@@ -5371,18 +5469,25 @@ impl ExpertTransport {
                 return Ok(ready);
             }
             if let Some(reason) = prefill.failed_steps.get(&sequence) {
-                return Err(reason.clone());
+                return Err(map_err(reason.clone()));
             }
             if let Some(reason) = &prefill.ended {
-                return Err(reason.clone());
+                return Err(map_err(reason.clone()));
             }
-            prefill.waiting_sync.push((layer, sequence, window));
-            prefill = self
+            if !guard.registered {
+                prefill.waiting_sync.push(guard.key);
+                guard.registered = true;
+            }
+            let (locked, timeout) = self
                 .prefill_ready
-                .wait(prefill)
+                .wait_timeout(prefill, poll_interval)
                 .expect("transport prefill rendezvous");
-            if let Some(pos) = prefill.waiting_sync.iter().rposition(|&k| k == (layer, sequence, window)) {
-                prefill.waiting_sync.swap_remove(pos);
+            if timeout.timed_out() {
+                drop(locked);
+                on_tick()?;
+                prefill = self.prefill.lock().expect("transport prefill rendezvous");
+            } else {
+                prefill = locked;
             }
         }
     }
@@ -7502,6 +7607,58 @@ mod tests {
         };
         assert_eq!(sync_err, "watcher stopped");
         assert_eq!(plan_err, "watcher stopped");
+    }
+
+    /// Regression test: `take_prefill_sync_while` invokes `on_tick` periodically
+    /// while waiting (allowing `StepSubmitter` to poll `Front(L)`'s GPU event
+    /// on WDDM CUDA), aborts cleanly and clears `waiting_sync` when `on_tick`
+    /// reports an async GPU fault, and still wakes immediately when
+    /// `publish_prefill_sync` delivers `PrefillReady`.
+    #[test]
+    fn take_prefill_sync_while_polls_on_tick_and_aborts_on_front_fault() {
+        let transport = ExpertTransport::new_registry_only();
+        let mut ticks = 0usize;
+        let err = match transport.take_prefill_sync_while(
+            12,
+            173,
+            0,
+            std::time::Duration::from_millis(1),
+            || {
+                ticks += 1;
+                if ticks >= 3 {
+                    Err("front gpu fault".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |e| e,
+        ) {
+            Ok(_) => panic!("expected on_tick fault to abort wait"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "front gpu fault");
+        assert_eq!(ticks, 3);
+        assert!(
+            transport.prefill_wait_progress().is_none(),
+            "waiting_sync guard must unregister on on_tick error"
+        );
+
+        let t2 = transport.clone();
+        let handle = std::thread::spawn(move || {
+            t2.take_prefill_sync_while(
+                12,
+                174,
+                0,
+                std::time::Duration::from_millis(2),
+                || Ok::<(), String>(()),
+                |e| e,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        transport.publish_prefill_sync(12, 174, 0, ScratchGenId(42), Vec::new());
+        let ready = handle.join().unwrap().expect("expected PrefillReady");
+        assert_eq!(ready.generation, ScratchGenId(42));
+        assert!(transport.prefill_wait_progress().is_none());
     }
 
     /// Unified 3-tier `land_decode_misses_slot(..., preserve_back_sources = true)`

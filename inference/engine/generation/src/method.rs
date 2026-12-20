@@ -429,6 +429,10 @@ pub trait Method: Send + Sync {
     /// Notify the method whether the executor has runtime-yielded the drafter's
     /// memory back to the expert bank.
     fn observe_drafter_yielded(&self, _yielded: bool) {}
+    /// Notify the method whether the executor's expert bank is actively running
+    /// initial SSD -> RAM/VRAM cover reads (updated unconditionally on every
+    /// decode step, decoupled from `Option<StreamedVerifyPrior>`).
+    fn observe_cover_reading(&self, _cover_reading: bool) {}
     /// Live adaptive drafting snapshot for runtime drafter memory yield
     /// (`None` for fixed/non-adaptive methods).
     fn draft_runtime_stats(&self) -> Option<DraftRuntimeStats> {
@@ -438,6 +442,15 @@ pub trait Method: Send + Sync {
     /// runtime drafter memory yield.
     fn is_adaptive_draft(&self) -> bool {
         false
+    }
+    /// Finite sliding-window bound (`Some(W)`, e.g. `Some(128)` for DSpark)
+    /// when every layer of the drafter's own history is a finite sliding window
+    /// with zero recurrent state. Non-closing prefill chunks strictly more than
+    /// `W` tokens before the next retention checkpoint or prompt end are
+    /// evicted before any draft reads them, so prefill skips target feature
+    /// fusion and drafter priming on those chunks (preserving `windowed_tail`).
+    fn history_window(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -500,6 +513,12 @@ pub trait MethodState {
     /// return the executor work that drafts them. A state decoding in front
     /// passes proposes nothing and is never asked ([`Self::front`]).
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose;
+    /// Return already-drafted proposals for this round within `limit`,
+    /// avoiding selection-control construction on the verify half of a
+    /// speculative round.
+    fn ready_proposals(&mut self, _limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        None
+    }
     /// The next round of a state decoding in front passes
     /// ([`Method::decodes_two_rows`]), of pending token `pending`, its pass
     /// in the form `grant` gives; where its head trails the target, the

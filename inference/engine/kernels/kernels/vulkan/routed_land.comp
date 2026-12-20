@@ -57,6 +57,10 @@ void routed_land() {
                                     m * SEISMIC_NORMALIZED_STRIDE_0 + n * SEISMIC_NORMALIZED_STRIDE_1));
                         }
                     }
+                    // Flush non-coherent `SEISMIC_OUT_SITE_ROWS` writes to the
+                    // system/host domain before publishing `SITE` (matching
+                    // `routed_route_streamed.comp`).
+                    streaming_system_fence();
                     streaming_site_publish(q, SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0,
                         SEISMIC_ROUTES_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_WEIGHTS), SEISMIC_WEIGHTS_STRIDE_0,
                         SEISMIC_WEIGHTS_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,

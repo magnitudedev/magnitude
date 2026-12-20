@@ -99,6 +99,18 @@ pub fn is_secondary_window_heap(kinds: &[KindReport], heap: usize) -> bool {
     saw_heap
 }
 
+/// Whether `heap` participates in a unified (`memory_is_host`) device's usable
+/// memory capacity and live budget: it backs at least one reported storage kind
+/// (excluding empty heaps and protected/unusable-only heaps whose memory types
+/// were omitted by the backend, e.g. Qualcomm Adreno X2-90 protected heap 1,
+/// Issue #670) and is not a secondary small BAR window heap.
+pub fn is_usable_unified_heap(kinds: &[KindReport], heap: usize) -> bool {
+    let has_kind = kinds
+        .iter()
+        .any(|kind| matches!(kind.memory, KindMemory::Heap { index, .. } if index == heap));
+    has_kind && !is_secondary_window_heap(kinds, heap)
+}
+
 /// Whether the contract's agents reach `kind`'s bytes as it requires. A
 /// `DeviceOnly` buffer of a device whose memory is its own lies in that
 /// memory. `Upload`, `Shared`, and `Words` require a coherent host mapping
@@ -192,13 +204,19 @@ pub fn place(
 
 /// Whether `executor` on `topology` mirrors `Region::Upload` from pinned host
 /// memory into device-local VRAM (`Contract::DeviceOnly`) before GPU kernels
-/// read it: discrete CUDA GPUs (`BackendName::Cuda` whose `DeviceOnly` storage
-/// lies outside `HostRam`).
+/// read it: discrete CUDA GPUs (`BackendName::Cuda` whose physical device owns
+/// discrete memory across PCIe, matching runtime `!service.memory_is_host()`).
 pub fn mirrors_upload_to_device(
     topology: &crate::DeviceTopology,
     executor: &crate::Executor,
 ) -> bool {
     if executor.backend() != seismic_lang::registry::BackendName::Cuda {
+        return false;
+    }
+    if topology
+        .physical_device(executor.physical())
+        .is_some_and(|physical| physical.memory() == crate::DeviceMemory::Host)
+    {
         return false;
     }
     let host_ram = topology.host_ram().id();

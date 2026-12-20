@@ -33,6 +33,17 @@ pub fn situ_limit_word(gate_cap: f32, up_cap: f32) -> u64 {
     (g << 16) | u
 }
 
+/// Encode clamped ReLU² (`(cap · tanh(max(x, 0) / cap))²`) as the `activation`
+/// code passed to `activate` (`functions.seismic`): upper 16 bits hold the
+/// positive finite BF16 bit pattern of `cap`, lower 8 bits hold `4`.
+pub fn clamped_relu2_code(cap_bf16: u16) -> i32 {
+    assert!(
+        cap_bf16 > 0 && cap_bf16 < 0x7F80,
+        "clamped ReLU² cap must be positive finite BF16, got 0x{cap_bf16:04x}"
+    );
+    ((u32::from(cap_bf16) << 16) | 4) as i32
+}
+
 /// The threadgroups of a decode landing launch (`routed_land`) as the grid
 /// word its route writes while it lands (`resolve`'s `land_groups`):
 /// streaming_words.seismic's LAND_THREADGROUPS, which every backend's
@@ -144,7 +155,12 @@ const _: () = {
         "a landing launch's window follows its group words, 16-byte aligned"
     );
     assert!(
-        (constants::SLOT_PAYLOAD + SCRATCH_PAYLOAD).next_multiple_of(2) == constants::SCRATCH_SLOT,
+        constants::SLOT_CACHE_LINE_WORDS > 0 && constants::SLOT_CACHE_LINE_WORDS % 2 == 0,
+        "a slot cache line is a positive even word count"
+    );
+    assert!(
+        (constants::SLOT_PAYLOAD + SCRATCH_PAYLOAD).next_multiple_of(constants::SLOT_CACHE_LINE_WORDS)
+            == constants::SCRATCH_SLOT,
         "a scratch lane is SCRATCH_SLOT words"
     );
 };
@@ -156,8 +172,10 @@ const SCRATCH_PAYLOAD: u64 = constants::SCRATCH_FOLLOWED + 1 - constants::SLOT_P
 /// SLOT_*), the one statement of it the host and every graph read: `slots`
 /// slots (step q's the slot q mod `slots`) of `lanes` lanes each, a lane
 /// `width` i32 words, the table's rows its slots, `[slots, lanes width]`.
-/// A lane's width is even by construction, so every lane, and with it its
-/// SLOT_REQUEST and SLOT_ANSWER, begins at a whole u64.
+/// A lane's width is rounded to `SLOT_CACHE_LINE_WORDS` (32 words = 128 bytes)
+/// by construction, so every lane and every step slot begins on a disjoint
+/// cache line (and a whole u64) and adjacent lanes/slots never false-share
+/// between CPU and GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlotTable {
     slots: u64,
@@ -168,7 +186,11 @@ pub struct SlotTable {
 impl SlotTable {
     fn new(slots: u64, lanes: u64, payload: u64) -> Self {
         assert!(slots > 0 && lanes > 0, "a slot table of {slots} slots of {lanes} lanes");
-        Self { slots, lanes, width: (constants::SLOT_PAYLOAD + payload).next_multiple_of(2) }
+        Self {
+            slots,
+            lanes,
+            width: (constants::SLOT_PAYLOAD + payload).next_multiple_of(constants::SLOT_CACHE_LINE_WORDS),
+        }
     }
 
     /// The site kind's table (`site[FLIGHT, R]`), its requests of at most
@@ -515,5 +537,46 @@ mod tests {
             p1_out[1].to_bits(),
             "rounding after residual must differ on the witness"
         );
+    }
+
+    /// Issue #676: every lane and every step slot in `ScratchTable`,
+    /// `FileTable`, and `SiteTable` must begin on a disjoint 128-byte cache
+    /// line (`SLOT_CACHE_LINE_WORDS = 32` i32 words) so concurrent CPU and GPU
+    /// writes to adjacent lanes (e.g. `Round(0)` `SLOT_VIOLATED` vs `Round(1)`
+    /// `SLOT_ANSWER`) or pipelined step slots never false-share.
+    #[test]
+    fn slot_tables_isolate_every_lane_to_disjoint_cache_lines() {
+        const CACHE_LINE_BYTES: u64 = 128;
+        let tables = [
+            SlotTable::scratch(4, 64),
+            SlotTable::file(4, 8),
+            SlotTable::site(4, 8),
+        ];
+        for table in tables {
+            assert_eq!(table.width() % constants::SLOT_CACHE_LINE_WORDS, 0);
+            assert_eq!((table.width() * 4) % CACHE_LINE_BYTES, 0);
+            let mut seen_lines = std::collections::HashSet::new();
+            for slot in 0..table.slots() {
+                for lane in 0..table.lanes() {
+                    let base_bytes = table.lane(slot, lane) * 4;
+                    assert_eq!(base_bytes % CACHE_LINE_BYTES, 0);
+                    let first_line = base_bytes / CACHE_LINE_BYTES;
+                    let last_line = (base_bytes + table.width() * 4 - 1) / CACHE_LINE_BYTES;
+                    for line in first_line..=last_line {
+                        assert!(
+                            seen_lines.insert(line),
+                            "slot {slot} lane {lane} shares cache line {line}"
+                        );
+                    }
+                }
+            }
+        }
+        // Explicitly verify the exact Issue #676 coordinates: step 2, Round(0)
+        // `SLOT_VIOLATED` vs Round(1) `SLOT_ANSWER`.
+        let scratch = SlotTable::scratch(4, 64);
+        let r0_violated = (scratch.lane(2, constants::ROUND_LANE(0)) + constants::SLOT_VIOLATED) * 4;
+        let r1_answer = (scratch.lane(2, constants::ROUND_LANE(1)) + constants::SLOT_ANSWER) * 4;
+        assert_ne!(r0_violated / CACHE_LINE_BYTES, r1_answer / CACHE_LINE_BYTES);
+        assert_ne!(r0_violated / 64, r1_answer / 64);
     }
 }

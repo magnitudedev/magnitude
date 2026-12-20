@@ -1214,6 +1214,130 @@ fn anthropic_attribution_recognition_is_strictly_positional() {
     assert_eq!(anthropic_system(json!(malformed)).as_deref(), Some(malformed));
 }
 
+#[test]
+fn anthropic_accepts_claude_code_artifact_patterns_and_skips_server_tools() {
+    let request = anthropic_request(json!({
+        "model": "test-model",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search", "max_uses": 5 },
+            { "type": "web_fetch_20250910", "name": "web_fetch" },
+            { "type": "code_execution_20250522", "name": "code_execution" },
+            { "type": "bash_20250124", "name": "bash" },
+            { "type": "text_editor_20250728", "name": "str_replace_based_edit_tool" },
+            {
+                "name": "Artifact",
+                "description": "Create or update an artifact",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_paths": {
+                            "type": "array",
+                            "items": { "type": "string", "pattern": r"^[^\0]*$" }
+                        }
+                    }
+                }
+            },
+            {
+                "type": "custom",
+                "name": "ArtifactData",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "pattern": r"^(?!\.\.?(?:\/|$))[A-Za-z0-9_\-.~:@+]{1,200}$"
+                        }
+                    }
+                }
+            }
+        ]
+    }))
+    .unwrap();
+    let definitions = request.input.tools.definitions();
+    let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["Artifact", "ArtifactData"]);
+    assert!(definitions[0]
+        .parameters
+        .violations(&json!({ "file_paths": ["README.md"] }))
+        .is_empty());
+    assert!(!definitions[0]
+        .parameters
+        .violations(&json!({ "file_paths": ["bad\u{0000}path"] }))
+        .is_empty());
+
+    // A request declaring only server tools adapts cleanly with no executable definitions.
+    for tool_choice in [None, Some(json!({ "type": "auto" }))] {
+        let mut body = json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [{ "type": "web_search_20250305", "name": "web_search" }]
+        });
+        if let Some(choice) = tool_choice {
+            body["tool_choice"] = choice;
+        }
+        let server_only = anthropic_request(body).unwrap();
+        assert!(server_only.input.tools.definitions().is_empty());
+    }
+
+    // `count_tokens` shares `Tool` deserialization with Messages.
+    assert!(serde_json::from_value::<anthropic::CountTokensRequest>(json!({
+        "model": "test-model",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search" },
+            { "name": "Read", "input_schema": { "type": "object" } }
+        ]
+    }))
+    .is_ok());
+}
+
+#[test]
+fn anthropic_rejects_malformed_custom_tools_and_names_offending_schema_tool() {
+    for (tool, expected) in [
+        (json!({ "name": "broken" }), "malformed custom tool declaration"),
+        (
+            json!({ "type": "custom", "name": "broken" }),
+            "malformed custom tool declaration",
+        ),
+        (
+            json!({ "type": null, "name": "broken" }),
+            "malformed custom tool declaration",
+        ),
+        (
+            json!({ "type": "custom", "input_schema": { "type": "object" } }),
+            "malformed custom tool declaration",
+        ),
+        (json!({ "type": "" }), "tool declaration type must not be empty"),
+        (json!({ "type": 42 }), "tool declaration type must be a string"),
+        (json!("not-an-object"), "tool declaration must be an object"),
+    ] {
+        let error = anthropic_request(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "tools": [tool]
+        }))
+        .unwrap_err();
+        assert_eq!(error.body.message, expected);
+    }
+
+    let schema_error = anthropic_request(json!({
+        "model": "test-model",
+        "max_tokens": 16,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [{ "name": "BrokenTool", "input_schema": { "type": "integr" } }]
+    }))
+    .unwrap_err();
+    assert!(
+        schema_error.body.message.starts_with("tool `BrokenTool`: invalid JSON schema"),
+        "unexpected error message: {}",
+        schema_error.body.message
+    );
+}
+
 // Replay closure: an empty generation is emitted as an empty assistant turn in
 // each protocol's native shape, so that shape must replay, as nothing.
 #[test]
@@ -1813,6 +1937,22 @@ fn chat_reasoning_object_and_enable_thinking_share_single_reasoning_intent() {
     let qoder_off = adapt(json!({"enable_thinking": false})).unwrap();
     assert_eq!(qoder_off.input.reasoning, ReasoningIntent::Disabled);
 
+    let agreeing_off = adapt(json!({
+        "enable_thinking": false,
+        "chat_template_kwargs": {"enable_thinking": false}
+    }))
+    .unwrap();
+    assert_eq!(agreeing_off.input.reasoning, ReasoningIntent::Disabled);
+    assert!(!agreeing_off.input.template_arguments.contains_key("enable_thinking"));
+
+    let agreeing_on = adapt(json!({
+        "enable_thinking": true,
+        "chat_template_kwargs": {"enable_thinking": true}
+    }))
+    .unwrap();
+    assert_eq!(agreeing_on.input.reasoning, ReasoningIntent::Enabled);
+    assert!(!agreeing_on.input.template_arguments.contains_key("enable_thinking"));
+
     let qoder_on = adapt(json!({"enable_thinking": true, "thinking_budget_tokens": 32})).unwrap();
     assert_eq!(qoder_on.input.reasoning, ReasoningIntent::Enabled);
     assert_eq!(qoder_on.controls.reasoning_budget.map(|b| b.get()), Some(32));
@@ -1827,7 +1967,10 @@ fn chat_reasoning_object_and_enable_thinking_share_single_reasoning_intent() {
         json!({"enable_thinking": true, "reasoning_effort": "high"}),
         json!({"thinking_budget_tokens": 64, "reasoning": {"max_tokens": 64}}),
         json!({"reasoning": {"effort": "high"}, "chat_template_kwargs": {"enable_thinking": true}}),
-        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": true}}),
+        json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"enable_thinking": "no"}}),
+        json!({"enable_thinking": false, "chat_template_kwargs": {"thinking": false}}),
         json!({"reasoning": {"enabled": false, "effort": "high"}}),
         json!({"reasoning": {"enabled": false, "max_tokens": 64}}),
         json!({"reasoning": {"enabled": false}, "thinking_budget_tokens": 64}),
@@ -3847,6 +3990,12 @@ mod issue_520_qwen_vision_http {
     }
 
     fn synthetic_qwen35_vision_host() -> Arc<HostArtifacts> {
+        synthetic_qwen35_host_with_template(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+        )
+    }
+
+    fn synthetic_qwen35_host_with_template(template: &str) -> Arc<HostArtifacts> {
         let mut alphabet: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
         let mut codes: Vec<u32> = alphabet.iter().map(|&b| u32::from(b)).collect();
         let mut next = 256;
@@ -3873,7 +4022,6 @@ mod issue_520_qwen_vision_http {
         }
         let vocab = pieces.len() as u64;
         let token_types: Vec<u64> = (0..vocab).map(|i| if i >= 256 { 3 } else { 1 }).collect();
-        let template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
         let target_meta = vec![
             ("general.architecture", GgufVal::Str("qwen35".into())),
             ("qwen35.block_count", GgufVal::U64(2)),
@@ -4200,5 +4348,156 @@ mod issue_520_qwen_vision_http {
             !prompt.contains("MAGNITUDE_MEDIA"),
             "internal sentinel leaked into apply_template prompt: {prompt}"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_644_tools_and_response_format_work_across_chat_completions_and_responses() {
+        let host = synthetic_qwen35_host_with_template(include_str!(
+            "../../templates/tests/assets/Qwen3.5-4B.jinja"
+        ));
+        let app = || {
+            router(Serving::new(Arc::new(HostBackedSource {
+                model: "qwen35-vl",
+                host: Arc::clone(&host),
+            })))
+        };
+
+        let chat_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        }]);
+        let json_schema_format = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "weather_report",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let json_object_format = json!({ "type": "json_object" });
+
+        // 1. /v1/chat/completions with tools + json_schema across auto / required / none.
+        for tool_choice in ["auto", "required", "none"] {
+            let reply = send(
+                app(),
+                "/v1/chat/completions",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                    "tools": chat_tools,
+                    "tool_choice": tool_choice,
+                    "response_format": json_schema_format,
+                    "max_tokens": 32
+                }),
+            )
+            .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "chat/completions tools + json_schema (tool_choice={tool_choice}) failed: {}",
+                reply.body
+            );
+        }
+
+        // 2. /v1/chat/completions with tools + json_object.
+        let reply = send(
+            app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": chat_tools,
+                "response_format": json_object_format,
+                "max_tokens": 32
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "chat/completions tools + json_object failed: {}",
+            reply.body
+        );
+
+        // 3. /v1/chat/completions with tools + raw GBNF grammar remains rejected.
+        let reply = send(
+            app(),
+            "/v1/chat/completions",
+            &[],
+            json!({
+                "model": "qwen35-vl",
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": chat_tools,
+                "response_format": { "type": "grammar", "grammar": "root ::= \"yes\"" },
+                "max_tokens": 32
+            }),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "chat/completions tools + raw grammar must be rejected: {}",
+            reply.body
+        );
+
+        // 4. /v1/responses with tools + text.format = json_schema and json_object.
+        let responses_tools = json!([{
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }]);
+        for text_format in [
+            json!({
+                "type": "json_schema",
+                "name": "weather_report",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"summary": {"type": "string"}},
+                    "required": ["summary"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({ "type": "json_object" }),
+        ] {
+            let reply = send(
+                app(),
+                "/v1/responses",
+                &[],
+                json!({
+                    "model": "qwen35-vl",
+                    "input": "Weather in Paris?",
+                    "tools": responses_tools,
+                    "text": { "format": text_format }
+                }),
+            )
+            .await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "/v1/responses tools + {text_format} failed: {}",
+                reply.body
+            );
+        }
     }
 }

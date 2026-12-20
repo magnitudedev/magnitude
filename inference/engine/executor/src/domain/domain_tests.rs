@@ -258,6 +258,14 @@ fn a_verify_pass_is_known_by_its_form() {
     assert!(!domain.verify_pass(&pass(WorkKind::Decode, 1, select_only, None)));
     assert!(!domain.verify_pass(&pass(WorkKind::Decode, 1, verify_demand, Some(crate::ChainEntry { position: 5 }))));
     assert!(!domain.verify_pass(&forward(RequestId(1), 0)));
+    // On non-fronting loads (e.g. DFlash2/DSpark), plain decode keeps
+    // `Demand::FEATURES` enabled (`taps() == true`), so it must NOT be
+    // classified as an untimed `FrontEntry::Verify` re-anchor pass; only a
+    // fronting load's 1-row feature-demanding transition is `verify_reanchor`.
+    assert_eq!(domain.is_verify_reanchor(false, false, true), domain.fronts());
+    assert!(!domain.is_verify_reanchor(true, false, true));
+    assert!(!domain.is_verify_reanchor(false, true, true));
+    assert!(!domain.is_verify_reanchor(false, false, false));
 }
 
 /// The owner's own work between flights (memory observation, and what it
@@ -2636,6 +2644,10 @@ fn deferred_priming_keeps_pending_completion_and_reports_device_failure() {
         domain.finish_priming(flight),
         Err(DomainError::Device(_))
     ));
+    assert!(
+        domain.host_turn.is_none(),
+        "failed deferred priming must not arm host_turn"
+    );
 }
 
 /// Form real owned state advances and a checked head launch, with controlled
@@ -2747,6 +2759,10 @@ fn publish_before_priming(
         panic!("the pending head must retain the binding right");
     };
     assert!(!priming.completion().is_complete());
+    assert!(
+        domain.host_turn.is_none(),
+        "detached priming flight must clear host_turn until finish_priming completes"
+    );
     (pending, priming)
 }
 
@@ -2780,8 +2796,16 @@ fn deferred_priming_commits_after_target_publication_and_releases_leases() {
     }));
     control.resolve(Ok(()));
     assert!(woke.load(Ordering::SeqCst));
+    let before_finish = Instant::now();
     let (finished, mut bindings) = domain.finish_priming(priming).unwrap();
+    let after_finish = Instant::now();
     assert_eq!(finished, request);
+    assert!(
+        domain.host_turn.is_some(),
+        "completed deferred priming must reopen host_turn"
+    );
+    let started = domain.service_start(&[request], after_finish);
+    assert!(started >= before_finish && started <= after_finish);
     let checkpoint = domain.resume_state(request).unwrap();
     assert_eq!(checkpoint.target.position(), 2);
     assert_eq!(checkpoint.head.as_ref().unwrap().position(), 1);
@@ -2850,7 +2874,15 @@ fn deferred_priming_aborts_when_its_target_chunk_is_rejected() {
     assert_eq!(domain.target_state(request).unwrap().position(), 0);
     assert!(domain.resume_state(request).is_err());
     control.resolve(Ok(()));
+    let before_finish = Instant::now();
     let (_, bindings) = domain.finish_priming(priming).unwrap();
+    let after_finish = Instant::now();
+    assert!(
+        domain.host_turn.is_some(),
+        "rejected target whose deferred priming aborted cleanly still reopens host_turn"
+    );
+    let started = domain.service_start(&[request], after_finish);
+    assert!(started >= before_finish && started <= after_finish);
     let checkpoint = domain.resume_state(request).unwrap();
     assert_eq!(checkpoint.target.position(), 0);
     assert_eq!(checkpoint.head.as_ref().unwrap().position(), 0);
@@ -2890,6 +2922,74 @@ fn deferred_priming_prevents_cancelled_request_retirement_until_completion() {
     assert_eq!(fresh.target.position(), 0);
     assert_eq!(fresh.head.as_ref().unwrap().position(), 0);
     domain.close(next).unwrap();
+}
+
+#[test]
+fn deferred_priming_service_start_uses_post_priming_turn_for_matching_target_and_head() {
+    // Same request's next target launch (e.g. Round-1 PLD verify) consumes the
+    // real post-priming turn rather than the pre-priming target completion.
+    {
+        let request = RequestId(97);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        assert!(domain.host_turn.is_none());
+        control.resolve(Ok(()));
+        let before_finish = Instant::now();
+        let (_, bindings) = domain.finish_priming(priming).unwrap();
+        let after_finish = Instant::now();
+        assert!(domain.host_turn.is_some());
+        let next_flight = submit_reserved_target(&mut domain, bindings, vec![forward(request, 2)]);
+        assert!(next_flight.work.runnable >= before_finish);
+        assert!(next_flight.work.runnable <= after_finish);
+        let (next_pending, _) = finish_one(&mut domain, next_flight);
+        domain
+            .reconcile(next_pending, PhysicalDecision::rows(1))
+            .unwrap();
+        domain.close(request).unwrap();
+    }
+    // A foreign request ignores the primed request's post-priming turn and
+    // starts at its own submission timestamp.
+    {
+        let request = RequestId(98);
+        let foreign = RequestId(100);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        control.resolve(Ok(()));
+        let (_, _bindings) = domain.finish_priming(priming).unwrap();
+        assert!(domain.host_turn.is_some());
+        let foreign_submitted = Instant::now();
+        assert_eq!(
+            domain.service_start(&[foreign], foreign_submitted),
+            foreign_submitted
+        );
+        domain.close(request).unwrap();
+    }
+    // Same request's next head launch (e.g. Round-1 neural draft) also consumes
+    // the post-priming turn via `service_start`, bracketed by `[before_finish, after_finish]`.
+    {
+        let request = RequestId(99);
+        let (mut domain, flight, control) = target_with_pending_priming(request);
+        let (pending, priming) = publish_before_priming(&mut domain, flight);
+        domain
+            .reconcile(pending, PhysicalDecision::rows(2))
+            .unwrap();
+        assert!(domain.host_turn.is_none());
+        control.resolve(Ok(()));
+        let before_finish = Instant::now();
+        let (_, _bindings) = domain.finish_priming(priming).unwrap();
+        let after_finish = Instant::now();
+        let head_submitted = Instant::now();
+        let head_start = domain.service_start(&[request], head_submitted);
+        assert!(head_start >= before_finish);
+        assert!(head_start <= after_finish);
+        domain.close(request).unwrap();
+    }
 }
 
 #[test]
@@ -3381,9 +3481,9 @@ fn an_expert_read_failure_fails_only_its_steps_sequences() {
     open(&mut domain, &mut bindings, first);
     open(&mut domain, &mut bindings, second);
     EXPERT_STEPS.with(|steps| {
-        *steps.borrow_mut() = Some(crate::experts::ExpertStep::failed(
+        steps.borrow_mut().push_back(Some(crate::experts::ExpertStep::failed(
             "expert record at 4096 of 1572864 bytes in model file 0: failed to fill whole buffer",
-        ))
+        )));
     });
     let flight = submit_reserved_target(
         &mut domain,
@@ -3438,6 +3538,7 @@ fn selected_definition(gated: bool) -> ModelDefinition {
         width: 64,
         query: IndexerQuery {
             input: IndexerInput::Hidden,
+            pre_norm: None,
             projection: WeightDescriptor::stored("indexer_q", vec![128, hidden]),
             norm: HeadNorm::Rms(norm("indexer_q_norm")),
             rounding: RowRounding::None,
@@ -3737,7 +3838,7 @@ fn a_reconciled_verdict_reaches_the_expert_bank_by_its_step() {
     let stepped = || {
         let step = crate::experts::ExpertStep::unwatched();
         let sequence = step.sequence();
-        EXPERT_STEPS.with(|steps| *steps.borrow_mut() = Some(step));
+        EXPERT_STEPS.with(|steps| steps.borrow_mut().push_back(Some(step)));
         sequence
     };
     for backend in bank_backends() {
@@ -5974,6 +6075,17 @@ fn settle_under_zero_bank_free_registers_prefix_and_mandatory_open_group_reclaim
     //    `VERIFY_ROWS`) while uncached `free()` is strictly smaller than the
     //    group's device demand (so ONLY reclaiming `CacheKind::Prefix` lets
     //    `claim_group_class` succeed).
+    //    Restore non-reserve headroom while opening Turn 2's initial state slab
+    //    so proactive discrete-reserve admission reclaim (`#413`) does not
+    //    evict Turn 1's retained `CacheKind::Prefix` before `open_group` runs;
+    //    the reading below then tightens `free() < on_device <= free() + prefix`.
+    let at_open = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let open_alloc = ledger.estimate().allocated();
+    let open_budget = open_alloc.saturating_add(reserve * 2);
+    ledger.read(
+        ledger.sampled(at_open),
+        crate::memory::supply::Reading::device(open_budget, open_budget.saturating_sub(open_alloc), NO_LAG),
+    );
     let turn2 = RequestId(961);
     domain
         .install_input(turn2, PreparedModelInput::continuation_only())
@@ -6201,4 +6313,653 @@ fn fitting_prefill_rows_enforces_max_allocation_bytes_even_with_unlimited_room()
         magnitude_kernels::constants::VERIFY_ROWS as usize,
         "when even 32 rows exceeds max_allocation, must floor cleanly at VERIFY_ROWS"
     );
+}
+
+/// Closing or evicting a request referenced by a pipelined `Queue::Successor`
+/// must conclude/orphan the successor first so `queue` becomes empty,
+/// `queue_pinned` clears, and its `ExpertStep` completes (`steps_idle() == true`)
+/// instead of stranding a running step behind a retired/dormant request.
+/// Refused calls (in-flight predecessor or invalid peer in `release_state`)
+/// must leave the queued successor intact.
+#[test]
+fn close_and_release_state_conclude_queued_successor_and_free_running_steps() {
+    // 1. `close(request)` concludes a pending `Queue::Successor` and completes
+    //    its `ExpertStep` so `steps_idle()` returns `true`.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let request = RequestId(980);
+        open(&mut domain, &mut bindings, request);
+
+        let successor_step = crate::experts::ExpertStep::unwatched();
+        let steps_idle = successor_step.idle_probe();
+        assert!(!steps_idle(), "live unwatched ExpertStep holds Steps::running == 1");
+        EXPERT_STEPS.with(|steps| {
+            let mut q = steps.borrow_mut();
+            q.clear();
+            q.push_back(None);
+            q.push_back(Some(successor_step));
+        });
+        let _bindings = queue_lookahead(&mut domain, bindings, request);
+        assert_eq!(domain.queued_steps(), 1);
+        assert!(domain.queue_pinned.get());
+        assert!(!steps_idle(), "queued successor keeps Steps::running == 1 until orphaned");
+
+        domain.close(request).unwrap();
+        assert!(domain.queue.is_empty(), "close() must conclude Queue::Successor");
+        assert!(!domain.queue_pinned.get(), "close() must clear queue_pinned");
+        assert!(steps_idle(), "close() must orphan Queue::Successor so steps_idle() becomes true");
+    }
+
+    // 2. `close(request)` while predecessor flight is still in flight refuses
+    //    without disturbing `Queue::Successor`.
+    {
+        let control = PendingControl::default();
+        let (mut domain, mut bindings) = fixture_with(Some(control.clone()), true, false);
+        let request = RequestId(981);
+        open(&mut domain, &mut bindings, request);
+        domain.plan_successors(vec![prefill(request, 1)]);
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(request, 0)]);
+        assert_eq!(domain.queued_steps(), 1);
+        let err = domain.close(request).unwrap_err();
+        assert!(err.contains("unresolved work"), "unexpected error: {err}");
+        assert_eq!(domain.queued_steps(), 1, "refused close() must preserve Queue::Successor");
+        control.resolve(Ok(()));
+        let (pending, _bindings) = finish_one(&mut domain, flight);
+        domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        domain.close(request).unwrap();
+        assert!(domain.queue.is_empty());
+    }
+
+    // 3. `release_state(&[request])` concludes `Queue::Successor`, while an
+    //    atomically rejected `release_state(&[request, missing])` preserves it.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let request = RequestId(982);
+        let missing = RequestId(983);
+        open(&mut domain, &mut bindings, request);
+
+        let successor_step = crate::experts::ExpertStep::unwatched();
+        let steps_idle = successor_step.idle_probe();
+        EXPERT_STEPS.with(|steps| {
+            let mut q = steps.borrow_mut();
+            q.clear();
+            q.push_back(None);
+            q.push_back(Some(successor_step));
+        });
+        let _bindings = queue_lookahead(&mut domain, bindings, request);
+        assert!(!steps_idle());
+
+        let err = domain.release_state(&[request, missing]).unwrap_err();
+        assert!(err.contains("no installed input"), "unexpected error: {err}");
+        assert_eq!(
+            domain.queued_steps(),
+            1,
+            "rejected release_state must not conclude Queue::Successor"
+        );
+        assert!(!steps_idle());
+
+        domain.release_state(&[request]).unwrap();
+        assert!(domain.queue.is_empty(), "release_state() must conclude Queue::Successor");
+        assert!(!domain.queue_pinned.get());
+        assert!(steps_idle(), "release_state() must release Steps::running");
+    }
+
+    // 4. Multi-request batch `[R1, R2]`: closing `R1` concludes the shared
+    //    `Queue::Successor` before dropping `R1`'s state, while `R2` remains
+    //    resident and can continue cleanly.
+    {
+        let (mut domain, mut bindings) = fixture_with(None, true, false);
+        let (r1, r2) = (RequestId(984), RequestId(985));
+        open(&mut domain, &mut bindings, r1);
+        open(&mut domain, &mut bindings, r2);
+        domain.plan_successors(vec![prefill(r1, 1), prefill(r2, 1)]);
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(r1, 0), prefill(r2, 0)]);
+        assert_eq!(domain.queued_steps(), 1);
+        let (outcomes, bindings) = domain.finish_target(flight).unwrap();
+        for pending in outcomes {
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        assert_eq!(domain.queued_steps(), 1);
+
+        domain.close(r1).unwrap();
+        assert!(domain.queue.is_empty(), "closing R1 must conclude shared Queue::Successor");
+        assert_eq!(domain.resume_state(r2).unwrap().target.position(), 1);
+
+        let flight = submit_reserved_target(&mut domain, bindings, vec![prefill(r2, 1)]);
+        let (pending, _bindings) = finish_one(&mut domain, flight);
+        domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        assert_eq!(domain.resume_state(r2).unwrap().target.position(), 2);
+        domain.close(r2).unwrap();
+    }
+}
+
+/// Regression test for the `ReclaimOutcome::Pending` livelock in
+/// `Service::make_resident -> ExecutorDomain::open_state_at`:
+/// when a pending `Queue::Successor` holds an active `ExpertStep`
+/// (`steps_idle() == false`) and a new request's `open_state_at()` fails
+/// `device().reserve(...)` with `DomainError::Capacity(_)`, `open_state_at()`
+/// must have concluded `Queue::Successor` BEFORE `reserve()` so synchronous
+/// `CacheKind::Bank` (`SyncReclaim`) relief observes `steps_idle() == true`
+/// and reclaims bank bytes instead of returning `Pending` forever.
+#[test]
+fn open_state_at_concludes_queued_successor_before_capacity_refusal() {
+    use crate::memory::ledger::{CacheKind, Relief};
+    use std::sync::Arc;
+
+    let (mut domain, mut bindings) = banked_with(seismic::BackendName::Cpu, 4, 4, true);
+    let r1 = RequestId(990);
+    let r2 = RequestId(991);
+    open(&mut domain, &mut bindings, r1);
+
+    let successor_step = crate::experts::ExpertStep::unwatched();
+    let steps_idle: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(successor_step.idle_probe());
+    domain
+        .family
+        .bank
+        .as_ref()
+        .expect("banked fixture holds FakeBank")
+        .set_steps_idle_probe(Arc::clone(&steps_idle));
+    EXPERT_STEPS.with(|steps| {
+        let mut q = steps.borrow_mut();
+        q.clear();
+        q.push_back(None);
+        q.push_back(Some(successor_step));
+    });
+    let mut bindings = queue_lookahead(&mut domain, bindings, r1);
+    assert_eq!(domain.queued_steps(), 1);
+    assert!(domain.queue_pinned.get());
+    assert!(!steps_idle(), "queued successor must hold Steps::running == 1");
+
+    // Tighten device budget so free == 0 while `CacheKind::Bank` holds 3
+    // reclaimable slots above its 1-slot floor.
+    let ledger = domain.resources.ledgers().device().clone();
+    assert!(
+        ledger.estimate().cache_of(CacheKind::Bank) > 0,
+        "banked fixture must hold reclaimable CacheKind::Bank above floor"
+    );
+    let est = ledger.estimate();
+    let held_now = est.budget().saturating_sub(est.free());
+    let budget = held_now.max(est.allocated());
+    let supply_free = budget.saturating_sub(est.allocated());
+    let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    ledger.read(
+        ledger.sampled(at),
+        crate::memory::supply::Reading::device(budget, supply_free, NO_LAG),
+    );
+    assert_eq!(ledger.estimate().free(), 0, "device must have zero free room before Bank relief");
+
+    // Sanity check: while `Queue::Successor` is un-orphaned (`!steps_idle()`),
+    // `SyncReclaim` reports `Pending` and frees 0 bytes (reproducing the livelock).
+    let exhausted = std::collections::BTreeSet::new();
+    let pre_plan = domain
+        .plan_relief_excluding(ResourceKind::RequestState, 1, Relief::CacheOnly, &exhausted)
+        .expect("Bank cache covers relief plan");
+    let pre_owed = domain.execute_relief(pre_plan);
+    assert!(
+        pre_owed.pending && pre_owed.reclaimed == 0,
+        "before open_state_at concludes Queue::Successor, SyncReclaim must report Pending: {pre_owed:?}"
+    );
+
+    // Attempt to open `r2` with rows that require reclaiming `CacheKind::Bank`.
+    domain
+        .install_input(r2, PreparedModelInput::continuation_only())
+        .unwrap();
+    let open_rows = domain.execution.resources().target_state().context_rows as u64;
+    let open_err = {
+        let unchained = domain.unchained(&mut bindings).expect("no active chain");
+        domain
+            .open_state_at(unchained, r2, None, open_rows)
+            .expect_err("zero free room must return Capacity until Bank relief runs")
+    };
+    let DomainError::Capacity(capacity) = open_err else {
+        panic!("expected DomainError::Capacity, got {open_err:?}");
+    };
+
+    // Core invariant: even though `reserve()` failed with `Capacity`,
+    // `open_state_at()` concluded `Queue::Successor` first so `steps_idle()` is
+    // now `true` and `queue_pinned` is `false`.
+    assert!(
+        domain.queue.is_empty(),
+        "open_state_at() must conclude Queue::Successor before reserve() can fail with Capacity"
+    );
+    assert!(!domain.queue_pinned.get());
+    assert!(
+        steps_idle(),
+        "open_state_at() must orphan Queue::Successor so SyncReclaim sees steps_idle() == true"
+    );
+
+    // Synchronous Bank relief now succeeds instead of livelocking in `Pending`.
+    let plan = domain
+        .plan_relief_excluding(capacity.resource, capacity.lacks(), Relief::CacheOnly, &exhausted)
+        .expect("Bank cache covers the capacity shortfall");
+    let owed = domain.execute_relief(plan);
+    assert!(
+        !owed.pending && owed.reclaimed > 0,
+        "SyncReclaim must reclaim synchronously once Queue::Successor is concluded: {owed:?}"
+    );
+
+    // Retrying `open_state_at` for `r2` now succeeds!
+    {
+        let unchained = domain.unchained(&mut bindings).expect("no active chain");
+        domain
+            .open_state_at(unchained, r2, None, open_rows)
+            .expect("open_state_at must succeed after synchronous Bank reclaim");
+    }
+
+    domain.close(r2).unwrap();
+    domain.close(r1).unwrap();
+}
+
+/// Regression for issue #675: after runtime drafter yield unloads (UMA) or
+/// parks (discrete GPU) the optional drafter head and the idle re-probe window
+/// opens (`drafter_is_runtime_yielded() == false` while `!head_is_bound()`), a
+/// multi-chunk prompt whose leading chunks skip the drafter's prefill window
+/// (`prime: None`) and whose closing chunk seeds the drafter (`prime: Some(...)`)
+/// must NOT chain the primed chunk while the head is unbound. Instead:
+/// - leading unprimed chunks still chain together cleanly;
+/// - the chain stops before the primed closing chunk so `provision()` binds or
+///   restores the drafter head before `submit_target()` launches priming (never
+///   panicking at `family.rs:1228: head was bound before submission`).
+#[test]
+fn runtime_drafter_yield_reprobe_multi_chunk_prompt_seeding_rebinds_head() {
+    use crate::domain::serving_heap::{
+        DrafterYieldSignal, RUNTIME_YIELD_PLAIN_STREAK, RUNTIME_YIELD_REPROBE_BASE_STEPS,
+    };
+
+    let run_repro = |label: &str, split_host: bool| {
+        let (directory, _definition, mut domain, mut bindings) =
+            super::fixtures::loaded::drafted_chaining(label, 8, 6);
+        if split_host {
+            let unified_ledgers = domain.resources.ledgers().clone();
+            let (split_ledgers, _host_ledger) =
+                unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+            domain.set_test_ledgers(split_ledgers);
+        }
+
+        // 1. Bind the drafter head, then trigger Trigger A runtime drafter yield.
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.head_is_bound());
+        for _ in 0..RUNTIME_YIELD_PLAIN_STREAK {
+            domain.served_round(true);
+        }
+        let yielded = domain
+            .evaluate_drafter_yield(
+                &mut bindings,
+                Some(DrafterYieldSignal {
+                    plain_streak: RUNTIME_YIELD_PLAIN_STREAK,
+                    draft_streak: 0,
+                    draft_tps: None,
+                    plain_seconds: None,
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(yielded, "{label}: Trigger A must yield resident drafter");
+        assert!(domain.drafter_is_runtime_yielded());
+        assert!(!domain.head_is_bound(), "{label}: yielded drafter must be unbound");
+        assert_eq!(
+            domain.head_is_parked(),
+            split_host,
+            "{label}: discrete GPU parks to host RAM; UMA unloads"
+        );
+
+        // 2. Open the idle re-probe window: `drafter_is_runtime_yielded()` clears
+        //    while the drafter head remains unbound until the next request needs it.
+        for _ in 0..RUNTIME_YIELD_REPROBE_BASE_STEPS {
+            domain.served_round(true);
+        }
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert!(!domain.head_is_bound());
+
+        // 3. Next request runs a 3-chunk prefill:
+        //    - chunk 0 & chunk 1 are outside the drafter window (`prime: None`),
+        //    - chunk 2 seeds the drafter at prompt end (`prime: Some(non-empty)`).
+        let request = RequestId(675);
+        open(&mut domain, &mut bindings, request);
+        let unprimed = |position: usize| Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(1)],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            committed: 1,
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let chunk0 = unprimed(0);
+        let chunk1 = unprimed(1);
+        let chunk2_primed = Operation::Forward {
+            request,
+            kind: WorkKind::Prefill,
+            tokens: vec![TokenId(2), TokenId(3)],
+            position: 2,
+            conditioning: None,
+            demand: crate::batching::Demand::FEATURES,
+            select: Vec::new(),
+            committed: 2,
+            prime: Some(Priming {
+                tokens: vec![TokenId(3)],
+                position: 0,
+                boundary: false,
+                draft_from: 4,
+            }),
+            front: Vec::new(),
+            chain: None,
+        };
+
+        // Plan both successors ahead of chunk 0 (exact scheduler `plan_prompt` flow).
+        domain.plan_successors(vec![chunk1.clone(), chunk2_primed.clone()]);
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk0), None)
+            .unwrap();
+        let flight0 = submit_reserved_target(&mut domain, bindings, vec![chunk0]);
+        assert_eq!(
+            domain.queued_steps(),
+            1,
+            "{label}: unprimed chunk 1 must still chain behind chunk 0, stopping before primed chunk 2 while head is unbound"
+        );
+        let (pending0, returned) = finish_one(&mut domain, flight0);
+        bindings = returned;
+        domain.reconcile(pending0, PhysicalDecision::rows(1)).unwrap();
+
+        // Chunk 1 claims the queued step with the drafter still unbound.
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk1), None)
+            .unwrap();
+        let flight1 = submit_reserved_target(&mut domain, bindings, vec![chunk1]);
+        let (pending1, returned) = finish_one(&mut domain, flight1);
+        bindings = returned;
+        domain.reconcile(pending1, PhysicalDecision::rows(1)).unwrap();
+        assert!(
+            !domain.head_is_bound(),
+            "{label}: unprimed chunks 0..2 must not prematurely bind the drafter"
+        );
+
+        // Chunk 2 (prompt-end seeding) must bind/restore the drafter in `provision()`
+        // and submit + finish priming cleanly without panicking in `submit_head`.
+        domain
+            .provision(&mut bindings, std::slice::from_ref(&chunk2_primed), None)
+            .unwrap();
+        assert!(
+            domain.head_is_bound(),
+            "{label}: provision of primed closing chunk must re-bind the drafter head"
+        );
+        assert!(!domain.head_is_parked());
+        let flight2 = submit_reserved_target(&mut domain, bindings, vec![chunk2_primed]);
+        let (pending2, returned) = finish_one(&mut domain, flight2);
+        bindings = returned;
+        domain.reconcile(pending2, PhysicalDecision::rows(2)).unwrap();
+        let checkpoint = domain.resume_state(request).unwrap();
+        assert_eq!(checkpoint.target.position(), 4);
+        assert_eq!(checkpoint.head.as_ref().unwrap().position(), 1);
+
+        domain.close(request).unwrap();
+        drop(bindings);
+        drop(domain);
+        let _ = std::fs::remove_dir_all(&directory);
+    };
+
+    run_repro("issue675-uma-unloaded", false);
+    run_repro("issue675-discrete-parked", true);
+}
+
+/// Defense-in-depth for issue #675:
+/// 1. `claim_slots()` must refuse a queued primed chunk whenever `!head_is_bound()`
+///    so `provision()` concludes the stale chain and re-binds the head before
+///    submission instead of taking the claim fast-path.
+/// 2. `provision()` for an operation requiring the head must promote an
+///    `OptionalSlotState::Idle` drafter (`has_idle_cache() == true`) back to
+///    `Bound` so subsequent ledger claims inside `open_group()` /
+///    `provision_after_open()` can never synchronously reclaim and unbind it.
+/// 3. Restoring a parked drafter head while a warm `IdleClass` is held for a
+///    primed prefill chunk that needs a prefill arena must preserve the open
+///    `group_class` instead of closing it back into `IdleClass`.
+#[test]
+fn issue675_head_binding_invariants_across_claim_idle_and_parked_restore() {
+    let (directory, _definition, mut domain, mut bindings) =
+        super::fixtures::loaded::drafted_chaining("issue675-invariants", 8, 4);
+    let unified_ledgers = domain.resources.ledgers().clone();
+    let (split_ledgers, _host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+    domain.set_test_ledgers(split_ledgers);
+
+    // 1. Queue a primed chunk while head IS bound, then unbind the head directly:
+    //    `claim_slots` must return `None` and `provision` must conclude the chain
+    //    and re-bind the head before submission succeeds.
+    domain.bind_component(ReservationLane::Head).unwrap();
+    assert!(domain.head_is_bound());
+    let req1 = RequestId(676);
+    open(&mut domain, &mut bindings, req1);
+    let c0 = Operation::Forward {
+        request: req1,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    let c1_primed = Operation::Forward {
+        request: req1,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(2), TokenId(3)],
+        position: 1,
+        conditioning: None,
+        demand: crate::batching::Demand::FEATURES,
+        select: Vec::new(),
+        committed: 2,
+        prime: Some(Priming {
+            tokens: vec![TokenId(3)],
+            position: 0,
+            boundary: false,
+            draft_from: 3,
+        }),
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.plan_successors(vec![c1_primed.clone()]);
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&c0), None)
+        .unwrap();
+    let f0 = submit_reserved_target(&mut domain, bindings, vec![c0]);
+    assert_eq!(domain.queued_steps(), 1, "bound head allows chaining primed chunk 1");
+    let (p0, returned) = finish_one(&mut domain, f0);
+    bindings = returned;
+    domain.reconcile(p0, PhysicalDecision::rows(1)).unwrap();
+    assert!(
+        domain.claim_slots(std::slice::from_ref(&c1_primed)).is_some(),
+        "primed queued chunk is claimable while head stays bound"
+    );
+
+    // Unbind the head out from under the queued primed chunk.
+    domain.unbind(super::OptionalComponent::Drafter);
+    domain.head_component.unload();
+    assert!(!domain.head_is_bound());
+    assert!(
+        domain.claim_slots(std::slice::from_ref(&c1_primed)).is_none(),
+        "claim_slots must refuse a queued primed chunk when head is unbound"
+    );
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&c1_primed), None)
+        .unwrap();
+    assert!(
+        domain.head_is_bound(),
+        "provision must conclude stale chain and re-bind head"
+    );
+    let f1 = submit_reserved_target(&mut domain, bindings, vec![c1_primed]);
+    let (p1, returned) = finish_one(&mut domain, f1);
+    bindings = returned;
+    domain.reconcile(p1, PhysicalDecision::rows(2)).unwrap();
+    domain.close(req1).unwrap();
+
+    // 2. Idle the bound drafter head, then provision a primed chunk without
+    //    going through `open_state_at`'s keep path: `bind_component` must
+    //    promote `head_component` from `Idle` back to `Bound` so subsequent
+    //    claims cannot reclaim it.
+    domain.idle_optional();
+    assert!(domain.head_is_bound());
+    assert!(domain.head_component.has_idle_cache());
+    let req2 = RequestId(677);
+    domain
+        .install_input(req2, PreparedModelInput::continuation_only())
+        .unwrap();
+    // Open resident state while `head_component` is manually re-idled afterward
+    // to exercise `bind_component`'s direct idle activation guard.
+    assert!(domain.open_served(&mut bindings, req2, None).unwrap().is_empty());
+    let device_store = domain.resources.ledgers().device().store();
+    domain
+        .head_component
+        .idle(crate::memory::ledger::CacheKind::Drafter, &device_store);
+    assert!(domain.head_component.has_idle_cache());
+    let primed_req2 = Operation::Forward {
+        request: req2,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1), TokenId(2)],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::FEATURES,
+        select: Vec::new(),
+        committed: 2,
+        prime: Some(Priming {
+            tokens: vec![TokenId(2)],
+            position: 0,
+            boundary: false,
+            draft_from: 2,
+        }),
+        front: Vec::new(),
+        chain: None,
+    };
+    domain
+        .provision(&mut bindings, std::slice::from_ref(&primed_req2), None)
+        .unwrap();
+    assert!(domain.head_is_bound());
+    assert!(
+        !domain.head_component.has_idle_cache(),
+        "provision must activate an Idle head component back to Bound"
+    );
+    domain.close(req2).unwrap();
+
+    // 3. Seed a warm `IdleClass`, park the drafter to host RAM, then provision
+    //    a primed chunk requiring a prefill arena: `bind_component_preserving_group`
+    //    must keep `group_class` open AND restore the parked head.
+    let req3 = RequestId(678);
+    open(&mut domain, &mut bindings, req3);
+    let make_seed = |position: usize| Operation::Forward {
+        request: req3,
+        kind: WorkKind::Prefill,
+        tokens: vec![TokenId(1)],
+        position,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 1,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.plan_successors(vec![make_seed(1)]);
+    domain.open_group(&mut bindings, &[make_seed(0)]).unwrap();
+    domain.close_group().unwrap();
+    assert!(domain.idle_class.held_places().is_some());
+
+    let changes = domain.resources.ledgers().changes().clone();
+    let parked = changes
+        .change(|keeping| {
+            domain.evict_optional_component(
+                &keeping.claims(),
+                super::OptionalComponent::Drafter,
+                super::ParkPolicy::PreferPark,
+            )
+        })
+        .unwrap();
+    assert!(parked && domain.head_is_parked() && !domain.head_is_bound());
+
+    // Promote warm `IdleClass` into `group_class` and restore the parked drafter
+    // with `bind_component_preserving_group` (the exact path `provision()` takes
+    // when `operations_need_prefill_arena` is true): BOTH `head_is_bound()` and
+    // `group_class.is_some()` must hold afterward.
+    domain.plan_successors(vec![make_seed(1)]);
+    domain.open_group(&mut bindings, &[make_seed(0)]).unwrap();
+    assert!(domain.group_class.is_some());
+    domain
+        .bind_component_preserving_group(ReservationLane::Head)
+        .unwrap();
+    assert!(domain.head_is_bound(), "parked drafter restored");
+    assert!(!domain.head_is_parked());
+    assert!(
+        domain.group_class.is_some(),
+        "restoring parked drafter over promoted group_class must preserve open group_class"
+    );
+
+    domain.close(req3).unwrap();
+    drop(bindings);
+    drop(domain);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Regression for Track 2 + FIX-5 (`8d6466b7c`):
+/// Calling `open_group()` while a speculative `Queue::Successor` is pending
+/// (holding a live unwatched `ExpertStep` with `queue_pinned == true`) must
+/// conclude/orphan the successor BEFORE checking `quiet()` or calling
+/// `claim_group_class` (`admit_units`), so `queue` becomes empty,
+/// `queue_pinned` clears, and `steps_idle()` becomes `true`.
+#[test]
+fn open_group_concludes_queued_successor_and_frees_running_steps() {
+    let (mut domain, mut bindings) = fixture_of(
+        tiny_definition(),
+        limits(64, 1, true),
+        None,
+        false,
+        platform::DeviceRequest::Automatic,
+    );
+    domain.with_family_mut(|f| f.prefill_arena_bytes = 64 * 1024);
+    let r1 = RequestId(985);
+    let r2 = RequestId(986);
+    open(&mut domain, &mut bindings, r1);
+    open(&mut domain, &mut bindings, r2);
+
+    let successor_step = crate::experts::ExpertStep::unwatched();
+    let steps_idle = successor_step.idle_probe();
+    EXPERT_STEPS.with(|steps| {
+        let mut q = steps.borrow_mut();
+        q.clear();
+        q.push_back(None);
+        q.push_back(Some(successor_step));
+    });
+    bindings = queue_lookahead(&mut domain, bindings, r1);
+    assert_eq!(domain.queued_steps(), 1);
+    assert!(domain.queue_pinned.get());
+    assert!(!steps_idle(), "queued successor holds Steps::running == 1");
+
+    // Opening a prefill group (> VERIFY_ROWS) for `r2` must conclude `r1`'s
+    // speculative `Queue::Successor` first so `queue_pinned` clears and
+    // `steps_idle()` is true.
+    let prefill_r2 = Operation::Forward {
+        request: r2,
+        kind: WorkKind::Prefill,
+        tokens: vec![crate::TokenId(1); 32],
+        position: 0,
+        conditioning: None,
+        demand: crate::batching::Demand::NONE,
+        select: Vec::new(),
+        committed: 32,
+        prime: None,
+        front: Vec::new(),
+        chain: None,
+    };
+    domain.open_group(&mut bindings, &[prefill_r2]).unwrap();
+    assert!(domain.queue.is_empty(), "open_group must conclude Queue::Successor");
+    assert!(!domain.queue_pinned.get(), "open_group must clear queue_pinned");
+    assert!(steps_idle(), "open_group must orphan Queue::Successor so steps_idle() becomes true");
+
+    let _ = domain.close_group();
+    domain.close(r2).unwrap();
+    domain.close(r1).unwrap();
 }

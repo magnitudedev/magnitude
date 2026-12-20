@@ -547,6 +547,13 @@ impl Sample {
         Self { status, grant, at }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_status(changes: &Changes, status: seismic::Status) -> Self {
+        let at = status.sample.host.at;
+        let (at, grant, status) = Sampled::settled(changes, &|| at, || None, &|| status.clone());
+        Self { status, grant, at }
+    }
+
     pub fn status(&self) -> &seismic::Status {
         &self.status
     }

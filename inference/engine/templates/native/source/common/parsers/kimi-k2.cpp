@@ -21,9 +21,12 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         "</think>",
     };
 
-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     const std::string SECTION_BEGIN = "<|tool_calls_section_begin|>";
     const std::string SECTION_END   = "<|tool_calls_section_end|>";
@@ -72,8 +75,20 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         auto generation_prompt = p.literal(GEN_PROMPT);
 
 
-        // Content only parser (no tools)
-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+        auto response_format = p.eps();
+        if (has_response_format) {
+            response_format = p.rule("response-format",
+                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+        }
+
+        // Content / response-format only parser (no callable tools)
+        if (!has_tool_calls) {
+            if (has_response_format) {
+                auto closed_reasoning = extract_reasoning
+                    ? p.optional(p.rule("reasoning-block", THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END))
+                    : p.eps();
+                return generation_prompt + closed_reasoning + p.space() + response_format + end;
+            }
             return generation_prompt + reasoning + p.content(p.rest()) + end;
         }
 
@@ -99,9 +114,23 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & 
         });
 
         // Tool calls section: <|tool_calls_section_begin|> tool_calls <|tool_calls_section_end|>
-        auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
         auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
         auto section_end = p.optional(p.literal(SECTION_END));
+        if (has_response_format && !require_tools) {
+            auto required_calls = p.trigger_rule("tool-call", p.choice({
+                p.literal(SECTION_BEGIN) + p.repeat(CALL_BEGIN + tool_choice, 1, max_calls) + section_end,
+                p.repeat(CALL_BEGIN + tool_choice, 1, max_calls) + section_end,
+            }));
+            auto body = p.space() + (required_calls | response_format);
+            if (!extract_reasoning) {
+                return generation_prompt + body + end;
+            }
+            auto after_thought = (THINK_END + body) | required_calls;
+            auto thought = THINK_START + p.reasoning(p.until_one_of({ THINK_END, SECTION_BEGIN, CALL_BEGIN })) + after_thought;
+            return generation_prompt + (thought | body) + end;
+        }
+
+        auto min_calls  = require_tools ? 1 : 0;
         // Use trigger_rule so grammar generator knows where to start generating rules
         auto tool_calls = p.rule("tool-calls",
             p.optional(p.literal(SECTION_BEGIN)) +

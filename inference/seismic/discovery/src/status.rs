@@ -93,8 +93,8 @@ impl Status {
     /// What is left of `path`'s grant: when both the opened executor's runtime
     /// reading (e.g. CUDA `cuMemGetInfo`) and the sample's OS grant reading
     /// (e.g. Windows WDDM `IDXGIAdapter3::QueryVideoMemoryInfo`) are present
-    /// and valid, the lesser of the two bounds the grant; if the sample's OS
-    /// query failed, the runtime reading stands. `None` when neither source
+    /// and valid, the lesser of the two bounds the grant; if either source's
+    /// query failed, the other valid reading stands. `None` when neither source
     /// has one to read. The sample must be of `path`'s executor.
     pub fn grant_left(
         &self,
@@ -127,8 +127,10 @@ fn combine_grant_left<'a>(
 ) -> Option<Result<Reported<u64>, &'a ObservationError>> {
     match (runtime, sample) {
         (Some(Ok(rt)), Some(Ok(sm))) => Some(Ok(if sm.value < rt.value { sm } else { rt })),
-        (Some(rt), _) => Some(rt),
-        (None, sample) => sample,
+        (Some(Ok(rt)), _) => Some(Ok(rt)),
+        (_, Some(Ok(sm))) => Some(Ok(sm)),
+        (Some(Err(err)), _) | (None, Some(Err(err))) => Some(Err(err)),
+        (None, None) => None,
     }
 }
 
@@ -339,6 +341,9 @@ mod tests {
         let dxgi_tighter = Reported::new(14 << 30, ReportedBy::DxgiLocalBudget);
         let dxgi_looser = Reported::new(16 << 30, ReportedBy::DxgiLocalBudget);
         let dxgi_err = ObservationError::Failed("DXGI query failed".into());
+        let cuda_oom = ObservationError::Failed(
+            "the driver refused a device operation due to memory pressure: its memory could not be read".into(),
+        );
 
         assert_eq!(
             combine_grant_left(Some(Ok(cuda_free)), Some(Ok(dxgi_tighter))),
@@ -352,6 +357,25 @@ mod tests {
             combine_grant_left(Some(Ok(cuda_free)), Some(Err(&dxgi_err))),
             Some(Ok(cuda_free))
         );
+        // Issue #714: when cuMemGetInfo fails under WDDM memory pressure while
+        // DXGI local budget succeeds, the healthy DXGI reading must stand.
+        assert_eq!(
+            combine_grant_left(Some(Err(&cuda_oom)), Some(Ok(dxgi_tighter))),
+            Some(Ok(dxgi_tighter))
+        );
+        assert_eq!(
+            combine_grant_left(Some(Err(&cuda_oom)), Some(Err(&dxgi_err))),
+            Some(Err(&cuda_oom))
+        );
+        assert_eq!(
+            combine_grant_left(Some(Err(&cuda_oom)), None),
+            Some(Err(&cuda_oom))
+        );
+        assert_eq!(
+            combine_grant_left(None, Some(Err(&dxgi_err))),
+            Some(Err(&dxgi_err))
+        );
+        assert_eq!(combine_grant_left(None, None), None);
         assert_eq!(
             combine_grant_left(None, Some(Ok(dxgi_tighter))),
             Some(Ok(dxgi_tighter))

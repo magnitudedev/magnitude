@@ -1,5 +1,5 @@
 import * as FileSystem from "@effect/platform/FileSystem"
-import { Context, Effect, Either, Layer, Option, Schema, Stream } from "effect"
+import { Context, Duration, Effect, Either, Layer, Option, Schema, Stream } from "effect"
 import { dirname, basename, isAbsolute, normalize } from "node:path"
 import {
   CandidateInspectionSchema,
@@ -113,12 +113,6 @@ const baseRelation: Record<Native.HuggingFaceBaseRelation, HuggingFaceBaseRelati
   unknown: "Unknown",
 }
 
-const managedHideRefusal = (modelId: ModelId) => new LocalModelMutationFailed({
-  code: "managed_model_not_hideable",
-  message: `${modelId} was added to Magnitude, so it can't be hidden. Remove it with \`magnitude models rm ${modelId}\` instead.`,
-  retryable: false,
-})
-
 export interface DrafterChoices {
   readonly candidates: readonly DrafterCandidate[]
   readonly entered: Option.Option<DrafterCandidate>
@@ -135,6 +129,7 @@ export interface CustomModelCommandsApi {
     readonly commit: string
     readonly architecture: Option.Option<string>
     readonly restricted: boolean
+    readonly background?: boolean
   }) => Effect.Effect<HuggingFaceRepositoryCheck, ModelCandidateError>
   readonly inspectCandidate: (reference: string) => Stream.Stream<CandidateInspectionUpdate, ModelCandidateError>
   readonly inspectCandidateResult: (reference: string) => Effect.Effect<CandidateInspection, ModelCandidateError>
@@ -231,6 +226,8 @@ export const candidateFailure = (reference: string, signedIn: boolean) => (cause
           return new HuggingFaceAccessRequired({ repository: referencedRepository(reference), access: "SignIn", message: signInRequiredMessage })
         case "hugging_face_terms_required":
           return new HuggingFaceAccessRequired({ repository: referencedRepository(reference), access: "AcceptTerms", message: termsRequiredMessage })
+        case "hugging_face_access_refused":
+          return new ModelSourceUnavailable({ reason: "Refused", message: remoteMessage(cause), retryable: false })
         case "hugging_face_repository_not_found":
           return new ModelRepositoryNotFound({ reference, message: repositoryNotFoundMessage(signedIn) })
         case "hugging_face_repository_without_gguf":
@@ -301,7 +298,31 @@ const persistedChoice = (
   })
 }
 
-export const CustomModelCommandsLive: Layer.Layer<
+export const DEFAULT_CONTEXT_ASSESSMENT_WAIT = Duration.seconds(600)
+
+export interface CustomModelCommandsOptions {
+  readonly assessmentWait?: Duration.DurationInput
+}
+
+const assessmentIsPending = (
+  snapshot: Native.ModelAssessmentsSnapshot,
+  modelId?: ModelId,
+): boolean => {
+  const measurement = snapshot.measurement
+  if (measurement !== undefined && (measurement._tag === "Unmeasured" || measurement._tag === "Measuring")) {
+    return true
+  }
+  const models = snapshot.models
+  if (models === undefined) return false
+  if (models._tag === "Pending") return true
+  if (modelId === undefined) return false
+  const entry = models.entries.find(({ subject }) => sameModelId(subject.modelId, modelId))
+  return entry === undefined || entry.state._tag === "Assessing"
+}
+
+export const makeCustomModelCommandsLive = (
+  options: CustomModelCommandsOptions = {},
+): Layer.Layer<
   CustomModelCommands,
   never,
   | IcnCandidates
@@ -315,7 +336,8 @@ export const CustomModelCommandsLive: Layer.Layer<
   | ModelLocations
   | HuggingFaceAccount
   | FileSystem.FileSystem
-> = Layer.scoped(CustomModelCommands, Effect.gen(function* () {
+> => Layer.scoped(CustomModelCommands, Effect.gen(function* () {
+  const assessmentWait = Duration.decode(options.assessmentWait ?? DEFAULT_CONTEXT_ASSESSMENT_WAIT)
   const icn = yield* IcnCandidates
   const downloads = yield* IcnDownloads
   const assessments = yield* IcnModelAssessments
@@ -605,6 +627,59 @@ export const CustomModelCommandsLive: Layer.Layer<
       })))
     })
 
+  const waitForSettledAssessment = (label: string, modelId?: ModelId): Effect.Effect<void, LocalModelMutationFailed> =>
+    Effect.gen(function* () {
+      const current = yield* assessmentsSnapshot
+      if (!assessmentIsPending(current, modelId)) return
+      const pendingError = () => new LocalModelMutationFailed({
+        code: "assessment_pending",
+        message: `${label} is still being assessed for this computer. Try again once assessment finishes.`,
+        retryable: true,
+      })
+      if (assessments.changes === undefined) {
+        return yield* pendingError()
+      }
+      const settled = yield* assessments.changes.pipe(
+        Stream.filter(({ state }) => !assessmentIsPending(state, modelId)),
+        Stream.runHead,
+        Effect.timeoutOption(assessmentWait),
+      )
+      if (Option.isNone(settled) || Option.isNone(settled.value)) {
+        return yield* pendingError()
+      }
+    })
+
+  /** Single owner for validating a fixed context rung across setModelContext, addHuggingFaceModel, and sync. */
+  const resolveContextRung = (
+    target: ContextTarget,
+    tokens: number,
+    rungOptions?: { readonly allowUnfit?: boolean },
+  ): Effect.Effect<{
+    readonly rungsResponse: ContextCandidatesResponse
+    readonly matched: ContextCandidatesResponse["rungs"][number]
+  }, ModelCandidateError | LocalModelMutationFailed> =>
+    Effect.gen(function* () {
+      const label = target._tag === "Model" ? target.modelId : target.files[0]
+      const modelId = target._tag === "Model" ? target.modelId : undefined
+      let rungsResponse = yield* listContextRungs(target)
+      let matched = rungsResponse.rungs.find((rung) => rung.tokens === tokens)
+      if (matched === undefined) {
+        return yield* invalidContextRungError(rungsResponse.rungs)
+      }
+      if (!matched.fits && !rungOptions?.allowUnfit) {
+        const snapshot = yield* assessmentsSnapshot
+        if (assessmentIsPending(snapshot, modelId)) {
+          yield* waitForSettledAssessment(label, modelId)
+          rungsResponse = yield* listContextRungs(target)
+          matched = rungsResponse.rungs.find((rung) => rung.tokens === tokens)
+          if (matched === undefined) {
+            return yield* invalidContextRungError(rungsResponse.rungs)
+          }
+        }
+      }
+      return { rungsResponse, matched }
+    })
+
   const chooseDrafter = (target: DrafterTarget, choice: DrafterChoice) => Effect.gen(function* () {
     if (choice._tag === "None") return Option.none<DrafterCandidate>()
     const { candidates } = yield* listDrafterCandidates(target, Option.none())
@@ -769,6 +844,7 @@ export const CustomModelCommandsLive: Layer.Layer<
         onNone: () => current.added,
         onSome: (id) => withoutKey(current.added, id),
       }),
+      hidden: current.hidden.filter((hidden) => !sameModelId(hidden, modelId)),
     }] as const))
     yield* settle
     yield* pruneDrafters
@@ -817,7 +893,13 @@ export const CustomModelCommandsLive: Layer.Layer<
       })),
     ),
 
-    checkHuggingFace: ({ repository, commit, architecture, restricted }) => icn.check({ repository, commit, architecture, restricted }).pipe(
+    checkHuggingFace: ({ repository, commit, architecture, restricted, background }) => icn.check({
+      repository,
+      commit,
+      architecture,
+      restricted,
+      background: Option.fromNullable(background),
+    }).pipe(
       Effect.catchAll(candidateFailed(repository)),
       Effect.zip(assessmentsSnapshot),
       Effect.flatMap(([check, snapshot]) => check._tag === "NotAModel"
@@ -888,11 +970,11 @@ export const CustomModelCommandsLive: Layer.Layer<
       }
       const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
       if (requestedContext._tag === "Fixed") {
-        const rungsResponse = yield* listContextRungs({ _tag: "Candidate", source, files: selected.files })
-        const matched = rungsResponse.rungs.find((rung) => rung.tokens === requestedContext.tokens)
-        if (matched === undefined) {
-          return yield* invalidContextRungError(rungsResponse.rungs)
-        }
+        const { rungsResponse, matched } = yield* resolveContextRung(
+          { _tag: "Candidate", source, files: selected.files },
+          requestedContext.tokens,
+          { allowUnfit: force },
+        )
         if (!matched.fits && !force) {
           return yield* new ModelVersionNotRunnable({
             reference,
@@ -971,11 +1053,7 @@ export const CustomModelCommandsLive: Layer.Layer<
       if (Option.isNone(row)) return yield* notFound(requested)
       const modelId = row.value.modelId
       if (context._tag === "Fixed") {
-        const rungsResponse = yield* listContextRungs({ _tag: "Model", modelId })
-        const matched = rungsResponse.rungs.find((rung) => rung.tokens === context.tokens)
-        if (matched === undefined) {
-          return yield* invalidContextRungError(rungsResponse.rungs)
-        }
+        const { matched } = yield* resolveContextRung({ _tag: "Model", modelId }, context.tokens)
         if (!matched.fits) {
           return yield* new LocalModelMutationFailed({
             code: "context_does_not_fit",
@@ -993,10 +1071,6 @@ export const CustomModelCommandsLive: Layer.Layer<
     hide: (requested) => Effect.gen(function* () {
       const row = yield* rowFor(requested)
       const modelId = Option.match(row, { onNone: () => requested, onSome: (r) => r.modelId })
-      const config = yield* customModels.get
-      if (Option.isSome(addedModel(config, modelId)) || Option.exists(row, (r) => Option.exists(r.origin, (o) => o._tag === "Added"))) {
-        return yield* managedHideRefusal(modelId)
-      }
       if (Option.isNone(row) || Option.isNone(row.value.origin)) return yield* notFound(modelId)
       yield* customModels.modify((current) => Effect.succeed([undefined, isHidden(current, modelId)
         ? current
@@ -1067,11 +1141,7 @@ export const CustomModelCommandsLive: Layer.Layer<
       if (!added && Option.isSome(row) && Option.isNone(row.value.origin) && exploreEntry !== undefined) {
         const requestedContext = Option.getOrElse(context, (): ContextChoice => ({ _tag: "Auto" }))
         if (requestedContext._tag === "Fixed") {
-          const rungsResponse = yield* listContextRungs({ _tag: "Model", modelId })
-          const matched = rungsResponse.rungs.find((rung) => rung.tokens === requestedContext.tokens)
-          if (matched === undefined) {
-            return yield* invalidContextRungError(rungsResponse.rungs)
-          }
+          const { rungsResponse, matched } = yield* resolveContextRung({ _tag: "Model", modelId }, requestedContext.tokens)
           if (!matched.fits) {
             return yield* new ModelVersionNotRunnable({
               reference: modelId,
@@ -1234,3 +1304,5 @@ export const CustomModelCommandsLive: Layer.Layer<
   )
   return commands
 }))
+
+export const CustomModelCommandsLive = makeCustomModelCommandsLive()

@@ -2552,9 +2552,13 @@ fn dflash_deferred_prefill_priming_accumulates_chunks_and_flushes_in_bounded_bat
     assert!(forward(&round).prime.is_none());
     let (mut generation, effects) = resolve(round, &[20], Some(feature(3)));
     assert_eq!(effects.len(), 1);
-    let Operation::Head { tokens: entered, proposals, position, .. } = &effects[0] else {
+    let Operation::Head { phase, tokens: entered, proposals, position, .. } = &effects[0] else {
         panic!("expected bounded Operation::Head flush at closing chunk");
     };
+    assert!(
+        matches!(phase, magnitude_executor::HeadPhase::Priming { .. }),
+        "closing chunk prompt flush must be HeadPhase::Priming"
+    );
     assert_eq!(*position, 0);
     assert_eq!(entered.len(), 4, "first flush must respect max_entry_rows=4");
     assert!(proposals.is_empty());
@@ -2569,10 +2573,14 @@ fn dflash_deferred_prefill_priming_accumulates_chunks_and_flushes_in_bounded_bat
     for _ in 0..8 {
         let (mut gen, ops) = draft(generation, 4);
         assert_eq!(ops.len(), 1);
-        let Operation::Head { tokens, proposals, .. } = &ops[0] else {
+        let Operation::Head { phase, tokens, proposals, .. } = &ops[0] else {
             panic!("expected Head op");
         };
         if proposals.is_empty() {
+            assert!(
+                matches!(phase, magnitude_executor::HeadPhase::Priming { .. }),
+                "deferred prompt flush inside propose must remain HeadPhase::Priming"
+            );
             assert!(tokens.len() <= 4);
             flushed_batches.push(tokens.len());
             let tr = gen
@@ -2581,6 +2589,7 @@ fn dflash_deferred_prefill_priming_accumulates_chunks_and_flushes_in_bounded_bat
             gen.commit_method_transition(tr);
             generation = gen;
         } else {
+            assert_eq!(*phase, magnitude_executor::HeadPhase::Generation);
             assert_eq!(tokens.len(), 2, "final draft enters remaining tail within entry_bound and anchors");
             drafted = true;
             break;

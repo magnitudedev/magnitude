@@ -301,23 +301,20 @@ impl AssessmentStructure {
     ///    (`Measured { pending: true }`).
     /// 3. Otherwise, `self.selected` (rank 0).
     pub fn next_measurement_device(&self, kernels: &Path, storage: &Path) -> &SelectedDevice {
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Pending(_)
-            )
-        }) {
-            return dev;
+        if self.devices.len() <= 1 {
+            return &self.selected;
         }
-        if let Some(dev) = self.devices.iter().find(|dev| {
-            matches!(
-                stored_measurements(&self.topology, &dev.info, kernels, storage),
-                Measurements::Measured { pending: true, .. }
-            )
-        }) {
-            return dev;
+        let mut refining = None;
+        for dev in &self.devices {
+            match stored_measurements(&self.topology, &dev.info, kernels, storage) {
+                Measurements::Pending(_) => return dev,
+                Measurements::Measured { pending: true, .. } if refining.is_none() => {
+                    refining = Some(dev);
+                }
+                _ => {}
+            }
         }
-        &self.selected
+        refining.unwrap_or(&self.selected)
     }
 
     /// What this machine's stored records give assessment now: the selected
@@ -856,12 +853,16 @@ pub struct ContextRungAssessment {
 }
 
 /// Select the `Auto` context rung from an ordered (largest-first) slice of
-/// [`ContextRungAssessment`]s: prefer the largest rung at or above
-/// [`RESIDENT_AUTO_CONTEXT_FLOOR`] that runs at full `RunStage::Resident` speed
-/// at short contexts (either wholly `Resident`, or an elastic `Streamed` bank
-/// with `may_hold_homes()` settling 100% in VRAM at short context), otherwise
-/// fall back to the largest fitting rung at or above
-/// `native_limit.min(SERVED_CONTEXT_FLOOR)`.
+/// [`ContextRungAssessment`]s:
+/// 1. Prefer the largest wholly `Resident` rung at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] (avoids elastic-bank overhead, oversized
+///    streamed prefill arenas, and inflated `workload_state_bytes` when a high
+///    context rung >= 64K already fits wholly resident);
+/// 2. Otherwise prefer the largest elastic `Streamed` bank rung at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`] that runs at full `RunStage::Resident`
+///    speed at short contexts (`fit.runs_resident_at_short_context()`);
+/// 3. Otherwise fall back to the largest fitting rung at or above
+///    `native_limit.min(SERVED_CONTEXT_FLOOR)`.
 pub fn select_auto_context_rung(
     native_limit: u32,
     rungs: &[ContextRungAssessment],
@@ -873,10 +874,20 @@ pub fn select_auto_context_rung(
             r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
                 && matches!(
                     &r.execution,
-                    ModelExecution::Fits { fit, residency }
-                        if matches!(residency, ModelResidency::Resident { .. })
-                            || fit.runs_resident_at_short_context()
+                    ModelExecution::Fits {
+                        residency: ModelResidency::Resident { .. },
+                        ..
+                    }
                 )
+        })
+        .or_else(|| {
+            rungs.iter().find(|r| {
+                r.tokens >= RESIDENT_AUTO_CONTEXT_FLOOR
+                    && matches!(
+                        &r.execution,
+                        ModelExecution::Fits { fit, .. } if fit.runs_resident_at_short_context()
+                    )
+            })
         })
         .or_else(|| {
             rungs
@@ -931,6 +942,8 @@ pub fn finish_model_assessment_at_tiers(
         } => (&**facts, &**execution, tiers),
     };
     let tiers = tiers_override.unwrap_or(prepared_tiers.as_slice());
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -974,6 +987,8 @@ pub fn assess_context_rungs(
             facts, execution, ..
         } => (&**facts, &**execution),
     };
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -1033,6 +1048,8 @@ pub fn assess_tight_fit_context(
     if below_floor.is_empty() {
         return Ok(None);
     }
+    let _planning = seismic::PlanningSession::begin();
+    let _context_cache = magnitude_executor::assessment::ContextBoundsCacheScope::enter();
     let _scope = SizingScope::enter();
     let structure = &setup.structure;
     let pricing = structure.selected.graph_cost;
@@ -1078,8 +1095,9 @@ fn finish_tiers(
         .iter()
         .take_while(|&&t| t >= RESIDENT_AUTO_CONTEXT_FLOOR)
         .count();
-    let served = select_served_tier(
+    let served = select_served_tier_ranked(
         tiers,
+        |fit: &ExecutionFit| fit.streamed_bank().is_none(),
         |fit: &ExecutionFit| fit.runs_resident_at_short_context(),
         |index| {
             let tier = tiers[index];
@@ -1239,8 +1257,8 @@ fn finish_tiers(
                     bank,
                     &request,
                     |depth| {
-                        let Some(projected) = execution.projected_held_slots_at_depth(
-                            bank,
+                        let Some(held) = fit.performance_held_slots_at_depth(
+                            execution,
                             u64::from(depth),
                             request.sequences,
                             pricing,
@@ -1249,7 +1267,7 @@ fn finish_tiers(
                         )? else {
                             return Ok(None);
                         };
-                        Ok(Some([projected, floor_held.clone()]))
+                        Ok(Some([held, floor_held.clone()]))
                     },
                     priced_bank,
                 )?;
@@ -1787,6 +1805,7 @@ fn evaluate_mesh_summary_for_fit(
         selected: &structure.devices,
         budget: &budget,
         per_rank_overhead: &overheads,
+        per_rank_banked_overhead: None,
         per_rank_costs: &cost_refs,
         group_links: links,
         model,
@@ -1899,6 +1918,7 @@ fn upgrade_streamed_fit_to_mesh(
         selected: &structure.devices,
         budget: &budget,
         per_rank_overhead: &overheads,
+        per_rank_banked_overhead: Some(&overheads),
         per_rank_costs: &cost_refs,
         group_links: links,
         model: model.clone(),
@@ -2122,7 +2142,29 @@ fn assess_mesh_pooled_fit(
         let shardable_kv = kv_bytes.saturating_sub(head_kv);
         let mut tier_model = model.clone();
         tier_model.rank0_unsharded_kv_bytes = head_kv;
-        let (min_bank_floor, per_rank_overhead) = match execution.minimum_bank_floor_and_overhead(
+        let resident_overhead = execution
+            .resident()
+            .and_then(|res| {
+                res.structure
+                    .charge_at_context_with_pricing(
+                        execution.definition(),
+                        u64::from(tier),
+                        &res.draft,
+                        pricing,
+                    )
+                    .ok()
+                    .and_then(|res_charge| {
+                        res_charge
+                            .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                            .ok()
+                    })
+            })
+            .unwrap_or_else(|| {
+                charge
+                    .device_overhead_bytes(&structure.topology, &structure.selected.info)
+                    .unwrap_or(0)
+            });
+        let (min_bank_floor, banked_overhead) = match execution.minimum_bank_floor_and_overhead(
             u64::from(tier),
             &structure.topology,
             &structure.selected.info,
@@ -2134,16 +2176,16 @@ fn assess_mesh_pooled_fit(
                     b.floor_allocation_bytes(&structure.topology, &structure.selected.info)
                         .ok()
                 }),
-                charge
-                    .device_overhead_bytes(&structure.topology, &structure.selected.info)
-                    .unwrap_or(0),
+                resident_overhead,
             ),
         };
-        let overheads = vec![per_rank_overhead; structure.devices.len()];
+        let resident_overheads = vec![resident_overhead; structure.devices.len()];
+        let banked_overheads = vec![banked_overhead; structure.devices.len()];
         let input = crate::planning::build_placement_input(crate::planning::PlacementInputParams {
             selected: &structure.devices,
             budget: &budget,
-            per_rank_overhead: &overheads,
+            per_rank_overhead: &resident_overheads,
+            per_rank_banked_overhead: Some(&banked_overheads),
             per_rank_costs: &cost_refs,
             group_links: links.clone(),
             model: tier_model,
@@ -2165,7 +2207,7 @@ fn assess_mesh_pooled_fit(
                 execution,
                 tier,
                 &charge,
-                per_rank_overhead,
+                banked_overhead,
                 min_bank_floor.unwrap_or(0),
                 total_weights,
                 bank,
@@ -2198,7 +2240,7 @@ fn assess_mesh_pooled_fit(
             continue;
         }
         let Some((domains, breakdown)) =
-            build_mesh_domains_and_breakdown(&placement, per_rank_overhead, &rank_domains)
+            build_mesh_domains_and_breakdown(&placement, resident_overhead, &rank_domains)
         else {
             continue;
         };
@@ -2424,13 +2466,16 @@ fn build_pooled_streamed_mesh_fit(
     ))
 }
 
-/// The largest tier in `tiers` (largest first) that fits, preferring the
-/// largest resident tier at or above [`RESIDENT_AUTO_CONTEXT_FLOOR`] before
-/// falling back to the largest fitting tier (streamed or below the resident
-/// floor).
-fn select_served_tier<F, S, E>(
+/// The largest tier in `tiers` (largest first) that fits, preferring:
+/// 1. the largest wholly-resident tier (`is_wholly_resident`) at or above
+///    [`RESIDENT_AUTO_CONTEXT_FLOOR`],
+/// 2. else the largest short-context-resident tier (`is_short_resident`) at or
+///    above [`RESIDENT_AUTO_CONTEXT_FLOOR`],
+/// 3. else the largest fitting tier (streamed or below the resident floor).
+fn select_served_tier_ranked<F, S, E>(
     tiers: &[u32],
-    is_resident: impl Fn(&F) -> bool,
+    is_wholly_resident: impl Fn(&F) -> bool,
+    is_short_resident: impl Fn(&F) -> bool,
     mut assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
 ) -> Result<Result<(usize, F), (usize, S)>, E> {
     let served = served_tier(tiers.len(), |index| {
@@ -2442,7 +2487,7 @@ fn select_served_tier<F, S, E>(
     let Ok((pos, fit)) = served else {
         return Ok(served);
     };
-    if is_resident(&fit) {
+    if is_wholly_resident(&fit) {
         return Ok(Ok((pos, fit)));
     }
     let resident_cutoff = tiers
@@ -2452,17 +2497,39 @@ fn select_served_tier<F, S, E>(
     if pos + 1 >= resident_cutoff {
         return Ok(Ok((pos, fit)));
     }
-    let resident = served_tier(resident_cutoff - (pos + 1), |offset| {
+    let whole_resident = served_tier(resident_cutoff - (pos + 1), |offset| {
         let index = pos + 1 + offset;
         Ok(match assess(index)? {
-            Ok(candidate) if is_resident(&candidate) => Ok((index, candidate)),
+            Ok(candidate) if is_wholly_resident(&candidate) => Ok((index, candidate)),
             _ => Err(()),
         })
     })?;
-    Ok(Ok(match resident {
+    if let Ok(found) = whole_resident {
+        return Ok(Ok(found));
+    }
+    if is_short_resident(&fit) {
+        return Ok(Ok((pos, fit)));
+    }
+    let short_resident = served_tier(resident_cutoff - (pos + 1), |offset| {
+        let index = pos + 1 + offset;
+        Ok(match assess(index)? {
+            Ok(candidate) if is_short_resident(&candidate) => Ok((index, candidate)),
+            _ => Err(()),
+        })
+    })?;
+    Ok(Ok(match short_resident {
         Ok(found) => found,
         Err(()) => (pos, fit),
     }))
+}
+
+#[cfg(test)]
+fn select_served_tier<F, S, E>(
+    tiers: &[u32],
+    is_resident: impl Fn(&F) -> bool,
+    assess: impl FnMut(usize) -> Result<Result<F, S>, E>,
+) -> Result<Result<(usize, F), (usize, S)>, E> {
+    select_served_tier_ranked(tiers, &is_resident, &is_resident, assess)
 }
 
 /// The largest of `count` served tiers, largest first, at which `assess`
@@ -4040,7 +4107,7 @@ fn admit_target_headers(
                     || {
                         unsupported_weights(
                             &projector.tensors,
-                            Residency::Dequantized,
+                            Residency::Projector,
                             layout,
                         )
                     },
@@ -4410,12 +4477,14 @@ fn admit_drafter(
     })
 }
 
-/// How a stored tensor is held: packed in the backend's resident layout, or
-/// (a projector's) dequantized on the host into a dense form.
+/// How a stored component's tensors are held: packed in the backend's resident
+/// layout (`Packed`), or a projector component (`Projector`) whose quantized
+/// linear matrices stay packed when admitted and whose remaining roles
+/// dequantize on the host into a dense form.
 #[derive(Clone, Copy)]
 enum Residency {
     Packed,
-    Dequantized,
+    Projector,
 }
 
 /// Every tensor of a component (`tensors`) whose stored encoding has no
@@ -4444,7 +4513,7 @@ fn unsupported_weights(
                 layout,
             )
             .is_some(),
-            Residency::Dequantized => {
+            Residency::Projector => {
                 scaled_source_element(tensor.encoding, scales, width).is_some()
             }
         });
@@ -4650,6 +4719,112 @@ mod tests {
         .unwrap();
         assert_eq!(tiers[picked.0], 1_048_576);
         assert!(picked.1);
+    }
+
+    /// Regression for Track 2 (Root Cause 4):
+    /// `select_served_tier_ranked` and `select_auto_context_rung` must prefer
+    /// a wholly `Resident` rung >= 64K (e.g. `128K Resident`) over a larger
+    /// elastic `Streamed` bank rung (`512K` `short_context_resident`), while
+    /// still selecting `512K` `short_context_resident` when no rung >= 64K
+    /// fits wholly resident.
+    #[test]
+    fn select_served_tier_and_auto_context_prefer_wholly_resident_over_short_context_streamed() {
+        let tiers = served_contexts(524_288);
+        // (wholly_resident, short_context_resident)
+        // Case 1: 512K & 256K are elastic short-context resident; 128K & 64K are wholly resident
+        // -> picks 128K wholly resident instead of 512K elastic streamed.
+        let picked = select_served_tier_ranked(
+            &tiers,
+            |&(whole, _)| whole,
+            |&(_, short)| short,
+            |idx| {
+                let t = tiers[idx];
+                Ok::<_, ()>(Ok::<_, ()>((t <= 131_072, true)))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 131_072);
+        assert!(picked.1.0, "must prefer 128K wholly resident over 512K elastic streamed");
+
+        // Case 2: No rung >= 64K fits wholly resident (only <= 32K), while 512K
+        // is elastic short-context resident -> selects 512K short-context resident!
+        let picked = select_served_tier_ranked(
+            &tiers,
+            |&(whole, _)| whole,
+            |&(_, short)| short,
+            |idx| {
+                let t = tiers[idx];
+                Ok::<_, ()>(Ok::<_, ()>((t <= 32_768, true)))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tiers[picked.0], 524_288);
+        assert!(picked.1.1, "must keep 512K short-context resident when no >=64K rung is wholly resident");
+
+        // Case 3: `select_auto_context_rung` matches the exact same 3-tier priority.
+        let mk_fit = |tokens: u32, whole: bool, short: bool| ContextRungAssessment {
+            tokens,
+            execution: ModelExecution::Fits {
+                fit: ExecutionFit {
+                    fit_context_tokens: tokens,
+                    domains: Vec::new(),
+                    breakdown: magnitude_executor::assessment::MemoryBreakdown {
+                        weights_bytes: 16 << 30,
+                        context_bytes: 0,
+                        overhead_bytes: 0,
+                    },
+                    placement: magnitude_executor::assessment::ModelPlacement {
+                        device_bytes: 16 << 30,
+                        host_bytes: 0,
+                        disk_bytes: 0,
+                        lookup_disk_bytes: 0,
+                    },
+                    bank: None,
+                    short_context_resident: short,
+                },
+                residency: if whole {
+                    ModelResidency::Resident {
+                        performance: Performance::Pending,
+                    }
+                } else {
+                    ModelResidency::Streamed {
+                        performance: Performance::Pending,
+                        floor_performance: Performance::Pending,
+                        shares: ExpertShares::new(
+                            8,
+                            96,
+                            std::num::NonZeroU64::new(128).unwrap(),
+                            magnitude_executor::assessment::ColdSource::File(
+                                magnitude_executor::assessment::FileOnly::Unified,
+                            ),
+                        ),
+                    }
+                },
+            },
+            drafter: DrafterVerdict::None,
+            mesh: None,
+        };
+
+        let rungs_with_128k_resident = vec![
+            mk_fit(524_288, false, true),
+            mk_fit(262_144, false, true),
+            mk_fit(131_072, true, true),
+            mk_fit(65_536, true, true),
+        ];
+        let selected = select_auto_context_rung(524_288, &rungs_with_128k_resident).unwrap();
+        assert_eq!(selected.tokens, 131_072, "Auto must pick 128K Resident over 512K elastic Streamed");
+
+        let rungs_only_short_resident = vec![
+            mk_fit(524_288, false, true),
+            mk_fit(262_144, false, true),
+            mk_fit(131_072, false, true),
+            mk_fit(65_536, false, true),
+            mk_fit(32_768, true, true),
+        ];
+        let selected = select_auto_context_rung(524_288, &rungs_only_short_resident).unwrap();
+        assert_eq!(selected.tokens, 524_288, "Auto must fall back to 512K short-context resident when no >=64K rung is wholly resident");
     }
 
     fn multi_rtx3090_topology(count: usize) -> (DeviceTopology, Vec<seismic::StoreId>) {
@@ -5171,6 +5346,7 @@ mod tests {
             },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         Status {
             sample: seismic::Sample {
@@ -5703,6 +5879,7 @@ mod tests {
                     intermediate: dense_inter,
                     up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
+                        limit: None,
                         up: WeightDescriptor::stored(
                             format!("{p}ffn_up.weight"),
                             vec![dense_inter, hidden],
@@ -5718,6 +5895,7 @@ mod tests {
                     experts,
                     selected: selected_experts,
                     intermediate: exp_inter,
+                    routed_input: None,
                     router: Router {
                         weight: WeightDescriptor::stored(
                             format!("{p}ffn_gate_inp.weight"),
@@ -5730,6 +5908,7 @@ mod tests {
                                 format!("{p}exp_probs_b.bias"),
                                 vec![experts],
                             )),
+                            bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                         },
                         media_bias: None,
                         normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -5737,6 +5916,7 @@ mod tests {
                     },
                     expert_up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
+                        limit: None,
                         up: WeightDescriptor::stored(
                             format!("{p}ffn_up_exps.rht256.weight"),
                             vec![experts, exp_inter, hidden],
@@ -5760,6 +5940,7 @@ mod tests {
                         intermediate: shared_inter,
                         up: FeedForwardUp::Plain {
                             activation: ActivationFunction::ReluSquared,
+                            limit: None,
                             up: WeightDescriptor::stored(
                                 format!("{p}ffn_up_shexp.weight"),
                                 vec![shared_inter, hidden],
@@ -5978,6 +6159,7 @@ mod tests {
             selected: &setup.structure.devices,
             budget: &budget,
             per_rank_overhead: &[128 << 20, 128 << 20],
+            per_rank_banked_overhead: None,
             per_rank_costs: &cost_refs,
             group_links: links,
             model: geom,
@@ -6110,6 +6292,7 @@ mod tests {
                             experts,
                             selected: selected_experts,
                             intermediate: exp_inter,
+                            routed_input: None,
                             router: Router {
                                 weight: WeightDescriptor::stored(
                                     format!("{p}ffn_gate_inp.weight"),
@@ -6117,7 +6300,10 @@ mod tests {
                                 ),
                                 input: RouterInput::Operator,
                                 score: ScoreFunction::Softmax,
-                                selection: ExpertSelection::TopK { bias: None },
+                                selection: ExpertSelection::TopK {
+                                    bias: None,
+                                    bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                                },
                                 media_bias: None,
                                 normalization: RouteNormalization::Sum,
                                 scale: 1.0,
@@ -6252,6 +6438,7 @@ mod tests {
             selected: &structure.devices,
             budget: &budget,
             per_rank_overhead: &[per_rank_overhead; 2],
+            per_rank_banked_overhead: Some(&[per_rank_overhead; 2]),
             per_rank_costs: &cost_refs,
             group_links: links,
             model: model.clone(),

@@ -2748,56 +2748,72 @@ pub(crate) fn write_selection_rows(
     }
     let selected_class = sources.len();
     if let Some(shaping) = &ports.shaping {
-        let parameters = sources
-            .iter()
-            .flat_map(|&source| batch.shaping[source])
-            .flat_map(f32::to_le_bytes)
-            .collect::<Vec<_>>();
+        let param_bytes = selected_class * batch.shaping.first().map_or(0, |row| row.len()) * 4;
         active
-            .write_input(&shaping.parameters, &parameters)
+            .write_input_with(&shaping.parameters, param_bytes, |dst| {
+                let mut offset = 0;
+                for &source in sources {
+                    for value in batch.shaping[source] {
+                        dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                        offset += 4;
+                    }
+                }
+            })
             .map_err(SubmitError::from)?;
-        let history = sources
-            .iter()
-            .flat_map(|&source| batch.history[source])
-            .flat_map(i32::to_le_bytes)
-            .collect::<Vec<_>>();
+        let history_bytes = selected_class * batch.history.first().map_or(0, |row| row.len()) * 4;
         active
-            .write_input(&shaping.history, &history)
+            .write_input_with(&shaping.history, history_bytes, |dst| {
+                let mut offset = 0;
+                for &source in sources {
+                    for value in batch.history[source] {
+                        dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                        offset += 4;
+                    }
+                }
+            })
             .map_err(SubmitError::from)?;
     }
-    let draws = sources
-        .iter()
-        .flat_map(|&source| batch.draws[source])
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
-    active.write_input(&ports.draws, &draws).map_err(SubmitError::from)?;
-    if let Some(temperature) = &ports.temperature {
-        let divisors = sources
-            .iter()
-            .flat_map(|&source| score_divisor(batch.shaping[source][0]).to_le_bytes())
-            .collect::<Vec<_>>();
-        active.write_input(temperature, &divisors).map_err(SubmitError::from)?;
-    }
-    let mask_rows = sources
-        .iter()
-        .map(|&source| batch.mask_rows[source])
-        .collect::<Vec<_>>();
-    let constrained = mask_rows
-        .iter()
-        .flat_map(|&mask_row| i32::from(mask_row >= 0).to_le_bytes())
-        .collect::<Vec<_>>();
+    let draw_bytes = selected_class * batch.draws.first().map_or(0, |row| row.len()) * 4;
     active
-        .write_input(&ports.constrained, &constrained)
+        .write_input_with(&ports.draws, draw_bytes, |dst| {
+            let mut offset = 0;
+            for &source in sources {
+                for value in batch.draws[source] {
+                    dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                    offset += 4;
+                }
+            }
+        })
         .map_err(SubmitError::from)?;
-    if mask_rows.iter().all(|&mask_row| mask_row < 0) {
+    if let Some(temperature) = &ports.temperature {
+        active
+            .write_input_with(temperature, selected_class * 4, |dst| {
+                for (index, &source) in sources.iter().enumerate() {
+                    let bytes = score_divisor(batch.shaping[source][0]).to_le_bytes();
+                    dst[index * 4..(index + 1) * 4].copy_from_slice(&bytes);
+                }
+            })
+            .map_err(SubmitError::from)?;
+    }
+    let mut any_constrained = false;
+    active
+        .write_input_with(&ports.constrained, selected_class * 4, |dst| {
+            for (index, &source) in sources.iter().enumerate() {
+                let mask_row = batch.mask_rows[source];
+                any_constrained |= mask_row >= 0;
+                dst[index * 4..(index + 1) * 4]
+                    .copy_from_slice(&i32::from(mask_row >= 0).to_le_bytes());
+            }
+        })
+        .map_err(SubmitError::from)?;
+    if !any_constrained {
         return Ok(());
     }
     if row_words > batch.mask_words {
         return Err(invalid("selection graph is wider than the vocabulary"));
     }
-    let mut masks = vec![0_u32; selected_class * row_words];
-    for (index, &mask_row) in mask_rows.iter().enumerate() {
-        let Ok(mask_row) = usize::try_from(mask_row) else {
+    for &source in sources {
+        let Ok(mask_row) = usize::try_from(batch.mask_rows[source]) else {
             continue;
         };
         let mask = batch
@@ -2807,13 +2823,34 @@ pub(crate) fn write_selection_rows(
         if mask.len() != batch.mask_words {
             return Err(invalid("selection mask width differs from the vocabulary"));
         }
-        masks[index * row_words..(index + 1) * row_words].copy_from_slice(&mask[..row_words]);
     }
-    let bytes = masks
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect::<Vec<_>>();
-    active.write_input(&ports.mask, &bytes).map_err(SubmitError::from)
+    let row_bytes = row_words * 4;
+    let expected_bytes = selected_class * row_bytes;
+    active
+        .write_input_with(&ports.mask, expected_bytes, |dst| {
+            for (index, &source) in sources.iter().enumerate() {
+                let row_dst = &mut dst[index * row_bytes..(index + 1) * row_bytes];
+                let Ok(mask_row) = usize::try_from(batch.mask_rows[source]) else {
+                    row_dst.fill(0);
+                    continue;
+                };
+                let src = &batch.masks[mask_row][..row_words];
+                #[cfg(target_endian = "little")]
+                {
+                    let src_bytes = unsafe {
+                        std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), row_bytes)
+                    };
+                    row_dst.copy_from_slice(src_bytes);
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    for (dst_word, &word) in row_dst.chunks_exact_mut(4).zip(src) {
+                        dst_word.copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+            }
+        })
+        .map_err(SubmitError::from)
 }
 
 #[cfg(test)]
@@ -3648,5 +3685,178 @@ mod select_tests {
             );
             assert!(expected - unbiased > 0.5, "row {row}: the bias decides ({expected} against {unbiased})");
         }
+    }
+
+    #[test]
+    fn zero_alloc_selection_mask_upload_enforces_constrained_and_unconstrained_rows() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let (rows, vocabulary) = (2u64, 300u64);
+        let mask_words = vocabulary.div_ceil(32) as usize;
+        let extents = [
+            ("M", rows),
+            ("N", rows),
+            ("Sx", rows),
+            ("V", vocabulary),
+            ("Hn", super::HISTORY_TOKENS),
+        ];
+        let sample_impl = sample_rows::native_implementation(&device).unwrap().unwrap();
+        let sample = sample_rows::native_for_device(
+            &device,
+            &specialization(
+                &sample_impl.statics,
+                |fixed| sample_impl.default_specialization(fixed).unwrap(),
+                &extents,
+            ),
+        )
+        .unwrap();
+        let shape_impl = shape_rows::native_implementation(&device).unwrap().unwrap();
+        let shape = shape_rows::native_for_device(
+            &device,
+            &specialization(
+                &shape_impl.statics,
+                |fixed| shape_impl.default_specialization(fixed).unwrap(),
+                &extents,
+            ),
+        )
+        .unwrap();
+        let confidence_impl = token_confidence::native_implementation(&device).unwrap().unwrap();
+        let confidence = token_confidence::native_for_device(
+            &device,
+            &specialization(
+                &confidence_impl.statics,
+                |fixed| confidence_impl.default_specialization(fixed).unwrap(),
+                &extents,
+            ),
+        )
+        .unwrap();
+
+        let mut graph = device.native_graph();
+        let logits_port = GraphDraft::port(&mut graph, Element::f32(), &[rows, vocabulary]).unwrap();
+        let identity_port = GraphDraft::port(&mut graph, Element::i32(), &[rows]).unwrap();
+        let inputs =
+            selection_inputs(&mut graph, &sample, &Dim::from(rows), &Dim::from(vocabulary)).unwrap();
+        let ports = super::SelectionPorts {
+            shaping: None,
+            constrained: inputs.constrained.clone(),
+            mask: inputs.mask.clone(),
+            draws: inputs.draws.clone(),
+            temperature: None,
+        };
+        let result_port = GraphDraft::local_for(
+            &mut graph,
+            &sample,
+            "result",
+            &[("M", rows), ("V", vocabulary)],
+        )
+        .unwrap();
+        let confidence_port = GraphDraft::local_for(
+            &mut graph,
+            &confidence,
+            "confidence",
+            &[("M", rows), ("N", rows), ("V", vocabulary)],
+        )
+        .unwrap();
+        let mut logits = logits_port.tensor().clone();
+        let mut result = result_port.tensor().slice_leading(0, rows);
+        let mut confidences = confidence_port.tensor().slice_leading(0, rows);
+        select(
+            &mut graph,
+            SelectionEntries {
+                shape: &shape,
+                sample: &sample,
+                confidence: &confidence,
+            },
+            &Dim::from(vocabulary),
+            &mut logits,
+            None,
+            identity_port.tensor(),
+            &Dim::from(rows),
+            false,
+            inputs,
+            &mut result,
+            &mut confidences,
+        )
+        .unwrap();
+        GraphDraft::export(&mut graph, result_port.tensor()).unwrap();
+        let plan = GraphDraft::seal(graph).unwrap();
+
+        let charges = seismic::Charges::tally(&device);
+        let family = seismic::NativeGraphFamily::new(std::slice::from_ref(&plan), 0).unwrap();
+        let mut family_slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+
+        // Row 0's argmax is token 7, but mask forces token 42.
+        // Row 1 is unconstrained and should pick its argmax token 107.
+        let mut host_logits = vec![0.0f32; (rows * vocabulary) as usize];
+        host_logits[7] = 10.0;
+        host_logits[42] = 5.0;
+        host_logits[vocabulary as usize + 107] = 10.0;
+        let mut row0_mask = vec![0u32; mask_words];
+        row0_mask[42 / 32] = 1u32 << (42 % 32);
+
+        let batch = magnitude_batching::TargetBatchUpload {
+            class: magnitude_batching::LaunchClass::covering(
+                rows as usize,
+                1,
+                magnitude_batching::Demand::SELECT,
+                magnitude_batching::ClassLimits {
+                    rows: 64,
+                    segments: 64,
+                    slots: 64,
+                },
+            )
+            .unwrap(),
+            actual_rows: rows as usize,
+            actual_slots: 1,
+            mask_words,
+            mask_count: 1,
+            tokens: &[],
+            coordinates: &[],
+            histories: &[],
+            row_slots: &[],
+            demand: &[],
+            segments: &[],
+            bank: &[],
+            previous_tape: &[],
+            following_bank: &[],
+            stop: &[],
+            front: &[],
+            plane_base: &[],
+            out_rows: &[],
+            select_rows: &[0, 1],
+            draws: &[[0; 6], [0; 6]],
+            mask_rows: &[0, -1],
+            masks: &[row0_mask.into()],
+            shaping: &[],
+            history: &[],
+        };
+        let mut bindings = plan.bindings();
+        let logits_tensor =
+            Tensor::from_host(&charges, Element::f32(), &[rows, vocabulary], &f32_bytes(&host_logits))
+                .unwrap();
+        let id_tensor = Tensor::from_host(
+            &charges,
+            Element::i32(),
+            &[rows],
+            &(0..rows as i32).flat_map(i32::to_le_bytes).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        bindings.set(&charges, &logits_port, &logits_tensor).unwrap();
+        bindings.set(&charges, &identity_port, &id_tensor).unwrap();
+
+        let mut active = family_slot.activate(&plan).unwrap();
+        super::write_selection_rows(&batch, &mut active, &ports, &[0, 1], mask_words).unwrap();
+        let (outputs, completion) = active
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
+            .unwrap()
+            .submit()
+            .unwrap();
+        completion.wait().unwrap();
+
+        let selected = words(&outputs.exported(result_port.tensor()).unwrap().read_to_host().unwrap())
+            .map(i32::from_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(selected[0], 42, "constrained row 0 must select masked token 42");
+        assert_eq!(selected[2], 107, "unconstrained row 1 must select argmax token 107");
     }
 }

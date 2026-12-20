@@ -470,8 +470,11 @@ void vision_prepare_head(const int act, uint64_t source, uint64_t target, bool l
         float x = vision_head_value(act, source, normed, norm, inverse, i);
         if (rotated) {
             const uint pair = i % (2u * p);
-            const float frequency = precise_exp(seismic_div_rn(-log_base * float(pair % p), float(p)));
-            const float angle = float(element_i32_at(coordinates + uint64_t(pair / p) * 4ul)) * frequency;
+            const uint axis = pair / p;
+            const float abs_log_base = abs(log_base);
+            const float shift = (log_base < 0.0 && axis == 1u) ? 0.5 : 0.0;
+            const float frequency = precise_exp(seismic_div_rn(-abs_log_base * (float(pair % p) + shift), float(p)));
+            const float angle = float(element_i32_at(coordinates + uint64_t(axis) * 4ul)) * frequency;
             float c;
             const float s = rotary_sincos(angle, c);
             const float partner = vision_head_value(act, source, normed, norm, inverse, i < 2u * p ? i + 2u * p : i - 2u * p);

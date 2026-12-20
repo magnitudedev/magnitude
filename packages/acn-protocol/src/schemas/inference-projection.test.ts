@@ -285,3 +285,75 @@ it("excludes integrated GPU BIOS carve-out from PhysicalDevice domains on hybrid
     ["uuid:dgpu", "PhysicalDevice", 8],
   ])
 })
+it("clamps UnifiedMemory allocationCapacityBytes by configured host maxBytes on split-carveout Windows systems (#630)", () => {
+  // Windows 11 ARM64 RTX Spark N1X: 30.5 GiB Windows host RAM + 96 GiB DXGI GPU carve-out = 126.5 GiB physical.
+  const GiB = 1024 ** 3
+  const osRam = Math.round(30.5 * GiB)
+  const dedicated = 96 * GiB
+  const totalUnified = osRam + dedicated
+  const n1xExec = {
+    ...executor("cuda:0", "cuda", [0, 1]),
+    name: "NVIDIA RTX Spark N1X",
+    availability: { type: "available", stable_capacity_bytes: 24 * GiB },
+  }
+  const n1xDevice = { id: "uuid:n1x", kind: "integrated_gpu", executors: [n1xExec] }
+  const makeSnapshot = (hostAllocCap: number, configuredLimit: { maxBytes?: number; reserveBytes?: number }) =>
+    snapshot({
+      platform: "windows",
+      architecture: "aarch64",
+      host_ram: {
+        store: {
+          ...store("system"),
+          total_capacity_bytes: osRam,
+          allocation_capacity_bytes: hostAllocCap,
+          capacity_basis: "windows_total_phys",
+          configured_limit: {
+            ...(configuredLimit.maxBytes !== undefined ? { maxBytes: configuredLimit.maxBytes } : {}),
+            ...(configuredLimit.reserveBytes !== undefined ? { reserveBytes: configuredLimit.reserveBytes } : {}),
+          },
+        },
+        current_free_bytes: 20 * GiB,
+      },
+      device_memory: [{
+        physical_device_id: "uuid:n1x",
+        store: {
+          ...store("uuid:n1x"),
+          total_capacity_bytes: dedicated,
+          allocation_capacity_bytes: configuredLimit.maxBytes ? Math.min(dedicated, configuredLimit.maxBytes) : dedicated,
+          capacity_basis: "dxgi_dedicated_memory",
+        },
+        current_free_bytes: null,
+      }],
+      physical_devices: [cpu, n1xDevice],
+      selected_executor: "cuda:0",
+      access_paths: [
+        { id: 0, executor: "cuda:0", store: "uuid:n1x", grant: { bytes: dedicated, basis: "dxgi_dedicated_memory", remaining_bytes: null } },
+        { id: 1, executor: "cuda:0", store: "system", grant: { bytes: 15 * GiB, basis: "cuda_total_beyond_dedicated", remaining_bytes: null } },
+      ],
+    })
+
+  // --ram-max 24GiB MUST produce allocationCapacityBytes = 24 GiB (NOT 24 + 96 = 120 GiB!).
+  const cap24 = Effect.runSync(projectInferenceHardware(makeSnapshot(24 * GiB, { maxBytes: 24 * GiB }), none))
+  expect(cap24.totalSystemMemoryBytes).toBe(totalUnified)
+  expect(cap24.memoryDomains[0]).toMatchObject({
+    kind: "UnifiedMemory",
+    totalBytes: totalUnified,
+    allocationCapacityBytes: 24 * GiB,
+    configuredLimit: { maxBytes: 24 * GiB },
+  })
+
+  // --ram-max 64GiB (above osRam, below totalUnified) MUST clamp to 64 GiB (NOT 126.5 GiB).
+  const cap64 = Effect.runSync(projectInferenceHardware(makeSnapshot(osRam, { maxBytes: 64 * GiB }), none))
+  expect(cap64.memoryDomains[0]?.allocationCapacityBytes).toBe(64 * GiB)
+
+  // --ram-reserve 4GiB (no maxBytes) subtracts reserve from osRam while preserving dedicated carve-out.
+  const reserve4 = Effect.runSync(projectInferenceHardware(makeSnapshot(osRam - 4 * GiB, { reserveBytes: 4 * GiB }), none))
+  expect(reserve4.memoryDomains[0]?.allocationCapacityBytes).toBe(totalUnified - 4 * GiB)
+
+  // Combined --ram-reserve 4GiB + --ram-max 24GiB clamps to 24 GiB.
+  const combined = Effect.runSync(projectInferenceHardware(
+    makeSnapshot(24 * GiB, { maxBytes: 24 * GiB, reserveBytes: 4 * GiB }),
+    none,
+  ))
+  expect(combined.memoryDomains[0]?.allocationCapacityBytes).toBe(24 * GiB)
+})

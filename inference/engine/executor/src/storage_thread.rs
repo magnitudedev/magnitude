@@ -1,11 +1,18 @@
 //! The threads a load's storage work runs on off the submitting thread.
 
 use crate::CompletionWake;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, LockResult};
 use std::time::Instant;
 
+struct DoneState<T> {
+    outcome: Mutex<Option<(T, Instant)>>,
+    ready: Condvar,
+    finished: AtomicBool,
+}
+
 /// A step's outcome once it ends on a [`StorageThread`], and when.
-pub(crate) struct Done<T>(Arc<(Mutex<Option<(T, Instant)>>, Condvar)>);
+pub(crate) struct Done<T>(Arc<DoneState<T>>);
 
 impl<T> Clone for Done<T> {
     fn clone(&self) -> Self {
@@ -15,27 +22,43 @@ impl<T> Clone for Done<T> {
 
 impl<T> Done<T> {
     pub(crate) fn new() -> Self {
-        Self(Arc::new((Mutex::new(None), Condvar::new())))
+        Self(Arc::new(DoneState {
+            outcome: Mutex::new(None),
+            ready: Condvar::new(),
+            finished: AtomicBool::new(false),
+        }))
     }
 
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Option<(T, Instant)>>> {
-        self.0.0.lock()
+        self.0.outcome.lock()
+    }
+
+    /// Block until the storage thread has recorded its outcome, without
+    /// consuming the value. Safe to race with another caller consuming via
+    /// [`Self::wait`] or [`Self::lock`].
+    pub(crate) fn wait_ready(&self) {
+        let mut guard = self.0.outcome.lock().expect("storage work outcome");
+        while !self.0.finished.load(Ordering::Acquire) {
+            guard = self.0.ready.wait(guard).expect("storage work outcome");
+        }
     }
 
     /// Block until the storage thread records the outcome and take it.
     pub(crate) fn wait(&self) -> (T, Instant) {
-        let mut guard = self.0.0.lock().expect("storage work outcome");
+        let mut guard = self.0.outcome.lock().expect("storage work outcome");
         loop {
             if let Some(done) = guard.take() {
                 return done;
             }
-            guard = self.0.1.wait(guard).expect("storage work outcome");
+            guard = self.0.ready.wait(guard).expect("storage work outcome");
         }
     }
 
     fn complete(&self, outcome: T) {
-        *self.0.0.lock().expect("storage work outcome") = Some((outcome, Instant::now()));
-        self.0.1.notify_all();
+        let mut guard = self.0.outcome.lock().expect("storage work outcome");
+        *guard = Some((outcome, Instant::now()));
+        self.0.finished.store(true, Ordering::Release);
+        self.0.ready.notify_all();
     }
 }
 

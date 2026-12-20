@@ -30,6 +30,7 @@ use crate::programs::native_target_graph::WeightOperands;
 use crate::planning::RoundingArguments;
 use magnitude_kernels::{
     attention_project, candidate_blocks, candidate_rows, indexer_keys, indexer_score, rows_topk,
+    vision_norm,
 };
 use magnitude_family_contracts::IndexerInput;
 use seismic::{Argument, Dim, Element, NativePort, WorkflowTensor, WorkflowTensorView};
@@ -45,6 +46,9 @@ pub(crate) struct IndexerElements {
     pub indexer: crate::IndexerBinding,
     /// The `qr` rows' width for a query over them; none over `x`.
     pub query_rank: Option<u64>,
+    /// Optional `(input_norm, pre_norm_weight, pre_norm_bias)` elements when
+    /// `IndexerQuery::pre_norm` is present.
+    pub pre_norm: Option<(Element, Element, Element)>,
     /// Separate query projection elements; `None` when fused into the main
     /// 6-segment `attention_project`.
     pub query_project: Option<[(&'static str, Element); 10]>,
@@ -71,11 +75,20 @@ impl IndexerElements {
                 (Some(low_rank.rank), low_rank.norm)
             }
         };
+        let pre_norm = indexer
+            .pre_norm
+            .map(|(weight, bias)| (query_norm, weight, bias));
+        let query_project_norm = if pre_norm.is_some() {
+            Element::f32()
+        } else {
+            query_norm
+        };
         Self {
             indexer,
             query_rank,
+            pre_norm,
             query_project: (!query_fused)
-                .then(|| segment(activation, query_norm, indexer.query, activation)),
+                .then(|| segment(activation, query_project_norm, indexer.query, activation)),
             weights_project: indexer
                 .head_weights
                 .map(|weights| segment(activation, binding.norm, weights, activation)),
@@ -111,8 +124,24 @@ pub(crate) fn segment(
     ]
 }
 
+/// Entries applying an indexer query's input RMSNorm (when the input arrives
+/// un-normalized) followed by its centered LayerNorm (`IndexerQuery::pre_norm`).
+pub(crate) struct IndexerPreNormEntries<'a, G: GraphDraft + 'a> {
+    pub input_norm: G::Binding<'a, vision_norm::Entry>,
+    pub pre_norm: G::Binding<'a, vision_norm::Entry>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for IndexerPreNormEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for IndexerPreNormEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// The indexer's entries at one graph class.
 pub(crate) struct IndexerEntries<'a, G: GraphDraft + 'a> {
+    /// Optional pre-projection norms (`IndexerQuery::pre_norm`).
+    pub query_pre_norm: Option<IndexerPreNormEntries<'a, G>>,
     /// Its projections, each bound to its own weight's and input norm's
     /// elements and by row range: the query's (`None` when fused into the
     /// main 6-segment `attention_project`) and, for projected head weights,
@@ -189,6 +218,8 @@ pub(crate) struct IndexerInputs<'v, 'a, G: GraphDraft + 'a> {
     /// `IndexerInput` names) and its projection under the query's norm.
     pub query_input: ProjectionInput<'v>,
     pub query: Projection<'v>,
+    /// Optional `(weight, bias)` for `IndexerQuery::pre_norm`.
+    pub query_pre_norm: Option<(&'v WorkflowTensor, &'v WorkflowTensor)>,
     /// Pre-projected query rows `[rows, heads * width]` in A when fused into
     /// the main 6-segment `attention_project`.
     pub preprojected_query: Option<WorkflowTensor>,
@@ -499,7 +530,115 @@ pub(crate) fn prepare_score<'s, 'v, 'a, G: GraphDraft + 'a>(
             let entry = entries
                 .query_project
                 .ok_or("an indexer without its query projection or preprojected query")?;
-            project(graph, entry, rows, heads * width, &inputs.query_input, &inputs.query, constants)?
+            match (entries.query_pre_norm, inputs.query_pre_norm, indexed.query_pre_norm) {
+                (Some(pre_entries), Some((pn_weight, pn_bias)), Some(pn_eps)) => {
+                    if inputs.query_input.form.parts != 1 {
+                        return Err("indexer query pre_norm over multi-part mix partials is unsupported".into());
+                    }
+                    let in_width = &inputs.query_input.width;
+                    let empty_order = GraphConstant::empty_of(
+                        graph,
+                        Element::i32(),
+                        &[Dim::from(0u64), rows.clone()],
+                        constants,
+                    )?;
+                    let normed_input = if inputs.query_input.form.normalized {
+                        let empty_bias = GraphConstant::empty_of(
+                            graph,
+                            Element::f32(),
+                            &[Dim::from(0u64), in_width.clone()],
+                            constants,
+                        )?;
+                        let src = inputs
+                            .query_input
+                            .rows
+                            .reshape(&[rows.clone(), Dim::from(1u64), in_width.clone()]);
+                        let w = inputs.query.norm.reshape(&[Dim::from(1u64), in_width.clone()]);
+                        graph
+                            .enqueue(
+                                pre_entries.input_norm,
+                                &[
+                                    ("C", rows.clone()),
+                                    ("G", Dim::from(1u64)),
+                                    ("H", in_width.clone()),
+                                    ("NW", Dim::from(1u64)),
+                                    ("NB", Dim::from(0u64)),
+                                    ("NO", Dim::from(0u64)),
+                                ],
+                                vision_norm::WorkflowArgs {
+                                    source: (&src).into(),
+                                    weight: (&w).into(),
+                                    bias: (&empty_bias).into(),
+                                    order: (&empty_order).into(),
+                                    epsilon: inputs.query.epsilon,
+                                    centered: 0i32.into(),
+                                    interleave: 0i32.into(),
+                                    activation: 0i32.into(),
+                                },
+                            )?
+                            .value
+                            .reshape(&[rows.clone(), Dim::from(1u64), in_width.clone()])
+                    } else {
+                        inputs
+                            .query_input
+                            .rows
+                            .reshape(&[rows.clone(), Dim::from(1u64), in_width.clone()])
+                    };
+                    let pre_normed = graph
+                        .enqueue(
+                            pre_entries.pre_norm,
+                            &[
+                                ("C", rows.clone()),
+                                ("G", Dim::from(1u64)),
+                                ("H", in_width.clone()),
+                                ("NW", Dim::from(1u64)),
+                                ("NB", Dim::from(1u64)),
+                                ("NO", Dim::from(0u64)),
+                            ],
+                            vision_norm::WorkflowArgs {
+                                source: (&normed_input).into(),
+                                weight: (&pn_weight.reshape(&[Dim::from(1u64), in_width.clone()])).into(),
+                                bias: (&pn_bias.reshape(&[Dim::from(1u64), in_width.clone()])).into(),
+                                order: (&empty_order).into(),
+                                epsilon: pn_eps.f32(),
+                                centered: 1i32.into(),
+                                interleave: 0i32.into(),
+                                activation: 0i32.into(),
+                            },
+                        )?
+                        .value;
+                    let empty_norm = GraphConstant::empty_of(
+                        graph,
+                        Element::f32(),
+                        &[Dim::from(0u64)],
+                        constants,
+                    )?;
+                    let pre_normed_view = pre_normed.reshape(&[rows.clone(), in_width.clone()]);
+                    let empty_norm_view = empty_norm.reshape(&[Dim::from(0u64)]);
+                    project(
+                        graph,
+                        entry,
+                        rows,
+                        heads * width,
+                        &ProjectionInput {
+                            rows: &pre_normed_view,
+                            width: in_width.clone(),
+                            form: InputForm::PLAIN,
+                        },
+                        &Projection {
+                            weight: inputs.query.weight,
+                            operands: inputs.query.operands,
+                            norm: &empty_norm_view,
+                            epsilon: Argument::from(0.0_f32),
+                        },
+                        constants,
+                    )?
+                }
+                (None, None, None) => {
+                    project(graph, entry, rows, heads * width, &inputs.query_input, &inputs.query, constants)?
+                }
+                _ => return Err("an indexer's query pre_norm entries and weights disagree".into()),
+            }
         }
     }
     .reshape(&[rows.clone(), heads.clone(), width.clone()]);

@@ -98,7 +98,7 @@ use super::directory::{Park, Point};
 use super::map::LandingMap;
 use super::staging::Staged;
 use super::watcher::{MapStep, ParkFrom, ScratchGroup, Step, Steps, Unbegun, UnmapStep};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -596,6 +596,13 @@ pub(super) struct HostRecords {
     /// Optional per-stack home slot bases (populated on `Placer::Bank` so
     /// landings prefer `home(stack) + expert` when ready; empty on `HostTier`).
     homes: Vec<u32>,
+    /// `(layer, expert_count)` pairs for this group's member layers so
+    /// [`Self::restrict_owned_experts`] can recompute owned counts and
+    /// `lacking` idempotently even after records are kept or landing.
+    members: Vec<(usize, usize)>,
+    /// Unowned `(layer, expert)` pairs excluded on `P >= 2` static EP ranks
+    /// (empty when unsharded so [`Self::owns`] is a fast predicted branch).
+    unowned: HashSet<Staged>,
 }
 
 impl HostRecords {
@@ -612,6 +619,7 @@ impl HostRecords {
         (lent, reserve): (u32, usize),
         inbound: Arc<InboundTable>,
     ) -> Self {
+        let member_counts: Vec<(usize, usize)> = members.iter().map(|&(layer, experts, _)| (layer, experts)).collect();
         let lacking = members.iter().flat_map(|&(layer, experts, _)| (0..experts).map(move |expert| (layer, expert))).collect();
         let experts = members.iter().map(|&(_, experts, _)| experts).sum();
         let mut maps = vec![None; layers];
@@ -660,6 +668,8 @@ impl HostRecords {
             last_visits: (0..layers).collect(),
             protected_layers: Arc::from([]),
             homes: Vec::new(),
+            members: member_counts,
+            unowned: HashSet::new(),
         };
         assert!(lent <= records, "a tier lends {lent} of its {records} records");
         host.grow(0..records, 0);
@@ -690,9 +700,16 @@ impl HostRecords {
         })
     }
 
-    /// Whether every expert `0..experts` of `layer` is currently kept whole.
+    /// Whether `staged` is owned by this rank's host tier (always `true` when
+    /// unsharded).
+    #[inline]
+    fn owns(&self, staged: Staged) -> bool {
+        self.unowned.is_empty() || !self.unowned.contains(&staged)
+    }
+
+    /// Whether every owned expert in `0..experts` of `layer` is currently kept whole.
     pub fn layer_complete(&self, layer: usize, experts: usize) -> bool {
-        (0..experts).all(|expert| self.kept.contains_key(&(layer, expert)))
+        (0..experts).all(|expert| !self.owns((layer, expert)) || self.kept.contains_key(&(layer, expert)))
     }
 
     #[inline]
@@ -840,7 +857,9 @@ impl HostRecords {
             (left, entered) if left == entered => {}
             (left, entered) => {
                 if let Some(left) = left {
-                    self.lacking.insert(left);
+                    if self.owns(left) {
+                        self.lacking.insert(left);
+                    }
                     self.inbound.release(left);
                     if let Some(log) = &mut self.evicted_log {
                         if log.len() < MAX_EVICTED_LOG {
@@ -852,7 +871,9 @@ impl HostRecords {
                 }
                 // Whoever started its read claimed its word first.
                 if let Some(entered) = entered {
-                    assert!(self.lacking.remove(&entered), "{entered:?} is a lacked expert of the group's layers");
+                    if self.owns(entered) {
+                        assert!(self.lacking.remove(&entered), "{entered:?} is a lacked expert of the group's layers");
+                    }
                     assert!(self.inbound.claimed(entered), "{entered:?} enters a record unclaimed");
                 }
             }
@@ -1181,7 +1202,7 @@ impl HostRecords {
     /// Whether it keeps the seed.
     pub fn seeded(&mut self, record: u32, staged: Staged, read: Step, committed: bool, at: &Unbegun) -> bool {
         assert_eq!(self.records[record as usize], Host::Seeding { staged }, "the seed of {staged:?} retires from the record it took");
-        let keeps = committed && self.located(staged) == Located::Lacked && self.inbound.claim(staged);
+        let keeps = committed && self.owns(staged) && self.located(staged) == Located::Lacked && self.inbound.claim(staged);
         if !keeps {
             self.set(record, Host::Ready);
             return false;
@@ -1349,19 +1370,55 @@ impl HostRecords {
     }
 
     /// Restrict this tier's tracked expert set to static EP-owned ranges on
-    /// `P >= 2` ranks so `lacking`, `experts`, `covers()`, and background cover
-    /// never track or read unowned experts. Must run at load before any expert
-    /// is kept, landed, graced, or written back.
+    /// `P >= 2` ranks (or restore all experts when `owns` accepts every pair)
+    /// so `lacking`, `experts`, `covers()`, and background cover never track
+    /// or read unowned experts. Safe to call after whole-bank `keep_homes()`
+    /// or once background cover landings have already started: idle unheld
+    /// unprotected unowned records are released immediately, in-flight
+    /// landings drain cleanly on completion, and `lacking`/`experts`/`covers()`
+    /// stay exact.
     pub fn restrict_owned_experts(&mut self, owns: impl Fn(usize, usize) -> bool) {
-        assert!(
-            self.kept.is_empty()
-                && self.landing.is_empty()
-                && self.graced.is_empty()
-                && self.writing_back.is_empty(),
-            "restrict_owned_experts must run before any experts are kept or landed"
-        );
-        self.lacking.retain(|&(layer, expert)| owns(layer, expert));
-        self.experts = self.lacking.len();
+        self.unowned.clear();
+        let mut total = 0usize;
+        for &(layer, count) in &self.members {
+            total += count;
+            for expert in 0..count {
+                let staged = (layer, expert);
+                if !owns(layer, expert) {
+                    self.unowned.insert(staged);
+                }
+            }
+        }
+        self.experts = total - self.unowned.len();
+
+        let unowned_idle: Vec<(u32, Staged)> = (0..self.extent())
+            .filter_map(|record| match self.records[record as usize] {
+                Host::Kept(Whole { staged, holds: 0, .. })
+                    if !self.owns(staged) && !self.layer_protected(record) =>
+                {
+                    Some((record, staged))
+                }
+                _ => None,
+            })
+            .collect();
+        for (record, staged) in unowned_idle {
+            self.store(staged, None);
+            self.set(record, Host::Ready);
+        }
+
+        self.lacking.clear();
+        for &(layer, count) in &self.members {
+            for expert in 0..count {
+                let staged = (layer, expert);
+                if self.owns(staged)
+                    && !self.kept.contains_key(&staged)
+                    && !self.landing.contains_key(&staged)
+                    && !self.graced_by_staged.contains_key(&staged)
+                {
+                    self.lacking.insert(staged);
+                }
+            }
+        }
     }
 
     /// Whether the records past the lent ones are as many as the group's
@@ -1619,7 +1676,7 @@ impl HostRecords {
     /// Whether the write-back is kept (caller then calls [`Grant::map`]).
     pub fn written_back(&mut self, record: u32, staged: Staged, read: Option<Step>, kept: Kept, written: bool) -> bool {
         assert_eq!(self.records[record as usize], Host::WritingBack { staged }, "the write-back of {staged:?} ends from the record it took");
-        let keeps = written && self.located(staged) == Located::Lacked && self.inbound.claim(staged);
+        let keeps = written && self.owns(staged) && self.located(staged) == Located::Lacked && self.inbound.claim(staged);
         if !keeps {
             self.set(record, Host::Ready);
             return false;
@@ -1782,6 +1839,11 @@ impl HostRecords {
             panic!("{staged:?} lands into record {record}, which no landing took");
         };
         assert_eq!(landing, staged, "{staged:?} lands into the record taken for it");
+        if !self.owns(staged) && answer.is_none() && !self.layer_protected(record) {
+            self.store(staged, None);
+            self.set(record, Host::Ready);
+            return;
+        }
         let whole = Whole { staged, kept, read, holds: 0, from, transient };
         self.set(record, self.answering(whole, answer));
     }
@@ -1793,10 +1855,10 @@ impl HostRecords {
         self
     }
 
-    /// First ready record in this group (used as a cycle-breaking scratch slot
-    /// during idle-boundary rehoming).
-    pub fn first_ready(&self) -> Option<usize> {
-        self.ready.first().map(|&r| r as usize)
+    /// Ready records in this group (used to pick a non-destination cycle-breaking
+    /// scratch slot during idle-boundary rehoming).
+    pub fn ready_records(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ready.iter().map(|&r| r as usize)
     }
 
     /// Whether every home record in `0..total_experts` is backed and strictly
@@ -2080,10 +2142,15 @@ impl HostRecords {
 
     /// Select up to `self.reserve.max(1)` coldest unheld records (never lent
     /// records while `lending`) to immediately free for active `tier_copy_dma`
-    /// prefill demand when `self.ready.len() <= self.pool`, bypassing
-    /// `file_lacked` and `graced.len()` reserve gating.
+    /// prefill demand when `self.lacked() > 0 && self.ready.len() <= self.pool`,
+    /// bypassing `file_lacked` and `graced.len()` reserve gating.
+    ///
+    /// A complete host tier (`self.lacked() == 0`) can never receive a landing
+    /// and may have `POLICY_RESOLVED == 1` published on the device; evicting
+    /// from it mid-flight would violate `POLICY_RESOLVED == 1` on the very next
+    /// decode step.
     pub fn reclaim_victims_for_scratch_dma<K: Ord + Copy>(&self, rank: impl Rank<K>, lending: bool) -> Vec<(u32, Staged)> {
-        if self.has_ready_beyond_pool() {
+        if self.lacked() == 0 || self.has_ready_beyond_pool() {
             return Vec::new();
         }
         let need = self.reserve.max(1);
@@ -4477,6 +4544,123 @@ mod tests {
             lacking,
             vec![(0, 4), (0, 5), (0, 6), (0, 7), (1, 4), (1, 5), (1, 6), (1, 7)],
             "lacking must contain only owned experts"
+        );
+    }
+
+    #[test]
+    fn restrict_owned_experts_handles_kept_and_landing_entries_without_panicking() {
+        // Case A: whole-bank load (`keep_homes()` + `POLICY_WHOLE` protected layers)
+        // followed by `restrict_owned_experts` (P >= 2 streamed EP load).
+        let mut whole = HostRecords::new(
+            10,
+            2,
+            vec![(0, 4, None), (1, 4, None)],
+            Resolution::BeforeStamp,
+            (2, 0),
+            inbound(2),
+        );
+        whole.bind_protected_layers(Arc::from([AtomicBool::new(true), AtomicBool::new(true)]));
+        for layer in 0..2 {
+            for expert in 0..4 {
+                whole.keep((2 + layer * 4 + expert) as u32, (layer, expert));
+            }
+        }
+        assert!(whole.complete());
+        whole.restrict_owned_experts(|_layer, expert| (2..4).contains(&expert));
+        assert_eq!(whole.experts(), 4, "whole bank tracks only owned experts after restriction");
+        assert_eq!(whole.lacked(), 0, "all owned experts are already kept");
+        assert!(whole.complete(), "whole bank stays complete");
+        assert!(whole.covers(), "whole bank covers owned experts");
+
+        // Case B: partial bank where unowned and owned experts are already kept or
+        // in-flight landing when `restrict_owned_experts` runs.
+        let mut partial = HostRecords::new(
+            10,
+            2,
+            vec![(0, 4, None), (1, 4, None)],
+            Resolution::BeforeStamp,
+            (2, 0),
+            inbound(2),
+        );
+        let Claim::Taken(kept_unowned) = partial.claim_unconditional((0, 0), Taking::Ahead) else {
+            panic!("claim unowned kept");
+        };
+        partial.landed(kept_unowned.record(), (0, 0), None, Kept::Alone);
+        let Claim::Taken(kept_owned) = partial.claim_unconditional((0, 2), Taking::Ahead) else {
+            panic!("claim owned kept");
+        };
+        partial.landed(kept_owned.record(), (0, 2), None, Kept::Alone);
+        let Claim::Taken(landing_unowned) = partial.claim_unconditional((1, 0), Taking::Ahead) else {
+            panic!("claim unowned landing");
+        };
+        let Claim::Taken(landing_owned) = partial.claim_unconditional((1, 2), Taking::Ahead) else {
+            panic!("claim owned landing");
+        };
+
+        partial.restrict_owned_experts(|_layer, expert| (2..4).contains(&expert));
+        assert_eq!(partial.experts(), 4, "4 owned experts across 2 layers");
+        assert!(partial.covers(), "8 unlent records cover 4 owned experts");
+        assert_eq!(
+            partial.lacking_unskipped(|_| false).collect::<Vec<_>>(),
+            vec![(0, 3), (1, 3)],
+            "lacking must contain only owned experts not already kept or landing"
+        );
+        assert_eq!(
+            partial.located((0, 0)),
+            Located::Lacked,
+            "idle unowned kept record must be released immediately"
+        );
+        assert_eq!(partial.located((0, 2)), Located::Kept(kept_owned.record()));
+        assert_eq!(partial.located((1, 0)), Located::Landing);
+        assert_eq!(partial.located((1, 2)), Located::Landing);
+
+        // In-flight unowned landing finishing after restriction must release its
+        // slot cleanly without re-entering `lacking`.
+        partial.landed(landing_unowned.record(), (1, 0), None, Kept::Alone);
+        assert_eq!(partial.located((1, 0)), Located::Lacked);
+        assert_eq!(partial.lacked(), 2);
+
+        // In-flight owned landing finishing after restriction stays kept.
+        partial.landed(landing_owned.record(), (1, 2), None, Kept::Alone);
+        assert_eq!(partial.located((1, 2)), Located::Kept(landing_owned.record()));
+        assert_eq!(partial.lacked(), 2);
+
+        // Clearing restriction restores all unkept experts to `lacking`.
+        partial.restrict_owned_experts(|_, _| true);
+        assert_eq!(partial.experts(), 8);
+        assert_eq!(partial.lacked(), 6);
+    }
+
+    #[test]
+    fn reclaim_victims_for_scratch_dma_never_evicts_complete_settled_tier() {
+        // 1 layer with 4 experts, 6 records with 2 lent -> 4 unlent records.
+        // Once all 4 experts are kept outside `0..2`, the host tier is complete
+        // and settled (`POLICY_RESOLVED == 1`). Claiming the 2 lent records
+        // leaves `ready == 0 <= pool`, which previously tricked
+        // `reclaim_victims_for_scratch_dma` into evicting kept experts mid-flight
+        // and tripping the `POLICY_RESOLVED == 0` invariant on the next decode.
+        let mut host = HostRecords::new(
+            6,
+            2,
+            vec![(0, 4, None)],
+            Resolution::BeforeStamp,
+            (2, 0),
+            inbound(1),
+        );
+        for expert in 0..4 {
+            let Claim::Taken(grant) = host.claim_unconditional((0, expert), Taking::Ahead) else {
+                panic!("expected unconditional claim for expert {expert}");
+            };
+            host.landed(grant.record(), (0, expert), Some(1), Kept::Alone);
+        }
+        assert_eq!(host.lacked(), 0);
+        assert!(host.settled(), "all experts kept outside 0..lent");
+        let (ok, unmapped) = host.lease_records(ScratchGroup::at(2, 1), None, |_, _| 0u64, true, None);
+        assert!(ok && unmapped.is_empty());
+        assert!(!host.has_ready_beyond_pool(), "all unlent records hold experts and lent are claimed");
+        assert!(
+            host.reclaim_victims_for_scratch_dma(|_, _| 0u64, true).is_empty(),
+            "complete/settled host tier must never evict kept experts for scratch DMA"
         );
     }
 }

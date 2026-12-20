@@ -479,7 +479,7 @@ fn front_pass(request: RequestId, rows: &crate::Rows, pending: TokenId, position
         tokens: rows.tokens(pending),
         position,
         conditioning: None,
-        demand: crate::batching::Demand::SELECT | crate::batching::Demand::FEATURES | demand,
+        demand: crate::batching::Demand::SELECT | crate::batching::Demand::DEVICE_FEATURES | demand,
         select: vec![greedy(position)],
         committed: 1,
         prime: None,
@@ -658,12 +658,14 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 let operation = front_pass(request, &rows, exact, 2 + index, crate::batching::Demand::NONE);
                 let (mut pending, next, claimed) = launched(&mut domain, bindings, &[operation], backend);
                 let pending = pending.pop().expect("one pass");
-                assert_eq!(
-                    claimed,
-                    queued == 1 && guesses.is_empty(),
-                    "{backend:?} pass {index}: whether it claims the queued pass"
+                // With `two_row_pricing() == None`, `at_chain_depths` queues a
+                // depth-0 plain continuation (`at_plain`: no chain, no
+                // `DEVICE_FEATURES`), so a chained `front_pass` orphans it and
+                // runs as submitted.
+                assert!(
+                    !claimed,
+                    "{backend:?} pass {index}: a chained pass orphans a plain-queued continuation"
                 );
-                claimed_passes += usize::from(claimed);
                 let Outcome::Forward { rows: results, guesses: chain } = pending.outcome().clone() else {
                     panic!("{backend:?}: a pass's outcome")
                 };
@@ -691,13 +693,54 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 two_row.guessed(chain);
                 bindings = next;
             }
+            // Follow with plain decode passes: with `two_row_pricing() == None`,
+            // `at_chain_depths` stripped the queued continuation to `at_plain`,
+            // so a matching plain pass claims the queued successor and emits the
+            // same tokens as unpipelined decode.
+            let mut tail = Vec::new();
+            for offset in 0..2 {
+                let position = 2 + DEPTHS.len() + offset;
+                let queued = domain.queued_steps();
+                if lookahead {
+                    assert!(queued <= 1, "{backend:?} plain tail {offset}: at most one pass queued");
+                } else {
+                    assert_eq!(queued, 0, "{backend:?} plain tail {offset}: no pass is queued");
+                }
+                let plain = Operation::Forward {
+                    request,
+                    kind: WorkKind::Decode,
+                    tokens: vec![exact],
+                    position,
+                    conditioning: None,
+                    demand: crate::batching::Demand::SELECT,
+                    select: vec![greedy(position)],
+                    committed: 1,
+                    prime: None,
+                    front: Vec::new(),
+                    chain: None,
+                };
+                let (mut pending, next, claimed) = launched(&mut domain, bindings, &[plain], backend);
+                let pending = pending.pop().expect("one plain pass");
+                assert_eq!(
+                    claimed,
+                    queued == 1,
+                    "{backend:?} plain tail {offset}: a plain pass claims the plain-queued successor"
+                );
+                claimed_passes += usize::from(claimed);
+                exact = TokenId(selected_token(pending.outcome(), backend));
+                domain
+                    .reconcile(pending, PhysicalDecision::rows(1))
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                tail.push(exact);
+                bindings = next;
+            }
             if lookahead {
                 assert!(
                     queued_passes >= DEPTHS.len() - 3,
                     "{backend:?}: lookahead queued most passes ({queued_passes}/{})",
                     DEPTHS.len() - 1
                 );
-                assert!(claimed_passes > 0, "{backend:?}: at least one exact-only pass claimed its queued successor");
+                assert!(claimed_passes > 0, "{backend:?}: at least one plain pass claimed its queued successor");
             }
             // The guesses the verdicts judged and those that stood, by kind
             // and by depth.
@@ -733,7 +776,7 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert_eq!(verdicts(&domain), (judged, stood, judged_at, stood_at), "{backend:?}: each verdict judged its own pass");
-            passes
+            (passes, tail)
         };
         assert_eq!(passes(true), passes(false), "{backend:?}: pipelined passes run and emit as the same passes unpipelined");
     }
@@ -1907,8 +1950,18 @@ fn shrunk_bank_scores_as_resident(
                 match domain.shrink_expert_bank_to(&mut bindings, crate::BankHolding::Experts, to, wake).unwrap() {
                     crate::BankStep::Begun(_) => {
                         shrinks += 1;
-                        first_shrink.get_or_insert((steps.len() as u64, domain.resident_decodes()));
                         while domain.advance_expert_bank(crate::CompletionWake::new(|| {})).unwrap().is_none() {}
+                        // On `Placer::Bank` (Metal), a whole bank holds
+                        // `group_tier_reserve` unoccupied `Host::Ready` records
+                        // alongside every home expert, so an initial 1-slot
+                        // shrink may trim only reserve records while all layers
+                        // remain resident at home (`whole_bank_resident()`).
+                        // Record the transition once a shrink actually drops
+                        // whole-bank residency; no step after that may run the
+                        // resident forms.
+                        if !domain.whole_bank_resident() {
+                            first_shrink.get_or_insert((steps.len() as u64, domain.resident_decodes()));
+                        }
                         let priced = domain.expert_costs().map(|costs| costs.slots as u64);
                         assert_eq!(priced, domain.expert_bank_slots(), "{test}: the record counts misses at the bank's slots");
                     }
@@ -2074,19 +2127,22 @@ fn chained_prompts_at_pass(
     }
     let mut steps = Vec::new();
     let mut selected = Vec::new();
+    let stride = domain.prompt_group_places().get();
     for &request in &requests {
         for chunk in 0..chunks {
-            // A chain opens at every capacity-th chunk, of the chunks
-            // planned behind it; its holder claims the rest.
-            let opens = chunk % chain_capacity == 0;
+            // A chain opens at every `stride`-th chunk (`prompt_group_places`,
+            // which is 1 for a whole-resident elastic bank and
+            // `min(chain_capacity, pass)` otherwise), of the chunks planned
+            // behind it; its holder claims the rest.
+            let opens = chunk % stride == 0;
             if opens {
                 domain.plan_successors(
-                    (chunk + 1..chunks.min(chunk + chain_capacity))
+                    (chunk + 1..chunks.min(chunk + stride))
                         .map(|next| prompt_chunk(request, next, chunks, rows))
                         .collect(),
                 );
             }
-            if chain_capacity > 1 {
+            if stride > 1 {
                 assert_eq!(domain.chain_holder().is_some(), !opens);
             }
             let (outcome, returned) = run(
@@ -2178,6 +2234,12 @@ fn a_chain_of_prompt_chunks_equals_its_chunks_one_step_at_a_time() {
         return;
     }
     let (directory, definition, package) = fixture("chain-steps");
+    let mut long = (*definition).clone();
+    long.decoder.context_limit = long
+        .decoder
+        .context_limit
+        .max((4 * CHUNK_ROWS + 2).next_power_of_two() as u64);
+    let definition = Rc::new(long);
     for (requests, chunks) in [(1, 2), (1, 4), (3, 4)] {
         let prompts = Prompts {
             requests,

@@ -4917,13 +4917,19 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
             for sync in after_transfers {
                 if let Some((event, value)) = sync.metal_wait() {
                     batch
-                        .wait_event(event, value)
+                        .wait_device_event(event, value)
                         .map_err(CallError::Execution)
                         .map_err(EncodeFailure::uncommitted)?;
                 }
             }
             let mut typed = Vec::new();
+            let first_wait_boundary = (0..=list.count()).find(|&b| {
+                list.timelines(b)
+                    .iter()
+                    .any(|op| op.action == timeline::TimelineAction::Wait)
+            });
             let timelines = |batch: &mut seismic_metal::DirectBatch, boundary: usize| {
+                let mut boundary_has_signal = false;
                 for operation in list.timelines(boundary) {
                     let timeline::TimelineKind::Metal(timeline) = operation.timeline.kind() else {
                         unreachable!("a run binds timelines of its own device");
@@ -4933,9 +4939,22 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                             .wait_event(&timeline.gate, operation.value)
                             .map_err(CallError::Execution)?,
                         timeline::TimelineAction::Signal => {
-                            batch.signal_event(&timeline.reached, operation.value)
+                            boundary_has_signal = true;
+                            batch.signal_event(&timeline.reached, operation.value);
                         }
                     }
+                }
+                // On Apple Silicon Metal, `encodeSignalEvent` inside a command
+                // buffer is not delivered to the host until that command buffer
+                // finishes. When a batch signals the host strictly before its
+                // first host gate (e.g. `selection_notice` -> `Signal(notice)`
+                // followed by `Block 0` and `Wait(stored.gate)`), flush the
+                // command buffer now so the host wakes immediately and overlaps
+                // `Block 0` instead of stalling behind it.
+                if boundary_has_signal
+                    && first_wait_boundary.is_some_and(|wait_boundary| boundary < wait_boundary)
+                {
+                    batch.flush().map_err(CallError::Execution)?;
                 }
                 Ok::<(), CallError>(())
             };

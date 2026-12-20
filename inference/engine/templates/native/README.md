@@ -214,6 +214,70 @@ into `{"type": "image"}` (#520). When typed `media_marker` parts carry custom ou
 substitutes each template-emitted image placeholder with its sentinel in prompt order, and unmasks
 literal text verbatim.
 
+Patch 0045 composes `response_format` (`json_schema` and `json_object`) with `tools` across all 17
+C++ format builders (the 16 specialized handlers and the generic differential autoparser) (#644).
+Under `tool_choice == NONE` (or without tools), turns remain `reasoning? + response_format`; under
+`tool_choice == REQUIRED`, turns require `reasoning? + tool_calls(1+)` with no `response_format`,
+free-text preamble, or unclosed reasoning (and the autoparser leaves `grammar` empty instead of
+falling back to a `response_format`-only grammar when the template lacks tool support); under
+`tool_choice == AUTO` with a JSON output schema, turns compose `reasoning? + (tool_calls(1+) |
+response_format)` with no free-text preamble or unclosed reasoning, preserving zero character
+lexemes and monotonic byte-by-byte streaming. It adds standalone and composed `response_format`
+support to the five handlers that previously lacked it (`muse-glimmer.cpp`, `kimi-k2.cpp`,
+`kimi-k3.cpp`, `functionary-v3-2.cpp`, `gigachat-v3.cpp`), standardizes `has_json_schema(inputs)`
+in `common/parsers/parsers.h` so empty `{}` schemas are handled uniformly, fences the
+`response_format` branch for bare-JSON `JSON_NATIVE` autoparser templates (`trigger_marker.empty()`)
+to eliminate GBNF overlap and streaming retraction, omits redundant leading `space` in
+`standard_json_tools` when `section_start` is empty and redundant adjacent `space`/recipient
+wildcards in `muse-glimmer.cpp`, aligns Gemma 4's `REQUIRED` PEG parser with its GBNF, and gates
+DeepSeek V4/V4.1 `response_format` Jinja context injection on `!require_tools`.
+
+Patch 0046 removes redundant trailing/surrounding `space` around greedy `until`/`until_one_of`
+scanners in `qwen3-coder.cpp`, `deepseek.cpp`, `gigachat-v3.cpp`, and `minicpm5.cpp`, and filters
+subsumed superstring delimiters in `gbnf_excluding_grammar` (`common/peg-parser.cpp`). Appending
+`space` after a scanner that already matches all whitespace (or keeping a superstring delimiter
+starting with `\n\n` alongside its suffix) creates an ambiguous whitespace DFA state that defeats
+llguidance's `bias_cache` and `SlicedBiasComputer` on every whitespace/content transition.
+
+Patch 0047 adds Mistral 5 ("NemoChonk", Tekken v15) detection, `enable_thinking: false` handling,
+and media-marker masking in `common/chat.cpp` and `common/parsers/ministral3.cpp`. Templates
+carrying `[MODEL_SETTINGS]` and `[CALL_ID]` route through the Ministral 3 parser with
+`MODEL_SETTINGS` JSON-schema injection, closed-prefix `[THINK][/THINK]` prefill with reasoning
+extraction disabled when `enable_thinking` is explicitly `false`, and recursive key+value `[IMG]`
+masking across `messages`, `tools`, `additional_context`, and `extra_context` with exact
+placeholder-count verification so literal `[IMG]` text inside user messages or `json_schema`
+definitions cannot collide with typed image placeholders.
+
+Patch 0048 writes a float as Python does, as upstream's `77390baa1` and `ad10e73c0` (llama.cpp PRs
+#30362 and #33820) do: the shortest digits that read back as the same value, with `.0` on a whole
+number, in `tojson`, the `string` filter, `{{ x }}`, `~` and `join`. The extracted revision wrote six
+significant digits in `tojson` and `string` (`126.9779692` became `126.978`, `1234567.89` became
+`1.23457e+06`, `2.0` became `2`) and six decimals in output (`1.5e-07` became `0.0`), so a float in
+a tool definition or in the arguments of a tool call in the history reached the model as another
+number.
+
+Patch 0049 updates `common/parsers/muse-glimmer.cpp` for Muse Glimmer 1.5. Its template introduces
+a `to=commentary<|message|>...<|eom|>` recipient for user-visible intermediate updates before or
+between tool calls (parsed as `content` alongside `to=self` reasoning, admitted in the tool
+grammar, and excluded from tool grammar triggers alongside `self` and `user`), and replaces
+`reasoning_strength` with a closed `reasoning_effort` domain (`low`, `medium`, `high`, `xhigh`)
+that rejects `"none"`, so disabling reasoning on a template reading `reasoning_effort` passes
+`"low"` instead of `reasoning_strength="none"` while still opening ` to=user<|message|>` when no
+tools are callable.
+
+Patch 0050 lists `enable_thinking` among the Ministral 3 handler's context variables beside
+`reasoning_effort`. Patch 0047 handles `enable_thinking: false` in the handler, not in the template,
+so reasoning inspection never probed the switch on a template such as Mistral 5's, and a request
+to disable reasoning was refused as unsupported.
+
+Patch 0051 implements `map` with a filter name, as upstream's `59695669f` (llama.cpp PR #24033)
+does: `types | map('upper')` applies the named filter to each item, with the arguments after the
+name as the filter's own. The extracted revision implemented only `map(attribute=...)` and refused
+the filter form (`map: filter-mapping not implemented`), so a template using it did not render.
+Gemma 4's writes the item types of an array parameter with `map('upper')` when a tool lists several
+(`"items": {"type": ["string", "null"]}`), and every request carrying such a tool failed. The
+keyword-argument validation the same upstream commit adds to other filters is not ported.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

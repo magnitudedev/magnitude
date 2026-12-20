@@ -32,8 +32,11 @@ use seismic_compiler::errors::{ExecutionError, RefusalReading};
 use seismic_memory::entry::{CarvableCharge, Carved, Change, Charge, Entry, Store, Wiring};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-/// Every allocation starts at least this aligned.
-const MINIMUM_ALIGNMENT: u64 = 16;
+/// Every allocation starts at least this aligned (256 bytes, matching CUDA and
+/// Vulkan's spec maximum `nonCoherentAtomSize`, so independent host-shared and
+/// device buffers suballocated from the same block never share a CPU/GPU cache
+/// line).
+const MINIMUM_ALIGNMENT: u64 = 256;
 /// Practical simultaneous `VkDeviceMemory` object budget used to floor
 /// `least_object` when a driver advertises a huge `maxMemoryAllocationCount`
 /// (such as `u32::MAX` on AMDVLK, RADV, and Mesa ANV). Matches Vulkan's
@@ -69,7 +72,7 @@ impl MemoryStores {
     fn pool(&self, pool: &Pool, candidate: &PoolType) -> &Arc<dyn Store> {
         match pool.charged {
             Charged::Staging => &self.host,
-            Charged::Kind => self.kind(candidate.kind),
+            Charged::Kind | Charged::Arguments => self.kind(candidate.kind),
         }
     }
 
@@ -140,6 +143,12 @@ enum Held {
 /// driver's, of these bytes, admitted by none.
 enum Holding<'c> {
     Charged(&'c Change, Charge),
+    /// A mandatory submission block (`Charged::Staging` / `Charged::Arguments`)
+    /// drawing from the heap's pre-reserved `submit_reserve`: hard hardware
+    /// minimums and driver alignment padding record via `took_more` if the
+    /// ledger's `allocatable` (which excludes `submit_reserve`) is exhausted,
+    /// while soft packing (`grow_soft`) remains strictly best-effort.
+    Mandatory(&'c Change, Charge),
     /// A pool block whose first allocation's `bytes` are charged directly to
     /// the caller's entry (`first`, drawing on its already-committed claim)
     /// and whose uncarved remainder is charged to the store's `own` entry.
@@ -150,7 +159,7 @@ enum Holding<'c> {
 impl Holding<'_> {
     fn bytes(&self) -> u64 {
         match self {
-            Self::Charged(_, charge) => charge.bytes(),
+            Self::Charged(_, charge) | Self::Mandatory(_, charge) => charge.bytes(),
             Self::ChargedWithFirst(_, remainder, first) => {
                 remainder
                     .bytes()
@@ -161,15 +170,44 @@ impl Holding<'_> {
         }
     }
 
-    /// Take `bytes` more.
-    fn grow(&mut self, bytes: u64) -> Result<(), ExecutionError> {
+    /// Take `bytes` more for mandatory hardware minimums (`hard_least_object`).
+    /// Mandatory submission blocks record via `took_more` if ledger headroom is
+    /// exhausted so pre-reserved `submit_reserve` allocations never deadlock.
+    fn grow_hard(&mut self, bytes: u64) -> Result<(), ExecutionError> {
         if bytes == 0 {
             return Ok(());
         }
         match self {
-            Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::Charged(change, charge) => charge.grow(change, bytes).map_err(ExecutionError::from),
+            Self::Mandatory(change, charge) => {
+                if charge.grow(change, bytes).is_err() {
+                    charge.took_more(change, bytes);
+                }
+                Ok(())
+            }
             Self::ChargedWithFirst(change, remainder, _) => {
-                remainder.grow(*change, bytes).map_err(ExecutionError::from)
+                remainder.grow(change, bytes).map_err(ExecutionError::from)
+            }
+            Self::Driver(held) => {
+                *held += bytes;
+                Ok(())
+            }
+        }
+    }
+
+    /// Take `bytes` more for best-effort soft packing (`least_object`): never
+    /// bypasses ledger admission even for mandatory submission blocks so
+    /// submission-reserve blocks stay tightly sized when VRAM is full.
+    fn grow_soft(&mut self, bytes: u64) -> Result<(), ExecutionError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Charged(change, charge) | Self::Mandatory(change, charge) => {
+                charge.grow(change, bytes).map_err(ExecutionError::from)
+            }
+            Self::ChargedWithFirst(change, remainder, _) => {
+                remainder.grow(change, bytes).map_err(ExecutionError::from)
             }
             Self::Driver(held) => {
                 *held += bytes;
@@ -180,18 +218,24 @@ impl Holding<'_> {
 
     /// Charge mandatory driver alignment padding (`VkMemoryRequirements::size`
     /// beyond usable buffer bytes). When the first allocation is already
-    /// admitted (`ChargedWithFirst`), fall back to recording the padding on
-    /// the block's `own` entry rather than refusing the admitted allocation
-    /// (matching CUDA's `charge_block_for` granularity rounding).
+    /// admitted (`ChargedWithFirst`) or is a mandatory submission block
+    /// (`Mandatory`), fall back to recording the padding on `own` rather than
+    /// refusing the allocation (matching CUDA's `charge_block_for` rounding).
     fn grow_padding(&mut self, bytes: u64) -> Result<(), ExecutionError> {
         if bytes == 0 {
             return Ok(());
         }
         match self {
-            Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::Charged(change, charge) => charge.grow(change, bytes).map_err(ExecutionError::from),
+            Self::Mandatory(change, charge) => {
+                if charge.grow(change, bytes).is_err() {
+                    charge.took_more(change, bytes);
+                }
+                Ok(())
+            }
             Self::ChargedWithFirst(change, remainder, _) => {
-                if remainder.grow(*change, bytes).is_err() {
-                    remainder.took_more(*change, bytes);
+                if remainder.grow(change, bytes).is_err() {
+                    remainder.took_more(change, bytes);
                 }
                 Ok(())
             }
@@ -204,7 +248,9 @@ impl Holding<'_> {
 
     fn held(self) -> (Held, Option<Carved>) {
         match self {
-            Self::Charged(_, charge) => (Held::Charged(charge.into_carvable()), None),
+            Self::Charged(_, charge) | Self::Mandatory(_, charge) => {
+                (Held::Charged(charge.into_carvable()), None)
+            }
             Self::ChargedWithFirst(_, remainder, first) => {
                 let (carvable, carved) = remainder.into_carvable_with_first(first);
                 (Held::Charged(carvable), Some(carved))
@@ -286,12 +332,18 @@ pub(crate) struct Pool {
     blocks: Mutex<Vec<Arc<Block>>>,
 }
 
-/// Which store a pool's blocks lie in.
+/// Which store a pool's blocks lie in and whether they are mandatory
+/// submission overhead drawing from `submit_reserve`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Charged {
-    /// Each block's kind's.
+    /// Each block's kind's store, subject to physical heap reserves.
     Kind,
-    /// Host RAM's: staging is host RAM's whatever heap it is on.
+    /// Mandatory shader-addressable submission argument chunks: charged to
+    /// each block's kind's store and allowed to draw from the heap's
+    /// pre-reserved `submit_reserve` rather than being blocked by it.
+    Arguments,
+    /// Host RAM's: staging is host RAM's whatever heap it is on, and may draw
+    /// from the heap's pre-reserved `submit_reserve`.
     Staging,
 }
 
@@ -302,9 +354,16 @@ impl Charged {
     /// staging BOs into their global BO list.
     fn shader_addressable(self) -> bool {
         match self {
-            Self::Kind => true,
+            Self::Kind | Self::Arguments => true,
             Self::Staging => false,
         }
+    }
+
+    /// Whether blocks of this pool are mandatory submission infrastructure
+    /// (`Charged::Staging` / `Charged::Arguments`) carved into each heap's
+    /// `submit_reserve` (`non_device_local_room_at`).
+    fn mandatory_submission(self) -> bool {
+        matches!(self, Self::Staging | Self::Arguments)
     }
 }
 
@@ -351,6 +410,10 @@ pub(crate) struct DevicePools {
     pools: Mutex<Vec<Arc<Pool>>>,
     /// Host-visible staging for transfers of unmapped device storage.
     staging: Arc<Pool>,
+    /// Dedicated mandatory submission pool for shader-addressable command
+    /// argument chunks (`ARGUMENT_CHUNK_BYTES`), drawing from `submit_reserve`
+    /// without exposing `Charged::Arguments` to general user uploads.
+    arguments: Arc<Pool>,
     /// The backend's own device and upload storage, as the placement rule
     /// places them.
     device: Arc<Pool>,
@@ -361,10 +424,17 @@ impl DevicePools {
     pub(crate) fn new(memory: &Memory) -> Result<Self, String> {
         let device = Arc::new(new_pool(&memory.layout, &memory.device_kinds, Charged::Kind, memory.storage_memory_type_bits)?);
         let upload = Arc::new(new_pool(&memory.layout, &memory.upload_kinds, Charged::Kind, memory.storage_memory_type_bits)?);
+        let arguments = Arc::new(new_pool(
+            &memory.layout,
+            &memory.upload_kinds,
+            Charged::Arguments,
+            memory.storage_memory_type_bits,
+        )?);
         let staging = Arc::new(new_pool(&memory.layout, &[memory.staging_kind], Charged::Staging, memory.staging_memory_type_bits)?);
         Ok(Self {
             pools: Mutex::new(vec![device.clone(), upload.clone()]),
             staging,
+            arguments,
             device,
             upload,
         })
@@ -386,6 +456,10 @@ impl DevicePools {
 
     pub(crate) fn upload(&self) -> &Arc<Pool> {
         &self.upload
+    }
+
+    pub(crate) fn arguments(&self) -> &Arc<Pool> {
+        &self.arguments
     }
 
     pub(crate) fn device(&self) -> &Arc<Pool> {
@@ -416,6 +490,11 @@ pub(crate) struct Memory {
     /// The heaps of the device's own memory, whose usage its memory budget
     /// reads.
     device_heaps: Vec<u32>,
+    /// Structural aggregate pool ceiling across `device_heaps` when the kernel
+    /// driver enforces a shared pool smaller than the sum of overlapping Vulkan
+    /// heaps (e.g. Linux `amdgpu` APUs where Mesa RADV exposes overlapping GTT
+    /// and VRAM+GTT heaps over one `vram_total + gtt_total` TTM pool, #492/#612).
+    aggregate_pool_cap: Option<u64>,
     /// The non-device-local heap that discrete `Contract::Shared` host-tier
     /// pool blocks allocate from, when distinct from `device_heaps`.
     host_tier_heap: Option<u32>,
@@ -620,9 +699,16 @@ impl Drop for Transition<'_> {
     }
 }
 
-/// The bytes of `layout`'s heaps together.
+/// The bytes of `layout`'s usable heaps together (excluding protected-only or
+/// otherwise unusable heaps that cannot back ordinary buffers).
 fn heap_bytes(layout: &crate::MemoryLayout) -> Result<u64, String> {
-    layout.heaps.iter().try_fold(0u64, |sum, heap| sum.checked_add(heap.bytes)).ok_or_else(|| "the device's heaps' bytes overflow".to_owned())
+    layout
+        .heaps
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| layout.heap_usable(*index))
+        .try_fold(0u64, |sum, (_, heap)| sum.checked_add(heap.bytes))
+        .ok_or_else(|| "the device's heaps' bytes overflow".to_owned())
 }
 
 /// The least bytes of each memory object of the device `info` describes:
@@ -698,29 +784,32 @@ impl Memory {
             .collect();
         let storage_memory_type_bits = buffer_memory_type_bits(device, &families, true);
         let staging_memory_type_bits = buffer_memory_type_bits(device, &families, false);
-        let staging_kind = select_staging_kind(&info.allocation.host, staging_memory_type_bits)
+        let staging_kind = select_staging_kind(layout, &info.allocation.host, staging_memory_type_bits)
             .ok_or("no host staging memory type can back a staging buffer")?;
         let kinds = crate::topology::kinds(info);
         let placed = |contract| {
-            let kinds = seismic_topology::place(&kinds, info.device_type.memory_is_host(), contract);
-            let _ = new_pool(layout, &kinds, Charged::Kind, storage_memory_type_bits)?;
-            Ok::<Vec<u32>, String>(kinds)
+            let placed_kinds = seismic_topology::place(&kinds, info.device_type.memory_is_host(), contract);
+            let resolved = resolve_pool_types(layout, &placed_kinds, storage_memory_type_bits)?;
+            Ok::<Vec<u32>, String>(resolved.into_iter().map(|pt| pt.kind).collect())
         };
         let (device_kinds, upload_kinds) = (
             placed(seismic_topology::Contract::DeviceOnly)?,
             placed(seismic_topology::Contract::Upload)?,
+        );
+        let device_heaps = select_storage_device_heaps(
+            layout,
+            &info.allocation.device_heaps,
+            storage_memory_type_bits,
         );
         let host_tier_heap = seismic_topology::place(
             &kinds,
             info.device_type.memory_is_host(),
             seismic_topology::Contract::Shared,
         )
-        .first()
-        .map(|&kind| layout.types[kind as usize].heap)
-        .filter(|heap| {
-            !info.allocation.device_heaps.contains(heap)
-                && !layout.heaps[*heap as usize].device_local
-        });
+        .into_iter()
+        .find_map(|kind| pool_type(layout, kind, storage_memory_type_bits).ok())
+        .map(|pt| pt.heap)
+        .filter(|heap| !device_heaps.contains(heap) && !layout.heaps[*heap as usize].device_local);
         let _ = new_pool(layout, &[staging_kind], Charged::Staging, staging_memory_type_bits)?;
         let (heaps, object_limit) = (heap_bytes(layout)?, info.limits.max_memory_allocations);
         let hard_least_object = heaps.div_ceil(object_limit);
@@ -737,9 +826,14 @@ impl Memory {
             .heaps
             .iter()
             .enumerate()
-            .filter(|(_, h)| !h.device_local)
+            .filter(|(i, h)| !h.device_local && layout.heap_usable(*i))
             .map(|(i, _)| initial_budgets[i].usage)
             .sum();
+        let aggregate_pool_cap = if info.device_type.memory_is_host() && device_heaps.len() > 1 {
+            linux_drm_aggregate_pool_cap(info.pci)
+        } else {
+            None
+        };
         let memory = Self {
             device_kinds,
             upload_kinds,
@@ -748,7 +842,8 @@ impl Memory {
             storage_memory_type_bits,
             staging_memory_type_bits,
             families,
-            device_heaps: info.allocation.device_heaps.clone(),
+            device_heaps,
+            aggregate_pool_cap,
             host_tier_heap,
             is_wddm: info.device_type != crate::DeviceType::Cpu && info.luid.is_some(),
             block_cap,
@@ -902,6 +997,7 @@ impl Memory {
             self.is_unified_multi_heap(),
             self.device_local_bytes(),
             self.least_object,
+            self.aggregate_pool_cap,
             unshown_beyond,
             additional_driver,
             snap.local_eviction,
@@ -952,10 +1048,10 @@ impl Memory {
     /// Admissible headroom on `candidate`'s heap for a new block of `pool`,
     /// derived from one coherent transition-quiet [`ReconcileSnapshot`] so
     /// physical hard admission never mixes `heap_budgets` with mismatched live
-    /// per-heap or aggregate counters. Mandatory submission staging
-    /// (`Charged::Staging`) may draw from the heap's submission reserve;
-    /// storage pools (`Charged::Kind`) respect the physical heap reserve on
-    /// both `passable` and `last` candidates.
+    /// per-heap or aggregate counters. Mandatory submission pools
+    /// (`Charged::Staging` and `Charged::Arguments`) may draw from the heap's
+    /// submission reserve; storage pools (`Charged::Kind`) respect the physical
+    /// heap reserve on both `passable` and `last` candidates.
     fn candidate_block_room(
         &self,
         pool: &Pool,
@@ -964,10 +1060,17 @@ impl Memory {
     ) -> u64 {
         let heap_index = candidate.heap as usize;
         let heap = snap.budgets[heap_index];
-        if matches!(pool.charged, Charged::Staging) {
-            return heap.budget.saturating_sub(heap.usage);
+        if pool.charged.mandatory_submission() {
+            let heap_size = self.layout.heaps[heap_index].bytes;
+            let effective_budget = if heap.budget > 0 {
+                heap.budget.min(heap_size)
+            } else {
+                heap_size
+            };
+            return effective_budget.saturating_sub(heap.usage);
         }
-        self.non_device_local_block_room_in(candidate.heap, snap)
+        let room = self
+            .non_device_local_block_room_in(candidate.heap, snap)
             .unwrap_or_else(|| {
                 let device_usage = self
                     .device_heaps
@@ -990,7 +1093,20 @@ impl Memory {
                     .saturating_sub(unshown_beyond)
                     .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver));
                 apply_local_eviction(room, snap.local_eviction)
-            })
+            });
+        if self.device_heaps.contains(&candidate.heap) {
+            if let Some((agg_room, _, _)) = aggregate_pool_room(
+                self.aggregate_pool_cap,
+                &self.device_heaps,
+                &snap.budgets,
+                &snap.heap_held,
+                self.device_local_bytes(),
+                self.least_object,
+            ) {
+                return room.min(agg_room);
+            }
+        }
+        room
     }
 
     /// The heaps' budgets, and the reading of the device heaps' usage
@@ -1041,7 +1157,7 @@ impl Memory {
                         .heaps
                         .iter()
                         .enumerate()
-                        .filter(|(_, h)| !h.device_local)
+                        .filter(|(i, h)| !h.device_local && self.layout.heap_usable(*i))
                         .fold((0u64, 0u64), |(held_acc, usage_acc), (i, _)| {
                             (
                                 held_acc.saturating_add(heap_held[i]),
@@ -1226,6 +1342,7 @@ impl Memory {
         let shader_addressable = pool.charged.shader_addressable();
         // The hard minimum a new block of the allocation must hold.
         let least = bytes.max(self.hard_least_object);
+        let mandatory_submission = pool.charged.mandatory_submission();
         let charge = |candidate: &PoolType, room: u64| -> Result<Holding<'_>, ExecutionError> {
             let own = stores.pool(pool, candidate).own();
             match entry {
@@ -1246,25 +1363,39 @@ impl Memory {
                     }
                     Ok(Holding::ChargedWithFirst(&change, remainder, first))
                 }
-                None => {
-                    let mut charged = charge_block(&change, &own, largest, self.block_cap, bytes, 1)?;
-                    let trim = trim_for_room(charged.bytes(), least, room, dedicated);
-                    if trim > 0 {
-                        charged.shrink(&change, trim);
-                    }
-                    Ok(Holding::Charged(&change, charged))
-                }
+                None => charge_pool_block_unowned(
+                    &change,
+                    &own,
+                    largest,
+                    self.block_cap,
+                    bytes,
+                    least,
+                    room,
+                    dedicated,
+                    mandatory_submission,
+                ),
             }
         };
-        let mandatory_submission = matches!(pool.charged, Charged::Staging);
-        for candidate in &pool.passable {
+        for (idx, candidate) in pool.passable.iter().enumerate() {
             let room = self.candidate_block_room(pool, candidate, &snap);
             if least > room {
                 continue;
             }
             let holding = match charge(candidate, room) {
                 Ok(holding) => holding,
-                Err(error) if error.capacity_refusal().is_some() => continue,
+                Err(error) if error.capacity_refusal().is_some() => {
+                    let cand_store = stores.pool(pool, candidate);
+                    let any_distinct_remaining = pool.passable[idx + 1..]
+                        .iter()
+                        .chain(std::iter::once(&pool.last))
+                        .any(|other| !Arc::ptr_eq(cand_store, stores.pool(pool, other)));
+                    if !should_fallback_on_charge_refusal(any_distinct_remaining) {
+                        let error = self.tag_heap_refusal(candidate.heap, error);
+                        self.log_terminal_refusal("pool_block", *candidate, least, &snap.budgets, &error);
+                        return Err(error);
+                    }
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             match create_block(
@@ -1277,8 +1408,14 @@ impl Memory {
                 holding,
             ) {
                 Ok(created) => return Ok(created),
-                Err(error) if error.capacity_refusal().is_some() => {}
-                Err(error) => return Err(error),
+                Err(error) if !should_fallback_on_block_error(&error) => {
+                    if error.capacity_refusal().is_some() {
+                        let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                        self.log_terminal_refusal("pool_block", *candidate, least, &fresh, &error);
+                    }
+                    return Err(error);
+                }
+                Err(_) => {}
             }
         }
         let room = self.candidate_block_room(pool, &pool.last, &snap);
@@ -1374,20 +1511,35 @@ impl Memory {
     /// device-local heaps so spill skips a full carve-out heap without
     /// hammering `vkAllocateMemory`.
     fn passable_heap_room(&self, heap: u32, budgets: &[crate::HeapBudget]) -> u64 {
-        if let Some(room) = self.non_device_local_room(heap, budgets) {
-            return room.available;
+        let room = if let Some(room) = self.non_device_local_room(heap, budgets) {
+            room.available
+        } else {
+            let heap_index = heap as usize;
+            let reported = budgets[heap_index];
+            let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+            let reserve = self.device_local_submit_reserve(self.layout.heaps[heap_index].bytes, reported.budget);
+            passable_device_local_block_room(
+                self.layout.heaps[heap_index].bytes,
+                reported.budget,
+                reported.usage,
+                tracked,
+                reserve,
+            )
+        };
+        if self.device_heaps.contains(&heap) {
+            let held: Vec<u64> = self.heap_blocks.iter().map(|b| b.load(Ordering::SeqCst)).collect();
+            if let Some((agg_room, _, _)) = aggregate_pool_room(
+                self.aggregate_pool_cap,
+                &self.device_heaps,
+                budgets,
+                &held,
+                self.device_local_bytes(),
+                self.least_object,
+            ) {
+                return room.min(agg_room);
+            }
         }
-        let heap_index = heap as usize;
-        let reported = budgets[heap_index];
-        let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
-        let reserve = self.device_local_submit_reserve(self.layout.heaps[heap_index].bytes, reported.budget);
-        passable_device_local_block_room(
-            self.layout.heaps[heap_index].bytes,
-            reported.budget,
-            reported.usage,
-            tracked,
-            reserve,
-        )
+        room
     }
 
     /// Live headroom details for additional dedicated pool blocks on any
@@ -1415,12 +1567,7 @@ impl Memory {
     }
 
     fn device_local_bytes(&self) -> u64 {
-        self.layout
-            .heaps
-            .iter()
-            .filter(|h| h.device_local)
-            .map(|h| h.bytes)
-            .sum()
+        self.layout.device_local_bytes()
     }
 
     fn non_device_local_submit_reserve(&self) -> u64 {
@@ -1442,7 +1589,14 @@ impl Memory {
         // driver.baseline`: on UMA that driver usage is already inside
         // `reported.usage` (subtracting it again double-counts), and on
         // discrete GPUs `driver.beyond` measures VRAM, not GTT.
-        let submit_reserve = self.non_device_local_submit_reserve();
+        let submit_reserve = unified_non_device_local_submit_reserve(
+            self.is_unified_multi_heap(),
+            self.layout.heaps[heap_index].bytes,
+            reported.budget,
+            self.device_local_bytes(),
+            self.least_object,
+            self.non_device_local_submit_reserve(),
+        );
         Some(non_device_local_room(
             self.layout.heaps[heap_index].bytes,
             reported.budget,
@@ -1550,15 +1704,19 @@ impl Memory {
         bytes: u64,
         entry: &Arc<dyn Entry>,
     ) -> Result<Range, ExecutionError> {
-        let (&last, passable) = kinds.split_last().ok_or_else(|| {
-            ExecutionError::AllocationFailed("Vulkan allocates no block with no kinds".to_owned())
-        })?;
+        if kinds.is_empty() {
+            return Err(ExecutionError::AllocationFailed(
+                "Vulkan allocates no block with no kinds".to_owned(),
+            ));
+        }
+        let resolved = resolve_pool_types(&self.layout, kinds, self.storage_memory_type_bits)
+            .map_err(ExecutionError::AllocationFailed)?;
+        let (&last, passable) = resolved.split_last().expect("resolve_pool_types returns non-empty on Ok");
         let bytes = self.own_block_bytes(bytes)?;
         let required = bytes.max(self.hard_least_object);
         let budgets = crate::device::heap_budgets(&self.instance, self.physical);
 
-        for &kind in passable {
-            let pool = self.resolve_block_kind(kind)?;
+        for &pool in passable {
             let room = self.passable_heap_room(pool.heap, &budgets);
             if required > room {
                 continue;
@@ -1566,7 +1724,14 @@ impl Memory {
             let change = entry.change();
             let charge = match Charge::take(&change, entry, bytes, Wiring::Pageable) {
                 Ok(charge) => charge,
-                Err(_) => continue,
+                // Every candidate in `block_kinds` charges the exact same caller
+                // `entry` for `bytes`: retrying `last` (e.g. non-device-local
+                // `heap[0]`) cannot succeed and would misattribute the refusal.
+                Err(refused) => {
+                    let error = self.tag_heap_refusal(pool.heap, ExecutionError::from(refused));
+                    self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
+                    return Err(error);
+                }
             };
             match create_block(
                 self,
@@ -1581,12 +1746,18 @@ impl Memory {
                     debug_assert!(carved.is_none());
                     return Ok(Range { pool: None, block, offset: 0, bytes });
                 }
-                Err(error) if error.capacity_refusal().is_some() => continue,
-                Err(error) => return Err(error),
+                Err(error) if !should_fallback_on_block_error(&error) => {
+                    if error.capacity_refusal().is_some() {
+                        let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                        self.log_terminal_refusal("granule_block", pool, required, &fresh, &error);
+                    }
+                    return Err(error);
+                }
+                Err(_) => continue,
             }
         }
 
-        let pool = self.resolve_block_kind(last)?;
+        let pool = last;
         if let Some(room) = self.non_device_local_room(pool.heap, &budgets) {
             if required > room.available {
                 let error = ExecutionError::DeviceRefused {
@@ -1626,6 +1797,33 @@ impl Memory {
                 };
                 self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
                 return Err(error);
+            }
+        }
+        if self.device_heaps.contains(&pool.heap) {
+            if let Some(cap) = self.aggregate_pool_cap {
+                let held: Vec<u64> = self.heap_blocks.iter().map(|b| b.load(Ordering::SeqCst)).collect();
+                if let Some((agg_room, agg_usage, agg_reserve)) = aggregate_pool_room(
+                    Some(cap),
+                    &self.device_heaps,
+                    &budgets,
+                    &held,
+                    self.device_local_bytes(),
+                    self.least_object,
+                ) {
+                    if required > agg_room {
+                        let error = ExecutionError::DeviceRefused {
+                            required,
+                            reading: RefusalReading::HeapReserve {
+                                heap: pool.heap,
+                                budget: cap,
+                                usage: agg_usage,
+                                reserve: agg_reserve,
+                            },
+                        };
+                        self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
+                        return Err(error);
+                    }
+                }
             }
         }
         // The charge, the memory and the record of it are one change.
@@ -1719,15 +1917,43 @@ fn memory_type_allowed(allowed_bits: u32, memory_type: u32) -> bool {
         .is_some_and(|bit| allowed_bits & bit != 0)
 }
 
-/// First host memory type in `candidates` allowed by `staging_memory_type_bits`.
-fn select_staging_kind(candidates: &[u32], staging_memory_type_bits: u32) -> Option<u32> {
-    candidates
-        .iter()
-        .copied()
-        .find(|&kind| memory_type_allowed(staging_memory_type_bits, kind))
+/// First usable mappable host memory type in `candidates` allowed by
+/// `staging_memory_type_bits`.
+fn select_staging_kind(
+    layout: &crate::MemoryLayout,
+    candidates: &[u32],
+    staging_memory_type_bits: u32,
+) -> Option<u32> {
+    candidates.iter().copied().find(|&kind| {
+        layout
+            .types
+            .get(kind as usize)
+            .is_some_and(crate::MemoryType::mappable)
+            && memory_type_allowed(staging_memory_type_bits, kind)
+    })
 }
 
-/// Resolve topology `kind` to a Vulkan `memoryTypeIndex` allowed by
+/// Filter statically chosen `device_heaps` to heaps that have at least one
+/// usable memory type permitted by `storage_memory_type_bits` (falling back to
+/// `device_heaps` if none matched).
+fn select_storage_device_heaps(
+    layout: &crate::MemoryLayout,
+    device_heaps: &[u32],
+    storage_memory_type_bits: u32,
+) -> Vec<u32> {
+    let filtered: Vec<u32> = device_heaps
+        .iter()
+        .copied()
+        .filter(|&heap| layout.heap_supports_bits(heap as usize, storage_memory_type_bits))
+        .collect();
+    if filtered.is_empty() {
+        device_heaps.to_vec()
+    } else {
+        filtered
+    }
+}
+
+/// Resolve topology `kind` to a usable Vulkan `memoryTypeIndex` allowed by
 /// `allowed_bits` on the same heap.
 ///
 /// Some drivers (e.g. Mesa ANV on Intel Battlemage / Arc Pro B70) expose a
@@ -1736,6 +1962,10 @@ fn select_staging_kind(candidates: &[u32], staging_memory_type_bits: u32) -> Opt
 /// clear in `VkMemoryRequirements::memoryTypeBits` for storage buffers. Keeping
 /// `kind` as the topology/ledger identity while resolving `memory_type` on the
 /// same heap preserves exact store/budget accounting and avoids failing open.
+///
+/// Unusable memory types (`PROTECTED`, `LAZILY_ALLOCATED`,
+/// `DEVICE_COHERENT_AMD`, `DEVICE_UNCACHED_AMD`) are always rejected even if a
+/// driver reports their bit set in `allowed_bits`.
 fn resolve_memory_type(
     layout: &crate::MemoryLayout,
     kind: u32,
@@ -1744,6 +1974,12 @@ fn resolve_memory_type(
     let Some(requested) = layout.types.get(kind as usize).copied() else {
         return Err(format!("memory type {kind} is outside the device's {} types", layout.types.len()));
     };
+    if !requested.usable {
+        return Err(format!(
+            "memory type {kind} on heap {} is unusable for unprotected buffers",
+            requested.heap
+        ));
+    }
     if memory_type_allowed(allowed_bits, kind) {
         return Ok(kind);
     }
@@ -1751,7 +1987,8 @@ fn resolve_memory_type(
     // compressed DEVICE_LOCAL type).
     if let Some(index) = layout.types.iter().enumerate().find_map(|(i, ty)| {
         let mt = i as u32;
-        (memory_type_allowed(allowed_bits, mt)
+        (ty.usable
+            && memory_type_allowed(allowed_bits, mt)
             && ty.heap == requested.heap
             && ty.device_local == requested.device_local
             && ty.mappable() == requested.mappable()
@@ -1760,15 +1997,17 @@ fn resolve_memory_type(
     }) {
         return Ok(index);
     }
-    // Compatible superset on the same heap: preserve locality and never
-    // downgrade mappability or cached host reads.
+    // Compatible superset on the same heap: never downgrade device locality,
+    // mappability, or cached host reads, and never pick an unusable type.
     if let Some(index) = layout.types.iter().enumerate().find_map(|(i, ty)| {
         let mt = i as u32;
+        let locality_ok = !requested.device_local || ty.device_local;
         let reach_ok = !requested.mappable()
             || (ty.mappable() && (!requested.host_cached || ty.host_cached));
-        (memory_type_allowed(allowed_bits, mt)
+        (ty.usable
+            && memory_type_allowed(allowed_bits, mt)
             && ty.heap == requested.heap
-            && ty.device_local == requested.device_local
+            && locality_ok
             && reach_ok)
             .then_some(mt)
     }) {
@@ -1793,6 +2032,48 @@ fn pool_type(layout: &crate::MemoryLayout, kind: u32, allowed_bits: u32) -> Resu
     })
 }
 
+/// Resolve ordered candidate topology `kinds` against `allowed_bits`.
+///
+/// Each in-range candidate resolves to a usable allowed memory type on its own
+/// heap via [`pool_type`]. Candidates on heaps with no memory type permitted by
+/// `allowed_bits` (for example a special-purpose heap whose bits are all clear
+/// in `VkMemoryRequirements::memoryTypeBits`, Issue #670) are dropped as long
+/// as at least one candidate resolves; if none resolves, the first resolution
+/// error is returned so single-kind or all-incompatible requests still fail
+/// cleanly without crossing heaps. Out-of-range kinds fail immediately.
+fn resolve_pool_types(
+    layout: &crate::MemoryLayout,
+    kinds: &[u32],
+    allowed_bits: u32,
+) -> Result<Vec<PoolType>, String> {
+    if kinds.is_empty() {
+        return Err("no memory type for the storage".to_owned());
+    }
+    let mut resolved = Vec::with_capacity(kinds.len());
+    let mut first_error = None;
+    for &kind in kinds {
+        if kind as usize >= layout.types.len() {
+            return Err(format!(
+                "memory type {kind} is outside the device's {} types",
+                layout.types.len()
+            ));
+        }
+        match pool_type(layout, kind, allowed_bits) {
+            Ok(pt) => resolved.push(pt),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        Err(first_error.unwrap_or_else(|| "no memory type for the storage".to_owned()))
+    } else {
+        Ok(resolved)
+    }
+}
+
 /// An empty pool of memory types `kinds`, in order, charged as `charged`.
 fn new_pool(
     layout: &crate::MemoryLayout,
@@ -1800,15 +2081,13 @@ fn new_pool(
     charged: Charged,
     allowed_bits: u32,
 ) -> Result<Pool, String> {
-    let (&last, passable) = kinds.split_last().ok_or("no memory type for the storage")?;
+    let resolved = resolve_pool_types(layout, kinds, allowed_bits)?;
+    let (&last, passable) = resolved.split_last().expect("resolve_pool_types returns non-empty on Ok");
     Ok(Pool {
         kinds: kinds.to_vec(),
         charged,
-        passable: passable
-            .iter()
-            .map(|&kind| pool_type(layout, kind, allowed_bits))
-            .collect::<Result<Vec<_>, _>>()?,
-        last: pool_type(layout, last, allowed_bits)?,
+        passable: passable.to_vec(),
+        last,
         blocks: Mutex::new(Vec::new()),
     })
 }
@@ -1841,10 +2120,78 @@ fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, command_bytes: u6
         .saturating_add(command_bytes)
 }
 
-/// Gate opening a new block on `pool.last`: non-staging storage pools enforce
+/// Whether a ledger capacity refusal on a passable (preferred) pool candidate
+/// should fall through to remaining candidates: only when at least one
+/// remaining candidate charges a distinct ledger store (e.g. a discrete GPU
+/// spilling from VRAM to host RAM). On unified APUs where `passable` and
+/// `last` charge the exact same ledger store, retrying `last` cannot succeed
+/// and would misattribute the refusal to non-device-local `heap[0]`.
+fn should_fallback_on_charge_refusal(any_distinct_remaining: bool) -> bool {
+    any_distinct_remaining
+}
+
+/// Whether a block allocation failure on a passable (preferred) candidate
+/// should fall through to a later fallback candidate (such as non-device-local
+/// `heap[0]`): only for device-side capacity refusals (`VK_ERROR_OUT_OF_DEVICE_MEMORY`,
+/// heap budget/reserve). Never fall through on `RefusalReading::Host`
+/// (`VK_ERROR_OUT_OF_HOST_MEMORY` / `ERROR_MEMORY_MAP_FAILED`) or non-capacity
+/// errors, because retrying a host-backed fallback heap when host memory or
+/// Windows virtual commit is already exhausted only worsens host OOM.
+fn should_fallback_on_block_error(error: &ExecutionError) -> bool {
+    error.capacity_refusal().is_some()
+        && !matches!(
+            error,
+            ExecutionError::DeviceRefused {
+                reading: RefusalReading::Host,
+                ..
+            }
+        )
+}
+
+/// Charge a new pool block without a caller-owned entry (`entry == None`).
+/// For mandatory submission pools (`Charged::Staging` / `Charged::Arguments`),
+/// when the ledger's `allocatable` (which already excludes `submit_reserve`)
+/// refuses the charge while the physical heap still has `least <= room` inside
+/// its submission reserve, record the exact `least` bytes on `own` via
+/// [`Charge::took`] so mid-submit argument/staging slabs never deadlock on the
+/// reserve carved out for them.
+#[allow(clippy::too_many_arguments)]
+fn charge_pool_block_unowned<'c>(
+    change: &'c Change,
+    own: &Arc<dyn Entry>,
+    largest: Option<u64>,
+    block_cap: u64,
+    bytes: u64,
+    least: u64,
+    room: u64,
+    dedicated: bool,
+    mandatory_submission: bool,
+) -> Result<Holding<'c>, ExecutionError> {
+    let mut charged = match charge_block(change, own, largest, block_cap, bytes, 1) {
+        Ok(charged) => charged,
+        Err(error)
+            if mandatory_submission && error.capacity_refusal().is_some() && least <= room =>
+        {
+            Charge::took(change, own, least, Wiring::Pageable)
+        }
+        Err(error) => return Err(error),
+    };
+    let trim = trim_for_room(charged.bytes(), least, room, dedicated);
+    if trim > 0 {
+        charged.shrink(change, trim);
+    }
+    if mandatory_submission {
+        Ok(Holding::Mandatory(change, charged))
+    } else {
+        Ok(Holding::Charged(change, charged))
+    }
+}
+
+/// Gate opening a new block on `pool.last`: non-mandatory storage pools enforce
 /// `least <= room` consistently with `pool.passable` (so a single-type pool
-/// never bypasses the physical heap reserve), while mandatory submission
-/// staging (`mandatory_submission == true`) may proceed to the driver.
+/// never bypasses the physical heap reserve), while mandatory submission pools
+/// (`Charged::Staging` / `Charged::Arguments`, `mandatory_submission == true`)
+/// may draw from `submit_reserve` and proceed to the driver.
 /// Non-device-local refusals emit [`RefusalReading::HeapReserve`] (matching
 /// [`Memory::block_kinds`]) so callers preserve heap/store identity and never
 /// misattribute shared-heap exhaustion to `DEVICE_LOCAL` VRAM.
@@ -1945,6 +2292,97 @@ fn apply_local_eviction(room: u64, eviction: LocalEviction) -> u64 {
     } else {
         room.saturating_sub(eviction.bytes)
     }
+}
+
+/// Read Linux `amdgpu` DRM sysfs (`mem_info_vram_total + mem_info_gtt_total`)
+/// for a unified PCI device so opened Vulkan memory accounting enforces the
+/// same shared TTM pool ceiling as static topology (`reports.rs`) and live
+/// status (`status.rs`) when Mesa RADV exposes overlapping APU heaps (#492/#612).
+#[cfg(target_os = "linux")]
+fn linux_drm_aggregate_pool_cap(pci: Option<seismic_topology::PciLocation>) -> Option<u64> {
+    let seismic_topology::PciLocation { domain, bus, device } = pci?;
+    for function in 0..8u8 {
+        let base = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.{function}");
+        let (Ok(vram_text), Ok(gtt_text)) = (
+            std::fs::read_to_string(format!("{base}/mem_info_vram_total")),
+            std::fs::read_to_string(format!("{base}/mem_info_gtt_total")),
+        ) else {
+            continue;
+        };
+        let (Ok(vram_total), Ok(gtt_total)) = (
+            vram_text.trim().parse::<u64>(),
+            gtt_text.trim().parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let total = vram_total.saturating_add(gtt_total);
+        if total > 0 {
+            return Some(total);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_drm_aggregate_pool_cap(_pci: Option<seismic_topology::PciLocation>) -> Option<u64> {
+    None
+}
+
+/// Single-owner submission/driver reserve on a non-device-local heap:
+/// - Discrete GPUs (`unified_multi_heap == false`): `base_submit_reserve`
+///   (`vulkan_non_device_local_submit_reserve`), unchanged.
+/// - Multi-heap unified APUs (`unified_multi_heap == true`, e.g. Radeon 780M
+///   with a 512 MiB BIOS VRAM carve-out paired with a 15.75 GiB GTT heap):
+///   at least `unified_multi_heap_device_local_reserve(effective_budget, ...)`
+///   (`max(heap_budget / 32, base)` clamped to `[64 MiB, 512 MiB]`, `<= heap_budget / 4`),
+///   preventing small-carveout APUs from collapsing their GTT submit reserve
+///   to ~22 MiB and starving Linux `amdgpu` TTM / display compositors (#612).
+fn unified_non_device_local_submit_reserve(
+    unified_multi_heap: bool,
+    heap_size: u64,
+    reported_budget: u64,
+    device_local_bytes: u64,
+    least_object: u64,
+    base_submit_reserve: u64,
+) -> u64 {
+    if !unified_multi_heap {
+        return base_submit_reserve;
+    }
+    let effective_budget = if reported_budget > 0 {
+        reported_budget.min(heap_size)
+    } else {
+        heap_size
+    };
+    base_submit_reserve.max(seismic_topology::unified_multi_heap_device_local_reserve(
+        effective_budget,
+        device_local_bytes,
+        least_object,
+    ))
+}
+
+/// Aggregate headroom `(room, effective_usage, reserve)` across `device_heaps`
+/// when a shared kernel pool ceiling (`aggregate_pool_cap`, e.g. Linux `amdgpu`
+/// `vram_total + gtt_total`) bounds overlapping Vulkan heaps (#492/#612).
+fn aggregate_pool_room(
+    aggregate_pool_cap: Option<u64>,
+    device_heaps: &[u32],
+    budgets: &[crate::HeapBudget],
+    heap_held: &[u64],
+    device_local_bytes: u64,
+    least_object: u64,
+) -> Option<(u64, u64, u64)> {
+    let cap = aggregate_pool_cap?;
+    let effective_usage = device_heaps.iter().fold(0u64, |acc, &heap| {
+        let idx = heap as usize;
+        acc.saturating_add(budgets[idx].usage.max(heap_held[idx]))
+    });
+    let reserve = seismic_topology::unified_multi_heap_device_local_reserve(
+        cap,
+        device_local_bytes,
+        least_object,
+    );
+    let limit = cap.saturating_sub(reserve);
+    Some((limit.saturating_sub(effective_usage), effective_usage, reserve))
 }
 
 /// Single-owner submission/driver reserve on a `DEVICE_LOCAL` heap:
@@ -2080,6 +2518,7 @@ fn reconcile_heaps_headroom(
     unified_multi_heap: bool,
     device_local_bytes: u64,
     least_object: u64,
+    aggregate_pool_cap: Option<u64>,
     unshown_beyond: u64,
     additional_driver: u64,
     local_eviction: LocalEviction,
@@ -2103,12 +2542,24 @@ fn reconcile_heaps_headroom(
         } else {
             0
         };
+        let non_dl_reserve = if dl {
+            submit_reserve
+        } else {
+            unified_non_device_local_submit_reserve(
+                unified_multi_heap,
+                heaps[idx].bytes,
+                budgets[idx].budget,
+                device_local_bytes,
+                least_object,
+                submit_reserve,
+            )
+        };
         let (avail, excess) = reconcile_heap_room_and_excess(
             heaps[idx].bytes,
             dl,
             budgets[idx],
             heap_held[idx],
-            submit_reserve,
+            non_dl_reserve,
             dl_reserve,
         );
         total_avail = total_avail.saturating_add(avail);
@@ -2118,6 +2569,18 @@ fn reconcile_heaps_headroom(
             dl_avail = dl_avail.saturating_add(avail);
             dl_excess = dl_excess.saturating_add(excess);
         }
+    }
+    if let Some((agg_room, _, _)) = aggregate_pool_room(
+        aggregate_pool_cap,
+        device_heaps,
+        budgets,
+        heap_held,
+        device_local_bytes,
+        least_object,
+    ) {
+        total_avail = total_avail.min(agg_room);
+        max_heap_avail = max_heap_avail.min(agg_room);
+        dl_avail = dl_avail.min(agg_room);
     }
     let common_deduct = unshown_beyond.saturating_add(additional_driver);
     let left = apply_local_eviction(
@@ -2303,14 +2766,14 @@ fn create_block(
         .checked_sub(holding.bytes())
         .filter(|&short| short > 0)
     {
-        holding.grow(hard_short)?;
+        holding.grow_hard(hard_short)?;
     }
     if let Some(soft_short) = memory_owner
         .least_object
         .checked_sub(holding.bytes())
         .filter(|&short| short > 0)
     {
-        let _ = holding.grow(soft_short);
+        let _ = holding.grow_soft(soft_short);
     }
     let bytes = holding.bytes();
     let info = block_buffer_create_info(bytes, shader_addressable, memory_owner.families.as_slice());
@@ -2473,7 +2936,9 @@ impl Range {
         );
     }
 
-    /// Host write of mapped storage: a plain memory write.
+    /// Host write of mapped storage: a plain memory write followed by a full
+    /// fence to drain per-core x86 write-combining buffers (`Contract::Upload`)
+    /// before another thread submits device work reading this range.
     pub(crate) fn write_mapped(&self, offset: u64, bytes: &[u8]) {
         let base = self
             .mapped()
@@ -2483,6 +2948,7 @@ impl Range {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset as usize), bytes.len())
         };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn read_mapped(&self, offset: u64, into: &mut [u8]) {
@@ -2925,17 +3391,131 @@ mod tests {
     }
 
     #[test]
-    fn staging_omits_shader_device_address_while_kind_keeps_it() {
+    fn staging_omits_shader_device_address_while_kind_and_arguments_keep_it() {
         assert!(!Charged::Staging.shader_addressable());
+        assert!(Charged::Staging.mandatory_submission());
+        assert!(Charged::Arguments.shader_addressable());
+        assert!(Charged::Arguments.mandatory_submission());
         assert!(Charged::Kind.shader_addressable());
+        assert!(!Charged::Kind.mandatory_submission());
 
         let staging_usage = block_buffer_usage(Charged::Staging.shader_addressable());
         assert!(!staging_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
         assert!(staging_usage.contains(vk::BufferUsageFlags::TRANSFER_SRC));
         assert!(staging_usage.contains(vk::BufferUsageFlags::TRANSFER_DST));
 
+        let arguments_usage = block_buffer_usage(Charged::Arguments.shader_addressable());
+        assert!(arguments_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
+
         let kind_usage = block_buffer_usage(Charged::Kind.shader_addressable());
         assert!(kind_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
+    }
+
+    #[test]
+    fn mandatory_arguments_draw_from_submit_reserve_while_kind_upload_respects_it() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        const CHUNK: u64 = 256 * KIB;
+        let non_local = NonDeviceLocalRoom {
+            effective_budget: 14 * 1024 * MIB,
+            effective_usage: 14 * 1024 * MIB - 487 * MIB,
+            submit_reserve: 487 * MIB,
+            available: 0,
+            excess: 0,
+        };
+        // `Charged::Kind` (user upload) is blocked by `submit_reserve` (`available == 0`).
+        let kind_err = admit_last_pool_candidate(
+            CHUNK,
+            non_local.available,
+            Some((0, non_local)),
+            Charged::Kind.mandatory_submission(),
+        )
+        .expect_err("Charged::Kind must respect submit_reserve");
+        assert!(matches!(
+            kind_err,
+            ExecutionError::DeviceRefused {
+                required: CHUNK,
+                reading: RefusalReading::HeapReserve { heap: 0, .. },
+            }
+        ));
+        // `Charged::Arguments` (mandatory submission) draws from `submit_reserve`.
+        admit_last_pool_candidate(
+            CHUNK,
+            487 * MIB,
+            None,
+            Charged::Arguments.mandatory_submission(),
+        )
+        .expect("Charged::Arguments must be admitted inside submit_reserve");
+
+        // When ledger `allocatable == 0` (because `submit_reserve` was excluded
+        // from the ledger's grant) and physical heap still has 487 MiB inside
+        // `submit_reserve`, `charge_pool_block_unowned` succeeds for mandatory
+        // submission pools via `Charge::took`, refuses when even `submit_reserve`
+        // is exhausted (`room < least`), and refuses for `Charged::Kind`.
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        let own_tally = seismic_memory::entry::Tally::limited(identity, 0);
+        let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+        let change = own.change();
+
+        assert!(
+            charge_pool_block_unowned(
+                &change,
+                &own,
+                None,
+                BLOCK_CAP_BYTES,
+                CHUNK,
+                CHUNK,
+                487 * MIB,
+                false,
+                Charged::Kind.mandatory_submission(),
+            )
+            .is_err(),
+            "Charged::Kind must still refuse when ledger allocatable == 0"
+        );
+        assert!(
+            charge_pool_block_unowned(
+                &change,
+                &own,
+                None,
+                BLOCK_CAP_BYTES,
+                CHUNK,
+                CHUNK,
+                CHUNK - 1,
+                false,
+                Charged::Arguments.mandatory_submission(),
+            )
+            .is_err(),
+            "Charged::Arguments must refuse when even physical submit_reserve < least"
+        );
+
+        let mut holding = charge_pool_block_unowned(
+            &change,
+            &own,
+            None,
+            BLOCK_CAP_BYTES,
+            CHUNK,
+            CHUNK,
+            487 * MIB,
+            false,
+            Charged::Arguments.mandatory_submission(),
+        )
+        .expect("Charged::Arguments must succeed inside physical submit_reserve even when ledger allocatable == 0");
+        assert_eq!(holding.bytes(), CHUNK);
+        assert_eq!(own_tally.held(), CHUNK);
+        // Best-effort soft packing (`least_object`) must NOT over-allocate via `took_more`.
+        assert!(holding.grow_soft(64 * MIB).is_err());
+        assert_eq!(holding.bytes(), CHUNK);
+        // Mandatory hardware minimum (`hard_least_object`) and alignment padding succeed via `took_more`.
+        holding.grow_hard(CHUNK).unwrap();
+        holding.grow_padding(64 * KIB).unwrap();
+        assert_eq!(holding.bytes(), 2 * CHUNK + 64 * KIB);
+        assert_eq!(own_tally.held(), 2 * CHUNK + 64 * KIB);
+        let (Held::Charged(carvable), carved) = holding.held() else {
+            panic!("Holding::Mandatory must yield Held::Charged");
+        };
+        assert!(carved.is_none());
+        carvable.release(&change);
+        assert_eq!(own_tally.held(), 0);
     }
 
     #[test]
@@ -3105,11 +3685,11 @@ mod tests {
                 MemoryHeap { bytes: 64 * GIB, device_local: false },
             ],
             types: vec![
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
             ],
         };
 
@@ -3136,8 +3716,8 @@ mod tests {
         assert!(pool_type(&layout, 0, 0b11000).is_err());
 
         // Staging selection skips incompatible host[0] and picks next compatible host type.
-        assert_eq!(select_staging_kind(&[3, 4], 0b10000), Some(4));
-        assert_eq!(select_staging_kind(&[3, 4], 0b00111), None);
+        assert_eq!(select_staging_kind(&layout, &[3, 4], 0b10000), Some(4));
+        assert_eq!(select_staging_kind(&layout, &[3, 4], 0b00111), None);
 
         // Out-of-range kind or zero mask returns Err cleanly.
         assert!(pool_type(&layout, 99, u32::MAX).is_err());
@@ -3153,9 +3733,9 @@ mod tests {
         let layout = MemoryLayout {
             heaps: vec![MemoryHeap { bytes: 24 * GIB, device_local: true }],
             types: vec![
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true, usable: true },
             ],
         };
 
@@ -3164,6 +3744,140 @@ mod tests {
 
         // Even if type 1's bit is clear, must never fall back to non-coherent type 2.
         assert!(pool_type(&layout, 1, 0b101).is_err());
+    }
+
+    /// Regression for Issue #670: Qualcomm Adreno X2-90 exposes 11 memory types
+    /// across 3 heaps, with type 0 (`0x0001 = DEVICE_LOCAL`) and type 6
+    /// (`0x000f = DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`) on
+    /// heap 0, type 8 (`0x0021 = DEVICE_LOCAL|PROTECTED`) on heap 1, and
+    /// storage buffer `memoryTypeBits = 0x41` (permitting ONLY types 0 and 6).
+    #[test]
+    fn adreno_x2_90_buffer_placement_and_pool_resolution_never_pick_protected_or_disallowed() {
+        use crate::device_info::{Allocation, MemoryHeap, MemoryLayout, MemoryType};
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        const ALLOWED_BITS: u32 = 0x41; // bits 0 and 6 only
+
+        // Variant A: heap 1 has protected type 8 (0x0021); heap 2 has non-protected
+        // types whose bits are STILL clear in memoryTypeBits = 0x41, exercising BOTH
+        // static unusable-flag filtering AND dynamic memoryTypeBits intersection.
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 24 * GIB, device_local: true },
+                MemoryHeap { bytes: 512 * MIB, device_local: true },
+                MemoryHeap { bytes: 256 * MIB, device_local: false },
+            ],
+            types: vec![
+                // 0: heap 0, 0x0001 (DEVICE_LOCAL) - allowed by 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                // 1: heap 0, uncached mappable - bit 1 clear in 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                // 2: heap 0, non-coherent cached
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true, usable: true },
+                // 3: heap 0, LAZILY_ALLOCATED
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 4: heap 0, image-only DL - bit 4 clear in 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                // 5: heap 0, non-device-local cached mappable - bit 5 clear in 0x41
+                MemoryType { heap: 0, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+                // 6: heap 0, 0x000f (DL|HV|HC|C) - allowed by 0x41
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+                // 7: heap 0, non-coherent
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true, usable: true },
+                // 8: heap 1, 0x0021 (DEVICE_LOCAL | PROTECTED)
+                MemoryType { heap: 1, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 9: heap 2, statically usable host-visible type, bit 9 CLEAR in 0x41
+                MemoryType { heap: 2, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                // 10: heap 2, statically usable cached type, bit 10 CLEAR in 0x41
+                MemoryType { heap: 2, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+            ],
+        };
+
+        // Protected type 8 must NEVER appear in topology kinds.
+        let kinds = crate::topology::layout_kinds(&layout);
+        assert!(kinds.iter().all(|k| k.id != 8 && k.id != 3));
+
+        // DeviceOnly, Upload, Shared, Words all resolve cleanly against 0x41 without
+        // failing on protected heap 1 or on heap 2 whose bits are clear in 0x41.
+        let device_placed = seismic_topology::place(&kinds, true, seismic_topology::Contract::DeviceOnly);
+        assert!(!device_placed.contains(&8), "protected type 8 must not be placed");
+        let device_pool = new_pool(&layout, &device_placed, Charged::Kind, ALLOWED_BITS)
+            .expect("DeviceOnly pool must resolve on Adreno X2-90");
+        assert!(device_pool.passable.is_empty());
+        assert_eq!(device_pool.last, PoolType { kind: 0, memory_type: 0, heap: 0, mapped: false });
+
+        let upload_placed = seismic_topology::place(&kinds, true, seismic_topology::Contract::Upload);
+        let upload_pool = new_pool(&layout, &upload_placed, Charged::Kind, ALLOWED_BITS)
+            .expect("Upload pool must upgrade to allowed cached mappable type 6 on heap 0");
+        assert!(upload_pool.passable.is_empty());
+        assert_eq!(upload_pool.last.memory_type, 6);
+        assert_eq!(upload_pool.last.heap, 0);
+        assert!(upload_pool.last.mapped);
+
+        // Even when Shared picks type 5 (HV|HC|C, device_local=false, bit 5 clear) on heap 0,
+        // same-heap superset resolution upgrades cleanly to type 6 (DL|HV|HC|C, bit 6 set).
+        let shared_placed = seismic_topology::place(&kinds, true, seismic_topology::Contract::Shared);
+        let shared_pool = new_pool(&layout, &shared_placed, Charged::Kind, ALLOWED_BITS)
+            .expect("Shared pool must resolve to type 6 on heap 0");
+        assert!(shared_pool.passable.is_empty());
+        assert_eq!(shared_pool.last.memory_type, 6);
+        assert_eq!(shared_pool.last.heap, 0);
+        assert!(shared_pool.last.mapped);
+
+        // Staging selects type 6 even if heap 2's cached type 10 appears in host candidates.
+        let allocation = Allocation::of(&layout, true);
+        assert!(!allocation.device_heaps.contains(&1), "protected heap 1 excluded statically");
+        assert_eq!(select_staging_kind(&layout, &allocation.host, ALLOWED_BITS), Some(6));
+
+        // Storage device_heaps dynamically intersects with 0x41, excluding heap 2 as well.
+        assert_eq!(
+            select_storage_device_heaps(&layout, &allocation.device_heaps, ALLOWED_BITS),
+            vec![0]
+        );
+
+        // heap_bytes excludes protected-only heap 1 (counts usable heaps 0 and 2 only).
+        assert_eq!(heap_bytes(&layout).unwrap(), 24 * GIB + 256 * MIB);
+    }
+
+    #[test]
+    fn resolve_memory_type_always_rejects_unusable_even_when_bit_is_set() {
+        use crate::device_info::{MemoryHeap, MemoryLayout, MemoryType};
+        const GIB: u64 = 1 << 30;
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 8 * GIB, device_local: true },
+                MemoryHeap { bytes: GIB, device_local: true },
+            ],
+            types: vec![
+                // 0: usable DL on heap 0, bit 0 CLEAR
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                // 1: unusable (e.g. DEVICE_COHERENT_AMD) on heap 0, bit 1 SET
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 2: unusable (PROTECTED) on heap 1, bit 2 SET
+                MemoryType { heap: 1, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                // 3: usable DL on heap 0, bit 3 SET
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+            ],
+        };
+
+        // Direct request for protected type 2 fails even when all bits are set.
+        assert!(pool_type(&layout, 2, u32::MAX).is_err());
+
+        // Fallback from type 0 skips unusable type 1 (even though bit 1 is set) and picks type 3.
+        let resolved = pool_type(&layout, 0, 0b1110).unwrap();
+        assert_eq!(resolved, PoolType { kind: 0, memory_type: 3, heap: 0, mapped: false });
+
+        // When only unusable type 1 has its bit set on heap 0, resolution fails cleanly.
+        assert!(pool_type(&layout, 0, 0b0010).is_err());
+
+        // Single-kind pool on protected type fails; multi-kind skips protected and keeps usable.
+        assert!(resolve_pool_types(&layout, &[2], u32::MAX).is_err());
+        assert_eq!(
+            resolve_pool_types(&layout, &[2, 3], u32::MAX).unwrap(),
+            vec![PoolType { kind: 3, memory_type: 3, heap: 0, mapped: false }]
+        );
+        // Out-of-range kind always fails immediately even beside a valid kind.
+        assert!(resolve_pool_types(&layout, &[3, 99], u32::MAX).is_err());
     }
 
     #[test]
@@ -3466,6 +4180,15 @@ mod tests {
             least_object,
         );
         assert_eq!(submit_reserve, 256 * MIB);
+        let h0_reserve = unified_non_device_local_submit_reserve(
+            true,
+            heap0_size,
+            heap0_budget,
+            heap1_size,
+            least_object,
+            submit_reserve,
+        );
+        assert_eq!(h0_reserve, 512 * MIB);
         let dl_reserve_full = seismic_topology::unified_multi_heap_device_local_reserve(
             heap1_budget,
             heap1_size,
@@ -3481,7 +4204,7 @@ mod tests {
 
         // 1. WDDM drops heap[1] budget by 6.2 GiB (`dwm.exe`) while heap[1] holds 68.5 GiB
         //    (4 GiB over raw budget, plus its 512 MiB unified multi-heap DL reserve)
-        //    and heap[0] still has 5 GiB free above submit_reserve.
+        //    and heap[0] still has 5 GiB free above h0_reserve.
         let tightened_heap1_budget = heap1_budget - dwm_bytes;
         let dl_reserve_tight = seismic_topology::unified_multi_heap_device_local_reserve(
             tightened_heap1_budget,
@@ -3492,7 +4215,7 @@ mod tests {
         let heap1_overcommit = 4 * GIB;
         let heap1_usage = tightened_heap1_budget + heap1_overcommit;
         let heap0_avail = 5 * GIB;
-        let heap0_usage = heap0_budget - submit_reserve - heap0_avail;
+        let heap0_usage = heap0_budget - h0_reserve - heap0_avail;
         let over = reconcile_heaps_headroom(
             &device_heaps,
             &heaps,
@@ -3505,6 +4228,7 @@ mod tests {
             true,
             heap1_size,
             least_object,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -3518,9 +4242,9 @@ mod tests {
         assert_eq!(over.max_block_left, over.left);
 
         // 2. heap[1] packed to its safe ceiling (`heap1_budget - dl_reserve_full`, 0 free),
-        //    heap[0] has 10 GiB free above submit_reserve: `device_local_left` must be 0
+        //    heap[0] has 10 GiB free above h0_reserve: `device_local_left` must be 0
         //    so `heap[0]` is never double-counted as dedicated VGM.
-        let heap0_ten_free = heap0_budget - submit_reserve - 10 * GIB;
+        let heap0_ten_free = heap0_budget - h0_reserve - 10 * GIB;
         let heap1_at_ceiling = heap1_budget - dl_reserve_full;
         let spilled = reconcile_heaps_headroom(
             &device_heaps,
@@ -3534,6 +4258,7 @@ mod tests {
             true,
             heap1_size,
             least_object,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -3543,7 +4268,7 @@ mod tests {
         assert_eq!(spilled.max_block_left, 10 * GIB);
 
         // 3. Cross-heap fragmentation: 180 MiB left on heap[1] above dl_reserve_full
-        //    + 180 MiB left on heap[0] above submit_reserve -> aggregate is 360 MiB (>= 256 MiB),
+        //    + 180 MiB left on heap[0] above h0_reserve -> aggregate is 360 MiB (>= 256 MiB),
         //    yet neither heap can fit a single 256 MiB granule_block (`max_block_left == 180 MiB`).
         let sliver = 180 * MIB;
         let frag = reconcile_heaps_headroom(
@@ -3552,7 +4277,7 @@ mod tests {
             &[
                 crate::HeapBudget {
                     budget: heap0_budget,
-                    usage: heap0_budget - submit_reserve - sliver,
+                    usage: heap0_budget - h0_reserve - sliver,
                 },
                 crate::HeapBudget {
                     budget: heap1_budget,
@@ -3560,13 +4285,14 @@ mod tests {
                 },
             ],
             &[
-                heap0_budget - submit_reserve - sliver,
+                heap0_budget - h0_reserve - sliver,
                 heap1_budget - dl_reserve_full - sliver,
             ],
             submit_reserve,
             true,
             heap1_size,
             least_object,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -3649,6 +4375,7 @@ mod tests {
             true,
             heap1_size,
             least_object,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -3668,7 +4395,15 @@ mod tests {
             0,
             dl_reserve,
         );
-        let h0_room = non_device_local_room(heap0_size, heap0_size, h0_used, h0_used, submit_reserve).available;
+        let h0_reserve = unified_non_device_local_submit_reserve(
+            true,
+            heap0_size,
+            heap0_size,
+            heap1_size,
+            least_object,
+            submit_reserve,
+        );
+        let h0_room = non_device_local_room(heap0_size, heap0_size, h0_used, h0_used, h0_reserve).available;
         assert_eq!(rec.device_local_left, dl_room);
         assert_eq!(passable_room, dl_room);
         assert_eq!(candidate_room, dl_room);
@@ -3703,6 +4438,7 @@ mod tests {
             true,
             heap1_size,
             least_object,
+            None,
             0,
             0,
             LocalEviction::default(),
@@ -3740,6 +4476,7 @@ mod tests {
             true,
             heap1_size,
             least_object,
+            None,
             0,
             peak_driver - live_driver,
             LocalEviction::default(),
@@ -3753,5 +4490,195 @@ mod tests {
             unified_device_local_submit_reserve(false, 24 * GIB, 24 * GIB, 24 * GIB, 8 * MIB),
             0
         );
+    }
+
+    /// Regression for Issue #612 (32 GiB Linux Radeon 780M APU, 512 MiB BIOS VRAM
+    /// + 15.75 GiB `amdgpu` GTT = 16.25 GiB DRM TTM pool):
+    /// 1. When Mesa RADV exposes overlapping APU heaps (`heap[0]` 15.75 GiB GTT +
+    ///    `heap[1]` 16.25 GiB VRAM+GTT = 32 GiB raw sum) backed by one 16.25 GiB
+    ///    kernel TTM pool, `reconcile_heaps_headroom` and `aggregate_pool_room`
+    ///    bound free headroom by `drm_cap - reserve - total_usage` (~1.75 GiB
+    ///    when 14 GiB is allocated on `heap[1]`), never reporting 15.75 GiB
+    ///    phantom spill room on `heap[0]`.
+    /// 2. When a small-carveout APU exposes disjoint 512 MiB VRAM + 15.75 GiB GTT,
+    ///    `unified_non_device_local_submit_reserve` keeps ~504 MiB free on GTT
+    ///    (instead of collapsing to 22 MiB from `512 MiB / 1024`).
+    #[test]
+    fn radeon_780m_linux_overlapping_and_small_carveout_heaps_enforce_drm_cap_and_gtt_reserve() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let drm_cap = 16 * GIB + 256 * MIB; // 512 MiB VRAM + 15.75 GiB GTT
+        let gtt_size = 15 * GIB + 768 * MIB;
+        let least_object = 16 * MIB;
+
+        // Case 1: Overlapping RADV heaps `[15.75 GiB, 16.25 GiB]` over shared 16.25 GiB TTM pool.
+        let overlap_heaps = vec![
+            crate::MemoryHeap { bytes: gtt_size, device_local: false },
+            crate::MemoryHeap { bytes: drm_cap, device_local: true },
+        ];
+        let device_heaps = [1u32, 0u32];
+        let base_submit = seismic_topology::vulkan_non_device_local_submit_reserve(drm_cap, least_object);
+        let h1_used = 14 * GIB;
+        let budgets = [
+            crate::HeapBudget { budget: gtt_size, usage: 0 },
+            crate::HeapBudget { budget: drm_cap, usage: h1_used },
+        ];
+        let held = [0u64, h1_used];
+        let rec = reconcile_heaps_headroom(
+            &device_heaps,
+            &overlap_heaps,
+            &budgets,
+            &held,
+            base_submit,
+            true,
+            drm_cap,
+            least_object,
+            Some(drm_cap),
+            0,
+            0,
+            LocalEviction::default(),
+        );
+        let (agg_room, agg_usage, agg_reserve) = aggregate_pool_room(
+            Some(drm_cap),
+            &device_heaps,
+            &budgets,
+            &held,
+            drm_cap,
+            least_object,
+        )
+        .expect("aggregate DRM cap active");
+        assert_eq!(agg_usage, 14 * GIB);
+        assert_eq!(agg_reserve, 512 * MIB);
+        assert_eq!(agg_room, drm_cap - 512 * MIB - 14 * GIB);
+        assert_eq!(rec.left, agg_room, "overlapping RADV heaps must never sum past DRM TTM cap");
+        assert_eq!(rec.max_block_left, agg_room);
+
+        // At 15.75 GiB used on heap[1], spilling to heap[0] must see 0 aggregate TTM room.
+        let full_usage = drm_cap - 512 * MIB;
+        let (full_agg_room, _, _) = aggregate_pool_room(
+            Some(drm_cap),
+            &device_heaps,
+            &[
+                crate::HeapBudget { budget: gtt_size, usage: 0 },
+                crate::HeapBudget { budget: drm_cap, usage: full_usage },
+            ],
+            &[0, full_usage],
+            drm_cap,
+            least_object,
+        )
+        .unwrap();
+        assert_eq!(full_agg_room, 0, "packed TTM pool must refuse heap[0] spill");
+
+        // Case 2: Disjoint 512 MiB BIOS VRAM + 15.75 GiB GTT.
+        let small_vram = 512 * MIB;
+        let tiny_base_submit =
+            seismic_topology::vulkan_non_device_local_submit_reserve(small_vram, least_object);
+        assert_eq!(tiny_base_submit, 34 * MIB, "legacy formula collapses to 34 MiB on 512 MiB VRAM");
+        let gtt_reserve = unified_non_device_local_submit_reserve(
+            true,
+            gtt_size,
+            gtt_size,
+            small_vram,
+            least_object,
+            tiny_base_submit,
+        );
+        assert_eq!(
+            gtt_reserve,
+            gtt_size / 32,
+            "unified multi-heap GTT must keep ~504 MiB free for amdgpu TTM/compositor"
+        );
+        assert!(gtt_reserve >= 500 * MIB);
+        // Discrete GPU keeps the legacy base_submit unchanged.
+        assert_eq!(
+            unified_non_device_local_submit_reserve(
+                false,
+                gtt_size,
+                gtt_size,
+                small_vram,
+                least_object,
+                tiny_base_submit,
+            ),
+            tiny_base_submit
+        );
+    }
+
+    /// Issue #568: a same-store ledger refusal or `VK_ERROR_OUT_OF_HOST_MEMORY`
+    /// (`RefusalReading::Host`) on a preferred `DEVICE_LOCAL` candidate must
+    /// short-circuit immediately instead of falling through to host-backed
+    /// `heap[0]` (`dl=false`), while distinct-store discrete spill and pure
+    /// `DEVICE_LOCAL` exhaustion still fall through.
+    #[test]
+    fn passable_candidate_refusal_short_circuits_same_store_and_host_oom() {
+        assert!(
+            !should_fallback_on_charge_refusal(false),
+            "same-store unified ledger refusal must not fall through to heap[0]"
+        );
+        assert!(
+            should_fallback_on_charge_refusal(true),
+            "distinct-store discrete VRAM refusal may still fall through to host tier"
+        );
+
+        let host_oom = ExecutionError::DeviceRefused {
+            required: 16 << 20,
+            reading: RefusalReading::Host,
+        };
+        assert!(
+            !should_fallback_on_block_error(&host_oom),
+            "VK_ERROR_OUT_OF_HOST_MEMORY must abort immediately instead of retrying host-backed heap[0]"
+        );
+        let fatal = ExecutionError::AllocationFailed("device lost".into());
+        assert!(!should_fallback_on_block_error(&fatal));
+
+        let device_oom = ExecutionError::DeviceRefused {
+            required: 16 << 20,
+            reading: RefusalReading::HeapReserve {
+                heap: 1,
+                budget: 96 << 30,
+                usage: 95 << 30,
+                reserve: 512 << 20,
+            },
+        };
+        assert!(
+            should_fallback_on_block_error(&device_oom),
+            "pure DEVICE_LOCAL heap exhaustion may still fall through to next candidate"
+        );
+        let heap_budget = ExecutionError::DeviceRefused {
+            required: 16 << 20,
+            reading: RefusalReading::HeapBudget {
+                budget: 96 << 30,
+                usage: 96 << 30,
+            },
+        };
+        assert!(should_fallback_on_block_error(&heap_budget));
+    }
+
+    /// Issue #676: Vulkan suballocations carved from a shared block must never
+    /// share a 256-byte cache-line granule (even for tiny host-shared buffers
+    /// like 104-byte `RoundList`s, and across alloc/free/reuse cycles), so
+    /// concurrent GPU writes to one buffer cannot overwrite neighbouring
+    /// CPU-written buffers on non-coherent GPU caches.
+    #[test]
+    fn suballocations_isolate_cache_lines_across_alloc_and_reuse() {
+        assert_eq!(MINIMUM_ALIGNMENT, 256);
+        let block = block(4096);
+        // Simulate three consecutive 104-byte `RoundList` buffers (LANDING_ENTRY(4) = 26 i32s).
+        let r0 = range(&block, 104);
+        let r1 = range(&block, 104);
+        let r2 = range(&block, 104);
+        assert_eq!(r0.offset, 0);
+        assert_eq!(r1.offset, 256);
+        assert_eq!(r2.offset, 512);
+        // A tiny 1-byte allocation must NOT land in `[104, 256)` (tail of `r0`'s granule).
+        let tiny = range(&block, 1);
+        assert_eq!(tiny.offset, 768);
+        // Freeing `r1` returns `[256, 512)` cleanly without disturbing `r0` or `r2`.
+        assert!(!block.give(r1.offset, r1.bytes));
+        let reused = range(&block, 16);
+        assert_eq!(reused.offset, 256);
+        // Freeing every range empties the block completely.
+        assert!(!block.give(r0.offset, r0.bytes));
+        assert!(!block.give(reused.offset, reused.bytes));
+        assert!(!block.give(r2.offset, r2.bytes));
+        assert!(block.give(tiny.offset, tiny.bytes));
     }
 }

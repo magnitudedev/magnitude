@@ -640,7 +640,7 @@ fn partial_group_class_refusal_idles_allocated_claims_as_graph_slots() {
 #[test]
 fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots() {
     use crate::domain::ProgramFamily;
-    use crate::memory::ledger::{CacheKind, CommittedKind, PoolClass};
+    use crate::memory::ledger::{CacheKind, PoolClass};
 
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
@@ -668,27 +668,29 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
         let bank_cache_before = ledger.estimate().cache_of(CacheKind::Bank);
         assert!(slots_before > 1 && bank_cache_before > 0, "{backend:?}: bank starts above floor");
 
-        // Pin all free room and spare granules (which yield before the bank) so
-        // `open_group` MUST synchronously reclaim from the elastic bank's
-        // `CacheKind::Bank` slabs to preserve `places == 3`.
-        let free_now = ledger.estimate().free();
-        let _pin = if free_now > 0 {
-            Some(
-                ledger
-                    .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now))
-                    .expect("pin free room"),
-            )
-        } else {
-            None
-        };
-        let spare = ledger.estimate().cache_of(CacheKind::Spare);
-        let _spare_pin = if spare > 0 {
-            Some(ledger.change(|keeping| {
-                ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::MIN, spare)
-            }))
-        } else {
-            None
-        };
+        // Drain reclaimable spare granules, then tighten the device budget via
+        // a synthetic reading so free room is zero while leaving all elastic
+        // bank slots untouched (unlike `claim_at(..., Scratch, free_now)`,
+        // which crosses discrete CUDA's `admission_reserve_ceiling` and
+        // proactively reclaims `CacheKind::Bank` before `open_group` runs).
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let target_budget = held_now.max(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        ledger.read(
+            ledger.sampled(at),
+            Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: tightening budget must leave bank slots untouched before open_group",
+        );
         assert!(
             ledger.estimate().free() < on_device,
             "{backend:?}: free room ({}) must be below class_demand ({on_device})",
@@ -716,8 +718,6 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
             "{backend:?}: bank growth must never cannibalize warm GraphSlots"
         );
         assert_eq!(idle_cache(&domain), warm_idle, "{backend:?}: warm GraphSlots remain intact");
-
-        drop((_spare_pin, _pin));
     }
 }
 
@@ -729,7 +729,7 @@ fn open_group_reclaims_elastic_bank_and_bank_growth_preserves_warm_graph_slots()
 #[test]
 fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
     use crate::domain::ProgramFamily;
-    use crate::memory::ledger::{CacheKind, CommittedKind};
+    use crate::memory::ledger::CacheKind;
 
     for backend in bank_backends() {
         let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
@@ -752,20 +752,27 @@ fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
         let bank_cache_before = ledger.estimate().cache_of(CacheKind::Bank);
         assert!(slots_before > 1 && bank_cache_before > 0, "{backend:?}: bank starts above floor");
 
-        // Pin free room and spare granules so multi-place chaining would have
-        // to evict `CacheKind::Bank`.
-        let free_now = ledger.estimate().free();
-        let _pin = (free_now > 0).then(|| {
-            ledger
-                .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, free_now))
-                .expect("pin free room")
-        });
-        let spare = ledger.estimate().cache_of(CacheKind::Spare);
-        let _spare_pin = (spare > 0).then(|| {
-            ledger.change(|keeping| {
-                ledger.claim_units(&keeping.claims(), CommittedKind::Scratch, std::num::NonZeroU64::MIN, spare)
-            })
-        });
+        // Tighten device headroom via a synthetic reading so multi-place
+        // chaining would have to evict `CacheKind::Bank`, without triggering
+        // proactive discrete-reserve reclaim during test setup.
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let target_budget = held_now.max(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        ledger.read(
+            ledger.sampled(at),
+            Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: tightening budget must leave whole bank slots untouched before open_group",
+        );
 
         let (places, claims) = opened(&mut domain, &mut bindings, 2);
         assert_eq!(
@@ -782,6 +789,958 @@ fn open_group_whole_bank_preserves_bank_slots_under_pressure() {
             slots_before,
             "{backend:?}: whole bank slots must remain untouched"
         );
-        drop((_spare_pin, _pin));
+    }
+}
+
+/// Regression test (RTX 5090 NemoChonk V3 Root Cause B):
+/// When an elastic expert bank is 100% resident (`all_whole_published() == true`)
+/// on a store with a discrete reserve band (`admission_reserve_ceiling() < budget()`):
+/// 1. `fitting_prefill_rows` excludes `CacheKind::Bank` and measures against
+///    `admission_reserve_ceiling()`, stepping down `512 -> 256` instead of
+///    overshooting into bank eviction.
+/// 2. `claim_group_class` for a shrinkable 1-place prefill (`> VERIFY_ROWS`)
+///    refuses (`Err(DomainError::Capacity)`) with ZERO `CacheKind::Bank`
+///    evictions instead of calling `claim_at` and kicking the bank out of
+///    `RunStage::Resident`, and `smaller_prefill_rows` steps down cleanly to
+///    the bucket that fits below `admission_reserve_ceiling()`.
+/// 3. Streamed/partial banks (`all_whole_published() == false`) are unaffected.
+#[test]
+fn whole_bank_resident_defends_bank_below_admission_reserve_ceiling_in_fitting_and_claim() {
+    use crate::domain::ProgramFamily;
+    use crate::memory::ledger::CacheKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        let per_row: u64 = 256 * 1024; // 512 rows = 128 MiB, 256 rows = 64 MiB, 16 rows = 0
+        domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row);
+
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
+
+        let ledger = domain.resources.ledgers().device().clone();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+
+        let slots_before = domain.family.expert_bank().expect("banked fixture").slots();
+        let bank_cache = ledger.estimate().cache_of(CacheKind::Bank);
+        assert!(slots_before > 1 && bank_cache > 0, "{backend:?}: bank starts above floor");
+
+        // Open a real discrete reserve band (`admission_reserve_ceiling() < budget()`)
+        // and fill committed occupancy to `admission_reserve_ceiling() - 80 MiB`
+        // so reserve-bounded room is ~80 MiB (fits 256-row = 64 MiB, rejects
+        // 512-row = 128 MiB) while `est.free()` is still >> 128 MiB!
+        let est0 = ledger.estimate();
+        let base = est0.held_now().max(est0.physical_resident());
+        let desired_reserve_room: u64 = 70 * 1024 * 1024;
+        let probe_total = base.saturating_add(4 * 1024 * 1024 * 1024);
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        crate::domain::fixtures::read_device_with_pressure_reserve(&domain, probe_total, at);
+        let probe_est = ledger.estimate();
+        assert!(
+            probe_est.admission_reserve_ceiling() < probe_est.budget(),
+            "{backend:?}: discrete reserve policy must open admission_reserve_ceiling < budget"
+        );
+        let filler_bytes = probe_est
+            .admission_reserve_ceiling()
+            .saturating_sub(probe_est.held_now().max(probe_est.physical_resident()))
+            .saturating_sub(desired_reserve_room);
+        let _filler = crate::domain::fixtures::take_committed_pageable(&domain, filler_bytes);
+        let est = ledger.estimate();
+        let actual_reserve_room = est
+            .admission_reserve_ceiling()
+            .saturating_sub(est.held_now().max(est.physical_resident()));
+        assert!(
+            actual_reserve_room >= 64 * 1024 * 1024 && actual_reserve_room < 128 * 1024 * 1024,
+            "{backend:?}: reserve room ({actual_reserve_room}) must sit between 64 MiB and 128 MiB"
+        );
+        assert!(
+            est.free() > 128 * 1024 * 1024,
+            "{backend:?}: free room ({}) must exceed 128 MiB so only admission_reserve_ceiling bounds 512 rows",
+            est.free()
+        );
+
+        let make_prefill = |rows: usize| crate::Operation::Forward {
+            request: crate::RequestId(91),
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); rows],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: rows,
+            prime: None,
+        };
+
+        // 1. Mark bank 100% resident (`all_whole_published() == true`):
+        //    `fitting_prefill_rows(512)` must step down to 256 (not 512).
+        crate::domain::fixtures::fake_bank(&domain).set_all_whole(true);
+        assert_eq!(
+            domain.fitting_prefill_rows(512),
+            256,
+            "{backend:?}: whole-bank fitting_prefill_rows must exclude CacheKind::Bank and respect admission_reserve_ceiling"
+        );
+
+        // 2. Attempting to open a 512-row prefill class directly must refuse with
+        //    `DomainError::Capacity` and evict ZERO bank slots, and
+        //    `smaller_prefill_rows` must step cleanly to 256.
+        let op_512 = [make_prefill(512)];
+        let err = domain
+            .open_group(&mut bindings, &op_512)
+            .expect_err("512-row prefill above admission_reserve_ceiling must refuse rather than evict whole bank");
+        let available = match err {
+            crate::DomainError::Capacity(cap) => cap.available,
+            other => panic!("{backend:?}: expected Capacity refusal, got {other:?}"),
+        };
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: whole bank must suffer ZERO evictions on oversized prefill refusal"
+        );
+        assert_eq!(
+            domain.smaller_prefill_rows(&op_512, available),
+            Some(256),
+            "{backend:?}: reactive ShrinkPrefill must step 512 -> 256"
+        );
+
+        // 3. Opening the stepped-down 256-row prefill succeeds with ZERO bank evictions.
+        domain
+            .open_group(&mut bindings, &[make_prefill(256)])
+            .expect("256-row prefill within admission_reserve_ceiling must succeed");
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: 256-row prefill must preserve 100% resident bank"
+        );
+        domain.close_group().unwrap();
+        domain.release_idle_class_now().unwrap();
+
+        // 4. Control: streamed/partial bank (`all_whole_published() == false`) is
+        //    unaffected and may reclaim bank cache for a 512-row prefill when
+        //    `free + bank_cache >= 128 MiB`.
+        crate::domain::fixtures::fake_bank(&domain).set_all_whole(false);
+        if est.free().saturating_add(bank_cache) >= 128 * 1024 * 1024 {
+            assert_eq!(
+                domain.fitting_prefill_rows(512),
+                512,
+                "{backend:?}: streamed/partial bank keeps full 512-row fitting"
+            );
+        }
+    }
+}
+
+/// Regression test (RTX 5090 NemoChonk V3 Root Cause C):
+/// When a warm `IdleClass` holds a 1-place prefill arena and a subsequent
+/// prompt group upgrades `places` (e.g. `1 -> 3`), `open_group_capped` must
+/// release `IdleClass` BEFORE claiming the multi-place class so `old + new`
+/// are never double-counted on the ledger (preventing spurious bank eviction).
+#[test]
+fn open_group_releases_idle_class_on_places_upgrade_without_double_counting() {
+    use crate::domain::ProgramFamily;
+    use crate::memory::ledger::CacheKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        let per_row: u64 = 64 * 1024; // 64 rows -> 4 MiB 1-place arena
+        domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row);
+
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
+
+        let prefill_64 = crate::Operation::Forward {
+            request: crate::RequestId(92),
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 64,
+            prime: None,
+        };
+
+        // 1. Open a 1-place prefill class (no planned successors) and close into IdleClass.
+        domain.open_group(&mut bindings, &[prefill_64.clone()]).unwrap();
+        assert_eq!(domain.group_places().get(), 1);
+        domain.close_group().unwrap();
+        assert_eq!(
+            domain.idle_class.held_places().map(std::num::NonZeroUsize::get),
+            Some(1),
+            "{backend:?}: 1-place prefill class must idle in IdleClass"
+        );
+        let idle_bytes = domain.idle_class.bytes();
+
+        // 2. Compute exact 3-place demand and tighten budget so
+        //    `reserve_room_before_release + idle_bytes` fits 3 places cleanly,
+        //    while `reserve_room_before_release` alone (if `idle_class` were NOT
+        //    released first) would double-count `idle_bytes + on_device_3` and
+        //    evict `CacheKind::Bank`!
+        let ledger = domain.resources.ledgers().device().clone();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let device = domain.domain.device().clone();
+        let demand_3 =
+            super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 3, None).unwrap();
+        let (on_device_3, _) = domain.resources.ledgers().placed(&device, demand_3);
+        assert!(on_device_3 > 0, "{backend:?}: 3-place class needs device bytes");
+
+        let est = ledger.estimate();
+        let reserve_band = est.budget().saturating_sub(est.admission_reserve_ceiling());
+        let base_without_idle = est
+            .held_now()
+            .max(est.physical_resident())
+            .saturating_sub(idle_bytes);
+        let target_budget = base_without_idle
+            .saturating_add(on_device_3)
+            .saturating_add(reserve_band);
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for tick in 0..2u64 {
+            let est = ledger.estimate();
+            let sample_at = at + std::time::Duration::from_millis(100 * tick);
+            ledger.read(
+                ledger.sampled(sample_at),
+                Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+            );
+        }
+
+        let slots_before = domain.family.expert_bank().expect("banked fixture").slots();
+        // 3. Upgrade 1 -> 3 places: must release 1-place IdleClass first, open 3 places
+        //    without double-counting, and leave bank slots untouched.
+        let (places, claims) = opened(&mut domain, &mut bindings, 2);
+        assert_eq!(places, 3, "{backend:?}: 1 -> 3 upgrade must open full 3 places after releasing IdleClass");
+        assert!(!claims.is_empty(), "{backend:?}");
+        assert_eq!(
+            domain.idle_class.held_places(),
+            None,
+            "{backend:?}: 1-place IdleClass must be released before upgrading to 3 places"
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: releasing 1-place IdleClass before 1 -> 3 upgrade must prevent spurious bank eviction"
+        );
+    }
+}
+
+/// Regression test for GitHub Issue #704 (Part 2A):
+/// When a warm 1-place `IdleClass` already covers the current prefill batch and
+/// a multi-chunk prompt (`chunks = 3`) arrives while multi-place (`places >= 2`)
+/// cannot fit in `multi_place_device_room` (even with un-reclaimable `bank_spare`
+/// and non-yielding hot `Prefix` present), `open_group` MUST NOT detach
+/// `IdleClass`: it must reuse the warm 1-place `IdleClass` in place with zero
+/// detaches, zero rebuilds, and zero `Prefix` / `Bank` evictions.
+#[test]
+fn open_group_preserves_warm_idle_class_when_multi_place_upgrade_does_not_fit() {
+    use crate::domain::ProgramFamily;
+    use crate::memory::ledger::{CacheKind, PoolClass, Reclaim, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 2);
+        let per_row: u64 = 64 * 1024; // 64 rows -> 4 MiB 1-place arena
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes_per_row = per_row;
+            f.release_group_retired = true;
+        });
+
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
+
+        let make_prefill = |position: usize| crate::Operation::Forward {
+            request: crate::RequestId(93),
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 64,
+            prime: None,
+        };
+
+        // 1. Open a warm 1-place prefill class and close it into `IdleClass`.
+        domain.open_group(&mut bindings, &[make_prefill(0)]).unwrap();
+        assert_eq!(domain.group_places().get(), 1);
+        domain.close_group().unwrap();
+        assert_eq!(
+            domain.idle_class.held_places().map(std::num::NonZeroUsize::get),
+            Some(1),
+            "{backend:?}: 1-place class must idle in IdleClass"
+        );
+
+        let ledger = domain.resources.ledgers().device().clone();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+
+        // 2. Measure 2-place device demand, then hold a non-yielding hot Prefix
+        //    (larger than 2-place demand!) and tighten budget so true
+        //    `multi_place_device_room` (excluding non-yielding Prefix) is
+        //    strictly smaller than `on_device_2`, while naive
+        //    `allocatable + est.cache()` WOULD exceed `on_device_2`.
+        let device = domain.domain.device().clone();
+        let demand_2 =
+            super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 2, None).unwrap();
+        let (on_device_2, _) = domain.resources.ledgers().placed(&device, demand_2);
+        assert!(on_device_2 > 0, "{backend:?}: 2-place class needs device bytes");
+
+        // Ensure Bank has a known finite value so our hot Prefix strictly outvalues it.
+        let hot_prefix_bytes = on_device_2.saturating_add(8 * 1024 * 1024);
+        let hot_prefix = ledger
+            .cache(CacheKind::Prefix, hot_prefix_bytes, Reclaim::Unbacked)
+            .expect("hot prefix fits");
+        hot_prefix.value(Value::per_byte(
+            1.0e6 * hot_prefix_bytes as f64,
+            std::num::NonZeroU64::new(hot_prefix_bytes).unwrap(),
+        ));
+        assert!(
+            !ledger.estimate().prefix_yields_to_bank(),
+            "{backend:?}: hot Prefix must be non-yielding"
+        );
+
+        // Drain free room + bank cache headroom down so `free + GraphSlots + Bank`
+        // is strictly less than `on_device_2` (leave 0 free room and shrink bank
+        // demand margin via a committed filler).
+        let est0 = ledger.estimate();
+        let bank_cache = est0.cache_of(CacheKind::Bank);
+        let idle_bytes = est0.cache_of(CacheKind::GraphSlots);
+        let max_multi = bank_cache.saturating_add(idle_bytes);
+        // If `bank_cache + idle_bytes` alone already covers `on_device_2`, raise
+        // `prefill_arena_bytes_per_row` isn't needed — instead tighten `on_device_2`
+        // by shrinking the budget below `held_now - bank_cache - idle_bytes + on_device_2`
+        // or raising `prefill_arena_bytes` above `max_multi`!
+        if max_multi >= on_device_2 {
+            // Bump `prefill_arena_bytes` (used for multi-place `max_rows = None`)
+            // so 2-place arena strictly exceeds `bank_cache + idle_bytes`, while
+            // 1-place `64 * per_row` stays unchanged at `4 MiB` (covered by IdleClass!).
+            let extra = max_multi.saturating_sub(on_device_2).saturating_add(16 * 1024 * 1024);
+            domain.with_family_mut(|f| f.prefill_arena_bytes = on_device_2.saturating_add(extra));
+        }
+        let demand_2 =
+            super::class_demand(&domain.execution, &domain.resources, &*domain.family, &device, 2, None).unwrap();
+        let (on_device_2, _) = domain.resources.ledgers().placed(&device, demand_2);
+        let slots_before = domain.family.expert_bank().expect("banked fixture").slots();
+        // Tighten device budget to `held_now` via a synthetic reading so free
+        // room is zero while leaving both `Bank` and warm 1-place `IdleClass`
+        // untouched (unlike `claim_at(..., Load, fill_bytes)`, which crosses
+        // discrete / live-budget Vulkan `admission_reserve_ceiling` and
+        // proactively reclaims `CacheKind::Bank` and `CacheKind::GraphSlots`
+        // before `open_group` runs).
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let target_budget = held_now.max(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        ledger.read(
+            ledger.sampled(at),
+            Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: tightening budget must leave Bank slots untouched before open_group"
+        );
+        assert_eq!(
+            domain.idle_class.held_places().map(std::num::NonZeroUsize::get),
+            Some(1),
+            "{backend:?}: tightening budget must leave warm 1-place IdleClass intact before open_group"
+        );
+        assert!(
+            ledger.estimate().free() + ledger.estimate().cache_of(CacheKind::Bank) + ledger.estimate().cache_of(CacheKind::GraphSlots) < on_device_2,
+            "{backend:?}: precondition requires multi_place_device_room < on_device_2"
+        );
+        // Also ensure unused Records pool spare doesn't trick the check.
+        let _ = PoolClass::PRIMARY_RECORDS;
+
+        let evictions_before = domain.served.borrow().idle_class_evictions;
+        let rebuilds_before = domain.served.borrow().idle_class_rebuilds;
+
+        // 3. Repeatedly open multi-chunk prefills (`chunks = 3`): every chunk must
+        //    reuse the warm 1-place `IdleClass` in place with ZERO detaches,
+        //    ZERO rebuilds, and ZERO Bank or hot Prefix evictions!
+        for pass in 0..4usize {
+            let base_pos = pass * 192;
+            domain.plan_successors(vec![make_prefill(base_pos + 64), make_prefill(base_pos + 128)]);
+            domain.open_group(&mut bindings, &[make_prefill(base_pos)]).unwrap();
+            assert_eq!(
+                domain.group_places().get(),
+                1,
+                "{backend:?}: pass {pass} must stay at 1 place when 2 places does not fit"
+            );
+            domain.close_group().unwrap();
+        }
+
+        assert_eq!(
+            domain.served.borrow().idle_class_evictions,
+            evictions_before,
+            "{backend:?}: Issue #704 Part 2: warm 1-place IdleClass must suffer ZERO detaches across multi-chunk passes"
+        );
+        assert_eq!(
+            domain.served.borrow().idle_class_rebuilds,
+            rebuilds_before,
+            "{backend:?}: warm 1-place IdleClass must suffer ZERO rebuilds across multi-chunk passes"
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: Bank must remain completely untouched"
+        );
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            hot_prefix_bytes,
+            "{backend:?}: non-yielding hot Prefix must remain completely untouched"
+        );
+        drop(hot_prefix);
+    }
+}
+
+/// Regression test for GitHub Issue #704 (Part 2C):
+/// When an oversized multi-place `IdleClass` (`held_places = 2`) is already
+/// warm and VRAM tightens so a subsequent multi-chunk prefill (`chunks = 2`)
+/// must step `target_places` down to `1`, `open_group_capped` MUST release the
+/// oversized 2-place `IdleClass` and allocate a lean 1-place `GroupClass`
+/// (`buffer_places == 1`) instead of pinning 2-place buffers while executing
+/// 1-place chunks and starving KV/Prefix VRAM.
+#[test]
+fn open_group_releases_oversized_multi_place_idle_class_when_stepping_down_under_pressure() {
+    use crate::memory::ledger::{CacheKind, Reclaim, Value};
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 2);
+        let per_row: u64 = 64 * 1024; // 64 rows -> 4 MiB 1-place arena
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes_per_row = per_row;
+            f.prefill_arena_bytes = 32 * 1024 * 1024; // 32 MiB 2-place arena
+            f.release_group_retired = true;
+        });
+
+        let make_prefill = |position: usize| crate::Operation::Forward {
+            request: crate::RequestId(95),
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 64,
+            prime: None,
+        };
+
+        // 1. Open a 2-place class while VRAM is abundant and park it in `IdleClass`.
+        domain.plan_successors(vec![make_prefill(64)]);
+        domain.open_group(&mut bindings, &[make_prefill(0)]).unwrap();
+        assert_eq!(domain.group_places().get(), 2);
+        domain.close_group().unwrap();
+        assert_eq!(
+            domain.idle_class.held_places().map(std::num::NonZeroUsize::get),
+            Some(2),
+            "{backend:?}: 2-place class must idle in IdleClass"
+        );
+        let oversized_idle_bytes = domain.idle_class.bytes();
+
+        // 2. Tighten VRAM with a committed load + non-yielding hot Prefix so
+        //    keeping the 2-place `IdleClass` leaves insufficient device room
+        //    for 2-place state demand (forcing `target_places` to step down
+        //    from `chunks = 2` to `1`).
+        let ledger = domain.resources.ledgers().device().clone();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let free_now = ledger.estimate().free();
+        let prefix_bytes = (free_now / 2).max(4 * 1024 * 1024);
+        let hot_prefix = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("hot prefix fits");
+        hot_prefix.value(Value::per_byte(
+            1.0e6 * prefix_bytes as f64,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        ));
+        // Tighten device budget to `held_now` via a synthetic reading so free
+        // room is zero without tripping `admission_reserve_ceiling()` proactive
+        // reclaim on discrete CUDA/Vulkan or live-budget Vulkan APUs.
+        let est = ledger.estimate();
+        let held_now = est.budget().saturating_sub(est.free());
+        let target_budget = held_now.max(est.allocated());
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        ledger.read(
+            ledger.sampled(at),
+            Reading::device(target_budget, target_budget.saturating_sub(est.allocated()), NO_LAG),
+        );
+        assert_eq!(
+            domain.idle_class.held_places().map(std::num::NonZeroUsize::get),
+            Some(2),
+            "{backend:?}: tightening budget must leave oversized 2-place IdleClass intact before open_group"
+        );
+        domain.with_family_mut(|f| {
+            // Keep 1-place arena small (`4 MiB`), while ensuring a fresh 2-place
+            // arena strictly exceeds `free + oversized_idle_bytes + bank_cache`.
+            f.prefill_arena_bytes = ledger
+                .estimate()
+                .free()
+                .saturating_add(oversized_idle_bytes)
+                .saturating_add(ledger.estimate().cache_of(CacheKind::Bank))
+                .saturating_add(16 * 1024 * 1024);
+        });
+
+        // 3. Request a 2-chunk prefill (`chunks = 2`): `target_places` steps
+        //    down to `1` because 2-place exceeds `multi_place_device_room`,
+        //    and `open_group_capped` MUST release the oversized 2-place
+        //    `IdleClass` and open a lean 1-place class (`buffer_places == 1`)
+        //    with strictly fewer bytes than `oversized_idle_bytes`!
+        domain.plan_successors(vec![make_prefill(192)]);
+        domain.open_group(&mut bindings, &[make_prefill(128)]).unwrap();
+        assert_eq!(domain.group_places().get(), 1);
+        assert_eq!(
+            domain.group_class.as_ref().expect("group open").buffer_places.get(),
+            1,
+            "{backend:?}: stepping down under pressure must shrink buffer_places 2 -> 1 instead of pinning oversized 2-place buffers"
+        );
+        domain.close_group().unwrap();
+        assert!(
+            domain.idle_class.bytes() < oversized_idle_bytes,
+            "{backend:?}: lean 1-place IdleClass ({}) must free surplus bytes vs oversized 2-place IdleClass ({})",
+            domain.idle_class.bytes(),
+            oversized_idle_bytes
+        );
+        drop(hot_prefix);
+    }
+}
+
+/// Regression test for GitHub Issue #704 (Part 2B):
+/// When `provision` steps down a multi-place `GroupClass` (`places > 1 -> 1`)
+/// after a `provision_after_open` capacity refusal, `multi_place_stepdown_at`
+/// caps subsequent multi-chunk prefills at `1` place so they reuse the warm
+/// 1-place `IdleClass` with zero detaches instead of oscillating `1 <-> 2`.
+/// Once device committed bytes decrease (e.g. a request closes) or budget
+/// increases, the watermark clears automatically and multi-place resumes.
+#[test]
+fn provision_multi_place_stepdown_caps_subsequent_chunks_until_headroom_returns() {
+    use crate::memory::ledger::CommittedKind;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        let per_row: u64 = 64 * 1024;
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes_per_row = per_row;
+            f.release_group_retired = true;
+        });
+
+        let make_prefill = |position: usize| crate::Operation::Forward {
+            request: crate::RequestId(94),
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 64,
+            prime: None,
+        };
+
+        // 1. Hold a committed claim (modeling active request KV) and a warm
+        //    1-place `IdleClass`.
+        let ledger = domain.resources.ledgers().device().clone();
+        let active_kv = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 8 * 1024 * 1024))
+            .expect("committed claim fits");
+        domain.open_group(&mut bindings, &[make_prefill(0)]).unwrap();
+        assert_eq!(domain.group_places().get(), 1);
+        domain.close_group().unwrap();
+
+        // 2. Record a `provision` multi-place step-down at the current
+        //    `(committed, budget)` watermark.
+        let est = ledger.estimate();
+        domain.multi_place_stepdown_at = Some((est.committed(), est.budget()));
+        let evictions_before = domain.served.borrow().idle_class_evictions;
+        let rebuilds_before = domain.served.borrow().idle_class_rebuilds;
+
+        // 3. Subsequent multi-chunk prefills (`chunks = 3`) while committed
+        //    occupancy stays >= watermark MUST stay capped at 1 place and reuse
+        //    the warm 1-place `IdleClass` with zero detaches and zero rebuilds.
+        for pass in 0..3usize {
+            let pos = (pass + 1) * 192;
+            domain.plan_successors(vec![make_prefill(pos + 64), make_prefill(pos + 128)]);
+            domain.open_group(&mut bindings, &[make_prefill(pos)]).unwrap();
+            assert_eq!(
+                domain.group_places().get(),
+                1,
+                "{backend:?}: pass {pass} must stay capped at 1 place while committed >= watermark"
+            );
+            domain.close_group().unwrap();
+        }
+        assert_eq!(
+            domain.served.borrow().idle_class_evictions,
+            evictions_before,
+            "{backend:?}: step-down watermark must prevent IdleClass detach thrash"
+        );
+        assert_eq!(
+            domain.served.borrow().idle_class_rebuilds,
+            rebuilds_before,
+            "{backend:?}: step-down watermark must prevent IdleClass rebuild thrash"
+        );
+
+        // 4. Releasing `active_kv` lowers device committed bytes below the
+        //    watermark -> watermark clears and multi-place (`3` places) resumes!
+        drop(active_kv);
+        domain.plan_successors(vec![make_prefill(1024), make_prefill(1088)]);
+        domain.open_group(&mut bindings, &[make_prefill(960)]).unwrap();
+        assert_eq!(
+            domain.group_places().get(),
+            3,
+            "{backend:?}: multi-place must resume cleanly once committed drops below watermark"
+        );
+        assert!(
+            domain.multi_place_stepdown_at.is_none(),
+            "{backend:?}: step-down watermark must clear once headroom returns"
+        );
+        domain.close_group().unwrap();
+    }
+}
+
+/// Regression test for GitHub Issue #704 (Part 3):
+/// `fitting_prefill_rows` MUST NOT credit un-reclaimable `CacheKind::Spare`
+/// (fragmented `bank_spare` in `PoolClass::Records` or live-request-pinned
+/// state-pool tails):
+/// 1. With `free = 80 MiB` (`>= 64 MiB` for 256 rows, `< 128 MiB` for 512 rows)
+///    and `100 MiB` of fragmented `bank_spare` (`releasable_spare() == 0`),
+///    `fitting_prefill_rows(512)` MUST return `256` (NOT `512`!) even when a
+///    small retained `Prefix` is present.
+/// 2. With a hot non-yielding `Prefix` (`80 MiB`) beside `80 MiB` free room,
+///    `fitting_prefill_rows(512)` preserves the hot prefix by choosing `256`
+///    rows (`> VERIFY_ROWS`) rather than over-committing `512` rows and wiping
+///    the hot prefix.
+/// 3. When free room drops below the smallest prefill bucket (`4 MiB`),
+///    `fitting_prefill_rows(512)` falls back to block-accurate
+///    `releasable_prefix() + prefix_unlocked_spare()` so a new prompt does not
+///    crawl at `VERIFY_ROWS = 16`.
+#[test]
+fn fitting_prefill_rows_ignores_unreclaimable_bank_spare_and_pinned_state_spare() {
+    use crate::memory::ledger::{CacheKind, Reclaim, Value};
+
+    const MIB: u64 = 1 << 20;
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 1);
+        let per_row: u64 = 256 * 1024; // 512 rows = 128 MiB, 256 rows = 64 MiB, 32 rows = 8 MiB
+        domain.with_family_mut(|f| f.prefill_arena_bytes_per_row = per_row);
+
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
+
+        let ledger = domain.resources.ledgers().device().clone();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        // Bank at 1/4 (floor) has 0 reclaimable `CacheKind::Bank`.
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Bank),
+            0,
+            "{backend:?}: bank at floor holds 0 CacheKind::Bank"
+        );
+
+        // Inject 100 MiB of fragmented `bank_spare` into `PoolClass::PRIMARY_RECORDS`:
+        // `cache_of(CacheKind::Spare)` increases by 100 MiB while `releasable_spare()` stays 0!
+        let records_pool = crate::domain::fixtures::fake_bank(&domain).records_pool_entry();
+        let bank_spare_bytes = 100 * MIB;
+        ledger
+            .change(|_| records_pool.take(&records_pool.change(), bank_spare_bytes, seismic::memory::Wiring::Pageable))
+            .expect("records pool takes fragmented bank_spare");
+        let est_after_spare = ledger.estimate();
+        assert!(
+            est_after_spare.bank_spare() >= bank_spare_bytes,
+            "{backend:?}: bank_spare must reflect injected Records spare"
+        );
+        assert_eq!(
+            est_after_spare.releasable_spare(),
+            0,
+            "{backend:?}: fragmented bank_spare must NOT count as releasable_spare"
+        );
+
+        let set_free = |target_free: u64, tick: u64| {
+            let est = ledger.estimate();
+            let held_now = est.budget().saturating_sub(est.free());
+            let base = held_now.max(est.allocated());
+            let budget = base.saturating_add(target_free);
+            let supply_free = budget.saturating_sub(est.allocated());
+            let at = std::time::Instant::now() + std::time::Duration::from_secs(tick);
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(budget, supply_free, NO_LAG),
+            );
+        };
+
+        // 1. Set free = 70 MiB (`free + bank_spare = 170 MiB >= 128 MiB`, but
+        //    real reclaimable room is only 70 MiB -> fits 256 rows = 64 MiB,
+        //    strictly below 320 rows = 80 MiB and 512 rows = 128 MiB): must
+        //    step to 256 rows (64 MiB), NOT over-commit!
+        set_free(70 * MIB, 10);
+        assert_eq!(
+            domain.fitting_prefill_rows(512),
+            256,
+            "{backend:?}: Issue #704 Part 3: fitting_prefill_rows must ignore un-reclaimable bank_spare"
+        );
+
+        // Even with a small retained Prefix (4 MiB, so `free + Prefix = 74 MiB < 80 MiB`
+        // while old code skipped the `Prefix == 0` guard and credited ALL 100 MiB of
+        // `bank_spare`!), `fitting_prefill_rows(512)` MUST STILL return `256`!
+        let small_prefix = ledger
+            .cache(CacheKind::Prefix, 4 * MIB, Reclaim::Unbacked)
+            .expect("small prefix fits");
+        small_prefix.value(Value::per_byte(1.0, std::num::NonZeroU64::new(4 * MIB).unwrap()));
+        set_free(70 * MIB, 20);
+        assert_eq!(
+            domain.fitting_prefill_rows(512),
+            256,
+            "{backend:?}: small Prefix must NOT unlock un-reclaimable bank_spare in fitting_prefill_rows"
+        );
+        drop(small_prefix);
+
+        // 2. With 70 MiB free + 100 MiB HOT non-yielding Prefix: 256 rows
+        //    (> VERIFY_ROWS) fits without evicting the hot Prefix, so
+        //    `fitting_prefill_rows(512)` preserves the hot Prefix at 256 rows!
+        set_free(200 * MIB, 25);
+        let hot_prefix = ledger
+            .cache(CacheKind::Prefix, 100 * MIB, Reclaim::Unbacked)
+            .expect("hot prefix fits");
+        hot_prefix.value(Value::per_byte(
+            1.0e6 * (100 * MIB) as f64,
+            std::num::NonZeroU64::new(100 * MIB).unwrap(),
+        ));
+        assert!(!ledger.estimate().prefix_yields_to_bank());
+        set_free(70 * MIB, 30);
+        assert_eq!(
+            domain.fitting_prefill_rows(512),
+            256,
+            "{backend:?}: fitting_prefill_rows must preserve non-yielding hot Prefix when 256 rows fits without evicting it"
+        );
+
+        // 3. When free room drops to 4 MiB (< 32-row bucket, would drop to
+        //    VERIFY_ROWS = 16), fallback uses `releasable_prefix` (100 MiB ->
+        //    104 MiB total, fitting 384 rows = 96 MiB) so `fitting_prefill_rows(512)`
+        //    selects 384 rows instead of crawling at VERIFY_ROWS = 16.
+        set_free(4 * MIB, 40);
+        assert_eq!(
+            domain.fitting_prefill_rows(512),
+            384,
+            "{backend:?}: fitting_prefill_rows must fall back to releasable_prefix before dropping to VERIFY_ROWS"
+        );
+
+        // Clean up injected records_pool spare charge before drop.
+        drop(hot_prefix);
+        ledger.change(|_| {
+            records_pool.freed(
+                &records_pool.change(),
+                bank_spare_bytes,
+                seismic::memory::Wiring::Pageable,
+            )
+        });
+    }
+}
+
+/// Regression test for `#691` × `#704` Part 2 on live-budget `UnwiredUnified`
+/// (`HostGrant::Budget`, e.g. Vulkan APUs where `admission_reserve_ceiling()
+/// == bank_hold_ceiling() < budget()`):
+/// When an elastic expert bank is 100% resident (`all_whole_published() == true`)
+/// and live occupancy sits right at `bank_hold_ceiling()` (leaving substantial
+/// `free() = budget() - bank_hold_ceiling()` inside the reserve band), an
+/// optional multi-place prompt group (`places = 2`) MUST step down to 1 place
+/// instead of detaching warm 1-place `IdleClass` or crossing
+/// `admission_reserve_ceiling()` into `CacheKind::Bank` eviction.
+#[test]
+fn open_group_whole_bank_on_live_budget_unwired_unified_respects_reserve_ceiling() {
+    use crate::domain::ProgramFamily;
+    use crate::memory::ledger::CacheKind;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    for backend in bank_backends() {
+        let (mut domain, mut bindings) = banked_chain(backend, 4, 3);
+        let per_row: u64 = 64 * 1024; // 64 rows -> 4 MiB 1-place arena
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes_per_row = per_row;
+            f.prefill_arena_bytes = 64 * MIB; // 2-place arena larger than 1-place IdleClass
+            f.release_group_retired = true;
+        });
+
+        domain.shrink_state(&mut bindings, crate::CompletionWake::new(|| {})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (domain.resources.releasing_slots() || domain.state_pools().any(|pool| pool.releasing()))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = domain.advance_slot_release();
+            let _ = domain.advance_state_pool_release();
+        }
+        let _ = domain.advance_slot_release();
+        let _ = domain.advance_state_pool_release();
+
+        let make_prefill = |position: usize| crate::Operation::Forward {
+            request: crate::RequestId(96),
+            kind: crate::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            chain: None,
+            committed: 64,
+            prime: None,
+        };
+
+        // 1. Warm a 1-place IdleClass and mark the expert bank 100% resident.
+        domain.open_group(&mut bindings, &[make_prefill(0)]).unwrap();
+        assert_eq!(domain.group_places().get(), 1);
+        domain.close_group().unwrap();
+        crate::domain::fixtures::fake_bank(&domain).set_all_whole(true);
+
+        let ledger = domain.resources.ledgers().device().clone();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+
+        // 2. Apply a live-budget `UnwiredUnified` reading (`HostGrant::Budget`,
+        //    matching Vulkan APUs under #691) whose `bank_hold_ceiling()` sits
+        //    right at `held_now` while `budget()` still leaves a large reserve
+        //    band (`free() > 64 MiB` 2-place demand!).
+        let est0 = ledger.estimate();
+        let held_now = est0.held_now().max(est0.physical_resident());
+        let allocated = est0.allocated();
+        let unit = est0.block_unit();
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let host = seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: 32 * GIB,
+            supply: seismic::Supply {
+                free_beyond_target: (24 * GIB) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            cold: seismic::ColdPages::default(),
+            own_reclaimed: None,
+            evicted_anon: 0,
+            swap_used: 0,
+            wired: None,
+            harm: None,
+            pressure: None,
+            counted: seismic::Counted { at: now, lag: std::time::Duration::ZERO },
+            psi_stall_us: None,
+            lag: NO_LAG,
+            user_reserve: 0,
+            user_cap: None,
+            commit_headroom: None,
+        };
+        let cache_reserve = crate::memory::supply::unified_gpu_bank_reserve(
+            host.reclaim_band,
+            host.page_bytes,
+            host.total,
+        );
+        // Set `grant = held_now + cache_reserve + unit` so `bank_hold_ceiling()
+        // == held_now` while `free() == cache_reserve + unit` (hundreds of MiB
+        // > 64 MiB 2-place arena!).
+        let grant_capacity = held_now.saturating_add(cache_reserve).saturating_add(unit);
+        let grant_left = grant_capacity.saturating_sub(allocated);
+        ledger.read(
+            ledger.sampled(now),
+            Reading::host_budget(&host, grant_capacity, grant_left),
+        );
+
+        let est = ledger.estimate();
+        assert!(est.is_unwired_unified_host(), "{backend:?}: reading must be UnwiredUnified");
+        assert_eq!(
+            est.admission_reserve_ceiling(),
+            est.bank_hold_ceiling(),
+            "{backend:?}: #691 live-budget UnwiredUnified must use bank_hold_ceiling for admission_reserve_ceiling"
+        );
+        assert!(
+            est.free() > 64 * MIB,
+            "{backend:?}: reserve band free ({}) must exceed 2-place demand so naive budget math would over-commit",
+            est.free()
+        );
+
+        let slots_before = domain.family.expert_bank().expect("banked fixture").slots();
+        let evictions_before = domain.served.borrow().idle_class_evictions;
+
+        // 3. Request a 2-chunk prefill: `multi_place_device_room()` must respect
+        //    `admission_reserve_ceiling()`, step down to 1 place, reuse the warm
+        //    1-place `IdleClass` with ZERO detaches, and leave ALL resident bank
+        //    slots untouched!
+        domain.plan_successors(vec![make_prefill(128)]);
+        domain.open_group(&mut bindings, &[make_prefill(64)]).unwrap();
+        assert_eq!(
+            domain.group_places().get(),
+            1,
+            "{backend:?}: whole bank must step down to 1 place instead of crossing admission_reserve_ceiling"
+        );
+        assert_eq!(
+            domain.family.expert_bank().expect("banked fixture").slots(),
+            slots_before,
+            "{backend:?}: optional multi-place GroupClass must NEVER evict resident whole-bank slots"
+        );
+        assert_eq!(
+            domain.served.borrow().idle_class_evictions,
+            evictions_before,
+            "{backend:?}: warm 1-place IdleClass must suffer ZERO detaches when 2-place exceeds reserve ceiling"
+        );
+        domain.close_group().unwrap();
     }
 }

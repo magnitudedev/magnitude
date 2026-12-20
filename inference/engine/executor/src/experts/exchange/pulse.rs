@@ -152,6 +152,14 @@ impl Pulsed {
             beating = self.inner.changed.wait_timeout(beating, wait).expect("a pulse never panics").0;
         }
     }
+
+    /// Whether this pulse's host is currently starved by a test
+    /// ([`Pulse::starve`]): active until cleared on a wait expiry or its
+    /// deadline elapses.
+    pub(super) fn is_starved(&self) -> bool {
+        let beating = self.inner.beating.lock().expect("a pulse never panics");
+        beating.starved.as_ref().is_some_and(|starved| Instant::now() < starved.until)
+    }
 }
 
 /// What beats a pulse.
@@ -277,6 +285,9 @@ struct Inner {
     changed: Condvar,
     /// The beats that came late.
     late: AtomicU64,
+    /// True on boundary-parked backends (`!parks_in_kernels`, Vulkan), where
+    /// running GPU work sees no host write until the next submission boundary.
+    boundary_parked: bool,
 }
 
 /// A load's pulse: every table of its exchange beats while it lives.
@@ -302,6 +313,13 @@ impl Pulse {
         if backend.parks_in_kernels() { Self::new() } else { Self::unread() }
     }
 
+    /// Whether this pulse belongs to a boundary-parked backend
+    /// (`!parks_in_kernels`, Vulkan), where host writes to non-protocol
+    /// device-read storage become visible only at submission boundaries.
+    pub(crate) fn is_boundary_parked(&self) -> bool {
+        self.inner.boundary_parked
+    }
+
     /// A pulse the test beats ([`Self::beat_after`]).
     #[cfg(test)]
     pub(crate) fn driven() -> Self {
@@ -309,6 +327,7 @@ impl Pulse {
     }
 
     fn beaten_by(beater: Beater) -> Self {
+        let boundary_parked = matches!(beater, Beater::Unread);
         let beating = Beating {
             tables: Vec::new(),
             next_id: 0,
@@ -321,7 +340,14 @@ impl Pulse {
             #[cfg(test)]
             starved: None,
         };
-        Self { inner: Arc::new(Inner { beating: Mutex::new(beating), changed: Condvar::new(), late: AtomicU64::new(0) }) }
+        Self {
+            inner: Arc::new(Inner {
+                beating: Mutex::new(beating),
+                changed: Condvar::new(),
+                late: AtomicU64::new(0),
+                boundary_parked,
+            }),
+        }
     }
 
     /// Whether any step may currently wait on a table of this pulse.

@@ -69,11 +69,17 @@ impl VulkanFeatures {
 /// specialization-constant order after the workgroup size (ids 3..): view
 /// name suffix, GLSL element type and element bytes. Every view covers the
 /// whole region, and all of them alias it.
-const SHARED_VIEWS: [(&str, &str, u64); 8] = [
+///
+/// There is intentionally no 8-bit (`uint8_t`) view: the Vulkan floor requires
+/// `workgroupMemoryExplicitLayout` (base, 16-bit, scalar) without 8-bit access
+/// (e.g. Qualcomm Adreno X2-90, Issue #653), so no generated or authored Vulkan
+/// shader may emit `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR`.
+/// Byte-granularity shared reads (`conversion::GlslShared`) unpack from 32-bit
+/// words instead.
+const SHARED_VIEWS: [(&str, &str, u64); 7] = [
     ("F32", "float", 4),
     ("F16", "float16_t", 2),
     ("BF16", "uint16_t", 2),
-    ("U8", "uint8_t", 1),
     ("U16", "uint16_t", 2),
     ("U32", "uint", 4),
     ("I32", "int", 4),

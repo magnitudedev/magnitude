@@ -675,6 +675,7 @@ export const ModelAcquisitionFailureSchema = Schema.Union(
   }),
   Schema.TaggedStruct("SourceUnavailable", {}),
   Schema.TaggedStruct("HuggingFaceAccessRequired", { access: HuggingFaceAccessSchema }),
+  Schema.TaggedStruct("SourceAccessRefused", { message: NonEmptyString }),
   Schema.TaggedStruct("NetworkUnavailable", {}),
   Schema.TaggedStruct("ProxyAuthenticationRequired", {}),
   Schema.TaggedStruct("LocalStorageFailure", {}),
@@ -1402,8 +1403,8 @@ export const LocalModelPreparationSchema = Schema.Struct({
 export type LocalModelPreparation = typeof LocalModelPreparationSchema.Type
 
 /**
- * `hidden` lists found models the user hid: custom models, and catalog models whose files are only in
- * an external location. They are never in `models` and never offered.
+ * `hidden` lists models on this computer the user hid from model selection (downloaded or found).
+ * Their files stay untouched; they are never in `models` and never offered in selection pickers.
  */
 export const LocalModelsStateSchema = Schema.Struct({
   preparation: LocalModelPreparationSchema,
@@ -2009,14 +2010,16 @@ export const RoomShortfallSchema = Schema.Struct({
 export type RoomShortfall = typeof RoomShortfallSchema.Type
 
 /**
- * The tested models in recommendation order, and the families Magnitude runs. The order and chosen rungs are final
- * only once `complete`: every rung of a listed model has been measured on this machine (`measured` of `rungs`), so
- * none is still counted as not fitting. Catalog entries no recommendation lists never hold it back. A rung is chosen
+ * The tested models in recommendation order, and the families Magnitude runs. The full order and every chosen rung are
+ * final once `complete` (`measured` of `rungs`); the top 3 Picks (and `roomShortfall`) are provably final earlier once
+ * `picksComplete` (every tie group from highest intelligence downward through at least 3 `meetsTarget` ladders has all
+ * rungs measured, or `complete` is true). Catalog entries no recommendation lists never hold it back. A rung is chosen
  * only with room to download it; `roomShortfall` names the first model that reaches the onboarding floor that would
  * lead instead, given more free disk.
  */
 export const RecommendationsSchema = Schema.Struct({
   complete: Schema.Boolean,
+  picksComplete: Schema.Boolean,
   measured: Schema.NonNegativeInt,
   rungs: Schema.NonNegativeInt,
   models: Schema.Array(RecommendedModelSchema),

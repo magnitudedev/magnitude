@@ -612,6 +612,7 @@ impl Position {
             shift: self.shift,
             absent: &absent[self.passed..],
             order,
+            short: 0,
         }
     }
 
@@ -826,6 +827,7 @@ fn preamble(bytes: &[u8], absent: &[Absence]) -> Result<Counted, Halt> {
         shift: 0,
         absent,
         order: ByteOrder::Little,
+        short: 0,
     };
     let Some(magic) = cursor.take(4)? else {
         return Err(short());
@@ -1056,18 +1058,21 @@ impl EntriesPhase {
         let start = cursor.offset;
         let shift = cursor.shift;
         let Some(key) = cursor.string()? else {
-            return Err(stop(held, None, 12, ENTRY_ESTIMATE + rest));
+            return Err(stop(held, None, cursor.short, ENTRY_ESTIMATE + rest));
         };
         if self.keys.contains(key) {
             return Err(invalid(format!("duplicate metadata {key:?}")).into());
         }
         let key_end = cursor.offset;
         let Some(value_type) = cursor.u32()? else {
-            return Err(stop(held, None, 4, ENTRY_ESTIMATE + rest));
+            return Err(stop(held, None, cursor.shortfall(4), ENTRY_ESTIMATE + rest));
         };
         if value_type == 9 {
-            let (Some(element), Some(count)) = (cursor.u32()?, cursor.u64()?) else {
-                return Err(stop(held, None, 12, ENTRY_ESTIMATE + rest));
+            let Some(element) = cursor.u32()? else {
+                return Err(stop(held, None, cursor.shortfall(4), ENTRY_ESTIMATE + rest));
+            };
+            let Some(count) = cursor.u64()? else {
+                return Err(stop(held, None, cursor.shortfall(8), ENTRY_ESTIMATE + rest));
             };
             if element == 9 {
                 return Err(invalid("nested or oversized GGUF array").into());
@@ -1134,7 +1139,7 @@ impl EntriesPhase {
         let value_start = cursor.offset;
         if kind == ValueType::String {
             let Some(length) = cursor.u64()? else {
-                return Err(stop(held, None, 8, ENTRY_ESTIMATE + rest));
+                return Err(stop(held, None, cursor.shortfall(8), ENTRY_ESTIMATE + rest));
             };
             let head = Head {
                 key_end,
@@ -1157,7 +1162,7 @@ impl EntriesPhase {
         }
         let width = kind.width();
         let Some(value) = cursor.take(width)? else {
-            return Err(stop(held, None, width, width + rest));
+            return Err(stop(held, None, cursor.shortfall(width), width + rest));
         };
         if kind == ValueType::Bool {
             valid_bool(value[0])?;
@@ -1270,12 +1275,12 @@ impl TensorsPhase {
                 .saturating_add(alignment)
                 .saturating_sub(held - before);
             let Some(name) = cursor.string()? else {
-                return Err(stop(held, None, 8, estimate));
+                return Err(stop(held, None, cursor.short, estimate));
             };
             let shift = cursor.shift;
             let name_range = before + 8 - shift..cursor.offset - shift;
             let Some(rank) = cursor.u32()? else {
-                return Err(stop(held, None, 4, estimate));
+                return Err(stop(held, None, cursor.shortfall(4), estimate));
             };
             if !(1..=MAX_TENSOR_RANK).contains(&rank) {
                 return Err(invalid(format!(
@@ -1286,7 +1291,7 @@ impl TensorsPhase {
             let dimensions = rank as usize * 8;
             let fixed = dimensions + 4 + 8;
             let Some(descriptor) = cursor.take(fixed)? else {
-                return Err(stop(held, None, fixed, estimate));
+                return Err(stop(held, None, cursor.shortfall(fixed), estimate));
             };
             let (type_id, offset) = descriptor[dimensions..].split_at(4);
             let descriptor_start = cursor.offset - fixed - shift;
@@ -1333,12 +1338,19 @@ struct Cursor<'a> {
     /// The absent payloads from `offset` on.
     absent: &'a [Absence],
     order: ByteOrder,
+    /// How many more bytes the string read that ended short needed (set by [`Self::text`]).
+    short: usize,
 }
 
 impl<'a> Cursor<'a> {
     /// How far into the whole header the bytes in hand reach.
     fn held(&self) -> usize {
         self.bytes.len() + self.shift
+    }
+
+    /// How many more bytes a `length`-byte read at the cursor needs beyond those in hand.
+    fn shortfall(&self, length: usize) -> usize {
+        self.offset.saturating_add(length).saturating_sub(self.held())
     }
 
     fn take(&mut self, length: usize) -> Result<Option<&'a [u8]>, Error> {
@@ -1391,16 +1403,19 @@ impl<'a> Cursor<'a> {
             .map(|bytes| u64_of(self.order, bytes.try_into().expect("eight bytes"))))
     }
 
-    /// A string's bytes, unchecked.
+    /// A string's bytes, unchecked. `None` is bytes that end first: the cursor stays where it
+    /// was, and [`Self::short`] says how many more bytes the string needed.
     fn text(&mut self) -> Result<Option<&'a [u8]>, Error> {
         let start = self.offset;
         let Some(length) = self.u64()? else {
+            self.short = self.shortfall(8);
             return Ok(None);
         };
         let length = usize::try_from(length).map_err(|_| beyond())?;
         match self.take(length) {
             Ok(Some(text)) => Ok(Some(text)),
             Ok(None) => {
+                self.short = self.shortfall(length);
                 self.offset = start;
                 Ok(None)
             }
@@ -2135,5 +2150,93 @@ mod tests {
         // After full decode, elements_at matches the stored single-pass result.
         let _ = list.elements().unwrap();
         assert_eq!(list.elements_at(&indices).unwrap(), expected);
+    }
+
+    #[test]
+    fn every_prefix_of_a_header_walks_as_the_same_prefix_grown() {
+        let bytes = header(64);
+        let mut grown = HeaderBytes::new();
+        for cut in 0..=bytes.len() {
+            grown.extend_from_slice(&bytes[cut.saturating_sub(1)..cut]);
+            assert_eq!(
+                grown.walk().unwrap(),
+                walk(&bytes[..cut]).unwrap(),
+                "at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tensor_of_more_than_ggml_rank_is_refused() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u64.to_le_bytes());
+        bytes.extend_from_slice(&0_u64.to_le_bytes());
+        string(&mut bytes, "tensor");
+        bytes.extend_from_slice(&5_u32.to_le_bytes());
+        for dimension in 0..5_u64 {
+            bytes.extend_from_slice(&(dimension + 1).to_le_bytes());
+        }
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u64.to_le_bytes());
+        assert!(matches!(
+            walk(&bytes),
+            Err(Error::Invalid(message)) if message.contains("tensor directory entry")
+        ));
+        // ggml's own limit, rank 4, is walked.
+        bytes[38..42].copy_from_slice(&4_u32.to_le_bytes());
+        assert!(matches!(walk(&bytes), Ok(Walk::Complete(_))));
+    }
+
+    #[test]
+    fn an_alignment_that_is_no_unsigned_number_is_refused() {
+        fn alignment_header(type_id: u32, value: &[u8]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&3_u32.to_le_bytes());
+            bytes.extend_from_slice(&0_u64.to_le_bytes());
+            bytes.extend_from_slice(&1_u64.to_le_bytes());
+            string(&mut bytes, "general.alignment");
+            bytes.extend_from_slice(&type_id.to_le_bytes());
+            bytes.extend_from_slice(value);
+            bytes
+        }
+        let mut text = Vec::new();
+        string(&mut text, "32");
+        let mut array = Vec::new();
+        array.extend_from_slice(&4_u32.to_le_bytes());
+        array.extend_from_slice(&1_u64.to_le_bytes());
+        array.extend_from_slice(&32_u32.to_le_bytes());
+        for bytes in [alignment_header(8, &text), alignment_header(9, &array)] {
+            assert!(
+                matches!(walk(&bytes), Err(Error::Invalid(message)) if message.contains("alignment")),
+                "{:?}",
+                walk(&bytes)
+            );
+        }
+        let mut declared = Vec::new();
+        declared.extend_from_slice(&64_u32.to_le_bytes());
+        let bytes = alignment_header(4, &declared);
+        let Ok(Walk::Complete(header)) = walk(&bytes) else {
+            panic!("an unsigned alignment");
+        };
+        assert_eq!(header.alignment, 64);
+    }
+
+    #[test]
+    fn a_prefix_needs_no_more_than_the_header_has_left() {
+        let bytes = header(100);
+        for cut in 0..bytes.len() {
+            if let Ok(Walk::Incomplete(prefix)) = walk(&bytes[..cut]) {
+                assert!(
+                    prefix.minimum <= bytes.len() - cut,
+                    "at {cut}: {} needed, {} left",
+                    prefix.minimum,
+                    bytes.len() - cut
+                );
+                assert!(prefix.estimate >= prefix.minimum, "at {cut}");
+            }
+        }
     }
 }

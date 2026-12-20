@@ -363,7 +363,7 @@ CONVERSATIONS = [
     ("user_chat", [{"role": "user", "content": "Hi there! What's 2+2?"}], [], {"enable_thinking": False}),
     ("system_multi_turn", HISTORY, [], {}),
     ("system_multi_turn_chat", HISTORY, [], {"enable_thinking": False}),
-    ("keep_thinking", HISTORY, [], {"drop_thinking": False}),
+    ("drop_thinking", HISTORY, [], {"drop_thinking": True}),
     ("effort_low", HISTORY[1:2], [], {"reasoning_effort": "low"}),
     ("effort_max", HISTORY[1:2], [], {"reasoning_effort": "max"}),
     ("effort_30", HISTORY[1:2], [], {"reasoning_effort": 30}),
@@ -440,6 +440,7 @@ GGUF = ("magnitudedev/DeepSeek-V4.1-Flash-1017-GGUF", "3769ebe41a97ba3619216ebc1
         "DeepSeek-V4.1-Flash-1017-MXFP4_MOE-00001-of-00008.gguf")
 REFERENCE = ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "1bae0e1088993b9b82de08f59de5be5a34e42170")
 NOW = 1_767_225_600
+ENGINE_ARGUMENTS = {"drop_thinking": False}
 
 
 def vocabulary(repository: str, revision: str, path: str) -> bytes:
@@ -469,14 +470,14 @@ def main(argv: list[str] | None = None) -> int:
               for text in CORPUS]
     renders = []
     for name, messages, tools, template_arguments in CONVERSATIONS:
-        text = request(messages, tools, **template_arguments)
+        text = request(messages, tools, **(ENGINE_ARGUMENTS | template_arguments))
         renders.append({"name": name, "messages": messages, "tools": tools,
                         "template_arguments": template_arguments, "text": text, "ids": ids(text)})
     replies = []
     for name, messages, tools, template_arguments, assistant in REPLIES:
         thinking = template_arguments.get("enable_thinking", True)
         replies.append({"name": name, "messages": messages, "tools": tools, "template_arguments": template_arguments,
-                        "text": reply(messages, tools, assistant, **template_arguments),
+                        "text": reply(messages, tools, assistant, **(ENGINE_ARGUMENTS | template_arguments)),
                         "content": assistant["content"],
                         "reasoning": assistant.get("reasoning_content", "") if thinking else "",
                         "calls": [{"name": call["function"]["name"], "arguments": call["function"]["arguments"]}

@@ -1488,6 +1488,15 @@ fn stored_directory(
             return Err(invalid(format!("misaligned tensor {name:?}")));
         }
         let nbytes = stored_bytes(name, &shape, encoding)?;
+        // GGML tensors carry a fixed 4-element `ne` array whose unused higher
+        // dimensions are 1; `llama.cpp` (`write_tensor_meta`) writes all 4
+        // dims with trailing ones (e.g. `[3072, 262144, 1, 1]` for a 2-D
+        // matrix or `[3, 1, 1, 1]` for a 1-D vector). Canonicalize trailing
+        // unit axes to match `ggml_n_dims` before reversing to outermost-first
+        // order.
+        while shape.len() > 1 && shape.last() == Some(&1) {
+            shape.pop();
+        }
         shape.reverse();
         if tensor.offset < prev_offset {
             offsets_sorted = false;

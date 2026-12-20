@@ -1413,3 +1413,83 @@ fn prepared_indexed_gather_choice_matches_oracle_across_gather_lanes() {
         }
     }
 }
+
+/// Regression check for coherent cross-threadgroup `bounds` reduction/reset in
+/// `readout_refine_rows` (`progressive::publish` + `arrive::last`): across 16+
+/// threadgroups and repeated calls, every launch publishes the exact same
+/// raised thresholds and resets `bounds` coherently without leaking stale maxima.
+#[test]
+fn readout_refine_rows_coherent_bounds_across_threadgroups() {
+    let Some(device) = device() else { return };
+    let charges = seismic::Charges::tally(&device);
+    let (v, d, o) = (2048usize, 256usize, 4usize);
+    let head = Head::with_bits(v, d, 77, 8);
+    let mut rng = Rng(17);
+    let case = Case::new(o, &head, false, &mut rng);
+    let t = case.tensors(&device, &head);
+    let width = width_param(&device);
+    let kernel = declared::prepared(
+        &device,
+        &readout_refine_rows::native_entry_with(readout_refine_rows::Elements { A: Element::bf16() }),
+        &statics(&head).with_launch_param(0, width, 4),
+    )
+    .unwrap();
+    let features_vals: Vec<f32> = (0..o * d).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+    let features = tensor(&device, Element::bf16(), &[o, d], bf16_bytes(&features_vals));
+    let lengths: Vec<f32> = (0..o)
+        .map(|row| {
+            features_vals[row * d..(row + 1) * d]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt()
+        })
+        .collect();
+    let length = tensor(&device, Element::f32(), &[o], f32s(&lengths));
+    let coarse = tensor(
+        &device,
+        Element::f32(),
+        &[o, v],
+        f32s(&vec![0.0f32; o * v]),
+    );
+    let floor = tensor(&device, Element::f32(), &[o], f32s(&vec![-1000.0f32; o]));
+
+    let mut baseline: Option<Vec<f32>> = None;
+    for iter in 0..8 {
+        let out = kernel
+            .call(
+                &charges,
+                readout_refine_rows::Args {
+                    softcap: 0.0,
+                    features: &features,
+                    top: &t.top,
+                    bit3: &t.bit3,
+                    rest: &t.rest,
+                    scales: &t.scales,
+                    radius: &t.radius,
+                    coarse: &coarse,
+                    floor: &floor,
+                    length: &length,
+                    draws: &t.draws,
+                    temperature: &t.temperature,
+                    mask: &t.mask,
+                    constrained: &t.constrained,
+                },
+            )
+            .unwrap();
+        let thresholds = read_f32(&out.r1);
+        assert_eq!(thresholds.len(), o);
+        assert!(
+            thresholds.iter().all(|&th| th.is_finite() && th > -1000.0),
+            "iter {iter}: expected raised finite thresholds, got {thresholds:?}"
+        );
+        if let Some(ref expected) = baseline {
+            assert_eq!(
+                thresholds, *expected,
+                "iter {iter}: coherent bounds threshold drift across launches"
+            );
+        } else {
+            baseline = Some(thresholds);
+        }
+    }
+}

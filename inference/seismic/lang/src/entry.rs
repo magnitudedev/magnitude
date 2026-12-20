@@ -805,6 +805,11 @@ struct CompiledTensorShape {
     dimensions: Vec<usize>,
 }
 
+/// Maximum memoized tensor shapes retained per [`CompiledEntryShapes`] so
+/// continuous overlapping planning sessions cannot grow evaluated shape caches
+/// without bound.
+const MAX_EVALUATED_SHAPES: usize = 2_048;
+
 /// The checked entry's tensor shape expressions compiled once for repeated
 /// numeric graph classes. It is derived from the same schema and expression
 /// arena as ordinary checked shape evaluation.
@@ -887,7 +892,11 @@ impl CompiledEntryShapes {
             return Ok(evaluated.clone());
         }
         let evaluated = Self::shape(shape, &self.values(dimensions)?)?;
-        self.lock().insert(key, evaluated.clone());
+        let mut cache = self.lock();
+        if cache.len() >= MAX_EVALUATED_SHAPES && !cache.contains_key(&key) {
+            *cache = std::collections::HashMap::new();
+        }
+        cache.insert(key, evaluated.clone());
         Ok(evaluated)
     }
 

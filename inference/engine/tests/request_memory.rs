@@ -134,8 +134,16 @@ fn a_request_alone_past_the_loads_memory_ends_with_its_own_capacity_error() {
     leave_room(&mut host, 0);
     host.step_until(&mut [&mut alone], Duration::from_secs(300), |_, streams| streams[0].finished());
     assert!(
-        matches!(alone.failure(), Some(RequestError::ContextExceedsMemory { required, available }) if required > available),
-        "it ends for its context's memory, not {:?}",
+        matches!(
+            alone.failure(),
+            Some(RequestError::ContextExceedsMemory { required, available }) if required > available
+        ) || matches!(
+            alone.failure(),
+            Some(RequestError::Capacity(cap))
+                if cap.resource == magnitude_scheduler::publication::CapacityResource::Execution(magnitude_executor::ResourceKind::RequestState)
+                    && cap.required > cap.available
+        ),
+        "it ends for its context's memory (structural or transient live shortage), not {:?}",
         alone.terminal
     );
     host.owner_mut().release_measurement_room();

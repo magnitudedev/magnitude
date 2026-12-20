@@ -13,8 +13,11 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
         ">>>all",
     };
 
-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -36,8 +39,17 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
         auto content_until_end  = p.literal("all\n") + p.content(p.rest());
         auto generation_prompt  = p.literal("<|start_header_id|>assistant<|end_header_id|>\n\n>>>");
 
-        // If no tools or tool_choice is NONE, just parse content
-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+        auto response_format = p.eps();
+        if (has_response_format) {
+            response_format = p.rule("response-format",
+                p.literal("all\n") + p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+        }
+
+        // If no tools or tool_choice is NONE, parse content or response_format
+        if (!has_tool_calls) {
+            if (has_response_format) {
+                return generation_prompt + response_format + p.end();
+            }
             // When no tools, just match the prefix and capture everything after
             return generation_prompt + content_until_end + p.end();
         }
@@ -59,14 +71,17 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
         });
 
         auto content_only = content_until_end;
-        auto tools_only = p.trigger_rule("tools", p.one_or_more(tool_choice));
+        auto req_tools = p.trigger_rule("tools", inputs.parallel_tool_calls ? p.one_or_more(tool_choice) : tool_choice);
+        auto tools_only = p.trigger_rule("tools-any", p.one_or_more(tool_choice));
         auto content_and_tools = content_until_tool + tools_only;
 
         auto ret = p.eps();
-        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+        if (require_tools) {
             // A required call opens the turn: content before it would leave
             // the model free to answer in text that can never end.
-            ret = tools_only + p.end();
+            ret = req_tools + p.end();
+        } else if (has_response_format) {
+            ret = (req_tools | response_format) + p.end();
         } else if (inputs.parallel_tool_calls) {
             ret = p.choice({ content_and_tools, content_only, tools_only }) + p.end();
         } else {

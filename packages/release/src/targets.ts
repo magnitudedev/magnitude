@@ -159,7 +159,13 @@ export const releaseBuildEnvironment = (
       MACOSX_DEPLOYMENT_TARGET: MACOS_DEPLOYMENT_TARGET,
       CMAKE_OSX_DEPLOYMENT_TARGET: MACOS_DEPLOYMENT_TARGET,
     }
-    : {}
+    : host.id.startsWith("windows-")
+      ? {
+        // Keep MSVC's std::mutex ABI-compatible with older VC14x MSVCP140.dll (< 14.40) across
+        // every C++ compilation unit when built with VS 2022 17.10+ (microsoft/STL#4730).
+        CL: "/D_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR",
+      }
+      : {}
 
 export const cliArchive = (host: HostId) => `magnitude-cli-${host}.tar.gz`
 export const acnArchive = (host: HostId) => `magnitude-acn-${host}.tar.gz`

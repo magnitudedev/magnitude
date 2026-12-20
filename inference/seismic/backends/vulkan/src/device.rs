@@ -142,11 +142,12 @@ pub(crate) const TIMESTAMP_SLAB_QUERIES: u32 = 1024;
 /// `vkFreeCommandBuffers`.
 const MIN_FREE_COMMANDS: usize = 64;
 
-/// Minimum pooled argument chunks retained across queue drains (2 × 256 KiB =
-/// 512 KiB) so steady-state pipelined / multi-chunk submissions keep an upload
-/// slab resident and never hit a 256 KiB mid-submit `AllocationCapacity` cliff
-/// once the expert bank fills VRAM.
-const MIN_FREE_CHUNKS: usize = 2;
+/// Minimum pooled argument chunks retained across queue drains, matched 1:1
+/// with [`MIN_FREE_COMMANDS`] (up to 64 × 256 KiB = 16 MiB allocated strictly
+/// on demand) so streamed MoE multi-park steps reuse pooled argument chunks
+/// across concurrent submissions with zero mid-submit upload churn once the
+/// expert bank fills VRAM.
+const MIN_FREE_CHUNKS: usize = MIN_FREE_COMMANDS;
 
 /// Structural retention cap for submission free lists (`free_queries`): one
 /// ready resource for the next submission plus one per active in-flight
@@ -1872,7 +1873,13 @@ impl Device {
             let range = buffer.range();
             match range.mapped() {
                 // SAFETY: the block's own mapping, which nothing else reaches yet.
-                Some(base) => unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) },
+                Some(base) => {
+                    unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) };
+                    // Drain per-core x86 write-combining buffers on uncached
+                    // mapped blocks (e.g. ReBAR VRAM / Upload) before another
+                    // thread submits device work reading this block.
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                }
                 None if self.inner.side.is_some() => self.inner.zero(&[(range, 0, range.bytes())])?,
                 None => drop(self.transfer(range, |_| Staged::Zero)?),
             }
@@ -2333,7 +2340,7 @@ impl Device {
         .map(|pool| QuerySlice::Dedicated { pool, count: queries })
     }
 
-    /// An argument chunk in upload storage.
+    /// An argument chunk from the dedicated mandatory submission argument pool.
     pub(crate) fn argument_chunk(
         &self,
         _recording: &mut Recording,
@@ -2348,7 +2355,7 @@ impl Device {
             Some(chunk) => Ok(chunk),
             None => self.inner.memory.allocate(
                 &self.inner.device,
-                self.opened.pools.upload(),
+                self.opened.pools.arguments(),
                 ARGUMENT_CHUNK_BYTES,
                 256,
                 &self.opened.stores,
@@ -2664,11 +2671,9 @@ impl Inner {
         shader_fma.float32 = properties.fma_32.holds().into();
         shader_fma.float64 = info.shader_fma().float64.into();
 
-        let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
-            .workgroup_memory_explicit_layout(true)
-            .workgroup_memory_explicit_layout_scalar_block_layout(true)
-            .workgroup_memory_explicit_layout8_bit_access(true)
-            .workgroup_memory_explicit_layout16_bit_access(true);
+        let mut explicit = device_info::explicit_layout_features(
+            info.workgroup_memory_explicit_layout_8_bit_access,
+        );
         let mut cooperative =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
@@ -2990,15 +2995,7 @@ impl Inner {
     }
 
     fn staging_bytes(&self) -> u64 {
-        let device_local_bytes: u64 = self
-            .info
-            .memory
-            .heaps
-            .iter()
-            .filter(|h| h.device_local)
-            .map(|h| h.bytes)
-            .sum();
-        staging_bytes_for_device(device_local_bytes, None)
+        staging_bytes_for_device(self.info.memory.device_local_bytes(), None)
     }
 }
 
@@ -3393,9 +3390,10 @@ mod reconcile_tests {
         assert_eq!(free_cap(3), 4);
         assert_eq!(free_command_cap(0), MIN_FREE_COMMANDS);
         assert_eq!(free_command_cap(MIN_FREE_COMMANDS + 5), MIN_FREE_COMMANDS + 6);
+        assert_eq!(MIN_FREE_CHUNKS, MIN_FREE_COMMANDS);
         assert_eq!(free_chunk_cap(0), MIN_FREE_CHUNKS);
-        assert_eq!(free_chunk_cap(1), MIN_FREE_CHUNKS);
-        assert_eq!(free_chunk_cap(3), 4);
+        assert_eq!(free_chunk_cap(32), MIN_FREE_CHUNKS);
+        assert_eq!(free_chunk_cap(MIN_FREE_CHUNKS + 5), MIN_FREE_CHUNKS + 6);
         assert_eq!(TIMESTAMP_SLAB_QUERIES % 2, 0);
 
         let mut pool = vec![10, 20, 30, 40, 50];

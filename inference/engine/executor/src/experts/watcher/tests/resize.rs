@@ -1151,8 +1151,8 @@ fn shrink_under_traffic_hold_drains_queued_writeback_via_wait_traffic_quiet_and_
                 writeback_batches += 1;
                 shared.wait_traffic_quiet().unwrap();
             }
-            super::super::ShrinkOutcome::Unavailable => {
-                panic!("unexpected ShrinkOutcome::Unavailable while evicting 2 bank records");
+            super::super::ShrinkOutcome::Unavailable | super::super::ShrinkOutcome::AtFloor => {
+                panic!("unexpected ShrinkOutcome::Unavailable/AtFloor while evicting 2 bank records");
             }
         }
     };
@@ -1162,6 +1162,159 @@ fn shrink_under_traffic_hold_drains_queued_writeback_via_wait_traffic_quiet_and_
     );
     assert_eq!(evicted.slots, 2);
     assert_eq!(evicted.records[0].len(), 2);
+}
+
+#[test]
+fn serve_evict_distinguishes_transient_pin_from_permanent_quarantine() {
+    use crate::experts::transport::DestSlot;
+
+    let harness = promoting("evict-pin-vs-quarantine", 4, TIER);
+    harness.promoted(0, &[0, 1, 2, 3]);
+    let shared = Arc::clone(harness.watcher.shared());
+
+    let _hold = shared.hold_traffic();
+    shared.wait_traffic_quiet().unwrap();
+
+    // 1. Transiently pin all 4 bank slots via transport hit pins: eviction
+    //    down to 2 slots cannot run right now, so `serve_evict` MUST classify
+    //    this as `ShrinkOutcome::Unavailable` (transient), NOT `AtFloor`.
+    let mut pins = shared.transport.pin_hit_records(0, &[0, 1, 2, 3]);
+    let outcome = shared
+        .shrink_outcome(Evicting::Bank, Candidates::one(2, vec![2]), None)
+        .unwrap();
+    assert!(
+        matches!(outcome, super::super::ShrinkOutcome::Unavailable),
+        "transiently pinned slots must report ShrinkOutcome::Unavailable"
+    );
+    crate::experts::transport::HitRecordLease::release_all(&shared.transport, &mut pins);
+
+    // 2. Permanently quarantine 3 of the 4 bank slots: at most 1 slot can ever
+    //    be evicted, so target 2 (needs 2 evictions) can NEVER succeed and
+    //    `serve_evict` MUST report `ShrinkOutcome::AtFloor` (never spinning).
+    shared
+        .transport
+        .quarantine_slots(&[
+            DestSlot { group: 0, slot: 0 },
+            DestSlot { group: 0, slot: 1 },
+            DestSlot { group: 0, slot: 2 },
+        ]);
+    let outcome = shared
+        .shrink_outcome(Evicting::Bank, Candidates::one(2, vec![2]), None)
+        .unwrap();
+    assert!(
+        matches!(outcome, super::super::ShrinkOutcome::AtFloor),
+        "permanently quarantined slots blocking all candidates must report ShrinkOutcome::AtFloor"
+    );
+}
+
+#[test]
+fn sync_reclaim_evict_step_retries_transient_pin_and_evicts_once_unpinned() {
+    let harness = promoting("sync-reclaim-transient-pin", 4, TIER);
+    harness.promoted(0, &[0, 1, 2, 3]);
+    let shared = Arc::clone(harness.watcher.shared());
+
+    let _hold = shared.hold_traffic();
+    shared.wait_traffic_quiet().unwrap();
+
+    // Pin all 4 slots transiently and release them from a background thread
+    // shortly after `sync_reclaim_evict_step` begins retrying.
+    let mut pins = shared.transport.pin_hit_records(0, &[0, 1, 2, 3]);
+    let notify_shared = Arc::clone(&shared);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        crate::experts::transport::HitRecordLease::release_all(&notify_shared.transport, &mut pins);
+        notify_shared.events().notify();
+    });
+
+    let (mut wb_retries, mut wait_quiet_ms, mut shrink_ms) = (0u32, 0.0f64, 0.0f64);
+    let step = crate::experts::bank::sync_reclaim_evict_step(
+        &shared,
+        Evicting::Bank,
+        || Ok(Candidates::one(2, vec![2])),
+        crate::experts::bank::SYNC_RECLAIM_UNAVAILABLE_RETRIES,
+        crate::experts::bank::SYNC_RECLAIM_UNAVAILABLE_WAIT_STEP,
+        &mut wb_retries,
+        &mut wait_quiet_ms,
+        &mut shrink_ms,
+    )
+    .unwrap();
+    releaser.join().unwrap();
+
+    match step {
+        crate::experts::bank::SyncEvictStep::Evicted(evicted) => {
+            assert_eq!(evicted.slots, 2);
+            assert_eq!(evicted.records[0].len(), 2);
+        }
+        other => panic!("expected SyncEvictStep::Evicted after transient pin cleared, got {other:?}"),
+    }
+}
+
+#[test]
+fn sync_reclaim_evict_step_returns_pending_bounded_when_pin_persists_and_at_floor_immediately_when_quarantined() {
+    use crate::experts::transport::DestSlot;
+
+    let harness = promoting("sync-reclaim-bounded-pending", 4, TIER);
+    harness.promoted(0, &[0, 1, 2, 3]);
+    let shared = Arc::clone(harness.watcher.shared());
+
+    let _hold = shared.hold_traffic();
+    shared.wait_traffic_quiet().unwrap();
+
+    // Case 1: Transient pin remains held across the bounded retry budget ->
+    // MUST terminate promptly with `SyncEvictStep::Pending` (NEVER `AtFloor`
+    // and NEVER infinite busy-spin).
+    let mut pins = shared.transport.pin_hit_records(0, &[0, 1, 2, 3]);
+    let (mut wb_retries, mut wait_quiet_ms, mut shrink_ms) = (0u32, 0.0f64, 0.0f64);
+    let started = std::time::Instant::now();
+    let step = crate::experts::bank::sync_reclaim_evict_step(
+        &shared,
+        Evicting::Bank,
+        || Ok(Candidates::one(2, vec![2])),
+        3,
+        std::time::Duration::from_millis(2),
+        &mut wb_retries,
+        &mut wait_quiet_ms,
+        &mut shrink_ms,
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(step, crate::experts::bank::SyncEvictStep::Pending),
+        "persisting transient pin must report SyncEvictStep::Pending, got {step:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "bounded retry must not hang or spin unboundedly (took {elapsed:?})"
+    );
+    crate::experts::transport::HitRecordLease::release_all(&shared.transport, &mut pins);
+
+    // Case 2: Permanently quarantined slots block all candidates -> MUST
+    // return `SyncEvictStep::AtFloor` immediately on the very first attempt
+    // with zero retry wait.
+    shared
+        .transport
+        .quarantine_slots(&[
+            DestSlot { group: 0, slot: 0 },
+            DestSlot { group: 0, slot: 1 },
+            DestSlot { group: 0, slot: 2 },
+        ]);
+    let (mut wb2, mut wait2, mut shrink2) = (0u32, 0.0f64, 0.0f64);
+    let step = crate::experts::bank::sync_reclaim_evict_step(
+        &shared,
+        Evicting::Bank,
+        || Ok(Candidates::one(2, vec![2])),
+        16,
+        std::time::Duration::from_millis(50),
+        &mut wb2,
+        &mut wait2,
+        &mut shrink2,
+    )
+    .unwrap();
+    assert!(
+        matches!(step, crate::experts::bank::SyncEvictStep::AtFloor),
+        "permanently quarantined slots must report SyncEvictStep::AtFloor immediately, got {step:?}"
+    );
+    assert_eq!(wait2, 0.0, "AtFloor must not incur any retry wait");
 }
 
 #[test]
@@ -1279,4 +1432,28 @@ fn wake_residency_keeps_resize_handoff_open_and_stop_serving_fails_fast() {
         .expect("shrink_outcome must fail fast on Resize::Closed after stop_serving()");
     handle2.join().expect("closed shrink thread joined");
     assert!(errored, "shrink_outcome on closed ResizeHandoff must return Err");
+}
+
+/// Regression test (#413): `Ask::BeginRehome` (`ask.waits() == true`) must call
+/// `self.events().notify()` after `between_flights` posts the ask; otherwise a
+/// sleeping `expert-residency` thread never wakes at idle and deadlocks into
+/// the 5-second watchdog `SIGABRT`.
+#[test]
+fn begin_rehome_wakes_sleeping_residency_without_deadlock() {
+    let harness = lending("begin-rehome-wakes-idle", EXPERTS, 4, 1, 3, DECODE, 7, Placer::Tier, true);
+    let shared = Arc::clone(harness.watcher.shared());
+
+    // Give `expert-residency` time to settle into its idle `events.wait(seen)`.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let rehome_shared = shared.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = rehome_shared.run_rehome_transaction(|_plans, _committed| Ok(()));
+        let _ = tx.send(res.map(|_| ()));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .expect("begin_rehome must wake sleeping expert-residency instead of deadlocking")
+        .expect("begin_rehome succeeds at idle");
+    handle.join().expect("begin_rehome thread joined");
 }

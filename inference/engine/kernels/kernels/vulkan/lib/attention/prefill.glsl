@@ -551,7 +551,9 @@ void prefill_lane_scores(uint scratch, float scale, int first, bool inside, int 
 // Coherent reference for same-launch exchange of `PREFILL_BASES_BUFFER`
 // inside `prefill_list`: `element_i32_put`/`element_i32_at` are non-coherent
 // and cannot be ordered within one dispatch by `memoryBarrierBuffer(); barrier()`.
-layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer prefill_coherent_i32 { int v; };
+// Place `devicecoherent` directly on member `v` (not `coherent` on the block)
+// so `#pragma use_vulkan_memory_model` emits `MakePointerAvailable|MakePointerVisible|NonPrivatePointer`.
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer prefill_coherent_i32 { devicecoherent int v; };
 
 // Whether row `row` reads key `key` of span `index` (bounds from `lo`) under
 // the WorkList: the bit of the key's block; a block past the bitmap is not

@@ -1051,6 +1051,10 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                 // `routed_output_sited`'s `park_site`, while never
                                 // publishing on whole-layer steps (`POLICY_WHOLE == 1`).
                                 layer.publish_site_unless_whole(graph, &ports.policy)?;
+                                // Signal `DecodeFront` completion on boundary-parked backends (Vulkan)
+                                // right before `land_gate` so it coalesces onto `DecodeFront`'s existing
+                                // submission after its trailing `SHADER_WRITE -> HOST_READ` barrier.
+                                let front_done = layer.signal_decode_front_done(graph);
                                 // Top-level BatchMemOp(WAIT_VALUE_32: land_gate >= g_L).
                                 let land_gate = graph.timeline(seismic::timeline::Wait);
                                 layer.record_unified_decode(
@@ -1059,6 +1063,7 @@ pub(crate) fn routed_with_probe<'a, G: GraphDraft + 'a>(
                                     back_sources,
                                     file_sources,
                                     ready_slot,
+                                    front_done,
                                     land_gate,
                                     None,
                                     None,

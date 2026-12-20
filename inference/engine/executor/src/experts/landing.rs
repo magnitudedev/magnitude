@@ -479,6 +479,10 @@ impl LandedRecord {
                 conversion.piece(k, rows, from, stored, into).expect("a tier tensor's pieces convert")
             }
         }
+        // Drain per-core x86 write-combining buffers when `records` is backed
+        // by uncached `Contract::Upload` memory (e.g. Vulkan unified bank
+        // slabs) before any cross-core gate signal or map store.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 

@@ -101,7 +101,18 @@ pub(crate) fn selected_with_room(catalog: &seismic::Devices, host_bytes: u64) ->
         .expect("the host has a device");
     let mut status = real.reading.status.clone();
     status.sample.host.total = host_bytes;
-    status.sample.host.supply = seismic::Supply { free_beyond_target: i64::try_from(host_bytes).expect("bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
+    status.sample.host.supply = seismic::Supply {
+        free_beyond_target: i64::try_from(host_bytes).expect("bytes fit i64"),
+        clean_cache: 0,
+        cold_reclaimable: 0,
+    };
+    status.sample.host.reclaim_band = 0;
+    status.sample.host.user_reserve = 0;
+    status.sample.host.user_cap = None;
+    if let Some(wired) = &mut status.sample.host.wired {
+        wired.limit = seismic::WiredLimit::Set(host_bytes);
+        wired.wire_count = 0;
+    }
     status.sample.grants.clear();
     crate::platform::selected(&real.reading.topology, &status, &release, real.info, real.graph_cost)
 }

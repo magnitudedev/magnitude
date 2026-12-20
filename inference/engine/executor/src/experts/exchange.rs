@@ -159,6 +159,13 @@ impl ExchangeTable {
         self.words.store_u64(self.at(step, lane, constants::SLOT_EXPIRED), step);
     }
 
+    /// Whether this table's host pulse is currently starved by a test
+    /// ([`Pulse::starve`]).
+    #[cfg(test)]
+    pub(super) fn is_starved(&self) -> bool {
+        self._pulsed.is_starved()
+    }
+
     /// Slot `slot`'s lane `lane` as it holds them, its request's step and
     /// its answer: what a reader with no step at hand reads (a pool watching
     /// its slots, a watchdog).

@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 15;
+pub const SEAL_VERSION: u32 = 16;
 
 /// The execution modes a sealed module declares beyond the fixed ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,19 +58,23 @@ pub struct Environment {
     /// merged into one return block per function and dead branches/helpers
     /// pruned (`DeadBranchElim` + `MergeReturn` + `EliminateDeadFunctions` +
     /// `AggressiveDCE`). Scoped to `vk::DriverId::AMD_PROPRIETARY` (observed on
-    /// Windows `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`),
+    /// Windows `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`)
+    /// and `vk::DriverId::QUALCOMM_PROPRIETARY` (Adreno QGLC, Issue #688),
     /// where `spirv-val`-valid modules declaring `MaximallyReconvergesKHR`
-    /// with early returns or dead branches segfault in
+    /// with early returns or dead branches crash in
     /// `vkCreateComputePipelines`; disabled elsewhere because `MergeReturn`
     /// regressed `attention_decode_k8v4` by +17.67% on NVIDIA Vulkan.
     pub merge_maximal_reconvergence_returns: bool,
     /// Helper function calls are inlined into `main` in shipped SPIR-V
     /// (`InlineExhaustive` + `EliminateDeadFunctions` + `DeadBranchElim` +
-    /// `AggressiveDCE`, preceded by `DeadBranchElim` + `MergeReturn` whenever a
-    /// called helper has an early return). Scoped to `vk::DriverId::MESA_RADV`,
-    /// where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
-    /// exhibits exponential compile time and multi-gigabyte RAM blowup on
-    /// deeply nested SPIR-V call graphs.
+    /// `AggressiveDCE`, preceded by `DeadBranchElim` + `MergeReturn` whenever
+    /// `merge_maximal_reconvergence_returns` or a called helper has an early
+    /// return). Scoped to `vk::DriverId::MESA_RADV` (where Mesa 23.x's
+    /// `nir_inline_functions` / `nir_opt_copy_prop_vars` exhibits exponential
+    /// compile time and multi-gigabyte RAM blowup on deeply nested SPIR-V call
+    /// graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY` (where Adreno QGLC hits
+    /// an internal assertion error in `vkCreateComputePipelines` on un-inlined
+    /// array-passing call chains, Issue #688).
     pub inline_calls: bool,
 }
 
@@ -96,6 +100,11 @@ const MODE_ROUNDING_MODE_RTE: u32 = 4462;
 const CAPABILITY_DENORM_PRESERVE: u32 = 4464;
 const CAPABILITY_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
 const CAPABILITY_ROUNDING_MODE_RTE: u32 = 4467;
+/// `WorkgroupMemoryExplicitLayout8BitAccessKHR` (`SPV_KHR_workgroup_memory_explicit_layout`):
+/// Qualcomm Adreno X2-90 (and other drivers) expose base, 16-bit, and scalar
+/// explicit workgroup layout without 8-bit access; the Vulkan floor does not
+/// require 8-bit workgroup access (Issue #653).
+pub const CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS: u32 = 4429;
 const MODE_SUBGROUP_UNIFORM_CONTROL_FLOW: u32 = 4421;
 const SUBGROUP_UNIFORM_CONTROL_FLOW: &str = "SPV_KHR_subgroup_uniform_control_flow";
 /// `MaximallyReconvergesKHR` of `SPV_KHR_maximal_reconvergence`, which
@@ -715,7 +724,11 @@ fn matrix_operands(words: &[u32]) -> Vec<u32> {
 ///   compiler (580, GB10) converted 2^32 to 2^33 − 1 (`8f4cee7cf2`);
 /// - a cooperative-matrix constant read by more than one function: AMD's
 ///   LLPC compiler faults in `vkCreateComputePipelines` on it
-///   (`seismic/hardware/rdna3-vulkan.md`).
+///   (`seismic/hardware/rdna3-vulkan.md`);
+/// - `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR` (`4429`): the
+///   Vulkan floor requires base, 16-bit, and scalar explicit workgroup layout
+///   without 8-bit access (e.g. Qualcomm Adreno X2-90, Issue #653), so no
+///   formed module may depend on 8-bit explicit workgroup layout.
 ///
 /// The contract is syntactic: it does not infer a table a program computes
 /// element by element. What it forbids of a module's values, rather than of
@@ -745,6 +758,15 @@ pub fn contract(module: &[u32]) -> Result<Vec<Violation>, MalformedModule> {
             }
         }
         let construct = match instruction.opcode {
+            OP_CAPABILITY
+                if words.len() > 1
+                    && words[1] == CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS =>
+            {
+                Some(
+                    "OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR (not in the Vulkan floor; pack 8-bit shared data into 16- or 32-bit views)"
+                        .to_owned(),
+                )
+            }
             OP_FUNCTION => {
                 function = Some(words[2]);
                 None
@@ -1072,5 +1094,41 @@ mod tests {
     fn a_module_relying_on_maximal_reconvergence_without_the_device_feature_panics() {
         let environment = Environment { maximal_reconvergence: false, ..ENVIRONMENT };
         let _ = seal(&module(), environment, false, true);
+    }
+
+    #[test]
+    fn contract_forbids_workgroup_memory_explicit_layout_8_bit_access() {
+        let mut with_16bit = module();
+        // Insert WorkgroupMemoryExplicitLayoutKHR (4428) and 16BitAccess (4430)
+        // right after OpCapability Shader (words 5..7).
+        with_16bit.splice(
+            7..7,
+            [
+                (2 << 16) | OP_CAPABILITY,
+                4428,
+                (2 << 16) | OP_CAPABILITY,
+                4430,
+            ],
+        );
+        assert!(
+            contract(&with_16bit).expect("contract").is_empty(),
+            "base and 16-bit explicit workgroup layout capabilities must be allowed"
+        );
+
+        let mut with_8bit = with_16bit;
+        with_8bit.splice(
+            7..7,
+            [
+                (2 << 16) | OP_CAPABILITY,
+                CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS,
+            ],
+        );
+        let violations = contract(&with_8bit).expect("contract");
+        assert_eq!(violations.len(), 1);
+        assert!(
+            violations[0].0.contains("WorkgroupMemoryExplicitLayout8BitAccessKHR"),
+            "unexpected violation: {:?}",
+            violations
+        );
     }
 }

@@ -239,14 +239,39 @@ static DWORD inspect_inventory(HANDLE directory, installation_inventory *invento
   return error;
 }
 
+static const DWORD transient_lock_delays_ms[] = {
+  50, 100, 200, 400, 500, 500, 500, 500, 500, 500,
+  500, 500, 500, 500, 500, 500, 500, 500, 500,
+};
+static BOOL is_transient_lock_error(DWORD error) {
+  return error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+}
+
 /* Request DELETE only to rename or remove the directory itself. Windows 10 refuses to
    rename an entry into a directory while a handle to it holds DELETE. */
 static DWORD open_installation_directory(LPCWSTR path, ACCESS_MASK access, HANDLE *directory) {
   if (!path) return ERROR_BAD_PATHNAME;
-  DWORD error = open_absolute_without_reparse(path, wcslen(path), READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | access,
-    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, directory);
+  DWORD error = ERROR_SUCCESS;
+  size_t maxRetries = (access & DELETE) ? sizeof(transient_lock_delays_ms) / sizeof(transient_lock_delays_ms[0]) : 0;
+  for (size_t attempt = 0;; ++attempt) {
+    error = open_absolute_without_reparse(path, wcslen(path), READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | access,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, directory);
+    if (!error || error != ERROR_SHARING_VIOLATION || attempt >= maxRetries) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
   if (!error) error = magnitude_validate_private_directory(*directory);
   if (error && *directory != INVALID_HANDLE_VALUE) { CloseHandle(*directory); *directory = INVALID_HANDLE_VALUE; }
+  return error;
+}
+static DWORD open_staged_payload(HANDLE stage, HANDLE *payload) {
+  DWORD error = ERROR_SUCCESS;
+  size_t maxRetries = sizeof(transient_lock_delays_ms) / sizeof(transient_lock_delays_ms[0]);
+  for (size_t attempt = 0;; ++attempt) {
+    error = open_without_reparse(stage, L"payload", READ_CONTROL | WRITE_DAC | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, payload);
+    if (!error || error != ERROR_SHARING_VIOLATION || attempt >= maxRetries) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
   return error;
 }
 /* Inspection grants no replacement rights and never changes an existing installation. */
@@ -279,9 +304,16 @@ static DWORD rename_directory(HANDLE directory, HANDLE parent, LPCWSTR leaf) {
   if (!symbol || sizeof(symbol) != sizeof(setInformation)) { free(rename); return ERROR_PROC_NOT_FOUND; }
   memcpy(&setInformation, &symbol, sizeof(setInformation));
   IO_STATUS_BLOCK status;
-  /* FileRenameInformation (10) accepts a name relative to the retained target. */
-  NTSTATUS result = setInformation(directory, &status, rename, (ULONG)size, (FILE_INFORMATION_CLASS)10);
-  DWORD error = result < 0 ? RtlNtStatusToDosError(result) : ERROR_SUCCESS;
+  /* FileRenameInformation (10) accepts a name relative to the retained target.
+     Retry transient NTFS handle locks (exiting child processes, antivirus scanners). */
+  DWORD error = ERROR_SUCCESS;
+  size_t maxRetries = sizeof(transient_lock_delays_ms) / sizeof(transient_lock_delays_ms[0]);
+  for (size_t attempt = 0;; ++attempt) {
+    NTSTATUS result = setInformation(directory, &status, rename, (ULONG)size, (FILE_INFORMATION_CLASS)10);
+    error = result < 0 ? RtlNtStatusToDosError(result) : ERROR_SUCCESS;
+    if (!error || !is_transient_lock_error(error) || attempt >= maxRetries) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
   free(rename); return error;
 }
 static DWORD require_absent_child(HANDLE parent, LPCWSTR leaf) {
@@ -314,10 +346,10 @@ __declspec(dllexport) DWORD WINAPI BeginReplacement(LPCWSTR path, LPCWSTR oldVer
       !path || !oldVersion || !newVersion) return ERROR_INVALID_PARAMETER;
   DWORD error = retain_installation_parent(path);
   if (!error) error = require_absent_child(stageDirectory, L"previous");
-  if (!error) error = open_installation_directory(path, DELETE, &previousDirectory);
-  if (!error) error = open_without_reparse(stageDirectory, L"payload", READ_CONTROL | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &replacementDirectory);
-  if (!error) error = magnitude_validate_private_directory(replacementDirectory);
+  if (!error) error = open_installation_directory(path, DELETE | WRITE_DAC, &previousDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(previousDirectory);
+  if (!error) error = open_staged_payload(stageDirectory, &replacementDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
   installation_inventory oldInventory = {0}, newInventory = {0};
   if (!error) error = read_inventory(previousDirectory, &oldInventory);
   if (!error && wcscmp(oldInventory.version, oldVersion)) error = ERROR_INVALID_DATA;
@@ -345,6 +377,43 @@ __declspec(dllexport) DWORD WINAPI RollbackReplacement(void) {
   if (!error) error = rename_directory(previousDirectory, installationParent, installationLeaf);
   if (!error) close_replacement();
   return error;
+}
+/* Publishes a fresh installation from the private stage using the same handle-relative
+   rename and transient-lock retry path as in-place upgrades. */
+__declspec(dllexport) DWORD WINAPI CommitStage(LPCWSTR path) {
+  if (!leaseHeld || stageDirectory == INVALID_HANDLE_VALUE || installationParent != INVALID_HANDLE_VALUE ||
+      !path) return ERROR_INVALID_PARAMETER;
+  DWORD error = retain_installation_parent(path);
+  if (!error) error = open_staged_payload(stageDirectory, &replacementDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
+  if (!error) error = rename_directory(replacementDirectory, installationParent, installationLeaf);
+  close_replacement();
+  return error;
+}
+/* Verifies free space on the destination volume before extracting the payload. */
+__declspec(dllexport) DWORD WINAPI CheckDiskSpace(LPCWSTR path, DWORD requiredKiB) {
+  if (!leaseHeld || !path || !path[0]) return ERROR_INVALID_PARAMETER;
+  if (!requiredKiB) return ERROR_SUCCESS;
+  WCHAR probe[32768];
+  DWORD length = GetFullPathNameW(path, 32768, probe, NULL);
+  if (!length || length >= 32768) return ERROR_BAD_PATHNAME;
+  for (;;) {
+    DWORD attributes = GetFileAttributesW(probe);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) break;
+    WCHAR *separator = wcsrchr(probe, L'\\');
+    if (!separator || separator <= probe + 2) {
+      if (wcslen(probe) >= 3 && probe[1] == L':' && probe[2] == L'\\') {
+        probe[3] = 0;
+        break;
+      }
+      return ERROR_PATH_NOT_FOUND;
+    }
+    *separator = 0;
+  }
+  ULARGE_INTEGER available = {0};
+  if (!GetDiskFreeSpaceExW(probe, &available, NULL, NULL)) return GetLastError();
+  ULONGLONG requiredBytes = (ULONGLONG)requiredKiB * 1024ULL;
+  return available.QuadPart < requiredBytes ? ERROR_DISK_FULL : ERROR_SUCCESS;
 }
 
 static DWORD retire_entry(HANDLE directory, const inventory_entry *entry) {
@@ -560,7 +629,7 @@ static WCHAR activeStagePath[32768];
 
 /* Start from a verified volume and create only missing components relative to retained
    directories. Opening with OBJ_DONT_REPARSE prevents a junction redirect. */
-static DWORD ensure_stage_parent(LPWSTR path, HANDLE *parent) {
+static DWORD ensure_parent_directory(LPWSTR path, HANDLE *parent) {
   size_t length = wcslen(path);
   if (length < 3 || (length > 3 && !safe_relative_path(path + 3))) return ERROR_BAD_PATHNAME;
   HANDLE directory = INVALID_HANDLE_VALUE;
@@ -594,15 +663,26 @@ static DWORD ensure_stage_parent(LPWSTR path, HANDLE *parent) {
   return error;
 }
 
-static DWORD stage_paths(LPCWSTR path, WCHAR parent[32768], WCHAR container[32768], WCHAR payload[32768]) {
-  if (!path || wcslen(path) < 5 || path[1] != L':' || path[2] != L'\\' ||
+static DWORD split_parent_path(LPCWSTR path, WCHAR parent[32768], LPCWSTR *leafOut) {
+  if (!path) return ERROR_BAD_PATHNAME;
+  size_t length = wcslen(path);
+  if (length < 4 || length > 32760 || path[1] != L':' || path[2] != L'\\' ||
+      !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) ||
       !safe_relative_path(path + 3)) return ERROR_BAD_PATHNAME;
   LPCWSTR leaf = wcsrchr(path, L'\\');
   size_t parentLength = leaf == path + 2 ? 3 : (size_t)(leaf - path);
-  if (parentLength >= 32768 || wcslen(leaf + 1) + wcslen(L"-installation-stage") > 255)
-    return ERROR_BAD_PATHNAME;
   wmemcpy(parent, path, parentLength);
   parent[parentLength] = 0;
+  if (leafOut) *leafOut = leaf + 1;
+  return ERROR_SUCCESS;
+}
+
+static DWORD stage_paths(LPCWSTR path, WCHAR parent[32768], WCHAR container[32768], WCHAR payload[32768]) {
+  LPCWSTR leaf = NULL;
+  DWORD error = split_parent_path(path, parent, &leaf);
+  if (error) return error;
+  if (wcslen(leaf) + wcslen(L"-installation-stage") > 255)
+    return ERROR_BAD_PATHNAME;
   if (swprintf(container, 32768, L"%ls-installation-stage", path) < 0 ||
       swprintf(payload, 32768, L"%ls\\payload", container) < 0) return ERROR_BAD_PATHNAME;
   return ERROR_SUCCESS;
@@ -691,7 +771,7 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
   if (error) return error;
   if (wcslen(payload) >= capacity) return ERROR_BAD_PATHNAME;
   HANDLE parentHandle = INVALID_HANDLE_VALUE;
-  error = ensure_stage_parent(parent, &parentHandle);
+  error = ensure_parent_directory(parent, &parentHandle);
   if (error) return error;
   PSECURITY_DESCRIPTOR descriptor = NULL;
   error = magnitude_private_descriptor(TRUE, &descriptor);
@@ -699,11 +779,11 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
   SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
   if (!CreateDirectoryW(container, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) error = GetLastError();
   if (!error) {
-    stageDirectory = CreateFileW(container, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
+    stageDirectory = CreateFileW(container, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (stageDirectory == INVALID_HANDLE_VALUE) error = GetLastError();
-    else error = magnitude_validate_private_directory(stageDirectory);
+    else error = magnitude_upgrade_private_directory(stageDirectory);
   }
   BOOL needsMarker = FALSE;
   if (!error) error = check_stage_marker(stageDirectory, container, &needsMarker);
@@ -794,24 +874,26 @@ __declspec(dllexport) DWORD WINAPI RecoverReplacement(LPCWSTR path, LPCWSTR regi
   WCHAR parent[32768], container[32768], payload[32768];
   DWORD error = stage_paths(path, parent, container, payload);
   if (error) return error;
-  error = open_installation_directory(container, 0, &stageDirectory);
+  error = open_installation_directory(container, WRITE_DAC, &stageDirectory);
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
   if (error) return error;
   error = check_stage_marker(stageDirectory, container, NULL);
   if (error) { CloseHandle(stageDirectory); stageDirectory = INVALID_HANDLE_VALUE; return error; }
-  error = open_without_reparse(stageDirectory, L"previous", READ_CONTROL | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+  error = open_without_reparse(stageDirectory, L"previous", READ_CONTROL | WRITE_DAC | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &previousDirectory);
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
     CloseHandle(stageDirectory); stageDirectory = INVALID_HANDLE_VALUE; return ERROR_SUCCESS;
   }
   if (!error && !registeredVersion[0]) error = ERROR_INVALID_DATA;
-  if (!error) error = magnitude_validate_private_directory(previousDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(stageDirectory);
+  if (!error) error = magnitude_upgrade_private_directory(previousDirectory);
   installation_inventory previous = {0}, current = {0};
   DWORD previousRead = error ? error : read_inventory(previousDirectory, &previous);
   BOOL currentMissing = FALSE;
   if (!error) {
-    error = open_installation_directory(path, DELETE, &replacementDirectory);
+    error = open_installation_directory(path, DELETE | WRITE_DAC, &replacementDirectory);
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) { currentMissing = TRUE; error = ERROR_SUCCESS; }
+    else if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
   }
   if (!error && !currentMissing) error = read_inventory(replacementDirectory, &current);
   if (!error && !currentMissing) error = inspect_inventory(replacementDirectory, &current, FALSE);

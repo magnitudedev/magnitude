@@ -47,16 +47,25 @@ impl ResolvedWeightMeta {
     }
 }
 
-/// Returns `true` when all `weights` are 2D, ungrouped, unscaled, unbounded dense
-/// matrices with identical element type and non-zero shape.
+/// Returns `true` when all `weights` are 2D, unscaled, unbounded matrices with
+/// identical element type and non-zero shape whose storage admits raw row-major
+/// concatenation and `G > 1` grouped `project_rows` across all native backends:
+/// - non-planar (`!is_planar()` — no per-matrix companion grid),
+/// - plain activation operands (`operand_recipe() == OperandRecipe::Rounded`,
+///   required by `G > 1` on Metal, CUDA, and Vulkan),
+/// - row count aligned to the storage's row-tile height (`rows % tile_rows() == 0`,
+///   always true for dense/packet storage and required for `rows32`/`mma16`/`rows16`/`rows8`
+///   so concatenating component tensors introduces no inter-tile padding).
 pub(crate) fn dense_unscaled_group_compat(weights: &[ResolvedWeightMeta]) -> bool {
     let Some(first) = weights.first() else {
         return false;
     };
     first.rank == 2
-        && first.element.logical_group().is_none()
         && first.rows > 0
         && first.cols > 0
+        && !first.element.is_planar()
+        && first.element.operand_recipe() == seismic::OperandRecipe::Rounded
+        && first.rows.is_multiple_of(first.element.tile_rows())
         && weights.iter().all(|w| *w == *first && w.unscaled_unbounded)
 }
 
@@ -639,7 +648,7 @@ impl BlockAttnResPlan {
                             }],
                             vec![("K", hidden), ("N", routed.experts)],
                         )];
-                        if matches!(routed.router.selection, ExpertSelection::TopK { bias: Some(_) })
+                        if matches!(routed.router.selection, ExpertSelection::TopK { bias: Some(_), .. })
                         {
                             router_ops.push(BarStageOp::new(
                                 "routed_select",
@@ -1046,9 +1055,10 @@ fn emit_block_attn_input_ops(
             })();
             if let Some(rank) = batched_split_qkv {
                 // Matches `enqueue_cross_pass_split_qkv` when resolved metadata proves
-                // uniform unscaled dense controller and norm weights (both SWA `QD=1`
-                // and global `QD=3`): 1 `rms_concat(Q=3)`, 1 `G=3` `W_down`, 1 `G=3`
-                // `[gain; forget]`, and 1 `Q=3` `message_gate_mix[_norm]`.
+                // uniform unscaled group-compatible (dense or quantized) controller and
+                // norm weights (both SWA `QD=1` and global `QD=3`): 1 `rms_concat(Q=3)`,
+                // 1 `G=3` `W_down`, 1 `G=3` `[gain; forget]`, and 1 `Q=3`
+                // `message_gate_mix[_norm]`.
                 ops.push(BarStageOp::new(
                     "rms_concat",
                     Vec::new(),
@@ -1323,11 +1333,15 @@ pub(crate) mod tests {
                 experts,
                 selected,
                 intermediate: inter,
+                routed_input: None,
                 router: Router {
                     weight: w(&format!("{p}.router"), &[experts, hidden]),
                     input: RouterInput::Operator,
                     score: ScoreFunction::Sigmoid,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(1e-6),
                     scale: 1.0,
@@ -1695,6 +1709,111 @@ pub(crate) mod tests {
                 .count(),
             3,
             "mixed SplitQkv norm dtypes must emit 3 per-stream message_gate_mix_norm"
+        );
+
+        // 5. Quantized homogeneous SplitQkv controllers (e.g. Inkling-2-Mini UD-Q4_K_XL
+        //    with Q6_K/Q8_0 in Metal rows32 or CUDA mma16 layouts): tile-aligned rows
+        //    must batch into G=3 / Q=3, eliminating 11 ops per SplitQkv visit!
+        let q6k_rows32 = seismic::Element::stored("q6k", seismic::Layout::Rows32)
+            .expect("q6k@rows32 registered");
+        let q8_rows32 = seismic::Element::stored("q8g32s", seismic::Layout::Rows32)
+            .expect("q8g32s@rows32 registered");
+        let q8_mma16 = seismic::Element::stored("q8g32s", seismic::Layout::Mma16)
+            .expect("q8g32s@mma16 registered");
+        let h_q = 256u64;
+        let rank_q = 64u64;
+        let quant_downs = [
+            ResolvedWeightMeta::from_parts(q6k_rows32, &[rank_q, 2 * h_q], true),
+            ResolvedWeightMeta::from_parts(q6k_rows32, &[rank_q, 2 * h_q], true),
+            ResolvedWeightMeta::from_parts(q6k_rows32, &[rank_q, 2 * h_q], true),
+        ];
+        let quant_gf = [ResolvedWeightMeta::from_parts(q8_rows32, &[h_q, rank_q], true); 6];
+        let quant_norms = [(bf16, 1e-6f32); 3];
+        assert!(
+            split_qkv_controller_batchable(&quant_downs, &quant_gf, &quant_norms),
+            "tile-aligned quantized Q6_K@rows32 down + Q8_0@rows32 gain/forget must batch into G=3"
+        );
+
+        // 5b. Unaligned tiled quantized rows (rank = 8 is not a multiple of rows32's 32
+        //     or mma16's 16) must fall back safely to per-stream execution.
+        let unaligned_downs = [
+            ResolvedWeightMeta::from_parts(q8_rows32, &[8, 2 * h_q], true),
+            ResolvedWeightMeta::from_parts(q8_rows32, &[8, 2 * h_q], true),
+            ResolvedWeightMeta::from_parts(q8_rows32, &[8, 2 * h_q], true),
+        ];
+        assert!(
+            !split_qkv_controller_batchable(&unaligned_downs, &quant_gf, &quant_norms),
+            "unaligned rows32 (rows=8 % 32 != 0) must not concatenate raw tiles"
+        );
+        let unaligned_mma16 = [
+            ResolvedWeightMeta::from_parts(q8_mma16, &[8, 2 * h_q], true),
+            ResolvedWeightMeta::from_parts(q8_mma16, &[8, 2 * h_q], true),
+            ResolvedWeightMeta::from_parts(q8_mma16, &[8, 2 * h_q], true),
+        ];
+        assert!(
+            !split_qkv_controller_batchable(&unaligned_mma16, &quant_gf, &quant_norms),
+            "unaligned mma16 (rows=8 % 16 != 0) must not concatenate raw tiles"
+        );
+
+        // 5c. Non-Rounded operand recipe (e.g. NVFP4) is rejected by G > 1 kernels and
+        //     must fall back to per-stream execution.
+        if let Some(nvfp4) = seismic::Element::stored("nvfp4", seismic::Layout::Mma16)
+            .and_then(|e| e.converted(seismic::Layout::Mma16, seismic::OperandRecipe::Nvfp4Rows))
+        {
+            let nvfp4_downs = [ResolvedWeightMeta::from_parts(nvfp4, &[rank_q, 2 * h_q], true); 3];
+            assert!(
+                !split_qkv_controller_batchable(&nvfp4_downs, &quant_gf, &quant_norms),
+                "non-Rounded operand recipe must not batch into G=3"
+            );
+        }
+
+        // 5d. Heterogeneous quantized element across Q/K/V streams must fall back.
+        let mut mixed_quant_downs = quant_downs;
+        mixed_quant_downs[1].element = q8_rows32;
+        assert!(
+            !split_qkv_controller_batchable(&mixed_quant_downs, &quant_gf, &quant_norms),
+            "mixed Q6_K/Q8_0 across Q/K/V down weights must fall back to per-stream"
+        );
+
+        // 5e. End-to-end visit_stages_with census on quantized packet Q8_0 (tile_rows=1):
+        let q8_packet = seismic::Element::stored("q8g32s", seismic::Layout::Packet)
+            .expect("q8g32s@packet registered");
+        let quantized_homogeneous = |role: WeightRole| -> Option<ResolvedWeightMeta> {
+            match role.kind {
+                WeightKind::MessageController {
+                    part: MessageControllerPart::Down,
+                    ..
+                } => Some(ResolvedWeightMeta::from_parts(q8_packet, &[rank, 2 * h], true)),
+                WeightKind::MessageController {
+                    part: MessageControllerPart::Gain | MessageControllerPart::Forget,
+                    ..
+                } => Some(ResolvedWeightMeta::from_parts(q8_packet, &[h, rank], true)),
+                WeightKind::InputNorm | WeightKind::BlockAttentionInputNorm(_) => {
+                    Some(ResolvedWeightMeta::from_parts(bf16, &[h], true))
+                }
+                _ => None,
+            }
+        };
+        let quant_stages = plan
+            .visit_stages_with(&decoder, &quantized_homogeneous)
+            .unwrap();
+        assert_eq!(
+            quant_stages[2]
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "project_rows" && op.dimensions.contains(&("G", 3)))
+                .count(),
+            2,
+            "quantized Q8_0 SplitQkv controllers must emit 2 batched G=3 project_rows"
+        );
+        assert_eq!(
+            quant_stages[2]
+                .attention_ops
+                .iter()
+                .filter(|op| op.entry == "message_gate_mix_norm")
+                .count(),
+            1,
+            "quantized Q8_0 SplitQkv controllers must emit 1 batched Q=3 message_gate_mix_norm"
         );
     }
 }

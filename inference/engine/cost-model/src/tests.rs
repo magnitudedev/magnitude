@@ -604,6 +604,8 @@ fn prompt_seconds_for_prices_pcie_experts_shared_and_chunk_div_physics() {
         resident: PassLine::of(expert_bytes as f64 / device_bps, expert_flops as f64 / 30e12).unwrap(),
         moves: Moves::NONE,
         baseline_dma: None,
+        baseline_resident: None,
+        baseline_contended_dma: None,
         contended_link: None,
     };
     let host = HostLines {
@@ -699,6 +701,8 @@ fn prompt_seconds_for_prices_pcie_experts_shared_and_chunk_div_physics() {
         resident: PassLine::of(big_bytes as f64 / device_bps, big_flops as f64 / 30e12).unwrap(),
         moves: Moves::NONE,
         baseline_dma: None,
+        baseline_resident: None,
+        baseline_contended_dma: None,
         contended_link: None,
     };
     let big_host = HostLines {

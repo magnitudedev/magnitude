@@ -5,6 +5,18 @@ import { spawn } from "node:child_process"
 import { win32 } from "node:path"
 import { recordPreparedUpdateFailure } from "./prepared-update"
 import { UpdateRelease } from "@magnitudedev/release/hosted-update"
+import { WindowsProcessId } from "@magnitudedev/utils/windows-native"
+
+/** Win32 error codes preserved by `desktop.nsi` for actionable silent-update diagnostics. */
+export const WINDOWS_INSTALLER_EXIT_DISK_FULL = 112
+export const WINDOWS_INSTALLER_EXIT_FILES_IN_USE = 32
+
+export const windowsInstallerFailureMessage = (code: number, fallback: string): string =>
+  code === WINDOWS_INSTALLER_EXIT_DISK_FULL
+    ? "Not enough free disk space to install the application update. Free up disk space and try again."
+    : code === WINDOWS_INSTALLER_EXIT_FILES_IN_USE
+      ? "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again."
+      : fallback
 
 const absolutePath = Schema.NonEmptyString.pipe(Schema.filter(path => win32.isAbsolute(path)
   && win32.resolve(path) === path && !path.startsWith("\\\\") && !path.includes("\0")))
@@ -13,6 +25,7 @@ export const WindowsUpdateHandoffRequest = Schema.Struct({
   helperDirectory: absolutePath,
   applicationPath: absolutePath,
   dataDirectory: absolutePath,
+  ownerPid: Schema.optional(WindowsProcessId),
   release: UpdateRelease,
   continuation: UpdateContinuation,
 }).pipe(Schema.filter(request => win32.dirname(request.helperDirectory) === win32.join(request.stateDirectory, "update-helpers")
@@ -64,7 +77,7 @@ export const completeWindowsUpdateHandoff = (request: WindowsUpdateHandoffReques
     .pipe(Command.workingDirectory(request.helperDirectory))).pipe(Effect.either)
   const error = result._tag === "Left" ? Option.some("The application update installer could not be started.")
     : result.right === 0 ? Option.none<string>()
-    : Option.some("The application update installer could not finish. Check for updates to retry.")
+    : Option.some(windowsInstallerFailureMessage(result.right, "The application update installer could not finish. Check for updates to retry."))
   if (Option.isSome(error)) yield* recordPreparedUpdateFailure(request.dataDirectory, request.release, "install", error.value)
 }).pipe(Effect.mapError(failed))
 
