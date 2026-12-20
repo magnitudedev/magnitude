@@ -20,7 +20,7 @@ use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 7;
+pub const REVISION: u32 = 8;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
@@ -827,7 +827,7 @@ fn execute_logical_subgroup_check(
             let want_shfl_down = if lane + 5 < LANES {
                 in_u32[sg * LANES + lane + 5]
             } else {
-                0xdead_0000u32 | (lane as u32)
+                in_u32[tid] + 10_000
             };
             check(tid, "gl_SubgroupSize", out[base], subgroup_lanes);
             check(tid, "SEISMIC_SUBGROUPS", out[base + 1], LOGICAL_SUBGROUPS as u32);
@@ -1615,6 +1615,89 @@ mod capability_probe_tests {
                 sw_mismatches, 0,
                 "software fp16 path must be bit-exact on {}",
                 description.info.name
+            );
+        }
+    }
+
+    /// Verify that `logical_subgroup_ops.glsl` forms cleanly for both 32-lane
+    /// and 64-lane hardware subgroups, exercises both `OpGroupNonUniformShuffleUp`
+    /// and `OpGroupNonUniformShuffleDown`, and never bitwise-ORs a high-half
+    /// (>= 0x10000) constant with `SubgroupLocalInvocationId` (which Intel Arc
+    /// Battlemage `igvk64.dll` 32.0.101.9261 drops the upper 16 bits of, #747).
+    #[test]
+    fn logical_subgroup_ops_spirv_avoids_high_const_or_with_subgroup_lane_id() {
+        const OP_DECORATE: u32 = 71;
+        const OP_CONSTANT: u32 = 43;
+        const OP_LOAD: u32 = 61;
+        const OP_BITWISE_OR: u32 = 197;
+        const OP_SHUFFLE_UP: u32 = 347;
+        const OP_SHUFFLE_DOWN: u32 = 348;
+        const DECORATION_BUILTIN: u32 = 11;
+        const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+
+        // Probe REVISION must be >= 8 to invalidate cached 0.3.44 revision-7
+        // failures on Intel Arc B580 (#747).
+        const { assert!(REVISION >= 8) };
+
+        let entry = ProgramEntry {
+            symbol: "main".into(),
+            group_size: Some([128, 1, 1]),
+            constants: Vec::new(),
+        };
+
+        for lanes in [32u32, 64u32] {
+            let source = format!(
+                "#version 460\n#define SEISMIC_SUBGROUP_LANES {lanes}\n{SUBGROUP_EXTENSIONS}{HEAD}{}",
+                include_str!("probe/logical_subgroup_ops.glsl")
+            );
+            let words = formation::form(
+                &source,
+                &entry,
+                crate::device_info::FormationTarget::FLOOR.environment(),
+            )
+            .unwrap_or_else(|err| panic!("logical_subgroup_ops (lanes={lanes}) must form: {err}"));
+
+            let insts = crate::seal::instructions(&words).expect("valid SPIR-V");
+            let mut lane_vars = std::collections::HashSet::new();
+            let mut lane_loads = std::collections::HashSet::new();
+            let mut high_consts = std::collections::HashSet::new();
+            let mut has_shuffle_up = false;
+            let mut has_shuffle_down = false;
+
+            for inst in &insts {
+                let w = &words[inst.start..inst.start + inst.words];
+                match inst.opcode {
+                    OP_DECORATE
+                        if w.len() >= 4
+                            && w[2] == DECORATION_BUILTIN
+                            && w[3] == BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID =>
+                    {
+                        lane_vars.insert(w[1]);
+                    }
+                    OP_CONSTANT if w.len() == 4 && (w[3] & 0xffff_0000) != 0 => {
+                        high_consts.insert(w[2]);
+                    }
+                    OP_LOAD if w.len() >= 4 && lane_vars.contains(&w[3]) => {
+                        lane_loads.insert(w[2]);
+                    }
+                    OP_BITWISE_OR if w.len() >= 5 => {
+                        let (a, b) = (w[3], w[4]);
+                        let hits_hazard = (high_consts.contains(&a) && lane_loads.contains(&b))
+                            || (high_consts.contains(&b) && lane_loads.contains(&a));
+                        assert!(
+                            !hits_hazard,
+                            "logical_subgroup_ops (lanes={lanes}) must not OpBitwiseOr a high-half constant with SubgroupLocalInvocationId (#747)"
+                        );
+                    }
+                    OP_SHUFFLE_UP => has_shuffle_up = true,
+                    OP_SHUFFLE_DOWN => has_shuffle_down = true,
+                    _ => {}
+                }
+            }
+
+            assert!(
+                has_shuffle_up && has_shuffle_down,
+                "logical_subgroup_ops (lanes={lanes}) must retain both OpGroupNonUniformShuffleUp and OpGroupNonUniformShuffleDown"
             );
         }
     }
