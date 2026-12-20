@@ -1,4 +1,5 @@
 import { Option } from "effect"
+import { decodeRate } from "@magnitudedev/sdk"
 import type {
   CompactionEntry,
   FileChange,
@@ -453,27 +454,43 @@ export const activitySummary = (row: { readonly items: ReadonlyArray<BlockItem>;
   return blockSummary(calls)
 }
 
-/** The turn's numbers, summed over its steps. */
+/** Only pair a step's tokens with its own measured time. Tool latency is outside both rates. */
 export const turnMetrics = (steps: ReadonlyArray<StepEntry>) => {
   let output = 0
-  let decodeMs = 0
   let input = 0
   let cached = 0
+  let prefillTokens = 0
+  let prefillMs = 0
+  let timedResponses = 0
+  let timedOutput = 0
+  let decodeMs = 0
   for (const step of steps) {
-    Option.map(Option.flatMap(step.end, (end) => end.usage), (usage) => {
-      output += usage.outputTokens
-      input = Math.max(input, usage.inputTokens)
-      cached = Math.max(cached, Option.getOrElse(usage.cachedTokens, () => 0))
-    })
-    Option.map(Option.flatMap(step.end, (end) => end.timings), (timings) => {
-      decodeMs += Option.getOrElse(timings.decodeMs, () => 0)
-    })
+    if (Option.isNone(step.end)) continue
+    const end = step.end.value
+    const timings = Option.getOrUndefined(end.timings)
+    if (Option.isNone(end.usage)) continue
+    const usage = end.usage.value
+    const hits = Option.getOrElse(usage.cachedTokens, () => 0)
+    output += usage.outputTokens
+    input = Math.max(input, usage.inputTokens)
+    cached = Math.max(cached, hits)
+    if (!timings) continue
+    if (Option.isSome(timings.prefillMs) && timings.prefillMs.value > 0) {
+      prefillTokens += usage.inputTokens - hits
+      prefillMs += timings.prefillMs.value
+    }
+    if (Option.isSome(timings.decodeMs) && timings.decodeMs.value > 0) {
+      timedResponses++
+      timedOutput += usage.outputTokens
+      decodeMs += timings.decodeMs.value
+    }
   }
   return {
     outputTokens: output,
     inputTokens: input,
     cachedTokens: cached,
-    tokensPerSecond: decodeMs > 0 ? (output / decodeMs) * 1000 : undefined,
+    prefillTokensPerSecond: prefillMs > 0 ? (prefillTokens / prefillMs) * 1000 : undefined,
+    tokensPerSecond: Option.getOrUndefined(decodeRate(timedOutput, decodeMs, timedResponses)),
     toolCalls: steps.reduce((sum, step) => sum + step.toolCalls.length, 0),
   }
 }

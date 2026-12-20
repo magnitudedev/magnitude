@@ -140,11 +140,7 @@ function ChatView({
   // Opening or closing a row means the user is reading there, so the transcript stops following its end:
   // the row stays where it was clicked and opens below it, until the user scrolls back to the bottom.
   const holdPlace = useCallback((event: MouseEvent) => {
-    if (
-      event.target instanceof Element
-      && event.target.closest(".chat-tool-line")
-      && !event.target.closest(".chat-tool-target-file")
-    ) {
+    if (event.target instanceof Element && event.target.closest(".workspace-activity button[aria-expanded]")) {
       follow.current = false
     }
   }, [])

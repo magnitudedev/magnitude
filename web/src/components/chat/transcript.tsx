@@ -4,7 +4,6 @@ import type { LiveState, NoticeEntry, SessionId, StoredFile, TranscriptEntry, Us
 import { activitySummary, duration, thoughtLabel, thoughtMs, timeline, toolLine, turnMetrics, type BlockItem, type TimelineItem } from "@magnitudedev/client-common"
 import {
   BrainIcon,
-  CaretDownIcon,
   CaretRightIcon,
   CheckIcon,
   CopyIcon,
@@ -14,10 +13,9 @@ import {
   LightningIcon,
   CircleNotchIcon,
   StopCircleIcon,
-  WarningCircleIcon,
 } from "@phosphor-icons/react"
 import { ChatMarkdown } from "./markdown"
-import { ToolLineRow } from "./tool-line"
+import { ActivityButton, ToolLineRow } from "./tool-line"
 import { useNow } from "./activity"
 import { number, SentAt } from "./shared"
 import { writeClipboardText } from "../../lib/clipboard"
@@ -118,28 +116,16 @@ function ThinkingFor({ started }: { started: number }) {
 /** A stretch of thinking: counting up while it runs, how long it took after, opening to what the model thought. */
 function ThoughtRow({ thought, active }: { thought: Extract<BlockItem, { _tag: "thought" }>; active: boolean }) {
   const [open, setOpen] = useState(false)
-  const toggle = () => setOpen(!open)
   return (
     <div className="chat-tool">
-      <div className="chat-tool-line" data-tone={active ? "running" : "done"} onClick={toggle}>
-        <button type="button" className="chat-tool-toggle" aria-expanded={open}>
-          {active ? <BrainIcon aria-hidden="true" className="chat-tool-icon" /> : <CheckIcon aria-hidden="true" className="chat-tool-icon" />}
-          <span className={active ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>
-            {active ? <ThinkingFor started={thought.started} /> : thoughtLabel(thoughtMs(thought), false)}
-          </span>
-        </button>
-        <RowCaret open={open} />
-      </div>
+      <ActivityButton tone={active ? "running" : "done"} expanded={open} onClick={() => setOpen(!open)}>
+        {active ? <BrainIcon aria-hidden="true" className="chat-tool-icon" /> : <CheckIcon aria-hidden="true" className="chat-tool-icon" />}
+        <span className={active ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>
+          {active ? <ThinkingFor started={thought.started} /> : thoughtLabel(thoughtMs(thought), false)}
+        </span>
+      </ActivityButton>
       {open && <div className="chat-tool-details chat-thought">{thought.text}</div>}
     </div>
-  )
-}
-
-function RowCaret({ open }: { open: boolean }) {
-  return (
-    <button type="button" className="chat-tool-caret" aria-label={open ? "Hide details" : "Show details"}>
-      {open ? <CaretDownIcon /> : <CaretRightIcon />}
-    </button>
   )
 }
 
@@ -162,22 +148,21 @@ function ActivityRow({ item, live, actions }: { item: Extract<TimelineItem, { _t
   const tailFor = (callId: string) => Option.match(live.toolOutput, { onNone: () => undefined, onSome: (output) => output.callId === callId ? output.tail : undefined })
   const latest = item.items.at(-1)!
   const latestLine = latest._tag === "call" ? toolLine(latest.call) : undefined
-  const errors = item.calls.filter((call) => Option.exists(call.end, ({ outcome }) => outcome._tag === "failed")).length
-  const stopped = item.calls.filter((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted")).length
+  const stopped = item.calls.some((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted"))
   const status = item.running
     ? latest._tag === "thought" ? <ThinkingFor started={latest.started} />
+      : latestLine?.tone === "error" ? "Working"
       : latestLine?.kind === "shell" ? "Running command"
       : [latestLine?.label, latestLine && Option.getOrUndefined(latestLine.target)].filter(Boolean).join(" ")
-    : item.calls.length === 0 || (errors > 0 && item.calls.length === 1) ? activitySummary(item) : workedFor(item.items)
+    : item.calls.length === 0 ? activitySummary(item) : workedFor(item.items)
   return (
     <div className="workspace-activity">
-      <div className="workspace-activity-row" data-tone={item.running ? "running" : errors ? "error" : stopped ? "stopped" : "done"}>
+      <div className="workspace-activity-row" data-tone={item.running ? "running" : stopped ? "stopped" : "done"}>
         <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-          {!item.running && (errors ? <WarningCircleIcon className="chat-tool-icon-error" size={14} /> : stopped ? <StopCircleIcon size={14} /> : null)}
+          {!item.running && stopped && <StopCircleIcon size={14} />}
           <span aria-live="polite" className="min-w-0 truncate">
             <span className={item.running ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>{status}</span>
           </span>
-          {errors > 0 && item.calls.length > 1 && <span className="chat-tool-detail">{errors} failed</span>}
           <CaretRightIcon size={13} className="shrink-0" />
         </button>
       </div>
@@ -218,13 +203,14 @@ function TurnEnd({ item, notify }: { item: Extract<TimelineItem, { _tag: "turn_e
   return Option.match(item.ended, {
     onNone: () => <div className="chat-turn-end"><WorkingFor started={item.started} /></div>,
     onSome: (ended) => {
-      const speed = turnMetrics(item.steps).tokensPerSecond
+      const { prefillTokensPerSecond, tokensPerSecond } = turnMetrics(item.steps)
       return (
         <div className="chat-turn-end">
           <span className="chat-turn-time">Worked for {duration(ended - item.started)}</span>
           <span className="chat-message-actions chat-turn-actions">
             <SentAt time={ended} />
-            {speed !== undefined && <span className="tabular-nums">· {number(speed)} tok/s</span>}
+            {prefillTokensPerSecond !== undefined && <span>· Prefill {number(prefillTokensPerSecond)} tok/s</span>}
+            {tokensPerSecond !== undefined && <span>· Decode {number(tokensPerSecond)} tok/s</span>}
             {item.text.length > 0 && <CopyText text={item.text} label="Copy response" notify={notify} />}
           </span>
         </div>

@@ -1,12 +1,11 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { Option } from "effect"
 import { useAtomValue, Result } from "@effect-atom/atom-react"
 import type { BlobId, ContentBlock, SessionId, StoredFile, ToolCallEntry } from "@magnitudedev/sdk"
 import { editDiff, editLineCounts, printedOutput, resolvedFileChange, toolLine, useAgentClient, type ToolKind, type ToolLine } from "@magnitudedev/client-common"
 import {
-  CaretDownIcon,
   CaretRightIcon,
-  CheckIcon,
+  SidebarSimpleIcon,
   FileIcon,
   FilePlusIcon,
   FileTextIcon,
@@ -32,13 +31,29 @@ const icons: { readonly [Kind in ToolKind]: typeof FileTextIcon } = {
   other: WrenchIcon,
 }
 
-/** A call's icon: what kind of call it is, a warning if it failed, a stop sign if it was stopped; a finished top-level row shows a checkmark. */
-export function ToolIcon({ line, top = false }: { line: ToolLine; top?: boolean }) {
+function ToolIcon({ line }: { line: ToolLine }) {
   if (line.tone === "error") return <WarningCircleIcon aria-hidden="true" className="chat-tool-icon chat-tool-icon-error" />
   if (line.tone === "stopped") return <StopCircleIcon aria-hidden="true" className="chat-tool-icon" />
-  if (top && line.tone === "done") return <CheckIcon aria-hidden="true" className="chat-tool-icon" />
   const Icon = icons[line.kind]
   return <Icon aria-hidden="true" className="chat-tool-icon" />
+}
+
+/** One focus and pointer target for the entire activity line. */
+export function ActivityButton({ tone, title, expanded, onClick, children }: {
+  tone: ToolLine["tone"]
+  title?: string
+  expanded?: boolean
+  onClick: () => void
+  children: ReactNode
+}) {
+  return (
+    <button type="button" className="chat-tool-line" data-tone={tone} title={title} aria-expanded={expanded} onClick={onClick}>
+      {children}
+      {expanded === undefined
+        ? <SidebarSimpleIcon aria-hidden="true" size={14} className="chat-tool-indicator" mirrored />
+        : <CaretRightIcon aria-hidden="true" size={13} className="chat-tool-indicator" />}
+    </button>
+  )
 }
 
 function DiffView({ oldString, newString }: { oldString: string; newString: string }) {
@@ -230,18 +245,15 @@ function ToolDetailsView({
       }
 
       if (details?._tag === "file_change") {
-        const multi = details.changes.length > 1
         return (
           <>
             {details.changes.map((change, index) => {
               const resolved = resolvedFileChange(call, change, index)
               return (
                 <div key={`${change.path}-${index}`} className="chat-tool-change">
-                  {multi && (
-                    <button type="button" className="chat-tool-open" onClick={() => openFile(change.path)}>
-                      {change.path}
-                    </button>
-                  )}
+                  <button type="button" className="chat-tool-open" onClick={() => openFile(change.path)}>
+                    {change.path}
+                  </button>
                   {Option.isSome(resolved.before) && Option.isSome(resolved.after) ? (
                     <DiffView oldString={resolved.before.value} newString={resolved.after.value} />
                   ) : Option.isSome(resolved.after) ? (
@@ -257,14 +269,7 @@ function ToolDetailsView({
         )
       }
 
-      return (
-        <>
-          {details?._tag === "file_read" && details.kind !== "directory" && (
-            <button type="button" className="chat-tool-open" onClick={() => openFile(details.path)}>Open {details.path}</button>
-          )}
-          <ContentBlocksView blocks={outcome.content} sessionId={sessionId} openBlob={openBlob} />
-        </>
-      )
+      return <ContentBlocksView blocks={outcome.content} sessionId={sessionId} openBlob={openBlob} />
     },
   })
 }
@@ -283,8 +288,6 @@ export function ToolLineRow({
   openFile,
   openBlob,
   tail,
-  top = false,
-  active,
   open: controlledOpen,
   onToggle,
 }: {
@@ -293,50 +296,54 @@ export function ToolLineRow({
   openFile: (path: string) => void
   openBlob: (file: StoredFile) => void
   tail?: string
-  top?: boolean
-  active?: boolean
   open?: boolean
   onToggle?: () => void
 }) {
   const [localOpen, setLocalOpen] = useState(false)
-  const open = controlledOpen ?? localOpen
-  const toggle = onToggle ?? (() => setLocalOpen((value) => !value))
   const line = toolLine(call)
-  const running = active ?? (line.tone === "running" || line.tone === "pending")
-  const path = Option.getOrUndefined(line.path)
-  const counts = (() => {
-    const details = Option.flatMap(call.end, ({ outcome }) => outcome._tag === "completed" ? outcome.details : Option.none())
-    return Option.match(details, {
-      onNone: () => undefined,
-      onSome: (d) => {
-        if (d._tag !== "file_change") return undefined
-        const resolved = resolvedFileChange(call, d.changes[0], 0)
-        return Option.isSome(resolved.before) && Option.isSome(resolved.after)
-          ? editLineCounts(resolved.before.value, resolved.after.value)
-          : undefined
-      },
-    })
-  })()
+  const running = line.tone === "running" || line.tone === "pending"
+  const outcome = Option.getOrUndefined(call.end)?.outcome
+  const details = outcome?._tag === "completed" ? Option.getOrUndefined(outcome.details) : undefined
+  // Listings and patches need their recorded results, not a single file.
+  const direct = line.tone === "done" && (
+    (line.kind === "read" && !(details?._tag === "file_read" && details.kind === "directory")) ||
+    (line.kind === "write" && !(details?._tag === "file_change" && details.changes.length > 1))
+  )
+  const path = direct ? Option.getOrUndefined(line.path) : undefined
+  const open = path === undefined && (controlledOpen ?? localOpen)
+  const toggle = onToggle ?? (() => setLocalOpen(value => !value))
+  const change = details?._tag === "file_change" ? resolvedFileChange(call, details.changes[0], 0) : undefined
+  const counts = change && Option.isSome(change.before) && Option.isSome(change.after)
+    ? editLineCounts(change.before.value, change.after.value)
+    : undefined
+  const target = Option.getOrUndefined(line.target)
+  const detail = Option.getOrUndefined(line.detail)
+  const failure = outcome?._tag === "failed" ? outcome : undefined
+  const hasOutput = failure && Option.exists(failure.content, blocks => blocks.some(block =>
+    block._tag === "file" || Option.isSome(block.saved) || (block.text.trim() !== "" && block.text.trim() !== failure.message.trim())))
+  const summary = (
+    <>
+      <ToolIcon line={line} />
+      <span className={running ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>{line.label}</span>
+      {target && <span className="chat-tool-target">{counts ? target.replace(/ \+\d+ −\d+$/, "") : target}</span>}
+      {counts && <span className="chat-tool-counts"><span className="chat-diff-added-count">+{counts.added}</span> <span className="chat-diff-removed-count">−{counts.removed}</span></span>}
+    </>
+  )
+  if (failure && !hasOutput) {
+    return (
+      <div className="chat-tool-line chat-tool-failure" data-tone="error" title={target}>
+        {summary}
+        <span className="chat-tool-detail">{failure.message}</span>
+      </div>
+    )
+  }
   return (
     <div className="chat-tool">
-      {/* The whole row toggles the details; its buttons keep that reachable by keyboard, and a file name opens the file instead. */}
-      <div className="chat-tool-line" data-tone={line.tone} onClick={toggle}>
-        <button type="button" className="chat-tool-toggle" aria-expanded={open}>
-          <ToolIcon line={line} top={top && !running} />
-          <span className={running ? "chat-tool-label chat-status-shimmer" : "chat-tool-label"}>{line.label}</span>
-        </button>
-        {Option.match(line.target, {
-          onNone: () => null,
-          onSome: (target) => path !== undefined
-            ? <button type="button" className="chat-tool-target chat-tool-target-file" title={path} onClick={(event) => { event.stopPropagation(); openFile(path) }}>{counts ? target.replace(/ \+\d+ −\d+$/, "") : target}</button>
-            : <span className="chat-tool-target" title={target}>{target}</span>,
-        })}
-        {counts && <span className="chat-tool-counts"><span className="chat-diff-added-count">+{counts.added}</span> <span className="chat-diff-removed-count">−{counts.removed}</span></span>}
-        {Option.match(line.detail, { onNone: () => null, onSome: (detail) => <span className="chat-tool-detail">{detail}</span> })}
-        <button type="button" className="chat-tool-caret" aria-label={open ? "Hide details" : "Show details"}>
-          {open ? <CaretDownIcon /> : <CaretRightIcon />}
-        </button>
-      </div>
+      <ActivityButton tone={line.tone} title={path ?? target} expanded={path === undefined ? open : undefined}
+        onClick={path === undefined ? toggle : () => openFile(path)}>
+        {summary}
+        {detail && !(open && failure?.message === detail) && <span className="chat-tool-detail">{detail}</span>}
+      </ActivityButton>
       {tail !== undefined && tail.length > 0 && !open && <pre className="chat-tool-tail">{tail.split("\n").slice(-6).join("\n")}</pre>}
       {open && <div className="chat-tool-details"><ToolDetailsView call={call} sessionId={sessionId} openFile={openFile} openBlob={openBlob} tail={tail} /></div>}
     </div>

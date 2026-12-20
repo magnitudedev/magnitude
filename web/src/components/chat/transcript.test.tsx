@@ -52,6 +52,24 @@ describe("the transcript's activity rows and footer", () => {
     expect(html).toContain('aria-label="Copy response"')
   })
 
+  it("shows only weighted prefill and decode speeds for a multi-step turn", () => {
+    const measured = (id: string, ms: number): StepEntry => ({
+      ...step(id, [], []),
+      end: Option.some({
+        time: ms, outcome: { _tag: "completed", finishReason: "stop" },
+        usage: Option.some({
+          inputTokens: 150, cachedTokens: Option.some(100), outputTokens: 11,
+          cacheWriteTokens: Option.none(), reasoningTokens: Option.none(), draftTokens: Option.none(), acceptedDraftTokens: Option.none(),
+        }),
+        timings: Option.some({ prefillMs: Option.some(ms), decodeMs: Option.some(ms * 2), timeToFirstTokenMs: Option.some(ms + 10) }),
+      }),
+    })
+    const html = render([user("u1", 0), measured("a", 100), measured("b", 300), step("c", [said("Done.")], [], 2000)])
+    expect(html).not.toContain("TTFT")
+    expect(html).toContain("Prefill 250 tok/s")
+    expect(html).toContain("Decode 25 tok/s")
+  })
+
   it("shows a row per stretch of activity between text, with the commands behind a disclosure", () => {
     const html = render([
       user("u1", 0),
@@ -63,7 +81,6 @@ describe("the transcript's activity rows and footer", () => {
     expect(html).toContain("Worked for 2m 5s")
     expect(html).not.toContain("bun test")
     expect(html).toContain('aria-expanded="false"')
-    expect(html).not.toMatch(/\d+s<\/span><button[^>]*chat-tool-caret/)
   })
 
   it("summarizes a row of only thinking by how long it thought", () => {
@@ -72,11 +89,11 @@ describe("the transcript's activity rows and footer", () => {
     expect(rows(render([user("u1", 0), step("s1", [thought("hmm"), said("Because.")], [], 3_000)]))).toEqual(["Thought for &lt;1s"])
   })
 
-  it("marks a row with a failed call and says how many failed", () => {
+  it("keeps a recovered tool failure out of the activity summary", () => {
     const html = render([user("u1", 0), step("s1", [], [ran("c1", "ls"), failedRead("r1")], 1), step("s2", [said("Gone.")], [], 2_000)])
     expect(rows(html)).toEqual(["Worked for &lt;1s"])
-    expect(html).toContain("chat-tool-icon-error")
-    expect(html).toContain("1 failed")
+    expect(html).not.toContain("chat-tool-icon-error")
+    expect(html).not.toContain("1 failed")
   })
 
   it("marks a row whose call was stopped with the stop icon instead of a checkmark", () => {
@@ -88,7 +105,7 @@ describe("the transcript's activity rows and footer", () => {
 
   it("does not repeat that a row's only call failed", () => {
     const html = render([user("u1", 0), step("s1", [thought("look")], [failedRead("r1")], 1), step("s2", [said("Gone.")], [], 2_000)])
-    expect(rows(html)).toEqual(["Couldn&#x27;t read gone.txt"])
+    expect(rows(html)).toEqual(["Worked for &lt;1s"])
     expect(html).not.toContain("1 failed")
   })
 
@@ -147,6 +164,42 @@ describe("ToolLineRow preserves every recorded block, saved spill, interrupted/f
     renderToStaticMarkup(
       <ToolLineRow call={call} sessionId={"s1" as SessionId} openFile={() => {}} openBlob={() => {}} open onToggle={() => {}} />,
     )
+
+  it.each(["read", "write"])("uses one file button instead of a disclosure for a completed %s", name => {
+    const html = renderOpen({
+      id: "file" as never, name, input: JSON.stringify({ path: "/repo/notes.md" }), started: Option.some(0),
+      end: Option.some({ time: 1, outcome: { _tag: "completed", details: Option.none(), content: [] } }),
+    })
+    expect(html.match(/<button /g)).toHaveLength(1)
+    expect(html).toContain('title="/repo/notes.md"')
+    expect(html).toContain(">notes.md</span>")
+    expect(html).not.toContain("aria-expanded")
+    expect(html).not.toContain("chat-tool-details")
+  })
+
+  it.each(["read", "edit"])("renders a %s error once without an empty disclosure", name => {
+    const html = renderOpen({ ...failedRead("failed"), name })
+    expect(html.match(/No such file/g)).toHaveLength(1)
+    expect(html).toContain("gone.txt")
+    expect(html).not.toContain("<button")
+    expect(html).not.toContain("aria-expanded")
+    expect(html).not.toContain("chat-tool-details")
+  })
+
+  it("keeps one disclosure for a directory listing or a command", () => {
+    const listing: ToolCallEntry = {
+      id: "list" as never, name: "read", input: "{}", started: Option.some(0),
+      end: Option.some({ time: 1, outcome: { _tag: "completed", content: [], details: Option.some({
+        _tag: "file_read", path: "/repo", kind: "directory", startLine: Option.none(), endLine: Option.none(), totalLines: Option.none(),
+      }) } }),
+    }
+    for (const call of [listing, ran("command", "ls")]) {
+      const html = renderOpen(call)
+      expect(html.match(/<button /g)).toHaveLength(1)
+      expect(html).toContain('aria-expanded="true"')
+      expect(html).toContain("chat-tool-details")
+    }
+  })
 
   it("renders two spilled text blocks with a clickable image chip between them in exact order", () => {
     const call: ToolCallEntry = {
@@ -214,7 +267,7 @@ describe("ToolLineRow preserves every recorded block, saved spill, interrupted/f
       }),
     }
     const failHtml = renderOpen(failedWithSpill)
-    expect(failHtml).toContain("Command failed")
+    expect(failHtml.match(/Command failed/g)).toHaveLength(1)
     expect(failHtml).toContain("STDERR_HEAD")
     expect(failHtml).toContain("Show full output")
   })
