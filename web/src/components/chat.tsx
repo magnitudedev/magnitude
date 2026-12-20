@@ -6,6 +6,7 @@ import {
   RequestedTurnSettings,
   ServingModelId,
   type PendingMessage,
+  type SessionConfig,
   type SessionId,
   type StoredFile,
   type UserEntry,
@@ -38,6 +39,7 @@ import { SkeletonLine } from "./page-skeletons"
 import { errorText, none, number, value } from "./chat/shared"
 import { TurnStatus } from "./chat/activity"
 import { ChatTitle } from "./chat/chat-title"
+import { PermissionsPicker } from "./chat/permissions-picker"
 import { Composer } from "./chat/composer"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { chatModelsPending, useChatModels } from "./chat/served-models"
@@ -95,18 +97,20 @@ function ChatView({
   const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result
   const saved = Result.isSuccess(savedResult) ? savedResult.value : {}
 
-  const sessionModel = view ? view.model : Option.none<ServingModelId>()
-  const rawModelId = value(draft.settings.model ?? sessionModel) ?? preferred
+  const config = view?.config ?? draft.settings
+  const mode = value(config.mode ?? none()) ?? "full"
+  const rawModelId = value(config.model ?? none()) ?? (view && value(view.model)) ?? preferred
   const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
   const model = models.find((m) => m.id === modelId)
 
   // A chat chooses its model and thinking level; every other setting is its model's, set in Settings → Chat.
   const base: SessionRequestSettings = model ? chatStartingSettings(model, saved) : sessionRequestSettings(none())
-  const settings: SessionRequestSettings = { ...base, reasoningEffort: Option.orElse(draft.settings.reasoningEffort ?? none(), () => base.reasoningEffort) }
+  const settings: SessionRequestSettings = { ...base, reasoningEffort: Option.orElse(config.reasoningEffort ?? none(), () => base.reasoningEffort) }
   const effort = reasoningEffortFor(model, settings.reasoningEffort)
   const effective: SessionRequestSettings = { ...settings, model: modelId ? Option.some(ServingModelId.make(modelId)) : none(), reasoningEffort: effort }
   const settingsValid = Schema.is(Schema.typeSchema(RequestedTurnSettings))(effective)
-  const patch = (change: Partial<SessionRequestSettings>) => setDraft({ ...draft, settings: { ...draft.settings, model: effective.model, ...change } })
+  const saveConfig = useAtomSet(client.Session.SetSessionConfig, { mode: "promise" })
+  const savingConfig = useAtomValue(client.Session.SetSessionConfig).waiting
 
   const modelLabel = (servedId: string) => {
     const found = models.find((m) => m.id === servedId)
@@ -123,6 +127,16 @@ function ChatView({
   const scroller = useRef<HTMLDivElement>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const failed = (result: Result.Result<unknown, unknown>) => setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
+  const changing = savingConfig || sendState.waiting || (id !== null && !view)
+  const patch = (change: Partial<SessionConfig>) => {
+    if (changing) return
+    if (id === null) {
+      setDraft({ ...draft, settings: { ...draft.settings, ...change } })
+    } else if (view) {
+      void saveConfig({ sessionId: id, config: { ...view.config, ...change } })
+        .catch(() => failed(registry.get(client.Session.SetSessionConfig)))
+    }
+  }
   const opening = useAtomValue(openingMessage)
   const setOpening = useAtomSet(openingMessage)
   useEffect(() => { if (opening && !Result.isInitial(watched)) setOpening(null) }, [opening, watched, setOpening])
@@ -157,7 +171,7 @@ function ChatView({
   }, [])
 
   const visionBlocked = model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(draft.uploads)
-  const canSend = draftSendable(draft) && model !== undefined && !visionBlocked && settingsValid && !sendState.waiting && !(id && !view)
+  const canSend = draftSendable(draft) && model !== undefined && !visionBlocked && settingsValid && !changing
   const submit = async () => {
     if (visionBlocked) {
       setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
@@ -168,6 +182,7 @@ function ChatView({
     const current = registry.get(draftAtom)
     const payload = Effect.runSync(sessionSend(sessionId, current, {
       model: ServingModelId.make(modelId),
+      mode,
       reasoningEffort: effort,
       settings: Object.fromEntries(Object.entries(effective).filter(([key]) => key !== "model" && key !== "reasoningEffort")) as never,
     }))
@@ -181,7 +196,7 @@ function ChatView({
     try {
       await send(payload)
       if (!id) {
-        registry.set(sessionDraft(sessionId), { ...emptyDraft, settings: current.settings })
+        setDraft(latest => ({ ...latest, settings: {} }))
         // A new conversation opens only while the new-chat view is still the one shown.
         if (registry.get(selectedSession) === null) {
           setOpening({
@@ -353,13 +368,16 @@ function ChatView({
               compacting={view?.live.compacting ?? false}
               inputRef={input}
               notify={setNotice}
+              permissions={id && !view ? null :
+                <PermissionsPicker mode={mode} disabled={changing} onChange={next => patch({ mode: Option.some(next) })} />}
               controls={
                 <ModelPicker
+                  disabled={changing}
                   models={pickerModels}
                   model={model}
                   name={model ? nameOf(model) : modelId ? "Model unavailable" : "Select model"}
                   selected={settings.reasoningEffort}
-                  onModel={(m) => patch({ model: Option.some(ServingModelId.make(m.id)), reasoningEffort: none() })}
+                  onModel={(m) => patch({ model: Option.some(ServingModelId.make(m.id)), reasoningEffort: chatStartingSettings(m, saved).reasoningEffort })}
                   onEffort={(next) => patch({ reasoningEffort: Option.some(next) })}
                   onManage={() => navigate("models")}
                 />

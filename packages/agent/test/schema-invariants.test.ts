@@ -1,3 +1,4 @@
+import { emptySessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,7 +13,7 @@ import { AgentInference } from "../src/inference"
 import { buildRequest } from "../src/request"
 import { AgentEngineDefinition } from "../src/service"
 import { AgentSkills, CurrentSession, type EphemeralSkillsState, InferenceObserver, type StepConfig, type StepReportRef } from "../src/services"
-import { sliceForCompaction, validateCompactionThrough, type WindowEntry, type WindowState } from "../src/projections/window"
+import { visibleLogicalUnits, sliceForCompaction, validateCompactionThrough, type WindowEntry, type WindowState } from "../src/projections/window"
 import { machineShell, type ToolContext } from "../src/tools"
 import { editTool } from "../src/tools/edit"
 import { boundToolOutput } from "../src/tools/output"
@@ -32,6 +33,7 @@ const stubRuntimeLayer = (dir: string) => Layer.mergeAll(
     return {
       id: SessionId.make("s"),
       directory: dir,
+      preferences: yield* SubscriptionRef.make(emptySessionConfig),
       config: yield* Ref.make<Option.Option<StepConfig>>(Option.none()),
       skills: yield* Ref.make<Option.Option<EphemeralSkillsState>>(Option.none()),
       stepReport: yield* Ref.make<Option.Option<StepReportRef>>(Option.none()),
@@ -56,6 +58,7 @@ const emptyParams: GenerationParams = {
 }
 
 const baseWindow = (entries: ReadonlyArray<WindowEntry>): WindowState => ({
+  mode: "full",
   entries,
   pending: [],
   step: Option.none(),
@@ -70,6 +73,41 @@ const baseWindow = (entries: ReadonlyArray<WindowEntry>): WindowState => ({
 })
 
 describe("request.ts deterministic rendering invariants", () => {
+  it("carries permissions across compaction only when the transition was trimmed", async () => {
+    const assistant = (id: string): WindowEntry => ({
+      _tag: "assistant", stepId: StepId.make(id), model: ServingModelId.make("m"), reasoning: "", text: id, toolCalls: [],
+    })
+    const entries: WindowEntry[] = [assistant("first"), { _tag: "mode", mode: "read_only" }, assistant("second"), assistant("third")]
+    const render = (id: string, tail: WindowEntry[] = []) => {
+      const window: WindowState = {
+        ...baseWindow([...entries, ...tail]), mode: tail.length ? "full" : "read_only",
+        summary: Option.some({
+          through: { _tag: "step", stepId: StepId.make(id) },
+          content: [{ _tag: "text", text: "Summary", saved: Option.none(), truncated: Option.none() }],
+        }),
+      }
+      return Effect.runPromise(buildRequest({
+        host: { homeDirectory: "/home", os: "macOS", shell: "zsh", date: "2026-12-16" },
+        toolsJson: "[]", model: ServingModelId.make("m"),
+        capabilities: { vision: true, tools: true, reasoning: false, contextLength: Option.some(32768) },
+        params: emptyParams, window, sessionDirectory: "/home", extra: [], tools: true,
+      }).pipe(Effect.provide(BunContext.layer)))
+    }
+    expect(visibleLogicalUnits(baseWindow(entries))[1]!.entries).toEqual(entries.slice(1, 3))
+    const retained = await render("first")
+    expect(JSON.stringify(retained.messages).match(/Read-only mode is/g)).toHaveLength(1)
+    expect(JSON.stringify(retained.messages[3])).toContain("Read-only mode is now enabled")
+    const cut = await render("second")
+    expect(JSON.stringify(cut.messages[2])).toContain("Summary")
+    expect(JSON.stringify(cut.messages[3])).toContain("Read-only mode is enabled")
+    expect(JSON.stringify(cut.messages).match(/Read-only mode is/g)).toHaveLength(1)
+    const later = await render("second", [{ _tag: "mode", mode: "full" }, assistant("fourth")])
+    expect(later.messages.slice(0, cut.messages.length)).toEqual(cut.messages)
+    expect(JSON.stringify(later.messages.at(-2))).toContain("Read-only mode is now disabled")
+    const again = await render("fourth", [{ _tag: "mode", mode: "full" }, assistant("fourth")])
+    expect(JSON.stringify(again.messages)).not.toContain("Read-only mode")
+  })
+
   it("ALWAYS suppresses 'full output saved' wording whenever saved.truncated === true (even when inline text was not cut)", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-req-"))
     const toolEntry: WindowEntry = {
@@ -167,7 +205,7 @@ describe("crash recovery invariants", () => {
       { _tag: "message_sent", time: t, messageId: MessageId.make("m1"), parts: [{ _tag: "text", text: "go" }] },
       { _tag: "turn_started", time: t, turnId: TurnId.make("t1") },
       { _tag: "compaction_started", time: t, compactionId: CompactionId.make("cmp1") },
-      { _tag: "step_started", time: t, stepId: StepId.make("s1"), turnId: TurnId.make("t1"), model: ServingModelId.make("m"), params: emptyParams },
+      { _tag: "step_started", mode: "full", time: t, stepId: StepId.make("s1"), turnId: TurnId.make("t1"), model: ServingModelId.make("m"), params: emptyParams },
       { _tag: "step_tool_call", time: t, stepId: StepId.make("s1"), callId: ToolCallId.make("c1"), name: "shell", input: "{}" },
       { _tag: "tool_call_started", time: t, callId: ToolCallId.make("c1") },
       { _tag: "turn_ended", time: t, turnId: TurnId.make("t1"), outcome: { _tag: "interrupted", by: "user" } },
@@ -194,7 +232,7 @@ describe("crash recovery invariants", () => {
       { _tag: "session_started", time: t },
       { _tag: "message_sent", time: t, messageId: MessageId.make("m1"), parts: [{ _tag: "text", text: "first" }] },
       { _tag: "turn_started", time: t, turnId: TurnId.make("t1") },
-      { _tag: "step_started", time: t, stepId: StepId.make("s1"), turnId: TurnId.make("t1"), model: ServingModelId.make("m"), params: emptyParams },
+      { _tag: "step_started", mode: "full", time: t, stepId: StepId.make("s1"), turnId: TurnId.make("t1"), model: ServingModelId.make("m"), params: emptyParams },
       { _tag: "message_sent", time: t, messageId: MessageId.make("m2"), parts: [{ _tag: "text", text: "queued before crash" }] },
     ]
     const committed: AgentEvent[] = []

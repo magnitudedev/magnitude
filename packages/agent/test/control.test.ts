@@ -3,7 +3,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
 import { Deferred, Duration, Effect, Layer, Option, Ref, Schema, Stream } from "effect"
-import { describe, expect, it } from "vitest"
+import { Database } from "bun:sqlite"
+import { describe, expect, it, vi } from "vitest"
 import * as Native from "@magnitudedev/icn-protocol/schemas"
 import { MessageId, SessionId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
@@ -11,6 +12,8 @@ import { SessionView as SessionViewSchema, type SessionView } from "@magnitudede
 import { GlobalStorage, makeGlobalStorage, SessionStoreLive } from "@magnitudedev/storage"
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
 import { applyDecodedPatch, compilePatchMap } from "@magnitudedev/utils/patch"
+import type { OfferedSkill } from "../src/services"
+import { readTool } from "../src/tools/read"
 import { AgentInference, AgentSkills, InferenceFailed, InferenceObserver, SessionListObserver, Sessions, SessionsLive } from "../src"
 
 // Stop, Send now and withdrawal against a model whose stream can hang mid-step, so commands land
@@ -40,7 +43,7 @@ type Script = { readonly chunks: ReadonlyArray<Native.ChatCompletionChunk>; read
 const hangs = (text: string): Script => ({ chunks: [chunk({ content: text })], hang: true })
 const answers = (text: string): Script => ({ chunks: [chunk({ content: text }), chunk({}, "stop")], hang: false })
 
-const harness = async (scripts: ReadonlyArray<Script>, contextLength = 32768) => {
+const harness = async (scripts: ReadonlyArray<Script>, contextLength = 32768, skills: readonly OfferedSkill[] = []) => {
   const servedState = { contextLength }
   const root = await mkdtemp(join(tmpdir(), "magnitude-agent-control-"))
   const requests = Ref.unsafeMake<ReadonlyArray<Native.ChatCompletionRequest>>([])
@@ -70,7 +73,7 @@ const harness = async (scripts: ReadonlyArray<Script>, contextLength = 32768) =>
     Layer.succeed(AgentInference, inference),
     Layer.succeed(InferenceObserver, { hold: Effect.void, record: () => Effect.void }),
     Layer.succeed(SessionListObserver, { changed: Effect.void }),
-    Layer.succeed(AgentSkills, { offered: Effect.succeed([]) }),
+    Layer.succeed(AgentSkills, { offered: Effect.succeed(skills) }),
     BunContext.layer,
   )))
   return { layer, requests, root, served: servedState }
@@ -97,13 +100,141 @@ const until = (predicate: (view: SessionView) => boolean, within: Duration.Durat
 
 const send = (messageId: string, text: string, on = model) => Effect.flatMap(Sessions, (sessions) => sessions.send({
   sessionId, messageId: MessageId.make(messageId), text, uploads: [], savedBlobs: [], mentions: [],
-  model: on, reasoningEffort: Option.none(), settings,
+  model: on, mode: "full", reasoningEffort: Option.none(), settings,
 }))
 
 const streaming = (view: SessionView) => view.live.text.join("").length > 0 || view.transcript.entries.some((entry) => entry._tag === "step" && entry.parts.length > 0)
 
 const partText = (parts: ReadonlyArray<{ readonly _tag: string; readonly text?: string }>) =>
   parts.filter((p) => p._tag === "text").map((p) => p.text ?? "").join("")
+
+describe("session permissions", () => {
+  const config = (mode: "full" | "read_only") => ({ model: Option.some(model), mode: Option.some(mode), reasoningEffort: Option.none<string>() })
+  const database = (root: string) => new Database(join(makeGlobalStorage({ root }).paths.sessionsRoot, sessionId, "events.sqlite"), { readonly: true })
+  const idle = (messages: number) => until(view => !view.session.running && view.session.messageCount === messages)
+
+  it("persists idle selections without adding events or changing recency, and preserves them across rename and reopen", async () => {
+    const { layer, root } = await harness([answers("Hello")])
+    const saved = { ...config("read_only"), model: Option.some(bigModel), reasoningEffort: Option.some("high") }
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const sessions = yield* Sessions
+      yield* send("m1", "First")
+      const first = yield* idle(1)
+      expect(first.config).toEqual(config("full"))
+      const db = database(root)
+      try {
+        const snapshot = () => db.query("SELECT updated_at, (SELECT count(*) FROM events) AS count FROM meta").get()
+        const before = snapshot()
+        yield* sessions.setConfig(sessionId, saved)
+        expect((yield* idle(1)).config).toEqual(saved)
+        expect(snapshot()).toEqual(before)
+        yield* sessions.rename(sessionId, first.session.title, "Renamed")
+        expect(db.query("SELECT json_extract(config, '$.mode') AS mode FROM meta").get()).toEqual({ mode: "read_only" })
+      } finally {
+        db.close()
+      }
+    }).pipe(Effect.provide(layer))))
+    const reopened = await Effect.runPromise(idle(1).pipe(Effect.provide(layer)))
+    expect(reopened.config).toEqual(saved)
+    expect(reopened.model).toEqual(Option.some(model))
+    expect(reopened.session.title).toBe("Renamed")
+  })
+
+  it("checks live permissions between calls in one step and freezes the new mode on the next step", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "magnitude-read-only-"))
+    const path = join(folder, "file.txt")
+    await writeFile(path, "original")
+    await writeFile(join(folder, "SKILL.md"), "Read the notes.")
+    const calls = [
+      ["read", { path }],
+      ["write", { path: join(folder, "created.txt"), content: "created" }],
+      ["edit", { path, oldString: "original", newString: "changed" }],
+      ["shell", { command: "echo unexpected" }],
+      ["read", { path }],
+      ["glob", { pattern: "*.txt", path: folder }],
+      ["grep", { pattern: "original", path: folder }],
+      ["skill", { name: "notes" }],
+    ].map(([name, input], index) => ({ index, id: `call-${index}`, type: "function", function: { name, arguments: JSON.stringify(input) } }))
+    const { layer, root, requests } = await harness([
+      { chunks: [chunk({ tool_calls: calls }), chunk({}, "tool_calls")], hang: false }, answers("Done"),
+    ], 32768, [{ name: "notes", description: "Read notes", path: folder }])
+    const reading = await Effect.runPromise(Deferred.make<void>())
+    const resume = await Effect.runPromise(Deferred.make<void>())
+    const execute = readTool.execute
+    const spy = vi.spyOn(readTool, "execute").mockImplementationOnce((input, context) =>
+      Deferred.succeed(reading, undefined).pipe(Effect.zipRight(Deferred.await(resume)), Effect.zipRight(execute(input, context))))
+    try {
+      const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const sessions = yield* Sessions
+        yield* send("m1", "Check files")
+        yield* Deferred.await(reading).pipe(Effect.timeout("3 seconds"))
+        yield* sessions.setConfig(sessionId, config("read_only"))
+        yield* Deferred.succeed(resume, undefined)
+        return yield* idle(1)
+      }).pipe(Effect.provide(layer))))
+      const step = view.transcript.entries.find(entry => entry._tag === "step")
+      if (step?._tag !== "step") throw new Error("no step")
+      const outcomes = step.toolCalls.map(call => Option.getOrThrow(call.end).outcome)
+      expect(outcomes.map(outcome => outcome._tag)).toEqual(["completed", "failed", "failed", "failed", "completed", "completed", "completed", "completed"])
+      for (const [index, name] of ["write", "edit", "shell"].entries()) {
+        expect(outcomes[index + 1]).toEqual({ _tag: "failed", message: `Read-only mode is enabled: ${name} is not allowed.`, content: Option.none(), details: Option.none() })
+      }
+      expect((await readdir(folder)).sort()).toEqual(["SKILL.md", "file.txt"])
+      expect(await Bun.file(path).text()).toBe("original")
+      const db = database(root)
+      try {
+        expect(db.query("SELECT json_extract(data, '$.mode') AS mode FROM events WHERE type = 'step_started' ORDER BY position").all())
+          .toEqual([{ mode: "full" }, { mode: "read_only" }])
+      } finally { db.close() }
+      const [first, next] = Effect.runSync(Ref.get(requests))
+      expect(next!.tools).toEqual(first!.tools)
+      expect(JSON.stringify(next!.messages.slice(0, first!.messages.length))).toBe(JSON.stringify(first!.messages))
+      expect(JSON.stringify(next!.messages.at(-1))).toContain("Read-only mode is now enabled")
+    } finally { spy.mockRestore() }
+  })
+
+  it("opens a pre-config v1 chat and accepts unknown config keys without rewriting its events", async () => {
+    const { layer, root } = await harness([answers("Hello")])
+    await Effect.runPromise(Effect.zipRight(send("m1", "Hello"), idle(1)).pipe(Effect.provide(layer)))
+    const path = join(makeGlobalStorage({ root }).paths.sessionsRoot, sessionId, "events.sqlite")
+    const db = new Database(path)
+    try {
+      db.run("ALTER TABLE meta DROP COLUMN config")
+      db.run("UPDATE events SET data=json_remove(data, '$.mode') WHERE type='step_started'")
+    } finally { db.close() }
+    expect((await Effect.runPromise(idle(1).pipe(Effect.provide(layer)))).config.mode).toEqual(Option.none())
+    const upgraded = new Database(path)
+    try {
+      expect(upgraded.query("SELECT json_extract(data, '$.mode') AS mode FROM events WHERE type='step_started'").get()).toEqual({ mode: null })
+      upgraded.run("UPDATE meta SET config = ?", [JSON.stringify({ mode: "read_only", future: true })])
+    } finally { upgraded.close() }
+    expect((await Effect.runPromise(idle(1).pipe(Effect.provide(layer)))).config.mode).toEqual(Option.some("read_only"))
+  })
+
+  it("seeds the first send and replays mode transitions once at their original boundaries", async () => {
+    const { layer, requests } = await harness([answers("Done")])
+    const turn = (n: number, mode: "full" | "read_only") => Effect.runPromise(Effect.gen(function* () {
+      const sessions = yield* Sessions
+      yield* sessions.send({ sessionId, messageId: MessageId.make(`m${n}`), text: `Message ${n}`, uploads: [], savedBlobs: [], mentions: [],
+        model, mode, reasoningEffort: Option.none(), settings })
+      expect((yield* idle(n)).config).toEqual(config(mode))
+    }).pipe(Effect.provide(layer)))
+    await turn(1, "read_only")
+    await turn(2, "read_only")
+    await turn(3, "full")
+    const all = Effect.runSync(Ref.get(requests))
+    expect(all).toHaveLength(3)
+    for (const [index, request] of all.entries()) {
+      expect(JSON.stringify(request.messages).match(/Read-only mode is now enabled/g)).toHaveLength(1)
+      expect(request.tools).toEqual(all[0]!.tools)
+      if (index > 0) {
+        const prefix = all[index - 1]!.messages
+        expect(JSON.stringify(request.messages.slice(0, prefix.length))).toEqual(JSON.stringify(prefix))
+      }
+    }
+    expect(JSON.stringify(all[2]!.messages.at(-1))).toContain("Read-only mode is now disabled")
+  })
+})
 
 describe("turn control", () => {
   it("uses the capabilities the loaded model is served with, without showing a model switch", async () => {
@@ -520,7 +651,7 @@ describe("turn control", () => {
           savedBlobs: [],
           mentions: [],
           model,
-          reasoningEffort: Option.none(),
+          mode: "full", reasoningEffort: Option.none(),
           settings,
         }),
         sessions.send({
@@ -531,7 +662,7 @@ describe("turn control", () => {
           savedBlobs: [],
           mentions: [],
           model: bigModel,
-          reasoningEffort: Option.none(),
+          mode: "full", reasoningEffort: Option.none(),
           settings,
         }),
       ], { concurrency: "unbounded" })

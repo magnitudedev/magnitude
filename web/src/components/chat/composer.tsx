@@ -135,6 +135,7 @@ export function Composer({
   onEditPending,
   context,
   compacting,
+  permissions,
   controls,
   inputRef,
   notify,
@@ -152,6 +153,7 @@ export function Composer({
   onEditPending: (message: PendingMessage) => void
   context: ContextUsage | undefined
   compacting: boolean
+  permissions: ReactNode
   controls: ReactNode
   inputRef: React.RefObject<HTMLTextAreaElement | null>
   notify: (text: string) => void
@@ -411,6 +413,7 @@ export function Composer({
               event.target.value = ""
             }} />
             <AddMenu input={inputRef} onSkill={chooseSkill} onFiles={(paths) => mentionPaths(paths, "file")} onFolder={(path) => mentionPaths([path], "directory")} onUpload={() => files.current?.click()} />
+            {permissions}
           </div>
           <div className="flex min-w-0 items-center justify-end gap-1">
             {context !== undefined && <ContextRing context={context} compacting={compacting} />}

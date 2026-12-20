@@ -89,6 +89,7 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       SendNow: ({ sessionId, messageId }) => observeRpcDefects("SendNow", sessions.sendNow(sessionId, messageId)),
       WithdrawMessage: ({ sessionId, messageId }) => observeRpcDefects("WithdrawMessage", sessions.withdraw(sessionId, messageId)),
       StopTurn: ({ sessionId, turnId }) => observeRpcDefects("StopTurn", sessions.stop(sessionId, turnId)),
+      SetSessionConfig: ({ sessionId, config }) => observeRpcDefects("SetSessionConfig", sessions.setConfig(sessionId, config)),
       RenameSession: ({ sessionId, from, title }) => observeRpcDefects("RenameSession", sessions.rename(sessionId, from, title)),
       RemoveSession: ({ sessionId }) => observeRpcDefects("RemoveSession", sessions.remove(sessionId)),
       WatchSession: ({ sessionId }) => observeRpcStreamDefects("WatchSession", sessions.watch(sessionId)),

@@ -352,6 +352,15 @@ const executeTool = (
     const current = yield* CurrentSession
     const fileSystem = yield* FileSystem
     const paths = yield* Path
+    // A step can contain several calls. Check live permissions for each one, even
+    // when the model generated the whole batch before permissions changed.
+    const { mode } = yield* SubscriptionRef.get(current.preferences)
+    if (Option.contains(mode, "read_only") && !["read", "glob", "grep", "skill"].includes(call.name)) {
+      return {
+        _tag: "failed", message: `Read-only mode is enabled: ${call.name} is not allowed.`,
+        content: Option.none(), details: Option.none(),
+      } satisfies ToolCallOutcome
+    }
     const tool = toolNamed(call.name)
     if (tool === undefined) {
       return yield* boundOutcome(
@@ -744,7 +753,8 @@ export const TurnWorker = AgentEngine.Worker.define({
             return { events: [], result: false }
           }
           return {
-            events: [{ _tag: "step_started", time: yield* now, stepId, turnId, model: config.model, params: config.params }],
+            events: [{ _tag: "step_started", time: yield* now, stepId, turnId, model: config.model, params: config.params,
+              mode: Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).mode, () => "full" as const) }],
             result: true,
           }
         }),

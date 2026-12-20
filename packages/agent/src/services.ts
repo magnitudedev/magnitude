@@ -1,4 +1,5 @@
 import { Context, type Deferred, type Effect, type Option, type Ref, type Scope, type SubscriptionRef } from "effect"
+import type { SessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
 import type { GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { SessionId, StepId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { ResponseTimings, ResponseUsage } from "@magnitudedev/acn-protocol/schemas/model-call"
@@ -47,6 +48,7 @@ export interface BackoffWake {
 export interface CurrentSession {
   readonly id: SessionId
   readonly directory: string
+  readonly preferences: SubscriptionRef.SubscriptionRef<SessionConfig>
   readonly config: Ref.Ref<Option.Option<StepConfig>>
   readonly skills: Ref.Ref<Option.Option<EphemeralSkillsState>>
   readonly stepReport: Ref.Ref<Option.Option<StepReportRef>>

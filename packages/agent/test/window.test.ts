@@ -41,6 +41,7 @@ const assistant = (stepId: string, callIds: ReadonlyArray<string> = []): WindowE
 })
 
 const windowState = (entries: ReadonlyArray<WindowEntry>): WindowState => ({
+  mode: "full",
   entries,
   pending: [],
   step: Option.none(),

@@ -1,6 +1,7 @@
 import type { PlatformError } from "@effect/platform/Error"
 import { Context, Data, type Effect, Option, type ParseResult, Schema } from "effect"
 import type { EventStore } from "@magnitudedev/event-engine"
+import type { SessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
 import type { AgentEvent } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { SqliteCheckpointIncomplete, SqliteWalRefused } from "../sqlite/database"
@@ -86,7 +87,11 @@ export type SessionRecord = typeof SessionRecord.Type
  * record exactly while it has a log.
  */
 export interface SessionStore {
-  readonly session: (id: SessionId) => EventStore<AgentEvent, SessionStoreError>
+  readonly session: (id: SessionId) => Pick<EventStore<AgentEvent, SessionStoreError>, "read"> & {
+    readonly commit: (events: readonly AgentEvent[], config?: SessionConfig) => Effect.Effect<void, SessionStoreError>
+  }
+  readonly getConfig: (id: SessionId) => Effect.Effect<SessionConfig, SessionStoreError>
+  readonly setConfig: (id: SessionId, config: SessionConfig) => Effect.Effect<void, SessionStoreError>
   /** The session's folder, for the files it keeps beside its log. */
   readonly directory: (id: SessionId) => string
   readonly record: (id: SessionId) => Effect.Effect<Option.Option<SessionRecord>, SessionStoreError>

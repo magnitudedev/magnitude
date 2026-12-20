@@ -4,6 +4,7 @@ import { optional, tagged } from "./codec"
 import { UserPart } from "./agent-event"
 import { SessionId } from "./identifier"
 import { SessionView } from "./transcript"
+export { SessionConfig } from "./transcript"
 
 // A session's watch stream and its errors. Each error owns its text, so the server and every client
 // say the same thing.

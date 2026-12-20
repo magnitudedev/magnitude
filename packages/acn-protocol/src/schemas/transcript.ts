@@ -1,7 +1,7 @@
 import { Schema } from "effect"
-import { LivePhase, ResponseTimings, ResponseUsage } from "./model-call"
+import { ResponseReasoningEffort, LivePhase, ResponseTimings, ResponseUsage } from "./model-call"
 import { optional, tagged } from "./codec"
-import { CompactionOutcome, StepOutcome, ToolCallOutcome, UserPart } from "./agent-event"
+import { AgentMode, CompactionOutcome, StepOutcome, ToolCallOutcome, UserPart } from "./agent-event"
 import { CompactionId, MessageId, SessionId, StepId, ToolCallId, TurnId } from "./identifier"
 import { ServingModelId } from "./serving-usage"
 
@@ -128,7 +128,17 @@ export const SessionSummary = Schema.Struct({
 })
 export type SessionSummary = typeof SessionSummary.Type
 
+/** Mutable preferences live beside the log. The transcript describes what actually ran. */
+export const SessionConfig = Schema.Struct({
+  model: optional(ServingModelId),
+  reasoningEffort: optional(ResponseReasoningEffort),
+  mode: optional(AgentMode),
+})
+export type SessionConfig = typeof SessionConfig.Type
+export const emptySessionConfig = Schema.decodeSync(SessionConfig)({})
+
 export const SessionView = Schema.Struct({
+  config: SessionConfig,
   session: SessionSummary,
   activeTurnId: optional(TurnId),
   model: optional(ServingModelId),

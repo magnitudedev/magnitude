@@ -23,7 +23,7 @@ import {
   SUMMARY_PREAMBLE,
   SYSTEM_PROMPT,
 } from "./prompt"
-import { visibleEntries, type WindowEntry, type WindowState } from "./projections/window"
+import { modeAtCompactionCut, visibleEntries, type WindowEntry, type WindowState } from "./projections/window"
 import type { EphemeralSkillsState } from "./services"
 import { renderSkillSnapshot } from "./tools/skill"
 
@@ -82,6 +82,11 @@ export const droppedImageIds = (images: ReadonlyArray<StoredFile>): ReadonlySet<
 
 const field = <K extends string, A>(key: K, value: Option.Option<A>) =>
   Option.match(value, { onNone: () => ({}), onSome: (present) => ({ [key]: present }) as { readonly [P in K]: A } })
+
+const readOnlyReminder = (transition: boolean): Message => ({
+  role: "user",
+  content: reminder(`Read-only mode is ${transition ? "now " : ""}enabled. Do not call write, edit, or shell; only read, glob, grep, and skill are allowed.`),
+})
 
 const reminder = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`
 
@@ -421,6 +426,10 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
           tool_call_id: entry.callId,
           content: collapseParts(parts),
         }))
+      case "mode":
+        return Effect.succeed<Message>(entry.mode === "read_only" ? readOnlyReminder(true) : {
+          role: "user", content: reminder("Read-only mode is now disabled. You may use write, edit, and shell again."),
+        })
       case "note":
         return Effect.succeed<Message>({ role: "user", content: reminder(entry.text) })
     }
@@ -473,6 +482,7 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
       { role: "system", content: input.capabilities.tools ? SYSTEM_PROMPT : PLAIN_SYSTEM_PROMPT },
       { role: "user", content: environmentMessage(input.host) },
       ...summaryMessages,
+      ...(Option.isSome(input.window.summary) && modeAtCompactionCut(input.window) === "read_only" ? [readOnlyReminder(false)] : []),
       ...openingSkills,
       ...history,
       ...input.extra,

@@ -1,6 +1,7 @@
 import { FileSystem, Path } from "@effect/platform"
 import type { PlatformError } from "@effect/platform/Error"
 import { Array, Cause, Chunk, Duration, Effect, Layer, Option, Order, type ParseResult, Schema, ScopedCache, Stream } from "effect"
+import { SessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
 import type { AgentEvent } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { GlobalStorage } from "../services/global-storage"
@@ -41,7 +42,8 @@ const schema = [
     title         TEXT    NOT NULL,
     message_count INTEGER NOT NULL,
     created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL
+    updated_at    INTEGER NOT NULL,
+    config        TEXT    NOT NULL DEFAULT '{}'
   )`,
 ]
 
@@ -62,6 +64,12 @@ const append = "INSERT INTO events (type, version, created_at, data) VALUES (?, 
 const writeMeta = `INSERT INTO meta (id, title, message_count, created_at, updated_at) VALUES (1, ?, ?, ?, ?)
   ON CONFLICT (id) DO UPDATE SET title = excluded.title, message_count = excluded.message_count, updated_at = excluded.updated_at`
 const readMeta = "SELECT title, message_count, created_at, updated_at FROM meta WHERE id = 1"
+
+const configJson = Schema.parseJson(SessionConfig)
+const decodeConfig = Schema.decodeUnknown(Schema.Struct({ config: configJson }))
+const writeConfig = (db: SqliteConnection, config: SessionConfig) =>
+  Effect.flatMap(Schema.encode(configJson)(config), json =>
+    db.execute("UPDATE meta SET config = ? WHERE id = 1", [json])).pipe(Effect.asVoid)
 
 const page = 1000
 const eventsFile = "events.sqlite"
@@ -104,6 +112,10 @@ const checkFormat = (db: SqliteConnection) => transaction(db, Effect.gen(functio
   const recognised = Option.exists(Array.get(formats, found - 1), (expected) =>
     expected.length === present.length && expected.every((table) => present.includes(table)))
   if (!recognised) return yield* new SessionStoreIncompatible({ reason: { _tag: "Format", format: { version: found, tables: present } } })
+  // Development builds wrote v1 before meta.config existed. Keep those conversations readable.
+  if ((yield* db.query("SELECT name FROM pragma_table_info('meta') WHERE name = 'config'")).length === 0) {
+    yield* db.execute("ALTER TABLE meta ADD COLUMN config TEXT NOT NULL DEFAULT '{}'")
+  }
   if (found < sessionStoreVersion) yield* apply(earlier.slice(found - 1).flatMap((upgrade) => upgrade.statements))
 })).pipe(Effect.catchAll((error): Effect.Effect<never, SessionStoreError> => {
   switch (error._tag) {
@@ -170,8 +182,12 @@ export const SessionStoreLive = Layer.scoped(
 
     return SessionStore.of({
       directory,
+      getConfig: (id) => use(id, db => db.query("SELECT config FROM meta WHERE id = 1").pipe(
+        Effect.flatMap(rows => decodeConfig(rows[0])), Effect.map(row => row.config), Effect.catchAll(failed),
+      )),
+      setConfig: (id, config) => atomically(id, db => writeConfig(db, config)),
       session: (id) => ({
-        commit: (events) => Effect.gen(function* () {
+        commit: (events, config) => Effect.gen(function* () {
           const rows = yield* Effect.forEach(events, encodeEvent)
           yield* atomically(id, (db) => Effect.gen(function* () {
             const next = committedRecord(id, yield* recordOf(id, db), events)
@@ -181,6 +197,7 @@ export const SessionStoreLive = Layer.scoped(
               statements.push([writeMeta, [encoded.title, encoded.messageCount, encoded.time.created, encoded.time.updated]])
             }
             yield* Effect.forEach(statements, ([sql, bindings]) => db.execute(sql, bindings), { discard: true })
+            if (config) yield* writeConfig(db, config)
           }))
         }),
         read: Stream.unwrap(Effect.map(exists(id), (present) => present

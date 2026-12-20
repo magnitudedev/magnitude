@@ -92,7 +92,7 @@ export const converse = async (conversation: Conversation): Promise<ReadonlyArra
       yield* (conversation.before ?? (() => Effect.void))(index)
       yield* sessions.send({
         sessionId, messageId: MessageId.make(`m${index}`), text: turn.text, uploads: [], savedBlobs: [], mentions: (turn.mentions ?? []) as never,
-        model, reasoningEffort: Option.none(), settings,
+        model, mode: "full", reasoningEffort: Option.none(), settings,
       })
       yield* Ref.get(requests).pipe(
         Effect.repeat({ until: (all) => all.length >= turn.requests, schedule: Schedule.spaced("20 millis") }),

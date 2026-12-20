@@ -178,6 +178,7 @@ describe("ChatPage startup loading state", () => {
       Session: {
         WatchSession: () => Atom.make({ result: watched }),
         ListModelDefaults: () => Atom.make({ result: defaults }),
+        SetSessionConfig: Atom.make(Result.initial()),
         SendMessage: Atom.make(Result.initial()),
         SendNow: Atom.make(Result.initial()),
         WithdrawMessage: Atom.make(Result.initial()),
@@ -251,6 +252,7 @@ describe("ChatPage startup loading state", () => {
     })
     expect(html).toContain("<textarea")
     expect(html).toContain("New chat")
+    expect(html).toContain('aria-label="Change permissions: Full access"')
     expect(html).toContain("Qwen Test")
     expect(html).not.toContain('data-slot="skeleton"')
   })
@@ -268,6 +270,7 @@ describe("ChatPage startup loading state", () => {
       _tag: "open",
       view: {
         session: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, messageCount: 1, running: false },
+        config: { model: Option.none(), reasoningEffort: Option.none(), mode: Option.some("read_only") },
         activeTurnId: Option.none(),
         model: Option.some(ServingModelId.make(legacyAlias)),
         context: { used: 100, limit: Option.some(32768) },
@@ -299,6 +302,7 @@ describe("ChatPage startup loading state", () => {
     })
     expect(html).toContain("Setup Model")
     expect(html).toContain("Hello from the past")
+    expect(html).toContain('aria-label="Change permissions: Read only"')
     expect(html).not.toContain("setup-model:gguf:q4")
     expect(html).not.toContain("unavailable")
   })

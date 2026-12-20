@@ -97,11 +97,12 @@ export function ModelPickerOption({ entry, current, onSelect }: {
  * The composer's model and thinking control: one pill naming the model and its thinking level, opening a popover
  * with the thinking levels on top and the models below. Choosing a model selects it and closes the popover.
  */
-export function ModelPicker({ models, model, name, selected, onModel, onEffort, onManage }: {
+export function ModelPicker({ models, model, name, disabled, selected, onModel, onEffort, onManage }: {
   models: readonly PickerModel[]
   model: InferenceModel | undefined
   name: string
   selected: Option.Option<ResponseReasoningEffort>
+  disabled?: boolean
   onModel: (model: InferenceModel) => void
   onEffort: (effort: ReasoningEffort) => void
   onManage: () => void
@@ -151,11 +152,11 @@ export function ModelPicker({ models, model, name, selected, onModel, onEffort, 
     if (event.key === "ArrowDown" || event.key === "ArrowUp") stepModelRows(event, list.current)
   }
   return <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (!next) setSearch("") }}>
-    <Popover.Trigger disabled={models.length === 0} aria-label={`Model and thinking: ${name}${suffix ? `, ${suffix}` : ""}`}
+    <Popover.Trigger disabled={disabled || models.length === 0} aria-label={`Model and thinking: ${name}${suffix ? `, ${suffix}` : ""}`}
       className="model-picker-trigger">
       {model && <NamedLogo name={model.name} lab={labForName(model.name)} className="size-3 shrink-0" />}
       <span className="truncate">{name}</span>
-      {suffix && <span className="shrink-0 text-slate-400 dark:text-slate-500">{suffix}</span>}
+      {suffix && <span className="model-picker-suffix shrink-0 text-slate-400 dark:text-slate-500">{suffix}</span>}
     </Popover.Trigger>
     <Popover.Portal>
       <Popover.Positioner side="top" align="end" sideOffset={6} className="isolate z-50">

@@ -171,12 +171,16 @@ export type TurnEnded = typeof TurnEnded.Type
 
 // --- Step (4) ---
 
+export const AgentMode = Schema.Literal("full", "read_only")
+export type AgentMode = typeof AgentMode.Type
+
 export const StepStarted = tagged("step_started", {
   ...envelope,
   stepId: StepId,
   turnId: TurnId,
   model: ServingModelId,
   params: GenerationParams,
+  mode: Schema.optionalWith(AgentMode, { default: () => "full" as const }),
 })
 export type StepStarted = typeof StepStarted.Type
 

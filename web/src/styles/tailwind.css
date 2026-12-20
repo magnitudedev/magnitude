@@ -1195,6 +1195,13 @@
  [aria-label="Settings sections"]+div section>.divide-y p.text-sm {font-weight:535}
  [aria-label="Settings sections"]+div .settings-status-card {background:none;border-color:var(--line)}
  [aria-label="Settings sections"]+div .settings-status-card .settings-status-head {padding-top:12px}
+ .chat-permissions {display:inline-flex;align-items:center;gap:5px;padding:0 7px;height:30px;color:var(--copy);font-size:12px;font-weight:480;white-space:nowrap}
+ .chat-permissions:hover,.chat-permissions[data-popup-open] {background:var(--hover)}
+ .chat-permissions:focus-visible {outline:1px solid var(--quiet)}
+ @container (max-width:420px) {
+   .chat-permissions {gap:4px;padding-inline:4px}
+   .model-picker-suffix {display:none}
+ }
  .chat-composer textarea.chat-input:focus-visible {outline:0}
  .chat-composer :is(.chat-input,.chat-input-backdrop) {font-size:15px}
  .chat-composer:focus-within {border-color:var(--quiet);box-shadow:0 0 0 2px var(--line)}

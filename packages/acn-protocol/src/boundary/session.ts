@@ -7,7 +7,8 @@ import { BlobId, MessageId, SessionId, TurnId } from "../schemas/identifier"
 import { RawMentionOccurrence, RawMessageUploads } from "../schemas/attachments"
 import { ResponseReasoningEffort } from "../schemas/model-call"
 import { ServingModelId } from "../schemas/serving-usage"
-import { SessionPage } from "../schemas/transcript"
+import { AgentMode } from "../schemas/agent-event"
+import { SessionConfig, SessionPage } from "../schemas/transcript"
 import {
   BlobBytes,
   InvalidSessionRequest,
@@ -66,6 +67,7 @@ export const SendMessagePayload = Schema.Struct({
   text,
   uploads: RawMessageUploads,
   savedBlobs: Schema.Array(blobId).pipe(Schema.maxItems(20)),
+  mode: AgentMode,
   mentions: Schema.Array(RawMentionOccurrence).pipe(Schema.maxItems(50)),
   model,
   reasoningEffort,
@@ -137,6 +139,11 @@ export const Session = {
   stop: Rpc.make("StopTurn", {
     payload: StopTurnPayload,
     success: Schema.Array(WithdrawnMessage),
+    error: failures,
+  }).pipe(replaySafe),
+  setConfig: Rpc.make("SetSessionConfig", {
+    payload: Schema.Struct({ sessionId, config: SessionConfig }),
+    success: Schema.Void,
     error: failures,
   }).pipe(replaySafe),
   rename: Rpc.make("RenameSession", {

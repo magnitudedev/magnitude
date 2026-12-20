@@ -1,6 +1,7 @@
 import { Array as Arr, Option, Schema } from "effect"
 import { Projection } from "@magnitudedev/event-engine"
 import {
+  AgentMode,
   CompactionThrough,
   ContentBlock,
   ToolCallOutcome,
@@ -43,6 +44,7 @@ export const WindowEntry = Schema.Union(
     started: Schema.Boolean,
     outcome: ToolCallOutcome,
   }),
+  Schema.TaggedStruct("mode", { mode: AgentMode }),
   Schema.TaggedStruct("note", { text: Schema.String }),
 )
 export type WindowEntry = typeof WindowEntry.Type
@@ -64,6 +66,7 @@ export const WindowSummary = Schema.Struct({
 export type WindowSummary = typeof WindowSummary.Type
 
 export const WindowState = Schema.Struct({
+  mode: AgentMode,
   entries: Schema.Array(WindowEntry),
   pending: Schema.Array(PendingMessage),
   step: Schema.Option(
@@ -146,6 +149,8 @@ const charsOf = (entry: WindowEntry): number => {
       return entry.text.length + entry.reasoning.length + entry.toolCalls.reduce((sum, call) => sum + call.input.length + call.name.length, 0)
     case "tool":
       return outcomeChars(entry.outcome)
+    case "mode":
+      return entry.mode === "read_only" ? 150 : 110
     case "note":
       return entry.text.length
   }
@@ -217,6 +222,7 @@ export const Window = AgentEngine.Projection.singleton({
   name: "Window",
   state: WindowState,
   initial: {
+    mode: "full",
     entries: [],
     pending: [],
     step: Option.none(),
@@ -250,7 +256,9 @@ export const Window = AgentEngine.Projection.singleton({
             onSome: (text): WindowEntry[] => [{ _tag: "note", text }],
           }),
           ...state.pending.map((message): WindowEntry => ({ _tag: "user", ...message })),
+          ...(event.mode === state.mode ? [] : [{ _tag: "mode" as const, mode: event.mode }]),
         ]),
+        mode: event.mode,
         pending: [],
         note: Option.none(),
         stepResultTokens: 0,
@@ -391,6 +399,15 @@ export const compactionStartIndex = (state: WindowState): number =>
     onSome: ({ through }) => resolveCompactionIndex(state.entries, through) ?? 0,
   })
 
+/** The mode at the end of the summarized prefix, independent of any later toggles. */
+export const modeAtCompactionCut = (state: WindowState): AgentMode => {
+  for (let i = compactionStartIndex(state) - 1; i >= 0; i--) {
+    const entry = state.entries[i]!
+    if (entry._tag === "mode") return entry.mode
+  }
+  return "full"
+}
+
 /**
  * Single validator for a `CompactionThrough` boundary: resolves its exclusive slice index in `state.entries`,
  * requiring that it refers to a closed logical unit strictly advancing past any existing compaction boundary.
@@ -446,7 +463,7 @@ export const visibleLogicalUnits = (state: WindowState): ReadonlyArray<LogicalUn
   let i = 0
   while (i < visible.length) {
     const entry = visible[i]!
-    if (entry._tag === "note") {
+    if (entry._tag === "note" || entry._tag === "mode") {
       leadingNotes.push(entry)
       i += 1
       continue

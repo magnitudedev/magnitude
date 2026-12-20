@@ -11,6 +11,8 @@ import {
   RequestedTurnSettings,
   type ResponseReasoningEffort,
   type SendMessagePayload,
+  type AgentMode,
+  type SessionConfig,
   type ServingModelId,
   type SessionId,
   type StoredFile,
@@ -51,7 +53,7 @@ export const uploadProblem = (
 
 export interface SessionDraft {
   readonly text: string
-  readonly settings: Partial<SessionRequestSettings>
+  readonly settings: Partial<SessionConfig>
   readonly uploads: ReadonlyArray<PendingUpload>
   readonly saved: ReadonlyArray<StoredFile>
   readonly mentions: ReadonlyArray<RawMentionOccurrence>
@@ -78,7 +80,7 @@ export const sessionDraft = Atom.family((id: SessionId | null) => Atom.keepAlive
 export const sessionSend = (
   sessionId: SessionId,
   draft: SessionDraft,
-  request: { readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
+  request: { readonly mode: AgentMode; readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
 ): Effect.Effect<SendMessagePayload> =>
   Effect.map(generateMessageId, (messageId) => ({
     sessionId,
@@ -87,6 +89,7 @@ export const sessionSend = (
     uploads: draft.uploads.map((pending) => pending.upload),
     savedBlobs: draft.saved.map((file) => file.id),
     mentions: draft.mentions,
+    mode: request.mode,
     model: request.model,
     reasoningEffort: request.reasoningEffort,
     settings: request.settings,

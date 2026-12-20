@@ -25,7 +25,7 @@ import {
 import type { Closure, EngineClosed, EventSettlementError } from "@magnitudedev/event-engine"
 import { ServableModelsUnavailable } from "@magnitudedev/acn-protocol"
 import type { RawMentionOccurrence, RawMessageUpload } from "@magnitudedev/acn-protocol/schemas/attachments"
-import type { GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
+import type { AgentMode, GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { BlobId, MessageId, SessionId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { RequestedTurnSettings } from "@magnitudedev/acn-protocol/boundary/session"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
@@ -39,7 +39,7 @@ import {
   type ToolOutputPage,
   type WithdrawnMessage,
 } from "@magnitudedev/acn-protocol/schemas/session"
-import { SessionView, type SessionPage, type SessionSummary } from "@magnitudedev/acn-protocol/schemas/transcript"
+import { emptySessionConfig, type SessionConfig, SessionView, type SessionPage, type SessionSummary } from "@magnitudedev/acn-protocol/schemas/transcript"
 import { committedSessionRecord, isSessionStoreError, SessionStore, type SessionRecord, type SessionStoreError } from "@magnitudedev/storage"
 import { compilePatchMap, patchStream } from "@magnitudedev/utils/patch"
 import { AttachmentRejected, materializeMessage } from "./attachments"
@@ -71,6 +71,7 @@ export interface SendRequest {
   readonly mentions: ReadonlyArray<RawMentionOccurrence>
   readonly model: ServingModelId
   readonly reasoningEffort: Option.Option<string>
+  readonly mode: AgentMode
   readonly settings: RequestedTurnSettings
 }
 
@@ -82,6 +83,7 @@ export interface Sessions {
   readonly sendNow: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<void, Failures>
   readonly withdraw: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<WithdrawnMessage, Failures>
   readonly stop: (sessionId: SessionId, turnId: TurnId) => Effect.Effect<ReadonlyArray<WithdrawnMessage>, Failures>
+  readonly setConfig: (sessionId: SessionId, config: SessionConfig) => Effect.Effect<void, Failures>
   readonly rename: (sessionId: SessionId, from: string, title: string) => Effect.Effect<void, Failures>
   readonly remove: (sessionId: SessionId) => Effect.Effect<void, SessionStorageFailed>
   readonly watch: (sessionId: SessionId) => Stream.Stream<SessionWatchEvent, SessionNotFound | SessionStorageFailed>
@@ -182,7 +184,12 @@ const summaryOf = (record: SessionRecord, turn: TurnState): SessionSummary => ({
   running: Option.isSome(runningTurn(turn)),
 })
 
-const viewOf = (record: SessionRecord, parts: Parts, contextLimit: Option.Option<number>): SessionView => ({
+const viewOf = (record: SessionRecord, parts: Parts, contextLimit: Option.Option<number>, config: SessionConfig): SessionView => ({
+  // Older chats have no saved picks. Their last step supplies the thinking level
+  // until a specific model is selected, at which point its own defaults apply.
+  config: Option.isNone(config.model) && Option.isNone(config.reasoningEffort)
+    ? { ...config, reasoningEffort: Option.flatMap(parts.session.params, params => params.reasoningEffort) }
+    : config,
   session: summaryOf(record, parts.turn),
   activeTurnId: Option.map(runningTurn(parts.turn), (turn) => turn.turnId),
   model: parts.session.model,
@@ -265,6 +272,8 @@ const rateLimitTriggers = (
 
 interface Instance {
   readonly record: SubscriptionRef.SubscriptionRef<Option.Option<SessionRecord>>
+  readonly preferences: SubscriptionRef.SubscriptionRef<SessionConfig>
+  readonly pendingSend: Ref.Ref<Option.Option<SessionConfig>>
   readonly config: Ref.Ref<Option.Option<StepConfig>>
   readonly contextLimit: SubscriptionRef.SubscriptionRef<Option.Option<number>>
   readonly backoff: BackoffWake
@@ -334,7 +343,10 @@ export const SessionsLive = Layer.scoped(
 
     const instances = yield* makeInstances({
       open: (sessionId: SessionId, removed: Effect.Effect<void, SessionStoreError>) => Effect.gen(function* () {
-        const record = yield* SubscriptionRef.make(yield* store.record(sessionId))
+        const initial = yield* store.record(sessionId)
+        const record = yield* SubscriptionRef.make(initial)
+        const preferences = yield* SubscriptionRef.make(Option.isSome(initial) ? yield* store.getConfig(sessionId) : emptySessionConfig)
+        const pendingSend = yield* Ref.make(Option.none<SessionConfig>())
         const config = yield* Ref.make(Option.none<StepConfig>())
         const ephemeralSkills = yield* Ref.make(Option.none<import("./services").EphemeralSkillsState>())
         const stepReport = yield* Ref.make(Option.none<import("./services").StepReportRef>())
@@ -346,7 +358,17 @@ export const SessionsLive = Layer.scoped(
         const runtime = yield* settled(AgentEngineDefinition.open({
           store: {
             read: log.read,
-            commit: (events) => Effect.zipRight(log.commit(events), SubscriptionRef.update(record, (current) => committedSessionRecord(sessionId, current, events))),
+            // onAccept and commit run under the same engine lock. Publish preferences only
+            // after the message and its config have committed together, before workers run.
+            commit: (events) => Effect.gen(function* () {
+              if (events.some(event => event._tag === "message_sent")) {
+                const next = Option.getOrThrow(yield* Ref.getAndSet(pendingSend, Option.none()))
+                yield* SubscriptionRef.updateEffect(preferences, () => Effect.as(log.commit(events, next), next))
+              } else {
+                yield* log.commit(events)
+              }
+              yield* SubscriptionRef.update(record, current => committedSessionRecord(sessionId, current, events))
+            }),
           },
           recover: (context) =>
             Effect.zipRight(
@@ -357,6 +379,7 @@ export const SessionsLive = Layer.scoped(
           Effect.provideService(CurrentSession, {
             id: sessionId,
             directory,
+            preferences,
             config,
             skills: ephemeralSkills,
             stepReport,
@@ -392,6 +415,8 @@ export const SessionsLive = Layer.scoped(
 
         return {
           record,
+          preferences,
+          pendingSend,
           config,
           contextLimit,
           backoff,
@@ -507,6 +532,9 @@ export const SessionsLive = Layer.scoped(
             messageId: request.messageId,
             parts: materialized.parts,
             onAccept: Effect.gen(function* () {
+              yield* Ref.set(instance.pendingSend, Option.some({
+                model: Option.some(request.model), reasoningEffort: request.reasoningEffort, mode: Option.some(request.mode),
+              }))
               priorConfig = yield* Ref.getAndSet(instance.config, Option.some({ model: request.model, params, capabilities }))
               priorLimit = yield* SubscriptionRef.getAndSet(instance.contextLimit, capabilities.contextLength)
             }),
@@ -552,6 +580,12 @@ export const SessionsLive = Layer.scoped(
         decide(instance, sessionId, instance.facade.mutations.run(Commands.stop(turnId))),
       )),
 
+      setConfig: (sessionId, config) => withSession(sessionId, instance => Effect.gen(function* () {
+        yield* existing(instance, sessionId)
+        yield* SubscriptionRef.updateEffect(instance.preferences, () =>
+          Effect.as(store.setConfig(sessionId, config), config)).pipe(Effect.mapError(storageFailed), Effect.uninterruptible)
+      })),
+
       rename: (sessionId, from, title) => withSession(sessionId, (instance) => Effect.gen(function* () {
         yield* existing(instance, sessionId)
         yield* decide(instance, sessionId, instance.facade.mutations.run(Commands.rename({ from, title }))).pipe(
@@ -567,7 +601,7 @@ export const SessionsLive = Layer.scoped(
         const immediate = Stream.merge(
           Stream.map(instance.facade.queries.durable.changes(), () => "immediate" as const),
           Stream.merge(
-            Stream.map(instance.record.changes, () => "immediate" as const),
+            Stream.map(Stream.merge(instance.record.changes, instance.preferences.changes), () => "immediate" as const),
             Stream.map(instance.contextLimit.changes, () => "immediate" as const),
           ),
           { haltStrategy: "left" },
@@ -583,11 +617,12 @@ export const SessionsLive = Layer.scoped(
               SubscriptionRef.get(instance.record),
               instance.facade.queries.view.get(),
               SubscriptionRef.get(instance.contextLimit),
+              SubscriptionRef.get(instance.preferences),
             ]),
           ),
-          Stream.mapEffect(([record, parts, limit]) => Option.match(record, {
+          Stream.mapEffect(([record, parts, limit, config]) => Option.match(record, {
             onNone: () => Effect.fail(new SessionNotFound({ sessionId })),
-            onSome: (found) => Effect.succeed(viewOf(found, parts, limit)),
+            onSome: (found) => Effect.succeed(viewOf(found, parts, limit, config)),
           })),
         )
         const events = patchStream(views as Stream.Stream<never, SessionNotFound>, viewPatches as never).pipe(
