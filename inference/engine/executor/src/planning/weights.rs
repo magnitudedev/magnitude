@@ -6012,11 +6012,14 @@ mod representation_byte_tests {
 
     #[test]
     fn row_layouts_pad_rows_to_sixteen_bytes_and_mma16_rows_to_tiles() {
-        // Qwen3.5 K = 2560, q4k: codes 1280 | scales 120 -> 128 | supers 40 -> 48.
+        // Qwen3.5 K = 2560, q4k:
+        // - Rows16: codes 1280 | scales 120 -> 128 | supers 40 -> 48 = 1456 B/row.
+        // - Mma16:  codes 1280 | tile factors (12 + 4) * 10 = 160    = 1440 B/row,
+        //           with 17 rows padded to two 16-row tiles (32 rows).
         let rows16 = Element::stored("q4k", Layout::Rows16).unwrap();
         assert_eq!(representation_bytes(rows16, &[3, 2560]).unwrap(), 3 * 1456);
         let mma16 = Element::stored("q4k", Layout::Mma16).unwrap();
-        assert_eq!(representation_bytes(mma16, &[17, 2560]).unwrap(), 32 * 1456);
+        assert_eq!(representation_bytes(mma16, &[17, 2560]).unwrap(), 32 * 1440);
         // A q6k row of one group: codes 128 | 64 | scales 16 | supers 2 -> 16.
         let q6 = Element::stored("q6k", Layout::Rows16).unwrap();
         assert_eq!(representation_bytes(q6, &[1, 256]).unwrap(), 224);
@@ -6985,11 +6988,14 @@ mod scale_grid_tests {
         std::fs::write(&path, &bytes).unwrap();
         let artifact = GgufArtifact::open(&path).unwrap();
         let metadata = magnitude_family_common::Metadata::new(artifact.directory(), "arch");
+        // GGUF strips trailing GGML unit axes (`[4, 1, 8192, 1]` -> `[4, 1, 8192]`),
+        // so the opened directory reports `[8192, 1, 4]`.
+        const CANONICAL: [u64; 3] = [8192, 1, 4];
         let descriptor = magnitude_family_common::Tensors::new(&metadata)
             .unwrap()
             .bind_rows(
-                (PLANES[0], &STORED[..]),
-                &[(PLANES[1], &STORED[..]), (PLANES[2], &STORED[..])],
+                (PLANES[0], &CANONICAL[..]),
+                &[(PLANES[1], &CANONICAL[..]), (PLANES[2], &CANONICAL[..])],
                 true,
             )
             .unwrap();

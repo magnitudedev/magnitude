@@ -152,6 +152,14 @@ impl Pulsed {
             beating = self.inner.changed.wait_timeout(beating, wait).expect("a pulse never panics").0;
         }
     }
+
+    /// Whether this pulse's host is currently starved by a test
+    /// ([`Pulse::starve`]): active until cleared on a wait expiry or its
+    /// deadline elapses.
+    pub(super) fn is_starved(&self) -> bool {
+        let beating = self.inner.beating.lock().expect("a pulse never panics");
+        beating.starved.as_ref().is_some_and(|starved| Instant::now() < starved.until)
+    }
 }
 
 /// What beats a pulse.

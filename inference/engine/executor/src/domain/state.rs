@@ -1451,7 +1451,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// currently resident in home slots (`all_whole_published`,
     /// `RunStage::Resident`), where evicting even one bank slot drops the
     /// model out of resident execution into SSD streaming.
-    fn whole_bank_resident(&self) -> bool {
+    pub(crate) fn whole_bank_resident(&self) -> bool {
         self.family
             .expert_bank()
             .is_some_and(super::ElasticBank::all_whole_published)
