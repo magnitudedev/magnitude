@@ -193,7 +193,7 @@ kernel void attention_decode_partial(
     // its cursor (attention::key_cursor): a key's batch, and so the row's
     // reduction order, depends on its position alone.
     attention::key_cursor cursor =
-        attention::form_cursor(visible, fresh, row, R, ulong(SEISMIC_PARAM_SLAB_ROWS), first, lane);
+        attention::form_cursor(visible, fresh, row, R, ulong(SEISMIC_PARAM_SLAB_ROWS), total, first, lane);
     // The cursor's slab's planes.
     device const attention::Scalar *key_slab = nullptr;
     device const attention::Scalar *value_slab = nullptr;

@@ -506,16 +506,30 @@ inline uint form_total(device const int *visible, device const int *fresh, ulong
     }, lane);
 }
 
-// Where key `key` of a row's keys under `form_span` lies (`reduce::span_locate`):
-// the first span whose keys reach past it and the keys before that span. Past
-// the last key, span spans + 1 and the row's key count.
-typedef reduce::Located span_start;
-inline span_start form_locate(device const int *visible, device const int *fresh, ulong row, ulong spans, uint key,
-    uint lane) {
-    return reduce::span_locate(spans + 1, key, [&](ulong index) {
+// The fresh keys follow the history keys even when empty history spans
+// pad the table. Once their offset is reached, skip directly to span R.
+// An empty span before that offset can still precede more history.
+struct span_start {
+    ulong span;
+    uint offset;
+    uint fresh_offset;
+};
+
+// Locate a key in the full row. The total includes the fresh span, never
+// picks or a partition's clipping. Past the last key return span R + 1.
+inline span_start form_locate(device const int *visible, device const int *fresh, ulong row, ulong spans,
+    uint total, uint key, uint lane) {
+    const key_span tail = form_span(visible, fresh, row, spans, spans);
+    const uint fresh_offset = total - uint(metal::max(tail.hi - tail.lo, 0));
+    if (key >= total)
+        return span_start{spans + 1, total, fresh_offset};
+    if (key >= fresh_offset)
+        return span_start{spans, fresh_offset, fresh_offset};
+    const reduce::Located start = reduce::span_locate(spans, key, [&](ulong index) {
         const key_span keys = form_span(visible, fresh, row, spans, index);
         return uint(metal::max(keys.hi - keys.lo, 0));
     }, lane);
+    return span_start{start.span, start.offset, fresh_offset};
 }
 
 // Whether row `row`'s key sequence is a prefix of row `lead`'s: the same keys
@@ -557,6 +571,7 @@ struct key_cursor {
     ulong row;
     ulong spans;
     uint slab_rows;
+    uint fresh_offset;
     uint span;
     uint offset;
     uint length;
@@ -573,7 +588,7 @@ struct key_cursor {
     inline ulong seek(uint position, thread bool &moved) {
         while (position >= offset + length) {
             offset += length;
-            ++span;
+            span = offset == fresh_offset ? uint(spans) : span + 1;
             const key_span keys = form_span(visible, fresh, row, spans, span);
             lo = keys.lo;
             length = uint(metal::max(keys.hi - keys.lo, 0));
@@ -594,9 +609,10 @@ struct key_cursor {
 // A key group's cursor on key `first` of `row`'s keys (`form_locate`). The
 // whole simdgroup calls it.
 inline key_cursor form_cursor(device const int *visible, device const int *fresh, ulong row, ulong spans,
-    ulong slab_rows, uint first, uint lane) {
-    const span_start start = form_locate(visible, fresh, row, spans, first, lane);
-    key_cursor cursor{visible, fresh, row, spans, uint(slab_rows), uint(start.span), start.offset, 0, 0, 0, 1, 0};
+    ulong slab_rows, uint total, uint first, uint lane) {
+    const span_start start = form_locate(visible, fresh, row, spans, total, first, lane);
+    key_cursor cursor{visible, fresh, row, spans, uint(slab_rows), start.fresh_offset, uint(start.span),
+        start.offset, 0, 0, 0, 1, 0};
     if (cursor.span <= spans) {
         const key_span keys = form_span(visible, fresh, row, spans, cursor.span);
         cursor.lo = keys.lo;
@@ -3939,6 +3955,7 @@ inline uint set_bit_position(uint mask, uint n) {
 // place; each call names the row's span tables, which its caller holds.
 // Every lane of a simdgroup calls it together.
 struct gather_walk {
+    uint fresh_offset;
     uint last;
     uint keys;
     // Span `span` (`interval`, `length` keys at key offset `offset`), its
@@ -3953,9 +3970,9 @@ struct gather_walk {
     bool opened;
 
     static inline gather_walk at(device const int *visible, device const int *fresh, ulong row, ulong spans,
-        uint first, uint last, uint keys, uint lane) {
-        const span_start start = form_locate(visible, fresh, row, spans, first, lane);
-        return gather_walk{last, keys, start.span, start.offset, 0, 0, 0, 0, first, false};
+        uint total, uint first, uint last, uint keys, uint lane) {
+        const span_start start = form_locate(visible, fresh, row, spans, total, first, lane);
+        return gather_walk{start.fresh_offset, last, keys, start.span, start.offset, 0, 0, 0, 0, first, false};
     }
 
     // The next tile of the range: its key count (0 past the range), its
@@ -3975,7 +3992,7 @@ struct gather_walk {
             while (position >= end && span <= spans && (!opened || offset + length < last)) {
                 if (opened) {
                     offset += length;
-                    ++span;
+                    span = offset == fresh_offset ? spans : span + 1;
                     if (span > spans)
                         break;
                 }
@@ -4589,7 +4606,7 @@ inline void decode_matrix(History history, device const Scalar *query, device co
             else
                 absorb_tile(true, true, int(at), masked, 0, KEYS, history, held, key_region, value_region, 0, 0);
         }
-        gather_walk walk = gather_walk::at(visible, fresh, walked_row, R,
+        gather_walk walk = gather_walk::at(visible, fresh, walked_row, R, walked_keys,
             metal::min((team_lo + direct_k) * KEYS, walked_keys), walked_keys, KEYS, lane);
         for (uint k = direct_k; k < share; ++k) {
             const uint tile_at = team_lo + k;
@@ -4947,8 +4964,8 @@ inline void decode_shared(History history, device const Scalar *query, device co
     // skipped. A tile is its loaded rows (history or picked, the first
     // rows.count), then its fresh keys. Every simdgroup walks them alike, so
     // every one sees the same tiles.
-    gather_walk walk = gather_walk::at(visible, fresh, row, R, metal::min(partition_lo, visible_hi), visible_hi,
-        KEYS, lane);
+    gather_walk walk = gather_walk::at(visible, fresh, row, R, total, metal::min(partition_lo, visible_hi),
+        visible_hi, KEYS, lane);
     device const int *row_picks = picks.rows + row * PICKS;
     uint window = metal::max(partition_lo, total) - total;
     const uint pick_hi = metal::max(partition_hi, total) - total;
