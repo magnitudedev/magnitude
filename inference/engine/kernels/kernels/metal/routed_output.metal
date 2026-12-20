@@ -70,7 +70,7 @@
     ROUTED_OUTPUT_PORTS,                                                               \
     device const routed::Worklist *worklist [[buffer(SEISMIC_BUFFER_SCRATCH_WORKLIST)]], \
     routed::PublishedSlots published [[buffer(SEISMIC_BUFFER_SCRATCH_PUBLISHED)]],    \
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]]
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]]
 
 // The gathered body (`routed::output_project_gathered`): threadgroup (x, u)'s
 // `GATHERED_SUMMED_SIMDGROUPS` (4) simdgroups cooperatively stage the expert's

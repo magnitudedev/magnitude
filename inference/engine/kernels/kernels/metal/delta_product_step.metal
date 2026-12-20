@@ -31,7 +31,7 @@ kernel void delta_product_step(
     SEISMIC_OUT_TAPE_PARAM(tape),
     SEISMIC_RESULT_0_PARAM(gated),
     arrive::coherent_device<delta_product::Storage> mixed [[buffer(SEISMIC_BUFFER_SCRATCH_MIXED)]],
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],

@@ -22,7 +22,7 @@ typedef ELEMENT_OF(SEISMIC_NORM) Norm;
     SEISMIC_RESULT_0_PARAM(normalized_cells),                                               \
     SEISMIC_RESULT_1_PARAM(coefficient_cells),                                              \
     arrive::coherent_device<float> logits [[buffer(SEISMIC_BUFFER_SCRATCH_LOGITS)]],        \
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],               \
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]], \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 #define PROJECTION_STAGE_K SEISMIC_DIM_H

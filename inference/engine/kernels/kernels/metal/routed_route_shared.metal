@@ -34,7 +34,7 @@ constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
     SEISMIC_RESULT_1_PARAM(coefficient_cells),                                              \
     SEISMIC_RESULT_2_PARAM(shared_product_cells),                                           \
     arrive::coherent_device<float> logits [[buffer(SEISMIC_BUFFER_SCRATCH_LOGITS)]],        \
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],               \
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]], \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 #define PROJECTION_ORDERED_PUBLISH 1

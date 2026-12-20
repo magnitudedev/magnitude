@@ -6156,3 +6156,47 @@ fn affine_k8v4_decode_large_bf16_query_stays_finite() {
         vals[w + 2]
     );
 }
+
+/// Static regression guard: Metal attention, vision, and recurrent chunk
+/// kernels stage `simdgroup_matrix` outputs through threadgroup scratch via
+/// `simdgroup_store` instead of scattered direct `thread_elements()` device
+/// stores (which intermittently dropped upper-half-simdgroup writes on Metal 4).
+#[test]
+fn metal_prefill_and_sibling_kernels_stage_simdgroup_outputs() {
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let attention = strip_line_comments(include_str!("../kernels/metal/lib/attention/attention.h"));
+    assert!(
+        !attention.contains("partials[slot * W + window_first + d * 8 + self.fn + e] = self.output[d].thread_elements()[e]"),
+        "prefill_fragments::store must stage output fragments via simdgroup_store, not direct thread_elements() device stores"
+    );
+    assert!(
+        !attention.contains("self.output[d].thread_elements()[e] * inverse"),
+        "prefill_fragments::store direct path must stage output fragments via simdgroup_store"
+    );
+    let rel_bias = strip_line_comments(include_str!("../kernels/metal/attention_rel_bias.metal"));
+    assert!(
+        !rel_bias.contains("out_frag[d].thread_elements()[e] * inv_denom")
+            && !rel_bias.contains("out_frag[d].thread_elements()[0],"),
+        "attention_rel_bias.metal must stage out_frag via simdgroup_store, not direct thread_elements() device stores"
+    );
+    let vision = strip_line_comments(include_str!("../kernels/metal/lib/vision/vision.h"));
+    assert!(
+        !vision.contains("output[d].thread_elements()[e] * inverse"),
+        "vision::attend must stage output fragments via simdgroup_store, not direct thread_elements() device stores"
+    );
+    let dp_chunk = strip_line_comments(include_str!("../kernels/metal/delta_product_chunk.metal"));
+    assert!(
+        !dp_chunk.contains("float2(output[p][h].thread_elements()[0], output[p][h].thread_elements()[1])"),
+        "delta_product_chunk.metal must stage output fragments via simdgroup_store"
+    );
+    let rec_chunk = strip_line_comments(include_str!("../kernels/metal/lib/recurrent/chunk.h"));
+    assert!(
+        !rec_chunk.contains("float2(output[p][h].thread_elements()[0], output[p][h].thread_elements()[1])"),
+        "lib/recurrent/chunk.h must stage output fragments via simdgroup_store"
+    );
+}

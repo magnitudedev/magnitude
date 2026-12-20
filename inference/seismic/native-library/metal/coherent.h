@@ -13,6 +13,20 @@ template <typename E> struct CoherentOut {
     explicit CoherentOut(coherent(device) device Cell<E> *cells) : cells(cells) {}
     float at(ulong index) const { return E::load(cells[index].stored); }
     void put(ulong index, float value) const { cells[index].stored = E::store(value); }
+    void put4(ulong index, float4 values) const {
+        *reinterpret_cast<coherent(device) device typename E::packed4 *>(&cells[index].stored) =
+            typename E::packed4(E::store4(values));
+    }
+    void put8(ulong index, float4 even, float4 odd) const {
+        if constexpr (E::bytes == 4) {
+            put4(index, float4(even.x, odd.x, even.y, odd.y));
+            put4(index + 4, float4(even.z, odd.z, even.w, odd.w));
+        } else {
+            *reinterpret_cast<coherent(device) device uint4 *>(&cells[index].stored) =
+                E::pack8(float4(E::round(even.x), E::round(even.y), E::round(even.z), E::round(even.w)),
+                    float4(E::round(odd.x), E::round(odd.y), E::round(odd.z), E::round(odd.w)));
+        }
+    }
 };
 
 template <typename E> struct SystemOut {

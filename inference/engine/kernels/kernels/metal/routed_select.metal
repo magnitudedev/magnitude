@@ -24,7 +24,7 @@ typedef ELEMENT_OF(SEISMIC_ROUTER_NORM) RouterNorm;
     SEISMIC_RESULT_0_PARAM(normalized_cells),                                               \
     arrive::coherent_device<float> logits [[buffer(SEISMIC_BUFFER_SCRATCH_LOGITS)]],        \
     device uchar *staged [[buffer(SEISMIC_BUFFER_SCRATCH_STAGED)]],                         \
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],               \
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]], \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 #define PROJECTION_STAGE_K SEISMIC_DIM_H
