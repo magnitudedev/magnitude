@@ -68,6 +68,7 @@ pub struct ReliefPlan {
     yields: Vec<(EntryId, u64)>,
     preempt: Vec<RequestId>,
     covers: u64,
+    yields_protected: bool,
 }
 
 /// What executing a plan leaves its holder to do: the requests to preempt,
@@ -100,6 +101,12 @@ impl ReliefPlan {
     /// The store it relieves.
     pub fn store(&self) -> seismic::StoreIdentity {
         self.store.clone()
+    }
+
+    /// Whether this relief plan yields `CacheKind::GraphSlots` (`IdleClass`) or
+    /// `CacheKind::Prefix` (retained KV prefix cache).
+    pub fn yields_graph_slots_or_prefix(&self) -> bool {
+        self.yields_protected
     }
 }
 
@@ -144,12 +151,21 @@ impl State {
             })
             .collect();
         order.sort();
-        let mut plan = ReliefPlan { store: store.clone(), yields: Vec::new(), preempt: Vec::new(), covers: 0 };
-        for (_, _, id, bytes) in order {
+        let mut plan = ReliefPlan {
+            store: store.clone(),
+            yields: Vec::new(),
+            preempt: Vec::new(),
+            covers: 0,
+            yields_protected: false,
+        };
+        for (_, kind, id, bytes) in order {
             if plan.covers >= need {
                 break;
             }
             let yields = bytes.min(need - plan.covers);
+            if matches!(kind, CacheKind::GraphSlots | CacheKind::Prefix) {
+                plan.yields_protected = true;
+            }
             plan.yields.push((id, yields));
             plan.covers += yields;
         }

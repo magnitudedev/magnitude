@@ -2792,6 +2792,64 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// [`MEMORY_TRACE`], of the one estimate the judgment reads, and each
     /// bank holding in the store with what it holds and its derived target
     /// (`experts::derived::derive`, as the bank follows it).
+    /// Like [`Self::read_memory`], taking `bindings` when between flights
+    /// (`ReliefBoundary::Idle`): before answering a device memory shortage
+    /// that would detach `IdleClass` (`CacheKind::GraphSlots`), evict retained
+    /// `CacheKind::Prefix`, or preempt requests, yields any resident
+    /// runtime-yieldable optional drafter first.
+    pub fn read_memory_at_boundary(
+        &mut self,
+        bindings: Option<&mut StateBindings>,
+        after_idle: bool,
+        evictable: &std::collections::BTreeSet<RequestId>,
+    ) -> Result<MemoryReading, DomainError> {
+        let boundary = if bindings.is_some() {
+            crate::memory::ledger::ReliefBoundary::Idle
+        } else {
+            crate::memory::ledger::ReliefBoundary::InFlight
+        };
+        let began = Instant::now();
+        {
+            let probe = self.memory_probe();
+            if !probe.read(self.family.expert_bank(), after_idle) {
+                tracing::debug!(target: MEMORY_TRACE, "memory read deferred: a change of ours stood beside the sample");
+                return Ok(MemoryReading::Beside);
+            }
+        }
+        if let Some(bindings) = bindings {
+            if self.drafter_is_runtime_yieldable()
+                && self
+                    .resources
+                    .ledgers()
+                    .device()
+                    .shortage_would_evict_graph_slots_or_prefix(evictable)
+            {
+                let _ = self.yield_drafter_under_pressure(bindings, "memory shortage")?;
+            }
+        }
+        let cost = began.elapsed();
+        let generation = self.memory_generation();
+        let mut target_error = None;
+        let probe = self.memory_probe();
+        drop(probe.answer(evictable, boundary, || match self.family.expert_bank() {
+            Some(bank) => match self.derived_targets(bank) {
+                Ok(targets) => targets,
+                Err(error) => {
+                    target_error = Some(error);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        }));
+        if let Some(error) = target_error {
+            return Err(error);
+        }
+        let response = self.answered.borrow_mut().owed.take();
+        Ok(MemoryReading::Read(MemoryRead { cost, generation, response }))
+    }
+
+    /// Read memory at an owner's event (`after_idle` after an idle gap) and
+    /// answer any real shortage at `boundary`.
     pub fn read_memory(
         &self,
         after_idle: bool,

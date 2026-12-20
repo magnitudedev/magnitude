@@ -1751,6 +1751,9 @@ pub trait MemoryHost {
     fn evaluate_runtime_drafter_yield(&mut self, _bindings: &mut StateBindings) -> Result<(), RequestError> {
         Ok(())
     }
+    /// Propagate the domain's live `drafter_is_runtime_yielded()` state into
+    /// all resident generations after a pressure yield.
+    fn sync_drafter_yielded(&self) {}
 }
 
 pub struct Owner<F: ProgramFamily = NativeFamily> {
@@ -2814,12 +2817,10 @@ trait MemoryStep: MemoryHost + Sized {
             false => None,
             true => {
                 let evictable = self.evictable();
-                let relief_boundary = if bindings.is_some() {
-                    magnitude_executor::memory::ledger::ReliefBoundary::Idle
-                } else {
-                    magnitude_executor::memory::ledger::ReliefBoundary::InFlight
-                };
-                let reading = self.domain().read_memory(after_idle, &evictable, relief_boundary).map_err(classify_domain_error)?;
+                let reading = self
+                    .domain()
+                    .read_memory_at_boundary(bindings.as_deref_mut(), after_idle, &evictable)
+                    .map_err(classify_domain_error)?;
                 match reading {
                     MemoryReading::Read(read) => {
                         let holdings = self.domain().byte_holdings_generation();
@@ -2856,6 +2857,7 @@ trait MemoryStep: MemoryHost + Sized {
             // `Ledger::admit_or_reclaim`. Both paths reach the same bank shrink
             // release (`ExpertBank::release_evicted`).
             self.follow_cache_targets(bindings, sizing)?;
+            self.sync_drafter_yielded();
         }
         let Some(read) = read else {
             return Ok(Observed { unload: false, reread: Reread::Unread });
@@ -3239,7 +3241,26 @@ trait MemoryStep: MemoryHost + Sized {
                 false if !excluded_kinds.is_empty() => Relief::CacheExcluding(excluded_kinds),
                 false => Relief::CacheOnly,
             };
-            let Some(plan) = self.domain().plan_relief_excluding(capacity.resource, lacks, allow, exhausted) else {
+            let plan = self.domain().plan_relief_excluding(capacity.resource, lacks, allow, exhausted);
+            // Before executing a device-memory relief plan that would detach
+            // warm `IdleClass` (`CacheKind::GraphSlots`), evict retained KV
+            // `CacheKind::Prefix`, preempt live requests, or exhaust cache,
+            // yield any resident runtime-yieldable optional drafter first.
+            if matches!(capacity.resource, ResourceKind::DeviceMemory | ResourceKind::RequestState)
+                && self.domain().drafter_is_runtime_yieldable()
+                && plan.as_ref().is_none_or(|p| p.yields_graph_slots_or_prefix() || !p.preempt().is_empty())
+            {
+                let freed = self
+                    .domain()
+                    .yield_drafter_under_pressure(bindings, "capacity relief")
+                    .map_err(classify_domain_error)?;
+                if freed > 0 {
+                    self.sync_drafter_yielded();
+                    self.advance_epoch();
+                    return Ok(ReliefStep::Retry);
+                }
+            }
+            let Some(plan) = plan else {
                 if any_pending {
                     self.memory().reclaim_pending = true;
                     return Ok(ReliefStep::Pending);
@@ -4159,6 +4180,45 @@ impl<F: ProgramFamily> Service<F> {
                 }
                 Err(SubmitFailure::Refused(error, returned)) => {
                     bindings = returned;
+                    // On a device-memory capacity refusal, yield any resident
+                    // runtime-yieldable optional drafter BEFORE stepping down
+                    // a wide `IdleClass` or evicting KV prefix cache.
+                    if let DomainError::Capacity(ref capacity) = error {
+                        if matches!(capacity.resource, ResourceKind::DeviceMemory | ResourceKind::RequestState)
+                            && self.domain.drafter_is_runtime_yieldable()
+                            && submit_retries < MAX_SUBMIT_CAPACITY_RETRIES
+                        {
+                            match self
+                                .domain
+                                .yield_drafter_under_pressure(&mut bindings, "mid-submit capacity")
+                            {
+                                Ok(freed) if freed > 0 => {
+                                    self.sync_drafter_yielded();
+                                    for member in round.members.values() {
+                                        member.state.generation().observe_drafter_yielded(true);
+                                    }
+                                    self.advance_epoch();
+                                    let _ = self.domain.close_unchained_group();
+                                    if group_.lane() == crate::domain::DomainLane::Head
+                                        || magnitude_executor::operations_require_head(group_.operations())
+                                    {
+                                        submit_retries = 0;
+                                        submit_exhausted.clear();
+                                        max_group_places = None;
+                                        self.degrade_drafter(&mut round, group_, capacity);
+                                        continue;
+                                    }
+                                    submit_retries += 1;
+                                    round.groups.push_front(group_);
+                                    continue;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    return Err((Some(round.members), classify_domain_error(err)));
+                                }
+                            }
+                        }
+                    }
                     // No chain started: close any unchained `GroupClass` opened
                     // by `provision()` before relief, parking, or refusal so it
                     // never leaks as permanent `CommittedKind::GroupClass`. On a
@@ -4392,16 +4452,51 @@ impl<F: ProgramFamily> Service<F> {
                 }
             }
         }
+        // If provisioning runtime-yielded the optional drafter under memory
+        // pressure while this group still carries head work, skip cache relief
+        // (which would evict `IdleClass`/`Prefix` trying to re-bind the drafter
+        // we just yielded) and re-select plain work immediately.
+        let group_requires_head = group_.lane() == crate::domain::DomainLane::Head
+            || magnitude_executor::operations_require_head(group_.operations());
+        if group_requires_head && self.domain.drafter_is_runtime_yielded() {
+            if let Err(DomainError::Capacity(capacity)) = current {
+                let _ = self.domain.close_unchained_group();
+                return Ok(Provisioned::DegradeDrafter(group_, capacity));
+            }
+        }
         // Optional drafter binding/work relieves cache only — never preempt
         // another live request to restore a speculative accelerator.
         let optional_head = self.head_optional_shortfall(&group_);
-        let Relieved { mut current, mut pending } = self.relieve_excluding(
-            bindings,
-            current,
-            !optional_head,
-            |this| group_provision_excluded(&this.domain, group_.operations()),
-            |this, bindings| Ok(this.fits(bindings, round, &group_, max_group_places)),
-        )?;
+        let mut exhausted: BTreeSet<magnitude_executor::memory::ledger::EntryId> = BTreeSet::new();
+        let mut pending = false;
+        loop {
+            if group_requires_head && self.domain.drafter_is_runtime_yielded() {
+                break;
+            }
+            let step = match &current {
+                Err(DomainError::Capacity(capacity)) => self.relieve_capacity_step(
+                    bindings,
+                    capacity,
+                    !optional_head,
+                    |this| group_provision_excluded(&this.domain, group_.operations()),
+                    &mut exhausted,
+                )?,
+                _ => ReliefStep::Exhausted,
+            };
+            match step {
+                ReliefStep::Retry => {
+                    if group_requires_head && self.domain.drafter_is_runtime_yielded() {
+                        break;
+                    }
+                    current = self.fits(bindings, round, &group_, max_group_places);
+                }
+                ReliefStep::Pending => {
+                    pending = true;
+                    break;
+                }
+                ReliefStep::Exhausted => break,
+            }
+        }
         let optional_head = self.head_optional_shortfall(&group_);
         if optional_head {
             if let Err(DomainError::Capacity(capacity)) = current {
@@ -4522,12 +4617,14 @@ impl<F: ProgramFamily> Service<F> {
         if degraded.is_empty() {
             return;
         }
+        let runtime_yielded = self.domain.drafter_is_runtime_yielded();
         tracing::warn!(
             requests = ?degraded,
             resource = ?capacity.resource,
             required = capacity.required,
             available = capacity.available,
             head_parked = self.domain.head_is_parked(),
+            runtime_yielded,
             "insufficient device memory for optional drafter; falling back to target-only decode"
         );
         for &request in &degraded {
@@ -4536,7 +4633,11 @@ impl<F: ProgramFamily> Service<F> {
                     Membership::Generation(generation) => generation,
                     Membership::Started(started) => started.abandon(),
                 };
-                generation.degrade_to_plain();
+                if runtime_yielded && generation.is_adaptive_draft() {
+                    generation.observe_drafter_yielded(true);
+                } else {
+                    generation.degrade_to_plain();
+                }
                 self.domain.clear_drafting_flags(request);
                 round.members.insert(
                     request,
@@ -4546,6 +4647,12 @@ impl<F: ProgramFamily> Service<F> {
                     },
                 );
             }
+        }
+        if runtime_yielded {
+            for member in round.members.values() {
+                member.state.generation().observe_drafter_yielded(true);
+            }
+            self.sync_drafter_yielded();
         }
         let remaining_groups = std::mem::take(&mut round.groups);
         let mut kept = Vec::new();
@@ -5766,6 +5873,13 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
             req.state.generation().observe_drafter_yielded(yielded);
         }
         Ok(())
+    }
+
+    fn sync_drafter_yielded(&self) {
+        let yielded = self.domain.drafter_is_runtime_yielded();
+        for req in self.requests.values() {
+            req.state.generation().observe_drafter_yielded(yielded);
+        }
     }
 }
 
