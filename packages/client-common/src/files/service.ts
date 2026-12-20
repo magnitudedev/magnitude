@@ -1,3 +1,4 @@
+import { matchesFile } from "../operations/files"
 /**
  * Host files as observed by the file panel: resolve and read queries kept
  * fresh by `WatchFile`. Freshness is a dependency of observation — the watch
@@ -57,14 +58,6 @@ const makeFiles = Effect.gen(function* () {
   const queryClient = yield* QueryClient.QueryClient
   const runtime = yield* Effect.runtime<Registry.AtomRegistry>()
   const runFork = Runtime.runFork(runtime)
-
-  const matchesFile = (key: unknown, input: FileInput): boolean =>
-    typeof key === "object"
-    && key !== null
-    && "cwd" in key
-    && "path" in key
-    && (key as { readonly cwd: unknown }).cwd === input.cwd
-    && (key as { readonly path: unknown }).path === input.path
 
   /** Invalidates only the ReadFile and ResolvePath queries scoped to the watched `{ cwd, path }`. */
   const invalidateFile = (input: FileInput) =>
