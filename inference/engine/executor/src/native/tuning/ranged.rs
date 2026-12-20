@@ -13,6 +13,10 @@
 //! ([`row_cuts`]), each side holding rows the case is measured at; the
 //! graph binds each range's kernel by its node's rows
 //! ([`RangedKernels`](crate::native::RangedKernels)), whatever the cuts.
+//! The decode rows, one through `VERIFY_ROWS`, are never cut: every launch
+//! they select is a row class or a staging pass, so one unit owns their
+//! arithmetic and a verification row computes the bits plain decode
+//! computes for it.
 //!
 //! A range's search is of what its rows can run and nothing else. Its
 //! points are rows of the range, and Seismic's search measures a point once
@@ -86,11 +90,7 @@ pub(crate) fn narrow_served(entry_served: Range<u64>, caller_served: Range<u64>)
 ///   launch (`M >= BATCH_FROM and M <= 16`) cannot run below the least
 ///   `BATCH_FROM` and its row GEMV (`M < BATCH_FROM`) cannot from the
 ///   greatest on, so both are cuts, while between them the search places
-///   the flip itself, within one range;
-/// - within the decode rows, each row count at which a launch that runs on
-///   both sides of it groups its configurations differently by the grid
-///   they dispatch ([`tile_cuts`]): a parameter that tiles the rows
-///   (`ceil_div(M, TOKENS)`) cuts past each of its values.
+///   the flip itself, within one range, except within the decode rows.
 ///
 /// Where a specialization forms a program
 /// (`BackendName::specializations_form_programs`), nothing else cuts. Two
@@ -117,22 +117,10 @@ pub(crate) fn row_cuts(
     held.sort_unstable();
     held.dedup();
     let mut cuts = reach_cuts(&held, |row| declared.reach(row));
-    let tiled = served.start + 1..served.end.min(VERIFY_ROWS + 2);
-    for (ordinal, launch) in implementation.launches.iter().enumerate() {
-        for axis in &launch.groups {
-            let Some((names, assignments)) = declared.tiled(ordinal, axis) else {
-                continue;
-            };
-            cuts.extend(tile_cuts(
-                tiled.clone(),
-                |row| declared.can_hold(launch.when.as_ref(), Some(ordinal), row),
-                |row| tiling(axis, &names, &assignments, row_dim, row, statics),
-            ));
-        }
-    }
     if !implementation.backend.specializations_form_programs() {
         cuts.extend(point_cuts(&held, &cuts));
     }
+    cuts.retain(|&cut| cut > VERIFY_ROWS);
     cuts.sort_unstable();
     cuts.dedup();
     if !cuts.is_empty() && held.len() > 1 {
@@ -223,20 +211,6 @@ fn reach_cuts<R: PartialEq>(held: &[u64], reach: impl Fn(u64) -> R) -> Vec<u64> 
                     .expect("the upper point's reach differs")
             })
         })
-        .collect()
-}
-
-/// The rows of `rows` at which a launch that `runs` at the row and at the
-/// one below it groups its configurations differently by the grid axis
-/// they dispatch (`tiling`: [`tiling`] of [`Declared::tiled`]). A
-/// verification's rows are few, and at each tile value's own row count that
-/// value fills its tile where the others leave theirs part empty, so each
-/// value is the best somewhere only there: one row cannot be tiled, so
-/// every configuration dispatches one grid, and from two rows on the tiles
-/// part them. A prefill's rows fill every tile but their last, so `rows`
-/// are the decode rows'.
-fn tile_cuts(rows: Range<u64>, runs: impl Fn(u64) -> bool, tiling: impl Fn(u64) -> Vec<usize>) -> Vec<u64> {
-    rows.filter(|&row| runs(row - 1) && runs(row) && tiling(row - 1) != tiling(row))
         .collect()
 }
 
@@ -603,33 +577,6 @@ impl<'a> Declared<'a> {
             .map(|scratch| self.can_hold(scratch.when.as_ref(), None, row));
         launches.into_iter().chain(scratch).collect()
     }
-
-    /// The tuning parameters launch `launch`'s grid axis `axis` reads, with
-    /// every assignment of the values they can take ([`Self::values`]),
-    /// where the axis reads the rows too: what [`tiling`] groups. None for
-    /// any other axis, which no parameter tiles the rows of.
-    ///
-    /// # Panics
-    ///
-    /// Where the axis reads an undeclared parameter: the checker admits
-    /// none such.
-    fn tiled(&self, launch: usize, axis: &NativeNatExpr) -> Option<(Vec<String>, Vec<Vec<u64>>)> {
-        let (mut dimensions, mut names) = (Vec::new(), Vec::new());
-        axis.dimensions(&mut dimensions);
-        axis.parameters(&mut names);
-        if names.is_empty() || !dimensions.iter().any(|name| name == self.row_dim) {
-            return None;
-        }
-        let domains = names
-            .iter()
-            .map(|name| {
-                self.values(Some(launch), name)
-                    .unwrap_or_else(|| panic!("grid parameter `{name}` is declared"))
-            })
-            .collect::<Vec<_>>();
-        let assignments = assignments(&domains);
-        Some((names, assignments))
-    }
 }
 
 /// The values of entry parameter `name`, declared with `values`, that
@@ -701,67 +648,6 @@ fn can_hold(
         },
         bounds,
     )
-}
-
-/// Every assignment of one value from each of `domains`, in their order.
-fn assignments(domains: &[&[u64]]) -> Vec<Vec<u64>> {
-    domains.iter().fold(vec![Vec::new()], |partial, values| {
-        partial
-            .iter()
-            .flat_map(|prefix| {
-                values.iter().map(move |value| {
-                    let mut assignment = prefix.clone();
-                    assignment.push(*value);
-                    assignment
-                })
-            })
-            .collect()
-    })
-}
-
-/// How the grid axis `axis` groups `assignments` of the parameters `names`
-/// at `row` rows and `statics`: for each assignment, the first that
-/// dispatches as many groups along the axis as it does. An axis that does
-/// not evaluate (it reads another dimension of the call) groups them all
-/// as one, at every row count.
-fn tiling(
-    axis: &NativeNatExpr,
-    names: &[String],
-    assignments: &[Vec<u64>],
-    row_dim: &str,
-    row: u64,
-    statics: &NativeSpecialization,
-) -> Vec<usize> {
-    let groups = assignments
-        .iter()
-        .map(|assignment| {
-            axis.evaluate(
-                &|name: &str| {
-                    if name == row_dim {
-                        Some(row)
-                    } else {
-                        statics.static_value(name)
-                    }
-                },
-                &|name: &str| {
-                    names
-                        .iter()
-                        .position(|candidate| candidate == name)
-                        .map(|position| assignment[position])
-                },
-            )
-            .ok()
-        })
-        .collect::<Vec<_>>();
-    groups
-        .iter()
-        .map(|count| {
-            groups
-                .iter()
-                .position(|other| other == count)
-                .expect("an assignment groups with itself")
-        })
-        .collect()
 }
 
 /// The ranges of `served`, the rows an entry takes, that it is tuned and
@@ -1076,7 +962,8 @@ mod tests {
 
         // The CPU's projection states nothing by its rows and forms no
         // program: a range at each measured row count of the rows it
-        // serves. Metal's is cut by its declaration alone.
+        // serves past the decode rows, which are one. Metal's is cut by its
+        // declaration alone.
         let project = |backend| {
             seismic::generated::native_implementation_for_backend::<magnitude_kernels::project_rows::Entry>(backend)
                 .unwrap()
@@ -1091,13 +978,10 @@ mod tests {
         };
         assert_eq!(
             ranges(EVERY_ROW, &points(512)),
-            vec![1..2, 2..3, 3..5, 5..9, 9..17, 17..33, 33..65, 65..129, 129..257, 257..u64::MAX]
+            vec![1..17, 17..33, 33..65, 65..129, 129..257, 257..u64::MAX]
         );
-        assert_eq!(ranges(EVERY_ROW, &points(8)), vec![1..2, 2..3, 3..5, 5..u64::MAX]);
-        assert_eq!(
-            ranges(1..VERIFY_ROWS + 1, &points(512)),
-            vec![1..2, 2..3, 3..5, 5..9, 9..VERIFY_ROWS + 1]
-        );
+        assert_eq!(ranges(EVERY_ROW, &points(8)), vec![EVERY_ROW]);
+        assert_eq!(ranges(1..VERIFY_ROWS + 1, &points(512)), vec![1..VERIFY_ROWS + 1]);
         assert_eq!(
             ranges(VERIFY_ROWS + 1..u64::MAX, &points(64)),
             vec![VERIFY_ROWS + 1..33, 33..u64::MAX]
@@ -1124,96 +1008,6 @@ mod tests {
         assert_eq!(admitted("TOKENS", &values, &conjuncts, &sunk), [1]);
         // A value the unit is fixed at is the one it can take.
         assert_eq!(admitted("TOKENS", &values, &conjuncts, &plain.with_param("TOKENS", 4)), [4]);
-    }
-
-    #[test]
-    fn a_grid_that_tiles_the_rows_cuts_where_its_tiles_part_the_configurations() {
-        let statics = NativeSpecialization::new().with_static("KV", 2).with_static("G", 4);
-        let read = |axis: &NativeNatExpr| {
-            let mut names = Vec::new();
-            axis.parameters(&mut names);
-            names
-        };
-        let decode = 2..VERIFY_ROWS + 2;
-        // `KV * ceil_div(M, TOKENS)`, `TOKENS in [1, 2, 4, 8]`.
-        let tokens = NativeNatExpr::Mul(
-            Box::new(NativeNatExpr::Dimension("KV".into())),
-            Box::new(NativeNatExpr::CeilDiv(rows(), Box::new(parameter("TOKENS")))),
-        );
-        let (names, values) = (read(&tokens), assignments(&[&[1, 2, 4, 8]]));
-        let tiles = |row: u64| tiling(&tokens, &names, &values, "M", row, &statics);
-        // One row is one tile under every value; two part the one-row tile
-        // from the others.
-        assert_eq!(tiles(1), [0, 0, 0, 0]);
-        assert_eq!(tiles(2), [0, 1, 1, 1]);
-        assert_eq!(tiles(4), tiles(3));
-        assert_eq!(tiles(9), tiles(8));
-        let cuts = tile_cuts(decode.clone(), |_| true, &tiles);
-        assert_eq!(cuts, vec![2, 3, 5]);
-        // The decode rows' points 1, 2, 4 and 8 each take a range of their
-        // own.
-        assert_eq!(
-            row_ranges(1..VERIFY_ROWS + 1, &cuts, &points(512)),
-            vec![1..2, 2..3, 3..5, 5..VERIFY_ROWS + 1]
-        );
-        // A launch that does not run on both sides of a row is cut there
-        // by its condition, never by its tiles.
-        assert_eq!(tile_cuts(decode.clone(), |row| row >= 2, &tiles), vec![3, 5]);
-
-        // A tile a form selects and a parameter sizes:
-        // `(1 - MATRIX) * M + MATRIX * ceil_div(M, max(1, WARPS * 16 / G))`,
-        // `MATRIX in [0, 1]`, `WARPS in [4, 8, 1, 2]`, four query heads a
-        // kv head: tiles of 16, 32, 4 and 8 rows.
-        let binary = |make: fn(Box<NativeNatExpr>, Box<NativeNatExpr>) -> NativeNatExpr,
-                      left: NativeNatExpr,
-                      right: NativeNatExpr| make(Box::new(left), Box::new(right));
-        let tile = binary(
-            NativeNatExpr::Max,
-            constant(1),
-            binary(
-                NativeNatExpr::Div,
-                binary(NativeNatExpr::Mul, parameter("WARPS"), constant(16)),
-                NativeNatExpr::Dimension("G".into()),
-            ),
-        );
-        let formed = binary(
-            NativeNatExpr::Add,
-            binary(
-                NativeNatExpr::Mul,
-                binary(NativeNatExpr::Sub, constant(1), parameter("MATRIX")),
-                *rows(),
-            ),
-            binary(
-                NativeNatExpr::Mul,
-                parameter("MATRIX"),
-                binary(NativeNatExpr::CeilDiv, *rows(), tile),
-            ),
-        );
-        let names = read(&formed);
-        assert_eq!(names, ["MATRIX", "WARPS"]);
-        let values = assignments(&[&[0, 1], &[4, 8, 1, 2]]);
-        assert_eq!(values.len(), 8);
-        assert_eq!(values[6], [1, 1]);
-        // The matrix form parts from the row form at two rows, and its
-        // four-row and eight-row tiles from the wider ones past their rows.
-        assert_eq!(
-            tile_cuts(decode.clone(), |_| true, |row| tiling(&formed, &names, &values, "M", row, &statics)),
-            vec![2, 5, 9, 17]
-        );
-
-        // A tile wider than the decode rows cuts nothing there; nor does
-        // an axis the rows do not decide.
-        let wide = assignments(&[&[32, 64, 128]]);
-        let names = read(&tokens);
-        assert!(tile_cuts(decode.clone(), |_| true, |row| tiling(&tokens, &names, &wide, "M", row, &statics)).is_empty());
-        let columns = NativeNatExpr::Mul(
-            rows(),
-            Box::new(NativeNatExpr::CeilDiv(
-                Box::new(NativeNatExpr::Dimension("N".into())),
-                Box::new(parameter("TOKENS")),
-            )),
-        );
-        assert!(tile_cuts(decode, |_| true, |row| tiling(&columns, &names, &wide, "M", row, &statics)).is_empty());
     }
 
     #[test]
@@ -1244,10 +1038,10 @@ mod tests {
         // entry monolithic; binding `"O"` partitions its row regimes.
         assert!(row_cuts(&cuda_expand, &cuda_statics, "M", &EVERY_ROW, &points(512)).is_empty());
         let cuda_cuts = row_cuts(&cuda_expand, &cuda_statics, "O", &EVERY_ROW, &points(512));
-        assert_eq!(cuda_cuts, vec![2, 9, VERIFY_ROWS + 1, 65]);
+        assert_eq!(cuda_cuts, vec![VERIFY_ROWS + 1, 65]);
         assert_eq!(
             row_ranges(EVERY_ROW, &cuda_cuts, &points(512)),
-            vec![1..2, 2..9, 9..VERIFY_ROWS + 1, VERIFY_ROWS + 1..65, 65..u64::MAX]
+            vec![1..VERIFY_ROWS + 1, VERIFY_ROWS + 1..65, 65..u64::MAX]
         );
 
         let metal_expand = seismic::generated::native_implementation_at::<magnitude_kernels::dense_expand::Entry>(
@@ -1259,7 +1053,10 @@ mod tests {
         .at_device(&seismic::device::BackendFloor(seismic::BackendName::Metal));
         let metal_statics = cuda_statics.with_static("GB", 0).with_static("UB", 0);
         let metal_cuts = row_cuts(&metal_expand, &metal_statics, "O", &EVERY_ROW, &points(512));
-        assert!(metal_cuts.contains(&2), "Metal dense_expand cuts O=1: {metal_cuts:?}");
+        assert!(
+            metal_cuts.iter().all(|&cut| cut > VERIFY_ROWS),
+            "Metal dense_expand keeps the decode rows one unit: {metal_cuts:?}"
+        );
         assert!(
             metal_cuts.contains(&(VERIFY_ROWS + 1)),
             "Metal dense_expand cuts verify from prefill: {metal_cuts:?}"
@@ -1395,7 +1192,7 @@ mod tests {
             .with_static("LB", 0)
             .with_param("OPERAND", 0);
         let tunable_cuts = row_cuts(&cuda_expand, &cuda_statics, "O", &EVERY_ROW, &points(512));
-        assert_eq!(tunable_cuts, vec![2, 9, 17, 65]);
+        assert_eq!(tunable_cuts, vec![17, 65]);
 
         // Once `INT8=0` is also fixed (or when the weight format itself forces
         // `INT8=0`, such as F32 weights where `dense_bytes(W) == 4` alongside
@@ -1403,11 +1200,8 @@ mod tests {
         // `17..65` into `65..` instead of splitting out a dead Census-only unit.
         let fixed_int8_statics = cuda_statics.clone().with_param("INT8", 0);
         let cuts = row_cuts(&cuda_expand, &fixed_int8_statics, "O", &EVERY_ROW, &points(512));
-        assert_eq!(cuts, vec![2, 9, 17]);
-        assert_eq!(
-            row_ranges(EVERY_ROW, &cuts, &points(512)),
-            vec![1..2, 2..9, 9..17, 17..u64::MAX]
-        );
+        assert_eq!(cuts, vec![17]);
+        assert_eq!(row_ranges(EVERY_ROW, &cuts, &points(512)), vec![1..17, 17..u64::MAX]);
 
         let f32_expand = magnitude_kernels::dense_expand::native_entry_with(
             magnitude_kernels::dense_expand::Elements {
@@ -1426,11 +1220,8 @@ mod tests {
             .unwrap()
             .at_device(&seismic::device::BackendFloor(seismic::BackendName::Cuda));
         let f32_cuts = row_cuts(&cuda_f32_expand, &cuda_statics, "O", &EVERY_ROW, &points(512));
-        assert_eq!(f32_cuts, vec![2, 9, 17]);
-        assert_eq!(
-            row_ranges(EVERY_ROW, &f32_cuts, &points(512)),
-            vec![1..2, 2..9, 9..17, 17..u64::MAX]
-        );
+        assert_eq!(f32_cuts, vec![17]);
+        assert_eq!(row_ranges(EVERY_ROW, &f32_cuts, &points(512)), vec![1..17, 17..u64::MAX]);
     }
 
     #[test]
@@ -1674,7 +1465,7 @@ mod tests {
     }
 
     #[test]
-    fn cuda_routed_gate_up_cuts_decode_at_m5() {
+    fn cuda_routed_gate_up_keeps_the_decode_rows_one_unit() {
         let nvfp4 = Element::stored("nvfp4g16a4", seismic::BackendName::Cuda.resident_layout())
             .expect("nvfp4g16a4@mma16");
         let entry = magnitude_kernels::routed_gate_up::native_entry_with(
@@ -1699,9 +1490,6 @@ mod tests {
             .with_static("LB", 0)
             .with_static("RHT", 0);
         let cuts = row_cuts(&cuda, &statics, "M", &(1..17), &[1, 2, 4, 8, 16]);
-        assert!(
-            cuts.contains(&2) && cuts.contains(&5),
-            "CUDA routed_gate_up must split M=1..2, M=2..5, M=5..9; got cuts={cuts:?}"
-        );
+        assert!(cuts.is_empty(), "CUDA routed_gate_up keeps M=1..17 one unit; got cuts={cuts:?}");
     }
 }
