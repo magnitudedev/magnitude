@@ -2423,12 +2423,12 @@ impl NativeVisionProgram {
             }
             None => Vec::new(),
         };
-        let pixels = input.pixels().data();
-        let pixel_row = pixels.len() / real.max(1);
-        let pixels = std::iter::repeat_n(0, registers * pixel_row)
-            .chain(pixels.iter().copied())
-            .chain(std::iter::repeat_n(0, padding * pixel_row))
-            .collect::<Vec<_>>();
+        let pixels = pack_vision_pixels(
+            input.pixels().data(),
+            spatial.patch_order(),
+            registers,
+            class,
+        );
         Ok(prepared
             .run(
                 rows,
@@ -2451,6 +2451,26 @@ impl NativeVisionProgram {
             )?
             .features)
     }
+}
+
+/// Pack processor-ordered pixel rows into tower order (`patch_order[tower_row]`
+/// gives the processor row for `tower_row`), preceded by `registers` zero rows
+/// and padded with trailing zero rows to `class` patch rows.
+fn pack_vision_pixels(
+    raw_pixels: &[u8],
+    patch_order: &[usize],
+    registers: usize,
+    class: usize,
+) -> Vec<u8> {
+    let real = patch_order.len();
+    let pixel_row = raw_pixels.len() / real.max(1);
+    let mut pixels = vec![0u8; (registers + class) * pixel_row];
+    for (tower_row, &source_row) in patch_order.iter().enumerate() {
+        let src = source_row * pixel_row..(source_row + 1) * pixel_row;
+        let dst = (registers + tower_row) * pixel_row..(registers + tower_row + 1) * pixel_row;
+        pixels[dst].copy_from_slice(&raw_pixels[src]);
+    }
+    pixels
 }
 
 /// The tower row holding each of the `side`² taps (raster order of the
@@ -3203,5 +3223,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pack_vision_pixels_round_trips_multi_window_grid_through_merge_order() {
+        use magnitude_family_contracts::{CellGridPadding, VisionGridLayout};
+
+        // Non-square multi-window Muse Glimmer geometry: 36x40 patches, merge=2,
+        // window=32 -> 4 windows of shapes 32x32, 32x8, 4x32, and 4x8.
+        let (height, width, merge, window) = (36usize, 40usize, 2usize, 32usize);
+        let grid = [1usize, height, width];
+        let merged_h = height / merge;
+        let merged_w = width / merge;
+        let real = height * width;
+        let class = real + 16;
+
+        // Processor order is cell-major: for each 2x2 cell in raster order,
+        // its 4 patches in row-major order. Tag each patch with its (r, c).
+        let mut raw = Vec::with_capacity(real * 4);
+        for cell_r in 0..merged_h {
+            for cell_c in 0..merged_w {
+                for dr in 0..merge {
+                    for dc in 0..merge {
+                        let r = (cell_r * merge + dr) as u16;
+                        let c = (cell_c * merge + dc) as u16;
+                        raw.extend_from_slice(&r.to_le_bytes());
+                        raw.extend_from_slice(&c.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        // Window-order permutation matching Muse Glimmer's `patch_order`.
+        let mut patch_order = Vec::with_capacity(real);
+        for wr in (0..height).step_by(window) {
+            let r_end = (wr + window).min(height);
+            for wc in (0..width).step_by(window) {
+                let c_end = (wc + window).min(width);
+                for r in wr..r_end {
+                    for c in wc..c_end {
+                        let cell = (r / merge) * merged_w + (c / merge);
+                        patch_order.push(cell * merge * merge + (r % merge) * merge + (c % merge));
+                    }
+                }
+            }
+        }
+
+        let packed = super::pack_vision_pixels(&raw, &patch_order, 0, class);
+        let tower_rows: Vec<&[u8]> = packed.chunks_exact(4).collect();
+        assert_eq!(tower_rows.len(), class);
+        // Trailing class-padding rows stay zeroed.
+        for pad in &tower_rows[real..] {
+            assert_eq!(*pad, [0, 0, 0, 0]);
+        }
+
+        // Production inverse permutation used by the merger (`merge_order`).
+        let layout = VisionGridLayout {
+            merge: merge as u64,
+            padding: CellGridPadding::Exact,
+            has_start: false,
+            has_row_end: false,
+            has_end: false,
+            row_end_on_last_row: false,
+            max_tokens: None,
+        };
+        let order = layout.merge_order(grid, &patch_order, merged_h * merged_w).unwrap();
+        assert_eq!(order.len(), real);
+        for (merged_slot, &tower_row) in order.iter().enumerate() {
+            let cell = merged_slot / (merge * merge);
+            let within = merged_slot % (merge * merge);
+            let expected_r = ((cell / merged_w) * merge + within / merge) as u16;
+            let expected_c = ((cell % merged_w) * merge + within % merge) as u16;
+            let bytes = tower_rows[tower_row as usize];
+            let got_r = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let got_c = u16::from_le_bytes([bytes[2], bytes[3]]);
+            assert_eq!(
+                (got_r, got_c),
+                (expected_r, expected_c),
+                "merged slot {merged_slot} (tower row {tower_row})"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_vision_pixels_preserves_identity_order_with_register_and_class_padding() {
+        let raw: Vec<u8> = (0u8..4).flat_map(|row| [row, row + 10, row + 20, row + 30]).collect();
+        let patch_order = [0usize, 1, 2, 3];
+        let packed = super::pack_vision_pixels(&raw, &patch_order, 2, 6);
+        let rows: Vec<&[u8]> = packed.chunks_exact(4).collect();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0], [0, 0, 0, 0]);
+        assert_eq!(rows[1], [0, 0, 0, 0]);
+        assert_eq!(rows[2], [0, 10, 20, 30]);
+        assert_eq!(rows[3], [1, 11, 21, 31]);
+        assert_eq!(rows[4], [2, 12, 22, 32]);
+        assert_eq!(rows[5], [3, 13, 23, 33]);
+        assert_eq!(rows[6], [0, 0, 0, 0]);
+        assert_eq!(rows[7], [0, 0, 0, 0]);
     }
 }
