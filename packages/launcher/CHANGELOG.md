@@ -1,5 +1,36 @@
 # @magnitudedev/cli
 
+## 0.3.45
+
+### Patch Changes
+
+- [`483b6c0`](https://github.com/magnitudedev/magnitude/commit/483b6c0b3376584e6170769fc6e77552ee16ef52) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Eliminate lock contention and multi-thread certification thundering herds across Seismic's scalar recipe, registry, and graph-planning caches (GitHub [#723](https://github.com/magnitudedev/magnitude/issues/723)):
+
+  - Replace the global `Mutex<HashMap<RecipeKey, Arc<ReferenceRecipe>>>` in `seismic_lang::reference_math` with a thread-local L1 cache backed by a per-key `OnceLock` singleflight L2 returning `&'static ReferenceRecipe` (eliminating cross-core mutex contention and `Arc` refcount cache-line bouncing), replace heap-allocated `Vec<DType>` recipe keys with a zero-alloc fixed `[DType; 3]` key, eliminate duplicate `scalar_recipe` lookups during `ExprArena::scalar_integer` interning, and memoize visited DAG nodes in `xfer::transfer`.
+  - Add per-key `OnceLock` singleflight to `Module::entry_contract` and `ModuleSlot::module_from_bundle` so concurrent certification threads share one bundle decode and one entry monomorphization instead of repeating cold work in lockstep while preserving exact `PlanningSession` weak-module reclamation.
+  - Key `PlanningCaches::checked_entries` by `(BackendName, TypeId::of::<E>(), ...)` with per-`NativeGraphMetadata` L1 caches and generation-stamped lock-free module pinning, remove the shared `Mutex<HashMap<...>>` from `CompiledEntryShapes` (along with `RETAINED_ENTRY_SHAPES`), and convert `registry::decode_recipe`, `Element::integer_codes`, and `GridCodes::point_values` to lock-free `OnceLock<Vec<...>>` tables.
+
+- [`40dd71b`](https://github.com/magnitudedev/magnitude/commit/40dd71bc97cf3db29bf28491e1d3fda629b5107b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan `logical_subgroup_ops` probe failure on Intel Arc Battlemage (B580, driver 32.0.101.9261) caused by an IGC codegen bug on `0xdead0000u | SEISMIC_LANE` in the out-of-bounds `subgroupShuffleDown` ternary fallback ([#747](https://github.com/magnitudedev/magnitude/issues/747)):
+
+  - Replace the ternary `0xdead0000u | SEISMIC_LANE` fallback in `logical_subgroup_ops.glsl` with an explicit `if (SEISMIC_LANE + 5u < 32u)` guard over a plain 32-bit buffer-derived sentinel (`in_u32 + 10000u`), preserving full `subgroupShuffleDown` in-bounds verification and Wave32/Wave64 edge-lane isolation without triggering Intel IGC's 16-bit `gl_SubgroupInvocationID` bitwise-OR miscompile.
+  - Bump `seismic_vulkan::probe::REVISION` from 7 to 8 so cached revision-7 probe failures from `0.3.44` are invalidated and re-probed automatically on upgrade.
+
+- [`b76261e`](https://github.com/magnitudedev/magnitude/commit/b76261e98be3065b374c2971ce9bcee8b0d1697b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Harden Vulkan extension and floor-compute probing and fix Wave64 `!maximal_reconvergence` attention staging ([#749](https://github.com/magnitudedev/magnitude/issues/749)):
+
+  - Fix `vulkan/lib/attention/prefill.glsl` (`prefill_stage_positions`): remove an illegal `continue;` inside `seismic_strided` and add `seismic_rejoin()` after the lane-varying span walk before fresh-key subgroup operations so `attention_decode` and `attention_decode_k8v4` (`MATRIX = 1`) form cleanly without `VK_KHR_shader_maximal_reconvergence`.
+  - Gate `VK_KHR_shader_fma` (`fma_32` / `OpFmaKHR`) and `VK_KHR_shader_maximal_reconvergence` (`MaximallyReconvergesKHR`) behind runtime correctness probes (`shader_fma_32` and `maximal_reconvergence`) so drivers that advertise but miscompile either extension automatically degrade to GLSL `fma` and uniform-round `seismic_strided` + `barrier()` fallbacks.
+  - Add a floor-gating end-to-end `compute_numerics` Vulkan probe (bumping `probe::REVISION` to 8) covering `#pragma use_vulkan_memory_model`, 8/16/128-bit BDA loads/stores, aliased `GL_EXT_shared_memory_block` views, software FP16/BF16, GGUF `Q4_0` block repack, RMSNorm, helper inlining, and Wave32/Wave64 subgroup GEMV reductions so GPUs/drivers that silently miscompute core floor shaders are refused cleanly during device probing instead of streaming gibberish output.
+
+- [`cfa0008`](https://github.com/magnitudedev/magnitude/commit/cfa0008d71eb4792b6068a8293fbb862eab7ef46) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal coherency, staging overflow, prefill boundary, and bank-relocation bugs behind intermittent nonfinite sampling distributions ([#606](https://github.com/magnitudedev/magnitude/issues/606)):
+
+  - Preserve `volatile coherent(system)` (`slab::space<true>`) across Metal streamed weight landing (`metal/lib/streaming/land.h`, `window.h`, `<seismic/repack.h>`, `element::system_out_over_scratch` in `<seismic/coherent.h>`) instead of stripping coherency before `LANDING_DONE`, execute per-thread `streaming_acquire_fence()` after `streaming_barrier()` in `streaming/land.hpp` whenever newly arrived entries become visible, and skip CPU-`memcpy` bank relocation in `Scratch::lease()` on all `Placer::Bank` backends (including Metal `Parking::InKernels`) while earlier steps remain live.
+  - Stage `bf16_exact` weights (including MXFP4 with E8M0 scale >= 143, values > 65504) using `gemm_b_element` (`bfloat`) instead of hardcoded `half` in Metal `gemm_tall_*` (both Metal 3 and Metal 4 paths) and `gemm_row_run` (`metal/lib/projection/projection.h`).
+  - Guard `prefill_direct::windows` (`metal/lib/attention/attention.h`) on Metal 4 (`PREFILL_DIRECT == 1`) so partial KV slab boundary tiles only accumulate valid `[valid_lo, valid_hi)` value rows (preventing unwritten/recycled KV slab tail rows from injecting `0.0 * NaN/Inf = NaN`), and restrict `statistics` stores to a single lane per row on window 0 (`(lane & 9u) == 0u && window == 0u`).
+  - Qualify `bounds` with `coherent(device)` and replace relaxed `atomic_load_explicit` / `atomic_store_explicit` with coherent L2/SLC RMWs in `readout_top_rows.metal`, add `put4` / `put8` to `element::CoherentOut<E>`, publish and read `normalized_cells` through `element::coherent_device` in `routed_route_streamed.metal`, and qualify `arrivals` as `arrive::coherent_device<atomic_uint>` across all Metal `arrive::last` kernels.
+  - Stage `simdgroup_matrix` output fragments through existing threadgroup scratch via `simdgroup_store` + coalesced row-by-row publishes (zero extra `shared_bytes`) in Metal `prefill_fragments::store`, `attention_rel_bias.metal`, `lib/vision/vision.h`, `delta_product_chunk.metal`, and `lib/recurrent/chunk.h`.
+
+- [`b91af69`](https://github.com/magnitudedev/magnitude/commit/b91af6965339a40b790c2d950b25fc8f86336e10) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Yield runtime-yieldable optional drafters (such as auto-bound DFlash2 / adaptive MTP) under device memory pressure before detaching warm prompt-group `IdleClass` (`CacheKind::GraphSlots`) buffers or evicting retained KV prefix cache (`CacheKind::Prefix`), while preserving explicitly user-pinned fixed draft budgets (`DraftWidths::Fixed`) and gating idle re-probe on headroom so tight VRAM caps avoid oscillation.
+
 ## 0.3.44
 
 ### Patch Changes
