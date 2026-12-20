@@ -262,14 +262,14 @@ impl NativePreparationCache {
         ) = {
             let mut preparation = walks.preparation(
                 spec,
-                Tuning::Tuner(Tuner::serve(
+                Tuning::Tuner(Box::new(Tuner::serve(
                     charges,
                     tuning,
                     limits,
                     TuningWeights::new(charges, load, tuning.weights, &import),
                     invocations,
                     unprepared,
-                )),
+                ))),
             );
             let glue = preparation.walk(plan)?;
             let Preparation {
@@ -293,7 +293,7 @@ impl NativePreparationCache {
                 block_attn_res_segments,
                 drafter,
                 vision,
-                tuner.conclude(),
+                (*tuner).conclude(),
                 unprepared,
                 readout_choices,
             )
@@ -385,13 +385,14 @@ impl NativePreparationCache {
             // replacement and forms and searches it there; nothing else is
             // counted again.
             loop {
-                let (searched, round_formed) =
+                let (mut searched, round_formed) =
                     walks.search_round(device, tuner, std::mem::take(&mut formed), search)?;
                 formed = round_formed;
                 if !searched.stale() {
                     break Ok::<_, CatalogFailure>(searched);
                 }
-                tuner = searched.recount();
+                searched.enter_recount();
+                tuner = searched;
             }
         };
         // One tuning run: the text search, then the vision search of a
@@ -410,12 +411,13 @@ impl NativePreparationCache {
         if let Some(cutoff) = cutoff {
             tuner = tuner.with_cutoff(cutoff);
         }
-        let mut searched = rounds(tuner, Search::Text)?;
+        let mut searched = rounds(Box::new(tuner), Search::Text)?;
         if plan.vision().is_some() {
-            searched = rounds(searched.next_search(), Search::Vision)?;
+            searched.enter_next_search();
+            searched = rounds(searched, Search::Vision)?;
         }
         // The tuner borrows the import kernels: it ends here, before them.
-        Ok(searched.conclude())
+        Ok((*searched).conclude())
     }
 }
 
@@ -661,13 +663,14 @@ impl Walks<'_> {
     fn search_round<'a>(
         &self,
         device: &'a Device,
-        tuner: Tuner<'a>,
+        tuner: Box<Tuner<'a>>,
         formed: HashSet<KernelRequest>,
         search: Search,
-    ) -> Result<(Tuner<'a>, HashSet<KernelRequest>), CatalogFailure> {
+    ) -> Result<(Box<Tuner<'a>>, HashSet<KernelRequest>), CatalogFailure> {
         let (counted, untuned) = self.count(device, tuner, formed, search)?;
         let formed = untuned.formed();
-        let searched = self.census(device, counted, untuned, search)?.search()?;
+        let mut searched = self.census(device, counted, untuned, search)?;
+        searched.run_search()?;
         #[cfg(feature = "tuning-survey")]
         let searched = if !super::tuning::survey::installed() {
             searched
@@ -684,10 +687,10 @@ impl Walks<'_> {
     fn count<'a>(
         &self,
         device: &'a Device,
-        tuner: Tuner<'a>,
+        tuner: Box<Tuner<'a>>,
         formed: HashSet<KernelRequest>,
         search: Search,
-    ) -> Result<(Tuner<'a>, UntunedEntries<'a>), CatalogFailure> {
+    ) -> Result<(Box<Tuner<'a>>, UntunedEntries<'a>), CatalogFailure> {
         let (spec, tuning) = self.walk(
             Specializer::count_untuned(device, formed),
             Tuning::Tuner(tuner),
@@ -701,13 +704,14 @@ impl Walks<'_> {
     fn census<'a>(
         &self,
         device: &Device,
-        counted: Tuner<'a>,
+        mut counted: Box<Tuner<'a>>,
         untuned: UntunedEntries<'a>,
         search: Search,
-    ) -> Result<Tuner<'a>, CatalogFailure> {
+    ) -> Result<Box<Tuner<'a>>, CatalogFailure> {
+        counted.enter_census(untuned)?;
         let (_, tuning) = self.walk(
             Specializer::count(device),
-            Tuning::Tuner(counted.census(untuned)?),
+            Tuning::Tuner(counted),
             Some(search),
         )?;
         Ok(tuning.into_tuner())
@@ -721,9 +725,9 @@ impl Walks<'_> {
     fn survey<'a>(
         &self,
         device: &Device,
-        searched: Tuner<'a>,
+        searched: Box<Tuner<'a>>,
         search: Search,
-    ) -> Result<Tuner<'a>, CatalogFailure> {
+    ) -> Result<Box<Tuner<'a>>, CatalogFailure> {
         let (_, tuning) =
             self.walk(Specializer::count(device), Tuning::Tuner(searched), Some(search))?;
         Ok(tuning.into_tuner())

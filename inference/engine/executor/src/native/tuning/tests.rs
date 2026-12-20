@@ -579,7 +579,7 @@ fn count_untuned_records_zero_parameter_tuned_entries_without_duplicating_parame
         TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         invocations,
     );
-    let mut tuning = Tuning::Tuner(tuner);
+    let mut tuning = Tuning::Tuner(Box::new(tuner));
     let mut spec = Specializer::count_untuned(&device, Default::default());
 
     let group_case = RoutedGroupTuning {
@@ -628,7 +628,8 @@ fn count_untuned_records_zero_parameter_tuned_entries_without_duplicating_parame
             .any(|request| request.entry == "dense_output"),
         "parameterized dense_output must not be duplicated in UntunedEntries"
     );
-    let tuner = tuning.into_tuner().census(untuned).unwrap();
+    let mut tuner = tuning.into_tuner();
+    tuner.enter_census(untuned).unwrap();
     assert!(
         recorder
             .0
@@ -5103,17 +5104,15 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
             TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             invocations,
         );
-        let mut count_tuning = Tuning::Tuner(tuner);
+        let mut count_tuning = Tuning::Tuner(Box::new(tuner));
         let mut count_spec = Specializer::count(&device);
         for (served, case) in callers {
             count_spec
                 .tuned_ranges(&mut count_tuning, served.clone(), case.clone())
                 .unwrap();
         }
-        let tuner = count_tuning
-            .into_tuner()
-            .census(UntunedEntries::default())
-            .unwrap();
+        let mut tuner = count_tuning.into_tuner();
+        tuner.enter_census(UntunedEntries::default()).unwrap();
         let mut census_tuning = Tuning::Tuner(tuner);
         let mut census_spec = Specializer::count(&device);
         for (served, case) in callers {
@@ -5121,8 +5120,9 @@ fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_c
                 .tuned_ranges(&mut census_tuning, served.clone(), case.clone())
                 .unwrap();
         }
-        let tuner = census_tuning.into_tuner().search().unwrap();
-        tuner.conclude()
+        let mut tuner = census_tuning.into_tuner();
+        tuner.run_search().unwrap();
+        (*tuner).conclude()
     };
 
     let make_case = |bindings: &str| {

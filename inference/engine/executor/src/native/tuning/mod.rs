@@ -4417,6 +4417,11 @@ impl<'a> Tuner<'a> {
     /// Wave 2 (any explicit outer `self.cutoff` still bounds
     /// `optional_search_budget`).
     pub fn recount(mut self) -> Self {
+        self.enter_recount();
+        self
+    }
+
+    pub fn enter_recount(&mut self) {
         let Phase::Searched = self.phase else {
             unreachable!("a round follows a search");
         };
@@ -4434,11 +4439,10 @@ impl<'a> Tuner<'a> {
         };
         self.provisional.clear();
         self.staff = Some(Staff::of(self.charges.device()));
-        self
     }
 
     /// The run makes `searches` searches, the first this tuner's
-    /// ([`Self::next_search`]).
+    /// ([`Self::enter_next_search`]).
     pub fn searches(mut self, searches: u32) -> Self {
         self.searches = searches;
         self
@@ -4447,10 +4451,9 @@ impl<'a> Tuner<'a> {
     /// The run's next search, after the last round of one: on the same
     /// tuning clock, a count that opens only the units no search has
     /// decided, within the tuning budget from now.
-    pub fn next_search(self) -> Self {
-        let mut next = self.recount();
-        next.deadline = next.started.elapsed() + next.budget();
-        next
+    pub fn enter_next_search(&mut self) {
+        self.enter_recount();
+        self.deadline = self.started.elapsed() + self.budget();
     }
 
     pub(super) fn device(&self) -> Device {
@@ -4739,6 +4742,11 @@ impl<'a> Tuner<'a> {
     /// published choice; a failure here is the only preparation failure of
     /// tuning.
     pub fn census(mut self, untuned: UntunedEntries<'a>) -> Result<Self, CatalogFailure> {
+        self.enter_census(untuned)?;
+        Ok(self)
+    }
+
+    pub fn enter_census(&mut self, untuned: UntunedEntries<'a>) -> Result<(), CatalogFailure> {
         let census_started = Instant::now();
         let Phase::Count {
             launches,
@@ -4967,7 +4975,7 @@ impl<'a> Tuner<'a> {
         if searches {
             self.report_progress();
         }
-        Ok(self)
+        Ok(())
     }
 
     /// The optional phase: spend what is left of the tuning budget on the
@@ -4975,6 +4983,11 @@ impl<'a> Tuner<'a> {
     /// record and what became of the budget. Nothing walks after it: the
     /// records are published, and a load reads them.
     pub fn search(mut self) -> Result<Self, CatalogFailure> {
+        self.run_search()?;
+        Ok(self)
+    }
+
+    pub fn run_search(&mut self) -> Result<(), CatalogFailure> {
         let Phase::Census { mut units, .. } = std::mem::replace(&mut self.phase, Phase::Searched)
         else {
             unreachable!("a search follows the census");
@@ -5046,7 +5059,7 @@ impl<'a> Tuner<'a> {
         );
         let (report, outcome) = allocation::allocate(
             &mut units,
-            &mut self,
+            self,
             &clock,
             &mut threads,
             budget,
@@ -5078,7 +5091,7 @@ impl<'a> Tuner<'a> {
         // Every unit reports its record as the allocator left it published,
         // whatever became of the work: each has served a published legal
         // choice throughout.
-        let reported = units.iter_mut().try_for_each(|unit| unit.finish(&mut self));
+        let reported = units.iter_mut().try_for_each(|unit| unit.finish(self));
         let refused = report
             .refused
             .iter()
@@ -5171,7 +5184,7 @@ impl<'a> Tuner<'a> {
             });
         }
         outcome.and(reported)?;
-        Ok(self)
+        Ok(())
     }
 
     /// What a case builds its points' inputs from.
