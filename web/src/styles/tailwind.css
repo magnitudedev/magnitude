@@ -1430,9 +1430,9 @@ div:has(>.workspace-dock)::after {
 .workspace-add {flex:none}.workspace-space {flex:auto}
 .workspace-filename {min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:530;padding:0 6px;color:var(--ink)}
 .workspace-tabs {gap:3px;width:max-content;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain;flex:0 1 auto;-webkit-app-region:no-drag}
-.workspace-tabs>div {height:32px;padding:0 4px;gap:2px;min-width:min(98px,100%);max-width:min(216px,100%);border-radius:8px;flex:0 1 auto;color:var(--quiet);transition:background var(--speed)}
+.workspace-tabs>div {height:32px;padding:0 4px;gap:2px;min-width:98px;max-width:216px;border-radius:8px;flex:0 1 auto;color:var(--quiet);transition:background var(--speed)}
 .workspace-tabs>div:is(:hover,:focus-within) {background:var(--hover)}
-.workspace-tabs>div[data-active=true] {background:var(--wash);color:var(--ink);min-width:min(133px,100%)}
+.workspace-tabs>div[data-active=true] {background:var(--wash);color:var(--ink);min-width:133px}
 .workspace-tabs>div>button:first-child {padding:0 5px;flex:1 1 auto;justify-content:start;font-size:13px}
 .workspace-tabs>div>button:first-child span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .workspace-tabs>div>button:first-child svg {flex:none}
@@ -1455,8 +1455,8 @@ div:has(>.workspace-dock)::after {
  .workspace-tabs>div[data-active=false] .workspace-tab-end {position:absolute;right:2px}
  .workspace-tabs>div[data-active=false]:is(:hover,:focus-within,[data-dirty=true])>button:first-child {padding-right:20px}
  .workspace-tabs>div[data-active=false] .workspace-tab-end:has(i) {height:20px}
- .workspace-tabs>div {min-width:min(82px,100%);padding-inline:2px}
- .workspace-tabs>div[data-active=true] {min-width:min(125px,100%)}
+ .workspace-tabs>div {min-width:88px;padding-inline:2px}
+ .workspace-tabs>div[data-active=true] {min-width:125px}
 }
 @container strip (max-width:359px) {
  .workspace-tabs>div[data-active=false] {width:33px;min-width:33px;flex:none}
@@ -1469,7 +1469,7 @@ div:has(>.workspace-dock)::after {
 }
 @container strip (max-width:319px) {
  .workspace-panelhead .workspace-add {display:none}
- .workspace-tabs>div[data-active=true] {min-width:min(110px,100%);flex-shrink:1}
+ .workspace-tabs>div[data-active=true] {min-width:110px;flex-shrink:1}
 }
 .workspace-menu-layer {z-index:60}
 .workspace-panel-menu {background:var(--raised);padding:5px;border-radius:11px;border:1px solid var(--line);box-shadow:0 8px 26px #0003;min-width:190px;max-height:var(--available-height);overflow:auto}
