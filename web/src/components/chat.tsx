@@ -313,7 +313,8 @@ function ChatView({
               <ErrorNotice title="Couldn’t open this chat" description={errorText(watched) ?? "Please try again."} />
             ) : !view || view.transcript.entries.length === 0 ? (
               <div className="flex h-full min-h-40 items-center justify-center">
-                <MagnitudeMark className="size-12 opacity-20" />
+                <MagnitudeMark className="chat-mark" />
+                <h2 className="workspace-welcome">What do you want to work on today?</h2>
               </div>
             ) : (
               <div ref={pinTranscript} className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">

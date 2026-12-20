@@ -13,14 +13,14 @@ import { setAppearancePreference, useAppearancePreference } from "./stores/appea
 import { Button } from "./components/ui/button"
 import { Switch } from "./components/ui/switch"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select"
-import { MagnitudeMark } from "./components/magnitude-mark"
+import { usePanel } from "./components/panel/state"
 import {
   ArrowLeftIcon,
   ChatCircleIcon,
-  SidebarSimpleIcon,
+  PlusIcon,
   ArrowUpRightIcon,
   CubeIcon,
-  PlugIcon,
+  PlugsIcon,
   ChartBarIcon,
   GearSixIcon,
   HardDrivesIcon,
@@ -28,18 +28,16 @@ import {
   SlidersIcon,
   WifiHighIcon,
   InfoIcon,
-  XIcon,
   MonitorIcon,
   SunIcon,
   MoonIcon,
   FolderOpenIcon,
-  BookOpenIcon,
   type Icon,
 } from "@phosphor-icons/react"
 import { CopyCommand } from "./components/copy-command"
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
 import { Atom, Result, useAtomValue, useAtomSet, useAtomMount } from "@effect-atom/atom-react"
-import { Cause, Effect, Equivalence, Option } from "effect"
+import { Cause, Effect, Option } from "effect"
 import { type LocalModelsState, type ProviderModelId } from "@magnitudedev/sdk"
 import type { AppearancePreference } from "@magnitudedev/sdk/desktop-host"
 import { ServerSettingsFailed, type ModelStorageSettings, type NetworkAccessChange, type NetworkAccessSettings, type NetworkBind } from "@magnitudedev/sdk"
@@ -53,7 +51,7 @@ import {
   type ApplicationPage,
   type MainPage,
   useLocalModels,
-  useLocalModelsSelector,
+  selectedSession,
   useLocalInferenceHardware,
   formatStorageSize,
   localModelConnectionOptions,
@@ -65,7 +63,7 @@ import { signOut, useDisconnectWarning, useRemoteAccess, viewerPlatform } from "
 import { useNarrowViewport } from "./lib/viewport"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog"
 import { ConfirmDialog } from "./components/confirm-dialog"
-import { ActionTooltip } from "./components/ui/tooltip"
+import { ActionTooltip, TooltipProvider } from "./components/ui/tooltip"
 import { AppModal, ModalBody } from "./components/app-modal"
 import { SettingsStatus } from "./components/settings-status"
 import { HarnessConnections, type CommandModel } from "./components/harness-connections"
@@ -87,7 +85,7 @@ import { onThisComputer } from "./components/models/data"
 import { onboardingCompletedHere, recordOnboardingCompleted } from "./components/models/onboarding-record"
 import { useRecommendations } from "./components/models/recommendations"
 import { ChatModelSettings, chatSettingsTarget } from "./components/chat/model-settings"
-import { ChatTabStatus, SidebarChats, type SidebarServiceState } from "./components/chat/sidebar-list"
+import { SidebarChats, type SidebarServiceState } from "./components/chat/sidebar-list"
 import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
 
 const ALL_INTERFACES = "all"
@@ -819,17 +817,66 @@ function QuitFailureDialog() {
     </AlertDialogContent>
   </AlertDialog>
 }
+/** Models on this computer: installed, external, or downloading. */
+const modelsOnComputer = (state: LocalModelsState) =>
+  state.models.filter(model => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled").length
+
+function subscribeResize(update: () => void) {
+  window.addEventListener("resize", update)
+  return () => window.removeEventListener("resize", update)
+}
+
 export function AppShell({ page, navigate, platform, serviceState, footer, children }: { page: MainPage; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState; footer?: ReactNode; children: ReactNode }) {
-  const narrow = useNarrowViewport()
-  const [open, setOpen] = useState(false)
-  useEffect(() => { if (!narrow) setOpen(false) }, [narrow])
-  // Only the navigation chrome changes across `md`; the page stays mounted, so resizing keeps its state.
-  return <div className={narrow ? "relative flex h-screen flex-col bg-slate-50 font-sans text-slate-900 dark:bg-slate-925 dark:text-slate-200" : "relative flex h-screen bg-slate-50 font-sans text-slate-900 dark:bg-slate-925 dark:text-slate-200"}>
-    {narrow ? <NarrowBar open={open} onOpen={() => setOpen(true)} /> : <DockedSidebar page={page} navigate={navigate} platform={platform} serviceState={serviceState} />}
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={narrow && open}>
+  const [panel] = usePanel()
+  const width = useSyncExternalStore(subscribeResize, () => window.innerWidth, () => 1120)
+  const narrow = width < 720 || (page === "chat" && panel.open && width < (platform === "win32" ? 980 : 925))
+  const [collapsed, setCollapsed] = useState(false)
+  const [drawer, setDrawer] = useState(false)
+  useEffect(() => { if (!narrow) setDrawer(false) }, [narrow])
+  const hidden = narrow ? !drawer : collapsed
+  const pending = useSidebarUpdate().update._tag !== "None"
+  const label = hidden ? (pending ? "Expand sidebar, update available" : "Expand sidebar") : "Collapse sidebar"
+  const select = useAtomSet(selectedSession)
+  const open = (target: ApplicationPage) => { setDrawer(false); navigate?.(target) }
+  const link = (target: ApplicationPage, name: string, Glyph: Icon) => (
+    <button aria-label={name} disabled={!navigate} className="workspace-destination"
+      aria-current={page === target ? "page" : undefined} onClick={() => open(target)}>
+      <Glyph size={18} weight={page === target ? "fill" : "regular"} />{name}
+    </button>
+  )
+  return <div className="relative flex h-screen overflow-hidden font-sans" onKeyDown={event => {
+    if (drawer && event.key === "Escape") setDrawer(false)
+  }}>
+    <button className="workspace-toggle workspace-icon" title={label} aria-label={label} aria-expanded={!hidden}
+      aria-controls="workspace-sidebar" onClick={() => narrow ? setDrawer(!drawer) : setCollapsed(!collapsed)}>
+      <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="1.75" y="3" width="16.5" height="14" rx="2.5" />
+        <path d="M7.2 3v14" />
+        <path className="workspace-toggle-arrow" d="m13.8 7.6-2.4 2.4 2.4 2.4" />
+      </svg>
+      {hidden && pending && <span data-update-dot aria-hidden="true" className="absolute right-0 top-0 size-2 rounded-full bg-blue-500" />}
+    </button>
+    {narrow && drawer && <button aria-label="Dismiss navigation" className="absolute inset-0 z-[6] bg-black/40" onClick={() => setDrawer(false)} />}
+    <nav id="workspace-sidebar" className="workspace-nav" data-drawer={narrow} aria-label="Workspace" inert={hidden} aria-hidden={hidden}>
+      <div className="workspace-strip">
+        <div className="workspace-nav-head" data-window-drag-region>
+          <TooltipProvider><ActionTooltip side="bottom" label="New Chat" trigger={
+            <button aria-label="New Chat" className="workspace-icon workspace-compose" disabled={!navigate || serviceState !== "ready"}
+              onClick={() => { select(null); open("chat") }}><PlusIcon size={20} /></button>
+          } /></TooltipProvider>
+        </div>
+        {link("chat", "Chat", ChatCircleIcon)}
+        {link("models", "Models", CubeIcon)}
+        {link("connections", "Connections", PlugsIcon)}
+        <SidebarChats page={page} navigate={navigate} onNavigate={() => setDrawer(false)} serviceState={serviceState ?? "unavailable"} />
+        <div className="mt-auto empty:hidden"><SidebarUpdatePill navigate={navigate} onNavigate={() => setDrawer(false)} /></div>
+        {link("settings", "Settings", GearSixIcon)}
+      </div>
+    </nav>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={narrow && drawer}>
       <div className="relative flex min-h-0 flex-1">
         <main key={page} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-          <div data-page-content className={page === "chat" ? `mx-auto flex h-full w-full max-w-[min(100%,72rem)] flex-col px-4 pb-0 pt-5 md:px-10 ${platform === "win32" ? "md:pt-14" : "md:pt-9"}` : narrow ? "mx-auto w-full max-w-6xl px-4 pb-8 pt-5" : `mx-auto w-[calc(100vw-224px)] max-w-[min(100%,72rem)] px-10 pb-9 ${platform === "win32" ? "pt-14" : "pt-9"}`}>
+          <div data-page-content className={page === "chat" ? "mx-auto flex h-full flex-col" : "mx-auto pb-9"}>
             {children}
           </div>
         </main>
@@ -837,115 +884,5 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
       </div>
       {footer}
     </div>
-    {narrow && open && <NavigationDrawer page={page} navigate={navigate} serviceState={serviceState} onClose={() => setOpen(false)} />}
   </div>
-}
-/** Models on this computer: installed, external, or downloading. */
-const modelsOnComputer = (state: LocalModelsState) =>
-  state.models.filter(model => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled").length
-/** A page tab at the top of the sidebar, as main's sidebar drew them: icon and name, highlighted while its page shows. */
-function NavTab({ label, name, icon, current, onClick, status }: { label: string; name?: string; icon: ReactNode; current: boolean; onClick?: () => void; status?: ReactNode }) {
-  return <Button variant="ghost" disabled={!onClick} onClick={onClick} aria-label={name} aria-current={current ? "page" : undefined}
-    className={`group h-10 justify-start gap-3 rounded-lg px-3 text-left text-sm font-medium ${current ? "bg-blue-50 text-blue-700 dark:bg-slate-800 dark:text-blue-400" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}>
-    {icon}{label}
-    {status !== undefined && <span className="ml-auto inline-flex size-4 shrink-0 items-center justify-center text-blue-500">{status}</span>}
-  </Button>
-}
-/** The Chat tab, with room at its end for its status; before the window reaches the service it shows none. */
-function ChatTab({ page, onClick }: { page: MainPage; onClick?: (() => void) | undefined }) {
-  return <NavTab label="Chat" icon={<ChatCircleIcon className="size-4 shrink-0" />} current={page === "chat"} {...(onClick ? { onClick } : {})}
-    status={onClick ? <ChatTabStatus page={page} /> : null} />
-}
-/** The Models tab, with how many models are on this computer; before the window reaches the service it shows without a count and can't be opened yet. */
-function ModelsTab({ current, onClick }: { current: boolean; onClick?: () => void }) {
-  return onClick ? <CountedModelsTab current={current} onClick={onClick} /> : <ModelsTabView current={current} count={Option.none()} />
-}
-function CountedModelsTab({ current, onClick }: { current: boolean; onClick: () => void }) {
-  return <ModelsTabView current={current} count={useLocalModelsSelector(modelsOnComputer, Equivalence.number)} onClick={onClick} />
-}
-function ModelsTabView({ current, count, onClick }: { current: boolean; count: Option.Option<number>; onClick?: () => void }) {
-  return <NavTab label="Models" name={Option.match(count, { onNone: () => "Models", onSome: value => value > 0 ? `Models, ${value} on this computer` : "Models" })} current={current} onClick={onClick} icon={
-    <span className="relative inline-flex">
-      <CubeIcon className="size-4 shrink-0" />
-      {Option.isSome(count) && count.value > 0 && <span aria-hidden="true" className={`absolute -top-1.5 -right-2 min-w-4 rounded-full bg-slate-200 px-1 text-center text-[10px] leading-4 font-semibold tabular-nums text-slate-700 ring-2 dark:bg-slate-700 dark:text-slate-100 ${current ? "ring-blue-50 dark:ring-slate-800" : "ring-slate-50 group-hover:ring-slate-100 dark:ring-slate-925 dark:group-hover:ring-slate-800"}`}>{count.value}</span>}
-    </span>} />
-}
-function BarButton({ label, icon: BarIcon, onClick }: { label: string; icon: Icon; onClick?: () => void }) {
-  return <ActionTooltip label={label} trigger={
-    <button type="button" aria-label={label} disabled={!onClick} onClick={onClick}
-      className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:opacity-50 dark:hover:bg-slate-800 dark:hover:text-slate-100">
-      <BarIcon className="size-[18px]" />
-    </button>} />
-}
-/** Docs, a plain link in the sidebar's bar: hovering changes its text's colour and underlines it. */
-function DocsLink({ onNavigate }: { onNavigate?: () => void }) {
-  return <a href="https://docs.magnitude.dev" target="_blank" rel="noreferrer" onClick={onNavigate}
-    className="group inline-flex items-center gap-2 rounded-sm px-2 text-[13px] font-medium focus-visible:outline-2 focus-visible:outline-blue-500">
-    <BookOpenIcon className="size-4 shrink-0 text-slate-500 dark:text-slate-400" />
-    <span className="inline-flex items-center gap-1 border-b border-transparent text-slate-600 group-hover:border-current group-hover:text-slate-400 dark:text-slate-300 dark:group-hover:text-slate-100">Docs<ArrowUpRightIcon aria-hidden="true" className="size-3.5" /></span>
-  </a>
-}
-/** The sidebar: the Models, Connections and Chat tabs, the recent chats, the update when there is one, then a bar with Docs and Settings. */
-function Navigation({ page, navigate, onNavigate, serviceState }: { page: MainPage; navigate?: (page: ApplicationPage) => void; onNavigate?: () => void; serviceState?: SidebarServiceState }) {
-  const open = navigate && ((target: ApplicationPage) => () => { navigate(target); onNavigate?.() })
-  return <nav id="desktop-navigation" className="flex min-h-0 flex-1 flex-col">
-    <div className="flex shrink-0 flex-col gap-2 px-4">
-      <ModelsTab current={page === "models"} onClick={open?.("models")} />
-      <NavTab label="Connections" icon={<PlugIcon className="size-4 shrink-0" />} current={page === "connections"} onClick={open?.("connections")} />
-      <ChatTab page={page} onClick={open?.("chat")} />
-    </div>
-    <div className="mt-2 flex min-h-0 flex-1 flex-col px-4">
-      <SidebarChats page={page} navigate={navigate} onNavigate={onNavigate} serviceState={serviceState ?? (navigate ? "ready" : "unavailable")} />
-    </div>
-    <div className="shrink-0 px-4 pb-2.5 empty:hidden"><SidebarUpdatePill navigate={navigate} onNavigate={onNavigate} /></div>
-    <div className="flex shrink-0 items-center justify-between gap-1 border-t border-slate-200 px-3 pt-2.5 dark:border-slate-750">
-      <DocsLink onNavigate={onNavigate} />
-      <BarButton label="Settings" icon={GearSixIcon} onClick={open?.("settings")} />
-    </div>
-  </nav>
-}
-/** Below `md`: a top bar that opens a navigation drawer over the page, closed by default. */
-function NarrowBar({ open, onOpen }: { open: boolean; onOpen: () => void }) {
-  return <header className="flex h-14 shrink-0 items-center gap-3 border-b border-slate-200 px-4 dark:border-slate-750" inert={open}>
-    <button type="button" className="inline-flex size-10 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-300 dark:hover:bg-slate-800" aria-label="Open navigation" aria-expanded={open} aria-controls="desktop-navigation" onClick={onOpen}>
-      <SidebarSimpleIcon className="size-5" />
-    </button>
-    <span className="flex items-center gap-2 font-heading text-base font-semibold"><MagnitudeMark className="h-7 w-7 shrink-0" />Magnitude</span>
-  </header>
-}
-export function NavigationDrawer({ page, navigate, serviceState, onClose }: { page: MainPage; navigate?: (page: ApplicationPage) => void; serviceState?: SidebarServiceState; onClose: () => void }) {
-  return <div className="fixed inset-0 z-50 flex" onKeyDown={event => { if (event.key === "Escape") onClose() }}>
-    <button type="button" aria-label="Close navigation" className="absolute inset-0 cursor-default bg-black/45 dark:bg-black/70" onClick={onClose} />
-    <aside aria-label="Navigation" className="relative flex h-full w-64 max-w-[85vw] flex-col border-r border-slate-200 bg-slate-50 pb-3 pt-4 shadow-xl dark:border-slate-750 dark:bg-slate-925 motion-safe:animate-[slide-in-left_150ms_ease-out]">
-      <div className="mb-6 flex h-10 items-center justify-between px-4">
-        <span className="flex items-center gap-3 px-3 font-heading text-base font-semibold"><MagnitudeMark className="h-8 w-8 shrink-0" />Magnitude</span>
-        <button type="button" autoFocus className="inline-flex size-10 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:bg-slate-800" aria-label="Close navigation" onClick={onClose}><XIcon className="size-5" /></button>
-      </div>
-      <Navigation page={page} navigate={navigate} onNavigate={onClose} serviceState={serviceState} />
-    </aside>
-  </div>
-}
-/** From `md` up: the collapsible sidebar with the window's integrated controls and drag regions. */
-function DockedSidebar({ page, navigate, platform, serviceState }: { page: MainPage; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState }) {
-  const [collapsed, setCollapsed] = useState(false)
-  const updatePending = useSidebarUpdate().update._tag !== "None"
-  const integratedControls = platform === "darwin" || platform === "win32"
-  const sidebarWidth = collapsed ? 0 : 224
-  return <>
-    {integratedControls && <div aria-hidden="true" data-window-drag-region style={{ left: sidebarWidth }} className="absolute right-0 top-0 z-50 h-8 select-none transition-[left] duration-250 ease-in-out motion-reduce:transition-none [-webkit-app-region:drag]" />}
-    <div data-window-drag-region={integratedControls ? "" : undefined} style={{ width: collapsed ? (platform === "darwin" ? 128 : 64) : sidebarWidth }} className={`absolute left-0 top-0 z-50 flex h-[42px] items-center justify-end px-4 transition-[width] duration-250 ease-in-out motion-reduce:transition-none ${integratedControls ? "select-none [-webkit-app-region:drag]" : ""}`}>
-      <button type="button" className="relative inline-flex size-6 items-center justify-center rounded-sm text-slate-500 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:text-slate-100 [-webkit-app-region:no-drag]" aria-label={collapsed ? (updatePending ? "Expand sidebar, update available" : "Expand sidebar") : "Collapse sidebar"} aria-expanded={!collapsed} aria-controls="desktop-navigation" onClick={() => setCollapsed(value => !value)}>
-        <SidebarSimpleIcon className="size-5" />
-        {collapsed && updatePending && <span data-update-dot aria-hidden="true" className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-blue-500 ring-2 ring-slate-50 dark:ring-slate-925" />}
-      </button>
-    </div>
-    <aside aria-hidden={collapsed} inert={collapsed} style={{ width: sidebarWidth }} className="shrink-0 overflow-hidden transition-[width] duration-250 ease-in-out motion-reduce:transition-none">
-      <div className={`flex h-full w-56 flex-col border-r border-slate-200 pt-10 pb-3 transition-transform duration-250 ease-in-out motion-reduce:transition-none dark:border-slate-750 ${collapsed ? "-translate-x-full" : "translate-x-0"}`}>
-      <div className="mb-8 mt-4 flex h-8 shrink-0 items-center gap-3 px-7 font-heading text-base font-semibold">
-        <MagnitudeMark className="h-8 w-8 shrink-0" />Magnitude
-      </div>
-      <Navigation page={page} navigate={navigate} serviceState={serviceState} />
-      </div>
-    </aside>
-  </>
 }

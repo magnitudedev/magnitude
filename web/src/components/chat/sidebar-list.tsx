@@ -5,7 +5,7 @@ import { Option } from "effect"
 import type { ApplicationPage, MainPage } from "@magnitudedev/client-common"
 import { selectedSession, useAgentClient } from "@magnitudedev/client-common"
 import { SESSION_TITLE_MAX_LENGTH, type SessionSummary } from "@magnitudedev/sdk"
-import { CircleNotchIcon, DotsThreeIcon, PencilSimpleIcon, TrashIcon } from "@phosphor-icons/react"
+import { DotsThreeIcon, PencilSimpleIcon, TrashIcon } from "@phosphor-icons/react"
 import { ConfirmDialog } from "../confirm-dialog"
 import { renameOf } from "./rename"
 import { ChatListSkeleton } from "./skeletons"
@@ -85,50 +85,35 @@ function Row({ session, current, open }: { session: SessionSummary; current: boo
   )
 }
 
-/** A chat's response in progress, from its start to its end: a spinner, named for assistive technology. */
 function ChatInProgress() {
-  return <CircleNotchIcon role="img" aria-label="In progress" className="size-3 motion-safe:animate-spin" />
+  return <i role="img" aria-label="In progress" className="workspace-busy" />
 }
 
-/**
- * The Chat tab's status: while another page shows, and with it no list of chats, a spinner while any recent chat has a
- * response in progress; on Chat, each chat's row shows its own.
- */
-export function ChatTabStatus({ page }: { page: MainPage }) {
-  const client = useAgentClient()
-  const listed = useAtomValue(client.Session.ListSessions({ offset: 0, limit: PAGE })).result
-  return page !== "chat" && Result.isSuccess(listed) && listed.value.sessions.some((session) => session.running) ? <ChatInProgress /> : null
-}
-
-/**
- * What the sidebar shows under its Chat tab: the recent chats while Chat is the page in the main area, Settings open
- * over it or not, and nothing while Models or Connections is.
- */
 export function SidebarChats({ page, navigate, onNavigate, serviceState = "ready" }: {
   page: MainPage
   navigate?: (page: ApplicationPage) => void
   onNavigate?: () => void
   serviceState?: SidebarServiceState
 }) {
-  if (page !== "chat") return null
   if (serviceState === "starting") return <ChatListSkeleton />
   if (serviceState !== "ready" || !navigate) return null
-  return <ChatList navigate={navigate} onNavigate={onNavigate} />
+  return <ChatList page={page} navigate={navigate} onNavigate={onNavigate} />
 }
 
 /** The recent chats, newest first, a page at a time, loading the next page as the list's end comes into view; the open chat is marked. */
-export function ChatList({ navigate, onNavigate }: { navigate: (page: ApplicationPage) => void; onNavigate?: () => void }) {
+export function ChatList({ page, navigate, onNavigate }: { page: MainPage; navigate: (page: ApplicationPage) => void; onNavigate?: () => void }) {
   const [pages, setPages] = useState(1)
   return (
     <div className="chat-list">
       {Array.from({ length: pages }, (_, index) => (
-        <ChatListPage key={index} offset={index * PAGE} last={index === pages - 1} more={() => setPages(pages + 1)} navigate={navigate} onNavigate={onNavigate} />
+        <ChatListPage active={page === "chat"} key={index} offset={index * PAGE} last={index === pages - 1} more={() => setPages(pages + 1)} navigate={navigate} onNavigate={onNavigate} />
       ))}
     </div>
   )
 }
 
-function ChatListPage({ offset, last, more, navigate, onNavigate }: {
+function ChatListPage({ active, offset, last, more, navigate, onNavigate }: {
+  active: boolean
   offset: number
   last: boolean
   more: () => void
@@ -151,13 +136,14 @@ function ChatListPage({ offset, last, more, navigate, onNavigate }: {
   if (Result.isInitial(listed)) return offset === 0 ? <ChatListSkeleton /> : <ChatListSkeleton rows={2} />
   if (Result.isFailure(listed)) return offset === 0 ? <p className="chat-list-empty">Couldn’t load chats.</p> : null
   if (!Result.isSuccess(listed)) return null
-  if (offset === 0 && listed.value.sessions.length === 0) return <p className="chat-list-empty">No chats yet.</p>
+  if (offset === 0 && listed.value.sessions.length === 0) return null
   return <>
+    {offset === 0 && <div className="workspace-caption">Recent chats</div>}
     {listed.value.sessions.map((session) => (
       <Row
         key={session.id}
         session={session}
-        current={selected === session.id}
+        current={active && selected === session.id}
         open={() => {
           select(session.id)
           navigate("chat")
