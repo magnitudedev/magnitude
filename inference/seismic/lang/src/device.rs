@@ -661,6 +661,9 @@ properties! {
         rte_32_division: Support,
         float16_arithmetic: Support,
         logical_subgroup_ops: Support,
+        shader_fma_32: Support,
+        maximal_reconvergence: Support,
+        compute_numerics: Support,
         cooperative_matrix_f16: Support,
         wide_accumulators: Support,
         thread_registers: Count,
@@ -688,6 +691,10 @@ properties! {
         // 32-lane hardware, `subgroupClustered*` + `SEISMIC_LANE_BASE` shuffle
         // + high-half ballot on 64-lane hardware) verified bit-exact (#615).
         logical_subgroup_ops: Support = probe(logical_subgroup_ops);
+        // End-to-end quantized compute pipeline (Vulkan memory model, 8/16/128-bit
+        // BDA, aliased explicit workgroup memory, software FP16/BF16, Q4_0 repack
+        // + RMSNorm + Wave32/Wave64 butterfly GEMV) verified against host reference (#749).
+        compute_numerics: Support = probe(compute_numerics);
         // `VK_KHR_cooperative_matrix` f16 16x16x16 computes finite, accurate
         // outputs through both BDA and shared-memory `coopMatLoad`: Mesa ANV on
         // Intel Xe-LPG+ (Arrow Lake, #314) advertises the shape while producing
@@ -719,14 +726,18 @@ properties! {
         f32_atomic_add: Support = query(shader_buffer_float32_atomic_add);
         shared_int64_atomics: Support = query(shader_shared_int64_atomics);
         denorm_preserve_32: Support = query(shader_denorm_preserve_float32);
-        fma_32: Support = query(shader_fma_float32);
+        // `VK_KHR_shader_fma` (`OpFmaKHR` / `SPV_KHR_fma`): verified bit-exact
+        // fused fp32 FMA on hardware; degrades cleanly to GLSL `fma` if broken (#749).
+        fma_32: Support = query(shader_fma_float32) & probe(shader_fma_32);
         // `VK_KHR_shader_subgroup_uniform_control_flow`: a selection entered
         // with subgroup-uniform control flow is guaranteed to rejoin at its
         // merge (`SubgroupUniformControlFlowKHR`).
         subgroup_uniform_control_flow: Support = query(shader_subgroup_uniform_control_flow);
         // `VK_KHR_shader_maximal_reconvergence`: invocations that leave a
-        // loop apart rejoin after it (`MaximallyReconvergesKHR`).
-        maximal_reconvergence: Support = query(shader_maximal_reconvergence);
+        // loop apart rejoin after it (`MaximallyReconvergesKHR`); verified on
+        // hardware so broken Wave64/driver implementations degrade cleanly to
+        // uniform-round `seismic_strided` loops (#749).
+        maximal_reconvergence: Support = query(shader_maximal_reconvergence) & probe(maximal_reconvergence);
     }
 }
 
@@ -942,6 +953,9 @@ mod tests {
         assert!(!unmeasured.rounding_rte_32.holds());
         assert!(!unmeasured.float16.holds());
         assert!(!unmeasured.logical_subgroup_ops.holds());
+        assert!(!unmeasured.compute_numerics.holds());
+        assert!(!unmeasured.fma_32.holds());
+        assert!(!unmeasured.maximal_reconvergence.holds());
         assert!(!unmeasured.matrix.holds());
         assert!(!unmeasured.wide_accumulators.holds());
         assert_eq!(unmeasured.registers_per_group.get(), None);
@@ -953,6 +967,9 @@ mod tests {
         probed.record("rte_32_division", ProbeResult::Answer(1)).unwrap();
         probed.record("float16_arithmetic", ProbeResult::Answer(1)).unwrap();
         probed.record("logical_subgroup_ops", ProbeResult::Answer(1)).unwrap();
+        probed.record("shader_fma_32", ProbeResult::Answer(1)).unwrap();
+        probed.record("maximal_reconvergence", ProbeResult::Answer(1)).unwrap();
+        probed.record("compute_numerics", ProbeResult::Answer(1)).unwrap();
         probed.record("cooperative_matrix_f16", ProbeResult::Answer(1)).unwrap();
         probed.record("wide_accumulators", ProbeResult::Unanswerable("the compiler crashed".into())).unwrap();
         probed.record("register_file", ProbeResult::Answer(65536)).unwrap();
@@ -962,6 +979,9 @@ mod tests {
         let measured = vulkan::describe(&answers, &probed).unwrap();
         assert!(measured.rounding_rte_32.holds());
         assert!(measured.logical_subgroup_ops.holds());
+        assert!(measured.compute_numerics.holds());
+        assert!(measured.maximal_reconvergence.holds());
+        assert!(!measured.fma_32.holds(), "query(shader_fma_float32) is false in Answers");
         assert!(measured.matrix.holds());
         assert!(!measured.wide_accumulators.holds());
         assert_eq!(measured.registers_per_group.get(), Some(65536));

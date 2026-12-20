@@ -1463,6 +1463,17 @@ impl DirectModule {
         )
     }
 
+    /// Like [`Self::compile`], but unconditionally binds `fma` to `OpFmaKHR`
+    /// (`seal::fma_khr`) regardless of `device.properties().fma_32`. Used by
+    /// the `shader_fma_32` device probe, which opens with unrun `Probed`.
+    pub(crate) fn compile_with_fma_khr(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
+        Self::compile_with_options(device, entries, created_with(device), required_subgroup_size, true)
+    }
+
     /// Like [`Self::compile`], but requests an explicit `required_subgroup_size`
     /// (for testing 64-lane subgroup paths on hardware whose subgroup size
     /// range spans `[32, 64]`).
@@ -1472,7 +1483,13 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         required_subgroup_size: Option<u32>,
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
-        Self::compile_with_options(device, entries, created_with(device), required_subgroup_size)
+        Self::compile_with_options(
+            device,
+            entries,
+            created_with(device),
+            required_subgroup_size,
+            device.properties().fma_32.holds(),
+        )
     }
 
     fn compile_with_flags(
@@ -1481,7 +1498,13 @@ impl DirectModule {
         flags: vk::PipelineCreateFlags,
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
         let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
-        Self::compile_with_options(device, entries, flags, required_subgroup_size)
+        Self::compile_with_options(
+            device,
+            entries,
+            flags,
+            required_subgroup_size,
+            device.properties().fma_32.holds(),
+        )
     }
 
     fn compile_with_options(
@@ -1489,6 +1512,7 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         flags: vk::PipelineCreateFlags,
         required_subgroup_size: Option<u32>,
+        bind_fma_khr: bool,
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
         let (mut module, data) = Self::created(
             device,
@@ -1496,6 +1520,7 @@ impl DirectModule {
             &[],
             flags,
             required_subgroup_size,
+            bind_fma_khr,
             |vulkan, cache| {
                 crate::instance::enumerate_bounded::<usize, u8>(
                     "vkGetPipelineCacheData",
@@ -1537,6 +1562,7 @@ impl DirectModule {
             pipelines,
             flags,
             required_subgroup_size,
+            device.properties().fma_32.holds(),
             |_, _| Ok(()),
         )?
         else {
@@ -1558,6 +1584,7 @@ impl DirectModule {
         kept: &[u8],
         flags: vk::PipelineCreateFlags,
         required_subgroup_size: Option<u32>,
+        bind_fma_khr: bool,
         after: impl FnOnce(&ash::Device, vk::PipelineCache) -> Result<T, NativeCompilationError>,
     ) -> Result<Option<(Self, T)>, NativeCompilationError> {
         let mut module = Self {
@@ -1573,7 +1600,7 @@ impl DirectModule {
             )
         }
         .map_err(|error| toolchain(format!("vkCreatePipelineCache failed: {error}")))?;
-        let created = module.create(cache, entries, flags, required_subgroup_size).and_then(|served| {
+        let created = module.create(cache, entries, flags, required_subgroup_size, bind_fma_khr).and_then(|served| {
             served
                 .then(|| after(vulkan, cache))
                 .transpose()
@@ -1591,12 +1618,12 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         flags: vk::PipelineCreateFlags,
         required_subgroup_size: Option<u32>,
+        bind_fma_khr: bool,
     ) -> Result<bool, NativeCompilationError> {
-        let device = self.device.clone();
         for (words, entry) in entries {
             // The `OpFmaKHR` binding follows validation, which the linked
             // validator does not know.
-            let pipeline = if device.properties().fma_32.holds() {
+            let pipeline = if bind_fma_khr {
                 let bound = seal::fma_khr(words).map_err(malformed)?;
                 self.pipeline(cache, &bound, entry, flags, required_subgroup_size)?
             } else {

@@ -429,6 +429,7 @@ void prefill_stage_positions(attention_history h, prefill_scratch scratch_planes
         const uint c = (item % pieces) * 8u;
         const int key = first + int(k);
         uvec4 bits = uvec4(0u);
+        bool store = true;
         if (key < historical) {
             uint64_t span = uint64_t(start.x);
             int offset = int(start.y), lo, hi;
@@ -444,13 +445,19 @@ void prefill_stage_positions(attention_history h, prefill_scratch scratch_planes
             bits = element_uvec4_at((is_key ? scratch_planes.keys : scratch_planes.values)
                 + ((t * ATTENTION_KV + kv_head) * ATTENTION_W + column + c) * 2ul);
 #else
-            // Prepared below.
-            continue;
+            // Prepared below (avoid `continue` inside `seismic_strided` so the
+            // uniform-round loop stays valid without `MaximallyReconvergesKHR`).
+            store = false;
 #endif
         }
-        seismic_shared_uvec4[(k * flash_pitch(w) + c) / 8u] = bits;
+        if (store)
+            seismic_shared_uvec4[(k * flash_pitch(w) + c) / 8u] = bits;
     }
 #if !PREFILL_PREPARED
+    // Rejoin after the lane-varying span walk (`while (key >= ...)`) before
+    // the fresh-key preparation calls subgroup operations (`seismic_steer`,
+    // `history_fresh_row`, `history_hold`).
+    seismic_rejoin();
     // A row a logical subgroup; a row that is not fresh prepares the tile's
     // first fresh key where another of its hardware subgroup prepares, and
     // stores nothing.
