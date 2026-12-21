@@ -84,9 +84,8 @@ uint wy_first_piece(uint64_t slot_index) {
     return total;
 }
 
-uint wy_member_head(uint key_head, uint member) {
-    return SEISMIC_PARAM_GROUPED != 0ul ? key_head * WY_GROUP + member : key_head + member * RECURRENT_NK;
-}
+#define wy_member_head(KEY_HEAD, MEMBER) \
+    mix(uint(KEY_HEAD) + uint(MEMBER) * RECURRENT_NK, uint(KEY_HEAD) * WY_GROUP + uint(MEMBER), SEISMIC_PARAM_GROUPED != 0ul)
 
 uint64_t wy_operands_at(uint64_t pieces, uint piece, uint key_head) {
     return pieces + uint64_t(piece) * WY_PIECE_BYTES
@@ -2469,14 +2468,14 @@ float chunk_scan_row_update_dot(uint base, uint part, float residual, chunk_stat
 // Subgroup register transpose from chunked layout to row-sequential layout.
 // Expanded via macro so `seismic_shuffle` stays in the entry function (#716).
 #define CHUNK_SEQUENTIAL_ROWS_INLINE(STATE_VAR, ROWS_VAR) \
-    do { \
+    { \
         const uint _csqr_lane = SEISMIC_LANE; \
         ROWS_VAR = recurrent_state_zero(); \
         CHUNK_SEQ_ROW_EXCHANGE(0u, (ROWS_VAR).r0, STATE_VAR) \
         CHUNK_SEQ_ROW_EXCHANGE(1u, (ROWS_VAR).r1, STATE_VAR) \
         CHUNK_SEQ_ROW_EXCHANGE(2u, (ROWS_VAR).r2, STATE_VAR) \
         CHUNK_SEQ_ROW_EXCHANGE(3u, (ROWS_VAR).r3, STATE_VAR) \
-    } while (false)
+    }
 
 // The scan launch: unifies the short-slot sequential path and post-stop tail
 // path into a single `recurrent_advance_rows` expansion so `gated_delta_chunk_scan`
