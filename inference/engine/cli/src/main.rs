@@ -3,14 +3,22 @@
 //! the model's Prepare in a worker process of this executable when the
 //! kernel cache lacks tuning records (a load never searches), and the
 //! engine's protocol library serves it, with the standalone routes the
-//! benchmark adapters use: `/health`, `/v1/models` and `/v1/count`.
+//! benchmark adapters use: `/health`, `/v1/models` and `/v1/count`, at a TCP
+//! address or a Unix domain socket (`endpoint`). The
+//! embedder names where the process keeps what it forms: the kernel cache
+//! (`--cache-dir`) and the program store (`--program-store`, else the
+//! user's cache directory), which its worker processes keep alike.
+mod endpoint;
+
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use endpoint::Endpoint;
 use futures_util::future::BoxFuture;
+use magnitude_artifacts::gguf::Weights;
 use magnitude_engine::chat::SessionLimits;
 use magnitude_engine::composition::{EngineConfiguration, start_in_process};
 use magnitude_engine::invocation::SingleEngine;
@@ -38,8 +46,7 @@ struct Options {
     target_shards: Vec<PathBuf>,
     projector: ProjectorSelection,
     draft: Option<PathBuf>,
-    host: String,
-    port: u16,
+    endpoint: Endpoint,
     served_model: String,
     context_tokens: Option<usize>,
     output_capacity: usize,
@@ -54,15 +61,16 @@ struct Options {
     telemetry_endpoint: String,
     device: DeviceRequest,
     kernel_cache: Option<PathBuf>,
+    program_store: Option<PathBuf>,
     tuning: TuningSettings,
     tuning_trace: Option<PathBuf>,
 }
 
 const USAGE: &str = "magnitude-engine --model TARGET.gguf [--projector PROJECTOR.gguf | --no-projector] \
-[--draft DRAFT.gguf] [--host ADDR] [--port N] [--served-model NAME] [--context-tokens N] \
+[--draft DRAFT.gguf] [[--host ADDR] [--port N] | --unix-socket PATH] [--served-model NAME] [--context-tokens N] \
 [--output-capacity N] [--prefill-tokens N] [--method auto|plain|mtp|dflash|dspark|dflash2|lilicorr] [--mtp-proposals N] [--draft-budget JSON|adaptive] \
 [--kv-codec dense|affine-k8v4] [--numerical-profile JSON_FILE] [--lookahead on|off] [--weight-cap BYTES | --device-room BYTES] [--telemetry URL] \
-[--device auto|metal|cuda|vulkan|cpu|SELECTOR] [--cache-dir DIR] \
+[--device auto|metal|cuda|vulkan|cpu|SELECTOR] [--cache-dir DIR] [--program-store DIR] \
 [--tuning-budget SECONDS] [--fresh-tuning] [--tuning-trace FILE]";
 
 /// The load's one weight bound, `given`: `--weight-cap` and `--device-room`
@@ -105,8 +113,9 @@ fn parse() -> Result<Options, String> {
     let mut target_shards = Vec::new();
     let mut projector = ProjectorSelection::Discover;
     let mut draft = None;
-    let mut host = "127.0.0.1".to_owned();
-    let mut port = 8080;
+    let mut host = None;
+    let mut port = None;
+    let mut unix_socket = None;
     let mut served_model = None;
     let mut context_tokens = None;
     let mut output_capacity = 256;
@@ -121,6 +130,7 @@ fn parse() -> Result<Options, String> {
     let mut telemetry_endpoint = DEFAULT_TRACES_ENDPOINT.to_owned();
     let mut device = DeviceRequest::Automatic;
     let mut kernel_cache = None;
+    let mut program_store = None;
     let mut tuning = TuningSettings::STANDARD;
     let mut tuning_trace = None;
     let mut args = std::env::args().skip(1);
@@ -132,8 +142,9 @@ fn parse() -> Result<Options, String> {
             }
             "--no-projector" => projector = ProjectorSelection::Disabled,
             "--draft" => draft = Some(PathBuf::from(value(&flag, &mut args)?)),
-            "--host" => host = value(&flag, &mut args)?,
-            "--port" => port = number(&flag, &mut args)?,
+            "--host" => host = Some(value(&flag, &mut args)?),
+            "--port" => port = Some(number(&flag, &mut args)?),
+            "--unix-socket" => unix_socket = Some(absolute_path(&flag, &mut args)?),
             "--served-model" => served_model = Some(value(&flag, &mut args)?),
             "--context-tokens" => context_tokens = Some(number(&flag, &mut args)?),
             "--output-capacity" => output_capacity = number(&flag, &mut args)?,
@@ -170,6 +181,7 @@ fn parse() -> Result<Options, String> {
                     .map_err(|error| format!("--device: {error}"))?
             }
             "--cache-dir" => kernel_cache = Some(PathBuf::from(value(&flag, &mut args)?)),
+            PROGRAM_STORE => program_store = Some(absolute_path(&flag, &mut args)?),
             "--tuning-budget" => {
                 let seconds: f64 = number(&flag, &mut args)?;
                 tuning.budget = Duration::try_from_secs_f64(seconds)
@@ -199,12 +211,19 @@ fn parse() -> Result<Options, String> {
     if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == Some(0) {
         return Err("context, output capacity, and prefill tokens must be positive".into());
     }
+    let endpoint = match (unix_socket, host, port) {
+        (Some(path), None, None) => Endpoint::unix(path)?,
+        (Some(_), ..) => return Err("--unix-socket serves no TCP address: drop --host and --port".into()),
+        (None, host, port) => Endpoint::Tcp {
+            host: host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+            port: port.unwrap_or(8080),
+        },
+    };
     Ok(Options {
         target_shards,
         projector,
         draft,
-        host,
-        port,
+        endpoint,
         served_model,
         context_tokens,
         output_capacity,
@@ -219,9 +238,21 @@ fn parse() -> Result<Options, String> {
         telemetry_endpoint,
         device,
         kernel_cache,
+        program_store,
         tuning,
         tuning_trace,
     })
+}
+
+/// The flag naming the directory the process keeps its program store in
+/// (`seismic::ProgramStore::place_user`), which this executable's worker
+/// processes are started with too.
+const PROGRAM_STORE: &str = "--program-store";
+
+/// A path flag's value, made absolute against the working directory (as a
+/// worker process started elsewhere reads it alike).
+fn absolute_path(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
+    std::path::absolute(value(flag, args)?).map_err(|error| format!("{flag}: {error}"))
 }
 
 /// The standalone engine's one served model.
@@ -294,6 +325,11 @@ struct Identity {
     model: String,
     context_tokens: u64,
     vocabulary: u64,
+    /// What the model's weights hold.
+    weights: Weights,
+    /// Whether its chat template takes tools: a request with tools
+    /// prepares with tool-call constraints (`ModelProperties::tools`).
+    tools: bool,
     /// What the load decodes with (`drafting`).
     drafting: serde_json::Value,
     engine: EngineClient,
@@ -333,10 +369,29 @@ async fn health(State(identity): State<Identity>) -> Response {
 }
 
 async fn models(State(identity): State<Identity>) -> Json<serde_json::Value> {
-    Json(json!({
+    Json(models_list(&identity.model, identity.context_tokens, identity.weights, identity.tools))
+}
+
+/// The served model as `/v1/models` lists it: OpenAI's row, with what the
+/// load knows of it: the context it serves (`context_length`, in tokens),
+/// its weights' bytes and parameters, the encoding most of their bytes are
+/// in (`quantization`, as GGUF tooling names it: `Q4_0`, `TQ1_0`), and
+/// whether its chat template takes tools.
+fn models_list(model: &str, context_tokens: u64, weights: Weights, tools: bool) -> serde_json::Value {
+    json!({
         "object": "list",
-        "data": [{"id": identity.model, "object": "model", "created": 0, "owned_by": "magnitude"}],
-    }))
+        "data": [{
+            "id": model,
+            "object": "model",
+            "created": 0,
+            "owned_by": "magnitude",
+            "context_length": context_tokens,
+            "bytes": weights.bytes,
+            "parameters": weights.parameters,
+            "quantization": weights.encoding.map(|encoding| encoding.ggml_name()),
+            "tools": tools,
+        }],
+    })
 }
 
 async fn memory(State(identity): State<Identity>) -> Response {
@@ -360,7 +415,7 @@ fn main() {
 
 fn start() {
     if std::env::args().nth(1).as_deref() == Some(WORKER_ARGUMENT) {
-        if let Err(error) = log_to_stderr() {
+        if let Err(error) = log_to_stderr().and_then(|()| place_worker_program_store()) {
             eprintln!("magnitude-engine: {error}");
             std::process::exit(1);
         }
@@ -387,9 +442,28 @@ fn start() {
     }
 }
 
+/// A worker process's program store, placed where its parent's is: the
+/// parent starts it with `--program-store DIR` after the worker argument
+/// where it was given one, and with nothing else.
+fn place_worker_program_store() -> Result<(), String> {
+    let mut args = std::env::args().skip(2);
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => Ok(()),
+        (Some(PROGRAM_STORE), Some(root), None) => {
+            seismic::ProgramStore::place_user(PathBuf::from(root));
+            Ok(())
+        }
+        _ => Err(format!("a worker takes {PROGRAM_STORE} DIR alone")),
+    }
+}
+
 fn run() -> Result<(), String> {
     let load_started = Instant::now();
     let options = parse()?;
+    // Before anything opens the store: discovery reads its probe answers.
+    if let Some(root) = &options.program_store {
+        seismic::ProgramStore::place_user(root.clone());
+    }
     let _telemetry = Telemetry::open(&options.telemetry_endpoint);
     log_to_stderr()?;
     let mut service = standard_service_limits();
@@ -436,6 +510,7 @@ fn run() -> Result<(), String> {
     );
     let geometry = &resolved.host.definition().decoder;
     let (context_tokens, vocabulary) = (geometry.context_limit, geometry.vocabulary);
+    let (weights, tools) = (resolved.host.weights(), resolved.host.template_inspection().tools);
     let drafting = drafting(&resolved.manifest)?;
     let worker_started = Instant::now();
     let mut reported = None;
@@ -443,6 +518,9 @@ fn run() -> Result<(), String> {
         std::env::current_exe().map_err(|error| format!("locating this executable: {error}"))?,
     );
     worker.arg(WORKER_ARGUMENT);
+    if let Some(root) = &options.program_store {
+        worker.arg(PROGRAM_STORE).arg(root);
+    }
     let ready = start_in_process(resolved, worker, |progress| {
         // Each step once; its measured progress repeats per unit and weight.
         let step = std::mem::discriminant(&progress);
@@ -462,6 +540,8 @@ fn run() -> Result<(), String> {
         model: options.served_model.clone(),
         context_tokens,
         vocabulary,
+        weights,
+        tools,
         drafting,
         engine: engine.clone(),
     };
@@ -488,12 +568,10 @@ fn run() -> Result<(), String> {
         .merge(magnitude_serving::router(serving));
     let runtime = seismic_threads_tokio::runtime().map_err(|error| error.to_string())?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind((options.host.as_str(), options.port))
-            .await
-            .map_err(|error| format!("binding {}:{}: {error}", options.host, options.port))?;
-        let address = listener
-            .local_addr()
-            .map_err(|error| format!("reading bound listener address: {error}"))?;
+        // Bound once the engine can answer: the address, or the socket's
+        // file, exists only for an engine that serves.
+        let listener = options.endpoint.bind().await?;
+        let address = listener.reached_at()?;
         eprintln!(
             "magnitude-engine: model={} path=native backend={} context={} vocabulary={}",
             options.served_model,
@@ -501,13 +579,35 @@ fn run() -> Result<(), String> {
             context_tokens,
             vocabulary,
         );
-        eprintln!("magnitude-engine: serving http://{address}/v1/chat/completions");
+        eprintln!("magnitude-engine: serving {address}/v1/chat/completions");
         eprintln!(
             "magnitude-engine: load to serving in {:.2} s",
             load_started.elapsed().as_secs_f64()
         );
-        axum::serve(listener, app)
-            .await
-            .map_err(|error| error.to_string())
+        listener.serve(app).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnitude_artifacts::gguf::Encoding;
+
+    /// The row carries what a client chooses and sizes a model by: the
+    /// context served, the weights' bytes, parameters and quantization, and
+    /// whether the template takes tools, beside OpenAI's fields.
+    #[test]
+    fn the_models_row_states_the_load() {
+        let weights = Weights { bytes: 1_044_381_696, parameters: 1_742_000_000, encoding: Some(Encoding::Q4_0) };
+        assert_eq!(
+            models_list("LFM3-1.7B-QAD-Q4_0", 4096, weights, true),
+            json!({"object": "list", "data": [{
+                "id": "LFM3-1.7B-QAD-Q4_0", "object": "model", "created": 0, "owned_by": "magnitude",
+                "context_length": 4096, "bytes": 1_044_381_696u64, "parameters": 1_742_000_000u64,
+                "quantization": "Q4_0", "tools": true,
+            }]})
+        );
+        let unlisted = Weights { bytes: 0, parameters: 0, encoding: None };
+        assert_eq!(models_list("m", 1, unlisted, false)["data"][0]["quantization"], serde_json::Value::Null);
+    }
 }

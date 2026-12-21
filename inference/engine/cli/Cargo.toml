@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8.9"
 futures-util.workspace = true
+# The served model's weights as `/v1/models` lists them.
+magnitude-artifacts = { path = "../artifacts" }
 magnitude-engine = { path = ".." }
 magnitude-executor = { path = "../executor" }
 magnitude-serving = { path = "../serving" }
@@ -22,6 +24,13 @@ seismic-threads.workspace = true
 seismic-threads-tokio.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
+
+# The Unix socket's user (`endpoint`).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[build-dependencies]
+seismic-os.workspace = true
 
 [lints]
 workspace = true

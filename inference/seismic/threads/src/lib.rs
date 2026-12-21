@@ -29,7 +29,7 @@
     reason = "the one place the engine starts a thread or a runtime"
 )]
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub mod affinity;
 pub mod pool;
 

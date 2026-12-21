@@ -17,7 +17,7 @@
 //! inlined once like any include, and may include only other library files.
 use crate::checked::{
     CheckFailure, CheckedModule, NativeImplementation, SourceError, SourceFile, SourceSet,
-    check_source_cpu_only, check_source_with,
+    check_source_reading, check_source_with,
 };
 use std::borrow::Cow;
 use crate::ids::EntryId;
@@ -296,13 +296,14 @@ pub fn check_with_assets(
                 Ok(Some(Cow::Owned(source)))
             },
         ),
-        NativeAssets::CpuOnly => check_source_cpu_only(
+        NativeAssets::CpuOnly => check_source_reading(
             sources,
             &mut |_entry: &str, native: &NativeImplementation| -> Result<_, LoadError> {
                 let ReadAsset { source, files } = read_asset(native, base, roots, &[])?;
                 captured.push(files);
                 Ok(Some(Cow::Owned(source)))
             },
+            crate::registry::Backends::only(BackendName::Cpu),
         ),
     };
     let module = result.map_err(|failure| match failure {

@@ -15,6 +15,7 @@
 //! threads, which is why the handles below are `Send + Sync`.
 
 use libloading::Library;
+use seismic_lang::registry::{BackendName, Backends};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
@@ -342,10 +343,18 @@ static DRIVER: OnceLock<Result<Arc<Driver>, String>> = OnceLock::new();
 
 impl Driver {
     /// The process-wide driver, loaded on first use. A host without a usable
-    /// driver reports the loader's message.
+    /// driver reports the loader's message; a system NVIDIA ships no driver
+    /// for loads none, as its build carries no CUDA source
+    /// (`seismic_lang::registry::Backends::of_system`).
     pub fn load() -> Result<Arc<Self>, String> {
         DRIVER
-            .get_or_init(|| Self::load_library().map(Arc::new))
+            .get_or_init(|| {
+                let system = std::env::consts::OS;
+                if !Backends::of_system(system).contains(BackendName::Cuda) {
+                    return Err(format!("CUDA driver unavailable: CUDA does not run on {system}"));
+                }
+                Self::load_library().map(Arc::new)
+            })
             .clone()
     }
 

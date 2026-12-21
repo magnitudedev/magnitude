@@ -334,7 +334,7 @@ unsafe fn sent(info: *const libc::siginfo_t) -> bool {
     let code = unsafe { (*info).si_code };
     // Linux marks a sent signal with a code of at most 0 (`SI_USER`,
     // `SI_TKILL`, `SI_QUEUE`); Darwin with `SI_USER` and `SI_QUEUE`.
-    if cfg!(target_os = "linux") { code <= 0 } else { code == 0x10001 || code == 0x10002 }
+    if cfg!(linux_kernel) { code <= 0 } else { code == 0x10001 || code == 0x10002 }
 }
 
 /// The monotonic clock, read signal-safely.

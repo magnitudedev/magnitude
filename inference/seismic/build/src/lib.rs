@@ -532,7 +532,12 @@ mod internals {
 
         match mode {
             EmitMode::Bundle => {
-                let encoded = seismic_lang::bundle::encode_checked_bundle(checked);
+                // Every backend's sources are checked, on every host; the
+                // bundle carries those of the backends its system forms or
+                // runs, a bundle built for no target every backend's.
+                let carried = std::env::var("CARGO_CFG_TARGET_OS")
+                    .map_or(registry::Backends::ALL, |system| registry::Backends::of_system(&system));
+                let encoded = seismic_lang::bundle::encode_checked_bundle(&checked.clone().carrying(carried));
                 let _ = resolve_native_assets(checked, &loaded.assets, &output, true)?;
                 let mut identity_hasher = Sha256::new();
                 identity_hasher.update(&encoded);

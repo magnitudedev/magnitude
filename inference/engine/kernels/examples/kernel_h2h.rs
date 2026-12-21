@@ -247,7 +247,7 @@ fn start() {
     // held so the device opened next runs on exactly `threads` participants;
     // what it holds of its own is charged to a tally of host RAM's.
     let host = std::sync::Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
-    let pool = seismic_cpu::open_host(threads, host).expect("the host pool");
+    let pool = seismic_cpu::open_host(threads, None, host).expect("the host pool");
     assert_eq!(pool.executor.workers(), threads.get(), "the pool has the asked participants");
     let device = seismic::Devices::discover(&[]).unwrap().open_backend(BackendName::Cpu).expect("the CPU device");
     let charges = seismic::Charges::tally(&device);

@@ -89,7 +89,7 @@ mod platform {
 
     /// Whether `path` is on a FAT filesystem: `MSDOS_SUPER_MAGIC`, which
     /// Linux's `msdos` and `vfat` drivers report alike (exFAT has its own).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn fat(path: &Path) -> std::io::Result<bool> {
         let path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -100,7 +100,7 @@ mod platform {
         Ok(status.f_type as i64 == libc::MSDOS_SUPER_MAGIC as i64)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     pub(super) fn fat(_: &Path) -> std::io::Result<bool> {
         Ok(false)
     }

@@ -10,7 +10,7 @@ use crate::families;
 use crate::options::InputModalities;
 use magnitude_artifacts::{
     ImageProcessor, InputLayout, Package, PackageIdentity, TokenId, TokenizerPayload,
-    gguf::{Directory, Value},
+    gguf::{Directory, Value, Weights},
 };
 use magnitude_chat::{
     ByteBpeTokenizer, SpecialTokens, TemplateBundle, TemplateInspection,
@@ -33,6 +33,8 @@ pub struct HostArtifacts {
     package_identity: PackageIdentity,
     model_path: PathBuf,
     model_size_bytes: u64,
+    /// What the target's tensors hold.
+    weights: Weights,
     model_name: Option<String>,
     model_architecture: Option<String>,
     family: &'static dyn ModelFamily,
@@ -349,6 +351,7 @@ impl HostArtifacts {
             .path()
             .to_owned();
         let model_size_bytes = target.sources().map(|source| source.size()).sum();
+        let weights = directory.weights();
         let model_name = text("general.name");
         let model_architecture = text("general.architecture");
         drop(package);
@@ -356,6 +359,7 @@ impl HostArtifacts {
             package_identity,
             model_path,
             model_size_bytes,
+            weights,
             model_name,
             model_architecture,
             family,
@@ -406,6 +410,12 @@ impl HostArtifacts {
 
     pub fn model_size_bytes(&self) -> u64 {
         self.model_size_bytes
+    }
+
+    /// What the target's tensors hold: its weights' bytes and parameters,
+    /// and the encoding most of their bytes are in.
+    pub fn weights(&self) -> Weights {
+        self.weights
     }
 
     pub fn model_name(&self) -> Option<&str> {

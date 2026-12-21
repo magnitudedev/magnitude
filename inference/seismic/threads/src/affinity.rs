@@ -1,4 +1,5 @@
-//! Process-wide Linux CPU affinity coordination shared by `seismic-discovery`
+//! Process-wide CPU affinity coordination on the Linux kernel (Linux and
+//! Android) shared by `seismic-discovery`
 //! (`place_process`, `pin`) and `seismic-cpu` (`Workers` physical-core pinning).
 //!
 //! A single [`PLACEMENT`] lock serializes process-wide placement updates
@@ -276,34 +277,28 @@ pub fn allowed_cpus() -> Result<BTreeSet<usize>, std::io::Error> {
     }
 }
 
-/// Scans the calling thread's current affinity mask, grouping allowed CPUs by
-/// `(physical_package_id, die_id, core_id)` in ascending CPU order: each entry holds
-/// `(primary_cpu, allowed_smt_siblings)`. Returns `None` if `sched_getaffinity`
-/// fails.
+/// The calling thread's allowed CPUs ([`allowed_cpus`]) grouped into
+/// physical cores ([`cores_and_siblings`], by the kernel's
+/// `thread_siblings_list`). Returns `None` if `sched_getaffinity` fails.
 fn allowed_cores_and_siblings() -> Option<Vec<(usize, Vec<usize>)>> {
     let allowed = allowed_cpus().ok()?;
-    let mut keys: Vec<(u32, u32, u32)> = Vec::new();
+    Some(cores_and_siblings(allowed, |cpu| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()
+    }))
+}
+
+/// `allowed` grouped into physical cores in ascending CPU order, each entry
+/// `(primary_cpu, allowed_smt_siblings)`: CPUs whose hardware thread
+/// siblings (`siblings(cpu)`, the kernel's `thread_siblings_list`) begin at
+/// the same CPU are one core's. `core_id` is no key: on arm64 it restarts
+/// in every cluster, so it would fuse cores of different clusters into one
+/// with SMT siblings it does not have. A CPU whose list is unread or does
+/// not parse is a core of its own.
+fn cores_and_siblings(allowed: BTreeSet<usize>, siblings: impl Fn(usize) -> Option<String>) -> Vec<(usize, Vec<usize>)> {
+    let mut keys: Vec<usize> = Vec::new();
     let mut cores: Vec<(usize, Vec<usize>)> = Vec::new();
     for cpu in allowed {
-        let pkg = std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id"
-        ))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-        let die = std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/die_id"
-        ))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-        let core = std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{cpu}/topology/core_id"
-        ))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(cpu as u32);
-        let key = (pkg, die, core);
+        let key = siblings(cpu).and_then(|list| lowest_cpu(list.trim())).unwrap_or(cpu);
         if let Some(pos) = keys.iter().position(|&k| k == key) {
             cores[pos].1.push(cpu);
         } else {
@@ -311,7 +306,17 @@ fn allowed_cores_and_siblings() -> Option<Vec<(usize, Vec<usize>)>> {
             cores.push((cpu, Vec::new()));
         }
     }
-    Some(cores)
+    cores
+}
+
+/// The lowest CPU of a kernel CPU list (`0-3,8,10-11`), none where a part
+/// does not parse.
+fn lowest_cpu(list: &str) -> Option<usize> {
+    list.split(',')
+        .map(|part| part.split('-').next().and_then(|first| first.trim().parse::<usize>().ok()))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()
 }
 
 /// Returns `count` distinct physical-core CPUs from the calling thread's
@@ -357,6 +362,22 @@ pub fn physical_then_smt_cpus(physical: usize, max_total: usize) -> Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An arm64 phone (Tensor G6: two clusters' `core_id` both restart at
+    /// 0, no `die_id`) has seven cores and no SMT: each CPU lists itself as
+    /// its only sibling. An x86 part with SMT lists both threads of a core.
+    #[test]
+    fn cores_group_by_thread_siblings_not_by_core_id() {
+        let every: BTreeSet<usize> = (0..7).collect();
+        let phone = cores_and_siblings(every.clone(), |cpu| Some(format!("{cpu}\n")));
+        assert_eq!(phone, (0..7).map(|cpu| (cpu, Vec::new())).collect::<Vec<_>>());
+        let smt = cores_and_siblings((0..8).collect(), |cpu| Some(format!("{},{}\n", cpu % 4, cpu % 4 + 4)));
+        assert_eq!(smt, (0..4).map(|cpu| (cpu, vec![cpu + 4])).collect::<Vec<_>>());
+        let ranges = cores_and_siblings((0..4).collect(), |cpu| Some(if cpu < 2 { "0-1".into() } else { "2-3".into() }));
+        assert_eq!(ranges, vec![(0, vec![1]), (2, vec![3])]);
+        let unread = cores_and_siblings(every, |cpu| (cpu != 3).then(|| "garbage".into()));
+        assert_eq!(unread, (0..7).map(|cpu| (cpu, Vec::new())).collect::<Vec<_>>());
+    }
 
     #[test]
     fn physical_then_smt_selects_only_allowed_siblings_of_chosen_cores() {

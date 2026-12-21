@@ -15,9 +15,11 @@
 //! the store's one thread, in turn with every other.
 //!
 //! Every process has one store, the user's ([`ProgramStore::user`]): a
-//! [`DirectoryStore`] in the user's cache directory, which every process of
-//! the user shares, so no process forms a program another formed (in memory
-//! where the user has no cache directory). It holds
+//! [`DirectoryStore`] in the directory the process's embedder names
+//! ([`ProgramStore::place_user`]: an Android app's, which has no home), else
+//! in the user's cache directory, which every process of the user shares,
+//! so no process forms a program another formed (in memory where neither
+//! names a directory). It holds
 //! the programs, and the probe answers devices are opened with, which
 //! eviction keeps. A device opened without naming a store forms through it;
 //! a test that observes its own compiles names one of its own
@@ -139,14 +141,32 @@ impl ProgramStore {
     }
 
     /// The user's store, the one store of the process, opened once: a
-    /// directory store of [`DEFAULT_CAPACITY`] under `seismic/programs` in
-    /// the user's cache directory ([`cache_directory`]), which every
-    /// process of the user shares. A device opened without naming a store
-    /// forms through it. Where the user has no cache directory, or it
-    /// refuses the store, the same one store keeps its bytes in memory
-    /// ([`user_store`]).
+    /// directory store of [`DEFAULT_CAPACITY`] in the directory the embedder
+    /// placed it in ([`ProgramStore::place_user`]), else under
+    /// `seismic/programs` in the user's cache directory
+    /// ([`cache_directory`]), which every process of the user shares. A
+    /// device opened without naming a store forms through it. Where neither
+    /// names a directory, or it refuses the store, the same one store keeps
+    /// its bytes in memory ([`user_store`]).
     pub fn user() -> Arc<Self> {
-        USER.0.clone()
+        user().0.clone()
+    }
+
+    /// Place the user's store ([`ProgramStore::user`]) in the directory
+    /// `root`, the embedder's, before anything of the process uses the
+    /// store: for an embedder whose processes have no cache directory of
+    /// the user's (an Android app has no home), or keep their programs
+    /// apart. Every process that forms programs for it places the store
+    /// alike (an engine's worker processes are started with the place).
+    ///
+    /// # Panics
+    /// Where the process already opened its store: placed twice, or after
+    /// a device or the measurement job used it.
+    pub fn place_user(root: PathBuf) {
+        let placed = user_store(Some(root));
+        if USER.set(placed).is_err() {
+            panic!("invariant violated: the user's program store is placed before the process first uses it, once");
+        }
     }
 
     /// How many stores of the entry pointer `key` have ended in this
@@ -213,26 +233,33 @@ impl ProgramStore {
     }
 }
 
-/// The user's store ([`ProgramStore::user`]), and the directory store in
-/// the user's cache directory that keeps its bytes, none where they are
-/// held in memory.
-static USER: std::sync::LazyLock<(Arc<ProgramStore>, Option<Arc<DirectoryStore>>)> =
-    std::sync::LazyLock::new(|| user_store(cache_directory(&Process)));
+/// The user's store ([`ProgramStore::user`]), and the directory store that
+/// keeps its bytes, none where they are held in memory: placed by the
+/// embedder ([`ProgramStore::place_user`]) or, at the first use, in the
+/// user's cache directory.
+type UserStore = (Arc<ProgramStore>, Option<Arc<DirectoryStore>>);
+
+static USER: std::sync::OnceLock<UserStore> = std::sync::OnceLock::new();
+
+/// [`USER`], opened under `seismic/programs` in the user's cache directory
+/// where no embedder placed it first.
+fn user() -> &'static UserStore {
+    USER.get_or_init(|| user_store(cache_directory(&Process).map(|cache| cache.join("seismic").join("programs"))))
+}
 
 /// The directory store that keeps the user's store on disk, none where it
 /// is kept in memory.
 pub(crate) fn user_on_disk() -> Option<&'static DirectoryStore> {
-    USER.1.as_deref()
+    user().1.as_deref()
 }
 
-/// The user's store kept under `seismic/programs` in `cache`, with that
-/// directory store; where there is no `cache`, or the directory does not
-/// open (refused, read-only, a full disk), kept in memory, with none. In
-/// memory, every claim, wait and count works as on disk and each program
-/// forms once in the process, and every process forms its programs again.
-fn user_store(cache: Option<PathBuf>) -> (Arc<ProgramStore>, Option<Arc<DirectoryStore>>) {
-    let directory = cache.and_then(|cache| {
-        let root = cache.join("seismic").join("programs");
+/// The user's store kept in the directory `root`, with that directory
+/// store; where there is no `root`, or the directory does not open
+/// (refused, read-only, a full disk), kept in memory, with none. In memory,
+/// every claim, wait and count works as on disk and each program forms once
+/// in the process, and every process forms its programs again.
+fn user_store(root: Option<PathBuf>) -> UserStore {
+    let directory = root.and_then(|root| {
         DirectoryStore::open(root.clone(), DEFAULT_CAPACITY, directory::programs)
             .inspect_err(|error| {
                 tracing::error!(
@@ -518,6 +545,23 @@ mod tests {
         assert_eq!(cache(&local, Some(r"C:\Users\a\AppData\Local")), Some(PathBuf::from(r"C:\Users\a\AppData\Local")));
         assert_eq!(cache(&local, None), Some(PathBuf::from(r"D:\env\Local")));
         assert_eq!(cache(&[("XDG_CACHE_HOME", r"C:\xdg"), ("HOME", r"C:\home")], None), None);
+    }
+
+    /// A store placed in a directory ([`ProgramStore::place_user`]) keeps
+    /// its programs there, for every later process placed alike.
+    #[test]
+    fn a_placed_store_keeps_its_programs_in_its_directory() {
+        let root = std::env::temp_dir().join(format!("seismic-placed-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let key = ArtifactKey::of(&[b"placed".as_slice()]);
+        let (store, on_disk) = user_store(Some(root.clone()));
+        assert!(on_disk.is_some(), "the directory opens");
+        store.put("ns", &key, b"bytes");
+        drop((store, on_disk));
+        let (later, _) = user_store(Some(root.clone()));
+        assert_eq!(later.get("ns", &key).as_deref(), Some(&b"bytes"[..]));
+        drop(later);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// With no cache directory anywhere, the user's store is kept in

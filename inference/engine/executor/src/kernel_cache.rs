@@ -4,8 +4,9 @@
 //! <dataDir>/cache/kernels`; `magnitude-harness` takes the same flag); without
 //! one, no tuning result is kept. The programs a load forms and the
 //! measurement job's probe results are not the cache's: every device forms
-//! through Seismic's one store of the process (`seismic::ProgramStore::user`),
-//! whichever cache a load names. The directory is a Seismic [`DirectoryStore`],
+//! through Seismic's one store of the process (`seismic::ProgramStore::user`,
+//! in the directory the host names with `magnitude-engine --program-store`,
+//! else the user's cache directory), whichever cache a load names. The directory is a Seismic [`DirectoryStore`],
 //! whose [`seismic_io::Store`] owns its files, their writes, locks and
 //! eviction: the cache is the engine's entries in it. Layout:
 //!

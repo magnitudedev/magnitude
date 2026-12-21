@@ -154,7 +154,7 @@ pub fn spawn_worker_child(
 fn cloexec_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     let mut fds = [0 as libc::c_int; 2];
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     {
         // SAFETY: `fds` is a valid 2-element array for `pipe2`.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -163,7 +163,7 @@ fn cloexec_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
         // SAFETY: `pipe2` succeeded and returned two newly owned descriptors.
         Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     {
         // SAFETY: `fds` is a valid 2-element array for `pipe`.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {

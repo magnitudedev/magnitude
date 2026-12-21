@@ -103,7 +103,7 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod platform {
     use seismic_topology::VolumeId;
     use std::os::unix::fs::MetadataExt;
@@ -240,7 +240,7 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[test]
     fn filesystem_uuid_tolerates_missing_sysfs_block_entry() {
         let missing = std::env::temp_dir().join(format!("seismic-missing-block-{}", std::process::id()));

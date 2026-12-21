@@ -283,6 +283,7 @@ pub(crate) fn open(
                 device,
             } = seismic_cpu::open_host(
                 topology.host().processors.cores().map_err(|reason| OpenError::Unavailable { selector, reason })?,
+                topology.host().processors.performance_cpus(),
                 memory.store(Contract::DeviceOnly),
             )
             .map_err(OpenError::Backend)?;

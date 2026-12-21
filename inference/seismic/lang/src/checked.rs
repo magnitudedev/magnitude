@@ -23,7 +23,7 @@ pub use crate::entry::TensorAccess;
 use crate::entry::{ElementBindings, LogicalEntry, ResultClass};
 pub use crate::expr::CmpOp;
 use crate::ids::{EntryContent, EntryId, ModuleHash, RepresentationId, StableEntryId};
-use crate::registry::{self, BackendName, RepresentationAccess, RepresentationKind};
+use crate::registry::{self, BackendName, Backends, RepresentationAccess, RepresentationKind};
 use crate::span::Span;
 use crate::types::DType;
 use serde::{Deserialize, Serialize};
@@ -364,31 +364,29 @@ pub fn check_source(sources: SourceSet) -> Result<CheckedModule, SourceError> {
 /// generated code is derived from the source read, and every declared
 /// parameter must be read by it or by the declaration. The only
 /// source-side constructor of a [`CheckedModule`].
-/// Like [`check_source_with`], but skips reading and source-deriving GPU
-/// native implementations (checking only `.seismic` declarations and CPU
-/// native assets). Used by `source::NativeAssets::CpuOnly`.
-pub(crate) fn check_source_cpu_only<E>(
-    sources: SourceSet,
-    read: &mut NativeReader<'_, E>,
-) -> Result<CheckedModule, CheckFailure<E>> {
-    let sources = sources
-        .canonicalized()
-        .map_err(|diagnostics| CheckFailure::Source(SourceError::new(diagnostics)))?;
-    let (module, assets) = internals::check_cpu_only(sources, read)?;
-    let mut checked = CheckedModule::decoded(module);
-    checked.assets = assets;
-    Ok(checked)
-}
-
 pub fn check_source_with<E>(
     sources: SourceSet,
     read: &mut NativeReader<'_, E>,
 ) -> Result<CheckedModule, CheckFailure<E>> {
+    check_source_reading(sources, read, Backends::ALL)
+}
+
+/// [`check_source_with`], reading the native sources of `reading` alone:
+/// another backend's implementations are checked as declared, without a
+/// source or what one derives, and the module carries `reading`'s sources
+/// alone ([`CheckedModule::carried`]). Used by
+/// `source::NativeAssets::CpuOnly` and by a bundle carrying some backends'
+/// sources (`crate::bundle::check_bundle_sources`).
+pub(crate) fn check_source_reading<E>(
+    sources: SourceSet,
+    read: &mut NativeReader<'_, E>,
+    reading: Backends,
+) -> Result<CheckedModule, CheckFailure<E>> {
     let sources = sources
         .canonicalized()
         .map_err(|diagnostics| CheckFailure::Source(SourceError::new(diagnostics)))?;
-    let (module, assets) = internals::check(sources, read)?;
-    let mut checked = CheckedModule::decoded(module);
+    let (module, assets) = internals::check(sources, read, reading)?;
+    let mut checked = CheckedModule::decoded(module, reading);
     checked.assets = assets;
     Ok(checked)
 }
@@ -414,6 +412,9 @@ pub struct CheckedModule {
     /// (`decode_checked_bundle`), so a process holds none of them on its
     /// heap: they are most of a bundle, and a process reads one backend's.
     pub(crate) assets: std::collections::BTreeMap<(EntryId, BackendName), Cow<'static, str>>,
+    /// The backends whose native sources the module carries: no other
+    /// backend's implementation has its asset ([`CheckedModule::carrying`]).
+    carried: Backends,
     /// Each native implementation's declarations at element bindings, one
     /// per vector of the values of the element reads it makes at bindings
     /// asked for, formed when first asked for (`native_implementation_at`).
@@ -580,8 +581,26 @@ impl CheckedModule {
                 backend.as_str()
             ));
         }
+        if !self.carried.contains(backend) {
+            return Err(format!("the module carries no `{}` source", backend.as_str()));
+        }
         self.assets.insert((entry, backend), source);
         Ok(())
+    }
+
+    /// The backends whose native sources the module carries.
+    pub fn carried(&self) -> Backends {
+        self.carried
+    }
+
+    /// The module holding the native sources of `backends` alone, of those
+    /// it holds: what a build for a system embeds of a module checked from
+    /// every backend's sources ([`Backends::of_system`]).
+    pub fn carrying(mut self, backends: Backends) -> Self {
+        self.carried = self.carried.intersection(backends);
+        let carried = self.carried;
+        self.assets.retain(|(_, backend), _| carried.contains(*backend));
+        self
     }
 
     /// The native source `entry` declares for `backend`, with the module
@@ -607,7 +626,7 @@ impl CheckedModule {
     /// The bundle decoder's constructor: a module the build's checker
     /// produced, decoded and structurally validated by
     /// [`crate::bundle::decode_checked_bundle`].
-    pub(crate) fn decoded(inner: internals::Module) -> Self {
+    pub(crate) fn decoded(inner: internals::Module, carried: Backends) -> Self {
         let bound = inner
             .native_implementations
             .iter()
@@ -616,6 +635,7 @@ impl CheckedModule {
         Self {
             inner: Arc::new(inner),
             assets: Default::default(),
+            carried,
             bound,
         }
     }
@@ -4995,17 +5015,10 @@ pub(crate) mod internals {
     pub(crate) fn check<E>(
         sources: SourceSet,
         read: &mut super::NativeReader<'_, E>,
+        reading: crate::registry::Backends,
     ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
         let id = ModuleId::fresh();
-        crate::check::check_closed(sources, id, ProgramId::fresh(), read, false)
-    }
-
-    pub(crate) fn check_cpu_only<E>(
-        sources: SourceSet,
-        read: &mut super::NativeReader<'_, E>,
-    ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
-        let id = ModuleId::fresh();
-        crate::check::check_closed(sources, id, ProgramId::fresh(), read, true)
+        crate::check::check_closed(sources, id, ProgramId::fresh(), read, reading)
     }
 
     impl Module {

@@ -2015,3 +2015,24 @@ fn vulkan_report_executor_identity_matches_built_topology_for_gpu_and_cpu() {
         );
     }
 }
+
+/// A hybrid part's performance cores' CPUs the process may run on are the
+/// CPUs its pool is kept on: the phone's (Tensor G6: two efficiency cores,
+/// CPUs 0 and 1, and five performance cores, CPUs 2 to 6) are 2 to 6, and
+/// those it may not run on are left out. None where every allowed CPU is a
+/// performance core's (no part to keep the pool off), or none is.
+#[test]
+fn a_hybrid_part_keeps_its_pool_on_its_performance_cpus() {
+    use crate::processors::{Core, MemoryNode, Processors};
+    use std::num::NonZeroUsize;
+    let phone = |allowed: std::ops::Range<usize>, performance: fn(usize) -> bool| {
+        let cores = (0..7).map(|cpu| Core { threads: vec![cpu], performance: performance(cpu) }).collect();
+        let nodes = vec![MemoryNode { id: 0, memory: true, cores }];
+        Processors::new(nodes, allowed.collect(), NonZeroUsize::new(7).unwrap()).unwrap()
+    };
+    assert_eq!(phone(0..7, |cpu| cpu >= 2).performance_cpus(), Some(vec![2, 3, 4, 5, 6]));
+    assert_eq!(phone(0..5, |cpu| cpu >= 2).performance_cpus(), Some(vec![2, 3, 4]));
+    assert_eq!(phone(2..7, |cpu| cpu >= 2).performance_cpus(), None, "every allowed CPU is a performance core's");
+    assert_eq!(phone(0..7, |_| true).performance_cpus(), None);
+    assert_eq!(phone(0..7, |_| false).performance_cpus(), None);
+}

@@ -5,6 +5,7 @@
 //! formation code differs from the one that compiled it.
 
 fn main() {
+    seismic_os::declare();
     println!(
         "cargo:rustc-env=SEISMIC_FORMATION_BUILD={}",
         magnitude_source_identity::of_closure(env!("CARGO_PKG_NAME"))

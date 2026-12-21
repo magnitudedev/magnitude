@@ -126,7 +126,7 @@ fn a_burst_of_file_misses_across_one_steps_layers_lands_every_one() {
 /// 20 µs each (below the default slack, as a rest priced where looks are
 /// cheap is: `requests::Rest`), on the host's clock. The default slack
 /// (50 µs) lengthens a rest beyond it and the precise rest is shorter.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 #[test]
 fn the_request_services_rests_last_what_they_ask() {
     let rests = || {

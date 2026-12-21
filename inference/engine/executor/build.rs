@@ -11,6 +11,7 @@ const GPU_SHADER_DIRS: &[&str] = &[
 ];
 
 fn main() {
+    seismic_os::declare();
     println!(
         "cargo:rustc-env=MAGNITUDE_EXECUTOR_RUST_BUILD={}",
         magnitude_source_identity::of_closure_excluding_paths(env!("CARGO_PKG_NAME"), GPU_SHADER_DIRS)

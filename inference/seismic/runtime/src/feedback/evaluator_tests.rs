@@ -485,7 +485,7 @@ lower probe(indices: &tensor[64] i32, later: &tensor[64] i32, input: &tensor[1] 
 fn cpu_public_evaluator_selects_and_executes_an_independent_body() {
     let tally = seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam);
     let charge: std::sync::Arc<dyn seismic_memory::entry::Entry> = std::sync::Arc::new(tally.clone());
-    let opened = seismic_cpu::open_host(crate::backends::host_cores().unwrap(), std::sync::Arc::new(tally)).unwrap();
+    let opened = seismic_cpu::open_host(crate::backends::host_cores().unwrap(), None, std::sync::Arc::new(tally)).unwrap();
     let programs: seismic_cpu::CpuPrograms = std::sync::Arc::new(crate::formation::ProgramFormer::new(
         seismic_cpu::toolchain::CpuToolchain::new(&opened.device),
         crate::artifacts::ProgramStore::user(),

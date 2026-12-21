@@ -17,9 +17,13 @@ publishing, so a change lands only once `mrig check` passes.
 OS (memory mapping, symbols, threads, files, processes) is checked for Windows by cross-compiling
 the shipped binaries' whole dependency tree: `bun run check:windows` (needs
 `rustup target add x86_64-pc-windows-gnu` and a MinGW-w64 C compiler for the native build scripts,
-`brew install mingw-w64` on macOS). Each OS call has one owner with an implementation per platform
-(host memory and program code pages: `seismic-memory`; the C library functions programs call:
-`seismic-cpu`'s `library`), never a call guarded at its use.
+`brew install mingw-w64` on macOS), and for Android by `bun run check:android` (needs
+`rustup target add aarch64-linux-android` and the Android NDK in `ANDROID_NDK_HOME`). Each OS call
+has one owner with an implementation per platform (host memory and program code pages:
+`seismic-memory`; the C library functions programs call: `seismic-cpu`'s `library`; file locks:
+`seismic-io`'s `store`), never a call guarded at its use. What the Linux kernel offers Linux and
+Android alike is gated `linux_kernel` (`seismic-os`); `target_os = "linux"` is for what Android
+forbids (io_uring, NUMA memory policy) or lacks (glibc, desktop GPU drivers).
 
 ## Autonomy
 

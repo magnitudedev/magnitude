@@ -107,6 +107,22 @@ impl Processors {
             .count()
     }
 
+    /// The CPUs of the performance cores the process may run on, ascending,
+    /// where they are not every CPU it may run on (a hybrid part's, its
+    /// efficiency cores left out): the CPUs a pool of its performance cores
+    /// is kept on. None where every CPU it may run on is a performance core's,
+    /// or none is.
+    pub fn performance_cpus(&self) -> Option<Vec<usize>> {
+        let cpus = self
+            .nodes
+            .iter()
+            .flat_map(|node| &node.cores)
+            .filter(|core| core.performance)
+            .flat_map(|core| self.allowed_threads(core))
+            .collect::<BTreeSet<_>>();
+        (!cpus.is_empty() && cpus.len() < self.allowed.len()).then(|| cpus.into_iter().collect())
+    }
+
     /// The CPUs this process may keep busy at once.
     pub fn quota(&self) -> NonZeroUsize {
         self.quota

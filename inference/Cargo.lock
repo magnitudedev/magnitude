@@ -2304,11 +2304,14 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "libc",
+ "magnitude-artifacts",
  "magnitude-engine",
  "magnitude-executor",
  "magnitude-serving",
  "magnitude-state",
  "seismic",
+ "seismic-os",
  "seismic-threads",
  "seismic-threads-tokio",
  "serde_json",
@@ -2343,6 +2346,7 @@ dependencies = [
  "seismic-io",
  "seismic-lang",
  "seismic-native-library",
+ "seismic-os",
  "seismic-std",
  "seismic-threads",
  "serde",
@@ -2808,6 +2812,7 @@ name = "magnitude-service-utils"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "seismic-os",
  "seismic-threads",
  "serde",
  "serde_json",
@@ -4357,6 +4362,7 @@ dependencies = [
  "seismic-lang",
  "seismic-memory",
  "seismic-native-target",
+ "seismic-os",
  "seismic-threads",
  "seismic-topology",
  "sha2 0.11.0",
@@ -4398,6 +4404,7 @@ dependencies = [
  "seismic-metal",
  "seismic-native-cpu",
  "seismic-native-target",
+ "seismic-os",
  "seismic-threads",
  "seismic-topology",
  "seismic-vulkan",
@@ -4430,6 +4437,7 @@ name = "seismic-io"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "seismic-os",
  "seismic-threads",
  "serde_json",
  "tracing",
@@ -4475,6 +4483,7 @@ name = "seismic-memory"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "seismic-os",
  "seismic-threads",
  "seismic-topology",
  "windows-sys 0.61.2",
@@ -4530,6 +4539,7 @@ version = "0.1.0"
 dependencies = [
  "seismic-ir",
  "seismic-lang",
+ "seismic-os",
  "seismic-threads",
  "serde",
  "sha2 0.10.9",
@@ -4545,6 +4555,10 @@ dependencies = [
  "seismic-lang",
  "seismic-native-library",
 ]
+
+[[package]]
+name = "seismic-os"
+version = "0.1.0"
 
 [[package]]
 name = "seismic-python"
@@ -4599,6 +4613,7 @@ name = "seismic-threads"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "seismic-os",
 ]
 
 [[package]]

@@ -1,0 +1,11 @@
+[package]
+name = "seismic-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The operating-system families the engine's code is written against, which
+# each crate that calls the OS declares from its build script.
+
+[lints]
+workspace = true

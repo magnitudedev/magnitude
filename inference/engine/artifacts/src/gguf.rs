@@ -976,6 +976,17 @@ pub struct TensorDescriptor {
     pub nbytes: u64,
 }
 
+/// What a GGUF component's tensors hold: their bytes and their elements
+/// (the model's parameters), and the encoding the most of their bytes are in
+/// (the model's quantization, as GGUF tooling names its types), none where
+/// the component lists no tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Weights {
+    pub bytes: u64,
+    pub parameters: u64,
+    pub encoding: Option<Encoding>,
+}
+
 /// The directory of one GGUF component. For a single file it is that
 /// file's header. For a split GGUF it is the whole set: the first shard's
 /// metadata, every shard's tensors, and one data section that concatenates
@@ -1009,6 +1020,27 @@ impl Directory {
 
     pub fn tensor(&self, name: &str) -> Option<&TensorDescriptor> {
         self.tensors.iter().find(|tensor| tensor.name == name)
+    }
+
+    /// What the component's tensors hold ([`Weights`]).
+    pub fn weights(&self) -> Weights {
+        let mut by_encoding: Vec<(Encoding, u64)> = Vec::new();
+        let (mut bytes, mut parameters) = (0u64, 0u64);
+        for tensor in &self.tensors {
+            bytes += tensor.nbytes;
+            parameters += tensor.shape.iter().product::<u64>();
+            match by_encoding.iter_mut().find(|(encoding, _)| *encoding == tensor.encoding) {
+                Some((_, held)) => *held += tensor.nbytes,
+                None => by_encoding.push((tensor.encoding, tensor.nbytes)),
+            }
+        }
+        // The first of equals, in the order the directory lists them.
+        let encoding = by_encoding
+            .iter()
+            .rev()
+            .max_by_key(|(_, held)| *held)
+            .map(|&(encoding, _)| encoding);
+        Weights { bytes, parameters, encoding }
     }
 
     pub fn value(&self, name: &str) -> Option<&Value> {
@@ -1705,6 +1737,44 @@ impl GgufArtifact {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    /// A component's weights are its tensors' bytes and elements, and the
+    /// encoding most of their bytes are in, the first listed of equals.
+    #[test]
+    fn weights_sum_the_tensors_and_name_the_encoding_most_bytes_are_in() {
+        let tensor = |name: &str, shape: Vec<u64>, encoding, nbytes| TensorDescriptor {
+            name: name.into(),
+            shape,
+            encoding,
+            offset: 0,
+            nbytes,
+        };
+        let directory = |tensors| Directory {
+            version: 3,
+            byte_order: ByteOrder::Little,
+            alignment: 32,
+            data_offset: 0,
+            metadata: Vec::new(),
+            tensors,
+        };
+        let model = directory(vec![
+            tensor("token_embd.weight", vec![8, 64], Encoding::Q8_0, 544),
+            tensor("blk.0.attn_norm.weight", vec![64], Encoding::F32, 256),
+            tensor("blk.0.ffn_up.weight", vec![128, 64], Encoding::Q4_0, 4608),
+            tensor("blk.0.ffn_down.weight", vec![64, 128], Encoding::Q4_0, 4608),
+        ]);
+        assert_eq!(
+            model.weights(),
+            Weights { bytes: 544 + 256 + 2 * 4608, parameters: 512 + 64 + 2 * 8192, encoding: Some(Encoding::Q4_0) }
+        );
+        let even = directory(vec![
+            tensor("a", vec![32], Encoding::Q8_0, 34),
+            tensor("b", vec![32], Encoding::F16, 34 + 30),
+            tensor("c", vec![32], Encoding::Q8_0, 30),
+        ]);
+        assert_eq!(even.weights().encoding, Some(Encoding::Q8_0));
+        assert_eq!(directory(Vec::new()).weights(), Weights { bytes: 0, parameters: 0, encoding: None });
+    }
 
     fn temporary_directory(tag: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);

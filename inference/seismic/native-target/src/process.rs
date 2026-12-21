@@ -86,7 +86,7 @@ pub fn count_driver_memory<E>(
 /// What every counted device's driver holds for this process now. Read on
 /// Linux, where it is outside the resident set; macOS charges a device's
 /// memory to the footprint itself.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn driver_bytes() -> u64 {
     DRIVER_MEMORY
         .read()
@@ -147,7 +147,7 @@ impl ProcessMemory {
         {
             Some(macos::task_vm_info()?.phys_footprint)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         {
             let footprint = linux::footprint_bytes()?;
             SAMPLED_PEAK.fetch_max(footprint, std::sync::atomic::Ordering::Relaxed);
@@ -157,7 +157,7 @@ impl ProcessMemory {
         {
             Some(windows::own()?.PrivateUsage as u64)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "macos", linux_kernel, windows)))]
         None
     }
 
@@ -168,7 +168,7 @@ impl ProcessMemory {
     /// whole resident set, resident pages of mapped files included, which
     /// the footprint is not. Windows keeps the private commit's own mark
     /// (`PeakPagefileUsage`).
-    pub const PEAK_IS_SAMPLED: bool = cfg!(target_os = "linux");
+    pub const PEAK_IS_SAMPLED: bool = cfg!(linux_kernel);
 
     /// The most the footprint has been in the life of the process, in the
     /// footprint's own quantity: on macOS and Windows the system's mark
@@ -183,7 +183,7 @@ impl ProcessMemory {
         {
             macos::lifetime_peak_footprint()
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         {
             let now = Self::footprint_now()?;
             Some(now.max(SAMPLED_PEAK.load(std::sync::atomic::Ordering::Relaxed)))
@@ -192,7 +192,7 @@ impl ProcessMemory {
         {
             Some(windows::own()?.PeakPagefileUsage as u64)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "macos", linux_kernel, windows)))]
         None
     }
 
@@ -210,7 +210,7 @@ impl ProcessMemory {
         {
             macos::lifetime_peak_footprint()
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         {
             linux::peak_resident_bytes()
         }
@@ -218,7 +218,7 @@ impl ProcessMemory {
         {
             Self::footprint_peak()
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "macos", linux_kernel, windows)))]
         None
     }
 
@@ -234,7 +234,7 @@ impl ProcessMemory {
             reading.malloc_live_bytes = Some(macos::malloc_live_bytes());
             reading
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         {
             let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
                 return Self::default();
@@ -254,17 +254,17 @@ impl ProcessMemory {
         {
             Self { footprint_bytes: Self::footprint_now(), ..Self::default() }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "macos", linux_kernel, windows)))]
         Self::default()
     }
 }
 
 /// The most of the footprint's readings on a system that keeps no mark of
 /// it ([`ProcessMemory::footprint_peak`]).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 static SAMPLED_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod linux {
     /// The most the resident set has been in the life of the process
     /// (`VmHWM`): the kernel keeps no high-water mark of the anonymous part
@@ -591,7 +591,7 @@ pub enum ProcessFootprint {
 pub fn host_footprint(process: ProcessId) -> ProcessFootprint {
     #[cfg(target_os = "macos")]
     let bytes = macos::phys_footprint(process.0);
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let bytes = {
         let driver = if process == ProcessId::current() { driver_bytes() } else { 0 };
         std::fs::read_to_string(format!("/proc/{}/status", process.0))
@@ -600,7 +600,7 @@ pub fn host_footprint(process: ProcessId) -> ProcessFootprint {
     };
     #[cfg(windows)]
     let bytes = windows::of(process.0).map(|counters| counters.PrivateUsage as u64);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "macos", linux_kernel, windows)))]
     let bytes: Option<u64> = {
         let _ = process;
         None
@@ -675,7 +675,7 @@ mod tests {
         second.allocated(12);
         second.freed(30);
         assert_eq!(first.held_bytes(), 112);
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         assert!(driver_bytes() >= 112);
         drop((first, second));
         let again = count_driver_memory(key, measure).unwrap();
@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(count_driver_memory(other, || Err::<u64, _>("unlisted")).unwrap_err(), "unlisted");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[test]
     fn host_footprint_of_current_process_includes_driver_memory() {
         let _measuring = MEASURING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

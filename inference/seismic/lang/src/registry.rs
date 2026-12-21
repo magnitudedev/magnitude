@@ -253,6 +253,59 @@ impl BackendName {
     }
 }
 
+/// A set of backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Backends(u8);
+
+impl Backends {
+    pub const ALL: Backends = Backends(0b1111);
+
+    pub const fn only(backend: BackendName) -> Self {
+        Backends(Self::bit(backend))
+    }
+
+    /// The backends whose kernels a program built for `target_os` (Rust's
+    /// `target_os` name) forms or runs: the CPU's and Vulkan's on every
+    /// system (Vulkan's form on every host, whether or not one runs them),
+    /// Metal's on macOS, Apple's alone, and CUDA's where NVIDIA ships its
+    /// driver and compiler, Linux and Windows. The one statement of it: a
+    /// build carries the native sources of these backends alone
+    /// (`seismic-build`), and the CUDA driver loads where it states CUDA.
+    pub fn of_system(target_os: &str) -> Self {
+        BackendName::ALL
+            .into_iter()
+            .filter(|backend| match backend {
+                BackendName::Cpu | BackendName::Vulkan => true,
+                BackendName::Metal => target_os == "macos",
+                BackendName::Cuda => matches!(target_os, "linux" | "windows"),
+            })
+            .collect()
+    }
+
+    pub const fn contains(self, backend: BackendName) -> bool {
+        self.0 & Self::bit(backend) != 0
+    }
+
+    pub const fn intersection(self, other: Backends) -> Self {
+        Backends(self.0 & other.0)
+    }
+
+    /// The backends of the set, in [`BackendName::ALL`]'s order.
+    pub fn iter(self) -> impl Iterator<Item = BackendName> {
+        BackendName::ALL.into_iter().filter(move |backend| self.contains(*backend))
+    }
+
+    const fn bit(backend: BackendName) -> u8 {
+        1 << backend as u8
+    }
+}
+
+impl FromIterator<BackendName> for Backends {
+    fn from_iter<I: IntoIterator<Item = BackendName>>(backends: I) -> Self {
+        Backends(backends.into_iter().fold(0, |set, backend| set | Self::bit(backend)))
+    }
+}
+
 /// The bytes of a resident launch's barrier, at the start of its `sync`
 /// scratch buffer: four words, arrivals, departures, the give-up word and
 /// a pad (`seismic_grid` in the runtime's `native/metal_resident.h`).
@@ -4987,6 +5040,24 @@ pub(crate) mod internals {
 
 #[cfg(test)]
 mod tests {
+    use super::{BackendName, Backends};
+
+    /// A system's backends: the CPU's and Vulkan's everywhere, Metal's on
+    /// macOS alone, CUDA's on Linux and Windows alone.
+    #[test]
+    fn each_system_forms_the_backends_that_run_or_form_on_it() {
+        let of = |system| Backends::of_system(system).iter().collect::<Vec<_>>();
+        use BackendName::{Cpu, Cuda, Metal, Vulkan};
+        assert_eq!(of("linux"), [Cpu, Cuda, Vulkan]);
+        assert_eq!(of("windows"), [Cpu, Cuda, Vulkan]);
+        assert_eq!(of("macos"), [Cpu, Metal, Vulkan]);
+        assert_eq!(of("android"), [Cpu, Vulkan]);
+        assert_eq!(of("ios"), [Cpu, Vulkan]);
+        assert_eq!(Backends::ALL.iter().collect::<Vec<_>>(), BackendName::ALL);
+        assert_eq!(Backends::only(Metal).iter().collect::<Vec<_>>(), [Metal]);
+        assert_eq!(Backends::ALL.intersection(Backends::only(Cuda)), Backends::only(Cuda));
+    }
+
     #[test]
     fn relative_rounding_noise_covers_every_resident_representation() {
         let noise = |name: &str| {

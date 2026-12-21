@@ -72,12 +72,12 @@ pub(crate) use platform::low_memory_notification;
 
 /// The window of a Linux PSI trigger: PSI's sampling period (2 s), which an
 /// unprivileged trigger's window must be a multiple of.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(linux_kernel), allow(dead_code))]
 const PSI_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// One reading of a PSI file's cumulative stall time (`some total=`, in
 /// microseconds).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(linux_kernel), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StallReading {
     at: std::time::Instant,
@@ -96,7 +96,7 @@ struct StallReading {
 /// stall. However late a firing comes, one with stall time accrued across
 /// every window since the last is the same stall; one with none accrued
 /// since the last reading is no stall at all.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(linux_kernel), allow(dead_code))]
 #[derive(Default)]
 struct StallEdges {
     /// The last reading that saw stall time accrue, or that found a whole
@@ -107,7 +107,7 @@ struct StallEdges {
     standing: bool,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(linux_kernel), allow(dead_code))]
 impl StallEdges {
     /// The stall time `total` read at `at`, at a firing of the trigger
     /// (`fired`) or at [`Self::quiet_at`]: whether that is a new stall.
@@ -140,7 +140,7 @@ impl StallEdges {
 
 /// The cumulative stall time a PSI file's text reports: its `some` line's
 /// `total=`, in microseconds.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(linux_kernel), allow(dead_code))]
 fn stall_total(text: &str) -> Option<u64> {
     text.lines()
         .find_map(|line| line.strip_prefix("some "))?
@@ -298,7 +298,7 @@ mod platform {
 /// out of it, where `poll` reports it in error at once and for good) ends
 /// the watch on it: the triggers are set again on the files a sample reads
 /// now.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod platform {
     use super::{stall_total, StallEdges, Wake, PSI_WINDOW};
     use std::fs::File;
@@ -757,7 +757,7 @@ mod tests {
         let Some(events) = PressureEvents::open() else {
             // Only Linux may refuse this process its pressure triggers
             // (`platform::refused`).
-            assert!(cfg!(target_os = "linux"), "macOS and Windows always give pressure events");
+            assert!(cfg!(linux_kernel), "macOS and Windows always give pressure events");
             return;
         };
         let waker = events.waker();

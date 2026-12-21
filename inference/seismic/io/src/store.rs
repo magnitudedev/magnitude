@@ -53,8 +53,9 @@
 //! [`StoreError::UnsupportedVolume`]. Writers and removals stay serialized
 //! under record locks on every volume.
 //!
-//! **Locks.** Two levels, both `std::fs::File::lock`, which holds across
-//! threads (each through a file of its own) and processes alike, with strict
+//! **Locks.** Two levels, both whole-file advisory locks (`locks`: `flock`
+//! on Unix, `LockFileEx` on Windows), which hold across threads (each
+//! through a file of its own) and processes alike, with strict
 //! acquisition order (Level 1 before Level 2):
 //!
 //! - Level 1 — the store's lock (`.lock`): held shared ([`Shared`]) to read a
@@ -94,6 +95,85 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
+
+/// Whole-file advisory locks, the store's one way of taking them: shared
+/// or exclusive, held by an open file until it closes, across threads (each
+/// through a file of its own) and processes alike. On Unix, `flock(2)`,
+/// which every Unix the store runs on has (glibc, Apple's and Android's
+/// C libraries alike): the standard library's `File::lock` family takes it
+/// on Linux and Apple systems but refuses Android (`Unsupported`). On
+/// Windows, the standard library's (`LockFileEx`).
+mod locks {
+    use std::fs::{File, TryLockError};
+    use std::io;
+
+    #[cfg(unix)]
+    pub(super) fn exclusive(file: &File) -> io::Result<()> {
+        flock(file, libc::LOCK_EX)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn shared(file: &File) -> io::Result<()> {
+        flock(file, libc::LOCK_SH)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn try_exclusive(file: &File) -> Result<(), TryLockError> {
+        tried(flock(file, libc::LOCK_EX | libc::LOCK_NB))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn try_shared(file: &File) -> Result<(), TryLockError> {
+        tried(flock(file, libc::LOCK_SH | libc::LOCK_NB))
+    }
+
+    /// `flock(2)` of `file`'s descriptor, taken again where a signal
+    /// interrupted the wait.
+    #[cfg(unix)]
+    fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        loop {
+            // SAFETY: `file` owns a valid descriptor for the call's duration.
+            if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    /// A non-blocking lock's outcome: one another holder holds is
+    /// `WouldBlock` (`EWOULDBLOCK`).
+    #[cfg(unix)]
+    fn tried(result: io::Result<()>) -> Result<(), TryLockError> {
+        result.map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock => TryLockError::WouldBlock,
+            _ => TryLockError::Error(error),
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn exclusive(file: &File) -> io::Result<()> {
+        file.lock()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn shared(file: &File) -> io::Result<()> {
+        file.lock_shared()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn try_exclusive(file: &File) -> Result<(), TryLockError> {
+        file.try_lock()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn try_shared(file: &File) -> Result<(), TryLockError> {
+        file.try_lock_shared()
+    }
+}
 
 /// What a store operation failed with.
 #[derive(Debug)]
@@ -775,15 +855,15 @@ fn lock_record_under_store_lock(root: &Path, privacy: Privacy, record: &Path, ho
     let path = record_lock_path(&root.join(LOCKS), record);
     let file = open_lock_file(privacy, &path)?;
     match holding {
-        Holding::Exclusive => file.lock().map_err(|source| StoreError::io("lock", &path, source))?,
-        Holding::Shared => file.lock_shared().map_err(|source| StoreError::io("lock_shared", &path, source))?,
+        Holding::Exclusive => locks::exclusive(&file).map_err(|source| StoreError::io("lock", &path, source))?,
+        Holding::Shared => locks::shared(&file).map_err(|source| StoreError::io("lock_shared", &path, source))?,
         Holding::Try => {
-            if !taken(file.try_lock(), &path)? {
+            if !taken(locks::try_exclusive(&file), &path)? {
                 return Ok(None);
             }
         }
         Holding::TryShared => {
-            if !taken(file.try_lock_shared(), &path)? {
+            if !taken(locks::try_shared(&file), &path)? {
                 return Ok(None);
             }
         }
@@ -857,8 +937,7 @@ fn lock_record(root: &Path, privacy: Privacy, record: &Path, holding: Holding) -
     match holding {
         Holding::Try | Holding::TryShared => {
             let store_lock = open_lock_file(privacy, &store_lock_path)?;
-            store_lock
-                .lock_shared()
+            locks::shared(&store_lock)
                 .map_err(|source| StoreError::io("lock_shared", &store_lock_path, source))?;
             lock_record_under_store_lock(root, privacy, record, holding)
         }
@@ -866,13 +945,12 @@ fn lock_record(root: &Path, privacy: Privacy, record: &Path, holding: Holding) -
             let path = record_lock_path(&root.join(LOCKS), record);
             loop {
                 let store_lock = open_lock_file(privacy, &store_lock_path)?;
-                store_lock
-                    .lock_shared()
+                locks::shared(&store_lock)
                     .map_err(|source| StoreError::io("lock_shared", &store_lock_path, source))?;
                 let file = open_lock_file(privacy, &path)?;
                 let acquired = match holding {
-                    Holding::Exclusive => taken(file.try_lock(), &path)?,
-                    Holding::Shared => taken(file.try_lock_shared(), &path)?,
+                    Holding::Exclusive => taken(locks::try_exclusive(&file), &path)?,
+                    Holding::Shared => taken(locks::try_shared(&file), &path)?,
                     Holding::Try | Holding::TryShared => unreachable!(),
                 };
                 if acquired {
@@ -884,8 +962,8 @@ fn lock_record(root: &Path, privacy: Privacy, record: &Path, holding: Holding) -
                 // nor starved while waiting.
                 drop(store_lock);
                 match holding {
-                    Holding::Exclusive => file.lock().map_err(|source| StoreError::io("lock", &path, source))?,
-                    Holding::Shared => file.lock_shared().map_err(|source| StoreError::io("lock_shared", &path, source))?,
+                    Holding::Exclusive => locks::exclusive(&file).map_err(|source| StoreError::io("lock", &path, source))?,
+                    Holding::Shared => locks::shared(&file).map_err(|source| StoreError::io("lock_shared", &path, source))?,
                     Holding::Try | Holding::TryShared => unreachable!(),
                 }
                 // Re-verify under Level-1 `.lock` shared that `path` was not
@@ -893,7 +971,7 @@ fn lock_record(root: &Path, privacy: Privacy, record: &Path, holding: Holding) -
                 // holding Level-2 never blocks on an exclusive Level-1 holder;
                 // if contended, release Level-2 and retry from Level-1 first.
                 let store_lock = open_lock_file(privacy, &store_lock_path)?;
-                if taken(store_lock.try_lock_shared(), &store_lock_path)? {
+                if taken(locks::try_shared(&store_lock), &store_lock_path)? {
                     let same = same_lock_file(&file, &path)?;
                     drop(store_lock);
                     if same {
@@ -1071,7 +1149,7 @@ impl Store {
     pub fn shared(&self) -> Result<Shared<'_>, StoreError> {
         let lock_path = self.root.join(LOCK);
         let lock = open_lock_file(self.privacy, &lock_path)?;
-        lock.lock_shared().map_err(|source| StoreError::io("lock_shared", &lock_path, source))?;
+        locks::shared(&lock).map_err(|source| StoreError::io("lock_shared", &lock_path, source))?;
         Ok(Shared { store: self, _lock: lock })
     }
 
@@ -1082,7 +1160,7 @@ impl Store {
     pub fn exclusive(&self) -> Result<Exclusive<'_>, StoreError> {
         let lock_path = self.root.join(LOCK);
         let lock = open_lock_file(self.privacy, &lock_path)?;
-        lock.lock().map_err(|source| StoreError::io("lock", &lock_path, source))?;
+        locks::exclusive(&lock).map_err(|source| StoreError::io("lock", &lock_path, source))?;
         Ok(Exclusive { store: self, _lock: lock })
     }
 
@@ -1305,7 +1383,7 @@ impl Store {
         self.written.store(0, Ordering::Relaxed);
         let lock_path = self.root.join(LOCK);
         let lock = open_lock_file(self.privacy, &lock_path)?;
-        if !taken(lock.try_lock(), &lock_path)? {
+        if !taken(locks::try_exclusive(&lock), &lock_path)? {
             return Ok(false);
         }
         let _held = Exclusive { store: self, _lock: lock };
@@ -1317,7 +1395,7 @@ impl Store {
         let in_use = |path: &Path| {
             let lock = record_lock_path(&locks, path.strip_prefix(&self.root).expect("eviction walks under its root"));
             match OpenOptions::new().read(true).write(true).open(&lock).map_err(PathError::classify) {
-                Ok(file) => !matches!(file.try_lock(), Ok(())),
+                Ok(file) => !matches!(locks::try_exclusive(&file), Ok(())),
                 Err(PathError::Absent(_)) => false,
                 Err(_) => true,
             }
@@ -1469,7 +1547,7 @@ impl Store {
                         // Pre-upgrade lock file without `d.`/`f.` prefixes:
                         // reclaim once no holder holds it.
                         None => match OpenOptions::new().read(true).write(true).open(&path).map_err(PathError::classify) {
-                            Ok(file) => matches!(file.try_lock(), Ok(())),
+                            Ok(file) => matches!(locks::try_exclusive(&file), Ok(())),
                             Err(_) => false,
                         },
                     };
@@ -1912,6 +1990,30 @@ mod tests {
         let root = std::env::temp_dir().join(format!("seismic-store-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         root
+    }
+
+    /// A file's exclusive lock refuses every lock through another open file
+    /// of it, a shared one admits another shared and refuses an exclusive
+    /// one, and closing the holder releases it: what both levels rely on, on
+    /// every platform (`locks`).
+    #[test]
+    fn locks_exclude_across_open_files_and_release_on_close() {
+        use std::fs::TryLockError;
+        let path = scratch("locks");
+        let open = || OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).unwrap();
+        let holder = open();
+        locks::exclusive(&holder).unwrap();
+        let other = open();
+        assert!(matches!(locks::try_shared(&other), Err(TryLockError::WouldBlock)));
+        assert!(matches!(locks::try_exclusive(&other), Err(TryLockError::WouldBlock)));
+        drop(holder);
+        locks::try_shared(&other).unwrap();
+        let reader = open();
+        locks::shared(&reader).unwrap();
+        assert!(matches!(locks::try_exclusive(&open()), Err(TryLockError::WouldBlock)));
+        drop((other, reader));
+        locks::try_exclusive(&open()).unwrap();
+        fs::remove_file(&path).unwrap();
     }
 
     fn names(directory: &Path) -> Vec<String> {

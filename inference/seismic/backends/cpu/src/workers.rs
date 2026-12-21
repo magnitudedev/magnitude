@@ -253,8 +253,13 @@ struct Shared {
     /// `participants` distinct physical cores, one logical CPU per distinct
     /// physical core so participants 0..participants never co-schedule onto
     /// sibling hyperthreads (avoiding 2x L1D/L2 and AMX TMUL contention).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pinned_cpus: Option<Vec<usize>>,
+    /// The CPUs of the performance cores (a hybrid part's, its efficiency
+    /// cores left out) that every participant is kept on where it is pinned
+    /// to no one CPU: a barrier waits for its slowest participant.
+    #[cfg(linux_kernel)]
+    performance_cpus: Option<Vec<usize>>,
     /// The latest job publication: its epoch (incremented once per
     /// published job) above [`PARTICIPANT_BITS`], and the participants it
     /// runs on below. One word, so a thread never pairs one job's epoch with
@@ -391,8 +396,8 @@ impl Shared {
 }
 
 fn work(shared: &Shared, ordinal: usize) {
-    prefer_performance_cores();
-    #[cfg(target_os = "linux")]
+    prefer_performance_cores(shared);
+    #[cfg(linux_kernel)]
     if let Some(cpu) = shared.pinned_cpu(ordinal) {
         seismic_threads::affinity::pin_if_permitted(&[cpu]);
     }
@@ -724,37 +729,46 @@ impl Workers {
     /// and `count - 1` pool threads.
     pub fn new(count: usize) -> Result<Self, std::io::Error> {
         let count = count.clamp(1, seismic_lang::cpu::CPU_MAX_UNITS as usize);
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let pinned = distinct_physical_cpus(count);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(linux_kernel))]
         let pinned: Option<Vec<usize>> = None;
-        Self::build(count, count, pinned)
+        Self::build(count, count, pinned, None)
     }
 
     /// A host pool of `physical` physical-core participants plus any available
     /// SMT sibling participants (pinned after the physical cores) for
-    /// bandwidth-bound single-row decode launches.
-    pub(crate) fn new_host(physical: usize) -> Result<Self, std::io::Error> {
+    /// bandwidth-bound single-row decode launches, kept on `performance` (the
+    /// performance cores' CPUs of a hybrid part,
+    /// `seismic_topology::Processors::performance_cpus`) where given.
+    pub(crate) fn new_host(physical: usize, performance: Option<Vec<usize>>) -> Result<Self, std::io::Error> {
         let max_units = seismic_lang::cpu::CPU_MAX_UNITS as usize;
         let physical = physical.clamp(1, max_units);
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         let (total, pinned) = match seismic_threads::affinity::physical_then_smt_cpus(physical, max_units) {
             Some(cpus) => (cpus.len(), Some(cpus)),
             None => (physical, distinct_physical_cpus(physical)),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(linux_kernel))]
         let (total, pinned): (usize, Option<Vec<usize>>) = (physical, None);
-        Self::build(physical, total, pinned)
+        Self::build(physical, total, pinned, performance)
     }
 
-    fn build(physical: usize, count: usize, pinned: Option<Vec<usize>>) -> Result<Self, std::io::Error> {
+    fn build(
+        physical: usize,
+        count: usize,
+        pinned: Option<Vec<usize>>,
+        performance: Option<Vec<usize>>,
+    ) -> Result<Self, std::io::Error> {
         const _: () = assert!(seismic_lang::cpu::CPU_MAX_UNITS < 1 << PARTICIPANT_BITS);
-        #[cfg(not(target_os = "linux"))]
-        let _ = pinned;
+        #[cfg(not(linux_kernel))]
+        let _ = (pinned, performance);
         let shared = Arc::new(Shared {
             participants: count,
-            #[cfg(target_os = "linux")]
+            #[cfg(linux_kernel)]
             pinned_cpus: pinned,
+            #[cfg(linux_kernel)]
+            performance_cpus: performance,
             published: AtomicU64::new(0),
             job: UnsafeCell::new(None),
             remaining: AtomicUsize::new(0),
@@ -1016,24 +1030,35 @@ impl Drop for Workers {
 /// On macOS a thread of default quality of service may run on an efficiency
 /// core, and every barrier would wait for it.
 #[cfg(target_os = "macos")]
-fn prefer_performance_cores() {
+fn prefer_performance_cores(_shared: &Shared) {
     // SAFETY: sets the calling thread's own class; no pointers.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
     };
 }
 
-#[cfg(not(target_os = "macos"))]
-fn prefer_performance_cores() {}
+/// Keeps the calling pool thread on the performance cores' CPUs of a hybrid
+/// part ([`Shared::performance_cpus`]), free among them: the scheduler would
+/// place it on an efficiency core, and every barrier would wait for it. A
+/// thread a concurrent placement moved off them keeps where it was moved.
+#[cfg(linux_kernel)]
+fn prefer_performance_cores(shared: &Shared) {
+    if let Some(cpus) = &shared.performance_cpus {
+        seismic_threads::affinity::pin_if_permitted(cpus);
+    }
+}
 
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "macos", linux_kernel)))]
+fn prefer_performance_cores(_shared: &Shared) {}
+
+#[cfg(linux_kernel)]
 impl Shared {
     fn pinned_cpu(&self, ordinal: usize) -> Option<usize> {
         self.pinned_cpus.as_ref().and_then(|cpus| cpus.get(ordinal).copied())
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn distinct_physical_cpus(count: usize) -> Option<Vec<usize>> {
     seismic_threads::affinity::distinct_physical_cpus(count)
 }
@@ -1065,20 +1090,22 @@ fn with_submitter_class<R>(shared: &Shared, pool: bool, f: impl FnOnce() -> R) -
         let _guard = if matches!(current, libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE) {
             QosRestore(None)
         } else {
-            prefer_performance_cores();
+            prefer_performance_cores(shared);
             QosRestore(Some(current))
         };
         f()
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     {
         if let Some(cpu) = shared.pinned_cpu(0) {
             seismic_threads::affinity::with_scoped_pin(&[cpu], f)
+        } else if let Some(cpus) = &shared.performance_cpus {
+            seismic_threads::affinity::with_scoped_pin(cpus, f)
         } else {
             f()
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", linux_kernel)))]
     {
         let _ = shared;
         f()
@@ -1321,7 +1348,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[test]
     fn submitter_affinity_coordination_singleton_disjoint_and_concurrent_place_process() {
         let Some(phys) = distinct_physical_cpus(2) else {

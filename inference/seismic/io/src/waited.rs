@@ -24,7 +24,7 @@
 /// or sandbox does not support or permit the hint (`EINVAL` on sandbox kernels
 /// such as gVisor, or `EPERM`/`EACCES`/`ENOSYS`/`EOPNOTSUPP` under seccomp or
 /// LSM policies).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) fn kernel_tuning_refused(error: &std::io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -32,7 +32,7 @@ pub(crate) fn kernel_tuning_refused(error: &std::io::Error) -> bool {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn apply_timer_slack(
     set: impl FnOnce() -> std::io::Result<()>,
     on_refused: impl FnOnce(&std::io::Error),
@@ -53,7 +53,7 @@ fn apply_timer_slack(
 /// the default slack and log once (#484). Any other error is an invariant
 /// violation.
 pub fn waited_on() {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         apply_timer_slack(
@@ -110,7 +110,7 @@ pub fn waited_on() {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, linux_kernel))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

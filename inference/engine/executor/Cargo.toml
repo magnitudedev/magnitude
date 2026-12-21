@@ -45,9 +45,10 @@ machine-line = ["dep:magnitude-line-kernels"]
 # dev-dependency; never by a served engine.
 fixtures = ["seismic/fixtures", "magnitude-cost-model/fixtures"]
 
-# The report's stacks on x86-64 Linux, unwound through the images' tables
+# The report's stacks on x86-64 on the Linux kernel (`seismic_os`'s
+# `linux_kernel`: Linux and Android), unwound through the images' tables
 # without allocating (`diagnostics::stacks::cfi`).
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+[target.'cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"))'.dependencies]
 gimli = { version = "0.32", default-features = false, features = ["read-core"] }
 
 [dev-dependencies]
@@ -75,6 +76,7 @@ seismic-std.workspace = true
 
 [build-dependencies]
 magnitude-source-identity = { path = "../source-identity" }
+seismic-os.workspace = true
 
 [lints]
 workspace = true

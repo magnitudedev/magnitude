@@ -291,7 +291,7 @@ fn a_cached_read_keeps_its_pages() {
     let reader = Reader::open(&path, CachePolicy::Cached).unwrap();
     let (offset, length) = (LEAST_READ + 100, 3 * LEAST_READ as usize);
     // Linux drops a synced file's pages.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     assert!(!resident(&path, offset, length));
     assert!(read(&reader, &[(offset, length)])[0].is_ok());
     assert!(resident(&path, offset, length));
@@ -301,7 +301,7 @@ fn a_cached_read_keeps_its_pages() {
 /// A file the cache holds whole is evicted, and the uncached reads after
 /// leave none of it cached: they reach storage, as a probe timing them
 /// needs.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(linux_kernel, target_os = "macos"))]
 #[test]
 fn an_evicted_file_is_read_from_storage() {
     let length = 8 * LEAST_READ;

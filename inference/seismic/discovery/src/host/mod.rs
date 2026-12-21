@@ -2,24 +2,24 @@
 //! one instant ([`HostSample`]) within the process limits that bound every
 //! path into it. Host modules never load GPU drivers.
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) use linux::pressure_files;
 pub(crate) use platform::{LiveSys, Sys};
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, linux_kernel))]
 pub(crate) use linux::Tree;
 
 use seismic_topology::{

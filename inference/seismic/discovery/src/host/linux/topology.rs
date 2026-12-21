@@ -60,8 +60,9 @@ fn parse_device_node(text: &str) -> Result<HostNode, String> {
 /// of every online CPU where the kernel has no nodes: no `system/node`),
 /// whether it has memory, and its online CPUs grouped into cores by their
 /// thread siblings. A hybrid part lists its performance CPUs
-/// (`cpu_core/cpus`); where it lists none, the kernel states no core kinds
-/// and every core serves.
+/// (`cpu_core/cpus`, x86) or states them by capacity
+/// ([`above_lowest_capacity`], arm64); where it does neither, the kernel
+/// states no core kinds and every core serves.
 ///
 /// Linux guarantees every CPU in a task's affinity mask (`allowed`) is online;
 /// if `/sys/devices/system/cpu/online` omits any allowed CPU (for instance
@@ -88,7 +89,7 @@ fn sysfs_nodes(sys: &impl Sys, allowed: &BTreeSet<usize>) -> Option<Vec<MemoryNo
     } else {
         allowed
     };
-    let performance = list("cpu_core/cpus");
+    let performance = list("cpu_core/cpus").or_else(|| above_lowest_capacity(sys, online, allowed));
     let nodes: Vec<(usize, bool, Vec<usize>)> = match list("system/node/online") {
         Some(indices) => {
             let memory = list("system/node/has_memory")?;
@@ -134,6 +135,44 @@ fn sysfs_nodes(sys: &impl Sys, allowed: &BTreeSet<usize>) -> Option<Vec<MemoryNo
         return None;
     }
     Some(built)
+}
+
+/// The CPUs of `online` above the lowest capacity any of them states
+/// (`system/cpu/cpu<n>/cpu_capacity`), where they differ. A part whose
+/// clusters differ in capacity (arm64's big, mid and little clusters, or one
+/// core at two clocks) keeps its lowest-capacity cores, its efficiency cores,
+/// out of the performance cores, as a hybrid x86 part's `cpu_core/cpus` and an
+/// Apple part's first performance level do. A pool split evenly over its
+/// participants waits at every step for its slowest. None where an online CPU
+/// states no capacity, where every one states the same, or where `allowed`
+/// holds none above the lowest (an efficiency-only cpuset): there every core
+/// serves.
+///
+/// # Panics
+/// Where a capacity present does not parse.
+fn above_lowest_capacity(
+    sys: &impl Sys,
+    online: &BTreeSet<usize>,
+    allowed: &BTreeSet<usize>,
+) -> Option<Vec<usize>> {
+    let capacities = online
+        .iter()
+        .map(|&cpu| {
+            let path = PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"));
+            let text = sys.text(&path)?;
+            let capacity = text.trim().parse::<u64>().unwrap_or_else(|_| {
+                panic!("invariant violated: {}: {text:?} is no capacity", path.display())
+            });
+            Some((cpu, capacity))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let lowest = capacities.iter().map(|&(_, capacity)| capacity).min()?;
+    let above = capacities
+        .into_iter()
+        .filter(|&(_, capacity)| capacity > lowest)
+        .map(|(cpu, _)| cpu)
+        .collect::<Vec<_>>();
+    above.iter().any(|cpu| allowed.contains(cpu)).then_some(above)
 }
 
 /// Allowed CPUs parsed from `/proc/self/status`'s `Cpus_allowed_list:` line,
@@ -415,6 +454,52 @@ mod tests {
             (processors.performance_cores(), processors.memory_cores()),
             (1, vec![(0, vec![vec![0, 1]])])
         );
+        std::fs::remove_dir_all(&root.root).unwrap();
+    }
+
+    /// An arm64 phone (Tensor G6) states no core kinds but its clusters'
+    /// capacities: two cores at 627, four at 800, one at 1024. Its two
+    /// lowest-capacity cores are its efficiency cores; a process placed on
+    /// those alone (an efficiency-only cpuset) runs on every core it may.
+    #[test]
+    fn an_arm64_part_states_its_performance_cores_by_capacity() {
+        let mut files = vec![("system/cpu/online", "0-6")];
+        let siblings = (0..7)
+            .map(|cpu| format!("system/cpu/cpu{cpu}/topology/thread_siblings_list"))
+            .collect::<Vec<_>>();
+        let capacities = (0..7)
+            .map(|cpu| format!("system/cpu/cpu{cpu}/cpu_capacity"))
+            .collect::<Vec<_>>();
+        files.extend(
+            siblings
+                .iter()
+                .map(String::as_str)
+                .zip(["0", "1", "2", "3", "4", "5", "6"]),
+        );
+        files.extend(
+            capacities
+                .iter()
+                .map(String::as_str)
+                .zip(["627", "627", "800", "800", "800", "800", "1024"]),
+        );
+        let root = sysfs("capacity", &files);
+        let every: BTreeSet<usize> = (0..7).collect();
+        let nodes = sysfs_nodes(&root, &every).unwrap();
+        let kinds = nodes[0]
+            .cores
+            .iter()
+            .map(|core| (core.threads.clone(), core.performance))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            (0..7).map(|cpu| (vec![cpu], cpu >= 2)).collect::<Vec<_>>()
+        );
+        let processors = Processors::new(nodes, every.clone(), quota(7)).unwrap();
+        assert_eq!(processors.performance_cores(), 5);
+        assert_eq!(processors.performance_cpus(), Some(vec![2, 3, 4, 5, 6]));
+        let little: BTreeSet<usize> = [0, 1].into();
+        let nodes = sysfs_nodes(&root, &little).unwrap();
+        assert!(nodes[0].cores.iter().all(|core| core.performance));
         std::fs::remove_dir_all(&root.root).unwrap();
     }
 

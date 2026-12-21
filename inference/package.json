@@ -19,6 +19,8 @@
     "check": "cargo check --workspace",
     "check:windows": "cargo check --locked --target x86_64-pc-windows-gnu -p magnitude-service-server -p magnitude-kernel-formation -p magnitude-engine-cli",
     "check:windows-arm64": "cargo check --locked --target aarch64-pc-windows-msvc -p magnitude-service-server -p magnitude-kernel-formation -p magnitude-engine-cli",
+    "check:android": "scripts/android.sh check",
+    "build:android": "scripts/android.sh build",
     "test": "cargo test --workspace",
     "build": "bun run scripts/build-local.ts",
     "serve": "bun run scripts/build-local.ts --serve",

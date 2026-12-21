@@ -20,10 +20,16 @@ static HOST: Mutex<Weak<SharedWorkers>> = Mutex::new(Weak::new());
 
 /// The host CPU over its pool of one participant per core of `cores`, the
 /// performance cores the process may keep busy
-/// (`seismic_discovery::Processors::cores`): the pool any open CPU device of the
-/// process holds already. What the device holds that no allocation names
+/// (`seismic_discovery::Processors::cores`), kept on `performance`, their CPUs
+/// where they are not every CPU the process may run on
+/// (`seismic_discovery::Processors::performance_cpus`): the pool any open CPU
+/// device of the process holds already. What the device holds that no allocation names
 /// (the pool scratch its launches grow) is charged to `store`'s own entry.
-pub fn open_host(cores: std::num::NonZeroUsize, store: Arc<dyn Store>) -> Result<OpenedCpu, TargetError> {
+pub fn open_host(
+    cores: std::num::NonZeroUsize,
+    performance: Option<Vec<usize>>,
+    store: Arc<dyn Store>,
+) -> Result<OpenedCpu, TargetError> {
     let workers = {
         let mut host = HOST
             .lock()
@@ -32,7 +38,7 @@ pub fn open_host(cores: std::num::NonZeroUsize, store: Arc<dyn Store>) -> Result
             Some(workers) => workers,
             None => {
                 let workers =
-                    Arc::new(SharedWorkers::new(Workers::new_host(cores.get()).map_err(|error| {
+                    Arc::new(SharedWorkers::new(Workers::new_host(cores.get(), performance).map_err(|error| {
                         TargetError::DeviceUnavailable(error.to_string())
                     })?));
                 *host = Arc::downgrade(&workers);
@@ -49,6 +55,7 @@ pub fn open_host(cores: std::num::NonZeroUsize, store: Arc<dyn Store>) -> Result
 pub(crate) fn open_quota() -> Result<OpenedCpu, TargetError> {
     open_host(
         std::thread::available_parallelism().map_err(|error| TargetError::DeviceUnavailable(error.to_string()))?,
+        None,
         Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam)),
     )
 }

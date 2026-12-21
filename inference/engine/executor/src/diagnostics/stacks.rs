@@ -176,7 +176,7 @@ pub(super) fn install() {
     platform::install();
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[cfg(all(linux_kernel, any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod platform {
     use super::{name, Fault, Out, Registers, FRAMES};
     use std::fmt::Write as _;
@@ -563,7 +563,7 @@ mod platform {
 
 /// Unwinding through the images' tables, where code keeps no frame
 /// records (x86-64 Linux).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(linux_kernel, target_arch = "x86_64"))]
 mod cfi;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -835,7 +835,7 @@ mod platform {
 
 /// Where no stack can be collected without allocating.
 #[cfg(not(any(
-    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    all(linux_kernel, any(target_arch = "aarch64", target_arch = "x86_64")),
     all(target_os = "macos", target_arch = "aarch64")
 )))]
 mod platform {

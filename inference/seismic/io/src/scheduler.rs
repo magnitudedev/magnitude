@@ -11,6 +11,9 @@ use std::time::Instant;
 mod engine;
 mod handle;
 mod queue;
+// Linux's alone of the Linux kernel's systems: Android's application
+// sandbox ends a process that sets up a ring (its seccomp filter), so its
+// reads take the worker pool, as macOS's and Windows' do.
 #[cfg(target_os = "linux")]
 mod uring;
 

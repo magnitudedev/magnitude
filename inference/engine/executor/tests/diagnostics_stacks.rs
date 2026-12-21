@@ -140,7 +140,7 @@ fn every_thread_is_reported_while_threads_block_and_one_holds_the_allocator() {
         assert!(stdout.read_line(&mut ready).unwrap() > 0, "the child ended before it was ready");
     }
     let pid = child.id() as libc::pid_t;
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     let threads = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().count();
     // SAFETY: a signal to the child.
     unsafe { libc::kill(pid, libc::SIGUSR1) };
@@ -170,9 +170,9 @@ fn every_thread_is_reported_while_threads_block_and_one_holds_the_allocator() {
     assert_eq!(stacks.len(), counted, "every thread listed is reported:\n{text}");
     // x86-64 code keeps no frame records: its stacks are unwound through
     // the images' tables.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(linux_kernel, target_arch = "x86_64"))]
     assert!(header.contains("through its images' unwind tables"), "{text}");
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     assert_eq!(counted, threads - 1, "every thread but the reporter is listed:\n{text}");
     for name in (0..BLOCKED).map(|index| format!("blocked-{index}")).chain(["holder".to_owned()]) {
         let stack = stacks.iter().find(|line| line.contains(&format!(" {name}:"))).unwrap_or_else(|| panic!("{name} is not reported:\n{text}"));

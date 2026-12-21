@@ -412,7 +412,7 @@ pub(crate) fn cached(file: &File) -> Result<Through, Error> {
 /// opened again for reads without the cache, or, where its filesystem
 /// refuses direct I/O (tmpfs, some overlays), through the cache with page
 /// eviction.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
     match reopen(file, true) {
         Ok(direct) => Ok(Through::direct(direct)),
@@ -466,7 +466,7 @@ pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(linux_kernel, target_os = "macos", windows)))]
 pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
     tracing::warn!(
         path = %path.display(),
@@ -479,7 +479,7 @@ pub(crate) fn uncached(file: &File, path: &Path) -> Result<Through, Error> {
 /// unrequested neighbour pages into the page cache. Best-effort: sandbox
 /// kernels or seccomp profiles refusing `posix_fadvise` keep the kernel's
 /// default read-ahead and log once.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn advise_random(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     static LOGGED: std::sync::Once = std::sync::Once::new();
@@ -504,7 +504,7 @@ fn advise_random(file: &File) -> io::Result<()> {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn apply_advise_random(
     advise: impl FnOnce() -> io::Result<()>,
     on_refused: impl FnOnce(&io::Error),
@@ -546,7 +546,7 @@ fn set_nocache(file: &File) -> io::Result<()> {
 /// Whether bulk sequential streams on this platform rely on explicit post-I/O
 /// cache eviction ([`release_file_cache`]) rather than an unaligned open-time
 /// bypass ([`bypass_file_cache`]).
-pub const STREAM_CACHE_NEEDS_RELEASE: bool = cfg!(target_os = "linux");
+pub const STREAM_CACHE_NEEDS_RELEASE: bool = cfg!(linux_kernel);
 
 /// Configure an open file descriptor to bypass the OS file cache for bulk
 /// sequential streaming (such as model downloads, copies, and full-file
@@ -573,7 +573,7 @@ pub fn bypass_file_cache(_file: &File) -> io::Result<()> {
 /// its own): past the cache where `direct`, through it (advised random access)
 /// where not. It is never what `file`'s path names now, which may be another
 /// file.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) fn reopen(file: &File, direct: bool) -> io::Result<IoFile> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
     // `/proc/self/fd/N` opens the file descriptor N has open.
@@ -667,7 +667,7 @@ fn reopen_handle(
 
 /// No direct I/O here: every reader's file already reads through the
 /// cache, so a direct reopen is refused and any other shares `file`.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(linux_kernel, target_os = "macos", windows)))]
 pub(crate) fn reopen(file: &File, direct: bool) -> io::Result<IoFile> {
     if direct {
         return Err(io::ErrorKind::Unsupported.into());
@@ -680,7 +680,7 @@ pub(crate) fn reopen(file: &File, direct: bool) -> io::Result<IoFile> {
 /// so (a [`Reader`] and an [`crate::OpenFile`]): read-ahead past a
 /// resident weight filled the cache with the expert stacks beside it, 5716
 /// pages of a streamed load on a GB10.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(super) fn open_cached(path: &Path) -> io::Result<File> {
     let file = File::open(path)?;
     advise_random(&file)?;
@@ -707,14 +707,14 @@ pub(super) fn open_cached(path: &Path) -> io::Result<File> {
 }
 
 /// [`open_cached`] where no read-ahead control is known: the platform's own.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(linux_kernel, target_os = "macos", windows)))]
 pub(super) fn open_cached(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
 /// Whether `error` is a filesystem's refusal of direct I/O, rather than a
 /// failure of the storage.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) fn refuses_direct(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
 }
@@ -726,7 +726,7 @@ pub(crate) fn refuses_direct(error: &io::Error) -> bool {
 }
 
 /// `F_NOCACHE` has no alignment to refuse.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(linux_kernel, windows)))]
 pub(crate) fn refuses_direct(_error: &io::Error) -> bool {
     false
 }
@@ -747,7 +747,7 @@ pub(crate) fn refuses_direct_sink(_error: &io::Error) -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 fn fadvise_dontneed(file: &File, start: u64, length: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let (Ok(first), Ok(count)) = (libc::off_t::try_from(start), libc::off_t::try_from(length))
@@ -774,7 +774,7 @@ fn fadvise_dontneed(file: &File, start: u64, length: u64) -> io::Result<()> {
 /// - Linux: issues `POSIX_FADV_DONTNEED`, tolerating sandbox/seccomp refusals.
 /// - macOS / Windows / other: no-op (macOS already bypassed UBC via
 ///   `F_NOCACHE` in [`bypass_file_cache`]).
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub fn release_file_cache(file: &File, start: u64, end: Option<u64>) -> io::Result<()> {
     let length = match end {
         Some(end) if end <= start => return Ok(()),
@@ -788,7 +788,7 @@ pub fn release_file_cache(file: &File, start: u64, end: Option<u64>) -> io::Resu
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(linux_kernel))]
 pub fn release_file_cache(_file: &File, _start: u64, _end: Option<u64>) -> io::Result<()> {
     Ok(())
 }
@@ -796,7 +796,7 @@ pub fn release_file_cache(_file: &File, _start: u64, _end: Option<u64>) -> io::R
 /// Drops the file cache's pages of `start..end`, or the error that kept
 /// them: pages left cached would be served from memory the reads were meant
 /// not to fill.
-#[cfg(target_os = "linux")]
+#[cfg(linux_kernel)]
 pub(crate) fn drop_pages(file: &File, start: u64, end: u64) -> io::Result<()> {
     if end <= start {
         return Ok(());
@@ -836,7 +836,7 @@ pub(crate) fn drop_pages(file: &File, start: u64, end: u64) -> io::Result<()> {
 }
 
 /// Elsewhere reads have no cache of their own to drop.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(linux_kernel, target_os = "macos")))]
 pub(crate) fn drop_pages(_file: &File, _start: u64, _end: u64) -> io::Result<()> {
     Ok(())
 }
@@ -853,7 +853,7 @@ mod tests {
         assert!(!refuses_direct_sink(&io::Error::from_raw_os_error(libc::EIO)));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[test]
     fn advise_random_tolerates_sandbox_refusals_and_propagates_real_errors() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -949,7 +949,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     #[test]
     fn release_file_cache_drops_clean_pages_and_ignores_empty_range() {
         use std::fs::OpenOptions;

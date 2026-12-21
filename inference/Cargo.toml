@@ -65,6 +65,7 @@ members = [
   "seismic/cli",
   "seismic/compiler",
   "seismic/memory",
+  "seismic/os",
   "seismic/threads",
   "seismic/threads-tokio",
   "seismic/runtime",
@@ -107,6 +108,7 @@ default-members = [
   "seismic/cli",
   "seismic/compiler",
   "seismic/memory",
+  "seismic/os",
   "seismic/runtime",
   "seismic/collectives",
   "seismic/measure",
@@ -162,6 +164,7 @@ seismic-cuda = { path = "seismic/backends/cuda" }
 seismic-vulkan = { path = "seismic/backends/vulkan" }
 seismic-compiler = { path = "seismic/compiler" }
 seismic-memory = { path = "seismic/memory" }
+seismic-os = { path = "seismic/os" }
 seismic-threads = { path = "seismic/threads" }
 seismic-threads-tokio = { path = "seismic/threads-tokio" }
 seismic-runtime = { path = "seismic/runtime" }

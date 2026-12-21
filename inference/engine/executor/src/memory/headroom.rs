@@ -338,7 +338,7 @@ pub(crate) fn static_os_ram_usable(
 /// - Fallback (other non-Windows platforms or unreadable `/proc/zoneinfo`):
 ///   `max(2 * reclaim_band, unwired_uma_fallback_reserve(total))`.
 pub(crate) fn unified_gpu_bank_reserve(reclaim_band: u64, page_bytes: u64, total: u64) -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     {
         if let Ok(zoneinfo) = std::fs::read_to_string("/proc/zoneinfo") {
             let min_free_kbytes = std::fs::read_to_string("/proc/sys/vm/min_free_kbytes")

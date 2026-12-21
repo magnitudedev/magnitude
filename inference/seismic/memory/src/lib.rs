@@ -192,7 +192,7 @@ pub fn large_page_backing() -> LargePageBacking {
 }
 
 /// Linux `/sys/kernel/mm/transparent_hugepage/defrag` policy.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_kernel, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThpDefrag {
     Never,
@@ -206,7 +206,7 @@ enum ThpDefrag {
 /// Advice applied to a whole-large-page [`HostBlock`] on Linux so faulting
 /// never enters synchronous kernel THP compaction (`compact_zone` / direct
 /// reclaim under `mm->mmap_lock`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_kernel, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HugePageAdvice {
     /// `MADV_HUGEPAGE`: opportunistic 2 MiB pages with no synchronous
@@ -220,7 +220,7 @@ enum HugePageAdvice {
     Avoid,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(linux_kernel, test))]
 impl ThpDefrag {
     /// Parse the active `[token]` from `/sys/kernel/mm/transparent_hugepage/defrag`.
     fn parse(content: &str) -> Self {
@@ -287,7 +287,7 @@ impl HostBlock {
         let base = host::map(bytes, large_page.unwrap_or(page))?;
         // Unmapped by its drop from here, whatever fails.
         let mut block = Self { base, bytes, large_page: None };
-        #[cfg(target_os = "linux")]
+        #[cfg(linux_kernel)]
         if large_page.is_some() {
             match host::thp_defrag().advice() {
                 HugePageAdvice::Prefer => unsafe { host::prefer_large(base.as_ptr(), bytes)? },
@@ -316,7 +316,7 @@ impl HostBlock {
 
     /// How many of its large pages the kernel backed large, where it is
     /// whole large pages asked for as such (none otherwise).
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, linux_kernel))]
     fn large_pages(&self) -> Option<usize> {
         let large = self.large_page?;
         let backing = host::measure_large_page_backing(&[(self.base.as_ptr() as usize, self.bytes, large)]);
@@ -692,7 +692,7 @@ impl PartialEq<TransientBuffer> for Vec<u8> {
 
 /// Round `bytes` up to a positive multiple of `page`, returning `None` if
 /// `bytes == 0`, `page == 0`, or the product overflows `usize`.
-#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+#[cfg(any(test, linux_kernel, target_os = "windows"))]
 fn align_to_page(bytes: usize, page: usize) -> Option<usize> {
     if bytes == 0 || page == 0 {
         return None;
@@ -924,15 +924,15 @@ mod host {
     }
 
     /// The kernel's transparent huge page size.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const THP_SIZE: &str = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size";
 
     /// The kernel's transparent huge page defragmentation policy.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     const THP_DEFRAG: &str = "/sys/kernel/mm/transparent_hugepage/defrag";
 
     /// Read `/sys/kernel/mm/transparent_hugepage/defrag` once per process.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn thp_defrag() -> super::ThpDefrag {
         static DEFRAG: std::sync::OnceLock<super::ThpDefrag> = std::sync::OnceLock::new();
         *DEFRAG.get_or_init(|| match std::fs::read_to_string(THP_DEFRAG) {
@@ -948,7 +948,7 @@ mod host {
     ///
     /// # Panics
     /// Where the size present does not parse, or the read fails otherwise.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn thp_size(read: std::io::Result<String>, page: usize) -> usize {
         match read {
             Ok(size) => size.trim().parse().unwrap_or_else(|error| panic!("invariant violated: {THP_SIZE} reads {size:?}: {error}")),
@@ -962,7 +962,7 @@ mod host {
     /// own. None where the kernel refuses the range large pages (`EINVAL`
     /// from a kernel without transparent huge pages, or a filter refusing
     /// the call).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn large_page() -> Result<Option<usize>, AllocationFailure> {
         let large = thp_size(std::fs::read_to_string(THP_SIZE), page()?);
         let base = map(large, large)?;
@@ -973,7 +973,7 @@ mod host {
         };
         Ok(supported.then_some(large))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     pub(super) fn large_page() -> Result<Option<usize>, AllocationFailure> {
         Ok(None)
     }
@@ -1011,7 +1011,7 @@ mod host {
 
     /// Have the mapped `[start, start + bytes)`, whole large pages, fault
     /// in them where the kernel has them (`MADV_HUGEPAGE`).
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) unsafe fn prefer_large(start: *mut u8, bytes: usize) -> Result<(), AllocationFailure> {
         match unsafe { libc::madvise(start.cast(), bytes, libc::MADV_HUGEPAGE) } {
             0 => Ok(()),
@@ -1022,7 +1022,7 @@ mod host {
     /// Opt out of transparent huge pages for `[start, start + bytes)` so a
     /// global `defrag = always` kernel policy never triggers synchronous
     /// compaction during `fault_in`. Best-effort: kernels without THP ignore it.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) unsafe fn avoid_large(start: *mut u8, bytes: usize) {
         let _ = unsafe { libc::madvise(start.cast(), bytes, libc::MADV_NOHUGEPAGE) };
     }
@@ -1031,7 +1031,7 @@ mod host {
     /// non-overlapping `(base, bytes, large_page)` entries — in a single pass
     /// over `/proc/self/smaps`. If `/proc/self/smaps` cannot be opened, every
     /// tracked range is counted as small-page backed.
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn measure_large_page_backing(ranges: &[(usize, usize, usize)]) -> super::LargePageBacking {
         if ranges.is_empty() {
             return super::LargePageBacking::default();
@@ -1046,7 +1046,7 @@ mod host {
     /// Parse `AnonHugePages:` entries from `smaps` for all sorted,
     /// non-overlapping `ranges` (`(base, bytes, large_page)`) in one pass and
     /// return the aggregate [`super::LargePageBacking`].
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn parse_smaps_large_pages_batch(
         mut reader: impl std::io::BufRead,
         ranges: &[(usize, usize, usize)],
@@ -1127,7 +1127,7 @@ mod host {
         super::LargePageBacking { large_bytes, small_bytes }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     pub(super) fn measure_large_page_backing(_ranges: &[(usize, usize, usize)]) -> super::LargePageBacking {
         unreachable!("only Linux reports large pages")
     }
@@ -1144,12 +1144,12 @@ mod host {
 
     /// The protection guarding branch targets (aarch64 BTI) of code that
     /// has landing pads, where the host enforces it.
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(all(target_arch = "aarch64", linux_kernel))]
     fn guarded(branch_targets: bool) -> libc::c_int {
         const PROT_BTI: libc::c_int = 0x10;
         if branch_targets && std::arch::is_aarch64_feature_detected!("bti") { PROT_BTI } else { 0 }
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    #[cfg(not(all(target_arch = "aarch64", linux_kernel)))]
     fn guarded(_: bool) -> libc::c_int {
         0
     }
@@ -1159,13 +1159,13 @@ mod host {
         unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) struct SharedBacking(std::os::fd::OwnedFd);
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     pub(super) struct SharedBacking(std::convert::Infallible);
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn allocate_shared(
         bytes: usize,
         numa_node: Option<u32>,
@@ -1210,30 +1210,9 @@ mod host {
             }
             return None;
         };
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(node) = numa_node {
-            if node < libc::c_ulong::BITS {
-                const MPOL_BIND: libc::c_int = 2;
-                const MPOL_MF_STRICT_MOVE: libc::c_uint = 1 | 2;
-                let mask: libc::c_ulong = 1 << node;
-                let maxnode: libc::c_ulong = (libc::c_ulong::BITS as libc::c_ulong) + 1;
-                // Best-effort NUMA policy: containers without `CAP_SYS_NICE`
-                // return `EPERM`, which must not disable shared alias mappings.
-                let _ = unsafe {
-                    libc::syscall(
-                        libc::SYS_mbind,
-                        ptr,
-                        map_len,
-                        MPOL_BIND,
-                        &mask as *const libc::c_ulong,
-                        maxnode,
-                        MPOL_MF_STRICT_MOVE,
-                    )
-                };
-            }
+            prefer_node(ptr, map_len, node);
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let _ = numa_node;
         // Fault every physical page before callers pin or alias it.
         unsafe {
             std::ptr::write_bytes(non_null.as_ptr(), 0, map_len);
@@ -1241,7 +1220,36 @@ mod host {
         Some((SharedBacking(fd), non_null, map_len))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// Bind the mapped `[ptr, ptr + len)` to NUMA node `node`
+    /// (`MPOL_BIND`), best-effort: containers without `CAP_SYS_NICE` return
+    /// `EPERM`, which must not disable shared alias mappings. Linux's alone:
+    /// Android's application sandbox ends a process that sets a memory
+    /// policy (its seccomp filter), so there the kernel places the pages.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    fn prefer_node(ptr: *mut libc::c_void, len: usize, node: u32) {
+        if node < libc::c_ulong::BITS {
+            const MPOL_BIND: libc::c_int = 2;
+            const MPOL_MF_STRICT_MOVE: libc::c_uint = 1 | 2;
+            let mask: libc::c_ulong = 1 << node;
+            let maxnode: libc::c_ulong = (libc::c_ulong::BITS as libc::c_ulong) + 1;
+            let _ = unsafe {
+                libc::syscall(
+                    libc::SYS_mbind,
+                    ptr,
+                    len,
+                    MPOL_BIND,
+                    &mask as *const libc::c_ulong,
+                    maxnode,
+                    MPOL_MF_STRICT_MOVE,
+                )
+            };
+        }
+    }
+
+    #[cfg(all(linux_kernel, not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+    fn prefer_node(_ptr: *mut libc::c_void, _len: usize, _node: u32) {}
+
+    #[cfg(not(linux_kernel))]
     pub(super) fn allocate_shared(
         _bytes: usize,
         _numa_node: Option<u32>,
@@ -1249,7 +1257,7 @@ mod host {
         None
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(linux_kernel)]
     pub(super) fn map_shared_alias(backing: &SharedBacking, len: usize) -> Option<NonNull<u8>> {
         use std::os::fd::AsRawFd;
         let ptr = unsafe {
@@ -1274,7 +1282,7 @@ mod host {
         Some(non_null)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(linux_kernel))]
     pub(super) fn map_shared_alias(backing: &SharedBacking, _len: usize) -> Option<NonNull<u8>> {
         match backing.0 {}
     }
@@ -1461,7 +1469,7 @@ mod host {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, linux_kernel))]
 mod tests {
     use super::*;
 
@@ -1826,7 +1834,7 @@ mod thp_policy_tests {
         assert_eq!(NumaAnonymousMapping::allocate_on_node(4096, 64).map(|_| ()), None);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(linux_kernel, target_os = "windows"))]
     #[test]
     fn shared_host_mapping_aliases_share_physical_pages() {
         use super::SharedHostMapping;

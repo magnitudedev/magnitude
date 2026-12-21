@@ -7,7 +7,9 @@
 //! - a header: magic, format version, compiler semantic version, registry
 //!   revision, source hash and semantic hash;
 //! - the canonical source text, inert data behind `CheckedModule::sources`;
-//! - the native asset snapshots, keyed by entry name and backend;
+//! - the backends whose native assets it carries ([`CheckedModule::carried`]:
+//!   a build embeds those of the backends its system forms or runs), then
+//!   the asset snapshots, keyed by entry name and backend;
 //! - the checked section: every field of the checked module the checker
 //!   produced (entries, native implementations, definitions with their
 //!   bodies, arenas, initialization contracts and loop facts, and families
@@ -25,8 +27,8 @@
 //!   build's checker already did, in the same build as this decoder.
 //! - [`check_bundle_sources`] reads a bundle that arrives from outside the
 //!   binary (a `.seismicbundle` file). It checks the source section, with
-//!   its native assets, as [`check_source_with`] does, and ignores the
-//!   checked section.
+//!   its native assets, as [`check_source_with`] does (of the backends it
+//!   carries), and ignores the checked section.
 //!
 //! A corrupt or incompatible bundle is a typed error on both paths; after
 //! decoding, an out-of-range private arena id is a compiler panic (§13.3.2).
@@ -37,16 +39,18 @@ use crate::check::ir::{Definition, Family};
 use crate::checked::internals::Module;
 use crate::checked::{
     CheckedModule, ConstantFunction, EntryInfo, NativeImplementation, SourceFile, SourceSet,
-    check_source_with,
+    check_source_reading,
 };
-use crate::registry::BackendName;
+#[cfg(doc)]
+use crate::checked::check_source_with;
+use crate::registry::{BackendName, Backends};
 use crate::wire::{self, Scope};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 
 /// Format version of the bundle wire schema. Bumped on any wire change.
-pub const BUNDLE_FORMAT_VERSION: u32 = 18;
+pub const BUNDLE_FORMAT_VERSION: u32 = 19;
 
 /// Semantic version of the checker whose output this crate can decode.
 /// Bundles produced under a different semantic version are incompatible.
@@ -91,6 +95,11 @@ pub fn encode_checked_bundle(module: &CheckedModule) -> Vec<u8> {
         string(&mut out, &file.path);
         string(&mut out, &file.text);
     }
+    let carried = module.carried();
+    count(&mut out, carried.iter().count());
+    for backend in carried.iter() {
+        string(&mut out, backend.as_str());
+    }
     count(&mut out, module.assets.len());
     for ((entry, backend), source) in &module.assets {
         string(&mut out, &module.entries()[entry.index()].name);
@@ -131,7 +140,7 @@ pub fn decode_checked_bundle(bytes: &'static [u8]) -> Result<CheckedModule, Chec
         )
         .ok_or(CheckedBundleError::Corrupt)?;
     with_assets(
-        CheckedModule::decoded(module),
+        CheckedModule::decoded(module, frame.carried),
         frame
             .assets
             .into_iter()
@@ -161,16 +170,17 @@ pub fn check_bundle_sources(bytes: &[u8]) -> Result<CheckedModule, CheckedBundle
     if source_hash(&canonical) != frame.source_hash {
         return Err(CheckedBundleError::HashMismatch);
     }
-    // Each implementation's source is the bundle's asset of its entry and
-    // backend, which checking reads once; an implementation without its
-    // asset, or an asset no implementation reads, is corrupt.
+    // Each implementation of a carried backend has its source in the
+    // bundle's asset of its entry and backend, which checking reads once;
+    // one without its asset, or an asset no implementation reads, is
+    // corrupt.
     let mut assets = std::collections::BTreeMap::new();
     for (entry, backend, source) in frame.assets {
         if assets.insert((entry.to_owned(), backend), source).is_some() {
             return Err(CheckedBundleError::Corrupt);
         }
     }
-    let checked = check_source_with(
+    let checked = check_source_reading(
         canonical,
         &mut |entry: &str, native: &NativeImplementation| {
             assets
@@ -178,6 +188,7 @@ pub fn check_bundle_sources(bytes: &[u8]) -> Result<CheckedModule, CheckedBundle
                 .map(|source| Some(Cow::Owned(source.to_owned())))
                 .ok_or(CheckedBundleError::Corrupt)
         },
+        frame.carried,
     )
     .map_err(|_| CheckedBundleError::Corrupt)?;
     if !assets.is_empty() {
@@ -385,6 +396,7 @@ struct Frame<'a> {
     source_hash: [u8; 32],
     semantic_hash: [u8; 32],
     files: Vec<(String, String)>,
+    carried: Backends,
     assets: Vec<(&'a str, BackendName, &'a str)>,
     checked: &'a [u8],
 }
@@ -410,10 +422,21 @@ impl<'a> Frame<'a> {
         let semantic_hash = reader.digest()?;
         let files = reader
             .counted(|reader| Ok((reader.string()?.to_owned(), reader.string()?.to_owned())))?;
+        let backend = |reader: &mut Reader<'a>| {
+            BackendName::parse(reader.string()?).ok_or(CheckedBundleError::Corrupt)
+        };
+        // Each once, in their order.
+        let listed = reader.counted(backend)?;
+        let carried: Backends = listed.iter().copied().collect();
+        if !carried.iter().eq(listed.iter().copied()) {
+            return Err(CheckedBundleError::Corrupt);
+        }
         let assets = reader.counted(|reader| {
             let entry = reader.string()?;
-            let backend =
-                BackendName::parse(reader.string()?).ok_or(CheckedBundleError::Corrupt)?;
+            let backend = backend(reader)?;
+            if !carried.contains(backend) {
+                return Err(CheckedBundleError::Corrupt);
+            }
             Ok((entry, backend, reader.string()?))
         })?;
         let length = usize::try_from(reader.u64()?).map_err(|_| CheckedBundleError::Corrupt)?;
@@ -425,6 +448,7 @@ impl<'a> Frame<'a> {
             source_hash,
             semantic_hash,
             files,
+            carried,
             assets,
             checked,
         })
@@ -702,6 +726,53 @@ mod tests {
         assert!(decode_checked_bundle(bytes).is_ok());
         assert_eq!(
             check_bundle_sources(bytes).err(),
+            Some(CheckedBundleError::Corrupt)
+        );
+    }
+
+    /// A bundle carrying some backends' sources (a system's,
+    /// [`Backends::of_system`]) holds none of another's, says which it
+    /// carries, decodes and checks its sources as such, and round-trips; an
+    /// asset of a backend it does not carry is corrupt.
+    #[test]
+    fn a_bundle_carries_the_sources_of_its_backends_alone() {
+        let full = checked();
+        let twice = full.entry_named("twice").unwrap();
+        let android = full.clone().carrying(Backends::of_system("android"));
+        assert_eq!(android.carried(), Backends::of_system("android"));
+        assert!(android.native_asset(twice, BackendName::Metal).is_none());
+        assert!(android.native_implementation(twice, BackendName::Metal).is_some(), "its implementation stays");
+        let mut uncarried = android.clone();
+        assert!(uncarried.capture_native_asset(twice, BackendName::Metal, "kernel".into()).is_err());
+        let encoded = encode_checked_bundle(&android);
+        assert!(encoded.len() < encode_checked_bundle(&full).len());
+        let decoded = decode_checked_bundle(embedded(encoded.clone())).unwrap();
+        assert_eq!(decoded.carried(), android.carried());
+        assert_eq!(encode_checked_bundle(&decoded), encoded);
+        let checked = check_bundle_sources(&encoded).unwrap();
+        assert_eq!(checked.carried(), android.carried());
+        assert_eq!(checked.semantic_hash(), full.semantic_hash());
+        let macos = full.carrying(Backends::of_system("macos"));
+        let decoded = decode_checked_bundle(embedded(encode_checked_bundle(&macos))).unwrap();
+        assert_eq!(
+            decoded
+                .native_asset(decoded.entry_named("twice").unwrap(), BackendName::Metal)
+                .map(|asset| asset.text),
+            Some("kernel version one")
+        );
+        // The macOS bundle's Metal asset, under a carried set without Metal.
+        let mut bytes = encode_checked_bundle(&macos);
+        let listed = |set: Backends| {
+            let mut out = Vec::new();
+            count(&mut out, set.iter().count());
+            set.iter().for_each(|backend| string(&mut out, backend.as_str()));
+            out
+        };
+        let (from, to) = (listed(Backends::of_system("macos")), listed(Backends::of_system("android")));
+        let at = bytes.windows(from.len()).position(|window| window == from.as_slice()).unwrap();
+        bytes.splice(at..at + from.len(), to);
+        assert_eq!(
+            decode_checked_bundle(embedded(resealed(bytes))).err(),
             Some(CheckedBundleError::Corrupt)
         );
     }
