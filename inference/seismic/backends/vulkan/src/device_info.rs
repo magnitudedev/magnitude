@@ -688,17 +688,30 @@ impl DeviceInfo {
     }
 
     /// The `VK_KHR_shader_fma` widths the device reports, which opening it
-    /// enables where fp32 is among them (the `fma_32` property): then
-    /// `seismic_fma_rn` is bound to `OpFmaKHR`, so it is fused; otherwise it
-    /// is GLSL `fma`, which the driver may fuse or round twice.
+    /// enables where fp32 is among them so the `shader_fma_32` probe can run.
+    /// When the `fma_32` property holds (queried AND probed), `seismic_fma_rn`
+    /// is bound to `OpFmaKHR`, so it is fused; otherwise it is GLSL `fma`,
+    /// which the driver may fuse or round twice.
     pub(crate) fn shader_fma(&self) -> ShaderFma {
         self.queried.shader_fma
     }
 
+    /// Whether the device reports `VK_KHR_shader_maximal_reconvergence`,
+    /// before the `maximal_reconvergence` runtime correctness probe has run.
+    pub(crate) fn queried_maximal_reconvergence(&self) -> bool {
+        self.queried.shader_maximal_reconvergence
+    }
+
+    /// Whether this driver requires merging multiple returns in functions that
+    /// rely on `VK_KHR_shader_maximal_reconvergence` (Issues #469/#473/#688).
+    pub(crate) fn prefers_merged_maximal_reconvergence_returns(&self) -> bool {
+        self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw()
+            || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw()
+    }
+
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
-        let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw()
-            || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw();
+        let merge_returns = self.prefers_merged_maximal_reconvergence_returns();
         let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
             || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw();
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
@@ -745,6 +758,50 @@ pub struct Description {
     pub floor: Result<(), String>,
 }
 
+/// Return the floor-refusal diagnostic when any floor-gating Vulkan device
+/// probe (`logical_subgroup_ops`, `compute_numerics`) failed or returned
+/// unanswerable in `probed`, or `None` when no floor probe has failed.
+///
+/// Single owner shared by [`Description::properties`] (device opening) and
+/// `seismic_runtime::probes::floor_failure` (measurement scheduling so a
+/// floor-disqualified secondary GPU does not deadlock multi-GPU hosts).
+pub fn floor_probe_failure(
+    probed: &Probed,
+    device_name: &str,
+    driver_info: &str,
+    subgroup_lanes: Option<u64>,
+) -> Option<String> {
+    let format_target = |probe_name: &str, detail: &str| match subgroup_lanes {
+        Some(lanes) => format!(
+            "{probe_name} probe failed on {device_name} ({driver_info}, {lanes} lanes): {detail}"
+        ),
+        None => format!("{probe_name} probe failed on {device_name} ({driver_info}): {detail}"),
+    };
+    for (probe_name, result, default_reason) in [
+        (
+            "logical_subgroup_ops",
+            &probed.logical_subgroup_ops,
+            "driver/compiler miscomputed logical subgroup operations",
+        ),
+        (
+            "compute_numerics",
+            &probed.compute_numerics,
+            "driver/compiler miscomputed Vulkan compute shader numerics",
+        ),
+    ] {
+        match result {
+            Some(seismic_lang::device::ProbeResult::Answer(false)) => {
+                return Some(format_target(probe_name, default_reason));
+            }
+            Some(seismic_lang::device::ProbeResult::Unanswerable(reason)) => {
+                return Some(format_target(probe_name, reason));
+            }
+            Some(seismic_lang::device::ProbeResult::Answer(true)) | None => {}
+        }
+    }
+    None
+}
+
 impl Description {
     /// The device's properties, its probes as `probed` holds them (each
     /// probe not run at its safe value); `Err` where it does not meet the
@@ -753,28 +810,14 @@ impl Description {
         self.floor.clone()?;
         let properties = seismic_lang::device::vulkan::describe(&self.info.queried, probed)
             .expect("a device meeting the floor answers every property query");
-        match &probed.logical_subgroup_ops {
-            Some(seismic_lang::device::ProbeResult::Answer(false)) => {
-                let message = format!(
-                    "logical_subgroup_ops probe failed on {} ({}, {} lanes): driver/compiler miscomputed logical subgroup operations",
-                    self.info.name,
-                    self.info.driver_info,
-                    properties.subgroup_width.get(),
-                );
-                tracing::error!("{message}");
-                return Err(message);
-            }
-            Some(seismic_lang::device::ProbeResult::Unanswerable(reason)) => {
-                let message = format!(
-                    "logical_subgroup_ops probe failed on {} ({}, {} lanes): {reason}",
-                    self.info.name,
-                    self.info.driver_info,
-                    properties.subgroup_width.get(),
-                );
-                tracing::error!("{message}");
-                return Err(message);
-            }
-            Some(seismic_lang::device::ProbeResult::Answer(true)) | None => {}
+        if let Some(message) = floor_probe_failure(
+            probed,
+            &self.info.name,
+            &self.info.driver_info,
+            Some(properties.subgroup_width.get()),
+        ) {
+            tracing::error!("{message}");
+            return Err(message);
         }
         Ok(properties)
     }
@@ -1582,7 +1625,10 @@ mod tests {
             shader_subgroup_uniform_control_flow: true,
             shader_maximal_reconvergence: true,
         };
-        let properties = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        use seismic_lang::device::{ProbeResult, Probes};
+        let mut probed = Probed::default();
+        probed.record("maximal_reconvergence", ProbeResult::Answer(1)).unwrap();
+        let properties = seismic_lang::device::vulkan::describe(&queried, &probed).unwrap();
         let layout = discrete(1 << 30);
         let allocation = Allocation::of(&layout, false);
         let device_for = |driver: vk::DriverId| DeviceInfo {
@@ -1649,16 +1695,79 @@ mod tests {
         assert!(qualcomm.identity().contains("merge_maximal_reconvergence_returns=true"));
         assert!(qualcomm.identity().contains("inline_calls=true"));
 
-        // Without maximal_reconvergence, QUALCOMM_PROPRIETARY still keeps inline_calls=true
-        // and stays consistent with merge_maximal_reconvergence_returns=false.
+        // Without maximal_reconvergence (either unqueried or failed probe),
+        // QUALCOMM_PROPRIETARY still keeps inline_calls=true and stays
+        // consistent with merge_maximal_reconvergence_returns=false.
         let mut no_max_reconv_queried = queried.clone();
         no_max_reconv_queried.shader_maximal_reconvergence = false;
         let no_max_reconv_props =
-            seismic_lang::device::vulkan::describe(&no_max_reconv_queried, &Probed::default()).unwrap();
+            seismic_lang::device::vulkan::describe(&no_max_reconv_queried, &probed).unwrap();
         let qualcomm_no_mr = device_for(vk::DriverId::QUALCOMM_PROPRIETARY).formation(&no_max_reconv_props);
         assert!(!qualcomm_no_mr.merge_maximal_reconvergence_returns);
         assert!(qualcomm_no_mr.inline_calls);
         assert!(qualcomm_no_mr.consistent());
+
+        let mut failed_mr_probed = Probed::default();
+        failed_mr_probed.record("maximal_reconvergence", ProbeResult::Answer(0)).unwrap();
+        let failed_mr_props =
+            seismic_lang::device::vulkan::describe(&queried, &failed_mr_probed).unwrap();
+        assert!(!failed_mr_props.maximal_reconvergence.holds());
+        let amd_failed_mr = device_for(vk::DriverId::AMD_PROPRIETARY).formation(&failed_mr_props);
+        assert!(!amd_failed_mr.maximal_reconvergence);
+        assert!(!amd_failed_mr.merge_maximal_reconvergence_returns);
+        assert!(amd_failed_mr.consistent());
+    }
+
+    #[test]
+    fn shader_fma_32_and_maximal_reconvergence_probes_gate_optional_features() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        let queried = Queried {
+            device_type: DeviceType::Discrete,
+            amd_compute_units: Some(8),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Fixed64),
+            min_subgroup_size: 64,
+            max_subgroup_size: 64,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: false,
+            shader_rounding_mode_rte_float16: false,
+            shader_signed_zero_inf_nan_preserve_float16: false,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: false,
+            cooperative_matrix_f16_16x16x16: false,
+            integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            shader_buffer_float32_atomic_add: false,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma { float16: false, float32: true, float64: false },
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+
+        // Unrun probes take safe values: both fma_32 and maximal_reconvergence are false.
+        let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        assert!(!unprobed.fma_32.holds());
+        assert!(!unprobed.maximal_reconvergence.holds());
+
+        // Failed probes degrade gracefully without disabling the device.
+        let mut failed = Probed::default();
+        failed.record("shader_fma_32", ProbeResult::Answer(0)).unwrap();
+        failed.record("maximal_reconvergence", ProbeResult::Answer(0)).unwrap();
+        let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
+        assert!(!failed_props.fma_32.holds());
+        assert!(!failed_props.maximal_reconvergence.holds());
+        assert!(!FormationTarget::of(&failed_props, false, false, true).maximal_reconvergence);
+
+        // Passing probes enable both optional extensions when queried.
+        let mut passed = Probed::default();
+        passed.record("shader_fma_32", ProbeResult::Answer(1)).unwrap();
+        passed.record("maximal_reconvergence", ProbeResult::Answer(1)).unwrap();
+        let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
+        assert!(passed_props.fma_32.holds());
+        assert!(passed_props.maximal_reconvergence.holds());
+        assert!(FormationTarget::of(&passed_props, false, false, true).maximal_reconvergence);
     }
 
     #[test]

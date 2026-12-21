@@ -9923,3 +9923,141 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
         assert_bf16_yardstick_precision(&format!("project_segments mixed seg {seg}"), expected_int8, &ps_m_ref[seg], &ps_m_got[seg]);
     }
 }
+
+/// Issue #606 regression test: `gemm_tall_*` (both Metal 3 and Metal 4 paths)
+/// and `gemm_row_run` must stage `bf16_exact` weights (such as MXFP4 with E8M0
+/// scale >= 143, values > 65504) using `gemm_b_element` (`bfloat`) instead of
+/// `half`, which previously overflowed `> 65504 -> ±Inf` and turned `0.0 * Inf`
+/// into `NaN`.
+#[test]
+fn metal_gemm_tall_mxfp4_above_f16_range_stays_finite() {
+    let proj_src = include_str!("../kernels/metal/lib/projection/projection.h");
+    for forbidden in [
+        "typedef metal::tensor<threadgroup half, b_extents, metal::tensor_inline> b_tensor;",
+        "gemm_tall_stage<KS> stage{reinterpret_cast<threadgroup half *>(shared)};",
+        "gemm_tall_stage<KS> stage{reinterpret_cast<threadgroup half2 *>(shared)};",
+        "simdgroup_half8x8 b[TJ];",
+        "threadgroup half *tile = reinterpret_cast<threadgroup half *>(staged + gemm_row_rows * pitch)",
+    ] {
+        assert!(
+            !proj_src.contains(forbidden),
+            "projection.h must stage via gemm_b_element instead of hardcoded half: found `{forbidden}`"
+        );
+    }
+
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let n = 64usize;
+    let k = 256usize;
+    // Raw GGUF MXFP4 blocks (17 bytes = 1 E8M0 scale + 16 packed E2M1 bytes):
+    // e8m0 = 144 -> scale = 2^(144 - 127) = 131072.0 (> FP16 max 65504).
+    // Nibble 0x2 decodes to +1.0 -> every weight equals +131072.0.
+    // Mixing active (1.0) and zero (0.0) activation columns catches both
+    // `half` overflow to `+Inf` AND `0.0 * Inf = NaN`.
+    let mut ext = Vec::with_capacity(n * (k / 32) * 17);
+    for _ in 0..n * (k / 32) {
+        ext.push(144u8);
+        ext.extend_from_slice(&[0x22u8; 16]);
+    }
+    let format = Format::rounded(Encoding::Mxfp4);
+    let repr = Repr::Gguf(format);
+    let w = gguf_weight_of(format, n, k, &ext);
+    let expected_weight = 131_072.0f32;
+    assert!(
+        w.row(0).iter().all(|&v| (v - expected_weight).abs() < 1.0),
+        "MXFP4 e8m0=144 nibble=0x2 decoded weight must equal {expected_weight}, got {}",
+        w.row(0)[0]
+    );
+    let w_tensor = w.tensor(&device);
+    let entry = project_rows::native_entry_with(project_rows::Elements {
+        A: Act::Bf16.element(),
+        W: repr.resident(&device),
+        Y: Element::f32(),
+    });
+    let mapping = gemm_mapping(64, 64, 1);
+    let make_spec = |tall: u64, small: u64| {
+        let spec = with_single_projection::<project_rows::Entry>(
+            &device,
+            scoped_projection_specialization_on::<project_rows::Entry>(
+                &device,
+                &[("G", 1), ("K", k), ("N", n)],
+                mapping,
+                true,
+            )
+            .with_static("WS", 0),
+            mapping,
+        );
+        let spec = with_absent_bounds(&device, spec, &["WB"]);
+        let spec = with_pack::<project_rows::Entry>(spec, PACK_DEFAULT)
+            .with_param("PACK", 0)
+            .with_param("TALL", tall)
+            .with_param("SMALL", small)
+            .with_param("INT8", 0)
+            .with_launch_param(
+                common::metal_launch::<project_rows::Entry>("batch"),
+                "BATCH_PARTS",
+                mapping.batch_parts,
+            );
+        with_matrix::<project_rows::Entry>(
+            &device,
+            spec,
+            &[
+                ("A", Act::Bf16.element()),
+                ("W", repr.resident(&device)),
+                ("Y", Element::f32()),
+            ],
+        )
+    };
+    let charges = seismic::Charges::tally(&device);
+    let mut ran_tall = false;
+    for (label, rows, tall, small) in [
+        ("gemm_tall", 65usize, 1u64, 0u64),
+        ("gemm_accumulate", 17usize, 0u64, 0u64),
+        ("gemm_row_run", 4usize, 0u64, 1u64),
+    ] {
+        let spec = make_spec(tall, small);
+        let Ok(kernel) = declared::prepared(&device, &entry, &spec) else {
+            assert_ne!(tall, 1, "Metal must admit TALL=1 MXFP4 project_rows");
+            continue;
+        };
+        if tall == 1 {
+            ran_tall = true;
+        }
+        let mut x = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            // Put 1.0 in a single column per row; all other 255 columns are 0.0
+            // (so any `half` overflow to +Inf produces `0.0 * Inf = NaN`).
+            x[r * k + (r * 7) % k] = 1.0;
+        }
+        let out = read_f32(
+            &kernel
+                .call(
+                    &charges,
+                    project_rows::Args {
+                        source: &act_tensor(&device, Act::Bf16, &[rows, k], &x),
+                        weight: &w_tensor,
+                        weight_scale: &f32_tensor(&device, &[0], &[]),
+                        weight_bound: &absent_bound(&device),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} call failed: {e:?}"))
+                .value,
+        );
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "{label} MXFP4 (e8m0=144, >65504) produced non-finite output: first bad = {:?}",
+            out.iter().enumerate().find(|(_, v)| !v.is_finite())
+        );
+        for (idx, &v) in out.iter().enumerate() {
+            assert!(
+                (v - expected_weight).abs() <= 1024.0,
+                "{label} MXFP4 output[{idx}] = {v}, expected {expected_weight}"
+            );
+        }
+    }
+    assert!(ran_tall, "must execute TALL=1 MXFP4 path on Metal GPU");
+}

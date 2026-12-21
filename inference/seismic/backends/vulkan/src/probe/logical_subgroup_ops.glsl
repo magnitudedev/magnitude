@@ -117,8 +117,18 @@ void main() {
     const uint excl_up = incl_up - in_u32;
 
     // Logical-subgroup `subgroupShuffleDown` with edge lanes masked off.
+    // Use a plain 32-bit buffer-derived fallback (`in_u32 + 10000u`) with an
+    // explicit `if` guard rather than `0xdead0000u | SEISMIC_LANE` inside a
+    // ternary: Intel Arc Battlemage's Windows Vulkan compiler (`igvk64.dll`
+    // 32.0.101.9261, Xe2) drops the upper 16 bits (`0xdead0000u`) when
+    // bitwise-ORing a high-half constant with `gl_SubgroupInvocationID` (16-bit
+    // `GenISA_simdLaneId`) in the ternary else-arm, returning `0x0000001b..1f`
+    // even though `subgroupShuffleDown` itself is bit-exact across all
+    // in-bounds lanes (#747).
     const uint down_raw = subgroupShuffleDown(in_u32, 5u);
-    const uint shfl_down = SEISMIC_LANE + 5u < 32u ? down_raw : (0xdead0000u | SEISMIC_LANE);
+    uint shfl_down = in_u32 + 10000u;
+    if (SEISMIC_LANE + 5u < 32u)
+        shfl_down = down_raw;
 
     // Cross-half +/-Inf isolation for `seismic_subgroup_min` / `max`.
     const float edge_min_f32 = seismic_subgroup_min(edge_f32);

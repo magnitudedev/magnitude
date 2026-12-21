@@ -2647,13 +2647,15 @@ impl Inner {
         if target.f32_atomic_add {
             extensions.push(ash::ext::shader_atomic_float::NAME);
         }
-        if properties.fma_32.holds() {
+        let shader_fma_enabled = info.shader_fma().float32;
+        if shader_fma_enabled {
             extensions.push(device_info::SHADER_FMA_EXTENSION);
         }
         if target.subgroup_uniform_control_flow {
             extensions.push(ash::khr::shader_subgroup_uniform_control_flow::NAME);
         }
-        if target.maximal_reconvergence {
+        let maximal_reconvergence_enabled = info.queried_maximal_reconvergence();
+        if maximal_reconvergence_enabled {
             extensions.push(ash::khr::shader_maximal_reconvergence::NAME);
         }
         if info.pipeline_statistics {
@@ -2668,7 +2670,7 @@ impl Inner {
             .collect::<Vec<_>>();
         let mut shader_fma = device_info::ShaderFmaFeatures::default();
         shader_fma.float16 = info.shader_fma().float16.into();
-        shader_fma.float32 = properties.fma_32.holds().into();
+        shader_fma.float32 = shader_fma_enabled.into();
         shader_fma.float64 = info.shader_fma().float64.into();
 
         let mut explicit = device_info::explicit_layout_features(
@@ -2722,13 +2724,13 @@ impl Inner {
         if target.f32_atomic_add {
             features = features.push_next(&mut atomic_float);
         }
-        if properties.fma_32.holds() {
+        if shader_fma_enabled {
             features = features.push_next(&mut shader_fma);
         }
         if target.subgroup_uniform_control_flow {
             features = features.push_next(&mut uniform_control_flow);
         }
-        if target.maximal_reconvergence {
+        if maximal_reconvergence_enabled {
             features = features.push_next(&mut maximal_reconvergence);
         }
         let mut executables =

@@ -228,6 +228,26 @@ impl MethodState for FrontState {
         self.is_yielded()
     }
 
+    fn suspend_for_yield(&mut self) {
+        let dropped_tx = match std::mem::replace(&mut self.round, FrontRound::Idle) {
+            FrontRound::Head(transaction) => transaction.entered_rows(),
+            FrontRound::Idle | FrontRound::Pass { .. } => 0,
+        };
+        let dropped_device = self.pending_device.take().map_or(0, |d| d.tokens.len());
+        let has_trailing = self.tail.rows() > 0;
+        let dropped_tail = if dropped_tx > 0 || dropped_device > 0 || has_trailing {
+            std::mem::replace(&mut self.tail, DraftTail::EMPTY).rows()
+        } else {
+            0
+        };
+        self.skipped = self
+            .skipped
+            .checked_add(dropped_tx)
+            .and_then(|s| s.checked_add(dropped_device))
+            .and_then(|s| s.checked_add(dropped_tail))
+            .expect("MTP skipped count exhausted");
+    }
+
     fn draft_summary(&self) -> Option<(&'static str, crate::DraftSummary)> {
         Some(("MTP-front", self.summary))
     }
@@ -358,12 +378,14 @@ impl MethodState for FrontState {
             FrontRound::Head(_) => return Err("MTP already has an unresolved head transaction".into()),
         }
         if self.is_yielded() {
+            let dropped_device = self.pending_device.take().map_or(0, |d| d.tokens.len());
+            let dropped_tail = std::mem::replace(&mut self.tail, DraftTail::EMPTY).rows();
             self.skipped = self
                 .skipped
-                .checked_add(tokens.len())
+                .checked_add(dropped_device)
+                .and_then(|s| s.checked_add(dropped_tail))
+                .and_then(|s| s.checked_add(tokens.len()))
                 .ok_or("MTP head position exhausted")?;
-            self.tail = DraftTail::EMPTY;
-            self.pending_device = None;
             return Ok(MethodEffects::default());
         }
         let features = features.ok_or("MTP priming requires the chunk's target features")?;

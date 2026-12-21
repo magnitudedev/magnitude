@@ -6156,3 +6156,80 @@ fn affine_k8v4_decode_large_bf16_query_stays_finite() {
         vals[w + 2]
     );
 }
+
+/// Static regression guard: Metal attention, vision, and recurrent chunk
+/// kernels stage `simdgroup_matrix` outputs through threadgroup scratch via
+/// `simdgroup_store` instead of scattered direct `thread_elements()` device
+/// stores (which intermittently dropped upper-half-simdgroup writes on Metal 4).
+#[test]
+fn metal_prefill_and_sibling_kernels_stage_simdgroup_outputs() {
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let attention = strip_line_comments(include_str!("../kernels/metal/lib/attention/attention.h"));
+    assert!(
+        !attention.contains("partials[slot * W + window_first + d * 8 + self.fn + e] = self.output[d].thread_elements()[e]"),
+        "prefill_fragments::store must stage output fragments via simdgroup_store, not direct thread_elements() device stores"
+    );
+    assert!(
+        !attention.contains("self.output[d].thread_elements()[e] * inverse"),
+        "prefill_fragments::store direct path must stage output fragments via simdgroup_store"
+    );
+    let rel_bias = strip_line_comments(include_str!("../kernels/metal/attention_rel_bias.metal"));
+    assert!(
+        !rel_bias.contains("out_frag[d].thread_elements()[e] * inv_denom")
+            && !rel_bias.contains("out_frag[d].thread_elements()[0],"),
+        "attention_rel_bias.metal must stage out_frag via simdgroup_store, not direct thread_elements() device stores"
+    );
+    let vision = strip_line_comments(include_str!("../kernels/metal/lib/vision/vision.h"));
+    assert!(
+        !vision.contains("output[d].thread_elements()[e] * inverse"),
+        "vision::attend must stage output fragments via simdgroup_store, not direct thread_elements() device stores"
+    );
+    let dp_chunk = strip_line_comments(include_str!("../kernels/metal/delta_product_chunk.metal"));
+    assert!(
+        !dp_chunk.contains("float2(output[p][h].thread_elements()[0], output[p][h].thread_elements()[1])"),
+        "delta_product_chunk.metal must stage output fragments via simdgroup_store"
+    );
+    let rec_chunk = strip_line_comments(include_str!("../kernels/metal/lib/recurrent/chunk.h"));
+    assert!(
+        !rec_chunk.contains("float2(output[p][h].thread_elements()[0], output[p][h].thread_elements()[1])"),
+        "lib/recurrent/chunk.h must stage output fragments via simdgroup_store"
+    );
+}
+
+/// Static regression guard for Issue #606 on Metal 4 (`PREFILL_DIRECT == 1`):
+/// `prefill_direct::windows` must bound partial boundary tiles so unwritten or
+/// recycled historical KV slab tail rows `[hi, start + KEYS)` never enter
+/// `product.run(p, v, output)` (`0.0 * NaN/Inf = NaN`), and must guard
+/// `statistics[slot_index * 2]` writes to a single lane per row on window 0.
+#[test]
+fn metal_prefill_direct_guards_slab_tail_and_statistics_race() {
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let attention = strip_line_comments(include_str!("../kernels/metal/lib/attention/attention.h"));
+    let start = attention
+        .find("struct prefill_direct {")
+        .expect("prefill_direct must exist in attention.h");
+    let end = attention[start..]
+        .find("#define PREFILL_EXCHANGE")
+        .expect("PREFILL_EXCHANGE follows prefill_direct");
+    let direct = &attention[start..start + end];
+    assert!(
+        direct.contains("int valid_lo, int valid_hi")
+            && direct.contains("if (valid_lo == 0 && valid_hi == int(KEYS))")
+            && direct.matches("first - start, next - start").count() >= 2,
+        "prefill_direct::windows must pass valid_lo/valid_hi to absorb and skip v_tensor matmul on partial KV slab boundary tiles"
+    );
+    assert!(
+        direct.contains("if ((lane & 9u) == 0u && window == 0u)"),
+        "prefill_direct::windows must guard statistics stores to one lane per row on window 0"
+    );
+}

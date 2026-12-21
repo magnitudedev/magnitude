@@ -2,21 +2,55 @@ import { UpdateContinuation } from "../application-update/update-continuation"
 import { Command, CommandExecutor } from "@effect/platform"
 import { Effect, Option, Schema } from "effect"
 import { spawn } from "node:child_process"
-import { win32 } from "node:path"
+import { appendFile, mkdir, stat, writeFile } from "node:fs/promises"
+import { join, win32 } from "node:path"
 import { recordPreparedUpdateFailure } from "./prepared-update"
 import { UpdateRelease } from "@magnitudedev/release/hosted-update"
 import { WindowsProcessId } from "@magnitudedev/utils/windows-native"
 
 /** Win32 error codes preserved by `desktop.nsi` for actionable silent-update diagnostics. */
-export const WINDOWS_INSTALLER_EXIT_DISK_FULL = 112
+export const WINDOWS_INSTALLER_EXIT_ACCESS_DENIED = 5
+export const WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION = 13
 export const WINDOWS_INSTALLER_EXIT_FILES_IN_USE = 32
+export const WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH = 50
+export const WINDOWS_INSTALLER_EXIT_PATH_CONFLICT = 80
+export const WINDOWS_INSTALLER_EXIT_DISK_FULL = 112
 
-export const windowsInstallerFailureMessage = (code: number, fallback: string): string =>
-  code === WINDOWS_INSTALLER_EXIT_DISK_FULL
-    ? "Not enough free disk space to install the application update. Free up disk space and try again."
-    : code === WINDOWS_INSTALLER_EXIT_FILES_IN_USE
-      ? "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again."
-      : fallback
+const MAX_UPDATE_LOG_BYTES = 2 * 1024 * 1024
+
+/** Best-effort structured log written beside desktop.log/service.log in `<dataDirectory>/logs/update.log`. */
+export const appendWindowsUpdateLog = (dataDirectory: string, message: string): Effect.Effect<void> =>
+  Effect.tryPromise(async () => {
+    const logsDirectory = join(dataDirectory, "logs")
+    const logPath = join(logsDirectory, "update.log")
+    await mkdir(logsDirectory, { recursive: true })
+    const line = `${new Date().toISOString()} [handoff] ${message.replace(/[\r\n]+/g, " ")}\n`
+    const existing = await stat(logPath).catch(() => null)
+    if (existing && existing.size > MAX_UPDATE_LOG_BYTES) {
+      await writeFile(logPath, line, "utf8")
+    } else {
+      await appendFile(logPath, line, "utf8")
+    }
+  }).pipe(Effect.ignore)
+
+export const windowsInstallerFailureMessage = (code: number, fallback: string): string => {
+  switch (code) {
+    case WINDOWS_INSTALLER_EXIT_DISK_FULL:
+      return "Not enough free disk space to install the application update. Free up disk space and try again."
+    case WINDOWS_INSTALLER_EXIT_FILES_IN_USE:
+      return "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again."
+    case WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION:
+      return "Could not update Magnitude because the installation folder contains unexpected or modified files. Move any personal files or models out of the installation folder, or reinstall Magnitude."
+    case WINDOWS_INSTALLER_EXIT_ACCESS_DENIED:
+      return "Could not update Magnitude because access to the installation folder or registration was denied. Check folder permissions or reinstall Magnitude."
+    case WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH:
+      return "This update installer does not match your Windows device architecture. Download the matching installer from magnitude.dev/download."
+    case WINDOWS_INSTALLER_EXIT_PATH_CONFLICT:
+      return "Could not install Magnitude because the destination folder or shortcut conflicts with an existing installation. Uninstall the previous copy or reinstall Magnitude."
+    default:
+      return fallback
+  }
+}
 
 const absolutePath = Schema.NonEmptyString.pipe(Schema.filter(path => win32.isAbsolute(path)
   && win32.resolve(path) === path && !path.startsWith("\\\\") && !path.includes("\0")))
@@ -72,13 +106,23 @@ export const completeWindowsUpdateHandoff = (request: WindowsUpdateHandoffReques
   if (process.platform !== "win32" || win32.resolve(process.execPath) !== win32.join(request.helperDirectory, "magnitude.exe")) {
     return yield* failed()
   }
+  const installerPath = win32.join(request.dataDirectory, "updates", "magnitude-setup.exe")
+  yield* appendWindowsUpdateLog(request.dataDirectory, `invoking silent installer version=${request.release.version} path="${installerPath}"`)
   const executor = yield* CommandExecutor.CommandExecutor
-  const result = yield* executor.exitCode(Command.make(win32.join(request.dataDirectory, "updates", "magnitude-setup.exe"), "/S")
+  const result = yield* executor.exitCode(Command.make(installerPath, "/S")
     .pipe(Command.workingDirectory(request.helperDirectory))).pipe(Effect.either)
   const error = result._tag === "Left" ? Option.some("The application update installer could not be started.")
     : result.right === 0 ? Option.none<string>()
     : Option.some(windowsInstallerFailureMessage(result.right, "The application update installer could not finish. Check for updates to retry."))
-  if (Option.isSome(error)) yield* recordPreparedUpdateFailure(request.dataDirectory, request.release, "install", error.value)
+  if (result._tag === "Left") {
+    yield* appendWindowsUpdateLog(request.dataDirectory, `installer spawn failed version=${request.release.version} error="${String(result.left)}"`)
+  } else {
+    yield* appendWindowsUpdateLog(request.dataDirectory, `installer exited version=${request.release.version} code=${result.right}`)
+  }
+  if (Option.isSome(error)) {
+    yield* appendWindowsUpdateLog(request.dataDirectory, `recording install failure version=${request.release.version} reason="${error.value}"`)
+    yield* recordPreparedUpdateFailure(request.dataDirectory, request.release, "install", error.value)
+  }
 }).pipe(Effect.mapError(failed))
 
 /** Called only after the helper releases its native installation lease. */

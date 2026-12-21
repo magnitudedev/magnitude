@@ -2997,6 +2997,192 @@ fn front_mtp_trailing_checkpoint_flushes_once_then_primes_on_device() {
     drop(boundary);
 }
 
+/// Regression test for the `b91af6965` pressure-yield unresolved-transaction
+/// crash across `DFlash` (`Entering` from deferred priming AND `Drafting` from
+/// decode): calling `suspend_drafter_for_yield()` must abort the unresolved
+/// head transaction, preserve exact `checkpoint().accounts_for(resident_position)`
+/// accounting, allow subsequent plain decode steps without error (suppressing
+/// feature demand and maintenance head ops), and allow clean re-entry if the
+/// drafter is later restored.
+#[test]
+fn dflash_suspend_drafter_for_yield_aborts_entering_and_drafting_transactions_and_restores() {
+    // 1. `RoundStage::Entering` (deferred priming Head op dropped on yield).
+    let mut configured = options();
+    configured.method = MethodChoice::DFlash { proposals: 3 };
+    let method: Arc<dyn Method> = Arc::new(
+        DFlash::new("dflash-yield-entering", 3)
+            .unwrap()
+            .with_deferred_prefill_priming(4)
+            .adaptive(),
+    );
+    let prompt = tokens(&[1, 2, 3, 4]);
+    let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+    let gen = resident(
+        Generation::new_with_method(prompt, layout, configured.clone(), None, method.clone())
+            .unwrap(),
+    );
+    let (mut gen, prime_effects) = resolve(start(gen, 4), &[10], Some(feature(60)));
+    assert_eq!(prime_effects.len(), 1, "deferred priming emits an Entering Head op");
+    assert!(matches!(
+        &prime_effects[0],
+        Operation::Head { proposals, .. } if proposals.is_empty()
+    ));
+    assert!(
+        gen.method_checkpoint().is_err(),
+        "unresolved Entering transaction blocks checkpoint before suspend"
+    );
+
+    // Yield fires before the Entering Head op runs -> suspend aborts it cleanly.
+    gen.suspend_drafter_for_yield();
+    assert_eq!(
+        gen.method_choice(),
+        MethodChoice::DFlash { proposals: 3 },
+        "adaptive DFlash method is retained for PLD and future drafter restore"
+    );
+    let cp = gen.method_checkpoint().expect("checkpoint succeeds once Entering tx aborted");
+    assert!(cp.accounts_for(4), "position + skipped must account for all 4 prefilled rows");
+
+    // Next decode round runs plain without Demand::FEATURES and observes cleanly.
+    gen.take(4).unwrap();
+    let plain_round = start(gen, 4);
+    assert!(!plain_round.round_forward().demand.contains(Demand::FEATURES));
+    let (mut gen, effects) = resolve(plain_round, &[11], None);
+    assert!(effects.is_empty());
+    assert!(gen.method_checkpoint().unwrap().accounts_for(5));
+
+    // Restore drafter (`observe_drafter_yielded(false)`): next round taps features
+    // and following round drafts cleanly at contiguous head position 0.
+    gen.observe_drafter_yielded(false);
+    gen.take(4).unwrap();
+    let tap_round = start(gen, 4);
+    assert!(tap_round.round_forward().demand.contains(Demand::FEATURES));
+    let (mut gen, effects) = resolve(tap_round, &[12], Some(feature(61)));
+    assert!(effects.is_empty());
+    gen.take(4).unwrap();
+    let (mut gen, draft_ops) = draft(gen, 4);
+    let (entered, _, pos, proposals) = head_parts(&draft_ops[0]);
+    assert_eq!((pos, entered, proposals.len()), (0, vec![TokenId(12)], 3));
+
+    // 2. `RoundStage::Drafting` (decode drafting Head op dropped on yield).
+    assert!(
+        gen.method_checkpoint().is_err(),
+        "unresolved Drafting transaction blocks checkpoint before suspend"
+    );
+    gen.suspend_drafter_for_yield();
+    let cp_after_draft_abort = gen
+        .method_checkpoint()
+        .expect("checkpoint succeeds once Drafting tx aborted");
+    assert!(
+        cp_after_draft_abort.accounts_for(6),
+        "Drafting abort must not double-count cloned tail rows"
+    );
+    let plain_after_draft = start(gen, 4);
+    assert!(!plain_after_draft.round_forward().demand.contains(Demand::FEATURES));
+    let (gen, effects) = resolve(plain_after_draft, &[13], None);
+    assert!(effects.is_empty());
+    assert!(gen.method_checkpoint().unwrap().accounts_for(7));
+}
+
+/// Verify `suspend_drafter_for_yield()` on `Mtp::reading_target` (`TargetReading`
+/// `Drafting`).
+#[test]
+fn mtp_target_reading_suspend_drafter_for_yield_aborts_drafting() {
+    let mut configured = options();
+    configured.method = MethodChoice::Mtp { proposals: 2 };
+    let target_reading: Arc<dyn Method> = Arc::new(
+        Mtp::reading_target("tr-mtp-yield", 2).unwrap().adaptive(),
+    );
+    let prompt = tokens(&[1, 2, 3]);
+    let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+    let gen = resident(
+        Generation::new_with_method(prompt, layout, configured, None, target_reading).unwrap(),
+    );
+    let (mut gen, _) = resolve(start(gen, 3), &[10], Some(feature(62)));
+    gen.take(4).unwrap();
+    let (mut gen, draft_ops) = draft(gen, 4);
+    assert_eq!(draft_ops.len(), 1);
+    gen.suspend_drafter_for_yield();
+    assert!(gen.method_checkpoint().unwrap().accounts_for(3));
+    let (gen, effects) = resolve(start(gen, 4), &[11], None);
+    assert!(effects.is_empty());
+    assert!(gen.method_checkpoint().unwrap().accounts_for(4));
+}
+
+/// Verify `suspend_drafter_for_yield()` on fronting MTP (`FrontState`) with
+/// unresolved `FrontRound::Head` (from Verify trailing pairs) and abandoned
+/// `FrontRound::Pass`.
+#[test]
+fn front_mtp_suspend_drafter_for_yield_aborts_head_and_pass() {
+    let mut configured = options();
+    configured.method = MethodChoice::Mtp { proposals: 2 };
+    let prompt = tokens(&[1, 2, 3]);
+    let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+    let front_method: Arc<dyn Method> = Arc::new(
+        Mtp::new("front-mtp-yield", 2).unwrap().fronting().unwrap(),
+    );
+    let gen = resident(
+        Generation::new_with_method(prompt, layout, configured, None, front_method).unwrap(),
+    );
+    let (mut gen, _) = resolve(start(gen, 3), &[10], Some(feature(63)));
+    gen.take(4).unwrap();
+    // Run a Verify pass so `FrontState` holds trailing pairs, then `start_round`
+    // emits `FrontRound::Head(tx)`.
+    let verify_round = match gen.start_round(RequestId(1), 4, FrontGrant::Verify(2)) {
+        Ok(RoundStart::Target(round)) => round,
+        _ => panic!("expected verify round"),
+    };
+    let (mut gen, _) = resolve(verify_round, &[20], Some(feature(64)));
+    gen.take(4).unwrap();
+    let (mut gen, head_ops) = match gen.start_round(RequestId(1), 4, FrontGrant::UpTo(2)) {
+        Ok(RoundStart::Method(gen, ops)) => (gen, ops),
+        _ => panic!("expected pending FrontRound::Head op"),
+    };
+    assert_eq!(head_ops.len(), 1);
+    assert!(
+        gen.method_checkpoint().is_err(),
+        "unresolved FrontRound::Head blocks checkpoint before suspend"
+    );
+
+    gen.suspend_drafter_for_yield();
+    let cp = gen
+        .method_checkpoint()
+        .expect("checkpoint succeeds once FrontRound::Head is aborted");
+    assert!(cp.accounts_for(4), "FrontState checkpoint must account for all 4 rows");
+
+    // Even if caller passes a non-Plain grant while yielded, `Generation`
+    // enforces `FrontGrant::Plain` and observes cleanly with zero head work.
+    let plain_round = match gen.start_round(RequestId(1), 4, FrontGrant::UpTo(2)) {
+        Ok(RoundStart::Target(round)) => round,
+        _ => panic!("yielded FrontState must run plain target pass"),
+    };
+    assert!(plain_round.round_forward().chain.is_none());
+    assert!(!plain_round.round_forward().demand.contains(Demand::FEATURES));
+    let (mut gen, effects) = resolve(plain_round, &[21], None);
+    assert!(effects.is_empty());
+    assert!(gen.method_checkpoint().unwrap().accounts_for(5));
+
+    // Restore drafter (`observe_drafter_yielded(false)`): FrontState re-anchors
+    // cleanly on a Front pass and survives abandoning that Front pass on a
+    // second yield.
+    gen.observe_drafter_yielded(false);
+    gen.take(4).unwrap();
+    let chained = match gen.start_round(RequestId(1), 4, FrontGrant::UpTo(2)) {
+        Ok(RoundStart::Target(round)) => round,
+        _ => panic!("restored FrontState must re-anchor with Front pass"),
+    };
+    assert!(chained.round_forward().chain.is_some());
+    let mut abandoned = chained.abandon();
+    abandoned.suspend_drafter_for_yield();
+    assert!(abandoned.method_checkpoint().unwrap().accounts_for(5));
+    let plain_again = match abandoned.start_round(RequestId(1), 4, FrontGrant::Plain) {
+        Ok(RoundStart::Target(round)) => round,
+        _ => panic!("expected plain pass after Front pass abandon + yield"),
+    };
+    let (final_gen, effects) = resolve(plain_again, &[22], None);
+    assert!(effects.is_empty());
+    assert!(final_gen.method_checkpoint().unwrap().accounts_for(6));
+}
+
 fn tokens(tokens: &[u32]) -> Vec<TokenId> {
     tokens.iter().copied().map(TokenId).collect()
 }

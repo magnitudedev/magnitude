@@ -121,7 +121,7 @@ const ownStatus = desktopApplication.observe.pipe(
       Effect.flatMap(dataDirectory => readServerReach({ endpoint: origin, dataDirectory, service: false })), Effect.option)
       : Effect.succeed(Option.none<ServerReach>())
     const updateStatus = Option.isSome(snapshot) ? updateDesktopApplication("status").pipe(
-      Effect.map(Option.some),
+      Effect.map(result => Option.some(result.state)),
       Effect.timeout("2 seconds"), Effect.orElseSucceed(() => Option.none())) : Effect.succeed(Option.none())
     return Effect.all({ model: activeModel, reach, updateStatus, now: Clock.currentTimeMillis, login: Option.isSome(snapshot) && snapshot.value.owner._tag === "Desktop" ? readDesktopLoginStartup.pipe(Effect.map(state => state._tag === "Enabled" ? Option.some(true) : state._tag === "Disabled" ? Option.some(false) : Option.none<boolean>()), Effect.orElseSucceed(() => Option.none<boolean>())) : Effect.succeed(Option.none<boolean>()) }, { concurrency: "unbounded" }).pipe(Effect.map(({ model, login, reach, updateStatus, now }): ServiceStatusPresentation => {
       const imageNotice = Option.flatMap(updateStatus, state =>

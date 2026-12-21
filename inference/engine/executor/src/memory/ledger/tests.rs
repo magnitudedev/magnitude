@@ -7914,3 +7914,92 @@ fn with_transient_charges_never_yields_cache_and_refuses_at_zero_allocatable() {
     });
     drop((records_pool, state_pool));
 }
+
+/// Pure read-only pressure probes (`reclaim_would_evict_graph_slots_or_prefix`,
+/// `claim_would_evict_graph_slots_or_prefix`, and
+/// `ReliefPlan::yields_graph_slots_or_prefix`) must strictly follow ledger
+/// `(Value, CacheKind, EntryId)` ordering: return `false` when free room or
+/// strictly cheaper caches (`Spare`, `Table`, lower-value `Bank`) cover `need`,
+/// and `true` only when `GraphSlots` or `Prefix` would actually be reached.
+#[test]
+fn pressure_probes_detect_graph_slots_or_prefix_eviction_in_exact_value_order() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    read(&ledger, &mut clock, 10 * GB, 10 * GB, None);
+
+    // Hold 4 GiB committed + 1 GiB Table (val=1.0) + 2 GiB GraphSlots (val=3.0)
+    // + 2 GiB Prefix (val=4.0), leaving 1 GiB free.
+    let _committed = ledger
+        .change(|k| ledger.claim_at(&k.claims(), None, CommittedKind::Component, 4 * GB))
+        .expect("committed fits");
+    let table = ledger
+        .cache(CacheKind::Table, GB, Reclaim::Unbacked)
+        .expect("table fits");
+    table.value(Value::per_byte(1.0, NonZeroU64::new(GB).unwrap()));
+    let gs = ledger
+        .cache(CacheKind::GraphSlots, 2 * GB, Reclaim::Unbacked)
+        .expect("graph slots fit");
+    gs.value(Value::per_byte(3.0, NonZeroU64::new(2 * GB).unwrap()));
+    let prefix = ledger
+        .cache(CacheKind::Prefix, 2 * GB, Reclaim::Unbacked)
+        .expect("prefix fits");
+    prefix.value(Value::per_byte(4.0, NonZeroU64::new(2 * GB).unwrap()));
+
+    // 1. Reclaim up to 1 GiB is covered by `Table` alone (val=1.0 < GraphSlots=3.0).
+    assert!(
+        !ledger.reclaim_would_evict_graph_slots_or_prefix(GB, ReliefBoundary::Idle, |_| true, false),
+        "1 GiB reclaim covered by cheaper Table must not flag GraphSlots/Prefix"
+    );
+    // 2. Reclaim of 1.5 GiB spills past `Table` into `GraphSlots`.
+    assert!(
+        ledger.reclaim_would_evict_graph_slots_or_prefix(
+            GB + GB / 2,
+            ReliefBoundary::Idle,
+            |_| true,
+            false
+        ),
+        "1.5 GiB reclaim spilling past Table into GraphSlots must flag protected eviction"
+    );
+
+    // 3. Claim fitting in free (1 GiB) or free + Table (2 GiB) must NOT flag.
+    assert!(
+        !ledger.claim_would_evict_graph_slots_or_prefix(CommittedKind::GroupClass, GB, true, false),
+        "1 GiB claim fits in free room"
+    );
+    assert!(
+        !ledger.claim_would_evict_graph_slots_or_prefix(
+            CommittedKind::GroupClass,
+            2 * GB,
+            true,
+            false
+        ),
+        "2 GiB claim covered by 1 GiB free + 1 GiB Table must not flag"
+    );
+    // 4. Claim of 2.5 GiB spills past free + Table into GraphSlots -> MUST flag.
+    assert!(
+        ledger.claim_would_evict_graph_slots_or_prefix(
+            CommittedKind::GroupClass,
+            2 * GB + GB / 2,
+            true,
+            false
+        ),
+        "2.5 GiB claim spilling into GraphSlots must flag"
+    );
+
+    // 5. ReliefPlan::yields_graph_slots_or_prefix matches the exact same order.
+    let small_plan = ledger
+        .plan_relief(GB, Relief::CacheOnly, Frees::Room)
+        .expect("1 GiB relief covered by Table");
+    assert!(
+        !small_plan.yields_graph_slots_or_prefix(),
+        "1 GiB relief covered by Table must not report yields_graph_slots_or_prefix"
+    );
+    let large_plan = ledger
+        .plan_relief(2 * GB, Relief::CacheOnly, Frees::Room)
+        .expect("2 GiB relief takes Table + GraphSlots");
+    assert!(
+        large_plan.yields_graph_slots_or_prefix(),
+        "2 GiB relief taking GraphSlots must report yields_graph_slots_or_prefix"
+    );
+    drop((prefix, gs, table));
+}

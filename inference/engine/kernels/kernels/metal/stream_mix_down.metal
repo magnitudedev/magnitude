@@ -36,7 +36,7 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     SEISMIC_RESULT_2_PARAM(inverse_cells),                                              \
     device uchar *normalized [[buffer(SEISMIC_BUFFER_SCRATCH_NORMALIZED)]],             \
     arrive::coherent_device<float> partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]], \
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],           \
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]], \
     device float *operand [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND)]],                   \
     device half *operand_factors [[buffer(SEISMIC_BUFFER_SCRATCH_OPERAND_FACTORS)]],    \
     device half *factors [[buffer(SEISMIC_BUFFER_SCRATCH_FACTORS)]],                    \

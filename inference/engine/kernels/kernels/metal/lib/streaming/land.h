@@ -33,7 +33,7 @@ template <class B> inline void land_item(thread const Lander &land, uint tensor,
     STAGED *source = (from >= 0 ? source_record(land.source[tensor], ulong(from))
                                 : source_record(land.destination[tensor], ulong(-1 - from))) + ulong(lead);
     convert_item<B>(source,
-        ItemOut<B>::of(reinterpret_cast<device uchar *>(slab::address<slab::space<true>>(land.destination[tensor], ulong(to)))),
+        ItemOut<B>::of(slab::region<uchar, slab::space<true>>(land.destination[tensor], ulong(to))),
         land.words, item, land.window, land.tid, land.threads, land.simd, land.simdgroups, land.lane);
 }
 

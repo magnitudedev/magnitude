@@ -171,6 +171,7 @@ __declspec(dllexport) DWORD WINAPI ValidateCliDestination(LPCWSTR destination, L
 
 /* Retire previous commands after installing the bundled CLI and registering its PATH. */
 __declspec(dllexport) DWORD WINAPI RemovePreviousCliCommands(LPCWSTR directory, LPCWSTR installation, LPCWSTR bundled, LPWSTR conflict, DWORD capacity) {
+  clear_detail();
   if (!leaseHeld || !directory || !installation || !bundled || !conflict || capacity < 2) return ERROR_INVALID_PARAMETER;
   conflict[0] = 0;
   WCHAR *path = calloc(CLI_PATH_CAPACITY, sizeof(WCHAR));
@@ -206,7 +207,7 @@ __declspec(dllexport) DWORD WINAPI RemovePreviousCliCommands(LPCWSTR directory, 
           }
           if (attributes & FILE_ATTRIBUTE_DIRECTORY) continue;
           if (wcslen(candidate) >= capacity) { error = ERROR_INSUFFICIENT_BUFFER; goto finish; }
-          if (!DeleteFileW(candidate)) { wcscpy(conflict, candidate); error = GetLastError(); goto finish; }
+          if (!DeleteFileW(candidate)) { wcscpy(conflict, candidate); set_detail_path(L"delete previous command failed", candidate); error = GetLastError(); goto finish; }
         }
       }
     }
@@ -254,6 +255,7 @@ static DWORD retire_cli_images(HANDLE directory) {
 }
 
 __declspec(dllexport) DWORD WINAPI InstallCliLauncher(LPCWSTR source, LPCWSTR path) {
+  clear_detail();
   if (!leaseHeld || !source || !path) return ERROR_INVALID_PARAMETER;
   HANDLE parentHandle = INVALID_HANDLE_VALUE;
   HANDLE directory = INVALID_HANDLE_VALUE, incoming = INVALID_HANDLE_VALUE, current = INVALID_HANDLE_VALUE;
@@ -274,15 +276,25 @@ __declspec(dllexport) DWORD WINAPI InstallCliLauncher(LPCWSTR source, LPCWSTR pa
   if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(&id, guid, 40) ||
       swprintf(temporary, 32768, L"%ls\\magnitude-incoming-%ls.exe", path, guid) < 0 ||
       swprintf(retired, 128, L"magnitude-retired-%ls.exe", guid) < 0) { error = ERROR_INVALID_DATA; goto done; }
-  input = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  if (input == INVALID_HANDLE_VALUE) { error = GetLastError(); goto done; }
+  for (size_t attempt = 0;; ++attempt) {
+    input = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    error = input == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (!error || !is_sharing_or_lock_error(error) || attempt >= transient_lock_retry_count) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
+  if (error) { set_detail_path(L"open launcher source failed", source); goto done; }
   BY_HANDLE_FILE_INFORMATION info;
   if (!GetFileInformationByHandle(input, &info)) { error = GetLastError(); goto done; }
   if (info.nNumberOfLinks != 1 || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) { error = ERROR_INVALID_DATA; goto done; }
   error = magnitude_create_private_content(temporary);
-  if (error) goto done;
-  incoming = CreateFileW(temporary, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  if (incoming == INVALID_HANDLE_VALUE) { error = GetLastError(); DeleteFileW(temporary); goto done; }
+  if (error) { set_detail_path(L"create incoming launcher failed", temporary); goto done; }
+  for (size_t attempt = 0;; ++attempt) {
+    incoming = CreateFileW(temporary, GENERIC_WRITE | DELETE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    error = incoming == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (!error || !is_sharing_or_lock_error(error) || attempt >= transient_lock_retry_count) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
+  if (error) { set_detail_path(L"open incoming launcher failed", temporary); DeleteFileW(temporary); goto done; }
   BYTE buffer[16384]; DWORD read = 0, written = 0;
   for (;;) {
     if (!ReadFile(input, buffer, sizeof(buffer), &read, NULL)) { error = GetLastError(); break; }

@@ -355,6 +355,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Some(lane) = operations.first().map(ReservationLane::of) else {
             return Ok(());
         };
+        let requires_head = lane == ReservationLane::Head || super::operations_require_head(operations);
+        if requires_head && self.drafter_is_runtime_yielded() {
+            let need = self.head_component.own_bytes().unwrap_or(1).max(1);
+            return Err(DomainError::Capacity(CapacityError::new(
+                ResourceKind::DeviceMemory,
+                need,
+                0,
+            )));
+        }
         self.bind_component(lane)?;
         // A primed chunk's drafter entry and a chained forward's front head
         // launch both run on the head. When restoring a parked drafter head
@@ -387,20 +396,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             self.open_group_capped(bindings, operations, max_places)?;
         }
+        let requires_head = lane == ReservationLane::Head || super::operations_require_head(operations);
         let mut outcome = self.provision_after_open(bindings, operations, ceiling, lane);
         // If `open_group` held a multi-place class (`places > 1` or warm
         // `buffer_places > 1`) and `provision_after_open` hit a capacity
-        // shortfall (e.g. state growth beside a 2-place prefill arena), step
-        // down to 1 place immediately before returning `Capacity`. Otherwise
-        // `close_group()` parks a wide `IdleClass` (`held_places > 1`) that
-        // `idle_class_required_by` cannot protect, causing `relieve_excluding`
-        // to evict `IdleClass` only for the retry to re-allocate `places = 2`
-        // in an infinite livelock.
+        // shortfall (e.g. state growth beside a 2-place prefill arena), yield
+        // any runtime-yieldable optional drafter BEFORE detaching the warm
+        // multi-place `IdleClass`; only step down to 1 place if the shortfall
+        // persists after yielding the drafter.
         if matches!(outcome, Err(DomainError::Capacity(_)))
             && self
                 .group_class
                 .as_ref()
                 .is_some_and(|class| class.places.get() > 1 || class.buffer_places.get() > 1)
+            && self.drafter_is_runtime_yieldable()
+        {
+            match self.yield_drafter_for_pressure_or_abort_head(
+                bindings,
+                "provision step_down",
+                requires_head,
+            ) {
+                Ok(freed) if freed > 0 => {
+                    outcome = self.provision_after_open(bindings, operations, ceiling, lane);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    outcome = Err(error);
+                }
+            }
+        }
+        if matches!(outcome, Err(DomainError::Capacity(_)))
+            && self
+                .group_class
+                .as_ref()
+                .is_some_and(|class| class.places.get() > 1 || class.buffer_places.get() > 1)
+            && !(requires_head && self.drafter_is_runtime_yielded())
         {
             let _ = self.close_group();
             let _ = self.release_idle_class_now();
@@ -585,6 +615,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // Stores without history domains still grow banks.
         if target_banks != 0 {
             self.grant_state_growth(bindings, false, &target, &target_queued, target_banks)?;
+        }
+        // If target state growth yielded a runtime-yieldable optional drafter
+        // under memory pressure while this group still carries head work,
+        // abort before head provisioning so the scheduler re-selects plain work
+        // without evicting `IdleClass` or `Prefix`.
+        let requires_head = lane == ReservationLane::Head || super::operations_require_head(operations);
+        if requires_head && self.drafter_is_runtime_yielded() && !self.family.head_is_bound() {
+            let need = self.head_component.own_bytes().unwrap_or(1).max(1);
+            return Err(DomainError::Capacity(CapacityError::new(
+                ResourceKind::DeviceMemory,
+                need,
+                0,
+            )));
         }
         if head_banks != 0 && self.head_store.is_some() {
             self.grant_state_growth(bindings, true, &head, &head_queued, head_banks)?;
@@ -807,9 +850,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // No backing changes when neither plan adds a slab: the group's
         // demands only admit slabs already backed, so the charge stands as
         // last read.
-        let store = bindings.store(head);
-        let claim = store.growth_claim(demands, queued, banks)?;
+        let claim = bindings.store(head).growth_claim(demands, queued, banks)?;
         if claim.minimum_bytes == 0 && claim.preferred_bytes == 0 {
+            let store = bindings.store(head);
             self.change_state(|_, _| store.provision_with_growth(demands, queued, banks, GrowthChoice::Minimum))?;
             return Ok(());
         }
@@ -829,12 +872,27 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             //   free pool granules via `shrink_by_pool` / `return_freed_sync`,
             //   increasing the blocks `provision_with_growth` must allocate.
             let mut reserved = false;
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (history_alloc, recurrent_alloc) =
-                    store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                    store_growth_alloc_bytes(bindings.store(head), granularity, demands, queued, banks, choice)?;
                 if history_alloc == 0 && recurrent_alloc == 0 {
                     reserved = true;
                     break;
+                }
+                // Before `state_slabs.reserve` synchronously reclaims warm
+                // `IdleClass` (`GraphSlots`) or retained KV `Prefix` cache,
+                // yield any resident runtime-yieldable optional drafter first.
+                if !head && self.drafter_is_runtime_yieldable() {
+                    let device = self.resources.ledgers().device();
+                    if device.pool_alloc_would_evict_graph_slots_or_prefix(
+                        crate::memory::ledger::PoolClass::HistoryState,
+                        history_alloc,
+                    ) || device.pool_alloc_would_evict_graph_slots_or_prefix(
+                        crate::memory::ledger::PoolClass::RecurrentState,
+                        recurrent_alloc,
+                    ) {
+                        let _ = self.yield_drafter_under_pressure(bindings, "state growth")?;
+                    }
                 }
                 let changes = self.resources.ledgers().changes().clone();
                 let ledger = self.resources.ledgers().device();
@@ -843,8 +901,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .reserve(&keeping.claims(), ledger, history_alloc, recurrent_alloc)
                 }) {
                     let (mut after_h, mut after_r) =
-                        store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                        store_growth_alloc_bytes(bindings.store(head), granularity, demands, queued, banks, choice)?;
                     if after_h < history_alloc || after_r < recurrent_alloc {
+                        continue;
+                    }
+                    // Yield any resident runtime-yieldable optional drafter
+                    // BEFORE falling back to direct retained-prefix eviction.
+                    if !head
+                        && self.drafter_is_runtime_yieldable()
+                        && self.yield_drafter_under_pressure(bindings, "state growth prefix fallback")? > 0
+                    {
                         continue;
                     }
                     // When `PrefixCache` holds slabs covered by committed
@@ -889,7 +955,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 Ok(returned)
                             })?;
                             (after_h, after_r) =
-                                store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                                store_growth_alloc_bytes(bindings.store(head), granularity, demands, queued, banks, choice)?;
                             if freed > 0 || after_h < history_alloc || after_r < recurrent_alloc {
                                 break;
                             }
@@ -904,7 +970,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     return Err(DomainError::short(short, self.resources.ledgers()));
                 }
                 let (after_h, after_r) =
-                    store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                    store_growth_alloc_bytes(bindings.store(head), granularity, demands, queued, banks, choice)?;
                 if after_h <= history_alloc && after_r <= recurrent_alloc {
                     reserved = true;
                     break;
@@ -916,7 +982,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     continue;
                 }
                 let (history_alloc, recurrent_alloc) =
-                    store_growth_alloc_bytes(store, granularity, demands, queued, banks, choice)?;
+                    store_growth_alloc_bytes(bindings.store(head), granularity, demands, queued, banks, choice)?;
                 if history_alloc > 0 || recurrent_alloc > 0 {
                     let changes = self.resources.ledgers().changes().clone();
                     let ledger = self.resources.ledgers().device();
@@ -928,6 +994,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .map_err(|short| DomainError::short(short, self.resources.ledgers()))?;
                 }
             }
+            let store = bindings.store(head);
             let grown = self.change_state(|_, _| store.provision_with_growth(demands, queued, banks, choice));
             match grown {
                 Ok(()) => return Ok(()),
@@ -1872,52 +1939,97 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // class (detaching `IdleClass` and firing reclaim storms on every chunk).
         let device = self.domain.device().clone();
         let split_host = self.resources.ledgers().has_separate_host();
-        let allow_park_drafter = self.can_park_drafter_for_prefill(operations);
+        let requires_head = super::operations_require_head(operations);
+        let mut allow_park_drafter = self.can_park_drafter_for_prefill(operations);
         let idle_places_now = self.idle_class.held_places();
         let idle_arena_now = self.idle_class.held_arena_bytes();
-        let idle_device_bytes_now = self
-            .resources
-            .ledgers()
-            .device()
-            .estimate()
-            .cache_of(crate::memory::ledger::CacheKind::GraphSlots)
-            .min(self.idle_class.bytes());
-        let dev_room_with_idle = self.multi_place_device_room(allow_park_drafter, false);
-        let dev_room_keeping_idle = dev_room_with_idle.saturating_sub(idle_device_bytes_now);
-        let host_room = if split_host { self.multi_place_host_room() } else { u64::MAX };
-        let mut target_places = chunks;
-        while target_places > 1 && target_places >= min_places {
-            let state_demand =
-                self.min_chained_state_demand_bytes(bindings, operations, target_places)?;
-            let needed_arena = self.family.prefill_arena_bytes_for(target_places, None);
-            let can_reuse_idle = idle_places_now
-                .is_some_and(|held| held.get() >= target_places && idle_arena_now >= needed_arena);
-            if can_reuse_idle {
-                if state_demand <= dev_room_keeping_idle {
-                    break;
+        let mut target_places;
+        let mut target_row_cap;
+        let mut needed_target_arena;
+        let mut needs_upgrade = false;
+        let mut oversized_under_pressure = false;
+        let mut retried_after_drafter_yield = false;
+        loop {
+            let idle_device_bytes_now = self
+                .resources
+                .ledgers()
+                .device()
+                .estimate()
+                .cache_of(crate::memory::ledger::CacheKind::GraphSlots)
+                .min(self.idle_class.bytes());
+            let dev_room_with_idle = self.multi_place_device_room(allow_park_drafter, false);
+            let dev_room_keeping_idle = dev_room_with_idle.saturating_sub(idle_device_bytes_now);
+            let host_room = if split_host { self.multi_place_host_room() } else { u64::MAX };
+            target_places = chunks;
+            while target_places > 1 && target_places >= min_places {
+                let state_demand =
+                    self.min_chained_state_demand_bytes(bindings, operations, target_places)?;
+                let needed_arena = self.family.prefill_arena_bytes_for(target_places, None);
+                let can_reuse_idle = idle_places_now
+                    .is_some_and(|held| held.get() >= target_places && idle_arena_now >= needed_arena);
+                if can_reuse_idle {
+                    if state_demand <= dev_room_keeping_idle {
+                        break;
+                    }
+                } else {
+                    let demand = class_demand(
+                        &self.execution,
+                        &self.resources,
+                        &*self.family,
+                        &device,
+                        target_places,
+                        None,
+                    )?;
+                    let (on_device, on_host) = self.resources.ledgers().placed(&device, demand);
+                    if on_device.saturating_add(state_demand) <= dev_room_with_idle
+                        && (!split_host || on_host <= host_room)
+                    {
+                        break;
+                    }
                 }
-            } else {
-                let demand = class_demand(
-                    &self.execution,
-                    &self.resources,
-                    &*self.family,
-                    &device,
-                    target_places,
-                    None,
-                )?;
-                let (on_device, on_host) = self.resources.ledgers().placed(&device, demand);
-                if on_device.saturating_add(state_demand) <= dev_room_with_idle
-                    && (!split_host || on_host <= host_room)
+                target_places -= 1;
+            }
+            if target_places < min_places {
+                // Optional multi-place chain (`min_places == 2`) does not fit:
+                // keep any warm `IdleClass` intact and run with 1 place.
+                return Ok(());
+            }
+            target_row_cap = (target_places == 1).then_some(batch_prefill_rows).flatten();
+            needed_target_arena = self
+                .family
+                .prefill_arena_bytes_for(target_places, target_row_cap);
+            if let Some(held_places) = idle_places_now {
+                needs_upgrade =
+                    held_places.get() < target_places || idle_arena_now < needed_target_arena;
+                let oversized =
+                    held_places.get() > target_places || idle_arena_now > needed_target_arena;
+                oversized_under_pressure = oversized
+                    && (target_places < chunks
+                        || self.min_chained_state_demand_bytes(bindings, operations, target_places)?
+                            > dev_room_keeping_idle);
+                // Before detaching a warm `IdleClass` solely due to device VRAM
+                // pressure (`oversized_under_pressure`), yield any resident
+                // runtime-yieldable optional drafter first and re-evaluate so
+                // the warm `IdleClass` stays intact when freeing the drafter
+                // provides the required room.
+                if !needs_upgrade
+                    && oversized_under_pressure
+                    && !retried_after_drafter_yield
+                    && self.drafter_is_runtime_yieldable()
                 {
-                    break;
+                    retried_after_drafter_yield = true;
+                    let freed = self.yield_drafter_for_pressure_or_abort_head(
+                        bindings,
+                        "open_group oversized_under_pressure",
+                        requires_head,
+                    )?;
+                    if freed > 0 {
+                        allow_park_drafter = false;
+                        continue;
+                    }
                 }
             }
-            target_places -= 1;
-        }
-        if target_places < min_places {
-            // Optional multi-place chain (`min_places == 2`) does not fit:
-            // keep any warm `IdleClass` intact and run with 1 place.
-            return Ok(());
+            break;
         }
         // Release a warm `IdleClass` when:
         // 1. The feasible `target_places` / `needed_target_arena` upgrades past
@@ -1929,19 +2041,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         //    oversized class did not fit, or keeping it leaves less than the
         //    target chain's state demand — so an oversized 2-place buffer never
         //    stays pinned while executing 1-place chunks and starving state/prefix.
-        let target_row_cap = (target_places == 1).then_some(batch_prefill_rows).flatten();
-        let needed_target_arena = self
-            .family
-            .prefill_arena_bytes_for(target_places, target_row_cap);
         if let Some(held_places) = idle_places_now {
-            let needs_upgrade =
-                held_places.get() < target_places || idle_arena_now < needed_target_arena;
-            let oversized =
-                held_places.get() > target_places || idle_arena_now > needed_target_arena;
-            let oversized_under_pressure = oversized
-                && (target_places < chunks
-                    || self.min_chained_state_demand_bytes(bindings, operations, target_places)?
-                        > dev_room_keeping_idle);
             if needs_upgrade || oversized_under_pressure {
                 let t_idle = std::time::Instant::now();
                 let idle_bytes = self.idle_class.bytes();
@@ -1957,6 +2057,63 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     ms = format_args!("{:.1}", t_idle.elapsed().as_secs_f64() * 1000.0),
                     "released idle_class before group_class resize"
                 );
+            }
+        }
+        // Before entering `changes.change` -> `claim_group_class`, if
+        // allocating the new `GroupClass` would synchronously reclaim
+        // `CacheKind::GraphSlots` (`IdleClass`) or retained `CacheKind::Prefix`,
+        // yield any resident runtime-yieldable optional drafter first.
+        if self.drafter_is_runtime_yieldable() {
+            let can_reuse_idle_now = self.idle_class.held_places().is_some_and(|held| {
+                held.get() >= target_places
+                    && self.idle_class.held_arena_bytes() >= needed_target_arena
+            });
+            if !can_reuse_idle_now {
+                let demand = class_demand(
+                    &self.execution,
+                    &self.resources,
+                    &*self.family,
+                    &device,
+                    target_places,
+                    target_row_cap,
+                )?;
+                let (on_device, _) = self.resources.ledgers().placed(&device, demand);
+                if on_device > 0 {
+                    let mandatory_single_place = target_places == 1 && min_places == 1;
+                    let can_shrink_or_split = operations.len() > 1
+                        || matches!(
+                            operations,
+                            [Operation::Forward {
+                                kind: WorkKind::Prefill,
+                                tokens,
+                                ..
+                            }] if tokens.len() > magnitude_kernels::constants::VERIFY_ROWS as usize
+                        );
+                    let protect_whole_bank = self.whole_bank_resident() && can_shrink_or_split;
+                    let allow_bank = if mandatory_single_place {
+                        !protect_whole_bank
+                    } else {
+                        !self.whole_bank_resident()
+                    };
+                    if self
+                        .resources
+                        .ledgers()
+                        .device()
+                        .claim_would_evict_graph_slots_or_prefix(
+                            crate::memory::ledger::CommittedKind::GroupClass,
+                            on_device,
+                            allow_bank,
+                            !mandatory_single_place,
+                        )
+                    {
+                        let _ = self.yield_drafter_for_pressure_or_abort_head(
+                            bindings,
+                            "open_group claim",
+                            requires_head,
+                        )?;
+                        allow_park_drafter = false;
+                    }
+                }
             }
         }
         // A closed group's idle slots, which this group's class takes up

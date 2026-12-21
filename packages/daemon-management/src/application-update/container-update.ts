@@ -97,6 +97,7 @@ export const makeContainerApplicationUpdate = (image: string) => Effect.gen(func
       message: `Magnitude in a container is updated by its image, not in place. Pull the image (docker pull magnitudedev/magnitude:${version}) and recreate the container.`,
     }),
     requireReady: refused,
+    prepareInstall: refused,
   })
 })
 

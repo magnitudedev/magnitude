@@ -592,6 +592,13 @@ pub trait MethodState {
     fn suppresses_head_work(&self) -> bool {
         false
     }
+    /// Suspend optional drafter work after the executor runtime-yielded the
+    /// drafter while keeping the adaptive method alive for PLD and future
+    /// re-probe. Aborts any unresolved head transaction or in-flight round
+    /// decision, releases buffered host/device conditioning rows, and folds
+    /// unentered rows into `skipped` so checkpoints and subsequent rounds
+    /// remain exact and contiguous with target history.
+    fn suspend_for_yield(&mut self) {}
     /// Per-request drafting summary for `tracing::info!` telemetry, if tracked.
     fn draft_summary(&self) -> Option<(&'static str, DraftSummary)> {
         None

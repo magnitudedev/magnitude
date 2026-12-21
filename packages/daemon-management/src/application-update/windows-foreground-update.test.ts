@@ -11,7 +11,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { signUpdateRelease } from "../../../release/src/hosted-update/release"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
 import { WindowsInstallerVerifier } from "../desktop-native/windows-update-signature"
-import { WINDOWS_INSTALLER_EXIT_DISK_FULL, WINDOWS_INSTALLER_EXIT_FILES_IN_USE } from "../desktop-native/windows-update-handoff"
+import {
+  WINDOWS_INSTALLER_EXIT_ACCESS_DENIED,
+  WINDOWS_INSTALLER_EXIT_DISK_FULL,
+  WINDOWS_INSTALLER_EXIT_FILES_IN_USE,
+  WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION,
+} from "../desktop-native/windows-update-handoff"
 import { completeWindowsForegroundUpdate } from "./windows-foreground-update"
 
 const events: string[] = []
@@ -69,6 +74,8 @@ test.each([
   { installerCode: 1, expectedMessage: "The Windows installer could not finish. Retry with `magnitude update install`." },
   { installerCode: WINDOWS_INSTALLER_EXIT_DISK_FULL, expectedMessage: "Not enough free disk space to install the application update. Free up disk space and try again." },
   { installerCode: WINDOWS_INSTALLER_EXIT_FILES_IN_USE, expectedMessage: "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again." },
+  { installerCode: WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION, expectedMessage: "Could not update Magnitude because the installation folder contains unexpected or modified files. Move any personal files or models out of the installation folder, or reinstall Magnitude." },
+  { installerCode: WINDOWS_INSTALLER_EXIT_ACCESS_DENIED, expectedMessage: "Could not update Magnitude because access to the installation folder or registration was denied. Check folder permissions or reinstall Magnitude." },
   { version: "0.1.5", expectedMessage: "The installed application does not report the prepared update version. Retry the installation." },
 ])("retains failed preparation instead of continuing: %j", async options => {
   const result = await run(options)

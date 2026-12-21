@@ -290,6 +290,37 @@ impl Ledger {
         classes
     }
 
+    /// Pure read-only peek: whether an unanswered real shortage on this store
+    /// would yield `CacheKind::GraphSlots` or `CacheKind::Prefix`, preempt a
+    /// live request, or exhaust remaining cache without covering the deficit.
+    /// Never marks the reading answered or mutates ledger state.
+    pub fn shortage_would_evict_graph_slots_or_prefix(
+        &self,
+        evictable: &std::collections::BTreeSet<crate::operation::RequestId>,
+    ) -> bool {
+        let state = self.state();
+        let Some(folded) = state.folded.as_ref() else {
+            return false;
+        };
+        if folded.answered == Some(folded.read.at) {
+            return false;
+        }
+        let estimate = state.estimate_at(folded.read, self.rank);
+        let Some(cause) = shortage::cause(&estimate, state.boundary.harmed(), state.boundary.pressed()) else {
+            return false;
+        };
+        let need = shortage::lacks(&estimate, cause);
+        match state.plan_relief(
+            &self.store.identity,
+            need,
+            shortage::allows(cause, evictable),
+            super::admission::Frees::Room,
+        ) {
+            Some(plan) => plan.yields_graph_slots_or_prefix() || !plan.preempt().is_empty(),
+            None => true,
+        }
+    }
+
     /// The store's real shortage at its latest reading and the response to
     /// it (§4.5, `memory::shortage`), once per reading: none where it has
     /// none, was never read, or this reading was answered already. Every

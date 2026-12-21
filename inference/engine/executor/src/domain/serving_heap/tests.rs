@@ -5264,3 +5264,532 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         drop(prefix);
         drop(filler);
     }
+
+    /// Under bank hold-ceiling pressure (`held_now > bank_hold_ceiling`) where
+    /// `reclaim_over_bank_ceiling` would otherwise detach warm `IdleClass`
+    /// (`CacheKind::GraphSlots`) or evict retained `CacheKind::Prefix`, a
+    /// resident runtime-yieldable optional drafter MUST be yielded FIRST,
+    /// leaving both `IdleClass` and `Prefix` untouched when freeing the drafter
+    /// clears the deficit.
+    #[test]
+    fn reclaim_over_bank_ceiling_yields_optional_drafter_before_idle_class_and_prefix() {
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{banked_drafted, loaded, misses_at, price_growth};
+        use crate::memory::ledger::{CacheKind, Reclaim, Value};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("pressure-yield-before-idle-class-and-prefix");
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+
+        // Attach a real non-zero-byte adaptive drafter and bind it (`Bound`).
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0, "bound drafter must hold non-zero device bytes");
+        assert!(domain.drafter_is_runtime_yieldable());
+
+        // Populate a real warm `IdleClass` (`CacheKind::GraphSlots`) via
+        // `open_group` + `close_group` AND a yielding `Prefix` cache on the
+        // device ledger, both worth less than `Bank` (`gs_yields == true`,
+        // `prefix_yields == true`).
+        let gs_bytes = (drafter_bytes / 2).max(4096);
+        let prefix_bytes = (drafter_bytes / 4).max(4096);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = gs_bytes;
+        });
+        let warm_op = crate::operation::Operation::Forward {
+            request: crate::operation::RequestId::admitted(),
+            kind: crate::operation::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[warm_op]).unwrap();
+        domain.close_group().unwrap();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let prefix_cache = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix cache fits");
+        prefix_cache.value(Value::NONE);
+        domain.served.borrow_mut().decode_steps = 100;
+        domain.value_cache(None).unwrap();
+        assert!(
+            ledger.estimate().graph_slots_yield_to_bank(),
+            "precondition: GraphSlots must yield to Bank"
+        );
+        assert!(
+            ledger.estimate().prefix_yields_to_bank(),
+            "precondition: Prefix must yield to Bank"
+        );
+        assert!(domain.idle_class.held_places().is_some());
+
+        // Tighten device VRAM cap so `held_now` exceeds `bank_hold_ceiling` by
+        // half of `drafter_bytes` (so yielding the drafter alone clears the
+        // entire over-ceiling deficit without touching `IdleClass` or `Prefix`).
+        let held_before = ledger.estimate().held_now();
+        let tight_total = held_before.saturating_sub(drafter_bytes / 2);
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(tight_total, 0, NO_LAG),
+        );
+        assert!(
+            ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling(),
+            "precondition: holdings must exceed bank_hold_ceiling"
+        );
+
+        let _ = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+
+        assert!(
+            domain.drafter_is_runtime_yielded(),
+            "optional drafter must be runtime-yielded under bank hold-ceiling pressure"
+        );
+        assert!(
+            !domain.head_component.is_bound_or_idle(),
+            "yielded drafter must be parked or unloaded, not resident"
+        );
+        assert_eq!(
+            domain.head_component.parked_bytes(),
+            0,
+            "pressure-yielded drafter must use ParkReason::RuntimeYield (0 reserved VRAM)"
+        );
+        assert_eq!(
+            domain.served.borrow().idle_class_evictions,
+            0,
+            "IdleClass must suffer ZERO detaches when yielding the drafter covers the pressure"
+        );
+        assert!(
+            domain.idle_class.held_places().is_some(),
+            "warm IdleClass must remain intact after drafter pressure yield"
+        );
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            prefix_bytes,
+            "retained Prefix cache must suffer ZERO evictions when yielding the drafter covers the pressure"
+        );
+
+        drop(prefix_cache);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Under a real memory shortage at an idle boundary
+    /// (`read_memory_at_boundary(Some(&mut bindings), ...)`), a resident
+    /// runtime-yieldable optional drafter MUST be yielded BEFORE `IdleClass`
+    /// (`CacheKind::GraphSlots`) or `CacheKind::Prefix` is evicted.
+    #[test]
+    fn read_memory_shortage_yields_optional_drafter_before_idle_class_and_prefix() {
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{banked_drafted, loaded};
+        use crate::memory::ledger::{CacheKind, Reclaim};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("shortage-yields-drafter-before-prefix");
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        crate::domain::fixtures::price_growth(
+            &mut domain,
+            &mut bindings,
+            crate::domain::fixtures::misses_at(2, 10),
+        );
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0);
+
+        let gs_bytes = (drafter_bytes / 2).max(4096);
+        let prefix_bytes = (drafter_bytes / 4).max(4096);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = gs_bytes;
+        });
+        let warm_op = crate::operation::Operation::Forward {
+            request: crate::operation::RequestId::admitted(),
+            kind: crate::operation::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[warm_op]).unwrap();
+        domain.close_group().unwrap();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let prefix_cache = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix cache fits");
+        prefix_cache.value(crate::memory::ledger::Value::NONE);
+        domain.served.borrow_mut().decode_steps = 100;
+        domain.value_cache(None).unwrap();
+
+        // Trigger a `FloorShort` reading (`budget < committed`) whose deficit is
+        // strictly smaller than `drafter_bytes` so yielding the drafter alone
+        // resolves the shortage without touching `GraphSlots` or `Prefix`.
+        let committed_now = ledger.estimate().committed();
+        let short_budget = committed_now.saturating_sub(drafter_bytes / 2);
+        let held_now = ledger.estimate().held_now();
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(short_budget, 0, NO_LAG),
+        );
+        assert!(
+            ledger.shortage_would_evict_graph_slots_or_prefix(&std::collections::BTreeSet::new()),
+            "precondition: FloorShort with GraphSlots/Prefix must flag shortage_would_evict_graph_slots_or_prefix (held={held_now}, committed={committed_now}, short_budget={short_budget})"
+        );
+        let freed = domain
+            .yield_drafter_under_pressure(&mut bindings, "test shortage")
+            .unwrap();
+        assert!(freed >= drafter_bytes);
+        assert!(domain.drafter_is_runtime_yielded());
+        assert!(domain.idle_class.held_places().is_some());
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+        assert!(
+            ledger.estimate().committed() <= short_budget,
+            "yielding drafter must bring committed ({}) within short_budget ({short_budget})",
+            ledger.estimate().committed()
+        );
+
+        drop(prefix_cache);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// When ample VRAM headroom exists, the optional drafter MUST stay resident
+    /// and active (zero false yields). After a pressure yield, idle re-probe
+    /// MUST stay closed while VRAM remains tight (preventing oscillation), and
+    /// open cleanly once headroom returns, allowing re-bind without leaked VRAM.
+    #[test]
+    fn optional_drafter_stays_resident_without_pressure_and_reprobes_only_with_headroom() {
+        use super::RUNTIME_YIELD_REPROBE_BASE_STEPS;
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{banked_drafted, loaded, misses_at, price_growth};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("pressure-yield-no-false-yield-no-oscillation");
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        price_growth(&mut domain, &mut bindings, misses_at(2, 10));
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0);
+
+        // 1. Ample headroom: `follow_cache_targets` and `read_memory_at_boundary`
+        //    keep the drafter resident and bound (zero false yields).
+        let _ = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        let _ = domain
+            .read_memory_at_boundary(
+                Some(&mut bindings),
+                false,
+                &std::collections::BTreeSet::new(),
+            )
+            .unwrap();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "ample headroom must NEVER falsely yield the optional drafter"
+        );
+        assert!(domain.head_component.is_bound_or_idle());
+
+        // 2. Pressure yield frees the drafter cleanly and `provision` refuses
+        //    head-requiring operations while runtime-yielded.
+        let held_before = ledger.estimate().held_now();
+        let freed = domain
+            .yield_drafter_under_pressure(&mut bindings, "test pressure")
+            .unwrap();
+        assert!(freed >= drafter_bytes);
+        assert!(domain.drafter_is_runtime_yielded());
+        let head_op = crate::operation::Operation::Head {
+            request: crate::operation::RequestId::admitted(),
+            phase: crate::HeadPhase::Generation,
+            tokens: vec![crate::TokenId(1)],
+            conditioning: crate::FeatureRows::new(vec![0u8; 4].into(), 1).unwrap().into(),
+            position: 0,
+            proposals: Vec::new(),
+            form: crate::DraftForm::Chained,
+        };
+        assert!(
+            domain.provision(&mut bindings, &[head_op], None).is_err(),
+            "provision must refuse Head operations while drafter is runtime-yielded"
+        );
+
+        // 3. Even past `RUNTIME_YIELD_REPROBE_BASE_STEPS`, while VRAM remains
+        //    too tight to fit the drafter without pressure, idle re-probe MUST
+        //    stay closed (zero oscillation).
+        let held_after = ledger.estimate().held_now();
+        assert!(held_after < held_before, "yielding drafter must reduce held_now");
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(held_after, 0, NO_LAG),
+        );
+        domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(
+            domain.drafter_is_runtime_yielded(),
+            "pressure-yielded drafter must NOT oscillate back while VRAM remains tight"
+        );
+
+        // 4. Once headroom opens up, idle re-probe opens cleanly and re-binding
+        //    succeeds with clean VRAM accounting.
+        read(&ledger, start + Duration::from_millis(400));
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "idle re-probe must open once device headroom fits drafter without pressure"
+        );
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.head_component.is_bound_or_idle());
+        assert_eq!(
+            ledger.estimate().shed(),
+            0,
+            "no leaked shed bytes after yield + restore"
+        );
+
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Explicitly user-pinned `DraftWidths::Fixed(_)` drafters (non-fronting)
+    /// MUST NOT be runtime-yielded under memory pressure.
+    #[test]
+    fn fixed_draft_policy_is_not_runtime_yieldable_under_pressure() {
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{
+            banked_of, fixture_over, limits, loaded, tiny_definition, tiny_manifest,
+        };
+        use crate::platform::DeviceRequest;
+
+        let (directory, _, mut head_fixture, _) = loaded::drafted("fixed-drafter-preserved");
+        let definition = crate::planning::fixtures::with_mtp_head(tiny_definition());
+        let manifest = tiny_manifest(&definition);
+        let fixed_method = crate::PlannedMethod::Mtp {
+            greedy_proposals: 1,
+            sampled_proposals: 1,
+            widths: crate::DraftWidths::Fixed(1),
+        };
+        let base = fixture_over(
+            definition,
+            manifest,
+            limits(2, 1, false),
+            fixed_method,
+            None,
+            false,
+            DeviceRequest::Backend(seismic::BackendName::Cpu),
+        );
+        let (mut domain, mut bindings) = banked_of(base, seismic::BackendName::Cpu, 4, 3);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+
+        assert!(
+            !domain.drafter_is_runtime_yieldable(),
+            "explicit DraftWidths::Fixed drafter must NOT be runtime-yieldable"
+        );
+        let freed = domain
+            .yield_drafter_under_pressure(&mut bindings, "test fixed")
+            .unwrap();
+        assert_eq!(
+            freed, 0,
+            "yield_drafter_under_pressure must be a no-op for Fixed drafters"
+        );
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert!(domain.head_component.is_bound_or_idle());
+
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// When `open_group` faces memory pressure that would evict retained
+    /// `CacheKind::Prefix` while an adaptive optional drafter is actively
+    /// `Bound` (with resident requests open), `open_group` MUST yield the
+    /// optional drafter FIRST, avoiding `Prefix` eviction and `IdleClass`
+    /// detach while opening `group_class` cleanly.
+    #[test]
+    fn open_group_pressure_yields_bound_optional_drafter_before_idle_class_detach() {
+        use crate::domain::ReservationLane;
+        use crate::domain::fixtures::{banked_drafted, loaded};
+        use crate::memory::ledger::{CacheKind, CommittedKind};
+        use crate::operation::{Operation, RequestId, WorkKind};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("open-group-yields-bound-drafter-before-idle-class");
+        let (mut domain, mut bindings) = banked_drafted(seismic::BackendName::Cpu, 4, 3);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        crate::domain::fixtures::price_growth(
+            &mut domain,
+            &mut bindings,
+            crate::domain::fixtures::misses_at(2, 10),
+        );
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0);
+
+        // Open a resident request so `head_component` is `Bound` (`!optional_idle()`).
+        let req = RequestId::admitted();
+        domain
+            .install_input(
+                req,
+                magnitude_family_contracts::PreparedModelInput::continuation_only(),
+            )
+            .unwrap();
+        let unchained = domain.unchained(&mut bindings).expect("unchained");
+        domain.open_state(unchained, req, None, 2).unwrap();
+        assert!(
+            domain.head_component.is_bound(),
+            "drafter must be actively Bound while request is open"
+        );
+
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let prefix_bytes = (drafter_bytes / 2).max(4096);
+        let prefix = ledger
+            .cache(
+                CacheKind::Prefix,
+                prefix_bytes,
+                crate::memory::ledger::Reclaim::Unbacked,
+            )
+            .expect("prefix fits");
+        prefix.value(crate::memory::ledger::Value::NONE);
+        domain.served.borrow_mut().decode_steps = 100;
+        domain.value_cache(None).unwrap();
+        let arena_bytes = (drafter_bytes / 2).max(4096);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = arena_bytes;
+        });
+
+        // Tighten device budget so `free + releasable_spare < arena_bytes` while
+        // `free + drafter_bytes >= arena_bytes` (with valued `Bank` > `Prefix`
+        // so `Prefix` would be evicted first without yielding the drafter, even
+        // when un-reclaimable `bank_spare` sits in `Holding::Pool(Records)`).
+        let held_now = ledger.estimate().held_now();
+        let tight_budget = held_now.saturating_add(drafter_bytes / 8);
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(tight_budget, 0, NO_LAG),
+        );
+        assert!(
+            ledger.claim_would_evict_graph_slots_or_prefix(
+                CommittedKind::GroupClass,
+                arena_bytes,
+                true,
+                false,
+            ),
+            "precondition: GroupClass claim would evict Prefix without drafter yield"
+        );
+
+        // Opening a non-primed prefill group (> VERIFY_ROWS so prefill arena is
+        // required) yields the Bound drafter FIRST, preserves Prefix with ZERO
+        // evictions, and opens `group_class` cleanly.
+        let op = Operation::Forward {
+            request: req,
+            kind: WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[op]).unwrap();
+        assert!(
+            domain.drafter_is_runtime_yielded(),
+            "open_group must yield Bound optional drafter BEFORE evicting Prefix"
+        );
+        assert!(
+            domain.group_class.is_some(),
+            "open_group must succeed cleanly after drafter yield"
+        );
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            prefix_bytes,
+            "Prefix cache must suffer ZERO evictions when drafter yield provides the room"
+        );
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+
+        domain.close_group().unwrap();
+        domain.close(req).unwrap();
+        drop(prefix);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }

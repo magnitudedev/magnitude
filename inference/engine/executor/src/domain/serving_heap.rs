@@ -493,6 +493,14 @@ fn counterfactual_predicted_plain_tps(
 #[derive(Clone, Debug, Default)]
 pub(super) struct RuntimeDrafterYield {
     yielded: bool,
+    /// True when the active yield was triggered by device memory pressure
+    /// (protecting `IdleClass` / `Prefix`), gating idle re-probe on headroom
+    /// (`drafter_fits_without_pressure`) so tight caps never oscillate.
+    pressure_yielded: bool,
+    /// Device VRAM bytes freed when the drafter was yielded, preserved across
+    /// full unloads (where `loader.own_bytes()` drops to `0` on UMA/CPU) so
+    /// `drafter_fits_without_pressure` still knows the restore footprint.
+    yielded_bytes: u64,
     yielded_at_steps: u64,
     yielded_host_tier_epoch: u64,
     last_structural_epoch: Option<u64>,
@@ -1050,6 +1058,30 @@ impl<T: Clone> OptionalSlot<T> {
         )
     }
 
+    /// Total device VRAM bytes currently held by this optional component
+    /// (resident weights plus device binding claims) when `Bound` or `Idle`;
+    /// `0` otherwise.
+    pub(super) fn resident_device_bytes(&self, device_store: &seismic::StoreIdentity) -> u64 {
+        let inner = self.inner.borrow();
+        match &inner.state {
+            OptionalSlotState::Idle { cache } => cache.bytes_in(device_store),
+            OptionalSlotState::Bound { binding } => {
+                let binding_bytes: u64 = binding
+                    .iter()
+                    .filter(|claim| claim.store() == *device_store)
+                    .map(Claim::bytes)
+                    .sum();
+                let weight_bytes = inner
+                    .loader
+                    .as_deref()
+                    .and_then(|loader| loader.own_bytes().ok())
+                    .unwrap_or(0);
+                weight_bytes.saturating_add(binding_bytes)
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn idle_taken(&self) -> bool {
         matches!(&self.inner.borrow().state, OptionalSlotState::Idle { cache } if cache.taken())
     }
@@ -1329,7 +1361,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // this BEFORE `next_bank_move` ensures an over-ceiling store with
         // yielding cache or unreturned `bank_spare` never skips reclamation
         // and loops on doomed `BankMove::Grow` attempts.
-        let _ = self.reclaim_over_bank_ceiling()?;
+        let _ = self.reclaim_over_bank_ceiling(bindings)?;
         let bank = self.family.expert_bank().expect("checked above");
         let next = self.next_bank_move(bank)?;
         if let Some((BankHolding::Experts, BankMove::Shrink { to })) = next {
@@ -1429,17 +1461,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// `Spare` / `Table` / `Prefix` so `queue_pinned` / `steps_idle()` never
     /// deflect synchronous reclaim into `ReclaimOutcome::Pending` and force
     /// `BankMove::Shrink`. Returns the total bytes reclaimed.
-    fn reclaim_over_bank_ceiling(&mut self) -> Result<u64, DomainError> {
+    fn reclaim_over_bank_ceiling(&mut self, bindings: &mut StateBindings) -> Result<u64, DomainError> {
         let mut reclaimed = 0u64;
-        let (dev_over, wddm_live_excess, spare_yields, gs_yields, table_yields, prefix_yields) = {
-            let device = self.resources.ledgers().device();
+        let compute_dev_pressure = |domain: &Self, reclaimed_so_far: u64| {
+            let device = domain.resources.ledgers().device();
             let dev_est = device.estimate();
             let dev_ceiling = dev_est.bank_hold_ceiling();
             let dev_limit = dev_est.cap().map_or(dev_ceiling, |cap| dev_ceiling.min(cap));
             let wddm_live_excess = if dev_est.is_wddm_local() {
-                self.domain.device().device_local_headroom().map_or(0, |live| {
+                domain.domain.device().device_local_headroom().map_or(0, |live| {
                     crate::memory::supply::wddm_local_cache_reserve(live.budget)
                         .saturating_sub(live.left)
+                        .saturating_sub(reclaimed_so_far)
                 })
             } else {
                 0
@@ -1458,21 +1491,68 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 dev_est.prefix_yields_to_bank(),
             )
         };
+        let (dev_over, wddm_live_excess, spare_yields, _, table_yields, prefix_yields) =
+            compute_dev_pressure(self, 0);
         if dev_over > 0 {
             if (spare_yields || table_yields || prefix_yields)
                 && matches!(self.queue, super::queue::Queue::Successor(_))
             {
                 self.conclude_chain()?;
             }
-            let device = self.resources.ledgers().device();
-            if spare_yields || gs_yields || table_yields || prefix_yields {
+            // 1. Reclaim zero-cost `Spare` and cheap rebuildable `Table` first.
+            if spare_yields || table_yields {
+                let device = self.resources.ledgers().device();
                 reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
                     dev_over,
                     crate::memory::ledger::ReliefBoundary::BankIdle,
                     |ck| {
                         (spare_yields && ck == CacheKind::Spare)
-                            || (gs_yields && ck == CacheKind::GraphSlots)
                             || (table_yields && ck == CacheKind::Table)
+                    },
+                ));
+            }
+            // 2. Before detaching warm `IdleClass` (`GraphSlots`) or evicting
+            //    retained KV `Prefix` cache, yield any resident, runtime-yieldable
+            //    optional drafter (`ParkReason::RuntimeYield`).
+            let (mut remaining_over, mut gs_yields, mut prefix_yields) = {
+                let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
+                (over, gs, pfx)
+            };
+            if remaining_over > 0
+                && (gs_yields || prefix_yields)
+                && self.drafter_is_runtime_yieldable()
+                && self
+                    .resources
+                    .ledgers()
+                    .device()
+                    .reclaim_would_evict_graph_slots_or_prefix(
+                        remaining_over,
+                        crate::memory::ledger::ReliefBoundary::BankIdle,
+                        |ck| {
+                            (gs_yields && ck == CacheKind::GraphSlots)
+                                || (prefix_yields && ck == CacheKind::Prefix)
+                        },
+                        false,
+                    )
+            {
+                let freed = self.yield_drafter_under_pressure(bindings, "bank hold ceiling")?;
+                if freed > 0 {
+                    reclaimed = reclaimed.saturating_add(freed);
+                    let (over, _, _, gs, _, pfx) = compute_dev_pressure(self, reclaimed);
+                    remaining_over = over;
+                    gs_yields = gs;
+                    prefix_yields = pfx;
+                }
+            }
+            // 3. Only if holdings still exceed the ceiling after yielding any
+            //    optional drafter, reclaim yielding `GraphSlots` / `Prefix`.
+            let device = self.resources.ledgers().device();
+            if remaining_over > 0 && (gs_yields || prefix_yields) {
+                reclaimed = reclaimed.saturating_add(device.reclaim_kinds(
+                    remaining_over,
+                    crate::memory::ledger::ReliefBoundary::BankIdle,
+                    |ck| {
+                        (gs_yields && ck == CacheKind::GraphSlots)
                             || (prefix_yields && ck == CacheKind::Prefix)
                     },
                 ));
@@ -3059,9 +3139,106 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     }
 
     /// Whether runtime adaptive control has yielded the drafter's VRAM/UMA back
-    /// to the elastic expert bank.
+    /// to the elastic expert bank or memory-pressure relief.
     pub fn drafter_is_runtime_yielded(&self) -> bool {
         self.drafter_yield.is_yielded()
+    }
+
+    /// Whether this load holds a resident (`Bound` or `Idle`), runtime-yieldable
+    /// optional drafter (adaptive width control or fronting decode — preserving
+    /// any explicitly user-pinned `DraftWidths::Fixed(_)` policy).
+    pub fn drafter_is_runtime_yieldable(&self) -> bool {
+        if !self.head_component.is_bound_or_idle() {
+            return false;
+        }
+        let adaptive_method = match self.execution.policy().method() {
+            crate::PlannedMethod::Mtp { widths, .. }
+            | crate::PlannedMethod::DFlash { widths, .. } => {
+                !matches!(widths, crate::DraftWidths::Fixed(_))
+            }
+            crate::PlannedMethod::Plain => false,
+        };
+        adaptive_method || self.fronts()
+    }
+
+    /// Single-owner memory-pressure drafter yield: atomically parks (discrete
+    /// GPU, `ParkReason::RuntimeYield` reserving `0` VRAM bytes) or unloads
+    /// (UMA / tight host RAM) a resident, runtime-yieldable optional drafter
+    /// BEFORE detaching `IdleClass` (`CacheKind::GraphSlots`) or evicting
+    /// retained KV prefix cache (`CacheKind::Prefix`).
+    ///
+    /// Marks `drafter_yield.yielded = true` and `pressure_yielded = true` with
+    /// backed-off idle re-probe gated on headroom (`drafter_fits_without_pressure`)
+    /// so the drafter never oscillates while tight VRAM pressure stands.
+    ///
+    /// Returns `Ok(freed_bytes)` (`> 0` when device VRAM was freed, `0` when
+    /// not yieldable or while a chain holds active bindings).
+    pub fn yield_drafter_under_pressure(
+        &mut self,
+        bindings: &mut StateBindings,
+        reason: &'static str,
+    ) -> Result<u64, DomainError> {
+        if !self.drafter_is_runtime_yieldable() {
+            return Ok(0);
+        }
+        let device_store = self.resources.ledgers().device().store();
+        let expected_bytes = self.head_component.resident_device_bytes(&device_store);
+        if expected_bytes == 0 {
+            return Ok(0);
+        }
+        let before = self.resources.ledgers().device().estimate().held_now();
+        if !self.yield_drafter_for_bank(bindings)? {
+            return Ok(0);
+        }
+        let after = self.resources.ledgers().device().estimate().held_now();
+        let freed_bytes = before.saturating_sub(after).max(expected_bytes);
+        let decode_steps = self.served.borrow().decode_steps;
+        let host_tier_epoch = self
+            .family
+            .expert_bank()
+            .map_or(0, |bank| bank.host_tier_regime_epoch());
+        let interval =
+            (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
+        self.drafter_yield.yielded = true;
+        self.drafter_yield.pressure_yielded = true;
+        self.drafter_yield.yielded_bytes = freed_bytes;
+        self.drafter_yield.yielded_at_steps = decode_steps;
+        self.drafter_yield.yielded_host_tier_epoch = host_tier_epoch;
+        self.drafter_yield.pending_restore_at_idle = false;
+        self.drafter_yield.next_reprobe_at_steps = decode_steps.saturating_add(interval);
+        self.drafter_yield.counterfactual = None;
+        tracing::info!(
+            reason,
+            freed_bytes,
+            held_before = before,
+            held_after = after,
+            decode_steps,
+            next_reprobe_at_steps = self.drafter_yield.next_reprobe_at_steps,
+            "runtime-yielded drafter under memory pressure"
+        );
+        Ok(freed_bytes)
+    }
+
+    /// Yield a runtime-yieldable optional drafter under memory pressure. If
+    /// VRAM was freed while `requires_head` is true, returns
+    /// `Err(DomainError::Capacity)` so the caller aborts the head-requiring
+    /// operation and the scheduler immediately re-selects plain work without
+    /// evicting `IdleClass` or `Prefix`.
+    pub(super) fn yield_drafter_for_pressure_or_abort_head(
+        &mut self,
+        bindings: &mut StateBindings,
+        reason: &'static str,
+        requires_head: bool,
+    ) -> Result<u64, DomainError> {
+        let freed = self.yield_drafter_under_pressure(bindings, reason)?;
+        if freed > 0 && requires_head {
+            return Err(DomainError::Capacity(crate::CapacityError::new(
+                crate::ResourceKind::DeviceMemory,
+                freed,
+                0,
+            )));
+        }
+        Ok(freed)
     }
 
     /// Evaluate runtime drafter yield between flights:
@@ -3295,6 +3472,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if should_yield && self.yield_drafter_for_bank(bindings)? {
                 let interval = (RUNTIME_YIELD_REPROBE_BASE_STEPS << self.drafter_yield.backoff.min(3)).min(4096);
                 self.drafter_yield.yielded = true;
+                self.drafter_yield.pressure_yielded = false;
                 self.drafter_yield.yielded_at_steps = decode_steps;
                 self.drafter_yield.yielded_host_tier_epoch = host_tier_epoch;
                 self.drafter_yield.pending_restore_at_idle = false;
@@ -3345,6 +3523,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             ) {
                                 if self.yield_drafter_for_bank(bindings)? {
                                     self.drafter_yield.yielded = true;
+                                    self.drafter_yield.pressure_yielded = false;
                                     self.drafter_yield.yielded_at_steps = decode_steps;
                                     self.drafter_yield.yielded_host_tier_epoch = host_tier_epoch;
                                     self.drafter_yield.pending_restore_at_idle = false;
@@ -3444,6 +3623,44 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         needed_after <= limit.saturating_sub(plan.prefill_idle_class_bytes)
     }
 
+    /// Whether restoring a pressure-yielded drafter's device footprint fits
+    /// within the device store's hold limit (`min(bank_hold_ceiling, cap)` for
+    /// banked loads, or `min(budget, cap)` for unbanked loads) WITHOUT
+    /// detaching warm `IdleClass` (`CacheKind::GraphSlots`) or evicting
+    /// retained `CacheKind::Prefix`.
+    fn drafter_fits_without_pressure(&self) -> bool {
+        let drafter_bytes = self
+            .head_component
+            .own_bytes()
+            .unwrap_or(0)
+            .max(self.drafter_yield.yielded_bytes);
+        if drafter_bytes == 0 {
+            return true;
+        }
+        let est = self.resources.ledgers().device().estimate();
+        if est.bank_reserve_excess() > 0 {
+            return false;
+        }
+        let base_ceiling = if self.family.expert_bank().is_some() {
+            est.bank_hold_ceiling()
+        } else {
+            est.budget()
+        };
+        let limit = est.cap().map_or(base_ceiling, |cap| base_ceiling.min(cap));
+        let cheap_releasable = est
+            .releasable_spare()
+            .saturating_add(est.cache_of(CacheKind::Table));
+        let needed_after = est
+            .held_now()
+            .saturating_sub(cheap_releasable)
+            .saturating_add(drafter_bytes);
+        let prefill_reserve = self
+            .expert_bank_plan()
+            .map_or(0, |plan| plan.prefill_idle_class_bytes);
+        let extra_prefill_reserve = prefill_reserve.saturating_sub(self.idle_class.bytes());
+        needed_after <= limit.saturating_sub(extra_prefill_reserve)
+    }
+
     /// Open a pending runtime-yield restore or backed-off re-probe window at
     /// a clean idle request boundary (`self.requests.is_empty()`), so restoring
     /// the drafter never interrupts an active decode stream with a synchronous
@@ -3470,6 +3687,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if !speculative_reprobe_due {
                 return;
             }
+            if self.drafter_yield.pressure_yielded && !self.drafter_fits_without_pressure() {
+                return;
+            }
             if self
                 .family
                 .expert_bank()
@@ -3480,6 +3700,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         self.drafter_yield.yielded = false;
+        self.drafter_yield.pressure_yielded = false;
+        self.drafter_yield.yielded_bytes = 0;
         self.drafter_yield.pending_restore_at_idle = false;
         self.drafter_yield.reprobe_opened_at_steps = decode_steps;
         if !counterfactual_revert {
