@@ -37,19 +37,13 @@ struct recurrent_inputs {
     uint64_t convolution;
     uint64_t rate;
     uint64_t time_bias;
-    // Owner handles of the slab-stored state arenas.
-    SlabOut window;
-    SlabOut delta;
-    SlabOut tape;
     float epsilon;
-    uint grouped;
 };
 
 recurrent_inputs recurrent_inputs_of() {
     return recurrent_inputs(SEISMIC_PTR(SEISMIC_BUFFER_PROJECTION), SEISMIC_PTR(SEISMIC_BUFFER_CONVOLUTION),
-        SEISMIC_PTR(SEISMIC_BUFFER_RATE), SEISMIC_PTR(SEISMIC_BUFFER_TIME_BIAS), SEISMIC_OUT_WINDOW,
-        SEISMIC_OUT_DELTA, SEISMIC_OUT_TAPE,
-        element_word_f32(SEISMIC_PARAM_NORM_EPSILON), SEISMIC_PARAM_GROUPED != 0ul ? 1u : 0u);
+        SEISMIC_PTR(SEISMIC_BUFFER_RATE), SEISMIC_PTR(SEISMIC_BUFFER_TIME_BIAS),
+        element_word_f32(SEISMIC_PARAM_NORM_EPSILON));
 }
 
 // One slot's rows [lo, hi), its publication row count, the version it reads
@@ -80,14 +74,14 @@ int recurrent_tape_rows(recurrent_slot slot) {
 }
 
 // Tape row `entry` of `bank`.
-Out recurrent_tape_row(recurrent_inputs in_, int bank, int entry) {
-    return out_offset(versions_out_bank(in_.tape, bank, SEISMIC_TAPE_STRIDE_0),
+Out recurrent_tape_row(int bank, int entry) {
+    return out_offset(versions_out_bank(SEISMIC_OUT_TAPE, bank, SEISMIC_TAPE_STRIDE_0),
         uint64_t(entry) * SEISMIC_TAPE_STRIDE_1);
 }
 
 // The one value head of each key head that records the key in a tape row.
-bool recurrent_records_key(recurrent_inputs in_, uint head) {
-    return in_.grouped != 0u ? head % (RECURRENT_NV / RECURRENT_NK) == 0u : head < RECURRENT_NK;
+bool recurrent_records_key(uint head) {
+    return SEISMIC_PARAM_GROUPED != 0ul ? head % (RECURRENT_NV / RECURRENT_NK) == 0u : head < RECURRENT_NK;
 }
 
 // Element (row, value head, state row) of the raw outputs, an [M, NV, W]
@@ -100,20 +94,20 @@ float recurrent_projection(recurrent_inputs in_, uint64_t row, uint64_t column) 
     return element_at(ACTIVATION_A, in_.projection, row * SEISMIC_PROJECTION_STRIDE_0 + column);
 }
 
-Out recurrent_window_at(recurrent_inputs in_, int bank, int tap, uint64_t channel) {
-    return out_offset(versions_out_bank(in_.window, bank, SEISMIC_WINDOW_STRIDE_0),
+Out recurrent_window_at(int bank, int tap, uint64_t channel) {
+    return out_offset(versions_out_bank(SEISMIC_OUT_WINDOW, bank, SEISMIC_WINDOW_STRIDE_0),
         uint64_t(tap) * SEISMIC_WINDOW_STRIDE_1 + channel);
 }
 
 // State row `state_row` of value head `head` in `bank`: W contiguous floats.
-Out recurrent_state_row(recurrent_inputs in_, int bank, uint head, uint state_row) {
-    return out_offset(versions_out_bank(in_.delta, bank, SEISMIC_DELTA_STRIDE_0),
+Out recurrent_state_row(int bank, uint head, uint state_row) {
+    return out_offset(versions_out_bank(SEISMIC_OUT_DELTA, bank, SEISMIC_DELTA_STRIDE_0),
         uint64_t(head) * SEISMIC_DELTA_STRIDE_1 + uint64_t(state_row) * SEISMIC_DELTA_STRIDE_2);
 }
 
 // The key head of value head `head`.
-uint recurrent_key_head(recurrent_inputs in_, uint head) {
-    return in_.grouped != 0u ? head * RECURRENT_NK / RECURRENT_NV : head % RECURRENT_NK;
+uint recurrent_key_head(uint head) {
+    return SEISMIC_PARAM_GROUPED != 0ul ? head * RECURRENT_NK / RECURRENT_NV : head % RECURRENT_NK;
 }
 
 // beta = sigmoid(b) and the decay exp(log_decay), log_decay =
@@ -190,7 +184,7 @@ uint64_t recurrent_tape_factor(uint head, uint column) {
 // window rows before the slot, the projection after.
 float recurrent_raw_input(recurrent_inputs in_, recurrent_slot slot, int position, uint channel) {
     if (position < 0)
-        return out_at(recurrent_window_at(in_, slot.source,
+        return out_at(recurrent_window_at(slot.source,
             slot.taped + int(RECURRENT_C) - 1 + position, channel), 0ul);
     return recurrent_projection(in_, uint64_t(slot.lo + position), channel);
 }
@@ -205,8 +199,8 @@ void recurrent_publish_window(recurrent_inputs in_, recurrent_slot slot, uint pa
     const uint per = (total + parts - 1u) / parts;
     const uint first = part * per;
     const uint last = min(total, first + per);
-    const Out source_bank = versions_out_bank(in_.window, slot.source, SEISMIC_WINDOW_STRIDE_0);
-    const Out target_bank = versions_out_bank(in_.window, slot.target, SEISMIC_WINDOW_STRIDE_0);
+    const Out source_bank = versions_out_bank(SEISMIC_OUT_WINDOW, slot.source, SEISMIC_WINDOW_STRIDE_0);
+    const Out target_bank = versions_out_bank(SEISMIC_OUT_WINDOW, slot.target, SEISMIC_WINDOW_STRIDE_0);
     // Strided: `chunk_scan` reaches `chunk_sequential_rows`' shuffle through
     // `chunk_scan_rows`, whose piece loop may (as formation sees it) take no
     // trip and so cross no barrier. Spread by `SEISMIC_THREAD`: the state the
@@ -369,35 +363,35 @@ recurrent_lane_vec recurrent_lane_load_shared(uint base) {
     return v;
 }
 
-void recurrent_load_rows(recurrent_inputs in_, const uint rows, int bank, uint head, uint first_row,
+void recurrent_load_rows(const uint rows, int bank, uint head, uint first_row,
     out recurrent_state state) {
     const uint64_t col0 = uint64_t(SEISMIC_LANE * RECURRENT_CPL);
     state = recurrent_state_zero();
-    if (0u < rows) state.r0 = recurrent_lane_load(out_stored(recurrent_state_row(in_, bank, head, first_row + 0u), 0ul), col0);
-    if (1u < rows) state.r1 = recurrent_lane_load(out_stored(recurrent_state_row(in_, bank, head, first_row + 1u), 0ul), col0);
-    if (2u < rows) state.r2 = recurrent_lane_load(out_stored(recurrent_state_row(in_, bank, head, first_row + 2u), 0ul), col0);
-    if (3u < rows) state.r3 = recurrent_lane_load(out_stored(recurrent_state_row(in_, bank, head, first_row + 3u), 0ul), col0);
+    if (0u < rows) state.r0 = recurrent_lane_load(out_stored(recurrent_state_row(bank, head, first_row + 0u), 0ul), col0);
+    if (1u < rows) state.r1 = recurrent_lane_load(out_stored(recurrent_state_row(bank, head, first_row + 1u), 0ul), col0);
+    if (2u < rows) state.r2 = recurrent_lane_load(out_stored(recurrent_state_row(bank, head, first_row + 2u), 0ul), col0);
+    if (3u < rows) state.r3 = recurrent_lane_load(out_stored(recurrent_state_row(bank, head, first_row + 3u), 0ul), col0);
 }
 
-void recurrent_store_rows(recurrent_inputs in_, const uint rows, int bank, uint head, uint first_row,
+void recurrent_store_rows(const uint rows, int bank, uint head, uint first_row,
     recurrent_state state) {
     const uint64_t col0 = uint64_t(SEISMIC_LANE * RECURRENT_CPL);
-    if (0u < rows) recurrent_lane_store(recurrent_state_row(in_, bank, head, first_row + 0u), col0, state.r0);
-    if (1u < rows) recurrent_lane_store(recurrent_state_row(in_, bank, head, first_row + 1u), col0, state.r1);
-    if (2u < rows) recurrent_lane_store(recurrent_state_row(in_, bank, head, first_row + 2u), col0, state.r2);
-    if (3u < rows) recurrent_lane_store(recurrent_state_row(in_, bank, head, first_row + 3u), col0, state.r3);
+    if (0u < rows) recurrent_lane_store(recurrent_state_row(bank, head, first_row + 0u), col0, state.r0);
+    if (1u < rows) recurrent_lane_store(recurrent_state_row(bank, head, first_row + 1u), col0, state.r1);
+    if (2u < rows) recurrent_lane_store(recurrent_state_row(bank, head, first_row + 2u), col0, state.r2);
+    if (3u < rows) recurrent_lane_store(recurrent_state_row(bank, head, first_row + 3u), col0, state.r3);
 }
 
 // A subgroup's `rows` rows of the slot's source version: the bank's state
 // advanced by its first `taped` tape rows with the step's update, so the bits
 // equal a run that published after those rows.
-void recurrent_load_version(recurrent_inputs in_, recurrent_slot slot, const uint rows, uint head, uint first_row,
+void recurrent_load_version(recurrent_slot slot, const uint rows, uint head, uint first_row,
     out recurrent_state state) {
-    recurrent_load_rows(in_, rows, slot.source, head, first_row, state);
+    recurrent_load_rows(rows, slot.source, head, first_row, state);
     const uint lane = SEISMIC_LANE;
-    const uint key = recurrent_key_head(in_, head);
+    const uint key = recurrent_key_head(head);
     for (int entry = 0; entry < slot.taped; ++entry) {
-        const Stored tape = out_stored(recurrent_tape_row(in_, slot.source, entry), 0ul);
+        const Stored tape = out_stored(recurrent_tape_row(slot.source, entry), 0ul);
         recurrent_lane_vec factor;
         if (RECURRENT_DECAYS == 1u) {
             const float f = stored_at(tape, recurrent_tape_factor(head, 0u));
@@ -482,8 +476,7 @@ void recurrent_convolve_channel(recurrent_inputs in_, recurrent_slot slot, int f
 // Issues #500, #716).
 #define recurrent_advance_rows(IN_ARG, SLOT_ARG, BEGIN_ARG, HEAD_ARG, BLOCK_ROW_ARG, BLOCK_ROWS_ARG, ROWS_ARG, \
     FIRST_ROW_ARG, STATE_VAR, MIXED_ARG) \
-    do { \
-        const recurrent_inputs _rar_in = (IN_ARG); \
+    { \
         const recurrent_slot _rar_slot = (SLOT_ARG); \
         const int _rar_begin = (BEGIN_ARG); \
         const uint _rar_head = (HEAD_ARG), _rar_block_row = (BLOCK_ROW_ARG); \
@@ -494,12 +487,12 @@ void recurrent_convolve_channel(recurrent_inputs in_, recurrent_slot slot, int f
         const uint _rar_beta_at = RECURRENT_SPAN * _rar_pw; \
         const uint _rar_decay_at = _rar_beta_at + RECURRENT_SPAN; \
         const uint _rar_lane = SEISMIC_LANE, _rar_thread = SEISMIC_THREAD; \
-        const uint _rar_key_row = recurrent_key_head(_rar_in, _rar_head); \
+        const uint _rar_key_row = recurrent_key_head(_rar_head); \
         const int _rar_publish = _rar_slot.lo + _rar_slot.stop; \
         const int _rar_taped = recurrent_tape_rows(_rar_slot); \
-        const bool _rar_rec_keys = recurrent_records_key(_rar_in, _rar_head); \
+        const bool _rar_rec_keys = recurrent_records_key(_rar_head); \
         if (_rar_begin == _rar_publish) \
-            recurrent_store_rows(_rar_in, _rar_rows, _rar_slot.target, _rar_head, _rar_first_row, STATE_VAR); \
+            recurrent_store_rows(_rar_rows, _rar_slot.target, _rar_head, _rar_first_row, STATE_VAR); \
         const float _rar_root = inversesqrt(float(_rar_W)); \
         for (int _rar_first = _rar_begin; _rar_first < _rar_slot.hi; _rar_first += int(RECURRENT_SPAN)) { \
             const int _rar_count = min(int(RECURRENT_SPAN), _rar_slot.hi - _rar_first); \
@@ -507,12 +500,12 @@ void recurrent_convolve_channel(recurrent_inputs in_, recurrent_slot slot, int f
                 const uint _rar_ch = _rar_idx < _rar_W ? _rar_key_row * _rar_W + _rar_idx \
                     : _rar_idx < 2u * _rar_W           ? (RECURRENT_NK + _rar_key_row) * _rar_W + _rar_idx - _rar_W \
                                                        : (2u * RECURRENT_NK + _rar_head) * _rar_W + _rar_block_row + _rar_idx - 2u * _rar_W; \
-                recurrent_convolve_channel(_rar_in, _rar_slot, _rar_first, _rar_count, _rar_pw, _rar_idx, _rar_ch); \
+                recurrent_convolve_channel((IN_ARG), _rar_slot, _rar_first, _rar_count, _rar_pw, _rar_idx, _rar_ch); \
             } \
             for (uint _rar_item = _rar_thread; _rar_item < uint(_rar_count) * RECURRENT_DECAYS; _rar_item += gl_WorkGroupSize.x) { \
                 const uint _rar_r = _rar_item / RECURRENT_DECAYS, _rar_ch = _rar_item % RECURRENT_DECAYS; \
                 float _rar_b, _rar_d; \
-                recurrent_row_gates(_rar_in, uint64_t(_rar_first) + _rar_r, _rar_head, _rar_ch, _rar_b, _rar_d); \
+                recurrent_row_gates((IN_ARG), uint64_t(_rar_first) + _rar_r, _rar_head, _rar_ch, _rar_b, _rar_d); \
                 seismic_shared_f32[_rar_decay_at + _rar_item] = _rar_d; \
                 if (_rar_ch == 0u) \
                     seismic_shared_f32[_rar_beta_at + _rar_r] = _rar_b; \
@@ -533,8 +526,8 @@ void recurrent_convolve_channel(recurrent_inputs in_, recurrent_slot slot, int f
                 float _rar_qsq_tot, _rar_ksq_tot; \
                 REDUCE_SUBGROUP_SUM_F32_INLINE(recurrent_lane_dot(_rar_q, _rar_q), _rar_qsq_tot); \
                 REDUCE_SUBGROUP_SUM_F32_INLINE(recurrent_lane_dot(_rar_k, _rar_k), _rar_ksq_tot); \
-                const float _rar_qinv = inversesqrt(_rar_qsq_tot + _rar_in.epsilon) * _rar_root; \
-                const float _rar_kinv = inversesqrt(_rar_ksq_tot + _rar_in.epsilon); \
+                const float _rar_qinv = inversesqrt(_rar_qsq_tot + (IN_ARG).epsilon) * _rar_root; \
+                const float _rar_kinv = inversesqrt(_rar_ksq_tot + (IN_ARG).epsilon); \
                 _rar_q = recurrent_lane_vec(_rar_q.a * _rar_qinv, _rar_q.b * _rar_qinv); \
                 _rar_k = recurrent_lane_vec(_rar_k.a * _rar_kinv, _rar_k.b * _rar_kinv); \
                 const float _rar_beta = seismic_shared_f32[_rar_beta_at + uint(_rar_r)]; \
@@ -546,7 +539,7 @@ void recurrent_convolve_channel(recurrent_inputs in_, recurrent_slot slot, int f
                 const bool _rar_taping = _rar_row >= _rar_publish && _rar_row - _rar_publish < _rar_taped; \
                 Out _rar_entry; \
                 if (_rar_taping) \
-                    _rar_entry = recurrent_tape_row(_rar_in, _rar_slot.target, _rar_row - _rar_publish); \
+                    _rar_entry = recurrent_tape_row(_rar_slot.target, _rar_row - _rar_publish); \
                 if (_rar_taping && _rar_first_row == 0u) { \
                     if (_rar_rec_keys) \
                         recurrent_lane_store(_rar_entry, uint64_t(RECURRENT_TAPE_K + _rar_key_row * _rar_W + _rar_lane * _rar_CPL), _rar_k); \
@@ -564,15 +557,15 @@ void recurrent_convolve_channel(recurrent_inputs in_, recurrent_slot slot, int f
                     element_put(ACTIVATION_A, _rar_mixed, recurrent_raw_index(uint64_t(_rar_row), _rar_head, _rar_first_row + _rar_lane), \
                         recurrent_vec4_get(_rar_out, _rar_lane)); \
                 if (_rar_row + 1 == _rar_publish) \
-                    recurrent_store_rows(_rar_in, _rar_rows, _rar_slot.target, _rar_head, _rar_first_row, STATE_VAR); \
+                    recurrent_store_rows(_rar_rows, _rar_slot.target, _rar_head, _rar_first_row, STATE_VAR); \
             } \
             barrier(); \
         } \
-    } while (false)
+    }
 
 // One workgroup of the sequential advance: (value head, state-row block, slot).
 #define recurrent_sequential(ROWS_ARG) \
-    do { \
+    { \
         const recurrent_inputs _rseq_in = recurrent_inputs_of(); \
         const uint64_t _rseq_mixed = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_MIXED); \
         const uint _rseq_head = gl_WorkGroupID.x; \
@@ -581,12 +574,13 @@ void recurrent_convolve_channel(recurrent_inputs in_, recurrent_slot slot, int f
         const uint _rseq_brow = gl_WorkGroupID.y * _rseq_brows; \
         const uint _rseq_frow = _rseq_brow + SEISMIC_SUBGROUP * _rseq_rows; \
         const recurrent_slot _rseq_slot = recurrent_slot_of(gl_WorkGroupID.z); \
-        if (_rseq_slot.lo == _rseq_slot.hi) break; \
-        recurrent_state _rseq_state; \
-        recurrent_load_version(_rseq_in, _rseq_slot, _rseq_rows, _rseq_head, _rseq_frow, _rseq_state); \
-        recurrent_publish_window(_rseq_in, _rseq_slot, _rseq_head * gl_NumWorkGroups.y + gl_WorkGroupID.y, RECURRENT_NV * gl_NumWorkGroups.y); \
-        recurrent_advance_rows(_rseq_in, _rseq_slot, _rseq_slot.lo, _rseq_head, _rseq_brow, _rseq_brows, _rseq_rows, _rseq_frow, _rseq_state, _rseq_mixed); \
-    } while (false)
+        if (_rseq_slot.lo != _rseq_slot.hi) { \
+            recurrent_state _rseq_state; \
+            recurrent_load_version(_rseq_slot, _rseq_rows, _rseq_head, _rseq_frow, _rseq_state); \
+            recurrent_publish_window(_rseq_in, _rseq_slot, _rseq_head * gl_NumWorkGroups.y + gl_WorkGroupID.y, RECURRENT_NV * gl_NumWorkGroups.y); \
+            recurrent_advance_rows(_rseq_in, _rseq_slot, _rseq_slot.lo, _rseq_head, _rseq_brow, _rseq_brows, _rseq_rows, _rseq_frow, _rseq_state, _rseq_mixed); \
+        } \
+    }
 
 // ---------------------------------------------------------------------------
 // Gating: the result's value (row, head, i) is
