@@ -65,6 +65,7 @@
 // matrices.
 #define PREFILL_DECODE
 #define PREFILL_ROWS (16u * uint(SEISMIC_TUNE_SIMDS))
+#define PREFILL_STATIC_ROWS (16 * SEISMIC_TUNE_SIMDS)
 #define PREFILL_PARTS uint(SEISMIC_TUNE_PARTS)
 #define PREFILL_SPAN SEISMIC_TUNE_SPAN
 #include "lib/attention/prefill.glsl"
@@ -441,16 +442,16 @@ void attention_decode_k8v4_partial() {
                     }
                     ATTENTION_KEYWISE_SOFTMAX_INLINE(n, score, weights, maximum, denominator, result);
                     if (has_history) {
-                        if (ATTENTION_W < 512u) {
-                            history_uvec4_8 codes;
-                            history_u32_8 coefficients;
-                            HISTORY_KEYWISE_VALUE_LOAD_INLINE(hist_last, contiguous, own_source, first.value_row, value_stride,
-                                first.value_pairs, pair_stride, codes, coefficients);
-                            HISTORY_KEYWISE_VALUE_STORE_INLINE(contiguous, codes, coefficients, staging);
-                        } else {
-                            HISTORY_KEYWISE_VALUE_STAGE_INLINE(hist_last, contiguous, own_source, first.value_row, value_stride,
-                                first.value_pairs, pair_stride, staging);
-                        }
+#if !defined(HISTORY_STATIC_W) || HISTORY_STATIC_W <= 256
+                        history_uvec4_8 codes;
+                        history_u32_8 coefficients;
+                        HISTORY_KEYWISE_VALUE_LOAD_INLINE(hist_last, contiguous, own_source, first.value_row, value_stride,
+                            first.value_pairs, pair_stride, codes, coefficients);
+                        HISTORY_KEYWISE_VALUE_STORE_INLINE(contiguous, codes, coefficients, staging);
+#else
+                        HISTORY_KEYWISE_VALUE_STAGE_INLINE(hist_last, contiguous, own_source, first.value_row, value_stride,
+                            first.value_pairs, pair_stride, staging);
+#endif
                     }
                     bool live;
                     for (uint j = 0u; seismic_steer(live, j < fresh_n); ++j) {

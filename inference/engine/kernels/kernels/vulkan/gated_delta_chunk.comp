@@ -10,11 +10,11 @@
 #include "lib/recurrent/chunk.glsl"
 #if SEISMIC_TUNE_WY
 void gated_delta_chunk_prepare() {
-    chunk_wy_prepare(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PIECES));
+    CHUNK_WY_PREPARE(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PIECES));
 }
 
 void gated_delta_chunk_scan_wy() {
-    chunk_wy_scan(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PIECES));
+    CHUNK_WY_SCAN(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PIECES));
 }
 #else
 void gated_delta_chunk_inputs() {

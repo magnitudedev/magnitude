@@ -199,11 +199,11 @@ STREAMING_FN u32 streaming_standing(u32 c, u32 choices, int front_rows, STREAMIN
         const int _spf_own_masked = (OWN_MASKED); \
         const int _spf_own_start = (OWN_START); \
         const int _spf_own_end = (OWN_END); \
-        const STREAMING_DEVICE_READ _spf_step = (STEP); \
+        STREAMING_DEVICE_READ _spf_step = (STEP); \
         const u64 _spf_step0 = (STEP0); \
-        const STREAMING_SYSTEM_WORDS _spf_ring = (RING); \
+        STREAMING_SYSTEM_WORDS _spf_ring = (RING); \
         const u64 _spf_ring0 = (RING0); \
-        const STREAMING_WEIGHTS_READ _spf_weights = (WEIGHTS); \
+        STREAMING_WEIGHTS_READ _spf_weights = (WEIGHTS); \
         const u64 _spf_weights0 = (WEIGHTS0); \
         const u64 _spf_weights1 = (WEIGHTS1); \
         const u32 _spf_tid = (TID); \
@@ -382,11 +382,16 @@ STREAMING_FN void streaming_assign(u32 choices, STREAMING_GROUP_PARAM) {
     streaming_barrier();
 #else
 #define STREAMING_RESOLVE_LOAD_ROUTES(ROUTES, ROUTES0, ROUTES1, ACTIVE_CHOICES, K_VAL, TID, THREADS) \
-    streaming_device_barrier(); \
-    for (u32 _sr_rc = (TID); _sr_rc < (ACTIVE_CHOICES); _sr_rc += (THREADS)) \
-        STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(_sr_rc)) = \
-            streaming_device_load(STREAMING_AT((ROUTES), u64(_sr_rc / (K_VAL)) * (ROUTES0) + u64(_sr_rc % (K_VAL)) * (ROUTES1))); \
-    streaming_barrier();
+    { \
+        STREAMING_DEVICE_READ _sr_routes = (ROUTES); \
+        const u64 _sr_routes0 = (ROUTES0); \
+        const u64 _sr_routes1 = (ROUTES1); \
+        streaming_device_barrier(); \
+        for (u32 _sr_rc = (TID); _sr_rc < (ACTIVE_CHOICES); _sr_rc += (THREADS)) \
+            STREAMING_GROUP(STREAMING_RESOLVE_EXPERT(_sr_rc)) = \
+                streaming_device_load(STREAMING_AT(_sr_routes, u64(_sr_rc / (K_VAL)) * _sr_routes0 + u64(_sr_rc % (K_VAL)) * _sr_routes1)); \
+        streaming_barrier(); \
+    }
 #endif
 
 #if defined(__CUDA_ARCH__)
@@ -407,39 +412,36 @@ STREAMING_FN void streaming_assign(u32 choices, STREAMING_GROUP_PARAM) {
     MAP, MAP0, MAP1, TIER, TIER0, TIERED, SITED, SOURCES, SOURCES0, SOURCES1, SOURCES2, ROUTING, ROUTING0, ROUTING1, \
     FLIGHT, WIDTH, FILE_ARG, FILE0, FILE1, POLICY, FRONT, FRONT0, LAND_GRID, LAND_GRID0, LAND_GROUPS, TID, THREADS) \
     do { \
-        const STREAMING_DEVICE_READ _sr_routes = (ROUTES); \
-        const u64 _sr_routes0 = (ROUTES0); \
-        const u64 _sr_routes1 = (ROUTES1); \
         const u32 _sr_choices = (CHOICES); \
-        const STREAMING_WEIGHTS_READ _sr_weights = (WEIGHTS); \
+        STREAMING_WEIGHTS_READ _sr_weights = (WEIGHTS); \
         const u64 _sr_weights0 = (WEIGHTS0); \
         const u64 _sr_weights1 = (WEIGHTS1); \
-        const STREAMING_DEVICE_READ _sr_step = (STEP); \
+        STREAMING_DEVICE_READ _sr_step = (STEP); \
         const u64 _sr_step0 = (STEP0); \
         const bool _sr_whole = (WHOLE); \
-        const STREAMING_SYSTEM_READ _sr_map = (MAP); \
+        STREAMING_SYSTEM_READ _sr_map = (MAP); \
         const u64 _sr_map0 = (MAP0); \
         const u64 _sr_map1 = (MAP1); \
-        const STREAMING_SYSTEM_READ _sr_tier = (TIER); \
+        STREAMING_SYSTEM_READ _sr_tier = (TIER); \
         const u64 _sr_tier0 = (TIER0); \
         const u32 _sr_tiered = (TIERED); \
         const u32 _sr_sited = (SITED); \
-        const STREAMING_DEVICE_WORDS _sr_sources = (SOURCES); \
+        STREAMING_DEVICE_WORDS _sr_sources = (SOURCES); \
         const u64 _sr_sources0 = (SOURCES0); \
         const u64 _sr_sources1 = (SOURCES1); \
         const u64 _sr_sources2 = (SOURCES2); \
-        const STREAMING_SYSTEM_WORDS _sr_routing = (ROUTING); \
+        STREAMING_SYSTEM_WORDS _sr_routing = (ROUTING); \
         const u64 _sr_routing0 = (ROUTING0); \
         const u64 _sr_routing1 = (ROUTING1); \
         const u32 _sr_flight = (FLIGHT); \
         const u32 _sr_width = (WIDTH); \
-        const STREAMING_SYSTEM_WORDS _sr_file = (FILE_ARG); \
+        STREAMING_SYSTEM_WORDS _sr_file = (FILE_ARG); \
         const u64 _sr_file0 = (FILE0); \
         const u64 _sr_file1 = (FILE1); \
-        const STREAMING_SYSTEM_READ _sr_policy = (POLICY); \
-        const STREAMING_SYSTEM_WORDS _sr_front = (FRONT); \
+        STREAMING_SYSTEM_READ _sr_policy = (POLICY); \
+        STREAMING_SYSTEM_WORDS _sr_front = (FRONT); \
         const u64 _sr_front0 = (FRONT0); \
-        const STREAMING_DEVICE_WORDS _sr_land_grid = (LAND_GRID); \
+        STREAMING_DEVICE_WORDS _sr_land_grid = (LAND_GRID); \
         const u64 _sr_land_grid0 = (LAND_GRID0); \
         const int _sr_land_groups = (LAND_GROUPS); \
         const u32 _sr_tid = (TID); \
@@ -455,7 +457,7 @@ STREAMING_FN void streaming_assign(u32 choices, STREAMING_GROUP_PARAM) {
         for (u32 _sr_word = _sr_tid; _sr_word < u32(SEISMIC_CONST_POLICY_WORDS); _sr_word += _sr_threads) \
             STREAMING_GROUP(STREAMING_RESOLVE_POLICY(_sr_active_choices, _sr_word)) = \
                 streaming_load(STREAMING_AT(_sr_policy, _sr_word * SEISMIC_POLICY_STRIDE_0)); \
-        STREAMING_RESOLVE_LOAD_ROUTES(_sr_routes, _sr_routes0, _sr_routes1, _sr_active_choices, _sr_K, _sr_tid, _sr_threads) \
+        STREAMING_RESOLVE_LOAD_ROUTES((ROUTES), (ROUTES0), (ROUTES1), _sr_active_choices, _sr_K, _sr_tid, _sr_threads) \
         const int _sr_home = STREAMING_GROUP(STREAMING_RESOLVE_POLICY(_sr_active_choices, SEISMIC_CONST_POLICY_HOME)); \
         const bool _sr_is_whole = _sr_whole || STREAMING_GROUP(STREAMING_RESOLVE_POLICY(_sr_active_choices, SEISMIC_CONST_POLICY_WHOLE)) != 0; \
         const bool _sr_priced = STREAMING_GROUP(STREAMING_RESOLVE_POLICY(_sr_active_choices, SEISMIC_CONST_POLICY_PRICED)) != 0; \

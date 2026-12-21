@@ -273,22 +273,70 @@ void prefill_advance(prefill_scratch scratch_planes) {
 
 // Columns [column, column + w) of the lane's E columns of a row, as f16, into
 // row `row` of the tile at shared half `base` (row pitch `pitch`).
-void prefill_put_row_lv(uint base, uint pitch, uint row, uint column, const uint w, uint lane, attn_lv x) {
+// On `!SEISMIC_HAS_MATRIX`, writes through `seismic_shared_u32` (single
+// Workgroup block, Issue #716); when `ATTENTION_E` is odd (e.g. `W == 32`,
+// `ATTENTION_E == 1`), `PREFILL_PUT_ROW_LV_INLINE` exchanges the odd lane's
+// first column with its even partner directly in the entry body before
+// guarding on `LIVE` so subgroup shuffles stay uniform and outside helpers.
 #if SEISMIC_HAS_MATRIX
+void prefill_put_row_lv(uint base, uint pitch, uint row, uint column, const uint w, uint lane, attn_lv x) {
     for (uint i = 0u; i < ATTENTION_E; ++i) {
         const uint c = lane * ATTENTION_E + i;
         if (c >= column && c < column + w)
             seismic_shared_u16[base + row * pitch + c - column] = seismic_f32_to_f16(attn_lv_get(x, i));
     }
+}
+#define PREFILL_PUT_ROW_LV_INLINE(BASE, PITCH, ROW, COLUMN, W_ARG, LANE, X_LV, LIVE) \
+    do {                                                                              \
+        if ((LIVE))                                                                   \
+            prefill_put_row_lv((BASE), (PITCH), (ROW), (COLUMN), (W_ARG), (LANE), (X_LV)); \
+    } while (false)
 #else
+void prefill_put_row_lv_even(uint base, uint pitch, uint row, uint column, const uint w, uint lane, attn_lv x) {
     for (uint i = 0u; i + 1u < ATTENTION_E; i += 2u) {
         const uint c = lane * ATTENTION_E + i;
         if (c >= column && c + 1u < column + w)
             seismic_shared_u32[(base + row * pitch + c - column) / 2u] =
                 element_pack2(ELEMENT_F16, attn_lv_get(x, i), attn_lv_get(x, i + 1u));
     }
-#endif
 }
+
+void prefill_put_row_lv_odd(uint base, uint pitch, uint row, uint column, const uint w, uint lane, attn_lv x,
+    float peer_first) {
+    const bool odd_lane = (lane & 1u) != 0u;
+    for (uint i = odd_lane ? 1u : 0u; i + 1u < ATTENTION_E; i += 2u) {
+        const uint c = lane * ATTENTION_E + i;
+        if (c >= column && c + 1u < column + w)
+            seismic_shared_u32[(base + row * pitch + c - column) / 2u] =
+                element_pack2(ELEMENT_F16, attn_lv_get(x, i), attn_lv_get(x, i + 1u));
+    }
+    if (!odd_lane) {
+        const uint c = lane * ATTENTION_E + ATTENTION_E - 1u;
+        if (c >= column && c + 1u < column + w)
+            seismic_shared_u32[(base + row * pitch + c - column) / 2u] =
+                element_pack2(ELEMENT_F16, attn_lv_get(x, ATTENTION_E - 1u), peer_first);
+    }
+}
+
+#if !defined(SEISMIC_STATIC_P) || (((2 * SEISMIC_STATIC_P + SEISMIC_STATIC_S) / 32) & 1) != 0
+#define PREFILL_PUT_ROW_LV_INLINE(BASE, PITCH, ROW, COLUMN, W_ARG, LANE, X_LV, LIVE) \
+    do {                                                                              \
+        if ((ATTENTION_E & 1u) != 0u) {                                               \
+            const float _ppr_peer = subgroupShuffleXor(attn_lv_get((X_LV), 0u), 1u);  \
+            if ((LIVE))                                                               \
+                prefill_put_row_lv_odd((BASE), (PITCH), (ROW), (COLUMN), (W_ARG), (LANE), (X_LV), _ppr_peer); \
+        } else if ((LIVE)) {                                                          \
+            prefill_put_row_lv_even((BASE), (PITCH), (ROW), (COLUMN), (W_ARG), (LANE), (X_LV)); \
+        }                                                                             \
+    } while (false)
+#else
+#define PREFILL_PUT_ROW_LV_INLINE(BASE, PITCH, ROW, COLUMN, W_ARG, LANE, X_LV, LIVE) \
+    do {                                                                              \
+        if ((LIVE))                                                                   \
+            prefill_put_row_lv_even((BASE), (PITCH), (ROW), (COLUMN), (W_ARG), (LANE), (X_LV)); \
+    } while (false)
+#endif
+#endif
 
 #if !PREFILL_PREPARED
 #define PREFILL_STAGE_INLINE(H, SP, IS_KEY, HISTORICAL, FIRST, END, KV_HEAD, COLUMN, W_ARG) \
@@ -314,8 +362,7 @@ void prefill_put_row_lv(uint base, uint pitch, uint row, uint column, const uint
                     if (!_ps_staged)                                          \
                         _ps_x = attn_lv_zero();                               \
                 }                                                             \
-                if (_ps_held)                                                 \
-                    prefill_put_row_lv(0u, flash_pitch(_ps_w), _ps_r, _ps_col, _ps_w, SEISMIC_LANE, _ps_x); \
+                PREFILL_PUT_ROW_LV_INLINE(0u, flash_pitch(_ps_w), _ps_r, _ps_col, _ps_w, SEISMIC_LANE, _ps_x, _ps_held); \
             }                                                                 \
         }                                                                     \
     } while (false)
@@ -367,41 +414,126 @@ void prefill_stage_picks(uint64_t row, uint pick0, uint kv_head, uint column, co
     }
 }
 
-// Zero-array container for decode tile row totals (`PREFILL_QT <= 64`).
+// Zero-array container for decode tile row totals (`PREFILL_STATIC_QT <= 128`).
+#if defined(PREFILL_STATIC_ROWS) && defined(SEISMIC_STATIC_G)
+#define PREFILL_STATIC_QT (PREFILL_STATIC_ROWS / SEISMIC_STATIC_G)
+#else
+#define PREFILL_STATIC_QT 64
+#endif
+#if PREFILL_STATIC_QT > 128
+#error "prefill_qt_u32 holds at most 128 decode tile rows"
+#endif
 struct prefill_qt_u32 {
-    uvec4 q0, q1, q2, q3;
+    uvec4 q0;
+#if PREFILL_STATIC_QT > 4
+    uvec4 q1;
+#endif
+#if PREFILL_STATIC_QT > 8
+    uvec4 q2, q3;
+#endif
+#if PREFILL_STATIC_QT > 16
     uvec4 q4, q5, q6, q7;
+#endif
+#if PREFILL_STATIC_QT > 32
     uvec4 q8, q9, q10, q11;
     uvec4 q12, q13, q14, q15;
+#endif
+#if PREFILL_STATIC_QT > 64
+    uvec4 q16, q17, q18, q19;
+    uvec4 q20, q21, q22, q23;
+    uvec4 q24, q25, q26, q27;
+    uvec4 q28, q29, q30, q31;
+#endif
 };
 prefill_qt_u32 prefill_qt_u32_zero() {
     const uvec4 z = uvec4(0u);
-    return prefill_qt_u32(z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z);
+    prefill_qt_u32 a;
+    a.q0 = z;
+#if PREFILL_STATIC_QT > 4
+    a.q1 = z;
+#endif
+#if PREFILL_STATIC_QT > 8
+    a.q2 = z; a.q3 = z;
+#endif
+#if PREFILL_STATIC_QT > 16
+    a.q4 = z; a.q5 = z; a.q6 = z; a.q7 = z;
+#endif
+#if PREFILL_STATIC_QT > 32
+    a.q8 = z; a.q9 = z; a.q10 = z; a.q11 = z;
+    a.q12 = z; a.q13 = z; a.q14 = z; a.q15 = z;
+#endif
+#if PREFILL_STATIC_QT > 64
+    a.q16 = z; a.q17 = z; a.q18 = z; a.q19 = z;
+    a.q20 = z; a.q21 = z; a.q22 = z; a.q23 = z;
+    a.q24 = z; a.q25 = z; a.q26 = z; a.q27 = z;
+    a.q28 = z; a.q29 = z; a.q30 = z; a.q31 = z;
+#endif
+    return a;
 }
 uint prefill_qt_u32_get(prefill_qt_u32 a, uint i) {
     const uint k = i & 3u;
     switch (i >> 2u) {
-    case 0u: return attn_uv4_get(a.q0, k); case 1u: return attn_uv4_get(a.q1, k);
+    case 0u: return attn_uv4_get(a.q0, k);
+#if PREFILL_STATIC_QT > 4
+    case 1u: return attn_uv4_get(a.q1, k);
+#endif
+#if PREFILL_STATIC_QT > 8
     case 2u: return attn_uv4_get(a.q2, k); case 3u: return attn_uv4_get(a.q3, k);
+#endif
+#if PREFILL_STATIC_QT > 16
     case 4u: return attn_uv4_get(a.q4, k); case 5u: return attn_uv4_get(a.q5, k);
     case 6u: return attn_uv4_get(a.q6, k); case 7u: return attn_uv4_get(a.q7, k);
+#endif
+#if PREFILL_STATIC_QT > 32
     case 8u: return attn_uv4_get(a.q8, k); case 9u: return attn_uv4_get(a.q9, k);
     case 10u: return attn_uv4_get(a.q10, k); case 11u: return attn_uv4_get(a.q11, k);
     case 12u: return attn_uv4_get(a.q12, k); case 13u: return attn_uv4_get(a.q13, k);
-    case 14u: return attn_uv4_get(a.q14, k); default: return attn_uv4_get(a.q15, k);
+    case 14u: return attn_uv4_get(a.q14, k); case 15u: return attn_uv4_get(a.q15, k);
+#endif
+#if PREFILL_STATIC_QT > 64
+    case 16u: return attn_uv4_get(a.q16, k); case 17u: return attn_uv4_get(a.q17, k);
+    case 18u: return attn_uv4_get(a.q18, k); case 19u: return attn_uv4_get(a.q19, k);
+    case 20u: return attn_uv4_get(a.q20, k); case 21u: return attn_uv4_get(a.q21, k);
+    case 22u: return attn_uv4_get(a.q22, k); case 23u: return attn_uv4_get(a.q23, k);
+    case 24u: return attn_uv4_get(a.q24, k); case 25u: return attn_uv4_get(a.q25, k);
+    case 26u: return attn_uv4_get(a.q26, k); case 27u: return attn_uv4_get(a.q27, k);
+    case 28u: return attn_uv4_get(a.q28, k); case 29u: return attn_uv4_get(a.q29, k);
+    case 30u: return attn_uv4_get(a.q30, k); case 31u: return attn_uv4_get(a.q31, k);
+#endif
+    default: return 0u;
     }
 }
 void prefill_qt_u32_set(inout prefill_qt_u32 a, uint i, uint v) {
     const uint k = i & 3u;
     switch (i >> 2u) {
-    case 0u: attn_uv4_set(a.q0, k, v); break; case 1u: attn_uv4_set(a.q1, k, v); break;
+    case 0u: attn_uv4_set(a.q0, k, v); break;
+#if PREFILL_STATIC_QT > 4
+    case 1u: attn_uv4_set(a.q1, k, v); break;
+#endif
+#if PREFILL_STATIC_QT > 8
     case 2u: attn_uv4_set(a.q2, k, v); break; case 3u: attn_uv4_set(a.q3, k, v); break;
+#endif
+#if PREFILL_STATIC_QT > 16
     case 4u: attn_uv4_set(a.q4, k, v); break; case 5u: attn_uv4_set(a.q5, k, v); break;
     case 6u: attn_uv4_set(a.q6, k, v); break; case 7u: attn_uv4_set(a.q7, k, v); break;
+#endif
+#if PREFILL_STATIC_QT > 32
     case 8u: attn_uv4_set(a.q8, k, v); break; case 9u: attn_uv4_set(a.q9, k, v); break;
     case 10u: attn_uv4_set(a.q10, k, v); break; case 11u: attn_uv4_set(a.q11, k, v); break;
     case 12u: attn_uv4_set(a.q12, k, v); break; case 13u: attn_uv4_set(a.q13, k, v); break;
-    case 14u: attn_uv4_set(a.q14, k, v); break; default: attn_uv4_set(a.q15, k, v); break;
+    case 14u: attn_uv4_set(a.q14, k, v); break; case 15u: attn_uv4_set(a.q15, k, v); break;
+#endif
+#if PREFILL_STATIC_QT > 64
+    case 16u: attn_uv4_set(a.q16, k, v); break; case 17u: attn_uv4_set(a.q17, k, v); break;
+    case 18u: attn_uv4_set(a.q18, k, v); break; case 19u: attn_uv4_set(a.q19, k, v); break;
+    case 20u: attn_uv4_set(a.q20, k, v); break; case 21u: attn_uv4_set(a.q21, k, v); break;
+    case 22u: attn_uv4_set(a.q22, k, v); break; case 23u: attn_uv4_set(a.q23, k, v); break;
+    case 24u: attn_uv4_set(a.q24, k, v); break; case 25u: attn_uv4_set(a.q25, k, v); break;
+    case 26u: attn_uv4_set(a.q26, k, v); break; case 27u: attn_uv4_set(a.q27, k, v); break;
+    case 28u: attn_uv4_set(a.q28, k, v); break; case 29u: attn_uv4_set(a.q29, k, v); break;
+    case 30u: attn_uv4_set(a.q30, k, v); break; case 31u: attn_uv4_set(a.q31, k, v); break;
+#endif
+    default: break;
     }
 }
 
@@ -491,8 +623,7 @@ void prefill_stage_positions_hist(attention_history h, prefill_scratch scratch_p
                 HISTORY_FRESH_ROW_INLINE((IS_KEY), uint64_t((FRESH_LO) + (_pspf_is_fr ? _pspf_key : max((FIRST), (HISTORICAL))) - (HISTORICAL)), \
                     (KV_HEAD), SEISMIC_LANE, _pspf_x);                        \
                 HISTORY_HOLD_INLINE((H), (IS_KEY), -1, (KV_HEAD), SEISMIC_LANE, true, _pspf_x); \
-                if (_pspf_is_fr)                                              \
-                    prefill_put_row_lv(0u, flash_pitch((W_ARG)), _pspf_r, (COLUMN), (W_ARG), SEISMIC_LANE, _pspf_x); \
+                PREFILL_PUT_ROW_LV_INLINE(0u, flash_pitch((W_ARG)), _pspf_r, (COLUMN), (W_ARG), SEISMIC_LANE, _pspf_x, _pspf_is_fr); \
             }                                                                 \
         }                                                                     \
     } while (false)
@@ -935,11 +1066,9 @@ void prefill_mask_picks_lv(inout flash_lane16 s, uint64_t pick_row, uint64_t tok
             int _pau_exp;                                                     \
             PREFILL_QUERY_EXPONENT_INLINE(_pau_x, _pau_exp);                  \
             attn_lv_ldexp(_pau_x, -_pau_exp);                                 \
-            if (_pau_held) {                                                  \
-                prefill_put_row_lv(QUERIES_OUT, (W_V) + 8u, _pau_i, 0u, (W_V), SEISMIC_LANE, _pau_x); \
-                if (SEISMIC_LANE == 0u)                                       \
-                    ATTENTION_SH_F32_STORE(QFACTORS_OUT + _pau_i, ldexp(1.0, _pau_exp)); \
-            }                                                                 \
+            PREFILL_PUT_ROW_LV_INLINE(QUERIES_OUT, (W_V) + 8u, _pau_i, 0u, (W_V), SEISMIC_LANE, _pau_x, _pau_held); \
+            if (_pau_held && SEISMIC_LANE == 0u)                              \
+                ATTENTION_SH_F32_STORE(QFACTORS_OUT + _pau_i, ldexp(1.0, _pau_exp)); \
         }                                                                     \
         if (ATTENTION_FRESH) {                                                \
             if ((PART_V) == 0u) {                                             \
@@ -977,7 +1106,8 @@ void prefill_mask_picks_lv(inout flash_lane16 s, uint64_t pick_row, uint64_t tok
         [[unroll]] for (uint _pae_q = 0u; _pae_q < PREFILL_WINDOW / 2u; ++_pae_q) { \
             if (_pae_q >= flash_window((W_V), PREFILL_WINDOW) / 2u)           \
                 break;                                                        \
-            const float _pae_val = flash_output_value((O_V), (SCRATCH_V), _pae_q); \
+            float _pae_val;                                                   \
+            FLASH_OUTPUT_VALUE_INLINE((O_V), (SCRATCH_V), _pae_q, _pae_val);  \
             const uint _pae_r = (BLOCK_ROW) + flash_output_row(_pae_q);       \
             const uint _pae_col = flash_output_column((W_V), PREFILL_WINDOW, (COL0), _pae_q); \
             const uint64_t _pae_tok = (TILE_FIRST) + _pae_r / (G_V);          \
@@ -1000,7 +1130,8 @@ void prefill_mask_picks_lv(inout flash_lane16 s, uint64_t pick_row, uint64_t tok
         [[unroll]] for (uint _pae_q = 0u; _pae_q < PREFILL_WINDOW / 2u; ++_pae_q) { \
             if (_pae_q >= flash_window((W_V), PREFILL_WINDOW) / 2u)           \
                 break;                                                        \
-            const float _pae_val = flash_output_value((O_V), (SCRATCH_V), _pae_q); \
+            float _pae_val;                                                   \
+            FLASH_OUTPUT_VALUE_INLINE((O_V), (SCRATCH_V), _pae_q, _pae_val);  \
             const uint _pae_r = (BLOCK_ROW) + flash_output_row(_pae_q);       \
             const uint _pae_col = flash_output_column((W_V), PREFILL_WINDOW, (COL0), _pae_q); \
             const uint64_t _pae_tok = (TILE_FIRST) + _pae_r / (G_V);          \

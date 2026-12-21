@@ -109,8 +109,16 @@ void attn_sh_uvec4_store(uint q, uvec4 v) {
 #define ATTENTION_MAX_E 16
 #endif
 
+#if ATTENTION_MAX_E > 32
+#error "attn_lv holds at most 32 columns per lane (ATTENTION_W <= 1024)"
+#endif
+
 #ifndef ATTENTION_STATIC_HEADS
 #define ATTENTION_STATIC_HEADS 1
+#endif
+
+#if ATTENTION_STATIC_HEADS > 32
+#error "attn_hf and attn_hlv hold at most 32 query heads per subgroup"
 #endif
 
 float attn_v4_get(vec4 v, uint k) {
