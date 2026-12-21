@@ -45,8 +45,8 @@ uint dp_wy_first_piece(uint64_t slot_index) {
     return total;
 }
 
-uint dp_wy_member_head(dp_inputs in_, uint key_head, uint member) {
-    return in_.grouped != 0u ? key_head * DP_WY_GROUP + member : key_head + member * DP_NK;
+uint dp_wy_member_head(uint key_head, uint member) {
+    return SEISMIC_PARAM_GROUPED != 0ul ? key_head * DP_WY_GROUP + member : key_head + member * DP_NK;
 }
 
 uint64_t dp_wy_operands_at(uint64_t pieces, uint piece, uint key_head) {
@@ -289,7 +289,7 @@ void delta_product_chunk_prepare() {
             const uint v_idx = part - 1u - DP_P;
             const uint member = v_idx / DP_P;
             const uint p = v_idx - member * DP_P;
-            const uint vh = dp_wy_member_head(in_, key_head, member);
+            const uint vh = dp_wy_member_head(key_head, member);
             const uint column = lane * DP_WY_CPL_V;
             const uint channel0 = (1u + DP_P) * DP_NK * DK + (p * DP_NV + vh) * DV + column;
             float weights[DP_MAX_C][DP_WY_CPL_V];
@@ -382,7 +382,7 @@ void delta_product_chunk_prepare() {
         if (member < DP_WY_GROUP && int(sub) < m) {
             const uint tok = sub / DP_P;
             const uint p = sub - tok * DP_P;
-            const uint vh = dp_wy_member_head(in_, key_head, member);
+            const uint vh = dp_wy_member_head(key_head, member);
             const uint64_t row = uint64_t(piece_first + int(tok));
             const float b_in = dp_projection(in_, row, uint64_t(DP_BETA) + uint64_t(p * DP_NV + vh));
             b = seismic_div_rn(1.0, 1.0 + exp(-b_in));
@@ -444,7 +444,7 @@ void delta_product_chunk_prepare() {
             const float b = seismic_shared_f32[DP_WY_SH_BETA + member * DP_WY_PIECE + t];
             seismic_shared_f32[DP_WY_SH_SYS + (member * DP_WY_PIECE + t) * 17u + s] =
                 (s < t && int(t) < m) ? b * decay_a * key_dot : 0.0;
-            const uint64_t rec = dp_wy_record_at(pieces, piece_id, dp_wy_member_head(in_, key_head, member));
+            const uint64_t rec = dp_wy_record_at(pieces, piece_id, dp_wy_member_head(key_head, member));
             const float g_tok = seismic_shared_f32[cum_base + tok_sub];
             const float decay_d = valid_d ? (s < t * DP_P ? exp(g_tok - gs) : 1.0) : 0.0;
             const float d_val = valid_d ? decay_d * query_dot : 0.0;
@@ -484,7 +484,7 @@ void delta_product_chunk_prepare() {
     subgroupBarrier();
     if (member < DP_WY_GROUP) {
         const uint64_t tb_dst =
-            dp_wy_record_at(pieces, piece_id, dp_wy_member_head(in_, key_head, member)) + DP_WY_RECORD_TB;
+            dp_wy_record_at(pieces, piece_id, dp_wy_member_head(key_head, member)) + DP_WY_RECORD_TB;
         const uint row_base = DP_WY_SH_SYS + (member * DP_WY_PIECE + lane16) * 17u;
         element_uvec4_put(tb_dst + uint64_t(lane16 * 16u) * 2ul, uvec4(
             packHalf2x16(vec2(seismic_shared_f32[row_base + 0u], seismic_shared_f32[row_base + 1u])),
@@ -684,13 +684,13 @@ void delta_product_chunk_scan_wy() {
         for (uint band = 0u; band < 16u; band += 4u) {
             const uint first_row = sg_row0 + band;
             float seq_state[DP_MAX_ROWS][DP_CPL];
-            dp_load_version(in_, slot, 4u, head, first_row, seq_state);
+            dp_load_version(slot, 4u, head, first_row, seq_state);
             dp_advance_rows(in_, slot, slot.lo, head, block_row0, DP_WY_ROWS, 4u, first_row, seq_state, mixed);
         }
         return;
     }
 
-    const uint key_head = dp_key_head(in_, head);
+    const uint key_head = dp_key_head(head);
     const uint sg_f32 = DP_WY_SCAN_SG_BASE + sg * DP_WY_SCAN_SG_FLOATS;
     const uint sg_hi = (sg_f32 + 256u) * 2u;
     const uint sg_lo = sg_hi + 256u;
@@ -699,13 +699,13 @@ void delta_product_chunk_scan_wy() {
     {
         const uint r = lane / 2u;
         const uint col0 = (lane % 2u) * 8u;
-        const Stored src_row = out_stored(dp_state_row(in_, slot.source, head, sg_row0 + r), 0ul);
+        const Stored src_row = out_stored(dp_state_row(slot.source, head, sg_row0 + r), 0ul);
         [[unroll]] for (uint c = 0u; c < DP_WY_TILES; ++c) {
             const uint k0 = 16u * c + col0;
             vec4 v0 = stored_load4(src_row, uint64_t(k0));
             vec4 v1 = stored_load4(src_row, uint64_t(k0 + 4u));
             for (int entry = 0; entry < slot.taped; ++entry) {
-                const Stored tape = out_stored(dp_tape_row(in_, slot.source, entry), 0ul);
+                const Stored tape = out_stored(dp_tape_row(slot.source, entry), 0ul);
                 const float factor = stored_at(tape, uint64_t(DP_TAPE_D + head));
                 v0 *= factor;
                 v1 *= factor;
@@ -898,7 +898,7 @@ void delta_product_chunk_scan_wy() {
                 const uint first_row = sg_row0 + band;
                 float seq_state[DP_MAX_ROWS][DP_CPL];
                 if (local == 0u)
-                    dp_load_version(in_, slot, 4u, head, first_row, seq_state);
+                    dp_load_version(slot, 4u, head, first_row, seq_state);
                 else
                     dp_wy_extract_seq_band(state, sg_f32, band, seq_state);
                 barrier();
@@ -947,7 +947,7 @@ void delta_product_chunk_scan_wy() {
     {
         const uint r = lane / 2u;
         const uint col0 = (lane % 2u) * 8u;
-        const Out dst_row = dp_state_row(in_, slot.target, head, sg_row0 + r);
+        const Out dst_row = dp_state_row(slot.target, head, sg_row0 + r);
         [[unroll]] for (uint c = 0u; c < DP_WY_TILES; ++c) {
             coopMatStore(state[c], seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
             subgroupMemoryBarrierShared();
@@ -1121,21 +1121,21 @@ uint dp_chunk_row() { return SEISMIC_SUBGROUP * DP_CHUNK_ROWS + SEISMIC_LANE / D
 uint dp_chunk_part() { return SEISMIC_LANE % DP_CHUNK_LANES; }
 bool dp_chunk_active() { return SEISMIC_LANE / DP_CHUNK_LANES < DP_CHUNK_ROWS; }
 
-void dp_chunk_load_version(dp_inputs in_, versions_slot slot, uint head, uint state_row,
+void dp_chunk_load_version(versions_slot slot, uint head, uint state_row,
     out float state[DP_CHUNK_COLUMNS]) {
     const bool live = dp_chunk_active();
     const uint part = dp_chunk_part();
-    const uint key = dp_key_head(in_, head);
+    const uint key = dp_key_head(head);
     [[unroll]] for (uint c = 0u; c < DP_CHUNK_COLUMNS; ++c)
         state[c] = 0.0;
     if (live) {
-        const Out source = dp_state_row(in_, slot.source, head, state_row);
+        const Out source = dp_state_row(slot.source, head, state_row);
         [[unroll]] for (uint c = 0u; c < DP_CHUNK_COLUMNS; ++c)
             state[c] = out_at(source, uint64_t(part + DP_CHUNK_LANES * c));
     }
     for (int entry = 0; entry < slot.taped; ++entry) {
         if (live) {
-            const Out tape = dp_tape_row(in_, slot.source, entry);
+            const Out tape = dp_tape_row(slot.source, entry);
             const float factor = out_at(tape, uint64_t(DP_TAPE_D + head));
             [[unroll]] for (uint c = 0u; c < DP_CHUNK_COLUMNS; ++c)
                 state[c] *= factor;
@@ -1154,21 +1154,21 @@ void dp_chunk_load_version(dp_inputs in_, versions_slot slot, uint head, uint st
     }
 }
 
-void dp_chunk_store(dp_inputs in_, int bank, uint head, uint state_row, float state[DP_CHUNK_COLUMNS]) {
+void dp_chunk_store(int bank, uint head, uint state_row, float state[DP_CHUNK_COLUMNS]) {
     if (!dp_chunk_active())
         return;
     const uint part = dp_chunk_part();
-    const Out target = dp_state_row(in_, bank, head, state_row);
+    const Out target = dp_state_row(bank, head, state_row);
     [[unroll]] for (uint c = 0u; c < DP_CHUNK_COLUMNS; ++c)
         out_put(target, uint64_t(part + DP_CHUNK_LANES * c), state[c]);
 }
 
-void dp_chunk_scan_rows(dp_inputs in_, versions_slot slot, uint head, uint block_row, uint64_t mixed,
+void dp_chunk_scan_rows(versions_slot slot, uint head, uint block_row, uint64_t mixed,
     inout float state[DP_CHUNK_COLUMNS]) {
     const uint64_t inputs = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INPUTS);
     const uint DK = DP_DK, L = DP_CHUNK_LANES;
     const uint qk_width = (1u + DP_P) * DK;
-    const uint key_head = dp_key_head(in_, head);
+    const uint key_head = dp_key_head(head);
     const uint local_row = dp_chunk_row(), part = dp_chunk_part();
     const int end = slot.lo + slot.stop;
     for (int first = slot.lo; first < end; first += int(DP_SPAN)) {
@@ -1265,11 +1265,11 @@ void delta_product_chunk_scan() {
     const uint head = gl_WorkGroupID.x;
     const uint block_row = gl_WorkGroupID.y * DP_CHUNK_BLOCK_ROWS;
     float state[DP_CHUNK_COLUMNS];
-    dp_chunk_load_version(in_, slot, head, block_row + dp_chunk_row(), state);
+    dp_chunk_load_version(slot, head, block_row + dp_chunk_row(), state);
     dp_publish_window(in_, slot, head * gl_NumWorkGroups.y + gl_WorkGroupID.y, DP_NV * gl_NumWorkGroups.y);
-    dp_chunk_scan_rows(in_, slot, head, block_row, mixed, state);
+    dp_chunk_scan_rows(slot, head, block_row, mixed, state);
     if (slot.stop == slot.hi - slot.lo) {
-        dp_chunk_store(in_, slot.target, head, block_row + dp_chunk_row(), state);
+        dp_chunk_store(slot.target, head, block_row + dp_chunk_row(), state);
     } else {
         const uint first_row = block_row + SEISMIC_SUBGROUP * DP_CHUNK_ROWS;
         float rows[DP_MAX_ROWS][DP_CPL];
