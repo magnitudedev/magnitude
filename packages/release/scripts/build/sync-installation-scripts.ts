@@ -42,6 +42,10 @@ export const stripPowershellSignature = (content: string): string => {
 export const hasPowershellSignature = (content: string): boolean =>
   content.includes(POWERSHELL_SIGNATURE_MARKER) && content.includes("# SIG # End signature block")
 
+/** Signed PowerShell scripts require CRLF line endings so Authenticode hashes stay valid. */
+export const hasWindowsCrlf = (content: string): boolean =>
+  content.includes("\r\n") && !/(?<!\r)\n/.test(content)
+
 export type SyncInstallationScriptsResult =
   | { readonly status: "skipped-prerelease"; readonly changed: readonly [] }
   | { readonly status: "up-to-date"; readonly changed: readonly [] }
@@ -49,9 +53,9 @@ export type SyncInstallationScriptsResult =
 
 const fail = (message: string) => Effect.fail(new SyncInstallationScriptsError({ message }))
 
-const runCommand = (command: string, args: readonly string[], cwd?: string) =>
+const runCommandRaw = (command: string, args: readonly string[], cwd?: string) =>
   Effect.try({
-    try: () => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(),
+    try: () => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }),
     catch: (error) => {
       const detail = error instanceof Error && "stderr" in error && typeof error.stderr === "string" && error.stderr.trim()
         ? error.stderr.trim()
@@ -60,6 +64,18 @@ const runCommand = (command: string, args: readonly string[], cwd?: string) =>
           : String(error)
       return new SyncInstallationScriptsError({ message: `${command} ${args.join(" ")} failed: ${detail}` })
     },
+  })
+
+const runCommand = (command: string, args: readonly string[], cwd?: string) =>
+  runCommandRaw(command, args, cwd).pipe(Effect.map((output) => output.trim()))
+
+const readOptionalGitBlob = (cwd: string, spec: string) =>
+  Effect.sync(() => {
+    try {
+      return execFileSync("git", ["show", spec], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
+    } catch {
+      return undefined
+    }
   })
 
 const resolvePosixShell = (): string => {
@@ -147,8 +163,15 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
     }
     const desiredPs1Body = stripPowershellSignature(powershell)
     const currentPs1Body = currentPowershell === undefined ? undefined : stripPowershellSignature(currentPowershell)
-    const needsPs1SignUpgrade = options.signWindowsScript !== undefined &&
-      (currentPowershell === undefined || !hasPowershellSignature(currentPowershell))
+    const headPs1Blob = options.signWindowsScript !== undefined
+      ? yield* readOptionalGitBlob(options.landingRepo, "HEAD:public/install.ps1")
+      : undefined
+    const needsPs1SignUpgrade = options.signWindowsScript !== undefined && (
+      currentPowershell === undefined ||
+      !hasPowershellSignature(currentPowershell) ||
+      !hasWindowsCrlf(currentPowershell) ||
+      (headPs1Blob !== undefined && (!hasPowershellSignature(headPs1Blob) || !hasWindowsCrlf(headPs1Blob)))
+    )
     const ps1Changed = options.signWindowsScript !== undefined
       ? currentPs1Body !== desiredPs1Body || needsPs1SignUpgrade
       : currentPowershell !== powershell
@@ -164,6 +187,9 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
         if (!hasPowershellSignature(signedContent)) {
           return yield* fail("Signed install.ps1 is missing its Authenticode signature block")
         }
+        if (!hasWindowsCrlf(signedContent)) {
+          return yield* fail("Signed install.ps1 does not have CRLF line endings")
+        }
       } else {
         yield* fs.writeFileString(powershellPath, powershell, { mode: 0o644 })
       }
@@ -174,8 +200,22 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
       return { status: "up-to-date", changed: [] } as const satisfies SyncInstallationScriptsResult
     }
 
-    yield* runCommand("git", ["add", "--", "public/install.sh", "public/install.ps1"], options.landingRepo)
+    // Disable autocrlf when staging so signed install.ps1 retains exact CRLF bytes in Git blobs.
+    yield* runCommand(
+      "git",
+      ["-c", "core.autocrlf=false", "add", "--", "public/install.sh", "public/install.ps1"],
+      options.landingRepo,
+    )
     yield* runCommand("git", ["update-index", "--chmod=+x", "public/install.sh"], options.landingRepo)
+    if (options.signWindowsScript !== undefined) {
+      const stagedPs1 = yield* runCommandRaw("git", ["show", ":public/install.ps1"], options.landingRepo)
+      if (!hasPowershellSignature(stagedPs1)) {
+        return yield* fail("Staged public/install.ps1 is missing its Authenticode signature block")
+      }
+      if (!hasWindowsCrlf(stagedPs1)) {
+        return yield* fail("Staged public/install.ps1 lost CRLF line endings during git staging")
+      }
+    }
     const stagedDiff = yield* runCommand(
       "git",
       ["diff", "--cached", "--name-only", "--", "public/install.sh", "public/install.ps1"],
@@ -193,9 +233,23 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
 
     yield* runCommand(
       "git",
-      ["-c", `user.name=${authorName}`, "-c", `user.email=${authorEmail}`, "commit", "-m", message, "--", "public/install.sh", "public/install.ps1"],
+      [
+        "-c", "core.autocrlf=false",
+        "-c", `user.name=${authorName}`,
+        "-c", `user.email=${authorEmail}`,
+        "commit", "-m", message, "--", "public/install.sh", "public/install.ps1",
+      ],
       options.landingRepo,
     )
+    if (options.signWindowsScript !== undefined) {
+      const committedPs1 = yield* runCommandRaw("git", ["show", "HEAD:public/install.ps1"], options.landingRepo)
+      if (!hasPowershellSignature(committedPs1)) {
+        return yield* fail("Committed public/install.ps1 is missing its Authenticode signature block")
+      }
+      if (!hasWindowsCrlf(committedPs1)) {
+        return yield* fail("Committed public/install.ps1 lost CRLF line endings during git commit")
+      }
+    }
     const commit = yield* runCommand("git", ["rev-parse", "HEAD"], options.landingRepo)
     if (push) {
       yield* runCommand("git", ["push", "origin", `HEAD:refs/heads/${branch}`], options.landingRepo)
