@@ -1,5 +1,34 @@
 # @magnitudedev/cli
 
+## 0.3.46
+
+### Patch Changes
+
+- [`f1e2e34`](https://github.com/magnitudedev/magnitude/commit/f1e2e34d6b787a987f70d9107f4035705c4cb301) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Introduce the built-in Magnitude Agent in Chat alongside a refreshed Desktop & Web workspace experience:
+
+  - **Always-on Agent in Chat (`feat/agent-v1`):** Run multi-step local tasks directly inside Magnitude Chat with 7 built-in tools (`read`, `write`, `edit`, `glob`, `grep` via embedded `ripgrep`, `shell` with live streaming output and process-tree cancellation across macOS, Linux, and Windows, and `skill`), inline step activity, tucked command output, inline edit diffs, and clickable file/attachment chips.
+  - **Native Document & Office Reading:** Read and inspect `.pdf`, `.docx`/`.docm`, `.pptx`/`.pptm`, `.xlsx`/`.xlsm`, CSV, Markdown, images, and code directly in agent turns and in the workspace previewer.
+  - **Per-Chat Permissions & Defaults:** Switch any chat between **Full access** and **Read only** (blocking `write`, `edit`, and `shell` at dispatch while preserving KV cache and reasoning prefixes on mid-chat changes) and configure default permissions for new chats in Settings → Chat.
+  - **Skills System (`$skill`):** Discover and manage skills from `~/.agents/skills`, `~/.claude/skills`, and custom user folders with per-skill `Automatic`, `Manual`, and `Off` modes, `$skill` composer autocomplete, and one-click editing in the Files panel.
+  - **Per-Session SQLite Storage, Queued Steering & Logical Compaction:** Persist chats and blobs per session in SQLite (WAL mode with crash recovery), queue follow-up messages with **Send now** steering or **Edit/Withdraw**, stop active turns cleanly, remember each chat's model and thinking level, and automatically compact long conversations near the context limit.
+  - **Sliding Right-Hand Files Panel:** Browse folders, open multiple files in a single tab strip, edit code inline with `@pierre/diffs` syntax highlighting and external-edit conflict detection, preview Markdown, CSV tables, PDFs, Office documents, and images, and refresh previews automatically after saves or external edits.
+  - **Refreshed Sidebar, Onboarding, Settings & Desktop Polish:** Search recent chats in place, track working and unread replies in the sidebar, view rounded prefill and decode speeds and aligned timestamps on replies, route cleanly from onboarding into Chat (when a model is ready) or Explore, manage per-model defaults with clearer autosave and validation, refresh the Connections page and Thinking Machines logo, refine the macOS Dock icon and window chrome, and keep native folder pickers working after blocked navigations.
+
+- [`7a528c3`](https://github.com/magnitudedev/magnitude/commit/7a528c38a6a1c0ac18e2b60faa97730ec6d2a823) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix discrete Vulkan expert-bank and host-tier cache-coherency races that caused intermittent `nonfinite sampling distribution` errors during streamed MoE inference under bank reclaims and slot recycling ([#716](https://github.com/magnitudedev/magnitude/issues/716)):
+
+  - Extend the `boundary_parked()` cache-coherency guard to discrete Vulkan VRAM promotions (`Unresolved::from`, `BankRecords::map_strict`, `LandingMap::Bank::map_covering`) and `HostTier` landings (`LandingMap::Tier` bound to `Steps` with `SeqCst` write-combining drain and deferred publication until earlier in-flight compute batches end), ensuring already-submitted Vulkan batches never resolve freshly recycled expert slots before a submission-boundary cache-invalidation barrier while preserving live scratch prompt-group planned hits.
+  - Acquire `hold_traffic()` and `wait_traffic_quiet()` before the first `return_freed_sync` during `SyncReclaim` so `Slots::adopt` never runs concurrently with active background traffic.
+  - Run `SlabStore::point_many` before mutating pool granule holders, slabs, and generation in `permute_slots_with_stop` so any error leaves pool state untouched.
+  - Add an explicit trailing `TRANSFER_WRITE -> ALL_COMMANDS | HOST` pipeline barrier in Vulkan `Inner::zero` before signaling its completion fence.
+
+- [`0bb2ae4`](https://github.com/magnitudedev/magnitude/commit/0bb2ae47cfe2a59bd890aeafe820d7ee0ce0e06c) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Vulkan `compute_numerics` probe false failures on AMD Polaris/Renoir Wave64 (`[#757](https://github.com/magnitudedev/magnitude/issues/757)`) by aligning both probe stages strictly with Seismic's hardened single-block shared-memory and explicit byte-address BDA kernel contract (bumping `probe::REVISION` to 9), persisting exact compile/mismatch diagnostics on floor-probe failures, and marking floor-disqualified GPUs `Unavailable` in stored measurements so multi-GPU tuning never deadlocks on a failed peer GPU.
+
+- [`780b37c`](https://github.com/magnitudedev/magnitude/commit/780b37ccd4c828bc795fc141b1db90d615428d98) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows Desktop silent auto-update failure handling, transient-lock retries, and diagnostics ([#580](https://github.com/magnitudedev/magnitude/issues/580)):
+  - Retry transient NTFS sharing/lock errors across `MagnitudeInstallGuard.dll` inventory validation (`read_inventory`, `inspect_inventory_directory`, `open_installation_directory`), parent/stage opens, and CLI launcher staging, and allow `FILE_SHARE_DELETE` on read-only inventory/entry opens so antivirus scanners and retiring Electron child processes do not abort updates during pre-flight verification.
+  - Record exact installer and handoff diagnostics (timestamp, version, `$INSTDIR`, failing step, Win32 error code, and offending entry/detail) to `~/.magnitude/logs/update.log` via a new `LogInstallEvent` DLL export and structured handoff logging, and preserve distinct NSIS exit codes (`5`, `13`, `32`, `50`, `80`, `112`) mapped to actionable error messages.
+  - Surface actionable `InstallationFailed` error messages and version numbers in Settings -> About instead of hiding them behind generic retry copy.
+  - Automatically check for and download a newer channel release when retrying a previously failed channel update (`prepareInstall` in Desktop and foreground CLI maintenance) so users are not trapped retrying a stale broken installer after a fix ships.
+
 ## 0.3.45
 
 ### Patch Changes
