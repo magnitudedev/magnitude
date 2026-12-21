@@ -181,6 +181,9 @@ class gemma4_argument_rules {
             }
             case common_chat_schema::KIND_STRING: {
                 const auto & string = static_cast<const common_chat_schema_string &>(schema);
+                if (auto text = json_schema_string_text(string, "<|\"|>")) {
+                    return quoted(p.gbnf(p.until("<|\"|>"), *text));
+                }
                 if (!string.pattern.empty()) {
                     unenforced(schema, "pattern");
                 }
@@ -251,6 +254,12 @@ class gemma4_argument_rules {
 
     std::string path() { return prefix + "-" + std::to_string(next++); }
 
+    common_peg_parser quoted(const common_peg_parser & content) {
+        auto at = path();
+        return p.rule("gemma4-string--" + at,
+                      p.literal("<|\"|>") + p.rule("gemma4-string-content--" + at, content) + p.literal("<|\"|>"));
+    }
+
     // The listed values (const or enum) rendered literally, or none when the
     // list admits any value instead: a structured value is listed (those are
     // not rendered), or every value contains the string delimiter. Strings
@@ -278,12 +287,10 @@ class gemma4_argument_rules {
 
     // A scalar rendered literally.
     common_peg_parser constant(const json & value) {
-        auto at = path();
         if (value.is_string()) {
-            const auto text = value.get<std::string>();
-            return p.rule("gemma4-string--" + at,
-                          p.literal("<|\"|>") + p.rule("gemma4-string-content--" + at, p.literal(text)) + p.literal("<|\"|>"));
+            return quoted(p.literal(value.get<std::string>()));
         }
+        auto at = path();
         if (value.is_boolean()) {
             return p.rule("gemma4-bool--" + at, p.literal(value.get<bool>() ? "true" : "false"));
         }
