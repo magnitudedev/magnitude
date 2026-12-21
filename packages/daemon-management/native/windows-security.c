@@ -73,7 +73,7 @@ DWORD magnitude_private_descriptor(BOOL directory, PSECURITY_DESCRIPTOR *descrip
 DWORD magnitude_private_pipe_descriptor(PSECURITY_DESCRIPTOR *descriptor) {
   return format_private_descriptor(FALSE, FALSE, descriptor);
 }
-static DWORD validate_trusted_acl(HANDLE handle, BOOL protected_dacl, BYTE expected_flags, BOOL *needs_os_upgrade) {
+static DWORD validate_trusted_acl(HANDLE handle, BOOL protected_dacl, BYTE expected_flags, BOOL allow_admin_owner, BOOL *needs_os_upgrade) {
   if (needs_os_upgrade) *needs_os_upgrade = FALSE;
   PSID owner = NULL; PACL acl = NULL; PSECURITY_DESCRIPTOR descriptor = NULL;
   TOKEN_USER *user = NULL;
@@ -84,7 +84,9 @@ static DWORD validate_trusted_acl(HANDLE handle, BOOL protected_dacl, BYTE expec
   if (error) goto cleanup;
   SECURITY_DESCRIPTOR_CONTROL control; DWORD revision;
   BOOL has_user = FALSE, has_system = FALSE, has_admins = FALSE;
-  if (!owner || !IsValidSid(owner) || !EqualSid(owner, user->User.Sid) || !acl || !IsValidAcl(acl) ||
+  BOOL trusted_owner = owner && IsValidSid(owner) &&
+    (EqualSid(owner, user->User.Sid) || (allow_admin_owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid)));
+  if (!trusted_owner || !acl || !IsValidAcl(acl) ||
       !GetSecurityDescriptorControl(descriptor, &control, &revision) ||
       (((control & SE_DACL_PROTECTED) != 0) != (protected_dacl != FALSE)) ||
       !acl->AceCount || acl->AceCount > 3) { error = ERROR_ACCESS_DENIED; goto cleanup; }
@@ -118,7 +120,7 @@ cleanup:
 }
 static DWORD private_handle(HANDLE handle, BOOL directory, BOOL *needs_os_upgrade) {
   BYTE flags = (BYTE)(directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0);
-  return validate_trusted_acl(handle, TRUE, flags, needs_os_upgrade);
+  return validate_trusted_acl(handle, TRUE, flags, FALSE, needs_os_upgrade);
 }
 static DWORD upgrade_private_handle(HANDLE handle, BOOL directory) {
   PSECURITY_DESCRIPTOR descriptor = NULL;
@@ -169,7 +171,7 @@ static DWORD prepare_private_directory(const WCHAR *path) {
 /* Only the known inherited cache ACL can be retired. Generic private-directory
  * validation remains strict; unknown contents and permissions are preserved. */
 static DWORD inherited_update_directory(HANDLE directory) {
-  return validate_trusted_acl(directory, FALSE, INHERITED_ACE | OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, NULL);
+  return validate_trusted_acl(directory, FALSE, INHERITED_ACE | OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, TRUE, NULL);
 }
 static BOOL update_cache_entry(const WCHAR *name, DWORD attributes) {
   if (!wcscmp(name, L".") || !wcscmp(name, L"..")) return TRUE;
@@ -182,7 +184,8 @@ static BOOL update_cache_entry(const WCHAR *name, DWORD attributes) {
       if (!((*p >= L'a' && *p <= L'z') || (*p >= L'A' && *p <= L'Z') || (*p >= L'0' && *p <= L'9'))) return FALSE;
     return TRUE;
   }
-  if (!wcscmp(name, L"update.json") || !wcscmp(name, L"magnitude-setup.exe")) return TRUE;
+  if (!wcscmp(name, L"update.json") || !wcscmp(name, L"outcome.json") ||
+      !wcscmp(name, L"unattended-hold.json") || !wcscmp(name, L"magnitude-setup.exe")) return TRUE;
   const WCHAR *id = !wcsncmp(name, L"update-", 7) ? name + 7 : !wcsncmp(name, L"installer-", 10) ? name + 10 : NULL;
   if (!id || wcslen(id) != 40 || wcscmp(id + 36, L".tmp")) return FALSE;
   for (size_t i = 0; i < 36; ++i) {
