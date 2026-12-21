@@ -2628,7 +2628,14 @@ impl Directory {
                     let mut wanted = Vec::with_capacity(want_limit);
                     let mut more = false;
                     for &(_, layer, expert) in order.iter().rev() {
-                        if self.wanted[layer].contains(&expert) && self.in_tier(layer, expert) {
+                        if self.wanted[layer].contains(&expert)
+                            && self.in_tier(layer, expert)
+                            && !(at.boundary_parked()
+                                && at.overlaps_live_scratch(
+                                    self.bank.map_from(layer, expert),
+                                    self.bank.map_until(layer, expert),
+                                ))
+                        {
                             if wanted.len() < want_limit {
                                 wanted.push((layer, expert));
                             } else {
@@ -2642,7 +2649,14 @@ impl Directory {
                     let wanted = members
                         .iter()
                         .flat_map(|&layer| self.wanted[layer].iter().map(move |&expert| (layer, expert)))
-                        .filter(|&(layer, expert)| self.in_tier(layer, expert))
+                        .filter(|&(layer, expert)| {
+                            self.in_tier(layer, expert)
+                                && !(at.boundary_parked()
+                                    && at.overlaps_live_scratch(
+                                        self.bank.map_from(layer, expert),
+                                        self.bank.map_until(layer, expert),
+                                    ))
+                        })
                         .collect::<Vec<_>>();
                     (wanted, false)
                 };
@@ -3908,6 +3922,14 @@ impl Directory {
                         let bank = &mut self.bank;
                         let last_visits = &self.last_visits;
                         let promoted = steps.unresolved(progress, |unresolved| {
+                            if unresolved.boundary_parked()
+                                && unresolved.overlaps_live_scratch(
+                                    bank.map_from(layer, expert),
+                                    bank.map_until(layer, expert),
+                                )
+                            {
+                                return false;
+                            }
                             bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                         });
                         if promoted {
@@ -3938,6 +3960,14 @@ impl Directory {
                             // and release `C` with `back: Some(..)` BEFORE promoting `B`.
                             let total_visits = self.last_visits.iter().copied().max().map_or(self.bank.layers(), |v| v + 1);
                             let swapped = steps.unbegun_with_served(progress, total_visits, |at, _park, is_served| {
+                                if at.boundary_parked()
+                                    && at.overlaps_live_scratch(
+                                        self.bank.map_from(layer, expert),
+                                        self.bank.map_until(layer, expert),
+                                    )
+                                {
+                                    return None;
+                                }
                                 let immediate = tier_copy_dma && at.all_scratch();
                                 let (exit, reclaimed_slot) = self.exit_into_slot(
                                     group,
@@ -3982,8 +4012,17 @@ impl Directory {
                             // cleanly so `V + H` never loses an expert to NVMe.
                             if self.host[group].kept_record(staged).is_none() {
                                 let bank = &mut self.bank;
+                                let last_visits = &self.last_visits;
                                 let promoted = steps.unresolved(progress, |unresolved| {
-                                    bank.promote_demand_landing(group, record, staged, |l| unresolved.from(l))
+                                    if unresolved.boundary_parked()
+                                        && unresolved.overlaps_live_scratch(
+                                            bank.map_from(layer, expert),
+                                            bank.map_until(layer, expert),
+                                        )
+                                    {
+                                        return false;
+                                    }
+                                    bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                                 });
                                 if promoted {
                                     let exit = Exit { staged: victim, back: None };
@@ -4002,6 +4041,14 @@ impl Directory {
                             let bank = &mut self.bank;
                             let last_visits = &self.last_visits;
                             let promoted = steps.unresolved(progress, |unresolved| {
+                                if unresolved.boundary_parked()
+                                    && unresolved.overlaps_live_scratch(
+                                        bank.map_from(layer, expert),
+                                        bank.map_until(layer, expert),
+                                    )
+                                {
+                                    return false;
+                                }
                                 bank.promote_demand_landing(group, record, staged, |stack| unresolved.from(last_visits[stack]))
                             });
                             if promoted {

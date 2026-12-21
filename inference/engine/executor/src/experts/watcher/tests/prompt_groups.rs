@@ -1810,7 +1810,7 @@ fn async_dma_scratch_ring_deepseek_stress() {
 
     let placement = crate::experts::directory::Placement::Tier {
         bank_maps: maps,
-        tier_maps: tier_maps.iter().map(|w| LandingMap::Tier(w.clone())).collect(),
+        tier_maps: tier_maps.iter().map(|w| LandingMap::plain_tier(w.clone())).collect(),
         lent: (0, 0),
         stage_slots: vec![0],
     };
@@ -2195,7 +2195,7 @@ fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_a
 
     let placement = crate::experts::directory::Placement::Tier {
         bank_maps: maps,
-        tier_maps: tier_maps.iter().map(|w| LandingMap::Tier(w.clone())).collect(),
+        tier_maps: tier_maps.iter().map(|w| LandingMap::plain_tier(w.clone())).collect(),
         lent: (0, 0),
         stage_slots: vec![0],
     };
@@ -2656,7 +2656,7 @@ fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
                 reserve: STAGING as usize,
                 placement: crate::experts::directory::Placement::Tier {
                     bank_maps: vec![map],
-                    tier_maps: vec![LandingMap::Tier(tier_map)],
+                    tier_maps: vec![LandingMap::plain_tier(tier_map)],
                     lent: (0, 0),
                     stage_slots: vec![0],
                 },
@@ -2991,7 +2991,7 @@ fn issue_696_tier_copy_dma_prefill_lease_writeback_and_draining_demand_never_dea
                 reserve: STAGING as usize,
                 placement: crate::experts::directory::Placement::Tier {
                     bank_maps: vec![map],
-                    tier_maps: vec![LandingMap::Tier(tier_map)],
+                    tier_maps: vec![LandingMap::plain_tier(tier_map)],
                     lent: (0, LENT),
                     stage_slots: vec![0],
                 },
@@ -3264,7 +3264,7 @@ fn issue_696_stress_1000_lease_unlease_hit_demand_writeback_cycles() {
 
     let device = cpu();
     let map = StampedMap::new(cpu_words(&device, 8 * constants::MAP_WORDS, 0));
-    let tier_map = LandingMap::Tier(cpu_words(&device, 8, -1));
+    let tier_map = LandingMap::plain_tier(cpu_words(&device, 8, -1));
     let host = HostTier {
         records: vec![12],
         lent: vec![0],

@@ -3114,6 +3114,17 @@ impl Inner {
             for &(range, offset, bytes) in regions {
                 device.cmd_fill_buffer(command, range.raw(), range.offset() + offset, bytes, 0);
             }
+            // Make the zero fills available to later device work on any queue
+            // and to host reads before signaling the completion fence
+            // (matching `TransferQueue::copy_after`).
+            barrier(
+                device,
+                command,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_READ,
+            );
         }
         self.vk("vkEndCommandBuffer", |device| unsafe {
             device.end_command_buffer(command)

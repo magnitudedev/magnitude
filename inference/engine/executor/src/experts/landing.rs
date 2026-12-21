@@ -1393,7 +1393,7 @@ mod tests {
         let mut host = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map_words.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map_words.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1483,7 +1483,7 @@ mod tests {
         let mut host = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map_words.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map_words.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1550,7 +1550,7 @@ mod tests {
         let mut host_fail = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map_fail.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map_fail.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1591,7 +1591,7 @@ mod tests {
         let mut host = HostRecords::new(
             1,
             1,
-            vec![(0, 2, Some(LandingMap::Tier(map.clone())))],
+            vec![(0, 2, Some(LandingMap::plain_tier(map.clone())))],
             Resolution::AfterStore,
             (0, 0),
             Arc::new(InboundTable::new(&[2])),
@@ -1768,7 +1768,7 @@ mod tests {
             let mut host = HostRecords::new(
                 1,
                 1,
-                vec![(0, 2, Some(LandingMap::Tier(map)))],
+                vec![(0, 2, Some(LandingMap::plain_tier(map)))],
                 Resolution::BeforeStamp,
                 (0, 0),
                 Arc::new(InboundTable::new(&[2])),
