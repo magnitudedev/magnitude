@@ -143,6 +143,9 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
     if (shell.includes("@MAGNITUDE_")) {
       return yield* fail("Rendered install.sh still contains an unreplaced @MAGNITUDE_ placeholder")
     }
+    if (shell.includes("\r")) {
+      return yield* fail("Rendered install.sh contains CR line endings")
+    }
     yield* validateUnixShellSyntax(shell)
 
     const publicDir = join(options.landingRepo, "public")
@@ -156,7 +159,8 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
     const currentPowershell = (yield* fs.exists(powershellPath)) ? yield* fs.readFileString(powershellPath) : undefined
 
     const changed: ("install.sh" | "install.ps1")[] = []
-    if (currentShell !== shell) {
+    const headShellBlob = yield* readOptionalGitBlob(options.landingRepo, "HEAD:public/install.sh")
+    if (currentShell !== shell || headShellBlob !== shell) {
       yield* fs.writeFileString(shellPath, shell, { mode: 0o755 })
       yield* Effect.sync(() => chmodSync(shellPath, 0o755))
       changed.push("install.sh")
@@ -207,6 +211,10 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
       options.landingRepo,
     )
     yield* runCommand("git", ["update-index", "--chmod=+x", "public/install.sh"], options.landingRepo)
+    const stagedSh = yield* runCommandRaw("git", ["show", ":public/install.sh"], options.landingRepo)
+    if (stagedSh.includes("\r")) {
+      return yield* fail("Staged public/install.sh contains CR line endings")
+    }
     if (options.signWindowsScript !== undefined) {
       const stagedPs1 = yield* runCommandRaw("git", ["show", ":public/install.ps1"], options.landingRepo)
       if (!hasPowershellSignature(stagedPs1)) {
@@ -241,6 +249,10 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
       ],
       options.landingRepo,
     )
+    const committedSh = yield* runCommandRaw("git", ["show", "HEAD:public/install.sh"], options.landingRepo)
+    if (committedSh.includes("\r")) {
+      return yield* fail("Committed public/install.sh contains CR line endings")
+    }
     if (options.signWindowsScript !== undefined) {
       const committedPs1 = yield* runCommandRaw("git", ["show", "HEAD:public/install.ps1"], options.landingRepo)
       if (!hasPowershellSignature(committedPs1)) {

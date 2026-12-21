@@ -162,6 +162,14 @@ describe("syncInstallationScripts", () => {
     expect(first.status).toBe("synced")
     expect(signCalls).toBe(1)
 
+    const committedSh = execFileSync("git", ["show", "refs/heads/main:public/install.sh"], {
+      cwd: remote,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    expect(committedSh.includes("\r")).toBe(false)
+    expect(committedSh.includes("\n")).toBe(true)
+
     const committedBlob = execFileSync("git", ["show", "refs/heads/main:public/install.ps1"], {
       cwd: remote,
       encoding: "utf8",
