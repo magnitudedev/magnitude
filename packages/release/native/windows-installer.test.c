@@ -41,12 +41,19 @@ static void write_fixture(LPCWSTR path, LPCWSTR contents) {
   require(WriteFile(file, contents, bytes, &written, NULL) && written == bytes, "write fixture file");
   CloseHandle(file);
 }
+static HANDLE close_handle_after(HANDLE handle, DWORD delayMs);
+
 static void check_inventory(HMODULE library) {
   typedef DWORD (WINAPI *ValidateInstallation)(LPCWSTR, LPCWSTR);
+  typedef DWORD (WINAPI *LogEvent)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD);
   ValidateInstallation validate;
+  LogEvent log_event;
   FARPROC symbol = GetProcAddress(library, "ValidateOwnedInstallation");
   require(symbol != NULL && sizeof(symbol) == sizeof(validate), "resolve inventory validation export");
   memcpy(&validate, &symbol, sizeof(validate));
+  symbol = GetProcAddress(library, "LogInstallEvent");
+  require(symbol != NULL && sizeof(symbol) == sizeof(log_event), "resolve diagnostic log export");
+  memcpy(&log_event, &symbol, sizeof(log_event));
   WCHAR root[32768], resources[32768], inventory[32768], executable[32768], uninstaller[32768], unexpected[32768];
   require(GetCurrentDirectoryW(32768, root) > 0, "fixture working directory");
   require(wcslen(root) < 32000, "bounded fixture working directory");
@@ -67,9 +74,40 @@ static void check_inventory(HMODULE library) {
   require(validate(root, L"1.2.3") == ERROR_SUCCESS, "complete owned inventory accepted");
   require(validate(root, L"1.2.4") != ERROR_SUCCESS, "wrong installed version rejected");
   write_fixture(unexpected, L"preserve my notes");
-  require(validate(root, L"1.2.3") != ERROR_SUCCESS, "unknown files rejected");
+  require(validate(root, L"1.2.3") == ERROR_INVALID_DATA, "unknown files rejected with ERROR_INVALID_DATA");
   require(GetFileAttributesW(unexpected) != INVALID_FILE_ATTRIBUTES, "unknown files preserved");
+  /* Diagnostic logging records the exact failing step, Win32 code, and offending path under <dataDir>\logs\update.log. */
+  WCHAR logDirRoot[32768], logStateDir[32768], logFilePath[32768], prevStateEnv[32768];
+  DWORD hadPrevState = GetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", prevStateEnv, 32768);
+  require(GetCurrentDirectoryW(32768, logDirRoot) > 0 && wcslen(logDirRoot) < 32000, "log fixture directory");
+  wcscat(logDirRoot, L"\\diag-data");
+  swprintf(logStateDir, 32768, L"%ls\\state", logDirRoot);
+  require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", logStateDir), "set diagnostic log state dir");
+  require_success(log_event(root, L"1.2.4", L"ValidateOwnedInstallation", ERROR_INVALID_DATA), "write installer diagnostic log");
+  if (hadPrevState > 0) require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", prevStateEnv), "restore state env");
+  else SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", NULL);
+  swprintf(logFilePath, 32768, L"%ls\\logs\\update.log", logDirRoot);
+  HANDLE logHandle = CreateFileW(logFilePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(logHandle != INVALID_HANDLE_VALUE, "diagnostic update.log created");
+  char logBuf[4096] = {0};
+  DWORD logRead = 0;
+  require(ReadFile(logHandle, logBuf, sizeof(logBuf) - 1, &logRead, NULL) && logRead > 0, "read diagnostic update.log");
+  CloseHandle(logHandle);
+  require(strstr(logBuf, "step=ValidateOwnedInstallation") != NULL, "log contains failing step");
+  require(strstr(logBuf, "code=13") != NULL, "log contains Win32 error code");
+  require(strstr(logBuf, "unexpected file: user notes.txt") != NULL, "log contains exact offending filename");
+  require(DeleteFileW(logFilePath), "remove diagnostic log file");
+  WCHAR logSubDir[32768];
+  swprintf(logSubDir, 32768, L"%ls\\logs", logDirRoot);
+  require(RemoveDirectoryW(logSubDir) && RemoveDirectoryW(logDirRoot), "remove diagnostic log directories");
   require(DeleteFileW(unexpected), "remove exact unknown fixture");
+  /* Transient FileShare.None lock on installation-files.txt (e.g. antivirus scanner) must be retried. */
+  HANDLE invLock = CreateFileW(inventory, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(invLock != INVALID_HANDLE_VALUE, "open transient FileShare.None lock on inventory");
+  HANDLE invReleaser = close_handle_after(invLock, 250);
+  require_success(validate(root, L"1.2.3"), "retry ValidateOwnedInstallation past transient inventory lock");
+  require(WaitForSingleObject(invReleaser, 5000) == WAIT_OBJECT_0, "wait for inventory lock releaser");
+  CloseHandle(invReleaser);
   require(DeleteFileW(executable), "remove exact payload fixture");
   require(validate(root, L"1.2.3") != ERROR_SUCCESS, "missing payload rejected");
   require(CreateHardLinkW(executable, uninstaller, NULL), "create hard-link fixture");

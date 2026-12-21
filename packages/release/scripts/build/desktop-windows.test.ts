@@ -90,6 +90,16 @@ describe("Windows installer stage", () => {
     const onInstFailed = script.slice(script.indexOf("Function .onInstFailed"), script.indexOf("FunctionEnd", script.indexOf("Function .onInstFailed")))
     expect(onInstFailed).toContain("SetErrorLevel $ExitCode")
   })
+  it("logs installer steps and maps distinct diagnostic exit codes across failure branches", () => {
+    expect(script).toContain('::LogInstallEvent(w "$INSTDIR", w "${MAGNITUDE_VERSION}", w "${STEP}", i ${CODE})')
+    expect(script).toContain('!insertmacro LogStep "InstallStart" 0')
+    expect(script).toContain('!insertmacro LogStep "InstallSucceeded" 0')
+    expect(script).toContain('!insertmacro FailStep "ValidateOwnedInstallation" $0 $ExitCode')
+    expect(script).toContain('!insertmacro LogStep "HoldOwnership" $0')
+    expect(script).toContain("StrCpy $ExitCode 13")
+    expect(script).toContain("StrCpy $ExitCode 50")
+    expect(script).toContain("StrCpy $ExitCode 80")
+  })
   it("removes the stage after a fresh install moves the payload out", () => {
     const fresh = install.slice(install.indexOf('::CommitStage(w "$INSTDIR")'))
     expect(fresh.slice(0, fresh.indexOf("ClearErrors"))).toContain("Call CleanupStage")

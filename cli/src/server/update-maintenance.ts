@@ -58,7 +58,7 @@ export const runLocalUpdateMaintenance = (options: {
         if (Option.isSome(pinned) && !explicitReady) {
           return yield* new ApplicationUpdateControlFailed({ message: pinnedUpdateRefusal(pinned.value) })
         }
-        if (current.transfer._tag !== "Ready" && current.transfer._tag !== "InstallationFailed") {
+        if (current.transfer._tag !== "Ready") {
           const downloaded = yield* preparation.makeSource.pipe(
             Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
             Effect.flatMap(source => runFiniteUpdatePreparation("download").pipe(
@@ -66,8 +66,11 @@ export const runLocalUpdateMaintenance = (options: {
               Effect.provideService(PreparedUpdateStore, preparation.store),
               Effect.provideService(UpdatePreferences, preparation.preferences),
             )),
+            Effect.catchAll(error => current.transfer._tag === "InstallationFailed"
+              ? Effect.succeed(current)
+              : Effect.fail(error)),
           )
-          if (downloaded.transfer._tag !== "Ready") return { _tag: "Done" as const, state: downloaded }
+          if (downloaded.transfer._tag !== "Ready" && downloaded.transfer._tag !== "InstallationFailed") return { _tag: "Done" as const, state: downloaded }
         }
         return { _tag: "Install" as const, preparation }
       }))
@@ -143,7 +146,7 @@ export const runLocalUpdateMaintenance = (options: {
         if (Option.isSome(pinned) && !explicitReady) {
           return yield* new ApplicationUpdateControlFailed({ message: pinnedUpdateRefusal(pinned.value) })
         }
-        if (current.transfer._tag !== "Ready" && current.transfer._tag !== "InstallationFailed") {
+        if (current.transfer._tag !== "Ready") {
           const downloaded = yield* preparation.makeSource.pipe(
             Effect.provideService(UpdateHardwareSource, unavailableUpdateHardware),
             Effect.flatMap(source => runFiniteUpdatePreparation("download").pipe(
@@ -151,8 +154,11 @@ export const runLocalUpdateMaintenance = (options: {
               Effect.provideService(PreparedUpdateStore, preparation.store),
               Effect.provideService(UpdatePreferences, preparation.preferences),
             )),
+            Effect.catchAll(error => current.transfer._tag === "InstallationFailed"
+              ? Effect.succeed(current)
+              : Effect.fail(error)),
           )
-          if (downloaded.transfer._tag !== "Ready") return { _tag: "Done" as const, state: downloaded }
+          if (downloaded.transfer._tag !== "Ready" && downloaded.transfer._tag !== "InstallationFailed") return { _tag: "Done" as const, state: downloaded }
         }
         return { _tag: "Install" as const, preparation }
       }))
@@ -210,9 +216,13 @@ export const runLocalUpdateMaintenance = (options: {
           if (Option.isSome(pinned) && !explicitReady) {
             return yield* new ApplicationUpdateControlFailed({ message: pinnedUpdateRefusal(pinned.value) })
           }
-          if (prepared.transfer._tag !== "Ready" && prepared.transfer._tag !== "InstallationFailed") {
-            const downloaded = yield* prepare("download")
-            if (downloaded.transfer._tag !== "Ready") return downloaded
+          if (prepared.transfer._tag !== "Ready") {
+            const downloaded = yield* prepare("download").pipe(
+              Effect.catchAll(error => prepared.transfer._tag === "InstallationFailed"
+                ? Effect.succeed(prepared)
+                : Effect.fail(error)),
+            )
+            if (downloaded.transfer._tag !== "Ready" && downloaded.transfer._tag !== "InstallationFailed") return downloaded
           }
         }
         if (standalone) {

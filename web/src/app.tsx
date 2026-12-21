@@ -85,7 +85,7 @@ import { onboardingCompletedHere, recordOnboardingCompleted } from "./components
 import { useRecommendations } from "./components/models/recommendations"
 import { ChatModelSettings, chatSettingsTarget } from "./components/chat/model-settings"
 import { ChatTabStatus, SidebarChats, type SidebarServiceState } from "./components/chat/sidebar-list"
-import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
+import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, updateAlertDescription, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
 
 const ALL_INTERFACES = "all"
 const formatHost = (address: string) => address.includes(":") ? `[${address}]` : address
@@ -518,10 +518,8 @@ function AboutRow() {
   return <>{dialog}<SettingsRow label={version} hint={Result.isInitial(observation) ? <SkeletonLine className="h-4 text-xs" width="160px" /> : message}
     children={current?._tag === "ImageAvailable" && <div className="mt-2"><CopyCommand command={`docker pull ${current.image}`} label="Copy pull command" /></div>}
     alert={hasFailure && !busy ? <ErrorNotice
-      title={Result.isFailure(discarding) && !discarding.waiting ? "Couldn’t discard the update" : current?._tag === "InstallationFailed" ? "The update wasn’t completed" : checkFailed ? "Couldn’t check for updates" : "The update couldn’t finish"}
-      description={installable ? "The prepared update is still available. Retry it, or discard its download."
-        : snapshot?.check._tag === "Failed" ? snapshot.check.message
-        : current?._tag === "Failed" ? current.message : "Check your connection before trying again."}
+      title={Result.isFailure(discarding) && !discarding.waiting ? "Couldn’t discard the update" : current?._tag === "InstallationFailed" ? `Update ${current.version} wasn’t completed` : checkFailed ? "Couldn’t check for updates" : "The update couldn’t finish"}
+      description={updateAlertDescription(snapshot)}
       actions={actions} /> : undefined}
     control={hasFailure ? busy ? <span className="text-xs text-slate-500">Working…</span> : null : <>
       {canManageUpdates && installable && <Button size="sm" variant="ghost" disabled={pending} onClick={() => discard()}>Discard download</Button>}

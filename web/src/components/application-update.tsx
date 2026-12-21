@@ -24,6 +24,25 @@ export type AutomaticUpdates =
 export const pinnedVersionOf = (snapshot: ApplicationUpdateState | null | undefined): Option.Option<string> =>
   snapshot?.preference._tag === "Known" ? (snapshot.preference.pinnedVersion ?? Option.none()) : Option.none()
 
+/** User-facing alert description for Settings -> About, preserving actionable installer diagnostics. */
+export const updateAlertDescription = (
+  snapshot: ApplicationUpdateState | null | undefined,
+): string => {
+  const current = snapshot?.transfer
+  if (current?._tag === "InstallationFailed") {
+    const detail = current.message.trim()
+    return detail.length > 0
+      ? `${detail} Retry it, or discard its download.`
+      : "The prepared update is still available. Retry it, or discard its download."
+  }
+  if (current?._tag === "Ready") {
+    return "The prepared update is still available. Retry it, or discard its download."
+  }
+  if (snapshot?.check._tag === "Failed") return snapshot.check.message
+  if (current?._tag === "Failed") return current.message
+  return "Check your connection before trying again."
+}
+
 export const automaticUpdates = (observation: Result.Result<ApplicationUpdateState, unknown>): AutomaticUpdates => {
   if (Result.isFailure(observation)) return { _tag: "ReadFailed" }
   if (!Result.isSuccess(observation)) return { _tag: "Reading" }

@@ -5,7 +5,18 @@ import { spawn } from "node:child_process"
 import { PassThrough, Writable } from "node:stream"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { UpdateRelease } from "@magnitudedev/release/hosted-update"
-import { completeWindowsUpdateHandoff, startWindowsUpdateHandoff, WindowsUpdateHandoffRequest, relaunchWindowsAfterUpdate, WINDOWS_INSTALLER_EXIT_DISK_FULL, WINDOWS_INSTALLER_EXIT_FILES_IN_USE } from "./windows-update-handoff"
+import {
+  completeWindowsUpdateHandoff,
+  startWindowsUpdateHandoff,
+  WindowsUpdateHandoffRequest,
+  relaunchWindowsAfterUpdate,
+  WINDOWS_INSTALLER_EXIT_ACCESS_DENIED,
+  WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION,
+  WINDOWS_INSTALLER_EXIT_FILES_IN_USE,
+  WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH,
+  WINDOWS_INSTALLER_EXIT_PATH_CONFLICT,
+  WINDOWS_INSTALLER_EXIT_DISK_FULL,
+} from "./windows-update-handoff"
 
 import { PreparedUpdate } from "./prepared-update"
 import { BunContext } from "@effect/platform-bun"
@@ -77,6 +88,10 @@ describe("Windows update handoff", () => {
     { code: 1, expectedReason: "The application update installer could not finish. Check for updates to retry." },
     { code: WINDOWS_INSTALLER_EXIT_DISK_FULL, expectedReason: "Not enough free disk space to install the application update. Free up disk space and try again." },
     { code: WINDOWS_INSTALLER_EXIT_FILES_IN_USE, expectedReason: "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again." },
+    { code: WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION, expectedReason: "Could not update Magnitude because the installation folder contains unexpected or modified files. Move any personal files or models out of the installation folder, or reinstall Magnitude." },
+    { code: WINDOWS_INSTALLER_EXIT_ACCESS_DENIED, expectedReason: "Could not update Magnitude because access to the installation folder or registration was denied. Check folder permissions or reinstall Magnitude." },
+    { code: WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH, expectedReason: "This update installer does not match your Windows device architecture. Download the matching installer from magnitude.dev/download." },
+    { code: WINDOWS_INSTALLER_EXIT_PATH_CONFLICT, expectedReason: "Could not install Magnitude because the destination folder or shortcut conflicts with an existing installation. Uninstall the previous copy or reinstall Magnitude." },
   ])("records installer exit $code before relaunch and leaves helper cleanup to the new desktop", async ({ code, expectedReason }) => {
     const directory = await mkdtemp(join(tmpdir(), "windows-update-result-"))
     const attempt = { ...request, dataDirectory: directory }
@@ -108,6 +123,8 @@ describe("Windows update handoff", () => {
       expect(saved.installation.kind).toBe("install")
       expect(saved.installation.reason).toBe(expectedReason)
     }
+    const updateLog = await readFile(join(directory, "logs", "update.log"), "utf8")
+    expect(updateLog).toContain(`installer exited version=${request.release.version} code=${code}`)
     await rm(directory, { recursive: true, force: true })
     await Effect.runPromise(relaunchWindowsAfterUpdate(request))
     expect(vi.mocked(spawn).mock.calls[0]?.slice(0, 2)).toEqual([request.applicationPath, ["--background"]])

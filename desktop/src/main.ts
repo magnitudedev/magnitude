@@ -380,7 +380,10 @@ const program = Effect.scoped(Effect.gen(function* () {
       open: page => run(show(page)),
       stopModel: () => run(hostActions.publish({ _tag: "StopModel" })),
       quit: requestQuit,
-      restartUpdate: () => run(updates.requireReady.pipe(Effect.zipRight(Queue.offer(quit, "RestartUpdate")), Effect.catchAll(() => Effect.void))),
+      restartUpdate: () => run(updates.prepareInstall.pipe(
+        Effect.flatMap(outcome => outcome === "Restart" ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void),
+        Effect.catchAll(() => Effect.void),
+      )),
     }))
     if (Option.isSome(statusRow) && Option.isSome(presentation.status)) statusRow.value.present(presentation.status.value)
   })
@@ -408,7 +411,10 @@ const program = Effect.scoped(Effect.gen(function* () {
         case "CheckUpdate": return ownerResult(updateSchedule.check)
         case "DownloadUpdate": return ownerResult(updates.download)
         case "DiscardUpdate": return ownerResult(updates.discard)
-        case "InstallUpdate": return ownerResult(updates.requireReady, Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid))
+        case "InstallUpdate": return updates.prepareInstall.pipe(Effect.match({
+          onSuccess: outcome => ownerDone(outcome === "Restart" ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void),
+          onFailure: error => ({ reply: { _tag: "Failed" as const, message: error.message }, afterReply: Effect.void }),
+        }))
         case "InstallVersion": return ownerResult(preferenceWrites.withPermits(1)(updates.installVersion(request.version)))
         case "SetAutoDownload": return ownerResult(preferenceWrites.withPermits(1)(updates.setAutoDownload(request.enabled)))
         case "SetUpdatePin": return ownerResult(preferenceWrites.withPermits(1)(updates.setPinnedVersion(request.version)))
@@ -478,8 +484,8 @@ const program = Effect.scoped(Effect.gen(function* () {
           yield* preferenceWrites.withPermits(1)(updates.installVersion(targetVersion.value))
         }
       } else {
-        yield* updates.requireReady
-        restart = true
+        const outcome = yield* updates.prepareInstall
+        restart = outcome === "Restart"
       }
     }
     return { state: yield* updates.state, afterReply: restart ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void }

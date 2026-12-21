@@ -212,6 +212,14 @@ const runInstallAction = (
     || Option.isSome(pinnedVersionOf(current.state))
   ) {
     const result = yield* runAction("install", Option.none())
+    if (result.owner === "Desktop" && isTransferInProgress(result.state)) {
+      const settled = yield* awaitUpdateTransfer(result, pollStatus, pollInterval)
+      if (settled.owner === "Desktop" && settled.state.transfer._tag === "Ready") {
+        const installed = yield* runAction("install", Option.none())
+        return { ...installed, installed: installed.owner === "Desktop" && installed.state.transfer._tag === "Ready" }
+      }
+      return { ...settled, installed: false }
+    }
     return { ...result, installed: result.owner === "Desktop" && result.state.transfer._tag === "Ready" }
   }
   if (transfer._tag === "ImageAvailable" || transfer._tag === "Cancelling") {

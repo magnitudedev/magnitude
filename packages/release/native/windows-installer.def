@@ -25,3 +25,4 @@ EXPORTS
   RemovePreviousCliCommands=_RemovePreviousCliCommands@20
   CommitStage=_CommitStage@4
   CheckDiskSpace=_CheckDiskSpace@8
+  LogInstallEvent=_LogInstallEvent@16
