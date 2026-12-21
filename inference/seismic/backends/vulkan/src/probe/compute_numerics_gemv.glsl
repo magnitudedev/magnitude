@@ -1,15 +1,17 @@
 // `compute_numerics` stage 2 (RMSNorm + Q4_0 GEMV): verifies the mandatory
 // Vulkan compute floor end-to-end on the planar Q4_0 matrix produced by stage 1
-// (RMSNorm with bf16 weights, single-block `shared_u32` staging across
-// `barrier()`, shift-and-mask Q4_0 nibble unpack with `fma` and
+// (RMSNorm with bf16 weights, plain spec-constant-sized `shared uint` staging
+// across `barrier()`, shift-and-mask Q4_0 nibble unpack with `fma` and
 // `unpackHalf2x16`, both butterfly `subgroupShuffleXor` and logical
 // `seismic_subgroup_add` reductions, and explicit byte-address f32/bf16/u8 BDA
 // stores) on 32-lane and 64-lane hardware without requiring `float16`,
-// `OpFmaKHR`, or `maximal_reconvergence` (#749, #757).
+// `OpFmaKHR`, or `maximal_reconvergence` (#688, #749, #757).
 //
-// Strictly matches Seismic's hardened Vulkan kernel contract (#716, #717, #757):
-// - single `Workgroup` `OpVariable` block (`shared_u32` only; zero multi-block
-//   `WorkgroupMemoryExplicitLayoutKHR` aliasing),
+// Strictly matches Seismic's hardened Vulkan kernel contract (#688, #716, #717, #757):
+// - single plain `shared uint shared_u32[PROBE_SHARED_U32]` Workgroup array
+//   (zero `GL_EXT_shared_memory_block` / `WorkgroupMemoryExplicitLayoutKHR`
+//   interface blocks, which Qualcomm Adreno X2-90 QGLC rejects with
+//   `VK_ERROR_UNKNOWN`, and zero multi-block LDS aliasing on Polaris/Renoir),
 // - explicit 64-bit byte-address BDA (`element.glsl` style; zero
 //   `OpPtrAccessChain` and zero `int8_t` BDA stores),
 // - shift-and-mask nibble unpack (zero `bitfieldExtract`),
@@ -42,7 +44,7 @@
 
 layout(constant_id = 3) const uint PROBE_SHARED_U32 = 1024u;
 
-shared probe_shared_u32_t { uint shared_u32[PROBE_SHARED_U32]; };
+shared uint shared_u32[PROBE_SHARED_U32];
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer probe_ro_f32 { float v; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer probe_ro_u16 { uint16_t v; };

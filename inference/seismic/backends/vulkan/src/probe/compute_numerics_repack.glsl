@@ -1,43 +1,34 @@
 // `compute_numerics` stage 1 (repack): verifies the mandatory Vulkan compute
 // floor (#pragma use_vulkan_memory_model, 8-bit/16-bit/128-bit explicit
-// byte-address BDA loads and stores, single-block `GL_EXT_shared_memory_block`
-// sized by a specialization constant, `unpackHalf2x16`, branchless software
-// `f32_to_f16`, signed `int8_t` sign-extending loads, and unaligned 18-byte
-// GGUF `Q4_0` block unpacking) on a 16x256 Q4_0 matrix (128 blocks = 1
-// workgroup of 128 threads) (#749, #757).
+// byte-address BDA loads and stores, plain spec-constant-sized `shared uint`
+// workgroup array, `unpackHalf2x16`, branchless software `f32_to_f16`, 32-bit
+// sign-extension of unsigned 8-bit loads, and unaligned 18-byte GGUF `Q4_0`
+// block unpacking) on a 16x256 Q4_0 matrix (128 blocks = 1 workgroup of 128
+// threads) (#688, #749, #757).
 //
-// Strictly matches Seismic's hardened Vulkan kernel contract (#716, #717, #757):
-// - single `Workgroup` `OpVariable` block (`shared_u32` only; zero multi-block
-//   `WorkgroupMemoryExplicitLayoutKHR` aliasing),
+// Strictly matches Seismic's hardened Vulkan kernel contract (#688, #716, #717, #757):
+// - single plain `shared uint shared_u32[PROBE_SHARED_U32]` Workgroup array
+//   (zero `GL_EXT_shared_memory_block` / `WorkgroupMemoryExplicitLayoutKHR`
+//   interface blocks, which Qualcomm Adreno X2-90 QGLC rejects with
+//   `VK_ERROR_UNKNOWN`, and zero multi-block LDS aliasing on Polaris/Renoir),
 // - explicit 64-bit byte-address BDA (`element.glsl` style; zero
-//   `OpPtrAccessChain` and zero `int8_t` BDA stores),
+//   `OpPtrAccessChain` and zero signed `int8_t` BDA loads or stores),
+// - `gl_LocalInvocationID.x` indexing (matching `repack_weight.comp`: zero
+//   unused subgroup built-ins or `REQUIRE_FULL_SUBGROUPS`),
 // - branchless `vulkan_prelude.glsl` `f32_to_f16` (zero early-return helpers
 //   requiring `MergeReturn`).
 //
 // Buffer 0 (in,  128 * 18 bytes): raw GGUF Q4_0 blocks (2B f16 scale + 16B qs).
 // Buffer 1 (out, 128 * 16 bytes): planar Q4_0 nibbles (`uvec4` per block).
 // Buffer 2 (out, 128 * 2 bytes):  planar Q4_0 f16 scales (`uint16_t` per block).
-// Buffer 3 (in,  128 bytes):      signed `int8_t` test vector (-128..127).
-// Buffer 4 (out, 256 bytes):      [0..128) round-tripped `int8_t` bytes, [128..256) `uint8_t` low bits.
-
-#if SEISMIC_SUBGROUP_LANES == 32
-#define SEISMIC_LANE gl_SubgroupInvocationID
-#define SEISMIC_SUBGROUP gl_SubgroupID
-#elif SEISMIC_SUBGROUP_LANES == 64
-#define SEISMIC_LANE (gl_SubgroupInvocationID & 31u)
-#define SEISMIC_SUBGROUP (2u * gl_SubgroupID + (gl_SubgroupInvocationID >> 5))
-#else
-#error "SEISMIC_SUBGROUP_LANES must be 32 or 64"
-#endif
-
-#define SEISMIC_THREAD (SEISMIC_SUBGROUP * 32u + SEISMIC_LANE)
+// Buffer 3 (in,  128 bytes):      signed byte test vector (-128..127, loaded as `uint8_t`).
+// Buffer 4 (out, 256 bytes):      [0..128) round-tripped signed bytes, [128..256) `uint8_t` low bits.
 
 layout(constant_id = 3) const uint PROBE_SHARED_U32 = 1024u;
 
-shared probe_shared_u32_t { uint shared_u32[PROBE_SHARED_U32]; };
+shared uint shared_u32[PROBE_SHARED_U32];
 
 layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer probe_ro_u8 { uint8_t v; };
-layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer probe_ro_i8 { int8_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 1) buffer probe_wo_u8 { uint8_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) buffer probe_wo_u16 { uint16_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer probe_wo_uvec4 { uvec4 v; };
@@ -73,7 +64,7 @@ void main() {
     const uint64_t signed_in_base = PROBE_ARGUMENT(3);
     const uint64_t byte_out_base = PROBE_ARGUMENT(4);
 
-    const uint tid = SEISMIC_THREAD;
+    const uint tid = gl_LocalInvocationID.x;
     const uint block_byte = tid * 18u;
 
     // Unaligned 8-bit BDA reads of the 2-byte f16 scale, decoded through
@@ -101,9 +92,11 @@ void main() {
     );
     probe_wo_u16(planar_scales_base + uint64_t(tid) * 2ul).v = uint16_t(shared_u32[512u + tid]);
 
-    // Signed 8-bit BDA load (sign-extension check) -> float -> unsigned 8-bit stores.
+    // Unsigned 8-bit BDA load -> 32-bit sign-extension (matching Seismic's
+    // Vulkan conversion contract) -> float -> unsigned 8-bit stores.
     // `(s_rt + 128) >> 1` distinguishes sign-extended [-128..127] from zero-extended [0..255].
-    const int s = int(probe_ro_i8(signed_in_base + uint64_t(tid)).v);
+    const uint raw_s = uint(probe_ro_u8(signed_in_base + uint64_t(tid)).v);
+    const int s = int(raw_s << 24u) >> 24;
     const float sf = float(s);
     const int s_rt = int(sf);
     probe_wo_u8(byte_out_base + uint64_t(tid)).v = uint8_t(uint(s_rt) & 0xffu);
