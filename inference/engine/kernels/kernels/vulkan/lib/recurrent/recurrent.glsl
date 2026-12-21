@@ -140,6 +140,7 @@ void recurrent_gates(recurrent_inputs in_, uint64_t row, uint head, out float be
 // row (`recurrent_gates`), are the default.
 #ifndef RECURRENT_DECAYS
 #define RECURRENT_DECAYS 1u
+#define RECURRENT_STATIC_DECAYS 1
 #define RECURRENT_GATE_FIRST RECURRENT_CH
 
 void recurrent_row_gates(recurrent_inputs in_, uint64_t row, uint head, uint channel, out float beta,

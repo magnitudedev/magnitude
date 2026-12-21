@@ -46,6 +46,12 @@
 #if SEISMIC_CONST_AFFINE_KEY_BITS != 8 || SEISMIC_CONST_AFFINE_GROUP != 32
 #error "the keywise path reads a group of 32 8-bit key codes"
 #endif
+#ifdef SEISMIC_STATIC_P
+#define HISTORY_STATIC_W (2 * SEISMIC_STATIC_P + SEISMIC_STATIC_S)
+#if HISTORY_STATIC_W > 512
+#error "affine history supports ATTENTION_W <= 512"
+#endif
+#endif
 
 
 #endif
@@ -801,6 +807,10 @@ void history_keywise_value_stage_coeffs(const uint last, const bool contiguous, 
         subgroupBarrier();                                                    \
     } while (false)
 
+#if !defined(HISTORY_STATIC_W) || HISTORY_STATIC_W <= 256
+#if defined(HISTORY_STATIC_W) && HISTORY_STATIC_W > 256
+#error "history_uvec4_8 and history_u32_8 value prefetch require ATTENTION_W <= 256"
+#endif
 history_u32_8 history_keywise_load_coeffs(const uint last, const bool contiguous, history_source s, Stored pairs,
     uint64_t pair_stride) {
     const uint lane = SEISMIC_LANE;
@@ -866,6 +876,7 @@ void history_keywise_value_store_body(const bool contiguous, history_uvec4_8 cod
         subgroupMemoryBarrierShared();                                       \
         subgroupBarrier();                                                   \
     } while (false)
+#endif
 
 void history_keywise_value_step(uint j, uint tile, uint weights, inout attn_hlv result) {
     const uint lane = SEISMIC_LANE;
@@ -896,6 +907,7 @@ void history_keywise_value_step(uint j, uint tile, uint weights, inout attn_hlv 
         }                                                                    \
     } while (false)
 
+#if !defined(HISTORY_STATIC_W) || HISTORY_STATIC_W <= 256
 #define HISTORY_KEYWISE_ABSORB_INLINE(N, CONTIGUOUS, SRC, KEYS, KEY_PAIRS, KEY_STRIDE, VALUES, VALUE_PAIRS, VALUE_STRIDE, PAIR_STRIDE, TILE, QUERIES, SUMS, HEAD0, WEIGHTS, MAXIMUM, DENOMINATOR, RESULT) \
     do {                                                                      \
         const uint _hka_n = (N);                                              \
@@ -914,22 +926,41 @@ void history_keywise_value_step(uint j, uint tile, uint weights, inout attn_hlv 
         const uint _hka_w = (WEIGHTS);                                        \
         const uint _hka_last = max(_hka_n, 1u) - 1u;                          \
         const Stored _hka_lkp = stored_offset((KEY_PAIRS), uint64_t(min(SEISMIC_LANE, _hka_last)) * _hka_pstride); \
-        if (ATTENTION_W < 512u) {                                             \
-            history_uvec4_8 _hka_codes;                                       \
-            history_u32_8 _hka_coeffs;                                        \
-            HISTORY_KEYWISE_VALUE_LOAD_INLINE(_hka_last, _hka_cont, _hka_s, _hka_vals, _hka_vstride, _hka_vpairs, _hka_pstride, _hka_codes, _hka_coeffs); \
-            attn_hf _hka_score;                                               \
-            HISTORY_KEYWISE_SCORE_INLINE(_hka_last, _hka_cont, _hka_s, _hka_keys, _hka_kstride, _hka_lkp, _hka_tile, _hka_q, _hka_sums, _hka_h0, _hka_score); \
-            ATTENTION_KEYWISE_SOFTMAX_INLINE(_hka_n, _hka_score, _hka_w, (MAXIMUM), (DENOMINATOR), (RESULT)); \
-            HISTORY_KEYWISE_VALUE_STORE_INLINE(_hka_cont, _hka_codes, _hka_coeffs, _hka_tile); \
-        } else {                                                              \
-            attn_hf _hka_score;                                               \
-            HISTORY_KEYWISE_SCORE_INLINE(_hka_last, _hka_cont, _hka_s, _hka_keys, _hka_kstride, _hka_lkp, _hka_tile, _hka_q, _hka_sums, _hka_h0, _hka_score); \
-            ATTENTION_KEYWISE_SOFTMAX_INLINE(_hka_n, _hka_score, _hka_w, (MAXIMUM), (DENOMINATOR), (RESULT)); \
-            HISTORY_KEYWISE_VALUE_STAGE_INLINE(_hka_last, _hka_cont, _hka_s, _hka_vals, _hka_vstride, _hka_vpairs, _hka_pstride, _hka_tile); \
-        }                                                                     \
+        history_uvec4_8 _hka_codes;                                           \
+        history_u32_8 _hka_coeffs;                                            \
+        HISTORY_KEYWISE_VALUE_LOAD_INLINE(_hka_last, _hka_cont, _hka_s, _hka_vals, _hka_vstride, _hka_vpairs, _hka_pstride, _hka_codes, _hka_coeffs); \
+        attn_hf _hka_score;                                                   \
+        HISTORY_KEYWISE_SCORE_INLINE(_hka_last, _hka_cont, _hka_s, _hka_keys, _hka_kstride, _hka_lkp, _hka_tile, _hka_q, _hka_sums, _hka_h0, _hka_score); \
+        ATTENTION_KEYWISE_SOFTMAX_INLINE(_hka_n, _hka_score, _hka_w, (MAXIMUM), (DENOMINATOR), (RESULT)); \
+        HISTORY_KEYWISE_VALUE_STORE_INLINE(_hka_cont, _hka_codes, _hka_coeffs, _hka_tile); \
         HISTORY_KEYWISE_VALUES_INLINE(_hka_n, _hka_tile, _hka_w, (RESULT));   \
     } while (false)
+#else
+#define HISTORY_KEYWISE_ABSORB_INLINE(N, CONTIGUOUS, SRC, KEYS, KEY_PAIRS, KEY_STRIDE, VALUES, VALUE_PAIRS, VALUE_STRIDE, PAIR_STRIDE, TILE, QUERIES, SUMS, HEAD0, WEIGHTS, MAXIMUM, DENOMINATOR, RESULT) \
+    do {                                                                      \
+        const uint _hka_n = (N);                                              \
+        const bool _hka_cont = (CONTIGUOUS);                                  \
+        const history_source _hka_s = (SRC);                                  \
+        const uint64_t _hka_keys = (KEYS);                                    \
+        const uint64_t _hka_kstride = (KEY_STRIDE);                           \
+        const uint64_t _hka_vals = (VALUES);                                  \
+        const Stored _hka_vpairs = (VALUE_PAIRS);                             \
+        const uint64_t _hka_vstride = (VALUE_STRIDE);                         \
+        const uint64_t _hka_pstride = (PAIR_STRIDE);                          \
+        const uint _hka_tile = (TILE);                                        \
+        const uint _hka_q = (QUERIES);                                        \
+        const uint _hka_sums = (SUMS);                                        \
+        const uint _hka_h0 = (HEAD0);                                         \
+        const uint _hka_w = (WEIGHTS);                                        \
+        const uint _hka_last = max(_hka_n, 1u) - 1u;                          \
+        const Stored _hka_lkp = stored_offset((KEY_PAIRS), uint64_t(min(SEISMIC_LANE, _hka_last)) * _hka_pstride); \
+        attn_hf _hka_score;                                                   \
+        HISTORY_KEYWISE_SCORE_INLINE(_hka_last, _hka_cont, _hka_s, _hka_keys, _hka_kstride, _hka_lkp, _hka_tile, _hka_q, _hka_sums, _hka_h0, _hka_score); \
+        ATTENTION_KEYWISE_SOFTMAX_INLINE(_hka_n, _hka_score, _hka_w, (MAXIMUM), (DENOMINATOR), (RESULT)); \
+        HISTORY_KEYWISE_VALUE_STAGE_INLINE(_hka_last, _hka_cont, _hka_s, _hka_vals, _hka_vstride, _hka_vpairs, _hka_pstride, _hka_tile); \
+        HISTORY_KEYWISE_VALUES_INLINE(_hka_n, _hka_tile, _hka_w, (RESULT));   \
+    } while (false)
+#endif
 
 #define HISTORY_FRESH_PITCH ((HISTORY_KEY_PIECES + (HISTORY_PAIRS + 3u) / 4u) | 1u)
 #define HISTORY_FRESH_KEYS min(ATTENTION_KEYS, ATTENTION_KEYS * HISTORY_STAGE_PITCH / HISTORY_FRESH_PITCH)

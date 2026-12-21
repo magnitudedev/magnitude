@@ -352,22 +352,74 @@ void projection_gemm_multiply(uint live) {
     const uint row0 = projection_gemm_row0(), column0 = projection_gemm_column0();
     const uint b0 = PROJECTION_TM * PROJECTION_GEMM_LDA;   // B tile, in f16 elements
 #if SEISMIC_HAS_MATRIX
-    const uint fm = PROJECTION_WM / 16u, fn = PROJECTION_WN / 16u;
-    [[unroll]] for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 16u) {
-        MATRIX_FRAGMENT_B b[PROJECTION_WN / 16u];
-        [[unroll]] for (uint j = 0u; j < fn; ++j)
-            coopMatLoad(b[j], seismic_shared_f16, b0 + (column0 + 16u * j) * PROJECTION_GEMM_LDA + kk,
-                PROJECTION_GEMM_LDA, gl_CooperativeMatrixLayoutColumnMajor);
-        [[unroll]] for (uint i = 0u; i < fm; ++i) {
-            if (i < live) {
-                MATRIX_FRAGMENT_A a;
-                coopMatLoad(a, seismic_shared_f16, (row0 + 16u * i) * PROJECTION_GEMM_LDA + kk, PROJECTION_GEMM_LDA,
-                    gl_CooperativeMatrixLayoutRowMajor);
-                [[unroll]] for (uint j = 0u; j < fn; ++j)
-                    projection_gemm_c[fn * i + j] = coopMatMulAdd(a, b[j], projection_gemm_c[fn * i + j]);
-            }
-        }
+#if (PROJECTION_GEMM_WM % 16) != 0 || (PROJECTION_GEMM_WN % 16) != 0
+#error "matrix GEMM requires PROJECTION_GEMM_WM and PROJECTION_GEMM_WN to be multiples of 16"
+#endif
+#if PROJECTION_GEMM_WM > 64 || PROJECTION_GEMM_WN > 64
+#error "matrix GEMM supports PROJECTION_GEMM_WM <= 64 and PROJECTION_GEMM_WN <= 64"
+#endif
+#if PROJECTION_GEMM_WN >= 32
+#define PROJECTION_GEMM_MAT_MUL_COL1(I_LIT) \
+    projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 1] = coopMatMulAdd(a, b1_f, projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 1]);
+#else
+#define PROJECTION_GEMM_MAT_MUL_COL1(I_LIT)
+#endif
+#if PROJECTION_GEMM_WN >= 48
+#define PROJECTION_GEMM_MAT_MUL_COL2(I_LIT) \
+    projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 2] = coopMatMulAdd(a, b2_f, projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 2]);
+#else
+#define PROJECTION_GEMM_MAT_MUL_COL2(I_LIT)
+#endif
+#if PROJECTION_GEMM_WN >= 64
+#define PROJECTION_GEMM_MAT_MUL_COL3(I_LIT) \
+    projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 3] = coopMatMulAdd(a, b3_f, projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 3]);
+#else
+#define PROJECTION_GEMM_MAT_MUL_COL3(I_LIT)
+#endif
+#define PROJECTION_GEMM_MAT_MUL_ROW(I_LIT) \
+    if (uint(I_LIT) < live) { \
+        MATRIX_FRAGMENT_A a; \
+        coopMatLoad(a, seismic_shared_f16, (row0 + 16u * uint(I_LIT)) * PROJECTION_GEMM_LDA + kk, PROJECTION_GEMM_LDA, \
+            gl_CooperativeMatrixLayoutRowMajor); \
+        projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 0] = coopMatMulAdd(a, b0_f, projection_gemm_c[(PROJECTION_GEMM_WN / 16) * (I_LIT) + 0]); \
+        PROJECTION_GEMM_MAT_MUL_COL1(I_LIT) \
+        PROJECTION_GEMM_MAT_MUL_COL2(I_LIT) \
+        PROJECTION_GEMM_MAT_MUL_COL3(I_LIT) \
     }
+    [[unroll]] for (uint kk = 0u; kk < PROJECTION_GEMM_K; kk += 16u) {
+        MATRIX_FRAGMENT_B b0_f;
+        coopMatLoad(b0_f, seismic_shared_f16, b0 + column0 * PROJECTION_GEMM_LDA + kk,
+            PROJECTION_GEMM_LDA, gl_CooperativeMatrixLayoutColumnMajor);
+#if PROJECTION_GEMM_WN >= 32
+        MATRIX_FRAGMENT_B b1_f;
+        coopMatLoad(b1_f, seismic_shared_f16, b0 + (column0 + 16u) * PROJECTION_GEMM_LDA + kk,
+            PROJECTION_GEMM_LDA, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+#if PROJECTION_GEMM_WN >= 48
+        MATRIX_FRAGMENT_B b2_f;
+        coopMatLoad(b2_f, seismic_shared_f16, b0 + (column0 + 32u) * PROJECTION_GEMM_LDA + kk,
+            PROJECTION_GEMM_LDA, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+#if PROJECTION_GEMM_WN >= 64
+        MATRIX_FRAGMENT_B b3_f;
+        coopMatLoad(b3_f, seismic_shared_f16, b0 + (column0 + 48u) * PROJECTION_GEMM_LDA + kk,
+            PROJECTION_GEMM_LDA, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        PROJECTION_GEMM_MAT_MUL_ROW(0)
+#if PROJECTION_GEMM_WM >= 32
+        PROJECTION_GEMM_MAT_MUL_ROW(1)
+#endif
+#if PROJECTION_GEMM_WM >= 48
+        PROJECTION_GEMM_MAT_MUL_ROW(2)
+#endif
+#if PROJECTION_GEMM_WM >= 64
+        PROJECTION_GEMM_MAT_MUL_ROW(3)
+#endif
+    }
+#undef PROJECTION_GEMM_MAT_MUL_ROW
+#undef PROJECTION_GEMM_MAT_MUL_COL3
+#undef PROJECTION_GEMM_MAT_MUL_COL2
+#undef PROJECTION_GEMM_MAT_MUL_COL1
 #else
     const uint lane = SEISMIC_LANE;
     const uint lane_r = lane / 4u, lane_c = 2u * (lane % 4u);

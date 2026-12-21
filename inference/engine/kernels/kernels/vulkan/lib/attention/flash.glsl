@@ -115,7 +115,8 @@ void flash_stage(const int kind, uint64_t plane, uint64_t row_stride, uint64_t c
 // published to the block's shared scratch (row-major, 32 floats per row).
 struct flash_scores_state {
 #if SEISMIC_HAS_MATRIX
-    MATRIX_FRAGMENT_C s[2];
+    MATRIX_FRAGMENT_C s0;
+    MATRIX_FRAGMENT_C s1;
 #else
     vec4 s0;
     vec4 s1;
@@ -126,8 +127,8 @@ struct flash_scores_state {
 
 void flash_scores_clear(out flash_scores_state state) {
 #if SEISMIC_HAS_MATRIX
-    state.s[0] = matrix_zero();
-    state.s[1] = matrix_zero();
+    state.s0 = matrix_zero();
+    state.s1 = matrix_zero();
 #else
     state.s0 = vec4(0.0);
     state.s1 = vec4(0.0);
@@ -181,11 +182,11 @@ void flash_scores_add(uint64_t q, uint64_t q_stride, const uint w, uint k_base, 
         if (d < w) {
             MATRIX_FRAGMENT_A a;
             coopMatLoad(a, flash_f16_rows(q).v, d, uint(q_stride), gl_CooperativeMatrixLayoutRowMajor);
-            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
-                MATRIX_FRAGMENT_B b;
-                coopMatLoad(b, seismic_shared_f16, k_base + j * 16u * pitch + d, pitch, gl_CooperativeMatrixLayoutColumnMajor);
-                state.s[j] = coopMatMulAdd(a, b, state.s[j]);
-            }
+            MATRIX_FRAGMENT_B b0, b1;
+            coopMatLoad(b0, seismic_shared_f16, k_base + d, pitch, gl_CooperativeMatrixLayoutColumnMajor);
+            state.s0 = coopMatMulAdd(a, b0, state.s0);
+            coopMatLoad(b1, seismic_shared_f16, k_base + 16u * pitch + d, pitch, gl_CooperativeMatrixLayoutColumnMajor);
+            state.s1 = coopMatMulAdd(a, b1, state.s1);
         }
     }
 #else
@@ -221,8 +222,8 @@ void flash_scores_add(uint64_t q, uint64_t q_stride, const uint w, uint k_base, 
 void flash_scores_publish(flash_scores_state state, uint scratch) {
     subgroupBarrier();
 #if SEISMIC_HAS_MATRIX
-    coopMatStore(state.s[0], seismic_shared_f32, scratch, 32u, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(state.s[1], seismic_shared_f32, scratch + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(state.s0, seismic_shared_f32, scratch, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(state.s1, seismic_shared_f32, scratch + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
 #else
     flash_scores_publish_body(state, scratch);
 #endif
@@ -235,8 +236,8 @@ void flash_scores_publish(flash_scores_state state, uint scratch) {
     do {                                                                     \
         const uint _fsp_sc = (SCRATCH);                                      \
         subgroupBarrier();                                                   \
-        coopMatStore((STATE).s[0], seismic_shared_f32, _fsp_sc, 32u, gl_CooperativeMatrixLayoutRowMajor); \
-        coopMatStore((STATE).s[1], seismic_shared_f32, _fsp_sc + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore((STATE).s0, seismic_shared_f32, _fsp_sc, 32u, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore((STATE).s1, seismic_shared_f32, _fsp_sc + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor); \
         subgroupMemoryBarrierShared();                                       \
         subgroupBarrier();                                                   \
     } while (false)
@@ -260,11 +261,11 @@ void flash_scores_add_shared(uint q_half, uint q_pitch, const uint w, uint k_bas
         if (d < w) {
             MATRIX_FRAGMENT_A a;
             coopMatLoad(a, seismic_shared_f16, q_half + d, q_pitch, gl_CooperativeMatrixLayoutRowMajor);
-            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
-                MATRIX_FRAGMENT_B b;
-                coopMatLoad(b, seismic_shared_f16, k_base + j * 16u * pitch + d, pitch, gl_CooperativeMatrixLayoutColumnMajor);
-                state.s[j] = coopMatMulAdd(a, b, state.s[j]);
-            }
+            MATRIX_FRAGMENT_B b0, b1;
+            coopMatLoad(b0, seismic_shared_f16, k_base + d, pitch, gl_CooperativeMatrixLayoutColumnMajor);
+            state.s0 = coopMatMulAdd(a, b0, state.s0);
+            coopMatLoad(b1, seismic_shared_f16, k_base + 16u * pitch + d, pitch, gl_CooperativeMatrixLayoutColumnMajor);
+            state.s1 = coopMatMulAdd(a, b1, state.s1);
         }
     }
 #else
@@ -464,7 +465,10 @@ void flash_out_group_fma(inout flash_out_group grp, vec2 p0, vec2 p1, vec2 p2, v
 
 struct flash_output {
 #if SEISMIC_HAS_MATRIX
-    MATRIX_FRAGMENT_C c[FLASH_WINDOW / 16u];
+    MATRIX_FRAGMENT_C c0, c1, c2, c3;
+#if FLASH_WIDE_WINDOW
+    MATRIX_FRAGMENT_C c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15;
+#endif
 #else
     flash_out_group g0, g1, g2, g3;
 #if FLASH_WIDE_WINDOW
@@ -533,9 +537,26 @@ void flash_accum_group(inout flash_out_group grp, uint v_base, uint j, uint pitc
 // Clears the fragments (columns) a window uses; the others stay unused.
 void flash_output_clear(const uint w, const uint window, inout flash_output o) {
 #if SEISMIC_HAS_MATRIX
-    [[unroll]] for (uint d = 0u; d < FLASH_WINDOW / 16u; ++d)
-        if (d < flash_window(w, window) / 16u)
-            o.c[d] = matrix_zero();
+    const uint frags = flash_window(w, window) / 16u;
+    const MATRIX_FRAGMENT_C z = matrix_zero();
+    if (0u < frags) o.c0 = z;
+    if (1u < frags) o.c1 = z;
+    if (2u < frags) o.c2 = z;
+    if (3u < frags) o.c3 = z;
+#if FLASH_WIDE_WINDOW
+    if (4u < frags) o.c4 = z;
+    if (5u < frags) o.c5 = z;
+    if (6u < frags) o.c6 = z;
+    if (7u < frags) o.c7 = z;
+    if (8u < frags) o.c8 = z;
+    if (9u < frags) o.c9 = z;
+    if (10u < frags) o.c10 = z;
+    if (11u < frags) o.c11 = z;
+    if (12u < frags) o.c12 = z;
+    if (13u < frags) o.c13 = z;
+    if (14u < frags) o.c14 = z;
+    if (15u < frags) o.c15 = z;
+#endif
 #else
     const uint groups = flash_window(w, window) / 16u;
     const flash_out_group z = flash_out_group_zero();
@@ -581,9 +602,25 @@ void flash_rescale(uint scratch, float alpha, const uint w, const uint window, i
     if (grew) {
         MATRIX_FRAGMENT_C factors;
         coopMatLoad(factors, seismic_shared_f32, scratch + FLASH_FACTORS, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        [[unroll]] for (uint d = 0u; d < FLASH_WINDOW / 16u; ++d)
-            if (d < flash_window(w, window) / 16u)
-                o.c[d] = o.c[d] * factors;
+        const uint frags = flash_window(w, window) / 16u;
+        if (0u < frags) o.c0 = o.c0 * factors;
+        if (1u < frags) o.c1 = o.c1 * factors;
+        if (2u < frags) o.c2 = o.c2 * factors;
+        if (3u < frags) o.c3 = o.c3 * factors;
+#if FLASH_WIDE_WINDOW
+        if (4u < frags) o.c4 = o.c4 * factors;
+        if (5u < frags) o.c5 = o.c5 * factors;
+        if (6u < frags) o.c6 = o.c6 * factors;
+        if (7u < frags) o.c7 = o.c7 * factors;
+        if (8u < frags) o.c8 = o.c8 * factors;
+        if (9u < frags) o.c9 = o.c9 * factors;
+        if (10u < frags) o.c10 = o.c10 * factors;
+        if (11u < frags) o.c11 = o.c11 * factors;
+        if (12u < frags) o.c12 = o.c12 * factors;
+        if (13u < frags) o.c13 = o.c13 * factors;
+        if (14u < frags) o.c14 = o.c14 * factors;
+        if (15u < frags) o.c15 = o.c15 * factors;
+#endif
     }
     subgroupBarrier();
 #else
@@ -601,6 +638,23 @@ void flash_rescale(uint scratch, float alpha, const uint w, const uint window, i
 }
 
 #if SEISMIC_HAS_MATRIX
+#if FLASH_WIDE_WINDOW
+#define FLASH_RESCALE_WIDE_FRAGS(O, FRAGS, FAC)                              \
+    if (4u < (FRAGS)) (O).c4 = (O).c4 * (FAC);                               \
+    if (5u < (FRAGS)) (O).c5 = (O).c5 * (FAC);                               \
+    if (6u < (FRAGS)) (O).c6 = (O).c6 * (FAC);                               \
+    if (7u < (FRAGS)) (O).c7 = (O).c7 * (FAC);                               \
+    if (8u < (FRAGS)) (O).c8 = (O).c8 * (FAC);                               \
+    if (9u < (FRAGS)) (O).c9 = (O).c9 * (FAC);                               \
+    if (10u < (FRAGS)) (O).c10 = (O).c10 * (FAC);                            \
+    if (11u < (FRAGS)) (O).c11 = (O).c11 * (FAC);                            \
+    if (12u < (FRAGS)) (O).c12 = (O).c12 * (FAC);                            \
+    if (13u < (FRAGS)) (O).c13 = (O).c13 * (FAC);                            \
+    if (14u < (FRAGS)) (O).c14 = (O).c14 * (FAC);                            \
+    if (15u < (FRAGS)) (O).c15 = (O).c15 * (FAC);
+#else
+#define FLASH_RESCALE_WIDE_FRAGS(O, FRAGS, FAC)
+#endif
 #define FLASH_RESCALE_INLINE(SCRATCH, ALPHA, W, WINDOW, O)                   \
     do {                                                                     \
         const float _fri_alpha = (ALPHA);                                    \
@@ -618,9 +672,12 @@ void flash_rescale(uint scratch, float alpha, const uint w, const uint window, i
         if (_fri_grew) {                                                     \
             MATRIX_FRAGMENT_C _fri_fac;                                      \
             coopMatLoad(_fri_fac, seismic_shared_f32, _fri_sc + FLASH_FACTORS, 16u, gl_CooperativeMatrixLayoutRowMajor); \
-            [[unroll]] for (uint _fri_d = 0u; _fri_d < FLASH_WINDOW / 16u; ++_fri_d) \
-                if (_fri_d < flash_window((W), (WINDOW)) / 16u)              \
-                    (O).c[_fri_d] = (O).c[_fri_d] * _fri_fac;                \
+            const uint _fri_frags = flash_window((W), (WINDOW)) / 16u;       \
+            if (0u < _fri_frags) (O).c0 = (O).c0 * _fri_fac;                 \
+            if (1u < _fri_frags) (O).c1 = (O).c1 * _fri_fac;                 \
+            if (2u < _fri_frags) (O).c2 = (O).c2 * _fri_fac;                 \
+            if (3u < _fri_frags) (O).c3 = (O).c3 * _fri_fac;                 \
+            FLASH_RESCALE_WIDE_FRAGS((O), _fri_frags, _fri_fac)              \
         }                                                                    \
         subgroupBarrier();                                                   \
     } while (false)
@@ -646,19 +703,29 @@ void flash_accumulate(uint p_half, uint v_base, const uint w, const uint window,
     const uint pitch = flash_pitch(w);
     const uint width = flash_window(w, window);
 #if SEISMIC_HAS_MATRIX
-    MATRIX_FRAGMENT_A p[2];
-    coopMatLoad(p[0], seismic_shared_f16, p_half, 32u, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(p[1], seismic_shared_f16, p_half + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
-    [[unroll]] for (uint d = 0u; d < FLASH_WINDOW / 16u; ++d) {
-        if (d < width / 16u) {
-            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
-                MATRIX_FRAGMENT_B v;
-                coopMatLoad(v, seismic_shared_f16, v_base + j * 16u * pitch + column0 + 16u * d, pitch,
-                    gl_CooperativeMatrixLayoutRowMajor);
-                o.c[d] = coopMatMulAdd(p[j], v, o.c[d]);
-            }
-        }
+    MATRIX_FRAGMENT_A p0, p1;
+    coopMatLoad(p0, seismic_shared_f16, p_half, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(p1, seismic_shared_f16, p_half + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    const uint frags = width / 16u;
+#define FLASH_ACCUM_MAT_FRAG(D_LIT, C_FIELD)                                 \
+    if ((D_LIT) < frags) {                                                   \
+        MATRIX_FRAGMENT_B _fam_v0, _fam_v1;                                  \
+        coopMatLoad(_fam_v0, seismic_shared_f16, v_base + column0 + 16u * (D_LIT), pitch, gl_CooperativeMatrixLayoutRowMajor); \
+        C_FIELD = coopMatMulAdd(p0, _fam_v0, C_FIELD);                       \
+        coopMatLoad(_fam_v1, seismic_shared_f16, v_base + 16u * pitch + column0 + 16u * (D_LIT), pitch, gl_CooperativeMatrixLayoutRowMajor); \
+        C_FIELD = coopMatMulAdd(p1, _fam_v1, C_FIELD);                       \
     }
+    FLASH_ACCUM_MAT_FRAG(0u, o.c0) FLASH_ACCUM_MAT_FRAG(1u, o.c1)
+    FLASH_ACCUM_MAT_FRAG(2u, o.c2) FLASH_ACCUM_MAT_FRAG(3u, o.c3)
+#if FLASH_WIDE_WINDOW
+    FLASH_ACCUM_MAT_FRAG(4u, o.c4)   FLASH_ACCUM_MAT_FRAG(5u, o.c5)
+    FLASH_ACCUM_MAT_FRAG(6u, o.c6)   FLASH_ACCUM_MAT_FRAG(7u, o.c7)
+    FLASH_ACCUM_MAT_FRAG(8u, o.c8)   FLASH_ACCUM_MAT_FRAG(9u, o.c9)
+    FLASH_ACCUM_MAT_FRAG(10u, o.c10) FLASH_ACCUM_MAT_FRAG(11u, o.c11)
+    FLASH_ACCUM_MAT_FRAG(12u, o.c12) FLASH_ACCUM_MAT_FRAG(13u, o.c13)
+    FLASH_ACCUM_MAT_FRAG(14u, o.c14) FLASH_ACCUM_MAT_FRAG(15u, o.c15)
+#endif
+#undef FLASH_ACCUM_MAT_FRAG
 #else
     // 4-row x (width / 8)-column outer-product register tile: lane owns rows
     // rq + 4i and column pairs 16g + 2cq .. +1 (rq = lane % 4, cq = lane / 4),
@@ -716,32 +783,51 @@ uint flash_output_column(const uint w, const uint window, uint column0, uint q) 
 #endif
 }
 
+#if SEISMIC_HAS_MATRIX
+#if FLASH_WIDE_WINDOW
+#define FLASH_STORE_WIDE_FRAGMENTS(O, SCRATCH)                               \
+    case 4u:  coopMatStore((O).c4,  seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 5u:  coopMatStore((O).c5,  seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 6u:  coopMatStore((O).c6,  seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 7u:  coopMatStore((O).c7,  seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 8u:  coopMatStore((O).c8,  seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 9u:  coopMatStore((O).c9,  seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 10u: coopMatStore((O).c10, seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 11u: coopMatStore((O).c11, seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 12u: coopMatStore((O).c12, seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 13u: coopMatStore((O).c13, seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 14u: coopMatStore((O).c14, seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+    case 15u: coopMatStore((O).c15, seismic_shared_f32, (SCRATCH), 16u, gl_CooperativeMatrixLayoutRowMajor); break;
+#else
+#define FLASH_STORE_WIDE_FRAGMENTS(O, SCRATCH)
+#endif
+
+#define FLASH_OUTPUT_VALUE_INLINE(O, SCRATCH, Q, OUT_VAL)                    \
+    do {                                                                     \
+        const uint _fov_sc = (SCRATCH);                                      \
+        const uint _fov_q = (Q);                                             \
+        if (_fov_q % 8u == 0u) {                                             \
+            subgroupBarrier();                                               \
+            switch (_fov_q / 8u) {                                           \
+            case 0u: coopMatStore((O).c0, seismic_shared_f32, _fov_sc, 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+            case 1u: coopMatStore((O).c1, seismic_shared_f32, _fov_sc, 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+            case 2u: coopMatStore((O).c2, seismic_shared_f32, _fov_sc, 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+            case 3u: coopMatStore((O).c3, seismic_shared_f32, _fov_sc, 16u, gl_CooperativeMatrixLayoutRowMajor); break; \
+            FLASH_STORE_WIDE_FRAGMENTS((O), _fov_sc)                         \
+            default: break;                                                  \
+            }                                                                \
+            subgroupMemoryBarrierShared();                                   \
+            subgroupBarrier();                                               \
+        }                                                                    \
+        (OUT_VAL) = seismic_shared_f32[_fov_sc + 8u * SEISMIC_LANE + _fov_q % 8u]; \
+    } while (false)
+#endif
+
 float flash_output_value(inout flash_output o, uint scratch, uint q) {
 #if SEISMIC_HAS_MATRIX
-    if (q % 8u == 0u) {
-        subgroupBarrier();
-        // Each fragment by a constant index: indexed by q / 8 at run time
-        // (the callers' value loops hold barriers, which the NVIDIA
-        // proprietary compiler leaves rolled), the fragments, and every
-        // multiply-add on them, sat in local memory (as the projection GEMM's
-        // accumulators, `projection_gemm_pair`).
-        switch (q / 8u) {
-#define FLASH_STORE_FRAGMENT(f) \
-        case f: \
-            coopMatStore(o.c[f], seismic_shared_f32, scratch, 16u, gl_CooperativeMatrixLayoutRowMajor); \
-            break;
-        FLASH_STORE_FRAGMENT(0u) FLASH_STORE_FRAGMENT(1u) FLASH_STORE_FRAGMENT(2u) FLASH_STORE_FRAGMENT(3u)
-#if SEISMIC_HAS_WIDE_ACCUMULATORS
-        FLASH_STORE_FRAGMENT(4u) FLASH_STORE_FRAGMENT(5u) FLASH_STORE_FRAGMENT(6u) FLASH_STORE_FRAGMENT(7u)
-        FLASH_STORE_FRAGMENT(8u) FLASH_STORE_FRAGMENT(9u) FLASH_STORE_FRAGMENT(10u) FLASH_STORE_FRAGMENT(11u)
-        FLASH_STORE_FRAGMENT(12u) FLASH_STORE_FRAGMENT(13u) FLASH_STORE_FRAGMENT(14u) FLASH_STORE_FRAGMENT(15u)
-#endif
-#undef FLASH_STORE_FRAGMENT
-        }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-    }
-    return seismic_shared_f32[scratch + 8u * SEISMIC_LANE + q % 8u];
+    float val;
+    FLASH_OUTPUT_VALUE_INLINE(o, scratch, q, val);
+    return val;
 #else
     const vec2 pair = flash_output_pair(o, q / 8u, (q % 8u) / 2u);
     return (q & 1u) == 0u ? pair.x : pair.y;

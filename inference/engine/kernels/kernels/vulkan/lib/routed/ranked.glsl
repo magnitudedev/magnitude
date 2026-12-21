@@ -46,6 +46,12 @@ bool selection_precedes(float value, uint candidate, float best, uint best_candi
 // rather than `Function`-class arrays so Windows `AMD_PROPRIETARY` LLPC
 // (`inline_calls = false`) never sees a dynamic `OpAccessChain` into a
 // `Function` array (#500, #716) and loops stay rolled and compact (#469, #473).
+#if defined(SEISMIC_STATIC_E) && ((SEISMIC_STATIC_E + 31) / 32) > 32
+#error "ranked_f32 holds at most 32 experts per lane (E <= 1024)"
+#endif
+#if defined(SEISMIC_STATIC_K) && SEISMIC_STATIC_K > 16
+#error "ranked_f16 and ranked_i16 hold at most K <= 16 selected experts"
+#endif
 struct ranked_f32 {
     vec4 v0, v1, v2, v3;
     vec4 v4, v5, v6, v7;

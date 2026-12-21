@@ -1578,17 +1578,25 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
             const STORAGE_WORKGROUP: u32 = 4;
             const STORAGE_FUNCTION: u32 = 7;
 
-            let label = format!(
-                "W{}_{}",
-                facts.subgroup_lanes,
-                if facts.inline_calls {
-                    "RADV"
-                } else if facts.merge_maximal_reconvergence_returns {
-                    "AMD_LLPC"
+            let label = if facts.matrix {
+                if facts.merge_maximal_reconvergence_returns {
+                    "W32_RDNA3_LLPC".to_owned()
+                } else if !facts.wide_accumulators {
+                    "W32_INTEL_XMX".to_owned()
                 } else {
-                    "FLOOR"
+                    "W32_NVIDIA_MATRIX".to_owned()
                 }
-            );
+            } else if facts.subgroup_lanes == 64 {
+                if facts.float16 {
+                    "W64_RADV".to_owned()
+                } else {
+                    "W64_ADRENO".to_owned()
+                }
+            } else if facts.merge_maximal_reconvergence_returns {
+                "W32_AMD_LLPC".to_owned()
+            } else {
+                "W32_FLOOR".to_owned()
+            };
             for entry in &formation.program.entries {
                 let module = match seismic_vulkan::formation::form(
                     &formation.program.text,
@@ -1950,6 +1958,66 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         inline_calls: false,
         ..seismic_vulkan::FormationTarget::FLOOR
     };
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_INTEL_XMX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: false,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const NVIDIA_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
 
     #[derive(Default)]
     struct Report {
@@ -1986,17 +2054,25 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
             const STORAGE_WORKGROUP: u32 = 4;
             const STORAGE_FUNCTION: u32 = 7;
 
-            let label = format!(
-                "W{}_{}",
-                facts.subgroup_lanes,
-                if facts.inline_calls {
-                    "RADV"
-                } else if facts.merge_maximal_reconvergence_returns {
-                    "AMD_LLPC"
+            let label = if facts.matrix {
+                if facts.merge_maximal_reconvergence_returns {
+                    "W32_RDNA3_LLPC".to_owned()
+                } else if !facts.wide_accumulators {
+                    "W32_INTEL_XMX".to_owned()
                 } else {
-                    "FLOOR"
+                    "W32_NVIDIA_MATRIX".to_owned()
                 }
-            );
+            } else if facts.subgroup_lanes == 64 {
+                if facts.float16 {
+                    "W64_RADV".to_owned()
+                } else {
+                    "W64_ADRENO".to_owned()
+                }
+            } else if facts.merge_maximal_reconvergence_returns {
+                "W32_AMD_LLPC".to_owned()
+            } else {
+                "W32_FLOOR".to_owned()
+            };
             for entry in &formation.program.entries {
                 let module = match seismic_vulkan::formation::form(
                     &formation.program.text,
@@ -2203,11 +2279,12 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                     .rows
                     .insert((label.clone(), entry.symbol.clone()), summary);
 
-                // Strictly enforce all 4 Windows AMDVLK LLPC invariants (Issue #716)
-                // and guard against #469/#473 SPIR-V word-count bloat under
-                // `inline_calls = false`.
+                // Strictly enforce all Windows AMDVLK LLPC invariants (Issue #716)
+                // and guard against #469/#473 SPIR-V word-count bloat across all 7
+                // target profiles (`MATRIX=0` enforces single Workgroup block;
+                // `MATRIX=1` requires separate `f16`/`f32` cooperative-matrix views).
                 let sym = entry.symbol.as_str();
-                if accessed_wg_vars.len() > 1 {
+                if !facts.matrix && accessed_wg_vars.len() > 1 {
                     return Verdict::Failed(format!(
                         "[{label}] {sym} accesses {} Workgroup OpVariable blocks ({wg_names:?}); expected <= 1",
                         accessed_wg_vars.len()
@@ -2229,7 +2306,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                         "[{label}] {sym} has {helper_subgroup_ops} OpGroupNonUniform* op(s) in non-entry helpers {helper_subgroup_fns:?}"
                     ));
                 }
-                let word_limit = if facts.maximal_reconvergence { 110_000 } else { 140_000 };
+                let word_limit = if facts.merge_maximal_reconvergence_returns { 110_000 } else { 140_000 };
                 if !facts.inline_calls && module.len() > word_limit {
                     return Verdict::Failed(format!(
                         "[{label}] {sym} SPIR-V word count {} exceeds {word_limit} word #469/#473 bloat guard",
@@ -2389,6 +2466,28 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                 ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
             ],
         ),
+        // W == 32 (ATTENTION_E == 1): regression guard for odd-E `prefill_put_row_lv`
+        // packing on `!SEISMIC_HAS_MATRIX`.
+        request(
+            "attention_prefill",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 16), ("S", 0),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_decode",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 16), ("S", 0),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
         request(
             "attention_decode_k8v4",
             &[("A", bf16)],
@@ -2432,6 +2531,10 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         Configuration::Vulkan(AMD_RDNA1_LLPC),
         Configuration::Vulkan(RADV_RENOIR_WAVE64),
         Configuration::Vulkan(FLOOR_NO_MR),
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+        Configuration::Vulkan(W32_INTEL_XMX),
+        Configuration::Vulkan(NVIDIA_MATRIX),
+        Configuration::Vulkan(ADRENO_WAVE64),
     ];
     let results = form_requests_on(
         &module,
@@ -2447,14 +2550,338 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
         .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
         .collect::<Vec<_>>();
     let report = verifier.report.lock().unwrap();
+    let mut target_max: BTreeMap<String, (usize, usize, String)> = BTreeMap::new();
     for ((label, sym), line) in &report.rows {
-        if label == "W32_AMD_LLPC" {
+        if label == "W32_AMD_LLPC" || label == "W32_RDNA3_LLPC" {
             eprintln!("[{label}] {sym:42} {line}");
         }
+        let words: usize = line
+            .strip_prefix("words=")
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let entry = target_max
+            .entry(label.clone())
+            .or_insert_with(|| (0, 0, String::new()));
+        entry.0 += 1;
+        if words > entry.1 {
+            entry.1 = words;
+            entry.2 = sym.clone();
+        }
+    }
+    for (label, (count, max_words, max_sym)) in &target_max {
+        eprintln!("[SUMMARY] {label:18} entries={count:3} max_words={max_words:7} ({max_sym})");
     }
     assert!(
         failed.is_empty(),
         "{} of {} Qwen matrix requests failed:\n{}",
+        failed.len(),
+        requests.len(),
+        failed.join("\n")
+    );
+}
+
+/// Targeted audit of `MATRIX == 1` cooperative-matrix WY chunked delta-rule
+/// (`gated_delta_chunk_prepare`, `gated_delta_chunk_scan_wy` with `SEISMIC_TUNE_WY=1`)
+/// and matrix GEMM (`routed_experts`, `gated_delta_project`) on `W32_RDNA3_LLPC`,
+/// `W32_INTEL_XMX`, and `NVIDIA_MATRIX`: verifies 0 `spirv-val` errors, 0 dynamic
+/// `Function`-array `OpAccessChain`s, 0 helper barriers, 0 helper subgroup ops,
+/// and `<= 110k` SPIR-V words on `W32_RDNA3_LLPC`.
+#[test]
+fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_INTEL_XMX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        wide_accumulators: false,
+        merge_maximal_reconvergence_returns: false,
+        ..W32_RDNA3_LLPC
+    };
+    const NVIDIA_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        merge_maximal_reconvergence_returns: false,
+        ..W32_RDNA3_LLPC
+    };
+
+    fn audit_spv(label: &str, sym: &str, module: &[u32], word_limit: usize) -> Result<(), String> {
+        seismic_vulkan::formation::validate(module)
+            .map_err(|e| format!("[{label}] {sym} failed spirv-val: {e}"))?;
+        const OP_NAME: u32 = 5;
+        const OP_ENTRY_POINT: u32 = 15;
+        const OP_TYPE_ARRAY: u32 = 28;
+        const OP_TYPE_STRUCT: u32 = 30;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_CONSTANT: u32 = 43;
+        const OP_SPEC_CONSTANT: u32 = 50;
+        const OP_SPEC_CONSTANT_OP: u32 = 52;
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_PARAMETER: u32 = 55;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_VARIABLE: u32 = 59;
+        const OP_ACCESS_CHAIN: u32 = 65;
+        const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+        const OP_CONTROL_BARRIER: u32 = 224;
+        const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+        const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+        const STORAGE_FUNCTION: u32 = 7;
+
+        let mut names = HashMap::<u32, String>::new();
+        let mut entry_fn_id = None;
+        let mut array_types = HashSet::<u32>::new();
+        let mut struct_with_array_types = HashSet::<u32>::new();
+        let mut fn_array_ptr_types = HashSet::<u32>::new();
+        let mut constant_ids = HashSet::<u32>::new();
+        let mut fn_array_vars = HashSet::<u32>::new();
+
+        let mut at = 5;
+        while at < module.len() {
+            let words = (module[at] >> 16) as usize;
+            let opcode = module[at] & 0xffff;
+            match opcode {
+                OP_NAME if words >= 3 => {
+                    let bytes: Vec<u8> = module[at + 2..at + words]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect();
+                    names.insert(module[at + 1], String::from_utf8_lossy(&bytes).into_owned());
+                }
+                OP_ENTRY_POINT if words >= 3 => entry_fn_id = Some(module[at + 2]),
+                OP_TYPE_ARRAY if words >= 4 => {
+                    array_types.insert(module[at + 1]);
+                }
+                OP_TYPE_STRUCT if words >= 3 => {
+                    if module[at + 2..at + words]
+                        .iter()
+                        .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
+                    {
+                        struct_with_array_types.insert(module[at + 1]);
+                    }
+                }
+                OP_TYPE_POINTER if words >= 4 => {
+                    if module[at + 2] == STORAGE_FUNCTION
+                        && (array_types.contains(&module[at + 3])
+                            || struct_with_array_types.contains(&module[at + 3]))
+                    {
+                        fn_array_ptr_types.insert(module[at + 1]);
+                    }
+                }
+                OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if words >= 3 => {
+                    constant_ids.insert(module[at + 2]);
+                }
+                OP_VARIABLE if words >= 4 => {
+                    if module[at + 3] == STORAGE_FUNCTION
+                        && fn_array_ptr_types.contains(&module[at + 1])
+                    {
+                        fn_array_vars.insert(module[at + 2]);
+                    }
+                }
+                OP_FUNCTION_PARAMETER if words >= 3 => {
+                    if fn_array_ptr_types.contains(&module[at + 1]) {
+                        fn_array_vars.insert(module[at + 2]);
+                    }
+                }
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                    if fn_array_ptr_types.contains(&module[at + 1]) {
+                        fn_array_vars.insert(module[at + 2]);
+                    }
+                }
+                _ => {}
+            }
+            at += words;
+        }
+
+        let mut in_entry = false;
+        let mut current_fn = String::new();
+        let mut helper_barriers = 0usize;
+        let mut helper_barrier_fns = Vec::new();
+        let mut helper_subgroup_ops = 0usize;
+        let mut helper_subgroup_fns = Vec::new();
+        let mut dyn_arr = 0usize;
+        let mut dyn_arr_fns = Vec::new();
+
+        let mut at = 5;
+        while at < module.len() {
+            let words = (module[at] >> 16) as usize;
+            let opcode = module[at] & 0xffff;
+            match opcode {
+                OP_FUNCTION if words >= 5 => {
+                    let fn_id = module[at + 2];
+                    let fn_name = names.get(&fn_id).map(String::as_str);
+                    current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                    in_entry = entry_fn_id == Some(fn_id)
+                        || fn_name.is_some_and(|n| n.starts_with(&format!("{sym}(")));
+                }
+                OP_FUNCTION_END => in_entry = false,
+                OP_CONTROL_BARRIER if !in_entry => {
+                    helper_barriers += 1;
+                    if !helper_barrier_fns.contains(&current_fn) {
+                        helper_barrier_fns.push(current_fn.clone());
+                    }
+                }
+                OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST if !in_entry => {
+                    helper_subgroup_ops += 1;
+                    if !helper_subgroup_fns.contains(&current_fn) {
+                        helper_subgroup_fns.push(current_fn.clone());
+                    }
+                }
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                    if fn_array_vars.contains(&module[at + 3]) {
+                        for idx in &module[at + 4..at + words] {
+                            if !constant_ids.contains(idx) {
+                                dyn_arr += 1;
+                                if !dyn_arr_fns.contains(&current_fn) {
+                                    dyn_arr_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            at += words;
+        }
+        eprintln!(
+            "[{label}] {sym:32} words={:6} dyn_arr={dyn_arr}({dyn_arr_fns:?}) h_bar={helper_barriers}({helper_barrier_fns:?}) h_sg={helper_subgroup_ops}({helper_subgroup_fns:?})",
+            module.len()
+        );
+        if dyn_arr > 0 {
+            return Err(format!("[{label}] {sym} has {dyn_arr} dynamic Function-array accesses in {dyn_arr_fns:?}"));
+        }
+        if helper_barriers > 0 {
+            return Err(format!("[{label}] {sym} has {helper_barriers} helper barriers in {helper_barrier_fns:?}"));
+        }
+        if helper_subgroup_ops > 0 {
+            return Err(format!("[{label}] {sym} has {helper_subgroup_ops} helper subgroup ops in {helper_subgroup_fns:?}"));
+        }
+        if module.len() > word_limit {
+            return Err(format!("[{label}] {sym} words {} > {word_limit}", module.len()));
+        }
+        Ok(())
+    }
+
+    struct WyAndGemmVerifier;
+    impl Forming for WyAndGemmVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let label = if facts.merge_maximal_reconvergence_returns {
+                "W32_RDNA3_LLPC"
+            } else if !facts.wide_accumulators {
+                "W32_INTEL_XMX"
+            } else {
+                "W32_NVIDIA_MATRIX"
+            };
+            let word_limit = if facts.merge_maximal_reconvergence_returns { 110_000 } else { 140_000 };
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("[{label}] {}: {e}", entry.symbol)),
+                };
+                if let Err(e) = audit_spv(label, &entry.symbol, &module, word_limit) {
+                    return Verdict::Failed(e);
+                }
+            }
+            // Exercise `SEISMIC_TUNE_WY == 1` (`gated_delta_chunk_prepare` and
+            // `gated_delta_chunk_scan_wy`) on `wide_accumulators` matrix targets.
+            if facts.wide_accumulators
+                && formation
+                    .program
+                    .entries
+                    .iter()
+                    .any(|e| e.symbol == "gated_delta_chunk_scan")
+            {
+                let wy_text = formation
+                    .program
+                    .text
+                    .replace("#define SEISMIC_TUNE_WY 0", "#define SEISMIC_TUNE_WY 1")
+                    .replace("#define SEISMIC_TUNE_ROWS 4", "#define SEISMIC_TUNE_ROWS 32");
+                for sym in ["gated_delta_chunk_prepare", "gated_delta_chunk_scan_wy"] {
+                    let module = match seismic_vulkan::formation::compile(
+                        &wy_text,
+                        sym,
+                        facts.environment(),
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return Verdict::Failed(format!("[{label}] {sym}: {e}")),
+                    };
+                    if let Err(e) = audit_spv(label, sym, &module, word_limit) {
+                        return Verdict::Failed(e);
+                    }
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let w = Element::named("q4k@rows16").unwrap();
+    let requests = vec![
+        request(
+            "gated_delta_chunk",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("EDW", w)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "gated_delta_project",
+            &[
+                ("A", bf16),
+                ("NW", bf16),
+                ("QW", w),
+                ("GW", w),
+                ("AW", bf16),
+                ("BW", bf16),
+            ],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+    ];
+    let configs = [
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+        Configuration::Vulkan(W32_INTEL_XMX),
+        Configuration::Vulkan(NVIDIA_MATRIX),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &WyAndGemmVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} WY/GEMM matrix LLPC checks failed:\n{}",
         failed.len(),
         requests.len(),
         failed.join("\n")
