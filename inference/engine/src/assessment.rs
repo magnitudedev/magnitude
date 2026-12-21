@@ -405,6 +405,9 @@ pub fn stored_measurements_in(
     storage: &Path,
     probes: &dyn seismic::ArtifactStore,
 ) -> Measurements {
+    if let Some(reason) = seismic::probe_floor_failure(topology, info, probes) {
+        return Measurements::Unavailable { reason };
+    }
     let records = KernelCache::measurement_records(kernels);
     let (source_info, walked) = stored_executor_costs_or_peer(topology, info, &records);
     let costs_outstanding = StoredCosts::outstanding_of(&walked);
@@ -5580,6 +5583,36 @@ mod tests {
             matches!(meas, Measurements::Measured { pending: true, .. }),
             "upgraded Vulkan host with cached records but unrun current-revision probes must remain pending so measure_job runs catalog.probe"
         );
+
+        // If a floor-gating probe (e.g. compute_numerics) failed and is stored
+        // at the current revision, stored_measurements_in immediately reports
+        // Unavailable with the probe's diagnostic reason so multi-GPU
+        // measurement does not deadlock retrying the disqualified GPU (#757).
+        let failed_probes = seismic::MemoryStore::default();
+        let identity = topology.executor_identity(gpu.id()).unwrap();
+        seismic::store_vulkan_probes_for_test(
+            &failed_probes,
+            &identity,
+            &[(
+                "compute_numerics",
+                seismic::device::ProbeResult::Unanswerable(
+                    "gemv bfly row 0: got 0.0, expected 1.25 (16 mismatches)".into(),
+                ),
+            )],
+        );
+        let failed_meas =
+            stored_measurements_in(&topology, &gpu, cache.path(), cache.path(), &failed_probes);
+        match failed_meas {
+            Measurements::Unavailable { reason } => {
+                assert!(
+                    reason.contains("compute_numerics") && reason.contains("gemv bfly row 0"),
+                    "floor-probe-disqualified Vulkan GPU must preserve concrete diagnostic, got: {reason}"
+                );
+            }
+            _ => panic!(
+                "floor-probe-disqualified Vulkan GPU must resolve Unavailable with concrete diagnostic"
+            ),
+        }
     }
 
     #[test]

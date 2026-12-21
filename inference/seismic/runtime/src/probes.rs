@@ -163,6 +163,61 @@ pub fn has_unrun(
     }
 }
 
+/// The floor-refusal diagnostic when `store` already holds a failed or
+/// unanswerable floor-gating probe result for `info` at its backend's current
+/// probe revision, or `None` when no floor probe has failed. Opens no device
+/// and runs no probes.
+///
+/// Used by assessment/measurement scheduling so a floor-disqualified GPU on a
+/// multi-GPU host transitions immediately to `Measurements::Unavailable`
+/// instead of staying `Pending` and deadlocking measurement of healthy peers
+/// (#757).
+pub fn floor_failure(
+    topology: &seismic_topology::DeviceTopology,
+    info: &seismic_topology::Executor,
+    store: &dyn ArtifactStore,
+) -> Option<String> {
+    match info.selector() {
+        #[cfg(not(target_os = "macos"))]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => {
+            let identity = topology.executor_identity(info.id())?;
+            let probed = stored::<seismic_vulkan::Probed>(
+                store,
+                &identity,
+                seismic_vulkan::probe::REVISION,
+            );
+            seismic_vulkan::floor_probe_failure(&probed, info.name(), info.driver(), None)
+        }
+        #[cfg(target_os = "macos")]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => None,
+        seismic_topology::ExecutorSelector::HostCpu
+        | seismic_topology::ExecutorSelector::Metal { .. }
+        | seismic_topology::ExecutorSelector::Cuda { .. } => None,
+    }
+}
+
+/// Record Vulkan probe results in `store` under the current revision for
+/// `identity` (test helper avoiding key-layout duplication outside `probes`).
+#[doc(hidden)]
+#[cfg(not(target_os = "macos"))]
+pub fn store_vulkan_for_test(
+    store: &dyn ArtifactStore,
+    identity: &Identity,
+    results: &[(&str, ProbeResult<u64>)],
+) {
+    let mut probed = seismic_vulkan::Probed::default();
+    for (name, result) in results {
+        probed
+            .record(name, result.clone())
+            .unwrap_or_else(|error| panic!("invalid Vulkan probe `{name}`: {error}"));
+    }
+    store.put(
+        NAMESPACE,
+        &key::<seismic_vulkan::Probed>(identity, seismic_vulkan::probe::REVISION),
+        &postcard::to_allocvec(&probed).expect("probe results serialize"),
+    );
+}
+
 /// One probe's run that kept nothing, which the next job runs again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
@@ -604,5 +659,28 @@ mod report_truncation_tests {
             &encoded,
         );
         assert!(!has_unrun(&topology, gpu, &store));
+        assert!(floor_failure(&topology, gpu, &store).is_none());
+
+        // Storing a failed compute_numerics probe with a detailed reason surfaces it via floor_failure.
+        let mut failed = complete.clone();
+        failed
+            .record(
+                "compute_numerics",
+                ProbeResult::Unanswerable("repack planar_qs[0]: got 0x00, expected 0xab (16 mismatches)".into()),
+            )
+            .unwrap();
+        store.put(
+            NAMESPACE,
+            &key::<seismic_vulkan::Probed>(&identity, seismic_vulkan::probe::REVISION),
+            &postcard::to_allocvec(&failed).unwrap(),
+        );
+        let reason = floor_failure(&topology, gpu, &store)
+            .expect("failed compute_numerics probe must report floor_failure");
+        assert!(reason.contains("compute_numerics"), "missing probe name: {reason}");
+        assert!(
+            reason.contains("repack planar_qs[0]"),
+            "missing detailed mismatch diagnostic: {reason}"
+        );
+        assert!(floor_failure(&topology, cpu, &store).is_none());
     }
 }

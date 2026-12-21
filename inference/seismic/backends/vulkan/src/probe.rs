@@ -20,7 +20,7 @@ use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 8;
+pub const REVISION: u32 = 9;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
@@ -705,12 +705,13 @@ fn float16_arithmetic(device: &Device) -> Result<ProbeResult<u64>, String> {
 
 /// Run `probe/logical_subgroup_ops.glsl` for `subgroup_lanes` (32 or 64) with
 /// an already-compiled `DirectModule`, verifying bit-exact agreement across
-/// all 128 invocations (4 logical 32-lane subgroups).
+/// all 128 invocations (4 logical 32-lane subgroups). Returns `(mismatches,
+/// first_mismatch)`.
 fn execute_logical_subgroup_check(
     device: &Device,
     module: &DirectModule,
     subgroup_lanes: u32,
-) -> Result<usize, String> {
+) -> Result<(usize, Option<String>), String> {
     const THREADS: usize = 128;
     const LOGICAL_SUBGROUPS: usize = 4;
     const LANES: usize = 32;
@@ -797,10 +798,15 @@ fn execute_logical_subgroup_check(
         .collect();
 
     let mut mismatches = 0usize;
+    let mut first_mismatch: Option<String> = None;
     let mut check = |tid: usize, label: &str, got: u32, want: u32| {
         if got != want {
+            let detail = format!("tid={tid} {label}: got 0x{got:08x}, expected 0x{want:08x}");
+            if first_mismatch.is_none() {
+                first_mismatch = Some(detail.clone());
+            }
             if mismatches < 8 {
-                eprintln!("logical_subgroup_ops (lanes={subgroup_lanes}) tid={tid} {label}: got 0x{got:08x}, expected 0x{want:08x}");
+                eprintln!("logical_subgroup_ops (lanes={subgroup_lanes}) {detail}");
             }
             mismatches += 1;
         }
@@ -875,7 +881,7 @@ fn execute_logical_subgroup_check(
     if mismatches > 0 {
         eprintln!("logical_subgroup_ops (lanes={subgroup_lanes}): {mismatches} mismatches");
     }
-    Ok(mismatches)
+    Ok((mismatches, first_mismatch))
 }
 
 /// `logical_subgroup_ops`: verifies Seismic's 32-lane logical subgroup
@@ -897,11 +903,20 @@ fn logical_subgroup_ops(device: &Device) -> Result<ProbeResult<u64>, String> {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("logical_subgroup_ops (lanes={lanes}) does not form: {reason}");
-            return Ok(ProbeResult::Answer(0));
+            return Ok(ProbeResult::Unanswerable(format!(
+                "pipeline failed to compile: {reason}"
+            )));
         }
     };
-    let mismatches = execute_logical_subgroup_check(device, &module, lanes)?;
-    Ok(ProbeResult::Answer(u64::from(mismatches == 0)))
+    let (mismatches, first_mismatch) = execute_logical_subgroup_check(device, &module, lanes)?;
+    if mismatches == 0 {
+        Ok(ProbeResult::Answer(1))
+    } else {
+        let first = first_mismatch.unwrap_or_else(|| "numerical mismatch".into());
+        Ok(ProbeResult::Unanswerable(format!(
+            "{first} ({mismatches} mismatches)"
+        )))
+    }
 }
 
 /// Deterministic triples `(a, b, c)` sensitive to fused vs unfused rounding
@@ -1186,13 +1201,14 @@ fn bf16_to_f32(bits: u16) -> f32 {
 
 /// Execute both stages of `compute_numerics` (GGUF Q4_0 repack + RMSNorm +
 /// Q4_0 GEMV) on already-compiled modules and verify bit-exact repack + byte
-/// round-trips and accurate GEMV/BF16/i8 outputs.
+/// round-trips and accurate GEMV/BF16/i8 outputs. Returns `(mismatches,
+/// first_mismatch)`.
 fn execute_compute_numerics_check(
     device: &Device,
     repack_module: &DirectModule,
     gemv_module: &DirectModule,
     subgroup_lanes: u32,
-) -> Result<usize, String> {
+) -> Result<(usize, Option<String>), String> {
     const N: usize = 16;
     const K: usize = 256;
     const BLOCKS_PER_ROW: usize = K / 32;
@@ -1254,7 +1270,11 @@ fn execute_compute_numerics_check(
     let got_byte_check = download(device, &byte_check_buf, 0, 256)?;
 
     let mut mismatches = 0usize;
+    let mut first_mismatch: Option<String> = None;
     let mut report = |msg: String| {
+        if first_mismatch.is_none() {
+            first_mismatch = Some(msg.clone());
+        }
         if mismatches < 8 {
             eprintln!("compute_numerics (lanes={subgroup_lanes}): {msg}");
         }
@@ -1383,15 +1403,16 @@ fn execute_compute_numerics_check(
     if mismatches > 0 {
         eprintln!("compute_numerics (lanes={subgroup_lanes}): {mismatches} mismatches");
     }
-    Ok(mismatches)
+    Ok((mismatches, first_mismatch))
 }
 
 /// `compute_numerics`: floor-gating end-to-end compute probe verifying the
-/// mandatory Vulkan compute stack (#pragma use_vulkan_memory_model, 8/16/128-bit
-/// BDA loads/stores, aliased `GL_EXT_shared_memory_block` views specialized via
-/// `constant_id`, software FP16/BF16, GGUF Q4_0 repack, RMSNorm, helper call
-/// inlining, and Wave32/Wave64 subgroup GEMV reductions) without requiring
-/// optional `float16`, `OpFmaKHR`, or `maximal_reconvergence` (#749).
+/// mandatory Vulkan compute stack (#pragma use_vulkan_memory_model, explicit
+/// byte-address 8/16/32/128-bit BDA loads/stores, single-block
+/// `GL_EXT_shared_memory_block` specialized via `constant_id`, branchless
+/// software FP16/BF16, GGUF Q4_0 repack, RMSNorm, and Wave32/Wave64 subgroup
+/// GEMV reductions) without requiring optional `float16`, `OpFmaKHR`, or
+/// `maximal_reconvergence` (#749, #757).
 fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
     let lanes = device.formation().subgroup_lanes;
     let defines = format!("#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES {lanes}\n");
@@ -1404,7 +1425,7 @@ fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
     let entry = ProgramEntry {
         symbol: "main".into(),
         group_size: Some([128, 1, 1]),
-        constants: vec![1024, 1024, 2048, 256],
+        constants: vec![1024],
     };
     let compile_stage = |label: &str, body: &str| -> Result<DirectModule, String> {
         let source = format!("#version 460\n{defines}{COMPUTE_NUMERICS_EXTENSIONS}{HEAD}{body}");
@@ -1418,18 +1439,30 @@ fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("compute_numerics repack (lanes={lanes}) does not compile: {reason}");
-            return Ok(ProbeResult::Answer(0));
+            return Ok(ProbeResult::Unanswerable(format!(
+                "repack pipeline failed to compile: {reason}"
+            )));
         }
     };
     let gemv_module = match compile_stage("gemv", include_str!("probe/compute_numerics_gemv.glsl")) {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("compute_numerics gemv (lanes={lanes}) does not compile: {reason}");
-            return Ok(ProbeResult::Answer(0));
+            return Ok(ProbeResult::Unanswerable(format!(
+                "gemv pipeline failed to compile: {reason}"
+            )));
         }
     };
-    let mismatches = execute_compute_numerics_check(device, &repack_module, &gemv_module, lanes)?;
-    Ok(ProbeResult::Answer(u64::from(mismatches == 0)))
+    let (mismatches, first_mismatch) =
+        execute_compute_numerics_check(device, &repack_module, &gemv_module, lanes)?;
+    if mismatches == 0 {
+        Ok(ProbeResult::Answer(1))
+    } else {
+        let first = first_mismatch.unwrap_or_else(|| "numerical mismatch".into());
+        Ok(ProbeResult::Unanswerable(format!(
+            "{first} ({mismatches} mismatches)"
+        )))
+    }
 }
 
 /// f16 bits of `value`, which is exactly representable as a normal f16 or
@@ -2284,11 +2317,11 @@ mod capability_probe_tests {
                     .expect("Wave64 logical_subgroup_ops forms cleanly");
                 let (module, _) = DirectModule::compile_with_subgroup_size(&device, &[(&words[..], &entry)], Some(64))
                     .expect("Wave64 logical_subgroup_ops compiles with required_subgroup_size=64");
-                let mismatches = execute_logical_subgroup_check(&device, &module, 64)
+                let (mismatches, first) = execute_logical_subgroup_check(&device, &module, 64)
                     .expect("Wave64 logical_subgroup_ops dispatches");
                 assert_eq!(
                     mismatches, 0,
-                    "Wave64 logical_subgroup_ops must be bit-exact across lanes 0..31 and 32..63 on {}",
+                    "Wave64 logical_subgroup_ops must be bit-exact across lanes 0..31 and 32..63 on {} ({first:?})",
                     description.info.name
                 );
             }
@@ -2466,12 +2499,28 @@ mod capability_probe_tests {
     #[test]
     fn compute_numerics_passes_wave32_and_wave64_on_hardware_and_refuses_failed_probe() {
         const OP_MEMORY_MODEL: u32 = 14;
+        const OP_ENTRY_POINT: u32 = 15;
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_VARIABLE: u32 = 59;
+        const OP_PTR_ACCESS_CHAIN: u32 = 67;
+        const OP_BITFIELD_S_EXTRACT: u32 = 202;
+        const OP_BITFIELD_U_EXTRACT: u32 = 203;
+        const OP_CONTROL_BARRIER: u32 = 224;
+        const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+        const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+        const STORAGE_WORKGROUP: u32 = 4;
         const ADDRESSING_PSB64: u32 = 5348;
         const MEMORY_MODEL_VULKAN: u32 = 3;
+
+        // Probe REVISION must be >= 9 to invalidate cached 0.3.45 revision-8
+        // multi-block aliasing compute_numerics failures on Polaris/Renoir (#757).
+        const { assert!(REVISION >= 9) };
+
         let entry = ProgramEntry {
             symbol: "main".into(),
             group_size: Some([128, 1, 1]),
-            constants: vec![1024, 1024, 2048, 256],
+            constants: vec![1024],
         };
         for lanes in [32u32, 64u32] {
             for inline_calls in [false, true] {
@@ -2495,16 +2544,52 @@ mod capability_probe_tests {
                         .unwrap_or_else(|e| panic!("compute_numerics {label} (lanes={lanes}, inline={inline_calls}) failed: {e}"));
                     assert!(!has_float16_spirv(&words), "compute_numerics {label} must not require OpCapability Float16");
                     let mut has_vmm = false;
+                    let mut entry_fn = None;
+                    let mut current_fn = None;
+                    let mut workgroup_vars = 0usize;
+                    let mut ptr_access_chains = 0usize;
+                    let mut bitfield_extracts = 0usize;
+                    let mut helper_barriers_or_subgroups = 0usize;
                     let mut idx = 5usize;
                     while idx < words.len() {
                         let count = (words[idx] >> 16) as usize;
                         let opcode = words[idx] & 0xffff;
-                        if opcode == OP_MEMORY_MODEL && words[idx + 1] == ADDRESSING_PSB64 && words[idx + 2] == MEMORY_MODEL_VULKAN {
-                            has_vmm = true;
+                        match opcode {
+                            OP_MEMORY_MODEL if words[idx + 1] == ADDRESSING_PSB64 && words[idx + 2] == MEMORY_MODEL_VULKAN => {
+                                has_vmm = true;
+                            }
+                            OP_ENTRY_POINT => entry_fn = Some(words[idx + 2]),
+                            OP_FUNCTION => current_fn = Some(words[idx + 2]),
+                            OP_FUNCTION_END => current_fn = None,
+                            OP_VARIABLE if words[idx + 3] == STORAGE_WORKGROUP => workgroup_vars += 1,
+                            OP_PTR_ACCESS_CHAIN => ptr_access_chains += 1,
+                            OP_BITFIELD_S_EXTRACT | OP_BITFIELD_U_EXTRACT => bitfield_extracts += 1,
+                            OP_CONTROL_BARRIER | OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST
+                                if current_fn.is_some() && current_fn != entry_fn =>
+                            {
+                                helper_barriers_or_subgroups += 1;
+                            }
+                            _ => {}
                         }
                         idx += count;
                     }
                     assert!(has_vmm, "compute_numerics {label} must use OpMemoryModel PhysicalStorageBuffer64 Vulkan");
+                    assert!(
+                        workgroup_vars <= 1,
+                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must use at most 1 Workgroup OpVariable block (got {workgroup_vars}) to avoid multi-block aliasing (#757)"
+                    );
+                    assert_eq!(
+                        ptr_access_chains, 0,
+                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must use explicit byte-address BDA without OpPtrAccessChain (#757)"
+                    );
+                    assert_eq!(
+                        bitfield_extracts, 0,
+                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must avoid OpBitField*Extract (#757)"
+                    );
+                    assert_eq!(
+                        helper_barriers_or_subgroups, 0,
+                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must keep barriers and subgroup ops in main() (#757)"
+                    );
                 }
             }
         }
@@ -2546,16 +2631,17 @@ mod capability_probe_tests {
                 };
                 let repack64 = compile64(include_str!("probe/compute_numerics_repack.glsl"));
                 let gemv64 = compile64(include_str!("probe/compute_numerics_gemv.glsl"));
-                let mismatches = execute_compute_numerics_check(&device, &repack64, &gemv64, 64)
+                let (mismatches, first) = execute_compute_numerics_check(&device, &repack64, &gemv64, 64)
                     .expect("Wave64 compute_numerics dispatches");
                 assert_eq!(
                     mismatches, 0,
-                    "Wave64 compute_numerics must pass on {}",
+                    "Wave64 compute_numerics must pass on {} ({first:?})",
                     description.info.name
                 );
             }
 
-            // A failed compute_numerics probe refuses opening with an explicit Floor error.
+            // A failed compute_numerics probe refuses opening with an explicit Floor error,
+            // preserving detailed diagnostics when stored via Unanswerable(reason).
             let mut failed = Probed::default();
             failed.record("compute_numerics", ProbeResult::Answer(0)).unwrap();
             let err = Device::open_isolated(
@@ -2568,6 +2654,29 @@ mod capability_probe_tests {
             assert!(
                 matches!(err, crate::OpenError::Floor(ref msg) if msg.contains("compute_numerics")),
                 "unexpected error for failed compute_numerics probe: {err:?}"
+            );
+
+            let mut detailed_failed = Probed::default();
+            detailed_failed
+                .record(
+                    "compute_numerics",
+                    ProbeResult::Unanswerable("gemv bfly row 0: got 0.0, expected 1.25 (16 mismatches)".into()),
+                )
+                .unwrap();
+            let detailed_err = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &detailed_failed,
+            )
+            .err()
+            .expect("unanswerable compute_numerics probe must refuse opening");
+            assert!(
+                matches!(
+                    detailed_err,
+                    crate::OpenError::Floor(ref msg)
+                        if msg.contains("compute_numerics") && msg.contains("gemv bfly row 0")
+                ),
+                "unexpected error for detailed compute_numerics failure: {detailed_err:?}"
             );
         }
     }

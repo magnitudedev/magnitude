@@ -758,6 +758,50 @@ pub struct Description {
     pub floor: Result<(), String>,
 }
 
+/// Return the floor-refusal diagnostic when any floor-gating Vulkan device
+/// probe (`logical_subgroup_ops`, `compute_numerics`) failed or returned
+/// unanswerable in `probed`, or `None` when no floor probe has failed.
+///
+/// Single owner shared by [`Description::properties`] (device opening) and
+/// `seismic_runtime::probes::floor_failure` (measurement scheduling so a
+/// floor-disqualified secondary GPU does not deadlock multi-GPU hosts).
+pub fn floor_probe_failure(
+    probed: &Probed,
+    device_name: &str,
+    driver_info: &str,
+    subgroup_lanes: Option<u64>,
+) -> Option<String> {
+    let format_target = |probe_name: &str, detail: &str| match subgroup_lanes {
+        Some(lanes) => format!(
+            "{probe_name} probe failed on {device_name} ({driver_info}, {lanes} lanes): {detail}"
+        ),
+        None => format!("{probe_name} probe failed on {device_name} ({driver_info}): {detail}"),
+    };
+    for (probe_name, result, default_reason) in [
+        (
+            "logical_subgroup_ops",
+            &probed.logical_subgroup_ops,
+            "driver/compiler miscomputed logical subgroup operations",
+        ),
+        (
+            "compute_numerics",
+            &probed.compute_numerics,
+            "driver/compiler miscomputed Vulkan compute shader numerics",
+        ),
+    ] {
+        match result {
+            Some(seismic_lang::device::ProbeResult::Answer(false)) => {
+                return Some(format_target(probe_name, default_reason));
+            }
+            Some(seismic_lang::device::ProbeResult::Unanswerable(reason)) => {
+                return Some(format_target(probe_name, reason));
+            }
+            Some(seismic_lang::device::ProbeResult::Answer(true)) | None => {}
+        }
+    }
+    None
+}
+
 impl Description {
     /// The device's properties, its probes as `probed` holds them (each
     /// probe not run at its safe value); `Err` where it does not meet the
@@ -766,41 +810,14 @@ impl Description {
         self.floor.clone()?;
         let properties = seismic_lang::device::vulkan::describe(&self.info.queried, probed)
             .expect("a device meeting the floor answers every property query");
-        for (probe_name, result, default_reason) in [
-            (
-                "logical_subgroup_ops",
-                &probed.logical_subgroup_ops,
-                "driver/compiler miscomputed logical subgroup operations",
-            ),
-            (
-                "compute_numerics",
-                &probed.compute_numerics,
-                "driver/compiler miscomputed Vulkan compute shader numerics",
-            ),
-        ] {
-            match result {
-                Some(seismic_lang::device::ProbeResult::Answer(false)) => {
-                    let message = format!(
-                        "{probe_name} probe failed on {} ({}, {} lanes): {default_reason}",
-                        self.info.name,
-                        self.info.driver_info,
-                        properties.subgroup_width.get(),
-                    );
-                    tracing::error!("{message}");
-                    return Err(message);
-                }
-                Some(seismic_lang::device::ProbeResult::Unanswerable(reason)) => {
-                    let message = format!(
-                        "{probe_name} probe failed on {} ({}, {} lanes): {reason}",
-                        self.info.name,
-                        self.info.driver_info,
-                        properties.subgroup_width.get(),
-                    );
-                    tracing::error!("{message}");
-                    return Err(message);
-                }
-                Some(seismic_lang::device::ProbeResult::Answer(true)) | None => {}
-            }
+        if let Some(message) = floor_probe_failure(
+            probed,
+            &self.info.name,
+            &self.info.driver_info,
+            Some(properties.subgroup_width.get()),
+        ) {
+            tracing::error!("{message}");
+            return Err(message);
         }
         Ok(properties)
     }
