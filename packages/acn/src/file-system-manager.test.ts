@@ -1,8 +1,8 @@
-import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { describe, expect, it } from "vitest"
-import { Data, Effect, Either } from "effect"
+import { Data, Deferred, Effect, Either, Fiber } from "effect"
 import { DirectoryPathSchema, RelativePathSchema } from "@magnitudedev/acn-protocol"
 import { FileSystemManager, type OpenedDirectory } from "./file-system-manager"
 import { Layer } from "effect"
@@ -142,6 +142,94 @@ describe("FileSystemManager", () => {
 
       yield* open.moveEntry(path("source.txt"), path("moved.txt"))
       expect(yield* Effect.promise(() => readFile(join(root, "moved.txt"), "utf8"))).toBe("source")
+    }))
+  })
+
+  it("writeFileAtomic serializes guard+commit per canonical path across opened directories without blocking other files", async () => {
+    await Effect.runPromise(Effect.gen(function* () {
+      const parent = yield* Effect.promise(() => mkdtemp(join(tmpdir(), "magnitude-fsm-race-")))
+      const realRoot = join(parent, "real")
+      const linkedRoot = join(parent, "linked")
+      yield* Effect.promise(async () => {
+        await mkdir(realRoot)
+        await symlink(realRoot, linkedRoot)
+        await writeFile(join(realRoot, "target.txt"), "v0")
+        await writeFile(join(realRoot, "other.txt"), "o0")
+      })
+
+      const fileSystem = yield* FileSystemManager
+      const openReal = yield* fileSystem.openDirectory(DirectoryPathSchema.make(realRoot))
+      const openLinked = yield* fileSystem.openDirectory(DirectoryPathSchema.make(linkedRoot))
+
+      class GuardRejected extends Data.TaggedError("GuardRejected") {}
+      const firstInGuard = yield* Deferred.make<void>()
+      const releaseFirst = yield* Deferred.make<void>()
+      let secondGuardEntered = false
+      let secondObserved: string | undefined
+
+      const firstFiber = yield* Effect.fork(Effect.either(openReal.writeFileAtomic(
+        path("target.txt"),
+        new TextEncoder().encode("v1"),
+        {
+          guard: Effect.gen(function* () {
+            const seen = new TextDecoder().decode(yield* openReal.readFile(path("target.txt")))
+            if (seen !== "v0") return yield* new GuardRejected()
+            yield* Deferred.succeed(firstInGuard, undefined)
+            yield* Deferred.await(releaseFirst)
+          }),
+        },
+      )))
+
+      yield* Deferred.await(firstInGuard)
+
+      // A concurrent write to a different file proceeds while target.txt's lock is held.
+      yield* openReal.writeFileAtomic(path("other.txt"), new TextEncoder().encode("o1"))
+      expect(yield* Effect.promise(() => readFile(join(realRoot, "other.txt"), "utf8"))).toBe("o1")
+
+      // A concurrent write to the same canonical target via a symlinked root alias must wait
+      // until the first write commits, then observe "v1" in its guard and abort cleanly.
+      const secondFiber = yield* Effect.fork(Effect.either(openLinked.writeFileAtomic(
+        path("target.txt"),
+        new TextEncoder().encode("v2"),
+        {
+          guard: Effect.gen(function* () {
+            secondGuardEntered = true
+            secondObserved = new TextDecoder().decode(yield* openLinked.readFile(path("target.txt")))
+            if (secondObserved !== "v0") return yield* new GuardRejected()
+          }),
+        },
+      )))
+
+      yield* Effect.sleep("25 millis")
+      expect(secondGuardEntered).toBe(false)
+
+      yield* Deferred.succeed(releaseFirst, undefined)
+      const [firstOutcome, secondOutcome] = yield* Effect.all([Fiber.join(firstFiber), Fiber.join(secondFiber)])
+      expect(Either.isRight(firstOutcome)).toBe(true)
+      expect(Either.isLeft(secondOutcome) && secondOutcome.left._tag).toBe("GuardRejected")
+      expect(secondObserved).toBe("v1")
+      expect(yield* Effect.promise(() => readFile(join(realRoot, "target.txt"), "utf8"))).toBe("v1")
+      expect((yield* Effect.promise(() => readdir(realRoot))).sort()).toEqual(["other.txt", "target.txt"])
+    }).pipe(Effect.provide(testFileSystemManagerLayer)))
+  })
+
+  it("moveEntry serializes concurrent moves to the same destination so only one succeeds", async () => {
+    await withOpenRoot((open, root) => Effect.gen(function* () {
+      yield* Effect.promise(async () => {
+        await writeFile(join(root, "a.txt"), "from-a")
+        await writeFile(join(root, "b.txt"), "from-b")
+      })
+      const [first, second] = yield* Effect.all([
+        Effect.either(open.moveEntry(path("a.txt"), path("dest.txt"))),
+        Effect.either(open.moveEntry(path("b.txt"), path("dest.txt"))),
+      ], { concurrency: "unbounded" })
+      const succeeded = [first, second].filter(Either.isRight)
+      const failed = [first, second].filter(Either.isLeft)
+      expect(succeeded).toHaveLength(1)
+      expect(failed).toHaveLength(1)
+      expect(failed[0]!.left._tag).toBe("FileAlreadyExists")
+      const winner = Either.isRight(first) ? "from-a" : "from-b"
+      expect(yield* Effect.promise(() => readFile(join(root, "dest.txt"), "utf8"))).toBe(winner)
     }))
   })
 })

@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -224,5 +224,35 @@ describe("writeFile", () => {
     await writeFile(join(cwd, "latin.txt"), Buffer.from([0x63, 0x61, 0x66, 0xe9]))
     const saved = await run((searcher) => searcher.writeFile(DirectoryPathSchema.make(cwd), { path: "latin.txt", content: "café", baseSha256: hash("café") }))
     expect(Either.isLeft(saved) && saved.left._tag).toBe("FileNotEditable")
+  })
+
+  test("serializes concurrent saves to the same file so one succeeds and the other gets FileChangedOnDisk", async () => {
+    const cwd = await makeCwd()
+    const base = "one\n"
+    const baseSha256 = hash(base)
+    const dir = DirectoryPathSchema.make(cwd)
+    for (let round = 0; round < 25; round++) {
+      await writeFile(join(cwd, "notes.md"), base)
+      const [first, second] = await Effect.runPromise(
+        FileMentionSearcher.pipe(
+          Effect.flatMap((searcher) =>
+            Effect.all([
+              Effect.either(searcher.writeFile(dir, { path: "notes.md", content: `edit-a-${round}\n`, baseSha256 })),
+              Effect.either(searcher.writeFile(dir, { path: "notes.md", content: `edit-b-${round}\n`, baseSha256 })),
+            ], { concurrency: "unbounded" }),
+          ),
+          Effect.provide(searcherLayer),
+        ),
+      )
+      const outcomes = [first, second]
+      const succeeded = outcomes.filter(Either.isRight)
+      const failed = outcomes.filter(Either.isLeft)
+      expect(succeeded).toHaveLength(1)
+      expect(failed).toHaveLength(1)
+      expect(failed[0]!.left._tag).toBe("FileChangedOnDisk")
+      const expected = Either.isRight(first) ? `edit-a-${round}\n` : `edit-b-${round}\n`
+      expect(await readFile(join(cwd, "notes.md"), "utf8")).toBe(expected)
+      expect(await readdir(cwd)).toEqual(["notes.md"])
+    }
   })
 })

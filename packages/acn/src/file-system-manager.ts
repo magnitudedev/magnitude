@@ -92,8 +92,9 @@ export interface OpenedDirectory {
   ) => Effect.Effect<Uint8Array, ResolveContainedPathError>
   /**
    * Temp-sibling atomic write: exclusive temp with the requested mode, write,
-   * fsync, run `guard`, rename over the target. Guard failure or any error
-   * removes the temp and writes nothing.
+   * fsync, then under a per-path lock re-verify containment, run `guard`, and
+   * rename over the target. Guard failure or any error removes the temp and
+   * writes nothing.
    */
   readonly writeFileAtomic: <E = never>(
     path: RelativePath,
@@ -171,6 +172,57 @@ export const FileSystemManagerLive: Layer.Layer<
     const fs = yield* FileSystem.FileSystem
     const paths = yield* Path.Path
     const homeDirectory = process.env.HOME ?? process.env.USERPROFILE ?? null
+
+    // Ref-counted per-canonical-path locks shared across all opened directories
+    // so check-then-commit operations (guarded writes, non-overwriting moves,
+    // removals) cannot race on the same path and idle entries are reclaimed.
+    interface PathLock {
+      readonly semaphore: Effect.Semaphore
+      waiters: number
+    }
+    const pathLocks = new Map<string, PathLock>()
+
+    const canonicalLockKey = (absolute: AbsolutePath): Effect.Effect<string> =>
+      fs.realPath(absolute).pipe(
+        Effect.catchAll(() =>
+          fs.realPath(paths.dirname(absolute)).pipe(
+            Effect.map((realParent) => paths.join(realParent, paths.basename(absolute))),
+            Effect.orElseSucceed(() => absolute as string),
+          ),
+        ),
+        Effect.map((resolved) => (process.platform === "win32" ? resolved.toLowerCase() : resolved)),
+      )
+
+    const withPathLock = <A, E, R>(
+      key: string,
+      effect: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E, R> =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          let entry = pathLocks.get(key)
+          if (entry === undefined) {
+            entry = { semaphore: Effect.unsafeMakeSemaphore(1), waiters: 0 }
+            pathLocks.set(key, entry)
+          }
+          entry.waiters += 1
+          return entry
+        }),
+        (entry) => entry.semaphore.withPermits(1)(effect),
+        (entry) => Effect.sync(() => {
+          entry.waiters -= 1
+          if (entry.waiters === 0 && pathLocks.get(key) === entry) {
+            pathLocks.delete(key)
+          }
+        }),
+      )
+
+    const withPathLocks = <A, E, R>(
+      keys: ReadonlyArray<string>,
+      effect: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E, R> =>
+      [...new Set(keys)]
+        .sort()
+        .reduceRight((inner, key) => withPathLock(key, inner), effect)
 
     const unavailable = (path: string) => (_error: PlatformError) =>
       new FileSystemUnavailable({ path })
@@ -313,7 +365,21 @@ export const FileSystemManagerLive: Layer.Layer<
             break
           }
           case "parent_directory": {
-            const parent = yield* classifyContained(paths.dirname(absolute)).pipe(
+            const parentPath = paths.dirname(absolute)
+            if (parentPath === (cwd as string)) {
+              const inspection = yield* inspectPath(AbsolutePathSchema.make(cwd))
+              switch (inspection._tag) {
+                case "directory": break
+                case "missing": return yield* new DirectoryNotFound({ path })
+                case "access_denied": return yield* new FileAccessDenied({ path })
+                case "unavailable": return yield* new FileSystemUnavailable({ path })
+                case "file":
+                case "other":
+                  return yield* new PathNotDirectory({ path })
+              }
+              break
+            }
+            const parent = yield* classifyContained(parentPath).pipe(
               Effect.mapError((error) => unavailable(path)(error)),
             )
             if (parent._tag === "missing") return yield* new DirectoryNotFound({ path })
@@ -395,6 +461,7 @@ export const FileSystemManagerLive: Layer.Layer<
       ): Effect.Effect<void, E | ResolveContainedPathError> =>
         Effect.gen(function* () {
           const absolute = yield* resolve(path, "parent_directory")
+          const lockKey = yield* canonicalLockKey(absolute)
           const temp = paths.join(
             paths.dirname(absolute),
             `.magnitude-${paths.basename(absolute)}-${crypto.randomUUID()}.tmp`,
@@ -407,8 +474,13 @@ export const FileSystemManagerLive: Layer.Layer<
           )).pipe(fileErrors(path))
           const commit = fs.rename(temp, absolute).pipe(fileErrors(path))
           yield* stage.pipe(
-            Effect.zipRight(options?.guard ?? Effect.void),
-            Effect.zipRight(commit),
+            Effect.zipRight(withPathLock(
+              lockKey,
+              resolve(path, "parent_directory").pipe(
+                Effect.zipRight(options?.guard ?? Effect.void),
+                Effect.zipRight(commit),
+              ),
+            )),
             Effect.ensuring(fs.remove(temp, { force: true }).pipe(Effect.ignore)),
           )
         })
@@ -417,7 +489,11 @@ export const FileSystemManagerLive: Layer.Layer<
         path: RelativePath,
       ) {
         const absolute = yield* resolve(path, "file")
-        yield* fs.remove(absolute).pipe(fileErrors(path))
+        const lockKey = yield* canonicalLockKey(absolute)
+        yield* withPathLock(lockKey, Effect.gen(function* () {
+          const checked = yield* resolve(path, "file")
+          yield* fs.remove(checked).pipe(fileErrors(path))
+        }))
       })
 
       const moveEntry = Effect.fn("acn.file-system-manager.move-contained-entry")(function* (
@@ -425,19 +501,30 @@ export const FileSystemManagerLive: Layer.Layer<
         destination: RelativePath,
       ) {
         const sourceAbsolute = yield* resolve(source, "none")
-        const sourceKind = yield* stat(source)
-        if (sourceKind._tag === "missing") return yield* new FileNotFound({ path: source })
-        if (sourceKind._tag !== "file" && sourceKind._tag !== "directory") {
+        const initialSourceKind = yield* stat(source)
+        if (initialSourceKind._tag === "missing") return yield* new FileNotFound({ path: source })
+        if (initialSourceKind._tag !== "file" && initialSourceKind._tag !== "directory") {
           return yield* new FileAccessDenied({ path: source })
         }
         const destinationAbsolute = yield* resolve(destination, "parent_directory")
-        yield* Effect.uninterruptible(Effect.gen(function* () {
+        const [sourceKey, destinationKey] = yield* Effect.all([
+          canonicalLockKey(sourceAbsolute),
+          canonicalLockKey(destinationAbsolute),
+        ])
+        yield* withPathLocks([sourceKey, destinationKey], Effect.uninterruptible(Effect.gen(function* () {
+          const checkedSource = yield* resolve(source, "none")
+          const sourceKind = yield* stat(source)
+          if (sourceKind._tag === "missing") return yield* new FileNotFound({ path: source })
+          if (sourceKind._tag !== "file" && sourceKind._tag !== "directory") {
+            return yield* new FileAccessDenied({ path: source })
+          }
+          const checkedDestination = yield* resolve(destination, "parent_directory")
           const existing = yield* stat(destination)
           if (existing._tag !== "missing") {
             return yield* new FileAlreadyExists({ path: destination })
           }
-          yield* fs.rename(sourceAbsolute, destinationAbsolute).pipe(fileErrors(source))
-        }))
+          yield* fs.rename(checkedSource, checkedDestination).pipe(fileErrors(source))
+        })))
       })
 
       const watch = (
