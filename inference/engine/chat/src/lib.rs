@@ -5,6 +5,7 @@
 pub mod artifacts;
 pub mod conformance;
 mod error;
+#[cfg(feature = "executor")]
 pub mod generation;
 pub mod output;
 mod preparation;
@@ -17,8 +18,10 @@ mod tokenizer;
 
 pub use error::ChatError;
 pub use magnitude_generation::{
-    DetailedUsage, EndOfGeneration, FinishReason, Options, OutputToken, Sampling, TokenId,
+    DetailedUsage, EndOfGeneration, FinishReason, OutputToken, TokenId,
 };
+#[cfg(feature = "executor")]
+pub use magnitude_generation::{Options, Sampling};
 pub use magnitude_templates::{
     Event, PreparedDescription, PreparedRequest, Relaxation, RelaxationReason, RelaxationSubject,
     TerminalCause,

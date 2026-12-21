@@ -7,7 +7,6 @@
 
 use crate::error::{ArtifactError, RequestError, ResolveError, UnsupportedModel, UnsupportedReason};
 use crate::families;
-use crate::options::InputModalities;
 use magnitude_artifacts::{
     ImageProcessor, InputLayout, Package, PackageIdentity, TokenId, TokenizerPayload,
     gguf::{Directory, Value},
@@ -17,12 +16,118 @@ use magnitude_chat::{
     artifacts::{gguf_byte_bpe, gguf_templates},
     request::ImageInput,
 };
-use magnitude_executor::{image_cell_limit, MAX_IMAGE_CELLS};
 use magnitude_family_contracts::{
-    FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
-    PreparedModelInput, TokenPlan,
+    FamilyError, MarkerTokens, MediaRowAttention, ModelDefinition, ModelFamily, ModelInputAdapter,
+    Operator, PreparedModelInput, TokenPlan,
 };
+use serde::{Deserialize, Serialize};
 use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
+
+/// Upper bound on merged vision cells per image across any device.
+const MAX_IMAGE_CELLS: usize = 4096;
+
+/// How a host package selects a vision projector alongside its target GGUF.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectorSelection {
+    Discover,
+    Disabled,
+    Explicit(PathBuf),
+}
+
+/// Host-side selection of model package files (target shards, projector, draft).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageOptions {
+    /// Target GGUF file(s) in shard order: one file for an unsplit GGUF or a
+    /// standard-named split's first shard, or every shard explicitly.
+    pub target_shards: Vec<PathBuf>,
+    pub projector: ProjectorSelection,
+    /// A separate draft model (DFlash, DSpark) for the target.
+    pub draft: Option<PathBuf>,
+}
+
+impl PackageOptions {
+    pub fn single(
+        target: PathBuf,
+        projector: ProjectorSelection,
+        draft: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            target_shards: vec![target],
+            projector,
+            draft,
+        }
+    }
+
+    pub fn target(&self) -> &Path {
+        self.target_shards
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new(""))
+    }
+
+    pub fn open(&self) -> Result<Package, magnitude_artifacts::Error> {
+        let package = match &self.projector {
+            ProjectorSelection::Discover => {
+                Package::open_target_shards_discovering_projector(&self.target_shards)
+            }
+            ProjectorSelection::Disabled => {
+                Package::open_target_shards(&self.target_shards, None)
+            }
+            ProjectorSelection::Explicit(projector) => {
+                Package::open_target_shards(&self.target_shards, Some(projector))
+            }
+        }?;
+        match &self.draft {
+            Some(draft) => package.with_draft(draft),
+            None => Ok(package),
+        }
+    }
+}
+
+/// Modalities a resolved model's chat template and definition accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputModalities {
+    /// Images: the definition has a vision component and its family renders
+    /// images in the chat template.
+    pub image: bool,
+}
+
+impl InputModalities {
+    pub fn of(family: &dyn ModelFamily, definition: &ModelDefinition) -> Self {
+        Self {
+            image: definition.vision.is_some() && family.media_placeholder(definition).is_some(),
+        }
+    }
+}
+
+fn host_image_cell_limit(
+    definition: &ModelDefinition,
+    launch_rows: usize,
+    device_cells: usize,
+) -> Result<usize, String> {
+    let Some(vision) = &definition.vision else {
+        return Ok(0);
+    };
+    let declared = vision.max_cells().map_err(|error| error.to_string())?;
+    let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+    let bidirectional = definition.decoder.sublayers().any(|(_, sublayer)| {
+        matches!(
+            &sublayer.op,
+            Operator::Attention(attention)
+                if attention.media_rows == MediaRowAttention::Bidirectional
+        )
+    });
+    let limit = declared.min(device_cells);
+    let limit = if bidirectional {
+        limit.min(launch_rows)
+    } else {
+        limit
+    };
+    if limit == 0 {
+        return Err("the model's images encode no cells".into());
+    }
+    Ok(limit)
+}
 
 /// The package's chat and input semantics: tokenizer, templates, media
 /// processor and the recognized family's input adapter. Holds only pure
@@ -38,6 +143,7 @@ pub struct HostArtifacts {
     family: &'static dyn ModelFamily,
     /// The definition at the served context bound.
     definition: ModelDefinition,
+    #[cfg_attr(not(feature = "executor"), allow(dead_code))]
     draft_unavailable: Option<DraftUnavailable>,
     /// The same definition at the artifact's declared capability, for
     /// host-only sizing (counting).
@@ -305,8 +411,8 @@ impl HostArtifacts {
         let unsupported =
             |detail: String| ResolveError::Unsupported(UnsupportedModel::unreadable(detail));
         if let Some(launch_rows) = launch_rows {
-            let cells = image_cell_limit(&definition, launch_rows, MAX_IMAGE_CELLS)
-                .map_err(|error| unsupported(error.to_string()))?;
+            let cells = host_image_cell_limit(&definition, launch_rows, MAX_IMAGE_CELLS)
+                .map_err(unsupported)?;
             bound_images(&mut definition, cells).map_err(unsupported)?;
         }
         let tokenizer = Arc::new(
@@ -374,6 +480,7 @@ impl HostArtifacts {
     /// per image: the served image resize and its media processor bounded to
     /// them, so a larger image is resized down rather than refused. Shared
     /// unchanged when the served resize admits no more.
+    #[cfg(feature = "executor")]
     pub(crate) fn within_image_cells(self: Arc<Self>, cells: usize) -> Result<Arc<Self>, String> {
         let Some(vision) = &self.definition.vision else {
             return Ok(self);
@@ -389,7 +496,7 @@ impl HostArtifacts {
     }
 
     /// Open and interpret a package at its declared context.
-    pub fn open(package: &crate::options::PackageOptions) -> Result<Self, ResolveError> {
+    pub fn open(package: &PackageOptions) -> Result<Self, ResolveError> {
         let opened = package.open().map_err(|error| {
             ResolveError::Artifact(ArtifactError::from_artifacts(error, package.target()))
         })?;
@@ -425,6 +532,7 @@ impl HostArtifacts {
         &self.definition
     }
 
+    #[cfg(feature = "executor")]
     pub(crate) fn draft_unavailable(&self) -> Option<&DraftUnavailable> {
         self.draft_unavailable.as_ref()
     }
@@ -762,9 +870,10 @@ mod tests {
     /// CPU a large image is resized down to them rather than refused, and on
     /// a GPU it encodes as the resolved host resizes it.
     #[test]
+    #[cfg(feature = "executor")]
     fn a_large_image_is_resized_to_the_cells_its_device_encodes() {
         use magnitude_artifacts::{ArtifactIdentity, PackageIdentity};
-        use magnitude_executor::{max_image_cells, CPU_IMAGE_CELLS};
+        use magnitude_executor::{image_cell_limit, max_image_cells, CPU_IMAGE_CELLS};
         use magnitude_family_common::headers;
         use seismic::BackendName;
         let mut resolved = magnitude_family_qwen35::Qwen35Family

@@ -2,20 +2,30 @@
 //! through the host chat session, and a model's host artifacts answer the
 //! host-only operations. Model sources (the standalone engine, the service)
 //! compose these into their [`ServedModels`](crate::ServedModels).
-use crate::error::{ModelUnavailable, ServingError};
-use crate::source::{GenerationEvent, GenerationStream, HostChat, ModelInvocation};
-use magnitude_chat::{ChatInput, GenerationRequest};
-use magnitude_engine::chat::{
-    self, AppliedTemplate, ModelProperties, SessionError, SessionEvent, SessionLimits,
-};
+#[cfg(feature = "executor")]
+use crate::error::ModelUnavailable;
+use crate::error::ServingError;
+#[cfg(feature = "executor")]
+use crate::source::{GenerationEvent, GenerationStream, ModelInvocation};
+use crate::source::HostChat;
+#[cfg(feature = "executor")]
+use magnitude_chat::GenerationRequest;
+use magnitude_chat::ChatInput;
+use magnitude_engine::chat::{self, AppliedTemplate, ModelProperties};
+#[cfg(feature = "executor")]
+use magnitude_engine::chat::{SessionError, SessionEvent, SessionLimits};
 use magnitude_engine::host::HostArtifacts;
+#[cfg(feature = "executor")]
 use magnitude_engine::invocation::{Invocation, InvocationError};
 use std::sync::Arc;
+#[cfg(feature = "executor")]
 use tokio::sync::mpsc;
 
 /// Event buffering between a session and its protocol framing.
+#[cfg(feature = "executor")]
 const EVENT_CAPACITY: usize = 32;
 
+#[cfg(feature = "executor")]
 impl From<SessionError> for ServingError {
     fn from(error: SessionError) -> Self {
         match error {
@@ -25,6 +35,7 @@ impl From<SessionError> for ServingError {
     }
 }
 
+#[cfg(feature = "executor")]
 impl From<InvocationError> for ServingError {
     fn from(error: InvocationError) -> Self {
         match error {
@@ -39,17 +50,20 @@ impl From<InvocationError> for ServingError {
 
 /// One engine invocation: its host artifacts, worker client and release
 /// guard. The worker client holds the guard through request retirement.
+#[cfg(feature = "executor")]
 pub struct EngineInvocation {
     invocation: Invocation,
     limits: SessionLimits,
 }
 
+#[cfg(feature = "executor")]
 impl EngineInvocation {
     pub fn new(invocation: Invocation, limits: SessionLimits) -> Self {
         Self { invocation, limits }
     }
 }
 
+#[cfg(feature = "executor")]
 impl ModelInvocation for EngineInvocation {
     fn generate(self: Box<Self>, request: GenerationRequest) -> GenerationStream {
         let (session_sender, mut session_events) = mpsc::channel(EVENT_CAPACITY);

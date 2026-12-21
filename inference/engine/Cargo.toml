@@ -10,53 +10,60 @@ magnitude-source-identity = { path = "source-identity" }
 [dependencies]
 magnitude-service-utils.workspace = true
 magnitude-artifacts = { path = "artifacts" }
-magnitude-chat = { path = "chat" }
-magnitude-generation = { path = "generation" }
+magnitude-chat = { path = "chat", default-features = false }
+magnitude-generation = { path = "generation", default-features = false }
 magnitude-grammar = { path = "grammar" }
-magnitude-scheduler = { path = "scheduler" }
+magnitude-scheduler = { path = "scheduler", optional = true }
 magnitude-templates = { path = "templates" }
-magnitude-batching = { path = "batching" }
+magnitude-batching = { path = "batching", optional = true }
 magnitude-family-contracts = { path = "families/contracts" }
-magnitude-cost-model = { path = "cost-model" }
-magnitude-executor = { path = "executor" }
-magnitude-kernels-bundle.workspace = true
+magnitude-cost-model = { path = "cost-model", optional = true }
+magnitude-executor = { path = "executor", optional = true }
+magnitude-kernels-bundle = { workspace = true, optional = true }
 magnitude-family-registry = { path = "families/registry" }
 magnitude-family-qwen35 = { path = "families/qwen35" }
 magnitude-family-qwen4exp = { path = "families/qwen4exp" }
 magnitude-family-nemochonk = { path = "families/nemochonk" }
 magnitude-family-gemma4 = { path = "families/gemma4" }
 magnitude-family-dflash = { path = "families/dflash" }
-magnitude-state = { path = "state" }
+magnitude-state = { path = "state", optional = true }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
-postcard.workspace = true
+postcard = { workspace = true, optional = true }
 sha2 = "=0.11.0"
 tokio = { version = "=1.53.3", features = ["rt", "sync", "macros", "time"] }
-seismic.workspace = true
-seismic-collectives.workspace = true
-seismic-io.workspace = true
-seismic-threads.workspace = true
+seismic = { workspace = true, optional = true }
+seismic-collectives = { workspace = true, optional = true }
+seismic-io = { workspace = true, optional = true }
+seismic-threads = { workspace = true, optional = true }
 opentelemetry = { version = "0.33.0", optional = true }
 opentelemetry_sdk = { version = "0.33.0", optional = true }
 opentelemetry-otlp = { version = "0.33.0", features = ["http-json", "reqwest"], optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[[bin]]
+name = "magnitude-assess"
+required-features = ["executor"]
+
 # Re-executes itself as a worker process whose stdout carries the protocol,
 # so it runs without the libtest harness (which prints to stdout).
 [[test]]
 name = "worker_parity"
 harness = false
+required-features = ["executor"]
 
 [[test]]
 name = "media_drafting"
 harness = false
+required-features = ["executor"]
 
 # Counts process-wide heap allocations across repeated assessments, so it runs
 # without the libtest harness (whose 60 s warning thread allocates beside it).
 [[test]]
 name = "assessment_memory"
 harness = false
+required-features = ["executor"]
 
 [dev-dependencies]
 # Equality of header values, for the tests that compare them.
@@ -79,23 +86,41 @@ proc-macro2 = "=1.0.107"
 libc = "=0.2.189"
 
 [features]
-default = ["telemetry"]
+default = ["executor", "telemetry"]
+# Seismic numerical worker, planner, and device execution runtime. Disable with
+# `default-features = false` to embed host-side model loading, family
+# recognition, tokenization, grammar, and chat templates with an external backend.
+executor = [
+    "magnitude-chat/executor",
+    "magnitude-generation/executor",
+    "dep:magnitude-batching",
+    "dep:magnitude-cost-model",
+    "dep:magnitude-executor",
+    "dep:magnitude-kernels-bundle",
+    "dep:magnitude-scheduler",
+    "dep:magnitude-state",
+    "dep:postcard",
+    "dep:seismic",
+    "dep:seismic-collectives",
+    "dep:seismic-io",
+    "dep:seismic-threads",
+]
 # OpenTelemetry OTLP-HTTP export and runtime span instrumentation.
 telemetry = [
     "dep:opentelemetry",
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",
-    "seismic/telemetry",
+    "seismic?/telemetry",
 ]
 # Development-only: lets `magnitude-harness` survey every admissible tuning
 # configuration (`--tuning-survey DIR`) for replaying the search.
-tuning-survey = ["magnitude-executor/tuning-survey"]
+tuning-survey = ["executor", "magnitude-executor/tuning-survey"]
 # Development-only: the expert directory's routing replay, which
 # `magnitude-harness` prices its bars by.
-expert-routing = ["magnitude-executor/expert-routing"]
+expert-routing = ["executor", "magnitude-executor/expert-routing"]
 # Development-only: the machine's line, measured on request
 # (`magnitude-assess --line`, `magnitude-harness`).
-machine-line = ["magnitude-executor/machine-line"]
+machine-line = ["executor", "magnitude-executor/machine-line"]
 
 [lints]
 workspace = true

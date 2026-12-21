@@ -3,6 +3,7 @@
 //! budget. Both compose with the request's grammar constraint as one
 //! [`Constraint`], so every selection path (prefill completion, forced runs,
 //! proposals and verification) observes them without a second mechanism.
+#![cfg_attr(not(feature = "executor"), allow(dead_code))]
 use crate::{Constraint, TokenId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};

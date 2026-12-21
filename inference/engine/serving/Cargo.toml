@@ -12,8 +12,8 @@ magnitude-service-utils.workspace = true
 axum = { version = "0.8.9", features = ["ws"] }
 base64.workspace = true
 futures-util.workspace = true
-magnitude-chat = { path = "../chat" }
-magnitude-engine = { path = ".." }
+magnitude-chat = { path = "../chat", default-features = false }
+magnitude-engine = { path = "..", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,6 +21,14 @@ tokio = { workspace = true, features = ["rt", "time"] }
 tokio-stream = "0.1.18"
 tracing.workspace = true
 utoipa.workspace = true
+
+[features]
+default = ["executor", "telemetry"]
+# Mounts `EngineInvocation` over `magnitude-engine`'s Seismic worker. Disable
+# with `default-features = false` to serve an external `ServedModels` backend
+# with `EngineHost` (`HostArtifacts`) and no Seismic dependencies.
+executor = ["magnitude-chat/executor", "magnitude-engine/executor"]
+telemetry = ["magnitude-engine/telemetry"]
 
 [dev-dependencies]
 http-body-util = "0.1.3"
