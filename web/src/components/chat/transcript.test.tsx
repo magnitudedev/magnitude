@@ -68,6 +68,12 @@ describe("the transcript's activity rows and footer", () => {
     expect(html).not.toContain("TTFT")
     expect(html).toContain("Prefill 250 tok/s")
     expect(html).toContain("Decode 25 tok/s")
+
+    const half = render([user("u1", 0), measured("a", 800), step("b", [said("Done.")], [], 2000)])
+    expect(half).toContain("Prefill 63 tok/s")
+    expect(half).toContain("Decode 6 tok/s")
+    const below = render([user("u1", 0), measured("a", 400), step("b", [said("Done.")], [], 2000)])
+    expect(below).toContain("Decode 13 tok/s")
   })
 
   it("shows a row per stretch of activity between text, with the commands behind a disclosure", () => {

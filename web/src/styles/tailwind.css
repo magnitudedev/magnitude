@@ -597,7 +597,7 @@
 .chat-message-action:hover { background: var(--magnitude-slate-100); color: var(--magnitude-slate-800); }
 [data-theme=dark] .chat-message-action:hover { background: var(--magnitude-slate-800); color: var(--magnitude-slate-300); }
 .chat-turn-end { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 24px; margin-top: -12px; font-size: 12px; color: var(--magnitude-slate-500); }
-.chat-turn-actions { margin-left: 6px; flex-wrap: wrap; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--quiet); }
+.chat-turn-actions { flex-wrap: wrap; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--quiet); }
 .chat-turn-time { padding-left: 4px; font-variant-numeric: tabular-nums; }
 .chat-notice { font-size: 12px; color: var(--magnitude-slate-500); }
 .chat-notice[data-kind=failed] { color: var(--magnitude-red-600); }

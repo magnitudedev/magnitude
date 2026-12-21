@@ -200,8 +200,8 @@ function TurnEnd({ item, ended, notify }: { item: Extract<TimelineItem, { _tag: 
       <span className="chat-turn-time">Worked for {duration(ended - item.started)}</span>
       <span className="chat-message-actions chat-turn-actions">
         <SentAt time={ended} />
-        {prefillTokensPerSecond !== undefined && <span>· Prefill {number(prefillTokensPerSecond)} tok/s</span>}
-        {tokensPerSecond !== undefined && <span>· Decode {number(tokensPerSecond)} tok/s</span>}
+        {prefillTokensPerSecond !== undefined && <span>· Prefill {number(Math.round(prefillTokensPerSecond))} tok/s</span>}
+        {tokensPerSecond !== undefined && <span>· Decode {number(Math.round(tokensPerSecond))} tok/s</span>}
         {item.text.length > 0 && <CopyText text={item.text} label="Copy response" notify={notify} />}
       </span>
     </div>

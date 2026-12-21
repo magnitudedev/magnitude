@@ -18,7 +18,7 @@ const now = new Date(2026, 10, 18, 15, 18).getTime()
 
 describe("when a message was sent", () => {
   it("says how long ago within a day, then the date and time", () => {
-    expect(sentAt(now - 20_000, now)).toBe("just now")
+    expect(sentAt(now - 20_000, now)).toBe("Just now")
     expect(sentAt(now - 60_000, now)).toBe("1m ago")
     expect(sentAt(now - 59 * 60_000, now)).toBe("59m ago")
     expect(sentAt(now - 2 * 3_600_000, now)).toBe("2hr ago")
