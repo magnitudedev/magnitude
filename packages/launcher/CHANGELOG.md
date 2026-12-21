@@ -1,5 +1,23 @@
 # @magnitudedev/cli
 
+## 0.3.47
+
+### Patch Changes
+
+- [`7595c88`](https://github.com/magnitudedev/magnitude/commit/7595c883ffb5f60a04d3ad20862dc5470bf6fce0) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Scope each chat session to a working folder:
+
+  - Pick a working folder inline in the empty chat prompt (`What would you like to work on in <folder>?`) from recent folders, Home, or the native/in-app folder chooser; persist the immutable folder in session metadata (`meta.config.cwd`, defaulting legacy sessions to Home).
+  - Ground relative paths and default searches for agent tools (`read`, `write`, `edit`, `glob`, `grep`, `shell`), `@` file mentions (including recent-mention scoping), and the right-hand Files panel in the session's working folder while keeping explicit `~/...` and absolute paths outside it accessible.
+  - Group recent chats by folder in the left sidebar with collapsible folder headers and per-folder `+` triggers to start a new chat in that folder.
+
+- [`6adfe88`](https://github.com/magnitudedev/magnitude/commit/6adfe88b8a984fc73502d7034eda122a0199900b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Detect Hermes Desktop v1.0.8 installations across macOS (`Hermes Agent.app` / `Hermes.app`), Windows (MSIX `WindowsApps` App Execution Aliases and unpacked installs), and Linux (unpacked AppImage payloads and `~/.local/bin`), including Windows MSIX reparse-point executable checks and legacy Windows `~/.hermes` config path fallback ([#762](https://github.com/magnitudedev/magnitude/issues/762)).
+
+- [`6a50843`](https://github.com/magnitudedev/magnitude/commit/6a50843c61720b7484e6a017c6377a682a0ec446) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent unexpected macOS folder permission prompts when opening Chat or searching from the home folder:
+
+  - Defer `@` file-mention searches until `@` is actually typed in the Chat composer instead of scanning the home folder on mount.
+  - Keep empty `@` mentions at depth 1 and skip descending into `Desktop`, `Documents`, `Downloads`, and system/media folders (`Library`, `AppData`, `Applications`, `Movies`, `Music`, `Pictures`, `Public`) during implicit home-wide `@` and File Tree searches, while still matching their top-level folder names and rooting searches inside a folder when explicitly prefixed (e.g. `@Downloads/...`) or drilled into via `Tab`.
+  - Prune top-level home system and media folders before opening them during home-wide agent `glob` and `grep` searches while preserving explicit searches inside those folders.
+
 ## 0.3.46
 
 ### Patch Changes
