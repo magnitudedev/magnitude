@@ -276,48 +276,57 @@ bool shape_comes_before(uint ka, uint ta, uint kb, uint tb) {
     return ka > kb || (ka == kb && ta < tb);
 }
 
-uint64_t shape_subgroup_shuffle_up_u64(uint64_t v, uint delta) {
-    const uvec2 w = unpackUint2x32(v);
-    return packUint2x32(uvec2(subgroupShuffleUp(w.x, delta), subgroupShuffleUp(w.y, delta)));
-}
+// Expanded via macros inside `shape_rows_select` so every `barrier()` and
+// `subgroupShuffleUp` lives directly in the entry function on drivers with
+// `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issues #500, #716).
+#define SHAPE_SUBGROUP_SHUFFLE_UP_U64(V_EXPR, DELTA_EXPR, OUT_VAR)                                             \
+    do {                                                                                                       \
+        const uvec2 _sssu_w = unpackUint2x32(V_EXPR);                                                          \
+        OUT_VAR = packUint2x32(uvec2(subgroupShuffleUp(_sssu_w.x, (DELTA_EXPR)),                               \
+            subgroupShuffleUp(_sssu_w.y, (DELTA_EXPR))));                                                      \
+    } while (false)
 
-// Parallel bitonic sort of `count <= SHAPE_COMPACT_CAP` (key, token) pairs in
+// Parallel bitonic sort of `COUNT <= SHAPE_COMPACT_CAP` (key, token) pairs in
 // shared memory in (key descending, token ascending) order.
-void shape_bitonic_sort_compact(uint count) {
-    if (count <= 1u)
-        return;
-    const uint thread = SEISMIC_THREAD;
-    uint n = 1u;
-    while (n < count)
-        n <<= 1;
-    for (uint i = count + thread; i < n; i += gl_WorkGroupSize.x) {
-        seismic_shared_u32[SHAPE_COMPACT_KEYS + i] = 0u;
-        seismic_shared_u32[SHAPE_COMPACT_TOKENS + i] = 0xffffffffu;
-    }
-    barrier();
-    const uint half_n = n >> 1;
-    for (uint k = 2u; k <= n; k <<= 1) {
-        for (uint j = k >> 1; j > 0u; j >>= 1) {
-            if (thread < half_n) {
-                const uint low_mask = j - 1u;
-                const uint i = ((thread & ~low_mask) << 1) | (thread & low_mask);
-                const uint p = i | j;
-                const uint ki = seismic_shared_u32[SHAPE_COMPACT_KEYS + i];
-                const uint ti = seismic_shared_u32[SHAPE_COMPACT_TOKENS + i];
-                const uint kp = seismic_shared_u32[SHAPE_COMPACT_KEYS + p];
-                const uint tp = seismic_shared_u32[SHAPE_COMPACT_TOKENS + p];
-                const bool swap = (i & k) == 0u ? shape_comes_before(kp, tp, ki, ti) : shape_comes_before(ki, ti, kp, tp);
-                if (swap) {
-                    seismic_shared_u32[SHAPE_COMPACT_KEYS + i] = kp;
-                    seismic_shared_u32[SHAPE_COMPACT_TOKENS + i] = tp;
-                    seismic_shared_u32[SHAPE_COMPACT_KEYS + p] = ki;
-                    seismic_shared_u32[SHAPE_COMPACT_TOKENS + p] = ti;
-                }
-            }
-            barrier();
-        }
-    }
-}
+#define SHAPE_BITONIC_SORT_COMPACT(COUNT_EXPR)                                                                 \
+    do {                                                                                                       \
+        const uint _sbs_count = (COUNT_EXPR);                                                                  \
+        if (_sbs_count <= 1u)                                                                                  \
+            break;                                                                                             \
+        const uint _sbs_thread = SEISMIC_THREAD;                                                               \
+        uint _sbs_n = 1u;                                                                                      \
+        while (_sbs_n < _sbs_count)                                                                            \
+            _sbs_n <<= 1;                                                                                      \
+        for (uint _sbs_i = _sbs_count + _sbs_thread; _sbs_i < _sbs_n; _sbs_i += gl_WorkGroupSize.x) {          \
+            seismic_shared_u32[SHAPE_COMPACT_KEYS + _sbs_i] = 0u;                                              \
+            seismic_shared_u32[SHAPE_COMPACT_TOKENS + _sbs_i] = 0xffffffffu;                                   \
+        }                                                                                                      \
+        barrier();                                                                                             \
+        const uint _sbs_half = _sbs_n >> 1;                                                                    \
+        for (uint _sbs_k = 2u; _sbs_k <= _sbs_n; _sbs_k <<= 1) {                                               \
+            for (uint _sbs_j = _sbs_k >> 1; _sbs_j > 0u; _sbs_j >>= 1) {                                       \
+                if (_sbs_thread < _sbs_half) {                                                                 \
+                    const uint _sbs_mask = _sbs_j - 1u;                                                        \
+                    const uint _sbs_i = ((_sbs_thread & ~_sbs_mask) << 1) | (_sbs_thread & _sbs_mask);         \
+                    const uint _sbs_p = _sbs_i | _sbs_j;                                                       \
+                    const uint _sbs_ki = seismic_shared_u32[SHAPE_COMPACT_KEYS + _sbs_i];                      \
+                    const uint _sbs_ti = seismic_shared_u32[SHAPE_COMPACT_TOKENS + _sbs_i];                    \
+                    const uint _sbs_kp = seismic_shared_u32[SHAPE_COMPACT_KEYS + _sbs_p];                      \
+                    const uint _sbs_tp = seismic_shared_u32[SHAPE_COMPACT_TOKENS + _sbs_p];                    \
+                    const bool _sbs_swap = (_sbs_i & _sbs_k) == 0u                                             \
+                        ? shape_comes_before(_sbs_kp, _sbs_tp, _sbs_ki, _sbs_ti)                               \
+                        : shape_comes_before(_sbs_ki, _sbs_ti, _sbs_kp, _sbs_tp);                              \
+                    if (_sbs_swap) {                                                                           \
+                        seismic_shared_u32[SHAPE_COMPACT_KEYS + _sbs_i] = _sbs_kp;                             \
+                        seismic_shared_u32[SHAPE_COMPACT_TOKENS + _sbs_i] = _sbs_tp;                           \
+                        seismic_shared_u32[SHAPE_COMPACT_KEYS + _sbs_p] = _sbs_ki;                             \
+                        seismic_shared_u32[SHAPE_COMPACT_TOKENS + _sbs_p] = _sbs_ti;                           \
+                    }                                                                                          \
+                }                                                                                              \
+                barrier();                                                                                     \
+            }                                                                                                  \
+        }                                                                                                      \
+    } while (false)
 
 // Zero histogram planes for the next level's counts (ordered by the
 // barrier opening it).
@@ -329,81 +338,87 @@ void shape_histogram_clear(uint bins) {
 }
 
 // Descending digit of a weighted histogram at which the running weight
-// `above` + bins reaches `target`; adds the weight of higher bins to `above`.
-// Returns SHAPE_BINS when the whole histogram stays below the target. Every
-// invocation scans alike (shared loads only), between the barrier after the
-// lane totals and the one after the scan.
-uint shape_descend(uint bins, uint64_t target, inout uint64_t above) {
-    // Invocation l < 32 owns bins [bins - (l + 1) * per, bins - l * per), highest first.
-    const uint thread = SEISMIC_THREAD;
-    const uint per = bins / 32u;
-    if (thread < 32u) {
-        uint64_t total = 0ul;
-        for (uint i = 0u; i < per; ++i)
-            total += shape_histogram(bins - 1u - (thread * per + i));
-        shape_shared_u64_put(SHAPE_LANE_TOTALS + 2u * thread, total);
-    }
-    barrier();
-    uint64_t running = above;
-    uint digit = SHAPE_BINS;
-    for (uint l = 0u; l < 32u; ++l) {
-        const uint64_t lane_total = shape_shared_u64(SHAPE_LANE_TOTALS + 2u * l);
-        if (running + lane_total >= target) {
-            for (uint i = 0u; i < per; ++i) {
-                const uint bin = bins - 1u - (l * per + i);
-                const uint64_t weight = shape_histogram(bin);
-                if (running + weight >= target) {
-                    digit = bin;
-                    break;
-                }
-                running += weight;
-            }
-            break;
-        }
-        running += lane_total;
-    }
-    barrier();
-    above = running;
-    return digit;
-}
+// `ABOVE_VAR` + bins reaches `TARGET_EXPR`; adds higher bins' weight to
+// `ABOVE_VAR`. Sets `OUT_DIGIT` to `SHAPE_BINS` if the whole histogram stays
+// below the target.
+#define SHAPE_DESCEND(BINS_EXPR, TARGET_EXPR, ABOVE_VAR, OUT_DIGIT)                                            \
+    do {                                                                                                       \
+        const uint _sd_bins = (BINS_EXPR);                                                                     \
+        const uint64_t _sd_target = (TARGET_EXPR);                                                             \
+        const uint _sd_thread = SEISMIC_THREAD;                                                                \
+        const uint _sd_per = _sd_bins / 32u;                                                                   \
+        if (_sd_thread < 32u) {                                                                                \
+            uint64_t _sd_total = 0ul;                                                                          \
+            for (uint _sd_i = 0u; _sd_i < _sd_per; ++_sd_i)                                                    \
+                _sd_total += shape_histogram(_sd_bins - 1u - (_sd_thread * _sd_per + _sd_i));                  \
+            shape_shared_u64_put(SHAPE_LANE_TOTALS + 2u * _sd_thread, _sd_total);                              \
+        }                                                                                                      \
+        barrier();                                                                                             \
+        uint64_t _sd_running = (ABOVE_VAR);                                                                    \
+        uint _sd_digit = SHAPE_BINS;                                                                           \
+        for (uint _sd_l = 0u; _sd_l < 32u; ++_sd_l) {                                                          \
+            const uint64_t _sd_lt = shape_shared_u64(SHAPE_LANE_TOTALS + 2u * _sd_l);                          \
+            if (_sd_running + _sd_lt >= _sd_target) {                                                          \
+                for (uint _sd_i = 0u; _sd_i < _sd_per; ++_sd_i) {                                              \
+                    const uint _sd_bin = _sd_bins - 1u - (_sd_l * _sd_per + _sd_i);                            \
+                    const uint64_t _sd_w = shape_histogram(_sd_bin);                                           \
+                    if (_sd_running + _sd_w >= _sd_target) {                                                   \
+                        _sd_digit = _sd_bin;                                                                   \
+                        break;                                                                                 \
+                    }                                                                                          \
+                    _sd_running += _sd_w;                                                                      \
+                }                                                                                              \
+                break;                                                                                         \
+            }                                                                                                  \
+            _sd_running += _sd_lt;                                                                             \
+        }                                                                                                      \
+        barrier();                                                                                             \
+        ABOVE_VAR = _sd_running;                                                                               \
+        OUT_DIGIT = _sd_digit;                                                                                 \
+    } while (false)
 
 // Radix select over the keys of survivors (weight 1, or the mass when
-// `by_mass`) starting from `start_level` with established `prefix`/`mask`/`above`:
-// finds the key K with weight(key > K) < target <= weight(key >= K). Returns
-// false when the total weight is below the target; `above` receives
-// weight(key > K).
-bool shape_select_key_from(shape_survivor survivor, const bool by_mass, uint64_t target, uint start_level, uint prefix,
-                           uint mask, inout uint64_t above, out uint key_out) {
-    const uint thread = SEISMIC_THREAD;
-    key_out = 0u;
-    for (uint level = start_level; level < 3u; ++level) {
-        const uint shift = level == 0u ? 21u : level == 1u ? 10u : 0u;
-        const uint bins = level == 2u ? 1024u : 2048u;
-        shape_histogram_clear(bins);
-        barrier();
-        for (uint token = thread; token < uint(SEISMIC_DIM_V); token += gl_WorkGroupSize.x) {
-            if (!by_mass) {
-                float value;
-                uint key;
-                if (shape_survives(survivor, token, value, key) && (key & mask) == prefix)
-                    atomicAdd(seismic_shared_u32[SHAPE_HIST_LO + ((key >> shift) & (bins - 1u))], 1u);
-            } else {
-                uint key;
-                uint64_t w;
-                if (shape_survives_mass(survivor, token, key, w) && (key & mask) == prefix)
-                    shape_histogram_add((key >> shift) & (bins - 1u), w);
-            }
-        }
-        barrier();
-        const uint digit = shape_descend(bins, target, above);
-        if (digit == SHAPE_BINS)
-            return false;
-        prefix |= digit << shift;
-        mask |= (bins - 1u) << shift;
-    }
-    key_out = prefix;
-    return true;
-}
+// `BY_MASS`) starting from `START_LEVEL` with established `PREFIX`/`MASK`/`ABOVE_VAR`.
+#define SHAPE_SELECT_KEY_FROM(SURV_EXPR, BY_MASS, TARGET_EXPR, START_LEVEL, PREFIX_EXPR, MASK_EXPR, ABOVE_VAR, OUT_KEY, OUT_OK) \
+    do {                                                                                                       \
+        const shape_survivor _ssk_surv = (SURV_EXPR);                                                          \
+        const uint64_t _ssk_target = (TARGET_EXPR);                                                            \
+        uint _ssk_prefix = (PREFIX_EXPR);                                                                      \
+        uint _ssk_mask = (MASK_EXPR);                                                                          \
+        const uint _ssk_thread = SEISMIC_THREAD;                                                               \
+        OUT_KEY = 0u;                                                                                          \
+        OUT_OK = true;                                                                                         \
+        for (uint _ssk_lvl = (START_LEVEL); _ssk_lvl < 3u; ++_ssk_lvl) {                                       \
+            const uint _ssk_shift = _ssk_lvl == 0u ? 21u : _ssk_lvl == 1u ? 10u : 0u;                          \
+            const uint _ssk_bins = _ssk_lvl == 2u ? 1024u : 2048u;                                             \
+            shape_histogram_clear(_ssk_bins);                                                                  \
+            barrier();                                                                                         \
+            for (uint _ssk_tok = _ssk_thread; _ssk_tok < uint(SEISMIC_DIM_V); _ssk_tok += gl_WorkGroupSize.x) {\
+                if (!(BY_MASS)) {                                                                              \
+                    float _ssk_val;                                                                            \
+                    uint _ssk_key;                                                                             \
+                    if (shape_survives(_ssk_surv, _ssk_tok, _ssk_val, _ssk_key) && (_ssk_key & _ssk_mask) == _ssk_prefix) \
+                        atomicAdd(seismic_shared_u32[SHAPE_HIST_LO + ((_ssk_key >> _ssk_shift) & (_ssk_bins - 1u))], 1u); \
+                } else {                                                                                       \
+                    uint _ssk_key;                                                                             \
+                    uint64_t _ssk_w;                                                                           \
+                    if (shape_survives_mass(_ssk_surv, _ssk_tok, _ssk_key, _ssk_w) && (_ssk_key & _ssk_mask) == _ssk_prefix) \
+                        shape_histogram_add((_ssk_key >> _ssk_shift) & (_ssk_bins - 1u), _ssk_w);              \
+                }                                                                                              \
+            }                                                                                                  \
+            barrier();                                                                                         \
+            uint _ssk_digit;                                                                                   \
+            SHAPE_DESCEND(_ssk_bins, _ssk_target, ABOVE_VAR, _ssk_digit);                                      \
+            if (_ssk_digit == SHAPE_BINS) {                                                                    \
+                OUT_OK = false;                                                                                \
+                break;                                                                                         \
+            }                                                                                                  \
+            _ssk_prefix |= _ssk_digit << _ssk_shift;                                                           \
+            _ssk_mask |= (_ssk_bins - 1u) << _ssk_shift;                                                       \
+        }                                                                                                      \
+        if (OUT_OK)                                                                                            \
+            OUT_KEY = _ssk_prefix;                                                                             \
+    } while (false)
 
 // ceil(top_p * total) exactly: top_p = m * 2^e (m a 24-bit integer), so the
 // product is a 128-bit integer (high, low) shifted right by -e with rounding up.
@@ -436,70 +451,75 @@ uint64_t shape_top_p_target(float top_p, uint64_t total) {
     return quotient + (remainder ? 1ul : 0ul);
 }
 
-// Top-p cutoff directly from `count <= SHAPE_COMPACT_CAP` candidates sorted in
+// Top-p cutoff directly from `COUNT <= SHAPE_COMPACT_CAP` candidates sorted in
 // (key descending, token ascending) order.
-void shape_solve_top_p_sorted(uint count, shape_survivor survivor, float top_p, uint64_t selection, out uint mode,
-                              out uint top_p_key) {
-    const uint thread = SEISMIC_THREAD;
-    const uint lane = SEISMIC_LANE;
-    const uint sg = SEISMIC_SUBGROUP;
-    const uint i0 = 2u * thread;
-    const uint i1 = i0 + 1u;
-    uint64_t m0 = 0ul, m1 = 0ul;
-    if (i0 < count) {
-        const uint k = seismic_shared_u32[SHAPE_COMPACT_KEYS + i0];
-        if (k >= survivor.top_k_key) {
-            const float e = exp(shape_key_value(k) - survivor.maximum);
-            if (!(survivor.min_p > 0.0 && e < survivor.min_p))
-                m0 = shape_mass_from_exp(e);
-        }
-    }
-    if (i1 < count) {
-        const uint k = seismic_shared_u32[SHAPE_COMPACT_KEYS + i1];
-        if (k >= survivor.top_k_key) {
-            const float e = exp(shape_key_value(k) - survivor.maximum);
-            if (!(survivor.min_p > 0.0 && e < survivor.min_p))
-                m1 = shape_mass_from_exp(e);
-        }
-    }
-    const uint64_t thread_sum = m0 + m1;
-    uint64_t warp_inc = thread_sum;
-    [[unroll]] for (uint delta = 1u; delta < 32u; delta <<= 1) {
-        const uint64_t below = shape_subgroup_shuffle_up_u64(warp_inc, delta);
-        if (lane >= delta)
-            warp_inc += below;
-    }
-    if (lane == 31u)
-        shape_shared_u64_put(SHAPE_LANE_TOTALS + 2u * sg, warp_inc);
-    barrier();
-    uint64_t warp_base = 0ul;
-    uint64_t total = 0ul;
-    for (uint s = 0u; s < 32u; ++s) {
-        const uint64_t sum = shape_shared_u64(SHAPE_LANE_TOTALS + 2u * s);
-        warp_base += s < sg ? sum : 0ul;
-        total += sum;
-    }
-    barrier();
-    const uint64_t target = shape_top_p_target(top_p, total);
-    if (target == 0ul) {
-        mode = 2u;
-        top_p_key = 0u;
-        return;
-    }
-    const uint64_t excl_i0 = warp_base + (warp_inc - thread_sum);
-    const uint64_t incl_i0 = excl_i0 + m0;
-    const uint64_t incl_i1 = incl_i0 + m1;
-    if (i0 < count && excl_i0 < target && target <= incl_i0) {
-        element_u32_put(selection + SELECTION_TOP_P_TOKEN * 4ul, seismic_shared_u32[SHAPE_COMPACT_TOKENS + i0]);
-        seismic_shared_u32[SHAPE_SHARED_KEY] = seismic_shared_u32[SHAPE_COMPACT_KEYS + i0];
-    } else if (i1 < count && incl_i0 < target && target <= incl_i1) {
-        element_u32_put(selection + SELECTION_TOP_P_TOKEN * 4ul, seismic_shared_u32[SHAPE_COMPACT_TOKENS + i1]);
-        seismic_shared_u32[SHAPE_SHARED_KEY] = seismic_shared_u32[SHAPE_COMPACT_KEYS + i1];
-    }
-    barrier();
-    top_p_key = seismic_shared_u32[SHAPE_SHARED_KEY];
-    mode = 1u;
-}
+#define SHAPE_SOLVE_TOP_P_SORTED(COUNT_EXPR, SURV_EXPR, TOP_P_EXPR, SEL_EXPR, OUT_MODE, OUT_KEY)               \
+    do {                                                                                                       \
+        const uint _ssp_count = (COUNT_EXPR);                                                                  \
+        const shape_survivor _ssp_surv = (SURV_EXPR);                                                          \
+        const float _ssp_top_p = (TOP_P_EXPR);                                                                 \
+        const uint64_t _ssp_sel = (SEL_EXPR);                                                                  \
+        const uint _ssp_thread = SEISMIC_THREAD;                                                               \
+        const uint _ssp_lane = SEISMIC_LANE;                                                                   \
+        const uint _ssp_sg = SEISMIC_SUBGROUP;                                                                 \
+        const uint _ssp_i0 = 2u * _ssp_thread;                                                                 \
+        const uint _ssp_i1 = _ssp_i0 + 1u;                                                                     \
+        uint64_t _ssp_m0 = 0ul, _ssp_m1 = 0ul;                                                                 \
+        if (_ssp_i0 < _ssp_count) {                                                                            \
+            const uint _ssp_k = seismic_shared_u32[SHAPE_COMPACT_KEYS + _ssp_i0];                              \
+            if (_ssp_k >= _ssp_surv.top_k_key) {                                                               \
+                const float _ssp_e = exp(shape_key_value(_ssp_k) - _ssp_surv.maximum);                         \
+                if (!(_ssp_surv.min_p > 0.0 && _ssp_e < _ssp_surv.min_p))                                      \
+                    _ssp_m0 = shape_mass_from_exp(_ssp_e);                                                     \
+            }                                                                                                  \
+        }                                                                                                      \
+        if (_ssp_i1 < _ssp_count) {                                                                            \
+            const uint _ssp_k = seismic_shared_u32[SHAPE_COMPACT_KEYS + _ssp_i1];                              \
+            if (_ssp_k >= _ssp_surv.top_k_key) {                                                               \
+                const float _ssp_e = exp(shape_key_value(_ssp_k) - _ssp_surv.maximum);                         \
+                if (!(_ssp_surv.min_p > 0.0 && _ssp_e < _ssp_surv.min_p))                                      \
+                    _ssp_m1 = shape_mass_from_exp(_ssp_e);                                                     \
+            }                                                                                                  \
+        }                                                                                                      \
+        const uint64_t _ssp_tsum = _ssp_m0 + _ssp_m1;                                                          \
+        uint64_t _ssp_winc = _ssp_tsum;                                                                        \
+        [[unroll]] for (uint _ssp_d = 1u; _ssp_d < 32u; _ssp_d <<= 1) {                                        \
+            uint64_t _ssp_below;                                                                               \
+            SHAPE_SUBGROUP_SHUFFLE_UP_U64(_ssp_winc, _ssp_d, _ssp_below);                                      \
+            if (_ssp_lane >= _ssp_d)                                                                           \
+                _ssp_winc += _ssp_below;                                                                       \
+        }                                                                                                      \
+        if (_ssp_lane == 31u)                                                                                  \
+            shape_shared_u64_put(SHAPE_LANE_TOTALS + 2u * _ssp_sg, _ssp_winc);                                 \
+        barrier();                                                                                             \
+        uint64_t _ssp_wbase = 0ul;                                                                             \
+        uint64_t _ssp_total = 0ul;                                                                             \
+        for (uint _ssp_s = 0u; _ssp_s < 32u; ++_ssp_s) {                                                       \
+            const uint64_t _ssp_sum = shape_shared_u64(SHAPE_LANE_TOTALS + 2u * _ssp_s);                       \
+            _ssp_wbase += _ssp_s < _ssp_sg ? _ssp_sum : 0ul;                                                   \
+            _ssp_total += _ssp_sum;                                                                            \
+        }                                                                                                      \
+        barrier();                                                                                             \
+        const uint64_t _ssp_target = shape_top_p_target(_ssp_top_p, _ssp_total);                               \
+        if (_ssp_target == 0ul) {                                                                              \
+            OUT_MODE = 2u;                                                                                     \
+            OUT_KEY = 0u;                                                                                      \
+            break;                                                                                             \
+        }                                                                                                      \
+        const uint64_t _ssp_excl0 = _ssp_wbase + (_ssp_winc - _ssp_tsum);                                      \
+        const uint64_t _ssp_incl0 = _ssp_excl0 + _ssp_m0;                                                      \
+        const uint64_t _ssp_incl1 = _ssp_incl0 + _ssp_m1;                                                      \
+        if (_ssp_i0 < _ssp_count && _ssp_excl0 < _ssp_target && _ssp_target <= _ssp_incl0) {                   \
+            element_u32_put(_ssp_sel + SELECTION_TOP_P_TOKEN * 4ul, seismic_shared_u32[SHAPE_COMPACT_TOKENS + _ssp_i0]); \
+            seismic_shared_u32[SHAPE_SHARED_KEY] = seismic_shared_u32[SHAPE_COMPACT_KEYS + _ssp_i0];           \
+        } else if (_ssp_i1 < _ssp_count && _ssp_incl0 < _ssp_target && _ssp_target <= _ssp_incl1) {            \
+            element_u32_put(_ssp_sel + SELECTION_TOP_P_TOKEN * 4ul, seismic_shared_u32[SHAPE_COMPACT_TOKENS + _ssp_i1]); \
+            seismic_shared_u32[SHAPE_SHARED_KEY] = seismic_shared_u32[SHAPE_COMPACT_KEYS + _ssp_i1];           \
+        }                                                                                                      \
+        barrier();                                                                                             \
+        OUT_KEY = seismic_shared_u32[SHAPE_SHARED_KEY];                                                        \
+        OUT_MODE = 1u;                                                                                         \
+    } while (false)
 
 void shape_rows_select() {
     const uint64_t params = SEISMIC_PTR(SEISMIC_BUFFER_PARAMS);
@@ -535,7 +555,8 @@ void shape_rows_select() {
                 atomicAdd(seismic_shared_u32[SHAPE_HIST_LO + (shape_ordered_key(value) >> 21)], 1u);
         }
         barrier();
-        const uint digit0 = shape_descend(SHAPE_BINS, uint64_t(top_k), above);
+        uint digit0;
+        SHAPE_DESCEND(SHAPE_BINS, uint64_t(top_k), above, digit0);
         if (digit0 != SHAPE_BINS) {
             const uint64_t in_bin0 = shape_histogram(digit0);
             barrier();
@@ -557,12 +578,14 @@ void shape_rows_select() {
                 barrier();
                 compacted_count = seismic_shared_u32[SHAPE_CAND_COUNT];
                 barrier();
-                shape_bitonic_sort_compact(compacted_count);
+                SHAPE_BITONIC_SORT_COMPACT(compacted_count);
                 top_k_key = seismic_shared_u32[SHAPE_COMPACT_KEYS + uint(top_k - 1)];
                 compacted = true;
             } else {
                 uint key;
-                if (shape_select_key_from(survivor, false, uint64_t(top_k), 1u, digit0 << 21, 0x7ffu << 21, above, key))
+                bool ok;
+                SHAPE_SELECT_KEY_FROM(survivor, false, uint64_t(top_k), 1u, digit0 << 21, 0x7ffu << 21, above, key, ok);
+                if (ok)
                     top_k_key = key;
             }
         }
@@ -572,7 +595,7 @@ void shape_rows_select() {
     uint mode = 0u, top_p_key = 0u;
     if (by_top_p) {
         if (compacted) {
-            shape_solve_top_p_sorted(compacted_count, survivor, top_p, selection, mode, top_p_key);
+            SHAPE_SOLVE_TOP_P_SORTED(compacted_count, survivor, top_p, selection, mode, top_p_key);
         } else {
             if (thread == 0u)
                 seismic_shared_u32[SHAPE_CAND_COUNT] = 0u;
@@ -611,12 +634,13 @@ void shape_rows_select() {
             if (target == 0ul) {
                 mode = 2u;
             } else if (count <= SHAPE_COMPACT_CAP) {
-                shape_bitonic_sort_compact(count);
-                shape_solve_top_p_sorted(count, survivor, top_p, selection, mode, top_p_key);
+                SHAPE_BITONIC_SORT_COMPACT(count);
+                SHAPE_SOLVE_TOP_P_SORTED(count, survivor, top_p, selection, mode, top_p_key);
             } else {
                 uint key;
+                bool ok;
                 above = 0ul;
-                shape_select_key_from(survivor, true, target, 0u, 0u, 0u, above, key);
+                SHAPE_SELECT_KEY_FROM(survivor, true, target, 0u, 0u, 0u, above, key, ok);
                 // Rank among equal keys: the tied token whose inclusive mass
                 // first reaches the target, counted in ascending token order.
                 const uint64_t each = shape_mass(survivor, shape_key_value(key));

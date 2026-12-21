@@ -31,5 +31,5 @@ void attention_append_dense() {
     const int destination = ATTENTION_FRESH && row < SEISMIC_DIM_M
         ? element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + row * 4ul)
         : -1;
-    history_append_fresh(attention_dense_history(SEISMIC_OUT_HISTORY_KEY, SEISMIC_OUT_HISTORY_VALUE), row, 0ul, uint(head), destination);
+    HISTORY_APPEND_FRESH_INLINE(attention_dense_history(SEISMIC_OUT_HISTORY_KEY, SEISMIC_OUT_HISTORY_VALUE), row, 0ul, uint(head), destination);
 }

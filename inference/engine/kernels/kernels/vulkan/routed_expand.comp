@@ -39,36 +39,38 @@
 
 
 // The GEMV over the gate and up rows of choice `choice`'s expert for `count`
-// activation rows: GEMV row r reads activation row `rows[r]` (0: the
-// choice's own row) and publishes at `outputs[r]` (0: the choice's
-// product), at activation-row bound `maxm`.
-void routed_expand_choices(const uint64_t choice, uint64_t rows, uint64_t outputs, uint count, const uint maxm) {
-    const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
-    const uint tile = gl_WorkGroupID.x;
-    if (uint64_t(tile) * rows_per_tile >= SEISMIC_DIM_F)
-        return;
-    const uint hidden = uint(SEISMIC_DIM_H);
-    uint64_t m, k;
-    seismic_split(uint(choice), SEISMIC_DIM_K, m, k);
-    const uint64_t expert = uint64_t(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)
-        + (m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1) * 4ul));
-    const uint bytes = ELEMENT_BYTES(ROUTED_ACT);
-    const uint64_t own = rows == 0ul ? m * SEISMIC_NORMALIZED_STRIDE_0 * uint64_t(bytes) : 0ul;
-    const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
-        SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED) + own, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, hidden,
-        rows), EXPERT_OPERANDS);
-    const uint64_t product = outputs == 0ul ? m * SEISMIC_RESULT_0_STRIDE_0 + k * SEISMIC_RESULT_0_STRIDE_1 : 0ul;
-    const projection_weights gate = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), expert,
-        PACKETS_W0_STACKED_ROWS, hidden);
-    const projection_weights up = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), expert,
-        PACKETS_W1_STACKED_ROWS, hidden);
-    const projection_epilogue out_ = projection_scaled(projection_gathered(projection_silu_mul(ROUTED_ACT,
-            out_offset(SEISMIC_RESULT_0_OUT, product), 0ul, SEISMIC_RESULT_0_STRIDE_2), outputs),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, expert),
-        projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, expert));
-    projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, maxm, false, false,
-        PROJECTION_NORM_NONE, x, out_, gate, up, count, uint(SEISMIC_DIM_F), hidden, tile);
-}
+// activation rows. Expanded via macro so `projection_gemv` stays directly in
+// the entry function under `inline_calls = false` (`AMD_PROPRIETARY` LLPC).
+#define routed_expand_choices(CHOICE_ARG, ROWS_ARG, OUTPUTS_ARG, COUNT_ARG, MAXM_ARG) \
+    do { \
+        const uint64_t _rec_choice = (CHOICE_ARG), _rec_rows = (ROWS_ARG), _rec_outputs = (OUTPUTS_ARG); \
+        const uint _rec_count = (COUNT_ARG); \
+        const uint _rec_rpt = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES); \
+        const uint _rec_tile = gl_WorkGroupID.x; \
+        if (uint64_t(_rec_tile) * _rec_rpt >= SEISMIC_DIM_F) \
+            break; \
+        const uint _rec_hidden = uint(SEISMIC_DIM_H); \
+        uint64_t _rec_m, _rec_k; \
+        seismic_split(uint(_rec_choice), SEISMIC_DIM_K, _rec_m, _rec_k); \
+        const uint64_t _rec_expert = uint64_t(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES) \
+            + (_rec_m * SEISMIC_ROUTES_STRIDE_0 + _rec_k * SEISMIC_ROUTES_STRIDE_1) * 4ul)); \
+        const uint _rec_bytes = ELEMENT_BYTES(ROUTED_ACT); \
+        const uint64_t _rec_own = _rec_rows == 0ul ? _rec_m * SEISMIC_NORMALIZED_STRIDE_0 * uint64_t(_rec_bytes) : 0ul; \
+        const projection_prologue _rec_x = projection_operands(projection_plain(ROUTED_ACT, \
+            SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED) + _rec_own, SEISMIC_NORMALIZED_STRIDE_0, SEISMIC_NORMALIZED_STRIDE_1, _rec_hidden, \
+            _rec_rows), EXPERT_OPERANDS); \
+        const uint64_t _rec_prod = _rec_outputs == 0ul ? _rec_m * SEISMIC_RESULT_0_STRIDE_0 + _rec_k * SEISMIC_RESULT_0_STRIDE_1 : 0ul; \
+        const projection_weights _rec_gate = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE), _rec_expert, \
+            PACKETS_W0_STACKED_ROWS, _rec_hidden); \
+        const projection_weights _rec_up = routed_record_weights(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP), _rec_expert, \
+            PACKETS_W1_STACKED_ROWS, _rec_hidden); \
+        const projection_epilogue _rec_out = projection_scaled(projection_gathered(projection_silu_mul(ROUTED_ACT, \
+                out_offset(SEISMIC_RESULT_0_OUT, _rec_prod), 0ul, SEISMIC_RESULT_0_STRIDE_2), _rec_outputs), \
+            projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_GATE_SCALE), SEISMIC_DIM_GS, SEISMIC_GATE_SCALE_STRIDE_0, _rec_expert), \
+            projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US, SEISMIC_UP_SCALE_STRIDE_0, _rec_expert)); \
+        projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, (MAXM_ARG), false, false, \
+            PROJECTION_NORM_NONE, _rec_x, _rec_out, _rec_gate, _rec_up, _rec_count, uint(SEISMIC_DIM_F), _rec_hidden, _rec_tile); \
+    } while (false)
 
 // The shared expert's GEMV over all M activation rows, at compile-time
 // activation-row bound `MAXM`. Expanded via macro so `MAXM` stays a literal
@@ -76,7 +78,6 @@ void routed_expand_choices(const uint64_t choice, uint64_t rows, uint64_t output
 // `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issues #500, #716).
 #define ROUTED_EXPAND_SHARED(MAXM)                                                                                     \
     do {                                                                                                               \
-        const uint _es_maxm = (MAXM);                                                                                  \
         const uint rows_per_tile = SEISMIC_SUBGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);                 \
         const uint tile = gl_WorkGroupID.x;                                                                            \
         if (uint64_t(tile) * rows_per_tile >= SEISMIC_DIM_S)                                                           \
@@ -92,8 +93,8 @@ void routed_expand_choices(const uint64_t choice, uint64_t rows, uint64_t output
         const projection_epilogue out_ = projection_silu_mul(ROUTED_ACT, SEISMIC_RESULT_1_OUT,                         \
             SEISMIC_RESULT_1_STRIDE_0, SEISMIC_RESULT_1_STRIDE_1);                                                     \
         const uint m_rows = uint(SEISMIC_DIM_M);                                                                       \
-        for (uint row_base = 0u; row_base < m_rows; row_base += _es_maxm) {                                            \
-            const uint slice_m = min(_es_maxm, m_rows - row_base);                                                     \
+        for (uint row_base = 0u; row_base < m_rows; row_base += (MAXM)) {                                              \
+            const uint slice_m = min((MAXM), m_rows - row_base);                                                       \
             projection_prologue slice_x = x;                                                                           \
             projection_epilogue slice_out = out_;                                                                      \
             if (row_base != 0u) {                                                                                      \
@@ -101,10 +102,10 @@ void routed_expand_choices(const uint64_t choice, uint64_t rows, uint64_t output
                 slice_out.y = out_offset(slice_out.y, uint64_t(row_base) * slice_out.y0);                              \
                 slice_out.y_f32 = out_offset(slice_out.y_f32, uint64_t(row_base) * slice_out.y0);                      \
             }                                                                                                          \
-            projection_gemv(PACKETS_W2, PACKETS_W3, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, _es_maxm, false,      \
+            projection_gemv(PACKETS_W2, PACKETS_W3, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, (MAXM), false,        \
                 false, PROJECTION_NORM_NONE, slice_x, slice_out, gate, up, slice_m, uint(SEISMIC_DIM_S), hidden,       \
                 tile);                                                                                                 \
-            if (row_base + _es_maxm < m_rows)                                                                          \
+            if (row_base + (MAXM) < m_rows)                                                                            \
                 barrier();                                                                                             \
         }                                                                                                              \
     } while (false)
@@ -128,7 +129,7 @@ void routed_expand_gather() {
     const uint max_n = uint(SEISMIC_DIM_F) > uint(SEISMIC_DIM_S) ? uint(SEISMIC_DIM_F) : uint(SEISMIC_DIM_S);
     const uint per_group = SEISMIC_TUNE_SIMDGROUPS * SEISMIC_TUNE_ROWS * (32u / SEISMIC_TUNE_LANES);
     const uint x_groups = (max_n + per_group - 1u) / per_group;
-    routed_build_worklist(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,
+    ROUTED_BUILD_WORKLIST_UNMAPPED(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,
         uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_K), SEISMIC_RESULT_0_STRIDE_0, SEISMIC_RESULT_0_STRIDE_1, 0u,
         x_groups, 1u, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST),
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_GRID));
@@ -139,7 +140,6 @@ void routed_expand_gather() {
 // weight pass, or the shared expert at `u == count` across all M rows.
 #define ROUTED_EXPAND_GATHERED_BOUNDED(MAXM)                                                                           \
     do {                                                                                                               \
-        const uint _eg_maxm = (MAXM);                                                                                  \
         const uint64_t worklist = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST);                                        \
         if (gl_WorkGroupID.y >= routed_worklist_count(worklist)) {                                                     \
             ROUTED_EXPAND_SHARED(MAXM);                                                                                \
@@ -165,18 +165,18 @@ void routed_expand_gather() {
                 SEISMIC_GATE_SCALE_STRIDE_0, expert),                                                                  \
             projection_scale_factor(SEISMIC_PTR(SEISMIC_BUFFER_UP_SCALE), SEISMIC_DIM_US,                              \
                 SEISMIC_UP_SCALE_STRIDE_0, expert));                                                                   \
-        for (uint row_base = 0u; row_base < entry.count; row_base += _eg_maxm) {                                       \
-            const uint slice_m = min(_eg_maxm, entry.count - row_base);                                                \
+        for (uint row_base = 0u; row_base < entry.count; row_base += (MAXM)) {                                         \
+            const uint slice_m = min((MAXM), entry.count - row_base);                                                  \
             projection_prologue slice_x = x;                                                                           \
             projection_epilogue slice_out = out_;                                                                      \
             if (row_base != 0u) {                                                                                      \
                 slice_x.rows += uint64_t(row_base) * 4ul;                                                              \
                 slice_out.outputs += uint64_t(row_base) * 4ul;                                                         \
             }                                                                                                          \
-            projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, _eg_maxm, false,      \
+            projection_gemv(PACKETS_W0, PACKETS_W1, true, SEISMIC_TUNE_ROWS, SEISMIC_TUNE_LANES, (MAXM), false,        \
                 false, PROJECTION_NORM_NONE, slice_x, slice_out, gate, up, slice_m, uint(SEISMIC_DIM_F), hidden,       \
                 tile);                                                                                                 \
-            if (row_base + _eg_maxm < entry.count)                                                                     \
+            if (row_base + (MAXM) < entry.count)                                                                       \
                 barrier();                                                                                             \
         }                                                                                                              \
     } while (false)

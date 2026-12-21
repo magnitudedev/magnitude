@@ -32,23 +32,26 @@ void post_norm_residual() {
     // Cache up to 4 × 8 = 32 floats per thread (width8 <= 8192 for 256 threads)
     // in VGPRs so `projected` is read once from DRAM across both passes.
     const bool cache_p = p_vec8 && width8 <= step8 * 4ul;
-    vec4 p_even[4];
-    vec4 p_odd[4];
+    vec4 pe0 = vec4(0.0), pe1 = vec4(0.0), pe2 = vec4(0.0), pe3 = vec4(0.0);
+    vec4 po0 = vec4(0.0), po1 = vec4(0.0), po2 = vec4(0.0), po3 = vec4(0.0);
     // The squares the reduction combines are spread by `SEISMIC_THREAD`.
     float squares = 0.0;
     if (cache_p) {
         vec4 sq4 = vec4(0.0);
-        [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
-            const uint64_t i = base_i + uint64_t(slot) * step8;
-            if (i < width8) {
-                vec4 even, odd;
-                element_load8(ELEMENT_F32, projected, i, even, odd);
-                p_even[slot] = even;
-                p_odd[slot] = odd;
-                sq4 = post_norm_residual_fma4(even, even, sq4);
-                sq4 = post_norm_residual_fma4(odd, odd, sq4);
-            }
+#define POST_NORM_CACHE_LOAD(SLOT, PE, PO)                                   \
+        {                                                                    \
+            const uint64_t _i = base_i + uint64_t(SLOT) * step8;             \
+            if (_i < width8) {                                               \
+                element_load8(ELEMENT_F32, projected, _i, PE, PO);           \
+                sq4 = post_norm_residual_fma4(PE, PE, sq4);                  \
+                sq4 = post_norm_residual_fma4(PO, PO, sq4);                  \
+            }                                                                \
         }
+        POST_NORM_CACHE_LOAD(0u, pe0, po0)
+        POST_NORM_CACHE_LOAD(1u, pe1, po1)
+        POST_NORM_CACHE_LOAD(2u, pe2, po2)
+        POST_NORM_CACHE_LOAD(3u, pe3, po3)
+#undef POST_NORM_CACHE_LOAD
         squares = post_norm_residual_sum4(sq4);
         seismic_strided_from(uint64_t, i, width8, uint64_t(thread), width, threads) {
             const float v = element_f32_at(projected + i * 4ul);
@@ -84,16 +87,22 @@ void post_norm_residual() {
         && stored_aligned16(out_stored(result, 0ul));
     if (update_vec8) {
         if (cache_p) {
-            [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
-                const uint64_t i = base_i + uint64_t(slot) * step8;
-                if (i < width8) {
-                    vec4 n_even, n_odd, r_even, r_odd;
-                    element_load8(RESIDUAL_NORM, norm, i, n_even, n_odd);
-                    element_load8(ELEMENT_F32, residual, i, r_even, r_odd);
-                    out_put8(result, i, (r_even + p_even[slot] * inverse * n_even) * scale,
-                        (r_odd + p_odd[slot] * inverse * n_odd) * scale);
-                }
+#define POST_NORM_CACHE_STORE(SLOT, PE, PO)                                  \
+            {                                                                \
+                const uint64_t _i = base_i + uint64_t(SLOT) * step8;         \
+                if (_i < width8) {                                           \
+                    vec4 n_even, n_odd, r_even, r_odd;                       \
+                    element_load8(RESIDUAL_NORM, norm, _i, n_even, n_odd);   \
+                    element_load8(ELEMENT_F32, residual, _i, r_even, r_odd); \
+                    out_put8(result, _i, (r_even + PE * inverse * n_even) * scale, \
+                        (r_odd + PO * inverse * n_odd) * scale);             \
+                }                                                            \
             }
+            POST_NORM_CACHE_STORE(0u, pe0, po0)
+            POST_NORM_CACHE_STORE(1u, pe1, po1)
+            POST_NORM_CACHE_STORE(2u, pe2, po2)
+            POST_NORM_CACHE_STORE(3u, pe3, po3)
+#undef POST_NORM_CACHE_STORE
         } else {
             for (uint64_t i = base_i; i < width8; i += step8) {
                 vec4 p_ev, p_od, n_even, n_odd, r_even, r_odd;
