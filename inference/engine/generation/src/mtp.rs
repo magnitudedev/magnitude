@@ -1815,7 +1815,8 @@ impl MethodState for DrafterState {
     }
 
     fn publishes_behind(&self) -> bool {
-        self.drafter.fuses_taps()
+        !self.is_drafter_yielded()
+            && self.drafter.fuses_taps()
             && matches!(
                 &self.width,
                 WidthPolicy::Adaptive(control) if control.publishes_behind()

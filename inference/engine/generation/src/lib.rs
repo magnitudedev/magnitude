@@ -1150,9 +1150,14 @@ impl Generation {
                     )?
                 };
                 let rows = plan.build_rows(&all_tokens, GuessKind::Chained)?;
-                // A round that verifies nothing publishes its feature only
-                // where its method reads it.
-                let verify_demand = match rows.acceptable().is_empty() && !self.method.taps() {
+                // A round whose drafter is runtime-yielded (`suppresses_head_work()`)
+                // discards any target features in `observe()`, including on
+                // zero-cost PLD verification passes; otherwise a round that
+                // verifies nothing publishes its feature only where its method
+                // reads it.
+                let verify_demand = match self.method.suppresses_head_work()
+                    || (rows.acceptable().is_empty() && !self.method.taps())
+                {
                     true => Demand::NONE,
                     false => requirements.verify_demand,
                 };
