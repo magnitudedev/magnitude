@@ -282,6 +282,31 @@ describe("directory browsing", () => {
   })
 })
 
+describe("default chat permissions", () => {
+  const readMode = Effect.flatMap(ServerSettings, service => service.defaultChatMode)
+
+  it("starts with full access and saves each choice without changing other settings", async () => {
+    const dir = fresh()
+    const path = join(dir, "config.json")
+    expect(await run(dir, readMode)).toBe("full")
+    writeFileSync(path, JSON.stringify({ appearance: "dark" }))
+    for (const mode of ["read_only", "full"] as const) {
+      await run(dir, Effect.flatMap(ServerSettings, service => service.setDefaultChatMode(mode)))
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ appearance: "dark", defaultChatMode: mode })
+      expect(await run(dir, readMode)).toBe(mode)
+    }
+  })
+
+  it("reads a manually configured mode and reports an invalid value", async () => {
+    const dir = fresh()
+    const path = join(dir, "config.json")
+    writeFileSync(path, JSON.stringify({ defaultChatMode: "read_only" }))
+    expect(await run(dir, readMode)).toBe("read_only")
+    writeFileSync(path, JSON.stringify({ defaultChatMode: "other" }))
+    expect((await run(dir, Effect.either(readMode)))._tag).toBe("Left")
+  })
+})
+
 describe("onboarding", () => {
   it("is pending when the configuration doesn't record it, even with other settings saved", async () => {
     const dataDir = fresh()

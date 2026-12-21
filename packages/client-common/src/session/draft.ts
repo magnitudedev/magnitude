@@ -12,7 +12,6 @@ import {
   type ResponseReasoningEffort,
   type SendMessagePayload,
   type AgentMode,
-  emptySessionConfig,
   type SessionConfig,
   type ServingModelId,
   type SessionId,
@@ -54,13 +53,14 @@ export const uploadProblem = (
 
 export interface SessionDraft {
   readonly text: string
-  readonly settings: SessionConfig
+  /** An unselected mode follows the user's default until this draft becomes a chat. */
+  readonly settings: Pick<SessionConfig, "model" | "reasoningEffort"> & { readonly mode?: AgentMode }
   readonly uploads: ReadonlyArray<PendingUpload>
   readonly saved: ReadonlyArray<StoredFile>
   readonly mentions: ReadonlyArray<RawMentionOccurrence>
 }
 
-export const emptyDraft: SessionDraft = { text: "", settings: emptySessionConfig, uploads: [], saved: [], mentions: [] }
+export const emptyDraft: SessionDraft = { text: "", settings: { model: Option.none(), reasoningEffort: Option.none() }, uploads: [], saved: [], mentions: [] }
 
 export const defaultTurnSettings = Schema.decodeUnknownSync(RequestedTurnSettings)({ stop: [] })
 

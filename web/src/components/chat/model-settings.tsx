@@ -12,6 +12,8 @@ import {
   localModelResidency,
   useAgentClient,
 } from "@magnitudedev/client-common"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select"
+import { permissionOptions } from "./permissions-picker"
 import { SettingsGroup, SettingsRow } from "../settings-row"
 import { ErrorNotice } from "../error-notice"
 import { ChatSettingsFields } from "./settings"
@@ -29,11 +31,39 @@ const SAVE_DELAY_MS = 400
  */
 export const chatSettingsTarget = Atom.keepAlive(Atom.make<string | null>(null))
 
+function DefaultPermissions() {
+  const { Configuration } = useAgentClient()
+  const current = useAtomValue(Configuration.GetDefaultChatMode({})).result
+  const save = useAtomSet(Configuration.SetDefaultChatMode)
+  const saving = useAtomValue(Configuration.SetDefaultChatMode)
+  const error = errorText(current) ?? (!saving.waiting && errorText(saving))
+  return <SettingsGroup>
+    <SettingsRow label="Default permissions" hint="Applies to new chats. You can change permissions in each chat."
+      alert={error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
+      control={Result.isSuccess(current) && (
+        <Select items={permissionOptions} value={current.value} disabled={saving.waiting}
+          onValueChange={mode => { if (mode && mode !== current.value) save({ mode }) }}>
+          <SelectTrigger aria-label="Default permissions" className="w-44 text-[13px]"><SelectValue /></SelectTrigger>
+          <SelectContent>{permissionOptions.map(({ value, label }) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent>
+        </Select>
+      )} />
+  </SettingsGroup>
+}
+
+type ChatSettingsProps = { onOpenModels?: () => void; initialModel?: string }
+
+export function ChatModelSettings(props: ChatSettingsProps) {
+  return <>
+    <DefaultPermissions />
+    <PerModelSettings {...props} />
+  </>
+}
+
 /**
  * Settings → Chat: each model's settings, which every chat with that model uses from its next message. A chat
  * itself chooses only its model and thinking level.
  */
-export function ChatModelSettings({ onOpenModels, initialModel }: { onOpenModels?: () => void; initialModel?: string } = {}) {
+function PerModelSettings({ onOpenModels, initialModel }: ChatSettingsProps) {
   const client = useAgentClient()
   const { result, local, models, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
   const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result

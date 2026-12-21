@@ -156,6 +156,7 @@ describe("ChatPage startup loading state", () => {
     observation,
     servable = Result.initial(),
     defaults = Result.initial(),
+    defaultMode = Result.success("full"),
     local = Result.initial(),
     chatId = null,
     watched = Result.initial(),
@@ -164,6 +165,7 @@ describe("ChatPage startup loading state", () => {
     observation: ServiceObservation
     servable?: Result.Result<{ readonly data: readonly (typeof inferenceModel)[] }, unknown>
     defaults?: Result.Result<Record<string, never>, unknown>
+    defaultMode?: Result.Result<"full" | "read_only", unknown>
     local?: Result.Result<LocalModelsState, unknown>
     chatId?: SessionId | null
     watched?: Result.Result<WatchedSession, unknown>
@@ -172,6 +174,7 @@ describe("ChatPage startup loading state", () => {
     const localModelsService = { state: Atom.make(local) }
     const client = {
       runtime: { atom: () => Atom.make(Result.success(localModelsService)) },
+      Configuration: { GetDefaultChatMode: () => Atom.make({ result: defaultMode }) },
       Models: {
         ListServableModels: () => Atom.make({ result: servable }),
       },
@@ -307,6 +310,15 @@ describe("ChatPage startup loading state", () => {
       watched: Result.success(watched),
     }
   }
+
+  it("uses the default for new chats and keeps saved permissions on existing chats", () => {
+    const props = existingChat()
+    const fresh = { ...props, chatId: null }
+    expect(renderChat({ ...fresh, defaultMode: Result.success("read_only") })).toContain('aria-label="Change permissions: Read only"')
+    expect(renderChat({ ...fresh, defaultMode: Result.initial() })).toContain("Loading chat…")
+    expect(renderChat({ ...fresh, defaultMode: Result.fail(new Error("Invalid permissions")) })).toContain('aria-label="Change permissions: Read only"')
+    expect(renderChat({ ...props, defaultMode: Result.success("full") })).toContain('aria-label="Change permissions: Read only"')
+  })
 
   it("sends once under the latest permissions after a delayed conflict, keeping the original message ID and content", async () => {
     const { chatId: sessionId, watched } = existingChat()

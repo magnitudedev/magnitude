@@ -52,6 +52,8 @@ export const RemoteMagnitudeRpcs = {
     browseDirectories: Configuration.browseDirectories,
     getNetworkAccess: Configuration.getNetworkAccess,
     getServerMachine: Configuration.getServerMachine,
+    getDefaultChatMode: Configuration.getDefaultChatMode,
+    setDefaultChatMode: Configuration.setDefaultChatMode,
     getOnboarding: Configuration.getOnboarding,
     completeOnboarding: Configuration.completeOnboarding,
   },

@@ -1,3 +1,4 @@
+import { AgentMode } from '@magnitudedev/acn-protocol/schemas/agent-event'
 import { Option, Schema } from 'effect'
 import { CustomModelsConfigSchema } from './custom-models'
 
@@ -183,6 +184,7 @@ export const MagnitudeConfigSchema = Schema.Struct({
   network: SerializableOptional(NetworkAccessConfigSchema),
   inference: SerializableOptional(InferenceConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),
+  defaultChatMode: SerializableOptional(AgentMode),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),
   onboarding: SerializableOptional(Schema.Literal("Pending", "Completed")),
   recentMentions: SerializableOptional(Schema.Array(Schema.String)),

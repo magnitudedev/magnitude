@@ -17,6 +17,8 @@ const permissions = {
   },
 } satisfies Record<AgentMode, { label: string; icon: typeof ShieldIcon; description: string }>
 
+export const permissionOptions = (["full", "read_only"] as const).map(value => ({ value, label: permissions[value].label }))
+
 export function PermissionsPicker({ mode, disabled, onChange }: {
   mode: AgentMode
   disabled: boolean
@@ -34,7 +36,7 @@ export function PermissionsPicker({ mode, disabled, onChange }: {
       <Popover.Positioner side="top" align="start" sideOffset={7} className="isolate z-50">
         <Popover.Popup className="chat-popover w-80 max-w-[var(--available-width)]" aria-label="Agent permissions">
           <div className="chat-popover-list">
-            {(["full", "read_only"] as const).map(key => {
+            {permissionOptions.map(({ value: key }) => {
               const option = permissions[key]
               return <button key={key} type="button" aria-pressed={mode === key} disabled={disabled}
                 onClick={() => {

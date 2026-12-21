@@ -39,6 +39,10 @@ const RegenerateNetworkApiKey = mutation(Rpcs.regenerateNetworkApiKey, (client) 
   synchronize: () => QueryClient.invalidate(GetNetworkAccess.match({})),
 });
 const GetServerMachine = query(Rpcs.getServerMachine, (client) => client.configuration.getServerMachine);
+const GetDefaultChatMode = query(Rpcs.getDefaultChatMode, (client) => client.configuration.getDefaultChatMode);
+const SetDefaultChatMode = mutation(Rpcs.setDefaultChatMode, (client) => client.configuration.setDefaultChatMode, {
+  synchronize: () => QueryClient.invalidate(GetDefaultChatMode.match({})),
+});
 const GetOnboarding = query(Rpcs.getOnboarding, (client) => client.configuration.getOnboarding);
 const CompleteOnboarding = mutation(Rpcs.completeOnboarding, (client) => client.configuration.completeOnboarding, {
   synchronize: () => QueryClient.invalidate(GetOnboarding.match({})),
@@ -58,6 +62,8 @@ export const Configuration = Group.make({
   SetNetworkAccess,
   RegenerateNetworkApiKey,
   GetServerMachine,
+  GetDefaultChatMode,
+  SetDefaultChatMode,
   GetOnboarding,
   CompleteOnboarding,
 });

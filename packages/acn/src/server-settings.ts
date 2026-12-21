@@ -6,6 +6,8 @@ import { homedir, networkInterfaces } from "node:os"
 import { dirname, isAbsolute, join, normalize, parse } from "node:path"
 import {
   Configuration,
+  emptySessionConfig,
+  type AgentMode,
   Files,
   Models,
   ServerSettingsFailed,
@@ -70,6 +72,8 @@ export interface ServerSettingsApi {
   readonly setNetworkAccess: (change: NetworkAccessChange) => Effect.Effect<void, ServerSettingsFailed>
   readonly regenerateNetworkApiKey: Effect.Effect<void, ServerSettingsFailed>
   readonly machine: Effect.Effect<ServerMachine>
+  readonly defaultChatMode: Effect.Effect<AgentMode, ServerSettingsFailed>
+  readonly setDefaultChatMode: (mode: AgentMode) => Effect.Effect<void, ServerSettingsFailed>
   readonly onboarding: Effect.Effect<OnboardingSettings, ServerSettingsFailed>
   readonly completeOnboarding: Effect.Effect<void, ServerSettingsFailed>
   readonly recentMentions: Effect.Effect<ReadonlyArray<string>, ServerSettingsFailed>
@@ -491,6 +495,16 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       Effect.zipRight(poke(Configuration.getNetworkAccess._tag)),
     ))),
     machine,
+    defaultChatMode: readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("defaultChatMode")).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error)
+        : Effect.succeed(result._tag === "Missing" ? emptySessionConfig.mode : Option.getOrElse(result.value.defaultChatMode, () => emptySessionConfig.mode))),
+      Effect.mapError(() => new ServerSettingsFailed({ message: "Couldn’t read default permissions. Check defaultChatMode in config.json." })),
+    ),
+    setDefaultChatMode: mode => writes.withPermits(1)(config.update(current => ({ ...current, defaultChatMode: Option.some(mode) }))).pipe(
+      Effect.mapError(() => new ServerSettingsFailed({ message: "Couldn’t save default permissions. Check access to config.json." })),
+      Effect.zipRight(poke(Configuration.getDefaultChatMode._tag)),
+    ),
     onboarding: readOnboarding,
     completeOnboarding: writes.withPermits(1)(config.update(current => ({ ...current, onboarding: Option.some("Completed" as const) }))).pipe(
       Effect.mapError(() => new ServerSettingsFailed({ message: "Onboarding could not be saved. Check access to the Magnitude configuration and try again." })),

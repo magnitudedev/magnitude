@@ -100,7 +100,15 @@ function ChatView({
   const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result
   const saved = Result.isSuccess(savedResult) ? savedResult.value : {}
 
-  const config = view?.config ?? draft.settings
+  const defaultMode = useAtomValue(client.Configuration.GetDefaultChatMode({})).result
+  const inheritsMode = id === null && draft.settings.mode === undefined
+  // Only a new, unmodified draft follows the global preference. Never infer full access
+  // from a failed settings read.
+  const config: SessionConfig = view?.config ?? {
+    ...draft.settings,
+    revision: 0,
+    mode: draft.settings.mode ?? (Result.isSuccess(defaultMode) ? defaultMode.value : "read_only"),
+  }
   const mode = config.mode
   // Recompute model defaults from the same watched preferences for rendering and sending.
   const selection = (prefs: SessionConfig) => {
@@ -304,7 +312,7 @@ function ChatView({
     && !terminalUnfit
     && view.transcript.entries.length > 2
     && view.context.used > (model.context_length || Infinity) * 0.85
-  const error = errorText(savedResult) ?? errorText(modelResult)
+  const error = errorText(savedResult) ?? errorText(modelResult) ?? (inheritsMode ? errorText(defaultMode) : null)
 
   const pickerModels: readonly PickerModel[] = models.map((m) => {
     const found = localFor(m.id)
@@ -322,7 +330,7 @@ function ChatView({
     }
   })
 
-  if (chatModelsPending({ servable: modelResult, local, defaults: savedResult, models, settled: modelsSettled.current })) {
+  if ((inheritsMode && Result.isInitial(defaultMode)) || chatModelsPending({ servable: modelResult, local, defaults: savedResult, models, settled: modelsSettled.current })) {
     return <ChatSkeleton />
   }
   modelsSettled.current = true
