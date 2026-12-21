@@ -1,6 +1,6 @@
 import { Rpc } from "@effect/rpc"
 import { Option, Schema } from "effect"
-import { replaySafe } from "../transport/recovery"
+import { atMostOnce, replaySafe } from "../transport/recovery"
 import { ServableModelsUnavailable } from "../errors"
 import { optional } from "../schemas/codec"
 import { BlobId, MessageId, SessionId, TurnId } from "../schemas/identifier"
@@ -13,7 +13,6 @@ import {
   BlobBytes,
   InvalidSessionRequest,
   ModelDefaultsFailed,
-  SessionConfigAck,
   SessionNotFound,
   SessionStorageFailed,
   SessionWatchEvent,
@@ -65,7 +64,7 @@ export const configPatch = (change: SessionConfigChange) => {
     case "reasoningEffort": return { reasoningEffort: Option.some(change.reasoningEffort) }
   }
 }
-export const SetSessionConfigPayload = Schema.Struct({ sessionId, expectedRevision: Schema.NonNegativeInt, change: SessionConfigChange })
+export const SetSessionConfigPayload = Schema.Struct({ sessionId, change: SessionConfigChange })
 export type SetSessionConfigPayload = typeof SetSessionConfigPayload.Type
 
 export const ModelDefaults = Schema.Struct({ reasoningEffort, settings: RequestedTurnSettings })
@@ -78,8 +77,8 @@ const text = Schema.String.pipe(Schema.maxLength(1_048_576))
 
 /**
  * A message to the session: it starts a turn when the session is idle, and joins the running turn
- * at its next step otherwise. Mode seeds a new session. On existing sessions it is only
- * an assertion of the permissions the sender saw, never a request to change them.
+ * at its next step otherwise. `mode` and `cwd` seed a new session and are never overwritten on
+ * existing sessions.
  */
 export const SendMessagePayload = Schema.Struct({
   sessionId,
@@ -89,7 +88,6 @@ export const SendMessagePayload = Schema.Struct({
   savedBlobs: Schema.Array(blobId).pipe(Schema.maxItems(20)),
   mode: AgentMode,
   cwd: optional(Schema.String.pipe(Schema.maxLength(4096))),
-  expectedRevision: Schema.NonNegativeInt,
   mentions: Schema.Array(RawMentionOccurrence).pipe(Schema.maxItems(50)),
   model,
   reasoningEffort,
@@ -142,7 +140,7 @@ export const Session = {
   /** Sends a message, creating the session with it when the session does not exist yet. */
   send: Rpc.make("SendMessage", {
     payload: SendMessagePayload,
-    success: SessionConfigAck,
+    success: Schema.Void,
     error: Schema.Union(InvalidSessionRequest, ServableModelsUnavailable, SessionStorageFailed),
   }).pipe(replaySafe),
   /** Ends the running step at once and delivers this pending message in the next one. */
@@ -165,9 +163,9 @@ export const Session = {
   }).pipe(replaySafe),
   setConfig: Rpc.make("SetSessionConfig", {
     payload: SetSessionConfigPayload,
-    success: SessionConfigAck,
+    success: Schema.Void,
     error: failures,
-  }).pipe(replaySafe),
+  }).pipe(atMostOnce),
   rename: Rpc.make("RenameSession", {
     payload: RenameSessionPayload,
     success: Schema.Void,

@@ -10,18 +10,20 @@ import { Configuration } from "./configuration"
 import { SetSessionConfigPayload } from "./session"
 
 describe("session configuration edits", () => {
-  it("requires a revision and one bounded change", () => {
+  it("requires one bounded change and marks SetSessionConfig atMostOnce", () => {
     const decode = Schema.decodeUnknownEither(SetSessionConfigPayload)
     const sessionId = "session"
     const change = { field: "mode", mode: "read_only" }
-    expect(decode({ sessionId, expectedRevision: 0, change })._tag).toBe("Right")
-    expect(decode({ sessionId, change })._tag).toBe("Left")
+    expect(decode({ sessionId, change })._tag).toBe("Right")
     for (const invalid of [
       {}, { field: "mode", mode: "unknown" },
       { field: "model", model: "x".repeat(1025) },
       { field: "reasoningEffort", reasoningEffort: "x".repeat(33) },
       { field: "model", model: "test", reasoningEffort: "x".repeat(33) },
-    ]) expect(decode({ sessionId, expectedRevision: 0, change: invalid })._tag).toBe("Left")
+    ]) expect(decode({ sessionId, change: invalid })._tag).toBe("Left")
+
+    const setConfig = AcnRpcGroup.requests.get("SetSessionConfig")!
+    expect(Context.getOption(setConfig.annotations, AcnRpcRecoveryPolicyTag)).toMatchObject({ _tag: "Some", value: "AtMostOnce" })
   })
 })
 

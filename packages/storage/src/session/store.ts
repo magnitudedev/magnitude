@@ -69,12 +69,7 @@ export class SessionStoreRejected extends Data.TaggedError("SessionStoreRejected
   readonly cause: ParseResult.ParseError
 }> {}
 
-/** Another writer changed the selections before this transaction could commit. */
-export class SessionConfigConflict extends Data.TaggedError("SessionConfigConflict")<{
-  readonly current: SessionConfig
-}> {}
-
-const sessionStoreErrors = [SessionConfigConflict, SessionStoreUnavailable, SessionStoreIncompatible, SessionStoreCorrupt, SessionStoreRejected] as const
+const sessionStoreErrors = [SessionStoreUnavailable, SessionStoreIncompatible, SessionStoreCorrupt, SessionStoreRejected] as const
 
 export type SessionStoreError = InstanceType<(typeof sessionStoreErrors)[number]>
 
@@ -100,7 +95,7 @@ export type SessionRecord = typeof SessionRecord.Type
  */
 export interface SessionStore {
   readonly session: (id: SessionId) => Pick<EventStore<AgentEvent, SessionStoreError>, "read"> & {
-    readonly commit: (events: readonly AgentEvent[], send?: { readonly expectedRevision: number; readonly config: SessionConfig }) => Effect.Effect<void, SessionStoreError>
+    readonly commit: (events: readonly AgentEvent[], config?: SessionConfig) => Effect.Effect<void, SessionStoreError>
   }
   readonly getConfig: (id: SessionId) => Effect.Effect<SessionConfig, SessionStoreError>
   readonly setConfig: (id: SessionId, config: SessionConfig) => Effect.Effect<void, SessionStoreError>

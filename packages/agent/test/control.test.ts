@@ -100,9 +100,9 @@ const until = (predicate: (view: SessionView) => boolean, within: Duration.Durat
     Effect.timeout(within),
   ))
 
-const send = (messageId: string, text: string, on = model, expectedRevision = messageId === "m1" ? 0 : 1, mode: "full" | "read_only" = "full") => Effect.flatMap(Sessions, (sessions) => sessions.send({
+const send = (messageId: string, text: string, on = model, mode: "full" | "read_only" = "full") => Effect.flatMap(Sessions, (sessions) => sessions.send({
   sessionId, messageId: MessageId.make(messageId), text, uploads: [], savedBlobs: [], mentions: [],
-  model: on, mode, cwd: Option.none(), expectedRevision, reasoningEffort: Option.none(), settings,
+  model: on, mode, cwd: Option.none(), reasoningEffort: Option.none(), settings,
 }))
 
 const streaming = (view: SessionView) => view.live.text.join("").length > 0 || view.transcript.entries.some((entry) => entry._tag === "step" && entry.parts.length > 0)
@@ -111,13 +111,13 @@ const partText = (parts: ReadonlyArray<{ readonly _tag: string; readonly text?: 
   parts.filter((p) => p._tag === "text").map((p) => p.text ?? "").join("")
 
 describe("session permissions", () => {
-  const config = (mode: "full" | "read_only", revision = 1) => ({ model: Option.some(model), mode, cwd: Option.some(expect.any(String)), revision, reasoningEffort: Option.none<string>() })
+  const config = (mode: "full" | "read_only") => ({ model: Option.some(model), mode, cwd: Option.some(expect.any(String)), reasoningEffort: Option.none<string>() })
   const database = (root: string) => new Database(join(makeGlobalStorage({ root }).paths.sessionsRoot, sessionId, "events.sqlite"), { readonly: true })
   const idle = (messages: number) => until(view => !view.session.running && view.session.messageCount === messages)
 
   it("persists idle selections without adding events or changing recency, and preserves them across rename and reopen", async () => {
     const { layer, root } = await harness([answers("Hello")])
-    const saved = { ...config("read_only", 3), model: Option.some(bigModel), reasoningEffort: Option.some("high") }
+    const saved = { ...config("read_only"), model: Option.some(bigModel), reasoningEffort: Option.some("high") }
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const sessions = yield* Sessions
       yield* send("m1", "First")
@@ -127,8 +127,8 @@ describe("session permissions", () => {
       try {
         const snapshot = () => db.query("SELECT updated_at, (SELECT count(*) FROM events) AS count FROM meta").get()
         const before = snapshot()
-        yield* sessions.setConfig({ sessionId, expectedRevision: 1, change: { field: "mode", mode: "read_only" } })
-        yield* sessions.setConfig({ sessionId, expectedRevision: 2, change: { field: "model", model: bigModel, reasoningEffort: saved.reasoningEffort } })
+        yield* sessions.setConfig({ sessionId, change: { field: "mode", mode: "read_only" } })
+        yield* sessions.setConfig({ sessionId, change: { field: "model", model: bigModel, reasoningEffort: saved.reasoningEffort } })
         yield* until(v => Option.contains(v.context.limit, 262144))
         expect((yield* idle(1)).config).toEqual(saved)
         expect(snapshot()).toEqual(before)
@@ -171,9 +171,9 @@ describe("session permissions", () => {
     try {
       const view = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         const sessions = yield* Sessions
-        yield* send("m1", "Check files", model, 0, initial)
+        yield* send("m1", "Check files", model, initial)
         yield* Deferred.await(reading).pipe(Effect.timeout("3 seconds"))
-        yield* sessions.setConfig({ sessionId, expectedRevision: 1, change: { field: "mode", mode: nextMode } })
+        yield* sessions.setConfig({ sessionId, change: { field: "mode", mode: nextMode } })
         yield* Deferred.succeed(resume, undefined)
         return yield* idle(1)
       }).pipe(Effect.provide(layer))))
@@ -219,8 +219,8 @@ describe("session permissions", () => {
   })
 
   it.each([
-    [{ mode: "plan", revision: 1 }, "newer_version"],
-    [{ mode: "full", revision: 1, future: true }, "newer_version"],
+    [{ mode: "plan" }, "newer_version"],
+    [{ mode: "full", future: true }, "newer_version"],
     [{}, "unreadable"],
   ] as const)("refuses unsupported or incomplete config %j without rewriting it", async (stored, reason) => {
     const { layer, root } = await harness([answers("Hello")])
@@ -252,19 +252,19 @@ describe("session permissions", () => {
       const pause = yield* pauseLookup(served, 2)
       yield* send("m1", "First")
       yield* pause.entered
-      const select = (expectedRevision: number, model: ServingModelId) => sessions.setConfig({
-        sessionId, expectedRevision, change: { field: "model", model, reasoningEffort: Option.none() },
+      const select = (nextModel: ServingModelId) => sessions.setConfig({
+        sessionId, change: { field: "model", model: nextModel, reasoningEffort: Option.none() },
       })
-      yield* select(1, bigModel)
+      yield* select(bigModel)
       yield* until(v => Option.contains(v.context.limit, 262144))
       yield* pause.release
       expect((yield* idle(1)).context.limit).toEqual(Option.some(262144))
       expect((yield* Ref.get(requests))[0]!.model).toEqual(Option.some(model))
 
       const slow = yield* pauseLookup(served, 1)
-      yield* select(2, model)
+      yield* select(model)
       yield* slow.entered
-      yield* select(3, bigModel)
+      yield* select(bigModel)
       yield* until(v => Option.contains(v.context.limit, 262144))
       yield* slow.release
       yield* Effect.yieldNow()
@@ -272,36 +272,34 @@ describe("session permissions", () => {
     }).pipe(Effect.provide(layer)))
   })
 
-  it("checks the stored revision in the same transaction as the message and refreshes on conflict", async () => {
+  it("tolerates legacy revision in meta.config and strips it cleanly on write", async () => {
     const { layer, root } = await harness([answers("Hello")])
-    await Effect.runPromise(Effect.gen(function* () {
-      yield* send("m1", "Hello")
-      yield* idle(1)
-      const db = new Database(join(makeGlobalStorage({ root }).paths.sessionsRoot, sessionId, "events.sqlite"))
-      try {
-        db.run("UPDATE meta SET config=json_set(config, '$.revision', 2, '$.mode', 'read_only')")
-        expect(yield* Effect.flip(send("m2", "Stale", bigModel))).toMatchObject({ reason: "config_changed" })
-        expect((yield* idle(1)).config).toEqual(config("read_only", 2))
-        expect(db.query("SELECT count(*) AS n FROM events WHERE type='message_sent'").get()).toEqual({ n: 1 })
-        yield* send("m2", "Retry", bigModel, 2, "read_only")
-        expect((yield* idle(2)).config).toMatchObject({ mode: "read_only", revision: 3 })
-      } finally { db.close() }
-    }).pipe(Effect.provide(layer)))
+    await Effect.runPromise(Effect.zipRight(send("m1", "Hello"), idle(1)).pipe(Effect.provide(layer)))
+    const db = new Database(join(makeGlobalStorage({ root }).paths.sessionsRoot, sessionId, "events.sqlite"))
+    try {
+      db.run("UPDATE meta SET config=json_set(config, '$.revision', 7, '$.mode', 'read_only')")
+      const reopened = await Effect.runPromise(idle(1).pipe(Effect.provide(layer)))
+      expect(reopened.config.mode).toBe("read_only")
+      await Effect.runPromise(Effect.flatMap(Sessions, s => s.setConfig({ sessionId, change: { field: "reasoningEffort", reasoningEffort: "high" } })).pipe(Effect.provide(layer)))
+      expect(db.query("SELECT json_extract(config, '$.revision') AS rev, json_extract(config, '$.mode') AS mode FROM meta").get()).toEqual({ rev: null, mode: "read_only" })
+    } finally { db.close() }
   })
 
-  it("rechecks permissions after a slow send finishes preparation", async () => {
+  it("never lets a slow send overwrite read_only permissions on an existing session", async () => {
     const { layer, served } = await harness([answers("Hello")])
     await Effect.runPromise(Effect.gen(function* () {
       const sessions = yield* Sessions
       yield* send("m1", "Hello")
       yield* idle(1)
       const pause = yield* pauseLookup(served, 1)
-      const delayed = yield* Effect.fork(Effect.flip(send("m2", "Slow")))
+      const delayed = yield* Effect.fork(send("m2", "Slow", bigModel, "full"))
       yield* pause.entered
-      yield* sessions.setConfig({ sessionId, expectedRevision: 1, change: { field: "mode", mode: "read_only" } })
+      yield* sessions.setConfig({ sessionId, change: { field: "mode", mode: "read_only" } })
       yield* pause.release
-      expect(yield* Fiber.join(delayed)).toMatchObject({ reason: "config_changed" })
-      expect((yield* idle(1)).config).toEqual(config("read_only", 2))
+      yield* Fiber.join(delayed)
+      const latest = yield* idle(2)
+      expect(latest.config.mode).toBe("read_only")
+      expect(latest.config.model).toEqual(Option.some(bigModel))
     }).pipe(Effect.provide(layer)))
   })
 
@@ -346,24 +344,17 @@ describe("session permissions", () => {
     }).pipe(Effect.provide(layer)))
   })
 
-  it("rejects stale writes and replayed grants but deduplicates accepted sends first", async () => {
+  it("deduplicates accepted sends and keeps single-field config updates isolated", async () => {
     const { layer } = await harness([answers("Done")])
     await Effect.runPromise(Effect.gen(function* () {
       const sessions = yield* Sessions
-      yield* send("m1", "Hello", model, 0, "read_only")
+      yield* send("m1", "Hello", model, "read_only")
       yield* idle(1)
-      const grant = { sessionId, expectedRevision: 1, change: { field: "mode", mode: "full" } } as const
-      yield* sessions.setConfig(grant)
-      yield* sessions.setConfig({ sessionId, expectedRevision: 2, change: { field: "mode", mode: "read_only" } })
-      expect(yield* Effect.flip(sessions.setConfig(grant))).toMatchObject({ reason: "config_changed" })
-      expect(yield* Effect.flip(send("m2", "stale", model, 2))).toMatchObject({ reason: "config_changed" })
-      expect(yield* Effect.flip(send("m2", "wrong mode", model, 3))).toMatchObject({ reason: "config_changed" })
-      expect(yield* send("m1", "Hello")).toEqual({ sessionId, revision: 3 })
-      const edits = yield* Effect.all(["high", "off"].map(reasoningEffort => Effect.either(
-        sessions.setConfig({ sessionId, expectedRevision: 3, change: { field: "reasoningEffort", reasoningEffort } })
-      )), { concurrency: "unbounded" })
-      expect(edits.map(e => e._tag).sort()).toEqual(["Left", "Right"])
-      expect((yield* idle(1)).config).toMatchObject({ mode: "read_only", revision: 4 })
+      yield* sessions.setConfig({ sessionId, change: { field: "reasoningEffort", reasoningEffort: "high" } })
+      yield* send("m1", "Hello", bigModel, "full")
+      const after = yield* idle(1)
+      expect(after.config.mode).toBe("read_only")
+      expect(after.config.reasoningEffort).toEqual(Option.some("high"))
     }).pipe(Effect.provide(layer)))
   })
 
@@ -371,10 +362,10 @@ describe("session permissions", () => {
     const { layer, requests } = await harness([answers("Done")])
     const turn = (n: number, mode: "full" | "read_only") => Effect.runPromise(Effect.gen(function* () {
       const sessions = yield* Sessions
-      if (n === 3) yield* sessions.setConfig({ sessionId, expectedRevision: 1, change: { field: "mode", mode } })
-      yield* sessions.send({ sessionId, expectedRevision: n === 1 ? 0 : n === 2 ? 1 : 2, messageId: MessageId.make(`m${n}`), text: `Message ${n}`, uploads: [], savedBlobs: [], mentions: [],
+      if (n === 3) yield* sessions.setConfig({ sessionId, change: { field: "mode", mode } })
+      yield* sessions.send({ sessionId, messageId: MessageId.make(`m${n}`), text: `Message ${n}`, uploads: [], savedBlobs: [], mentions: [],
         model, mode, cwd: Option.none(), reasoningEffort: Option.none(), settings })
-      expect((yield* idle(n)).config).toEqual(config(mode, n === 3 ? 2 : 1))
+      expect((yield* idle(n)).config).toEqual(config(mode))
     }).pipe(Effect.provide(layer)))
     await turn(1, "read_only")
     await turn(2, "read_only")
@@ -810,7 +801,7 @@ describe("turn control", () => {
           savedBlobs: [],
           mentions: [],
           model,
-          mode: "full", cwd: Option.none(), expectedRevision: 0, reasoningEffort: Option.none(),
+          mode: "full", cwd: Option.none(), reasoningEffort: Option.none(),
           settings,
         }),
         sessions.send({
@@ -821,7 +812,7 @@ describe("turn control", () => {
           savedBlobs: [],
           mentions: [],
           model: bigModel,
-          mode: "full", cwd: Option.none(), expectedRevision: 0, reasoningEffort: Option.none(),
+          mode: "full", cwd: Option.none(), reasoningEffort: Option.none(),
           settings,
         }),
       ], { concurrency: "unbounded" })

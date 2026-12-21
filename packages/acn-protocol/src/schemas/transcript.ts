@@ -136,10 +136,9 @@ export const SessionConfig = Schema.Struct({
   reasoningEffort: optional(ResponseReasoningEffort),
   mode: AgentMode,
   cwd: optional(DirectoryPathSchema),
-  revision: Schema.NonNegativeInt,
 })
 export type SessionConfig = typeof SessionConfig.Type
-export const emptySessionConfig = Schema.decodeSync(SessionConfig)({ mode: "full", revision: 0 })
+export const emptySessionConfig = Schema.decodeSync(SessionConfig)({ mode: "full" })
 
 export const SessionView = Schema.Struct({
   config: SessionConfig,

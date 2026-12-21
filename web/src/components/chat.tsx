@@ -9,7 +9,6 @@ import {
   configPatch,
   type SessionConfig,
   type SessionConfigChange,
-  type SessionConfigAck,
   type SessionId,
   type StoredFile,
   type UserEntry,
@@ -27,7 +26,6 @@ import {
   mergeDrafts,
   restoreToDraft,
   selectedSession,
-  sessionConfigSave,
   sessionDraft,
   sessionRequestSettings,
   sessionSend,
@@ -42,7 +40,6 @@ import { SkeletonLine } from "./page-skeletons"
 import { errorText, none, number, value } from "./chat/shared"
 import { ChatTitle } from "./chat/chat-title"
 import { PermissionsPicker } from "./chat/permissions-picker"
-import { acknowledged, configConflict, sendWithLatestConfig } from "./chat/send"
 import { Composer } from "./chat/composer"
 import { readLastFolder, saveLastFolder } from "./chat/folder"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
@@ -128,7 +125,6 @@ function ChatView({
   const config: SessionConfig = view?.config ?? {
     ...draft.settings,
     cwd: Option.none(),
-    revision: 0,
     mode: draft.settings.mode ?? (Result.isSuccess(defaultMode) ? defaultMode.value : "read_only"),
   }
   const mode = config.mode
@@ -148,9 +144,8 @@ function ChatView({
     return { model, modelId, selected, settingsValid, request }
   }
   const { model, modelId, selected, settingsValid, request } = selection(config)
-  const configSave = sessionConfigSave(id)
-  const saveConfig = useAtomSet(configSave, { mode: "promiseExit" })
-  const saveState = useAtomValue(configSave)
+  const saveConfig = useAtomSet(client.Session.SetSessionConfig, { mode: "promiseExit" })
+  const saveState = useAtomValue(client.Session.SetSessionConfig)
 
   const modelLabel = (servedId: string) => {
     const found = models.find((m) => m.id === servedId)
@@ -165,29 +160,18 @@ function ChatView({
   const withdraw = useAtomSet(client.Session.WithdrawMessage, { mode: "promise" })
   const input = useRef<HTMLTextAreaElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
-  const [notice, setNotice] = useState<string | { status: string } | null>(null)
-  const isStatus = notice !== null && typeof notice === "object"
+  const [notice, setNotice] = useState<string | null>(null)
   const failed = (result: Result.Result<unknown, unknown>) => {
-    const conflict = configConflict(result)
-    if (conflict) setNotice({ status: conflict.message })
-    else setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
-  }
-  // An RPC can finish before the watch delivers its patch, including a conflict
-  // reported by another client. Keep all composers on the watched revision.
-  const awaitingWatch = (state: Result.Result<SessionConfigAck, unknown>) => {
-    if (state.waiting) return true
-    const ack = acknowledged(state)
-    return ack?.sessionId === id && ack.revision > (view?.config.revision ?? 0)
+    setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
   }
   const [submitting, setSubmitting] = useState(false)
-  const changing = submitting || (id !== null && !view) || awaitingWatch(saveState) || awaitingWatch(sendState)
+  const changing = submitting || (id !== null && !view) || saveState.waiting || sendState.waiting
   const patch = (change: SessionConfigChange) => {
     if (changing) return
     if (id === null) {
       setDraft({ ...draft, settings: { ...draft.settings, ...configPatch(change) } })
     } else if (view) {
-      if (isStatus) setNotice(null)
-      void saveConfig({ mutation: client.Session.SetSessionConfig, expectedRevision: view.config.revision, change })
+      void saveConfig({ sessionId: id, change })
         .then(exit => { if (exit._tag === "Failure") failed(Result.fromExit(exit)) })
     }
   }
@@ -232,10 +216,9 @@ function ChatView({
       return
     }
     if (!canSend || !request) return
-    if (isStatus) setNotice(null)
     const sessionId = id ?? Effect.runSync(generateSessionId)
     const current = registry.get(draftAtom)
-    const payload = Effect.runSync(sessionSend(sessionId, current, { ...request, mode, cwd, expectedRevision: config.revision }))
+    const payload = Effect.runSync(sessionSend(sessionId, current, { ...request, mode, cwd }))
     if (id === null) saveLastFolder(cwd)
     follow.current = true
     if (scroller.current) {
@@ -246,18 +229,8 @@ function ChatView({
     setDraft({ ...emptyDraft, settings: current.settings, ...(current.cwd !== undefined ? { cwd: current.cwd } : {}) })
     setSubmitting(true)
     try {
-      const changedMode = await sendWithLatestConfig({
-        registry, watch, payload, send, lastSend: sendState,
-        resolve: prefs => {
-          const next = selection(prefs)
-          if (!next.request) throw new Error("Choose an available model to send this message.")
-          if (!next.model?.architecture.input_modalities.includes("image") && hasPendingImageUpload(current.uploads)) {
-            throw new Error("This model cannot view images. Choose a vision model or remove the attached image.")
-          }
-          return next.request
-        },
-      })
-      if (changedMode) setNotice({ status: `Permissions changed to ${changedMode === "read_only" ? "Read only" : "Full access"} in another window.` })
+      const exit = await send(payload)
+      if (exit._tag === "Failure") throw new Error(errorText(Result.fromExit(exit)) ?? "Could not send message.")
       if (!id) {
         setDraft(latest => ({ ...latest, settings: emptyDraft.settings }))
         // A new conversation opens only while the new-chat view is still the one shown.
@@ -413,8 +386,8 @@ function ChatView({
           </div>
           <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
             {(notice || error) && (
-              <div role={isStatus ? "status" : "alert"} className={`mb-3 flex items-start justify-between gap-3 text-xs leading-5 ${isStatus ? "text-slate-500" : "text-red-600 dark:text-red-400"}`}>
-                <span>{isStatus ? notice.status : notice ?? error}</span>
+              <div role="alert" className="mb-3 flex items-start justify-between gap-3 text-xs leading-5 text-red-600 dark:text-red-400">
+                <span>{notice ?? error}</span>
                 <button type="button" aria-label="Dismiss notice" onClick={() => setNotice(null)}><XIcon /></button>
               </div>
             )}

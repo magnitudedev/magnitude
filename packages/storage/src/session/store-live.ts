@@ -11,7 +11,6 @@ import { enableWal, type SqliteCheckpointIncomplete, type SqliteWalRefused, tran
 import { type SqliteBinding, type SqliteConnection, SqliteDriver, type SqliteDriverError } from "../sqlite/driver"
 import { committedRecord } from "./record"
 import {
-  SessionConfigConflict,
   SessionRecord,
   SessionStore,
   SessionStoreCorrupt,
@@ -80,7 +79,7 @@ const upgrades: Upgrades<typeof sessionStoreVersion> = [{
     yield* db.execute("ALTER TABLE meta RENAME TO legacy_meta")
     yield* db.execute(metaV2)
     yield* db.execute(`INSERT INTO meta(id,title,message_count,created_at,updated_at,config)
-      SELECT id,title,message_count,created_at,updated_at,json_insert(?, '$.mode','full','$.revision',0) FROM legacy_meta`, [config ?? "{}"])
+      SELECT id,title,message_count,created_at,updated_at,json_insert(?, '$.mode','full') FROM legacy_meta`, [config ?? "{}"])
     yield* db.execute("DROP TABLE legacy_meta")
     // Pre-selection chats used the last step's thinking level until a model was chosen.
     yield* db.execute(`UPDATE meta SET config=json_insert(config, '$.reasoningEffort', last.effort)
@@ -104,9 +103,11 @@ const readMeta = "SELECT title, message_count, created_at, updated_at, reply_id,
 
 const configJson = Schema.parseJson(SessionConfig)
 const configRow = Schema.Struct({ config: Schema.parseJson(Schema.Record({ key: Schema.String, value: Schema.Unknown })) })
+// Older v2 sessions stored a `revision` counter in `meta.config`; tolerate and strip it on read.
+const legacyConfigKeys = new Set(["revision"])
 const decodeConfig = (row: unknown) => Effect.gen(function* () {
   const { config } = yield* Schema.decodeUnknown(configRow)(row).pipe(Effect.catchAll(corrupt))
-  if (Object.keys(config).some(key => !Object.hasOwn(SessionConfig.fields, key)) ||
+  if (Object.keys(config).some(key => !Object.hasOwn(SessionConfig.fields, key) && !legacyConfigKeys.has(key)) ||
       (typeof config.mode === "string" && !Schema.is(SessionConfig.fields.mode)(config.mode))) {
     return yield* new SessionStoreIncompatible({ reason: { _tag: "NewerConfig" } })
   }
@@ -116,12 +117,6 @@ const readConfig = (db: SqliteConnection) => db.query("SELECT config FROM meta W
   Effect.catchAll(error => unavailable(error)), Effect.flatMap(rows => decodeConfig(rows[0])),
 )
 
-// Always called within BEGIN IMMEDIATE. No other writer can change this row until commit.
-const compareConfig = (db: SqliteConnection, revision: number) => Effect.gen(function* () {
-  const current = yield* readConfig(db)
-  if (current.revision !== revision) return yield* new SessionConfigConflict({ current })
-  return current
-})
 const writeConfig = (db: SqliteConnection, config: SessionConfig) =>
   Effect.flatMap(Schema.encode(configJson)(config), json =>
     db.execute("UPDATE meta SET config = ? WHERE id = 1", [json])).pipe(Effect.asVoid)
@@ -247,30 +242,27 @@ export const SessionStoreLive = Layer.scoped(
     return SessionStore.of({
       directory,
       getConfig: (id) => use(id, readConfig),
-      setConfig: (id, config) => atomically(id, db => Effect.zipRight(
-        compareConfig(db, config.revision - 1), writeConfig(db, config),
-      )),
+      setConfig: (id, config) => atomically(id, db => writeConfig(db, config)),
       session: (id) => ({
-        commit: (events, send) => Effect.gen(function* () {
+        commit: (events, config) => Effect.gen(function* () {
           const rows = yield* Effect.forEach(events, encodeEvent)
           yield* atomically(id, (db) => Effect.gen(function* () {
             const previous = yield* recordOf(id, db)
-            const next = committedRecord(id, previous, events, Option.getOrElse(send?.config.cwd ?? Option.none(), () => defaultCwd))
+            const next = committedRecord(id, previous, events, Option.getOrElse(config?.cwd ?? Option.none(), () => defaultCwd))
             const statements: Statement[] = rows.map((row) => [append, [row.type, row.version, row.created_at, row.data]])
             if (Option.isSome(next)) {
               const encoded = yield* Schema.encode(SessionRecord)(next.value)
               if (Option.isNone(previous)) {
-                if (!send) return yield* Effect.dieMessage("A session must start with an explicit configuration")
-                const json = yield* Schema.encode(configJson)(send.config)
+                if (!config) return yield* Effect.dieMessage("A session must start with an explicit configuration")
+                const json = yield* Schema.encode(configJson)(config)
                 statements.push([createMeta, [encoded.title, encoded.messageCount, encoded.time.created, encoded.time.updated, json]])
               } else {
-                if (send) {
-                  const current = yield* compareConfig(db, send.expectedRevision)
-                  if (current.mode !== send.config.mode || events.some(event => event._tag === "session_started")) {
-                    return yield* new SessionConfigConflict({ current })
-                  }
-                  if (current.revision !== send.config.revision) {
-                    yield* writeConfig(db, { ...send.config, mode: current.mode, cwd: current.cwd })
+                if (config) {
+                  const current = yield* readConfig(db)
+                  // A message send never overwrites permissions (`mode`) or the immutable working folder (`cwd`).
+                  if (!Option.getEquivalence<string>((a, b) => a === b)(current.model, config.model) ||
+                      !Option.getEquivalence<string>((a, b) => a === b)(current.reasoningEffort, config.reasoningEffort)) {
+                    yield* writeConfig(db, { ...config, mode: current.mode, cwd: current.cwd })
                   }
                 }
                 statements.push([writeMeta, [encoded.title, encoded.messageCount, encoded.time.updated]])

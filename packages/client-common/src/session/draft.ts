@@ -83,7 +83,7 @@ export const sessionDraft = Atom.family((id: SessionId | null) => Atom.keepAlive
 export const sessionSend = (
   sessionId: SessionId,
   draft: SessionDraft,
-  request: { readonly expectedRevision: number; readonly mode: AgentMode; readonly cwd?: string; readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
+  request: { readonly mode: AgentMode; readonly cwd?: string; readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
 ): Effect.Effect<SendMessagePayload> =>
   Effect.map(generateMessageId, (messageId) => ({
     sessionId,
@@ -94,7 +94,6 @@ export const sessionSend = (
     mentions: draft.mentions,
     mode: request.mode,
     cwd: Option.fromNullable(request.cwd ?? draft.cwd),
-    expectedRevision: request.expectedRevision,
     model: request.model,
     reasoningEffort: request.reasoningEffort,
     settings: request.settings,

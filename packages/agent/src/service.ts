@@ -23,7 +23,7 @@ import {
   SubscriptionRef,
 } from "effect"
 import type { Closure, EngineClosed, EventSettlementError } from "@magnitudedev/event-engine"
-import { configPatch, ServableModelsUnavailable, type RequestedTurnSettings, type SendMessagePayload, type SessionConfigAck, type SetSessionConfigPayload } from "@magnitudedev/acn-protocol"
+import { configPatch, ServableModelsUnavailable, type RequestedTurnSettings, type SendMessagePayload, type SetSessionConfigPayload } from "@magnitudedev/acn-protocol"
 import type { GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { BlobId, MessageId, SessionId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import { DirectoryPathSchema, type DirectoryPath } from "@magnitudedev/acn-protocol/schemas/paths"
@@ -68,11 +68,11 @@ type Failures = SessionNotFound | InvalidSessionRequest | SessionStorageFailed
 
 export interface Sessions {
   readonly list: (offset: number, limit: number) => Effect.Effect<SessionPage, SessionStorageFailed>
-  readonly send: (request: SendRequest) => Effect.Effect<SessionConfigAck, InvalidSessionRequest | ServableModelsUnavailable | SessionStorageFailed>
+  readonly send: (request: SendRequest) => Effect.Effect<void, InvalidSessionRequest | ServableModelsUnavailable | SessionStorageFailed>
   readonly sendNow: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<void, Failures>
   readonly withdraw: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<WithdrawnMessage, Failures>
   readonly stop: (sessionId: SessionId, turnId: TurnId) => Effect.Effect<ReadonlyArray<WithdrawnMessage>, Failures>
-  readonly setConfig: (request: SetSessionConfigPayload) => Effect.Effect<SessionConfigAck, Failures>
+  readonly setConfig: (request: SetSessionConfigPayload) => Effect.Effect<void, Failures>
   readonly rename: (sessionId: SessionId, from: string, title: string) => Effect.Effect<void, Failures>
   readonly remove: (sessionId: SessionId) => Effect.Effect<void, SessionStorageFailed>
   readonly watch: (sessionId: SessionId) => Stream.Stream<SessionWatchEvent, SessionNotFound | SessionStorageFailed>
@@ -95,7 +95,6 @@ export const AgentEngineDefinition = AgentEngine.make({
 
 const storageFailed = (error: SessionStoreError): SessionStorageFailed => {
   switch (error._tag) {
-    case "SessionConfigConflict":
     case "SessionStoreUnavailable":
       return new SessionStorageFailed({ reason: "unavailable" })
     case "SessionStoreCorrupt":
@@ -106,9 +105,6 @@ const storageFailed = (error: SessionStoreError): SessionStorageFailed => {
       return new SessionStorageFailed({ reason: "unwritable" })
   }
 }
-
-const conflict = (sessionId: SessionId, revision: number) =>
-  new InvalidSessionRequest({ reason: "config_changed", detail: Option.none(), currentConfig: { sessionId, revision } })
 
 const invalid = (reason: InvalidSessionReason, detail?: string) => new InvalidSessionRequest({ reason, detail: Option.fromNullable(detail) })
 
@@ -263,7 +259,6 @@ const rateLimitTriggers = (
 interface AcceptedSend {
   readonly step: StepConfig
   readonly preferences: SessionConfig
-  readonly expectedRevision: number
 }
 
 interface Instance {
@@ -379,7 +374,7 @@ export const SessionsLive = Layer.scoped(
               const message = events.find(event => event._tag === "message_sent")
               if (message) {
                 const next = Option.getOrThrow(yield* Ref.getAndSet(pendingSend, Option.none()))
-                yield* log.commit(events, { expectedRevision: next.expectedRevision, config: next.preferences })
+                yield* log.commit(events, next.preferences)
                 pendingSteps.set(message.messageId, next.step)
                 yield* Ref.set(config, Option.some(next.step))
                 yield* SubscriptionRef.set(contextLimit, next.step.capabilities.contextLength)
@@ -518,13 +513,6 @@ export const SessionsLive = Layer.scoped(
       return servedCapabilities(found)
     }).pipe(Effect.catchTag("ModelRejected", (error) => Effect.fail(invalid(error.reason))))
 
-    const refreshConflict = (instance: Instance, sessionId: SessionId, latest: SessionConfig) => Effect.gen(function* () {
-      yield* SubscriptionRef.set(instance.contextLimit, Option.none())
-      yield* SubscriptionRef.set(instance.preferences, latest)
-      yield* instance.refresh(latest)
-      return conflict(sessionId, latest.revision)
-    })
-
     const listed = (record: SessionRecord): Effect.Effect<SessionPage["sessions"][number]> =>
       Effect.gen(function* () {
         const active = yield* instances.current(record.id)
@@ -542,8 +530,7 @@ export const SessionsLive = Layer.scoped(
 
       send: (request) => withSession(request.sessionId, (instance) => Effect.gen(function* () {
         const current = yield* instance.facade.queries.states.get()
-        const ack = (config: SessionConfig) => ({ sessionId: request.sessionId, revision: config.revision })
-        if (Commands.sent(current, request.messageId)) return ack(yield* SubscriptionRef.get(instance.preferences))
+        if (Commands.sent(current, request.messageId)) return
         const capabilities = yield* capabilitiesOf(request.model, request.reasoningEffort)
         const directory = store.directory(request.sessionId)
         const creatingNow = !exists(current.session)
@@ -568,42 +555,35 @@ export const SessionsLive = Layer.scoped(
         }).pipe(Effect.provide(platform))
 
         const params = toGenerationParams(request.reasoningEffort, request.settings)
-        // Serialize only acceptance with preference edits. Uploads and capability lookups
-        // must never delay a revocation. A replay wins over revision checking.
-        const outcome = yield* instance.acceptance.withPermits(1)(Effect.gen(function* () {
+        // Serialize only acceptance with preference edits so a slow send never overwrites
+        // permissions (`mode`) or `cwd` on an existing session.
+        yield* instance.acceptance.withPermits(1)(Effect.gen(function* () {
           const latest = yield* instance.facade.queries.states.get()
           const prefs = yield* SubscriptionRef.get(instance.preferences)
-          if (Commands.sent(latest, request.messageId)) return { accepted: false, config: prefs }
+          if (Commands.sent(latest, request.messageId)) return false
           const creating = !exists(latest.session)
-          if (request.expectedRevision !== prefs.revision || (!creating && request.mode !== prefs.mode)) {
-            return yield* conflict(request.sessionId, prefs.revision)
-          }
-          const changed = !Option.contains(prefs.model, request.model) ||
-            !Option.getEquivalence<string>((a, b) => a === b)(prefs.reasoningEffort, request.reasoningEffort)
           const config: SessionConfig = {
-            model: Option.some(request.model), reasoningEffort: request.reasoningEffort,
+            model: Option.some(request.model),
+            reasoningEffort: request.reasoningEffort,
             mode: creating ? request.mode : prefs.mode,
             cwd: creating ? Option.some(workingDirectory) : prefs.cwd,
-            revision: prefs.revision + (creating || changed ? 1 : 0),
           }
           const accepted = yield* decide(instance, request.sessionId, instance.facade.mutations.run(Commands.send({
             messageId: request.messageId, parts: materialized.parts,
             onAccept: Ref.set(instance.pendingSend, Option.some({
-              step: { model: request.model, params, capabilities }, preferences: config, expectedRevision: request.expectedRevision,
+              step: { model: request.model, params, capabilities }, preferences: config,
             })),
-          })).pipe(Effect.catchTag("SessionConfigConflict", error =>
-            Effect.map(refreshConflict(instance, request.sessionId, error.current), Either.left))))
+          })))
           if (creating && accepted) yield* listChanged
-          return { accepted, config }
+          return accepted
         })).pipe(
-          Effect.onExit(exit => Exit.isFailure(exit) || !exit.value.accepted
+          Effect.onExit(exit => Exit.isFailure(exit) || !exit.value
             ? removeBlobs(directory, materialized.createdBlobIds).pipe(Effect.provide(platform))
             : Effect.void),
           // Once committed, the message owns its blobs even if the RPC disconnects.
           Effect.uninterruptible,
           Effect.catchTag("SessionNotFound", () => Effect.fail(new SessionStorageFailed({ reason: "unavailable" }))),
         )
-        return ack(outcome.config)
       }).pipe(
         Effect.catchTag("AttachmentRejected", (error) => Effect.fail(invalid("blob_rejected", error.detail))),
       )),
@@ -628,22 +608,15 @@ export const SessionsLive = Layer.scoped(
         decide(instance, sessionId, instance.facade.mutations.run(Commands.stop(turnId))),
       )),
 
-      setConfig: ({ sessionId, change, expectedRevision }) => withSession(sessionId, instance =>
+      setConfig: ({ sessionId, change }) => withSession(sessionId, instance =>
         instance.acceptance.withPermits(1)(Effect.gen(function* () {
           yield* existing(instance, sessionId)
           const current = yield* SubscriptionRef.get(instance.preferences)
-          if (expectedRevision !== current.revision) return yield* conflict(sessionId, current.revision)
-          const revision = current.revision + 1
-          const next = { ...current, ...configPatch(change), revision }
-          yield* store.setConfig(sessionId, next).pipe(
-            Effect.catchAll((error): Effect.Effect<never, InvalidSessionRequest | SessionStorageFailed> => error._tag === "SessionConfigConflict"
-              ? Effect.flatMap(refreshConflict(instance, sessionId, error.current), Effect.fail)
-              : Effect.fail(storageFailed(error))),
-          )
+          const next: SessionConfig = { ...current, ...configPatch(change) }
+          yield* store.setConfig(sessionId, next).pipe(Effect.mapError(storageFailed))
           if (change.field === "model") yield* SubscriptionRef.set(instance.contextLimit, Option.none())
           yield* SubscriptionRef.set(instance.preferences, next)
           if (change.field === "model" || Option.isNone(yield* SubscriptionRef.get(instance.contextLimit))) yield* instance.refresh(next)
-          return { sessionId, revision }
         }).pipe(Effect.uninterruptible))),
 
       rename: (sessionId, from, title) => withSession(sessionId, (instance) => Effect.gen(function* () {

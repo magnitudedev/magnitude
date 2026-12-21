@@ -48,7 +48,6 @@ export * from "./application/service-client"
 export * from "./application/router"
 export { hostlessApplication } from "./state/client-services"
 
-export * from "./session/config"
 export * from "./session/draft"
 export * from "./session/models"
 export * from "./session/model-defaults"
