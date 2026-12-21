@@ -3,8 +3,9 @@ import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { describe, expect, test } from "vitest"
+import { FileSystem } from "@effect/platform/FileSystem"
 import { BunCommandExecutor, BunFileSystem, BunPath } from "@effect/platform-bun"
-import { Effect, Either, Layer, Option } from "effect"
+import { Deferred, Effect, Either, Fiber, Layer, Option, Ref, TestClock, TestContext } from "effect"
 import { DirectoryPathSchema } from "@magnitudedev/acn-protocol"
 import { FileMentionSearcher, FileMentionSearcherLive, makeFileMentionSearcherLayer } from "./file-mention-searcher"
 import { FileSystemManagerLive } from "./file-system-manager"
@@ -207,6 +208,65 @@ describe("writeFile", () => {
     const stale = await save("three\n", "one\n")
     expect(Either.isLeft(stale) && stale.left._tag).toBe("FileChangedOnDisk")
     expect(await readFile(join(cwd, "notes.md"), "utf8")).toBe("one\ntwo\n")
+  })
+
+  test("two saves from the same version cannot both commit", async () => {
+    const cwd = await makeCwd()
+    const path = join(cwd, "notes.md")
+    await writeFile(path, "original\n")
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const firstAtRename = yield* Deferred.make<void>()
+      const secondStaged = yield* Deferred.make<void>()
+      const contents = yield* Ref.make<Uint8Array>(new TextEncoder().encode("original\n"))
+      const controlledFiles = Layer.effect(FileSystem, Effect.gen(function* () {
+        const fs = yield* FileSystem
+        let opened = 0
+        let renames = 0
+        return {
+          ...fs,
+          // Keep the conflict check synchronous so the clock controls the order of commits.
+          readFile: (file: string) => file === path ? Ref.get(contents) : fs.readFile(file),
+          open: (...args: Parameters<FileSystem["open"]>) => Effect.suspend(() => {
+            if (++opened !== 2) return fs.open(...args)
+            return Effect.addFinalizer(() => Deferred.succeed(secondStaged, undefined)).pipe(
+              Effect.zipRight(fs.open(...args)),
+            )
+          }),
+          rename: (from: string, to: string) => Effect.gen(function* () {
+            if (++renames === 1) {
+              yield* Deferred.succeed(firstAtRename, undefined)
+              yield* Effect.sleep("1 second")
+            }
+            const bytes = yield* fs.readFile(from)
+            yield* fs.rename(from, to)
+            yield* Ref.set(contents, bytes)
+          }),
+        }
+      })).pipe(Layer.provide(BunFileSystem.layer))
+      const fileServices = Layer.mergeAll(platform, controlledFiles)
+      const searcher = FileMentionSearcherLive.pipe(Layer.provide(Layer.mergeAll(
+        FileSystemManagerLive.pipe(Layer.provide(fileServices)),
+        fileServices,
+      )))
+
+      yield* Effect.gen(function* () {
+        const service = yield* FileMentionSearcher
+        const save = (content: string) => Effect.either(service.writeFile(DirectoryPathSchema.make(cwd), {
+          path: "notes.md", content, baseSha256: hash("original\n"),
+        }))
+        const first = yield* Effect.fork(save("first edit\n"))
+        yield* Deferred.await(firstAtRename)
+        const second = yield* Effect.fork(save("second edit\n"))
+        yield* Deferred.await(secondStaged)
+        yield* TestClock.adjust("1 second")
+
+        expect(Either.isRight(yield* Fiber.join(first))).toBe(true)
+        const stale = yield* Fiber.join(second)
+        expect(Either.isLeft(stale) && stale.left._tag).toBe("FileChangedOnDisk")
+      }).pipe(Effect.provide(searcher))
+    }).pipe(Effect.provide(TestContext.TestContext)))
+    expect(await readFile(path, "utf8")).toBe("first edit\n")
   })
 
   test("keeps a file's Windows line endings, byte-order mark and permissions", async () => {

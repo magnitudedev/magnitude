@@ -170,6 +170,22 @@ export const FileSystemManagerLive: Layer.Layer<
     const fs = yield* FileSystem.FileSystem
     const paths = yield* Path.Path
     const homeDirectory = process.env.HOME ?? process.env.USERPROFILE ?? null
+    const writeCommits = new Map<string, { readonly semaphore: Effect.Semaphore; users: number }>()
+
+    const withWriteCommit = <E>(destination: string, commit: Effect.Effect<void, E>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const lock = writeCommits.get(destination) ?? { semaphore: Effect.unsafeMakeSemaphore(1), users: 0 }
+          lock.users += 1
+          writeCommits.set(destination, lock)
+          return lock
+        }),
+        (lock) => lock.semaphore.withPermits(1)(commit),
+        (lock) => Effect.sync(() => {
+          lock.users -= 1
+          if (lock.users === 0) writeCommits.delete(destination)
+        }),
+      )
 
     const unavailable = (path: string) => (_error: PlatformError) =>
       new FileSystemUnavailable({ path })
@@ -404,9 +420,19 @@ export const FileSystemManagerLive: Layer.Layer<
           }).pipe(
             Effect.flatMap((file) => file.writeAll(bytes).pipe(Effect.zipRight(file.sync))),
           )).pipe(fileErrors(path))
-          const commit = fs.rename(temp, absolute).pipe(fileErrors(path))
+          const commit = Effect.gen(function* () {
+            // Lock the directory entry being replaced, including when its parent was opened through an alias.
+            const parent = yield* fs.realPath(paths.dirname(absolute)).pipe(fileErrors(path))
+            const resolved = paths.join(parent, paths.basename(absolute))
+            const destination = process.platform === "darwin" || process.platform === "win32"
+              ? resolved.normalize("NFC").toLowerCase()
+              : resolved
+            // Once the rename starts, hold the lock until the filesystem finishes it.
+            yield* withWriteCommit(destination, (options?.guard ?? Effect.void).pipe(
+              Effect.zipRight(fs.rename(temp, absolute).pipe(fileErrors(path), Effect.uninterruptible)),
+            ))
+          })
           yield* stage.pipe(
-            Effect.zipRight(options?.guard ?? Effect.void),
             Effect.zipRight(commit),
             Effect.ensuring(fs.remove(temp, { force: true }).pipe(Effect.ignore)),
           )
