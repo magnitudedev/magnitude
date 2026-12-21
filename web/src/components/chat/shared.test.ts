@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { duration, sentAt, thinkingLabel } from "./shared"
+import { contextLabel, duration, sentAt, thinkingLabel } from "./shared"
+
+it("uses the same context units for usage and model limits", () => {
+  expect([0, 537, 8120, 32768, 65536].map(contextLabel)).toEqual(["0", "537", "8K", "32K", "64K"])
+})
 
 describe("how long something ran", () => {
   it("counts seconds, then minutes, then hours", () => {

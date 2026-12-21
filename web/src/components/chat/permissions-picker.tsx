@@ -8,12 +8,12 @@ const permissions = {
   full: {
     label: "Full access",
     icon: ShieldIcon,
-    description: "The agent can read and change files in any folder on your computer and run shell commands.",
+    description: "Read and change files in any folder and run shell commands.",
   },
   read_only: {
     label: "Read only",
     icon: EyeIcon,
-    description: "The agent can read and search any folder on your computer. It can’t change files or run shell commands.",
+    description: "Read and search files in any folder. No file changes or shell commands.",
   },
 } satisfies Record<AgentMode, { label: string; icon: typeof ShieldIcon; description: string }>
 

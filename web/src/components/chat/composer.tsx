@@ -9,6 +9,7 @@ import { Popover } from "@base-ui/react/popover"
 import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { Button } from "../ui/button"
 import { ActionTooltip } from "../ui/tooltip"
+import { contextLabel } from "./shared"
 import { submitsChatMessage } from "./keyboard"
 import { SavedFileChip, userPartsText } from "./transcript"
 import { useOpenInPanel } from "../panel/state"
@@ -79,8 +80,8 @@ export function ContextRing({ context, compacting }: { context: ContextUsage; co
   const radius = 7
   const circumference = 2 * Math.PI * radius
   const label = limit
-    ? `${Math.round(context.used / 1000)}k of ${Math.round(limit / 1000)}k tokens${compacting ? " · compacting" : ""}`
-    : `${Math.round(context.used / 1000)}k tokens`
+    ? `${contextLabel(context.used)} of ${contextLabel(limit)}${compacting ? " · compacting" : ""}`
+    : contextLabel(context.used)
   return (
     <ActionTooltip
       label={label}

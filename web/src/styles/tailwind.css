@@ -554,13 +554,11 @@
 .chat-tool-counts { flex-shrink: 0; font-family: var(--font-mono); font-size: 12px; }
 .chat-diff-added-count { color: var(--magnitude-green-600); }
 .chat-diff-removed-count { color: var(--magnitude-red-600); }
-.chat-tool-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--magnitude-orange-600); font-size: 12px; }
+.chat-tool-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--quiet); font-size: 12px; }
 /* Keep wrapped failure details aligned with the label after the 15px icon and 8px gap. */
 .chat-tool-failure { flex-wrap:wrap; row-gap:0; padding-left:31px; }
 .chat-tool-failure .chat-tool-icon { margin-left:-23px; }
 .chat-tool-failure .chat-tool-detail { white-space:pre-wrap; overflow-wrap:anywhere; text-wrap:pretty; }
-.chat-tool-line[data-tone=error] .chat-tool-label { color: var(--magnitude-orange-700); }
-[data-theme=dark] .chat-tool-line[data-tone=error] :is(.chat-tool-label,.chat-tool-detail) { color: var(--magnitude-orange-400); }
 .chat-tool-line[data-tone=stopped] .chat-tool-label { color: var(--magnitude-slate-450); }
 .chat-tool-details { margin: 2px 0 6px 11px; padding-left: 14px; border-left: 1px solid var(--magnitude-slate-200); }
 [data-theme=dark] .chat-tool-details { border-color: var(--magnitude-slate-750); }
