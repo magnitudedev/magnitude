@@ -162,6 +162,7 @@ describe("ChatPage startup loading state", () => {
     chatId = null,
     watched = Result.initial(),
     saved = Result.initial(),
+    onSearchMentions,
   }: {
     observation: ServiceObservation
     servable?: Result.Result<{ readonly data: readonly (typeof inferenceModel)[] }, unknown>
@@ -171,6 +172,7 @@ describe("ChatPage startup loading state", () => {
     chatId?: SessionId | null
     watched?: Result.Result<WatchedSession, unknown>
     saved?: Result.Result<SessionConfigAck, unknown>
+    onSearchMentions?: () => void
   }) => {
     const localModelsService = { state: Atom.make(local) }
     const client = {
@@ -180,7 +182,10 @@ describe("ChatPage startup loading state", () => {
         ListServableModels: () => Atom.make({ result: servable }),
       },
       Files: {
-        SearchMentions: () => Atom.make({ result: Result.success({ candidates: [] }) }),
+        SearchMentions: () => {
+          onSearchMentions?.()
+          return Atom.make({ result: Result.success({ candidates: [] }) })
+        },
       },
       Skills: {
         WatchSkills: () => Atom.make({ result: Result.success({ folders: [], skills: [] }) }),
@@ -211,6 +216,17 @@ describe("ChatPage startup loading state", () => {
       </RegistryProvider>
     )
   }
+
+  it("does not search mention files on initial chat render before the user types @", () => {
+    let calls = 0
+    renderChat({
+      observation: { service: Result.success({ _tag: "Ready" as const }), tray: Option.none(), canRetry: false },
+      servable: Result.success({ data: [inferenceModel] }),
+      defaults: Result.success({}),
+      onSearchMentions: () => { calls++ },
+    })
+    expect(calls).toBe(0)
+  })
 
   it("shows a non-interactive starting skeleton before the service is ready", () => {
     for (const service of [Result.initial(), Result.success({ _tag: "Starting" as const })]) {

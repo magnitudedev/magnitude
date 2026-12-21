@@ -61,7 +61,7 @@ export const globTool = defineTool({
     const path = yield* Path
     const { folder: asked, pattern } = yield* splitPattern(input.pattern, input.path, context.homeDirectory)
     const root = yield* folder(asked, context.homeDirectory)
-    const { lines: found, unreadable } = yield* ripgrep(["--files", ...hiddenFor(pattern), "--iglob", pattern], root, RESULT_LIMIT * 5)
+    const { lines: found, unreadable } = yield* ripgrep(["--files", ...hiddenFor(pattern), "--iglob", pattern], root, RESULT_LIMIT * 5, context.homeDirectory)
     const withTimes = yield* Effect.forEach(found, (relative) => {
       const absolute = path.join(root, relative)
       return fs.stat(absolute).pipe(
@@ -104,10 +104,10 @@ export const grepTool = defineTool({
     const fs = yield* FileSystem
     const target = yield* resolvePath(input.path ?? "~", context.homeDirectory)
     const info = yield* fs.stat(target).pipe(Effect.mapError(() => failure(`${target} does not exist.`)))
-    const args = ["-n", "--with-filename", "--no-heading", "--color", "never", ...(input.include === undefined ? [] : [...hiddenFor(input.include), "--iglob", input.include]), "-e", input.pattern, info.type === "Directory" ? "." : target]
-    const cwd = info.type === "Directory" ? target : context.homeDirectory
-    const { lines, unreadable } = yield* ripgrep(args, cwd, RESULT_LIMIT)
     const path = yield* Path
+    const args = ["-n", "--with-filename", "--no-heading", "--color", "never", ...(input.include === undefined ? [] : [...hiddenFor(input.include), "--iglob", input.include]), "-e", input.pattern, info.type === "Directory" ? "." : target]
+    const cwd = info.type === "Directory" ? target : path.dirname(target)
+    const { lines, unreadable } = yield* ripgrep(args, cwd, RESULT_LIMIT, info.type === "Directory" ? context.homeDirectory : undefined)
     const matched = lines.slice(0, RESULT_LIMIT).map((line) => {
       const match = /^(.*?):(\d+):(.*)$/.exec(line)
       if (match === null) return { file: "", text: line }

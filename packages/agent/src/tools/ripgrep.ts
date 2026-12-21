@@ -5,9 +5,20 @@ import { Chunk, Duration, Effect, Fiber, Stream } from "effect"
 import { resolveRgPath } from "@magnitudedev/ripgrep"
 import { failure } from "./tool"
 
-// Folders a search skips: system and dependency trees that are never what the user means. A bare name prunes the
-// folder wherever it is, before any pattern of the search is matched.
-const SKIPPED = ["!.git", "!node_modules", "!Library", "!AppData", "!.Trash", "!$Recycle.Bin"]
+// Folders skipped wherever they appear: git internals, dependency trees, and recycle bins.
+const SKIPPED = ["!.git/", "!node_modules/", "!.Trash/", "!$Recycle.Bin/"]
+
+// Top-level home folders skipped when searching the home folder itself: caches and media libraries
+// whose traversal triggers unrelated OS permission prompts. Explicit searches inside them still work.
+const HOME_SKIPPED = [
+  "!/Library/",
+  "!/AppData/",
+  "!/Applications/",
+  "!/Movies/",
+  "!/Music/",
+  "!/Pictures/",
+  "!/Public/",
+]
 
 const SEARCH_TIMEOUT = Duration.seconds(30)
 
@@ -17,12 +28,23 @@ const STDERR_KEPT = 2000
  * Runs ripgrep and returns at most `limit + 1` lines of its output, stopping it once it has them, and the paths it
  * could not open. When it finds nothing because it failed (a bad pattern, say), the search fails with ripgrep's own message.
  */
-export const ripgrep = (args: ReadonlyArray<string>, cwd: string, limit: number) => Effect.gen(function* () {
+export const ripgrep = (
+  args: ReadonlyArray<string>,
+  cwd: string,
+  limit: number,
+  homeDirectory?: string,
+) => Effect.gen(function* () {
   const executor = yield* CommandExecutor
   const rg = yield* Effect.tryPromise(() => resolveRgPath()).pipe(Effect.mapError(() => failure("Search is unavailable: ripgrep could not be started.")))
+  const homeExclusions = homeDirectory !== undefined && resolve(cwd) === resolve(homeDirectory) ? HOME_SKIPPED : []
   // The skipped folders come last and as --iglob, as the search's own globs are: ripgrep applies every -g glob before
   // any --iglob one, and a later glob overrides an earlier one.
-  const command = Command.make(rg, ...args, ...SKIPPED.flatMap((glob) => ["--iglob", glob])).pipe(Command.workingDirectory(cwd))
+  const command = Command.make(
+    rg,
+    ...args,
+    ...SKIPPED.flatMap((glob) => ["--iglob", glob]),
+    ...homeExclusions.flatMap((glob) => ["--iglob", glob]),
+  ).pipe(Command.workingDirectory(cwd))
   const lines = yield* Effect.scoped(Effect.gen(function* () {
     const process = yield* executor.start(command)
     // Drained throughout so a flood of warnings (unreadable folders) never blocks ripgrep.
