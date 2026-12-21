@@ -47,14 +47,14 @@ struct dp_inputs {
     SlabOut tape;
     float epsilon;
     float decay_min;
-    bool grouped;
+    uint grouped;
 };
 
 dp_inputs dp_inputs_of() {
     return dp_inputs(SEISMIC_PTR(SEISMIC_BUFFER_PROJECTION), SEISMIC_PTR(SEISMIC_BUFFER_CONVOLUTION),
         SEISMIC_PTR(SEISMIC_BUFFER_RATE), SEISMIC_PTR(SEISMIC_BUFFER_TIME_BIAS), SEISMIC_OUT_WINDOW,
         SEISMIC_OUT_DELTA, SEISMIC_OUT_TAPE, element_word_f32(SEISMIC_PARAM_NORM_EPSILON),
-        element_word_f32(SEISMIC_PARAM_DECAY_MIN), SEISMIC_PARAM_GROUPED != 0ul);
+        element_word_f32(SEISMIC_PARAM_DECAY_MIN), SEISMIC_PARAM_GROUPED != 0ul ? 1u : 0u);
 }
 
 // Tape row `entry` of `bank`.
@@ -65,12 +65,12 @@ Out dp_tape_row(dp_inputs in_, int bank, int entry) {
 
 // The key head of value head `head`.
 uint dp_key_head(dp_inputs in_, uint head) {
-    return in_.grouped ? head * DP_NK / DP_NV : head % DP_NK;
+    return in_.grouped != 0u ? head * DP_NK / DP_NV : head % DP_NK;
 }
 
 // The one value head of each key head that records its keys in a tape row.
 bool dp_records_key(dp_inputs in_, uint head) {
-    return in_.grouped ? (head == 0u || dp_key_head(in_, head - 1u) != dp_key_head(in_, head)) : head < DP_NK;
+    return in_.grouped != 0u ? (head == 0u || dp_key_head(in_, head - 1u) != dp_key_head(in_, head)) : head < DP_NK;
 }
 
 // Element (row, value head, state row) of the raw outputs, an [M, NV, DV]

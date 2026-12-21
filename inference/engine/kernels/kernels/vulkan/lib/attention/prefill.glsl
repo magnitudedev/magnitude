@@ -303,14 +303,18 @@ void prefill_put_row_lv_even(uint base, uint pitch, uint row, uint column, const
 
 void prefill_put_row_lv_odd(uint base, uint pitch, uint row, uint column, const uint w, uint lane, attn_lv x,
     float peer_first) {
-    const bool odd_lane = (lane & 1u) != 0u;
-    for (uint i = odd_lane ? 1u : 0u; i + 1u < ATTENTION_E; i += 2u) {
+    const uint off = lane & 1u;
+    // Uniform trip count `(ATTENTION_E - 1u) / 2u` across even and odd lanes so
+    // `uniformity.rs` never sees a lane-varying loop ahead of subsequent
+    // subgroup shuffles on targets with `maximal_reconvergence == false`.
+    for (uint pair = 0u; pair < (ATTENTION_E - 1u) / 2u; ++pair) {
+        const uint i = 2u * pair + off;
         const uint c = lane * ATTENTION_E + i;
         if (c >= column && c + 1u < column + w)
             seismic_shared_u32[(base + row * pitch + c - column) / 2u] =
                 element_pack2(ELEMENT_F16, attn_lv_get(x, i), attn_lv_get(x, i + 1u));
     }
-    if (!odd_lane) {
+    if (off == 0u) {
         const uint c = lane * ATTENTION_E + ATTENTION_E - 1u;
         if (c >= column && c + 1u < column + w)
             seismic_shared_u32[(base + row * pitch + c - column) / 2u] =

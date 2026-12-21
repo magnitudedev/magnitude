@@ -16,7 +16,7 @@
 #define SAMPLE_INF uintBitsToFloat(0x7f800000u)
 
 struct SampleDraw {
-    bool enabled;
+    uint enabled;
     uint k0;
     uint k1;
     uint c1;
@@ -26,10 +26,10 @@ struct SampleDraw {
 
 SampleDraw sample_load_draw(uint64_t draw, uint64_t stride) {
     if (element_u32_at(draw) != 1u)
-        return SampleDraw(false, 0u, 0u, 0u, 0u, 0u);
+        return SampleDraw(0u, 0u, 0u, 0u, 0u, 0u);
     const uint64_t step = stride * 4ul;
     return SampleDraw(
-        true,
+        1u,
         element_u32_at(draw + step),
         element_u32_at(draw + 2ul * step),
         element_u32_at(draw + 3ul * step),
@@ -38,7 +38,7 @@ SampleDraw sample_load_draw(uint64_t draw, uint64_t stride) {
 }
 
 float sample_gumbel_score(float value, uint token, SampleDraw draw) {
-    if (!draw.enabled)
+    if (draw.enabled == 0u)
         return value;
     uint c0 = token, c1 = draw.c1, c2 = draw.c2, c3 = draw.c3;
     uint k0 = draw.k0, k1 = draw.k1;

@@ -40,7 +40,7 @@
 // The rotated pairs: P of them over the leading columns, or the trailing ones
 // (RT = 1, from S); half-split, or adjacent (RA = 1).
 #define POOL_ROTARY \
-    rotary_layout(uint(SEISMIC_DIM_P), SEISMIC_DIM_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_DIM_RA != 0)
+    rotary_layout(uint(SEISMIC_DIM_P), SEISMIC_DIM_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_DIM_RA != 0 ? 1u : 0u)
 
 // Loads lane's contiguous columns [col_base, col_base + LANE_E) from an F32
 // buffer at `base` (stepping by `stride`), using 128-bit vec4 loads when
