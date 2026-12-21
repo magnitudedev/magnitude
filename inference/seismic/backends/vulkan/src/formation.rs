@@ -298,14 +298,19 @@ pub fn validate(module: &[u32]) -> Result<(), String> {
 
 /// Dead-code cleanup only: the driver compiler does all optimization, and
 /// the performance passes would rewrite float math.
+///
+/// `RemoveUnusedInterfaceVariables` runs before `DeadVariableElimination` so
+/// unused `Workgroup` shared-memory views declared by the ABI prefix are
+/// dropped from `OpEntryPoint` and deleted rather than surviving into
+/// downstream passes (#688).
 fn clean(module: &[u32]) -> Result<Vec<u32>, NativeCompilationError> {
     use spirv_tools::opt::Passes;
     optimized(
         module,
         &[
             Passes::AggressiveDCE,
-            Passes::DeadVariableElimination,
             Passes::RemoveUnusedInterfaceVariables,
+            Passes::DeadVariableElimination,
             Passes::EliminateDeadFunctions,
         ],
     )
@@ -1259,6 +1264,7 @@ fn shipped(
         shipped[1..3].copy_from_slice(&module[1..3]);
         shipped
     };
+    let mut stripped = false;
     let merge_for_inline = inline_calls && (merges_returns || has_called_early_return_helper(&shipped)?);
     if merge_for_inline {
         shipped = optimized(
@@ -1270,8 +1276,12 @@ fn shipped(
                 spirv_tools::opt::Passes::EliminateDeadFunctions,
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::AggressiveDCE,
+                spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
+                spirv_tools::opt::Passes::DeadVariableElimination,
+                spirv_tools::opt::Passes::EliminateDeadConstant,
             ],
         )?;
+        stripped = true;
     } else if merges_returns {
         shipped = optimized(
             &shipped,
@@ -1280,8 +1290,12 @@ fn shipped(
                 spirv_tools::opt::Passes::MergeReturn,
                 spirv_tools::opt::Passes::EliminateDeadFunctions,
                 spirv_tools::opt::Passes::AggressiveDCE,
+                spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
+                spirv_tools::opt::Passes::DeadVariableElimination,
+                spirv_tools::opt::Passes::EliminateDeadConstant,
             ],
         )?;
+        stripped = true;
     } else if inline_calls {
         shipped = optimized(
             &shipped,
@@ -1290,12 +1304,427 @@ fn shipped(
                 spirv_tools::opt::Passes::EliminateDeadFunctions,
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::AggressiveDCE,
+                spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
+                spirv_tools::opt::Passes::DeadVariableElimination,
+                spirv_tools::opt::Passes::EliminateDeadConstant,
             ],
         )?;
+        stripped = true;
     } else if !joins.is_empty() {
         validate(&shipped).map_err(NativeCompilationError::MalformedToolchainOutput)?;
     }
+    let mut rewritten = false;
+    let lowered = lower_unaliased_workgroup_blocks(&shipped).map_err(malformed)?;
+    if lowered != shipped {
+        shipped = lowered;
+        rewritten = true;
+    }
+    if stripped || rewritten {
+        let pruned = prune_dead_types(&shipped).map_err(malformed)?;
+        if pruned.len() != shipped.len() {
+            shipped = pruned;
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        validate(&shipped).map_err(NativeCompilationError::MalformedToolchainOutput)?;
+    }
     Ok(shipped)
+}
+
+/// Eliminate `WorkgroupMemoryExplicitLayoutKHR` from shipped SPIR-V whenever
+/// no multi-block workgroup aliasing remains:
+///
+/// - If 0 `Workgroup` variables remain (e.g. `repack_weight` after dead
+///   interface variable removal), drop `WorkgroupMemoryExplicitLayout*`
+///   capabilities and `"SPV_KHR_workgroup_memory_explicit_layout"`.
+/// - If 1 `Workgroup` variable remains and it is a single-member `Block`
+///   struct wrapping an `OpTypeArray` of `>= 32`-bit scalar/vector elements
+///   whose uses are all `OpAccessChain`/`OpInBoundsAccessChain` indexing member
+///   `0`, lower it to a plain `Workgroup` `OpTypeArray` variable (exact same
+///   SPIR-V as `shared T a[N];`) and drop `WorkgroupMemoryExplicitLayout*` and
+///   `"SPV_KHR_workgroup_memory_explicit_layout"`.
+///
+/// Qualcomm Adreno X2-90 QGLC (`E17.52.12.00`, driver `32.0.181.0`) rejects
+/// single `shared` interface blocks (`WorkgroupMemoryExplicitLayoutKHR`) with
+/// `VK_ERROR_UNKNOWN` while compiling plain spec-constant-sized `shared T a[N]`
+/// cleanly (#688), and eliminating explicit-layout blocks on single-view and
+/// shared-free shaders also prevents multi-block LDS aliasing hazards on AMD
+/// RADV/AMDVLK (#716, #717, #757).
+fn lower_unaliased_workgroup_blocks(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_NAME: u32 = 5;
+    const OP_MEMBER_NAME: u32 = 6;
+    const OP_EXTENSION: u32 = 10;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_NULL: u32 = 46;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+
+    const DEC_BLOCK: u32 = 2;
+    const DEC_ARRAY_STRIDE: u32 = 6;
+    const DEC_ALIASED: u32 = 20;
+    const STORAGE_WORKGROUP: u32 = 4;
+    const CAP_WMEL: u32 = 4428;
+    const CAP_WMEL_8BIT: u32 = 4429;
+    const CAP_WMEL_16BIT: u32 = 4430;
+    const EXT_WMEL: &str = "SPV_KHR_workgroup_memory_explicit_layout";
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    let has_wmel = instructions.iter().any(|i| {
+        let w = words_of(i);
+        (i.opcode == OP_CAPABILITY && w.len() >= 2 && matches!(w[1], CAP_WMEL | CAP_WMEL_8BIT | CAP_WMEL_16BIT))
+            || (i.opcode == OP_EXTENSION && w.len() >= 2 && seal::literal_string(&w[1..]) == EXT_WMEL)
+    });
+    if !has_wmel {
+        return Ok(module.to_vec());
+    }
+
+    let mut int_widths = HashMap::<u32, u32>::new();
+    let mut float_widths = HashMap::<u32, u32>::new();
+    let mut vectors = HashMap::<u32, u32>::new();
+    let mut arrays = HashMap::<u32, (u32, u32)>::new();
+    let mut structs = HashMap::<u32, Vec<u32>>::new();
+    let mut pointers = HashMap::<u32, (u32, u32)>::new();
+    let mut zero_ints = std::collections::HashSet::<u32>::new();
+    let mut block_types = std::collections::HashSet::<u32>::new();
+    let mut wg_vars = Vec::<(u32, u32)>::new();
+
+    for i in &instructions {
+        let w = words_of(i);
+        match i.opcode {
+            OP_TYPE_INT if w.len() >= 4 => {
+                int_widths.insert(w[1], w[2]);
+            }
+            OP_TYPE_FLOAT if w.len() >= 3 => {
+                float_widths.insert(w[1], w[2]);
+            }
+            OP_TYPE_VECTOR if w.len() >= 4 => {
+                vectors.insert(w[1], w[2]);
+            }
+            OP_TYPE_ARRAY if w.len() >= 4 => {
+                arrays.insert(w[1], (w[2], w[3]));
+            }
+            OP_TYPE_STRUCT if w.len() >= 2 => {
+                structs.insert(w[1], w[2..].to_vec());
+            }
+            OP_TYPE_POINTER if w.len() >= 4 => {
+                pointers.insert(w[1], (w[2], w[3]));
+            }
+            OP_CONSTANT if w.len() >= 4 && int_widths.contains_key(&w[1]) && w[3..].iter().all(|&v| v == 0) => {
+                zero_ints.insert(w[2]);
+            }
+            OP_CONSTANT_NULL if w.len() >= 3 && int_widths.contains_key(&w[1]) => {
+                zero_ints.insert(w[2]);
+            }
+            OP_DECORATE if w.len() >= 3 && w[2] == DEC_BLOCK => {
+                block_types.insert(w[1]);
+            }
+            OP_VARIABLE if w.len() >= 4 && w[3] == STORAGE_WORKGROUP => {
+                wg_vars.push((w[2], w[1]));
+            }
+            _ => {}
+        }
+    }
+
+    if wg_vars.len() > 1 {
+        return Ok(module.to_vec());
+    }
+
+    // If 1 Workgroup variable survives, verify it is a single-member Block
+    // struct wrapping an array of >= 32-bit scalar/vector elements and that
+    // every use is an access chain indexing member 0.
+    let single = if let [(var_id, ptr_ty)] = wg_vars.as_slice() {
+        let Some(&(STORAGE_WORKGROUP, struct_ty)) = pointers.get(ptr_ty) else {
+            return Ok(module.to_vec());
+        };
+        if !block_types.contains(&struct_ty) {
+            // Already a plain Workgroup variable; just strip unused WMEL cap/ext below.
+            None
+        } else {
+            let Some(members) = structs.get(&struct_ty) else {
+                return Ok(module.to_vec());
+            };
+            if members.len() != 1 {
+                return Ok(module.to_vec());
+            }
+            let arr_ty = members[0];
+            let Some(&(elem_ty, _)) = arrays.get(&arr_ty) else {
+                return Ok(module.to_vec());
+            };
+            let scalar_ty = vectors.get(&elem_ty).copied().unwrap_or(elem_ty);
+            let elem_bits = int_widths
+                .get(&scalar_ty)
+                .or_else(|| float_widths.get(&scalar_ty))
+                .copied()
+                .unwrap_or(0);
+            if elem_bits < 32 {
+                // Plain 16-bit Workgroup arrays need Int16/Float16 instead of
+                // WorkgroupMemoryExplicitLayout16BitAccessKHR; leave as-is.
+                return Ok(module.to_vec());
+            }
+            // Ensure `ptr_ty`, `struct_ty`, and `arr_ty` are not shared with
+            // any other declaration, and every in-function use of `var_id` is
+            // an access chain starting with constant member index 0.
+            let mut in_fn = false;
+            for i in &instructions {
+                let w = words_of(i);
+                match i.opcode {
+                    OP_FUNCTION => in_fn = true,
+                    OP_FUNCTION_END => in_fn = false,
+                    OP_TYPE_STRUCT if w[1] != struct_ty && w[2..].contains(&arr_ty) => {
+                        return Ok(module.to_vec());
+                    }
+                    OP_TYPE_POINTER if w[1] != *ptr_ty && (w[3] == struct_ty || w[3] == arr_ty) => {
+                        return Ok(module.to_vec());
+                    }
+                    OP_VARIABLE if w[2] != *var_id && w[1] == *ptr_ty => {
+                        return Ok(module.to_vec());
+                    }
+                    OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if in_fn && w.len() >= 4 && w[3] == *var_id => {
+                        if w.len() < 6 || !zero_ints.contains(&w[4]) {
+                            return Ok(module.to_vec());
+                        }
+                    }
+                    _ if in_fn => {
+                        // Conservative check: reject if `var_id` or `ptr_ty` is
+                        // referenced by any other in-function instruction.
+                        if w[1..].iter().any(|&id| id == *var_id || id == *ptr_ty || id == struct_ty) {
+                            return Ok(module.to_vec());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some((*var_id, *ptr_ty, struct_ty, arr_ty))
+        }
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(module.len());
+    out.extend_from_slice(&module[..5]);
+    for i in &instructions {
+        let w = words_of(i);
+        let drop = match i.opcode {
+            OP_CAPABILITY if w.len() >= 2 => matches!(w[1], CAP_WMEL | CAP_WMEL_8BIT | CAP_WMEL_16BIT),
+            OP_EXTENSION if w.len() >= 2 => seal::literal_string(&w[1..]) == EXT_WMEL,
+            OP_TYPE_STRUCT | OP_NAME | OP_MEMBER_NAME | OP_MEMBER_DECORATE | OP_MEMBER_DECORATE_STRING
+                if w.len() >= 2 =>
+            {
+                single.is_some_and(|(_, _, struct_ty, _)| w[1] == struct_ty)
+            }
+            OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING if w.len() >= 3 => {
+                single.is_some_and(|(var_id, _, struct_ty, arr_ty)| {
+                    w[1] == struct_ty
+                        || (w[1] == var_id && w[2] == DEC_ALIASED)
+                        || (w[1] == arr_ty && w[2] == DEC_ARRAY_STRIDE)
+                })
+            }
+            _ => false,
+        };
+        if drop {
+            continue;
+        }
+        if let Some((var_id, ptr_ty, _, arr_ty)) = single {
+            if i.opcode == OP_TYPE_POINTER && w.len() >= 4 && w[1] == ptr_ty {
+                out.extend([(4 << 16) | OP_TYPE_POINTER, ptr_ty, STORAGE_WORKGROUP, arr_ty]);
+                continue;
+            }
+            if matches!(i.opcode, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+                && w.len() >= 6
+                && w[3] == var_id
+            {
+                let new_len = (w.len() - 1) as u32;
+                out.push((new_len << 16) | i.opcode);
+                out.extend_from_slice(&w[1..4]);
+                out.extend_from_slice(&w[5..]);
+                continue;
+            }
+        }
+        out.extend_from_slice(w);
+    }
+    Ok(out)
+}
+
+/// Remove unreferenced type declarations (`OpType*`, `OpTypeForwardPointer`,
+/// and any debug/annotation instructions naming them) left behind by
+/// `EliminateDeadFunctions`, `DeadVariableElimination`, or
+/// `lower_unaliased_workgroup_blocks` (#688).
+fn prune_dead_types(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_NAME: u32 = 5;
+    const OP_MEMBER_NAME: u32 = 6;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_MATRIX: u32 = 24;
+    const OP_TYPE_IMAGE: u32 = 25;
+    const OP_TYPE_SAMPLER: u32 = 26;
+    const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_OPAQUE: u32 = 31;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_TYPE_FORWARD_POINTER: u32 = 39;
+    const OP_FUNCTION: u32 = 54;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+    const OP_TYPE_COOP_MAT_KHR: u32 = 4456;
+
+    let is_type_def = |op: u32| matches!(op, OP_TYPE_VOID..=OP_TYPE_FUNCTION | OP_TYPE_COOP_MAT_KHR);
+    let is_annotation_or_debug = |op: u32| {
+        matches!(
+            op,
+            OP_NAME
+                | OP_MEMBER_NAME
+                | OP_DECORATE
+                | OP_MEMBER_DECORATE
+                | OP_DECORATE_ID
+                | OP_DECORATE_STRING
+                | OP_MEMBER_DECORATE_STRING
+        )
+    };
+    let type_operands = |op: u32, w: &[u32]| -> Vec<u32> {
+        match op {
+            OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_SAMPLER | OP_TYPE_OPAQUE => Vec::new(),
+            OP_TYPE_VECTOR | OP_TYPE_MATRIX | OP_TYPE_IMAGE | OP_TYPE_SAMPLED_IMAGE | OP_TYPE_RUNTIME_ARRAY => {
+                w.get(2).copied().into_iter().collect()
+            }
+            OP_TYPE_ARRAY => w.get(2).copied().into_iter().collect(),
+            OP_TYPE_STRUCT | OP_TYPE_FUNCTION => w[2..].to_vec(),
+            OP_TYPE_POINTER => w.get(3).copied().into_iter().collect(),
+            OP_TYPE_COOP_MAT_KHR => w.get(2).copied().into_iter().collect(),
+            _ => Vec::new(),
+        }
+    };
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    let mut type_defs = HashMap::<u32, Vec<u32>>::new();
+    let mut function_types = std::collections::HashSet::<u32>::new();
+    for i in &instructions {
+        let w = words_of(i);
+        if is_type_def(i.opcode) && w.len() >= 2 {
+            type_defs.insert(w[1], type_operands(i.opcode, w));
+            if i.opcode == OP_TYPE_FUNCTION {
+                function_types.insert(w[1]);
+            }
+        }
+    }
+    if type_defs.is_empty() {
+        return Ok(module.to_vec());
+    }
+
+    // Opcodes that do NOT carry a result type in `words[1]` (header, control
+    // flow, stores, barriers, debug, annotations). Skipping them avoids
+    // colliding literal operands (e.g. capability numbers or source versions)
+    // with type IDs.
+    let untyped_word1 = |op: u32| {
+        matches!(
+            op,
+            2..=8
+                | 10
+                | 11
+                | 14..=17
+                | 56
+                | 62..=64
+                | 224
+                | 225
+                | 228
+                | 246..=255
+                | 317
+                | 330
+                | 331
+                | 4458
+        )
+    };
+
+    // Seed live types from every non-type, non-annotation/debug instruction.
+    // Every typed SPIR-V instruction carries its result type in `words[1]`
+    // (never an `OpTypeFunction`), and `OpFunction` carries its `OpTypeFunction`
+    // in `words[4]`.
+    let mut live = std::collections::HashSet::<u32>::new();
+    let mut stack = Vec::<u32>::new();
+    for i in &instructions {
+        if is_type_def(i.opcode)
+            || i.opcode == OP_TYPE_FORWARD_POINTER
+            || is_annotation_or_debug(i.opcode)
+            || untyped_word1(i.opcode)
+        {
+            continue;
+        }
+        let w = words_of(i);
+        if w.len() >= 2
+            && type_defs.contains_key(&w[1])
+            && !function_types.contains(&w[1])
+            && live.insert(w[1])
+        {
+            stack.push(w[1]);
+        }
+        if i.opcode == OP_FUNCTION
+            && w.len() >= 5
+            && function_types.contains(&w[4])
+            && live.insert(w[4])
+        {
+            stack.push(w[4]);
+        }
+    }
+    while let Some(ty) = stack.pop() {
+        if let Some(deps) = type_defs.get(&ty) {
+            for &dep in deps {
+                if type_defs.contains_key(&dep) && live.insert(dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+    }
+
+    let dead: std::collections::HashSet<u32> = type_defs
+        .keys()
+        .copied()
+        .filter(|id| !live.contains(id))
+        .collect();
+    if dead.is_empty() {
+        return Ok(module.to_vec());
+    }
+    let mut out = Vec::with_capacity(module.len());
+    out.extend_from_slice(&module[..5]);
+    for i in &instructions {
+        let w = words_of(i);
+        let drop = (is_type_def(i.opcode)
+            || i.opcode == OP_TYPE_FORWARD_POINTER
+            || is_annotation_or_debug(i.opcode))
+            && w.len() >= 2
+            && dead.contains(&w[1]);
+        if !drop {
+            out.extend_from_slice(w);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `module` contains any inlinable function targeted by an
@@ -2904,6 +3333,15 @@ void main() {{ SEISMIC_KERNEL(); }}
         assert_eq!(calls, 0, "expected 0 OpFunctionCall instructions, found {calls}");
         let functions = instructions.iter().filter(|i| i.opcode == OP_FUNCTION).count();
         assert_eq!(functions, 1, "expected only entry point function remaining, found {functions}");
+        const OP_TYPE_FUNCTION: u32 = 33;
+        let function_types = instructions
+            .iter()
+            .filter(|i| i.opcode == OP_TYPE_FUNCTION)
+            .count();
+        assert_eq!(
+            function_types, 1,
+            "expected only main's OpTypeFunction remaining after dead-function elimination (#688), found {function_types}"
+        );
         let (mut current, mut max_returns) = (0usize, 0usize);
         for instruction in &instructions {
             match instruction.opcode {
@@ -2917,5 +3355,169 @@ void main() {{ SEISMIC_KERNEL(); }}
             max_returns <= 1,
             "expected at most 1 return in entry point after MergeReturn + InlineExhaustive, found {max_returns}"
         );
+    }
+
+    /// Regression for Issue #688: `seal::contract` refuses signed `int8_t`
+    /// `PhysicalStorageBuffer` loads and stores while accepting unsigned
+    /// `uint8_t` BDA loads/stores with 32-bit sign extension.
+    #[test]
+    fn signed_int8_bda_is_rejected_and_unsigned_u8_bda_forms() {
+        let shader = |refs: &str, body: &str| {
+            format!(
+                "#version 460\n\
+                 #extension GL_EXT_buffer_reference : require\n\
+                 #extension GL_EXT_buffer_reference2 : require\n\
+                 #extension GL_EXT_scalar_block_layout : require\n\
+                 #extension GL_EXT_shader_explicit_arithmetic_types : require\n\
+                 #extension GL_EXT_shader_8bit_storage : require\n\
+                 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n\
+                 layout(push_constant, scalar) uniform push_t {{ uint64_t seismic_arguments; uint64_t seismic_tables; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer seismic_argument_block_t {{ uint64_t w[]; }};\n\
+                 {refs}\n\
+                 void probe() {{\n\
+                     const uint64_t src = seismic_argument_block_t(seismic_arguments).w[0];\n\
+                     const uint64_t dst = seismic_argument_block_t(seismic_arguments).w[1];\n\
+                     {body}\n\
+                 }}\n\
+                 void main() {{ SEISMIC_KERNEL(); }}\n"
+            )
+        };
+
+        let signed_load = shader(
+            "layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer ro_i8 { int8_t v; };\n\
+             layout(buffer_reference, scalar, buffer_reference_align = 4) buffer wo_i32 { int v; };",
+            "wo_i32(dst).v = int(ro_i8(src).v);",
+        );
+        let load_err = compile(&signed_load, "probe", ENVIRONMENT)
+            .expect_err("signed int8_t BDA load must violate the Vulkan contract")
+            .to_string();
+        assert!(
+            load_err.contains("signed 8-bit PhysicalStorageBuffer load"),
+            "unexpected error for signed i8 load: {load_err}"
+        );
+
+        let signed_store = shader(
+            "layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ro_i32 { int v; };\n\
+             layout(buffer_reference, scalar, buffer_reference_align = 1) buffer wo_i8 { int8_t v; };",
+            "wo_i8(dst).v = int8_t(ro_i32(src).v);",
+        );
+        let store_err = compile(&signed_store, "probe", ENVIRONMENT)
+            .expect_err("signed int8_t BDA store must violate the Vulkan contract")
+            .to_string();
+        assert!(
+            store_err.contains("signed 8-bit PhysicalStorageBuffer store"),
+            "unexpected error for signed i8 store: {store_err}"
+        );
+
+        let unsigned_rw = shader(
+            "layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer ro_u8 { uint8_t v; };\n\
+             layout(buffer_reference, scalar, buffer_reference_align = 1) buffer wo_u8 { uint8_t v; };",
+            "const uint raw = uint(ro_u8(src).v);\n\
+             const int s = int(raw << 24u) >> 24;\n\
+             wo_u8(dst).v = uint8_t(uint(s) & 0xffu);",
+        );
+        let module = compile(&unsigned_rw, "probe", ENVIRONMENT)
+            .expect("unsigned uint8_t BDA load/store with 32-bit sign extension must form");
+        validate(&module).expect("unsigned uint8_t BDA module passes spirv-val");
+    }
+
+    /// Regression for Issue #688: `shipped` prunes unused `Workgroup` views and
+    /// lowers shaders with 0 or 1 surviving 32-bit explicit-layout shared block
+    /// to plain `Workgroup` arrays with zero `WorkgroupMemoryExplicitLayoutKHR`
+    /// capability/extension, while preserving multi-block aliasing when 2+
+    /// shared views are genuinely used.
+    #[test]
+    fn formation_lowers_zero_and_single_workgroup_blocks_to_plain_arrays() {
+        const OP_EXTENSION: u32 = 10;
+        const OP_CAPABILITY: u32 = 17;
+        const OP_VARIABLE: u32 = 59;
+        const OP_DECORATE: u32 = 71;
+        const DEC_ALIASED: u32 = 20;
+        const STORAGE_WORKGROUP: u32 = 4;
+        const CAP_WMEL: u32 = 4428;
+        const CAP_WMEL_16BIT: u32 = 4430;
+
+        let shader = |body: &str| {
+            format!(
+                "#version 460\n\
+                 #extension GL_EXT_buffer_reference : require\n\
+                 #extension GL_EXT_buffer_reference2 : require\n\
+                 #extension GL_EXT_scalar_block_layout : require\n\
+                 #extension GL_EXT_shader_explicit_arithmetic_types : require\n\
+                 #extension GL_EXT_shader_16bit_storage : require\n\
+                 #extension GL_EXT_shared_memory_block : require\n\
+                 #extension GL_KHR_memory_scope_semantics : require\n\
+                 #pragma use_vulkan_memory_model\n\
+                 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n\
+                 layout(push_constant, scalar) uniform push_t {{ uint64_t seismic_arguments; uint64_t seismic_tables; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer seismic_argument_block_t {{ uint64_t w[]; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer out_u32_t {{ uint v; }};\n\
+                 layout(constant_id = 3) const uint SH_U32 = 256u;\n\
+                 shared sh_u32_t {{ uint sh_u32[SH_U32]; }};\n\
+                 layout(constant_id = 4) const uint SH_F32 = 256u;\n\
+                 shared sh_f32_t {{ float sh_f32[SH_F32]; }};\n\
+                 layout(constant_id = 5) const uint SH_U16 = 512u;\n\
+                 shared sh_u16_t {{ uint16_t sh_u16[SH_U16]; }};\n\
+                 void probe() {{\n\
+                     const uint64_t dst = seismic_argument_block_t(seismic_arguments).w[0];\n\
+                     const uint tid = gl_LocalInvocationID.x;\n\
+                     {body}\n\
+                 }}\n\
+                 void main() {{ SEISMIC_KERNEL(); }}\n"
+            )
+        };
+        let inspect = |module: &[u32]| {
+            validate(module).expect("module passes spirv-val");
+            let insns = seal::instructions(module).expect("valid module");
+            let wg_var_ids: Vec<u32> = insns
+                .iter()
+                .filter(|i| i.opcode == OP_VARIABLE && module[i.start + 3] == STORAGE_WORKGROUP)
+                .map(|i| module[i.start + 2])
+                .collect();
+            let aliased_wg_vars = insns
+                .iter()
+                .filter(|i| {
+                    i.opcode == OP_DECORATE
+                        && module[i.start + 2] == DEC_ALIASED
+                        && wg_var_ids.contains(&module[i.start + 1])
+                })
+                .count();
+            let has_wmel_cap = insns.iter().any(|i| {
+                i.opcode == OP_CAPABILITY
+                    && matches!(module[i.start + 1], CAP_WMEL | CAP_WMEL_16BIT)
+            });
+            let has_wmel_ext = insns.iter().any(|i| {
+                i.opcode == OP_EXTENSION
+                    && seal::literal_string(&module[i.start + 1..i.start + i.words])
+                        == "SPV_KHR_workgroup_memory_explicit_layout"
+            });
+            (wg_var_ids.len(), aliased_wg_vars, has_wmel_cap, has_wmel_ext)
+        };
+
+        // 0 shared blocks used -> 0 Workgroup variables, zero Aliased, zero WMEL.
+        let zero = compile(&shader("out_u32_t(dst + uint64_t(tid) * 4ul).v = tid;"), "probe", ENVIRONMENT)
+            .expect("zero-shared shader forms");
+        assert_eq!(inspect(&zero), (0, 0, false, false));
+
+        // 1 shared block used (out of 3 declared) -> 1 plain Workgroup array, zero Aliased, zero WMEL.
+        let one = compile(
+            &shader("sh_u32[tid] = tid; barrier(); out_u32_t(dst + uint64_t(tid) * 4ul).v = sh_u32[tid ^ 1u];"),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect("single-shared shader forms");
+        assert_eq!(inspect(&one), (1, 0, false, false));
+
+        // 2 shared blocks genuinely aliased -> keeps 2 Aliased blocks + WMEL.
+        let two = compile(
+            &shader(
+                "sh_u32[tid] = floatBitsToUint(float(tid)); barrier(); \
+                 out_u32_t(dst + uint64_t(tid) * 4ul).v = floatBitsToUint(sh_f32[tid ^ 1u]);",
+            ),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect("aliased two-shared shader forms");
+        assert_eq!(inspect(&two), (2, 2, true, true));
     }
 }

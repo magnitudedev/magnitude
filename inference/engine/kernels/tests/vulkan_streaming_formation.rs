@@ -1373,12 +1373,18 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 return Verdict::Failed("expected Vulkan target".into());
             };
             const OP_CAPABILITY: u32 = 17;
+            const OP_TYPE_FUNCTION: u32 = 33;
             const OP_FUNCTION: u32 = 54;
             const OP_FUNCTION_END: u32 = 56;
             const OP_FUNCTION_CALL: u32 = 57;
+            const OP_VARIABLE: u32 = 59;
+            const OP_DECORATE: u32 = 71;
             const OP_RETURN: u32 = 253;
             const OP_RETURN_VALUE: u32 = 254;
+            const DEC_ALIASED: u32 = 20;
+            const STORAGE_WORKGROUP: u32 = 4;
             const CAP_FLOAT16: u32 = 9;
+            const CAP_WMEL: u32 = 4428;
 
             let label = format!(
                 "ADRENO_X2_90_W{}{}",
@@ -1404,39 +1410,86 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 }
                 let mut at = 5;
                 let mut inst_count = 0usize;
+                let mut function_types = 0usize;
+                let mut functions = 0usize;
                 let mut function_calls = 0usize;
                 let mut current_returns = 0usize;
                 let mut max_returns = 0usize;
+                let mut workgroup_var_ids = Vec::new();
+                let mut aliased_ids = std::collections::HashSet::new();
+                let mut has_wmel = false;
                 while at < module.len() {
                     let words = (module[at] >> 16) as usize;
                     let opcode = module[at] & 0xffff;
                     inst_count += 1;
                     match opcode {
-                        OP_CAPABILITY if words >= 2 && module[at + 1] == CAP_FLOAT16 => {
-                            return Verdict::Failed(format!(
-                                "[{label}] {} emitted OpCapability Float16 with float16=false",
-                                entry.symbol
-                            ));
+                        OP_CAPABILITY if words >= 2 => match module[at + 1] {
+                            CAP_FLOAT16 => {
+                                return Verdict::Failed(format!(
+                                    "[{label}] {} emitted OpCapability Float16 with float16=false",
+                                    entry.symbol
+                                ));
+                            }
+                            CAP_WMEL => has_wmel = true,
+                            _ => {}
+                        },
+                        OP_TYPE_FUNCTION => function_types += 1,
+                        OP_FUNCTION => {
+                            functions += 1;
+                            current_returns = 0;
                         }
-                        OP_FUNCTION => current_returns = 0,
                         OP_RETURN | OP_RETURN_VALUE => current_returns += 1,
                         OP_FUNCTION_END => max_returns = max_returns.max(current_returns),
                         OP_FUNCTION_CALL => function_calls += 1,
+                        OP_DECORATE if words >= 3 && module[at + 2] == DEC_ALIASED => {
+                            aliased_ids.insert(module[at + 1]);
+                        }
+                        OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
+                            workgroup_var_ids.push(module[at + 2]);
+                        }
                         _ => {}
                     }
                     at += words;
                 }
+                let workgroup_vars = workgroup_var_ids.len();
                 eprintln!(
-                    "[{label}] {}: words={} insts={} calls={} max_returns={}",
+                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={}",
                     entry.symbol,
                     module.len(),
                     inst_count,
+                    functions,
+                    function_types,
                     function_calls,
+                    workgroup_vars,
+                    has_wmel,
                     max_returns
                 );
                 if function_calls != 0 {
                     return Verdict::Failed(format!(
                         "[{label}] {} left {function_calls} OpFunctionCall instructions (expected 0)",
+                        entry.symbol
+                    ));
+                }
+                if function_types != functions {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} left unreferenced OpTypeFunction declarations ({function_types} types for {functions} functions)",
+                        entry.symbol
+                    ));
+                }
+                // Single-view and shared-free kernels (e.g. `gated_delta_step`,
+                // `repack_weight`) must lower to plain Workgroup arrays with
+                // zero `WorkgroupMemoryExplicitLayoutKHR` (#688).
+                if workgroup_vars <= 1 && has_wmel {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} kept WorkgroupMemoryExplicitLayoutKHR with only {workgroup_vars} Workgroup variable(s)",
+                        entry.symbol
+                    ));
+                }
+                if workgroup_vars >= 2
+                    && !workgroup_var_ids.iter().all(|id| aliased_ids.contains(id))
+                {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} has {workgroup_vars} Workgroup blocks without Aliased decoration on every block",
                         entry.symbol
                     ));
                 }

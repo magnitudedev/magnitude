@@ -20,7 +20,7 @@ use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 9;
+pub const REVISION: u32 = 10;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
@@ -34,9 +34,16 @@ const SUBGROUP_EXTENSIONS: &str = "#extension GL_KHR_shader_subgroup_basic : req
      #extension GL_KHR_shader_subgroup_shuffle : require\n\
      #extension GL_KHR_shader_subgroup_shuffle_relative : require\n\
      #extension GL_KHR_shader_subgroup_clustered : require\n";
-/// The floor extensions `compute_numerics` adds before [`HEAD`].
-const COMPUTE_NUMERICS_EXTENSIONS: &str = "#extension GL_EXT_shader_8bit_storage : require\n\
-     #extension GL_EXT_shared_memory_block : require\n\
+/// The floor extensions `compute_numerics` stage 1 (repack) adds before
+/// [`HEAD`] (plain spec-constant `shared uint[]` without
+/// `GL_EXT_shared_memory_block`, and no subgroup extensions, matching
+/// `repack_weight.comp` and avoiding Adreno X2-90 QGLC rejection of single
+/// `WorkgroupMemoryExplicitLayoutKHR` blocks, #688).
+const COMPUTE_NUMERICS_REPACK_EXTENSIONS: &str = "#extension GL_EXT_shader_8bit_storage : require\n\
+     #extension GL_KHR_memory_scope_semantics : require\n";
+/// The floor extensions `compute_numerics` stage 2 (gemv) adds before [`HEAD`]
+/// (plain spec-constant `shared uint[]` without `GL_EXT_shared_memory_block`, #688).
+const COMPUTE_NUMERICS_GEMV_EXTENSIONS: &str = "#extension GL_EXT_shader_8bit_storage : require\n\
      #extension GL_KHR_memory_scope_semantics : require\n\
      #extension GL_KHR_shader_subgroup_basic : require\n\
      #extension GL_KHR_shader_subgroup_vote : require\n\
@@ -1406,16 +1413,29 @@ fn execute_compute_numerics_check(
     Ok((mismatches, first_mismatch))
 }
 
+fn compute_numerics_repack_source() -> String {
+    format!(
+        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n{COMPUTE_NUMERICS_REPACK_EXTENSIONS}{HEAD}{}",
+        include_str!("probe/compute_numerics_repack.glsl")
+    )
+}
+
+fn compute_numerics_gemv_source(lanes: u32) -> String {
+    format!(
+        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES {lanes}\n{COMPUTE_NUMERICS_GEMV_EXTENSIONS}{HEAD}{}",
+        include_str!("probe/compute_numerics_gemv.glsl")
+    )
+}
+
 /// `compute_numerics`: floor-gating end-to-end compute probe verifying the
 /// mandatory Vulkan compute stack (#pragma use_vulkan_memory_model, explicit
 /// byte-address 8/16/32/128-bit BDA loads/stores, single-block
 /// `GL_EXT_shared_memory_block` specialized via `constant_id`, branchless
 /// software FP16/BF16, GGUF Q4_0 repack, RMSNorm, and Wave32/Wave64 subgroup
 /// GEMV reductions) without requiring optional `float16`, `OpFmaKHR`, or
-/// `maximal_reconvergence` (#749, #757).
+/// `maximal_reconvergence` (#688, #749, #757).
 fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
     let lanes = device.formation().subgroup_lanes;
-    let defines = format!("#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES {lanes}\n");
     let environment = Environment {
         float16: false,
         maximal_reconvergence: false,
@@ -1427,15 +1447,15 @@ fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
         group_size: Some([128, 1, 1]),
         constants: vec![1024],
     };
-    let compile_stage = |label: &str, body: &str| -> Result<DirectModule, String> {
-        let source = format!("#version 460\n{defines}{COMPUTE_NUMERICS_EXTENSIONS}{HEAD}{body}");
-        let words = formation::form(&source, &entry, environment)
+    let compile_stage = |label: &str, source: &str| -> Result<DirectModule, String> {
+        let words = formation::form(source, &entry, environment)
             .unwrap_or_else(|error| panic!("compute_numerics ({label}) does not form on the host: {error}"));
         DirectModule::compile(device, &[(&words[..], &entry)])
             .map(|(module, _)| module)
             .map_err(|error| error.to_string())
     };
-    let repack_module = match compile_stage("repack", include_str!("probe/compute_numerics_repack.glsl")) {
+    let repack_source = compute_numerics_repack_source();
+    let repack_module = match compile_stage("repack", &repack_source) {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("compute_numerics repack (lanes={lanes}) does not compile: {reason}");
@@ -1444,7 +1464,8 @@ fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
             )));
         }
     };
-    let gemv_module = match compile_stage("gemv", include_str!("probe/compute_numerics_gemv.glsl")) {
+    let gemv_source = compute_numerics_gemv_source(lanes);
+    let gemv_module = match compile_stage("gemv", &gemv_source) {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("compute_numerics gemv (lanes={lanes}) does not compile: {reason}");
@@ -2498,10 +2519,17 @@ mod capability_probe_tests {
 
     #[test]
     fn compute_numerics_passes_wave32_and_wave64_on_hardware_and_refuses_failed_probe() {
+        const OP_EXTENSION: u32 = 10;
+        const OP_CAPABILITY: u32 = 17;
+        const OP_TYPE_INT: u32 = 21;
+        const OP_TYPE_STRUCT: u32 = 30;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_TYPE_FUNCTION: u32 = 33;
         const OP_MEMORY_MODEL: u32 = 14;
         const OP_ENTRY_POINT: u32 = 15;
         const OP_FUNCTION: u32 = 54;
         const OP_FUNCTION_END: u32 = 56;
+        const OP_FUNCTION_CALL: u32 = 57;
         const OP_VARIABLE: u32 = 59;
         const OP_PTR_ACCESS_CHAIN: u32 = 67;
         const OP_BITFIELD_S_EXTRACT: u32 = 202;
@@ -2509,41 +2537,85 @@ mod capability_probe_tests {
         const OP_CONTROL_BARRIER: u32 = 224;
         const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
         const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+        const CAP_GROUP_NON_UNIFORM: u32 = 61;
+        const CAP_WORKGROUP_EXPLICIT_LAYOUT: u32 = 4428;
+        const CAP_WORKGROUP_EXPLICIT_LAYOUT_16BIT: u32 = 4430;
         const STORAGE_WORKGROUP: u32 = 4;
         const ADDRESSING_PSB64: u32 = 5348;
         const MEMORY_MODEL_VULKAN: u32 = 3;
 
-        // Probe REVISION must be >= 9 to invalidate cached 0.3.45 revision-8
-        // multi-block aliasing compute_numerics failures on Polaris/Renoir (#757).
-        const { assert!(REVISION >= 9) };
+        // Probe REVISION must be >= 10 to invalidate cached 0.3.47 revision-9
+        // compute_numerics repack failures on Qualcomm Adreno X2-90 (#688).
+        const { assert!(REVISION >= 10) };
 
         let entry = ProgramEntry {
             symbol: "main".into(),
             group_size: Some([128, 1, 1]),
             constants: vec![1024],
         };
-        for lanes in [32u32, 64u32] {
-            for inline_calls in [false, true] {
-                let env = Environment {
+        let environments = [
+            (
+                "floor-noinline",
+                Environment {
                     float16: false,
                     rounding_rte_32: true,
                     denorm_preserve_32: false,
                     subgroup_uniform_control_flow: false,
                     maximal_reconvergence: false,
                     merge_maximal_reconvergence_returns: false,
-                    inline_calls,
-                };
-                for (label, body) in [
-                    ("repack", include_str!("probe/compute_numerics_repack.glsl")),
-                    ("gemv", include_str!("probe/compute_numerics_gemv.glsl")),
+                    inline_calls: false,
+                },
+            ),
+            (
+                "radv-inline",
+                Environment {
+                    float16: false,
+                    rounding_rte_32: true,
+                    denorm_preserve_32: false,
+                    subgroup_uniform_control_flow: false,
+                    maximal_reconvergence: false,
+                    merge_maximal_reconvergence_returns: false,
+                    inline_calls: true,
+                },
+            ),
+            // Exact Qualcomm Adreno X2-90 (32.0.181.0, E17.52.12.00) compute_numerics
+            // probe environment (#688).
+            (
+                "adreno-x2-90",
+                Environment {
+                    float16: false,
+                    rounding_rte_32: false,
+                    denorm_preserve_32: false,
+                    subgroup_uniform_control_flow: true,
+                    maximal_reconvergence: false,
+                    merge_maximal_reconvergence_returns: false,
+                    inline_calls: true,
+                },
+            ),
+        ];
+        for lanes in [32u32, 64u32] {
+            for (env_name, env) in environments {
+                for (label, source) in [
+                    ("repack", compute_numerics_repack_source()),
+                    ("gemv", compute_numerics_gemv_source(lanes)),
                 ] {
-                    let source = format!(
-                        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES {lanes}\n{COMPUTE_NUMERICS_EXTENSIONS}{HEAD}{body}"
-                    );
                     let words = formation::form(&source, &entry, env)
-                        .unwrap_or_else(|e| panic!("compute_numerics {label} (lanes={lanes}, inline={inline_calls}) failed: {e}"));
+                        .unwrap_or_else(|e| panic!("compute_numerics {label} (lanes={lanes}, env={env_name}) failed: {e}"));
+                    formation::validate(&words).unwrap_or_else(|e| {
+                        panic!("compute_numerics {label} (lanes={lanes}, env={env_name}) failed spirv-val: {e}")
+                    });
                     assert!(!has_float16_spirv(&words), "compute_numerics {label} must not require OpCapability Float16");
                     let mut has_vmm = false;
+                    let mut has_wmel_cap = false;
+                    let mut has_wmel_ext = false;
+                    let mut has_group_non_uniform = false;
+                    let mut signed_int8_types = 0usize;
+                    let mut struct_types = std::collections::HashSet::new();
+                    let mut workgroup_struct_ptrs = std::collections::HashSet::new();
+                    let mut workgroup_struct_vars = 0usize;
+                    let mut fn_types = 0usize;
+                    let mut fn_defs = 0usize;
+                    let mut fn_calls = 0usize;
                     let mut entry_fn = None;
                     let mut current_fn = None;
                     let mut workgroup_vars = 0usize;
@@ -2555,13 +2627,50 @@ mod capability_probe_tests {
                         let count = (words[idx] >> 16) as usize;
                         let opcode = words[idx] & 0xffff;
                         match opcode {
+                            OP_EXTENSION if count >= 2 => {
+                                if crate::seal::literal_string(&words[idx + 1..idx + count])
+                                    == "SPV_KHR_workgroup_memory_explicit_layout"
+                                {
+                                    has_wmel_ext = true;
+                                }
+                            }
+                            OP_CAPABILITY if count >= 2 => match words[idx + 1] {
+                                CAP_GROUP_NON_UNIFORM => has_group_non_uniform = true,
+                                CAP_WORKGROUP_EXPLICIT_LAYOUT | CAP_WORKGROUP_EXPLICIT_LAYOUT_16BIT => {
+                                    has_wmel_cap = true;
+                                }
+                                _ => {}
+                            },
+                            OP_TYPE_INT if count >= 4 && words[idx + 2] == 8 && words[idx + 3] == 1 => {
+                                signed_int8_types += 1;
+                            }
+                            OP_TYPE_STRUCT if count >= 2 => {
+                                struct_types.insert(words[idx + 1]);
+                            }
+                            OP_TYPE_POINTER
+                                if count >= 4
+                                    && words[idx + 2] == STORAGE_WORKGROUP
+                                    && struct_types.contains(&words[idx + 3]) =>
+                            {
+                                workgroup_struct_ptrs.insert(words[idx + 1]);
+                            }
+                            OP_TYPE_FUNCTION => fn_types += 1,
                             OP_MEMORY_MODEL if words[idx + 1] == ADDRESSING_PSB64 && words[idx + 2] == MEMORY_MODEL_VULKAN => {
                                 has_vmm = true;
                             }
                             OP_ENTRY_POINT => entry_fn = Some(words[idx + 2]),
-                            OP_FUNCTION => current_fn = Some(words[idx + 2]),
+                            OP_FUNCTION => {
+                                fn_defs += 1;
+                                current_fn = Some(words[idx + 2]);
+                            }
                             OP_FUNCTION_END => current_fn = None,
-                            OP_VARIABLE if words[idx + 3] == STORAGE_WORKGROUP => workgroup_vars += 1,
+                            OP_FUNCTION_CALL => fn_calls += 1,
+                            OP_VARIABLE if words[idx + 3] == STORAGE_WORKGROUP => {
+                                workgroup_vars += 1;
+                                if workgroup_struct_ptrs.contains(&words[idx + 1]) {
+                                    workgroup_struct_vars += 1;
+                                }
+                            }
                             OP_PTR_ACCESS_CHAIN => ptr_access_chains += 1,
                             OP_BITFIELD_S_EXTRACT | OP_BITFIELD_U_EXTRACT => bitfield_extracts += 1,
                             OP_CONTROL_BARRIER | OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST
@@ -2575,20 +2684,46 @@ mod capability_probe_tests {
                     }
                     assert!(has_vmm, "compute_numerics {label} must use OpMemoryModel PhysicalStorageBuffer64 Vulkan");
                     assert!(
+                        !has_wmel_cap && !has_wmel_ext && workgroup_struct_vars == 0,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must use plain shared uint[] without WorkgroupMemoryExplicitLayoutKHR or Workgroup OpTypeStruct (#688)"
+                    );
+                    assert_eq!(
+                        signed_int8_types, 0,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must not emit signed OpTypeInt 8 1 (#688)"
+                    );
+                    if label == "repack" {
+                        assert!(
+                            !has_group_non_uniform,
+                            "compute_numerics repack (env={env_name}) must not declare OpCapability GroupNonUniform (#688)"
+                        );
+                        assert!(
+                            !crate::uniformity::reads_subgroups(&words).expect("valid module"),
+                            "compute_numerics repack (env={env_name}) must not set REQUIRE_FULL_SUBGROUPS (#688)"
+                        );
+                    }
+                    if env.inline_calls {
+                        assert_eq!(fn_calls, 0, "compute_numerics {label} (env={env_name}) must inline all calls");
+                        assert_eq!(fn_defs, 1, "compute_numerics {label} (env={env_name}) must keep only main");
+                        assert_eq!(
+                            fn_types, 1,
+                            "compute_numerics {label} (env={env_name}) must strip dead OpTypeFunction declarations (#688)"
+                        );
+                    }
+                    assert!(
                         workgroup_vars <= 1,
-                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must use at most 1 Workgroup OpVariable block (got {workgroup_vars}) to avoid multi-block aliasing (#757)"
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must use at most 1 Workgroup OpVariable block (got {workgroup_vars}) to avoid multi-block aliasing (#757)"
                     );
                     assert_eq!(
                         ptr_access_chains, 0,
-                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must use explicit byte-address BDA without OpPtrAccessChain (#757)"
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must use explicit byte-address BDA without OpPtrAccessChain (#757)"
                     );
                     assert_eq!(
                         bitfield_extracts, 0,
-                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must avoid OpBitField*Extract (#757)"
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must avoid OpBitField*Extract (#757)"
                     );
                     assert_eq!(
                         helper_barriers_or_subgroups, 0,
-                        "compute_numerics {label} (lanes={lanes}, inline={inline_calls}) must keep barriers and subgroup ops in main() (#757)"
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must keep barriers and subgroup ops in main() (#757)"
                     );
                 }
             }
@@ -2620,17 +2755,14 @@ mod capability_probe_tests {
                     merge_maximal_reconvergence_returns: false,
                     ..device.formation().environment()
                 };
-                let compile64 = |body: &str| {
-                    let source = format!(
-                        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES 64\n{COMPUTE_NUMERICS_EXTENSIONS}{HEAD}{body}"
-                    );
-                    let words = formation::form(&source, &entry, env).expect("Wave64 compute_numerics forms");
+                let compile64 = |source: &str| {
+                    let words = formation::form(source, &entry, env).expect("Wave64 compute_numerics forms");
                     DirectModule::compile_with_subgroup_size(&device, &[(&words[..], &entry)], Some(64))
                         .expect("Wave64 compute_numerics compiles")
                         .0
                 };
-                let repack64 = compile64(include_str!("probe/compute_numerics_repack.glsl"));
-                let gemv64 = compile64(include_str!("probe/compute_numerics_gemv.glsl"));
+                let repack64 = compile64(&compute_numerics_repack_source());
+                let gemv64 = compile64(&compute_numerics_gemv_source(64));
                 let (mismatches, first) = execute_compute_numerics_check(&device, &repack64, &gemv64, 64)
                     .expect("Wave64 compute_numerics dispatches");
                 assert_eq!(
