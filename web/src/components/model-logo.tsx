@@ -10,7 +10,7 @@ import zai from "../../../assets/brand/model-providers/zai.svg"
 import prism from "../../../assets/brand/model-providers/prismml.svg"
 import meta from "../../../assets/brand/model-providers/meta.svg"
 import openbmb from "../../../assets/brand/model-providers/openbmb.svg"
-import thinkingmachines from "../../../assets/brand/model-providers/thinkingmachines.svg"
+import thinkingmachines from "../../../assets/brand/model-providers/thinkingmachines.png"
 import amazon from "../../../assets/brand/model-providers/amazon.svg"
 import mistral from "../../../assets/brand/model-providers/mistral.svg"
 import huggingFace from "../../../assets/brand/hugging-face.svg"
@@ -35,7 +35,7 @@ export const modelLabs: readonly ModelLab[] = [
   { id: "prismml", name: "PrismML", prefixes: ["bonsai"], src: prism, theme: "invert dark:invert-0" },
   { id: "meta", name: "Meta", prefixes: ["llama", "muse", "glimmer"], src: meta, theme: "" },
   { id: "openbmb", name: "OpenBMB", prefixes: ["minicpm"], src: openbmb, theme: "" },
-  { id: "thinkingmachines", name: "Thinking Machines Lab", prefixes: ["inkling"], src: thinkingmachines, theme: "dark:invert" },
+  { id: "thinkingmachines", name: "Thinking Machines Lab", prefixes: ["inkling"], src: thinkingmachines, theme: "rounded-[7%]" },
   { id: "amazon", name: "Amazon", prefixes: ["ergo", "amazon", "aws"], src: amazon, theme: "dark:invert" },
   { id: "mistral", name: "Mistral AI", prefixes: ["mistral", "nemochonk", "ministral", "mixtral", "devstral", "codestral", "pixtral", "magistral"], src: mistral, theme: "" },
 ]
