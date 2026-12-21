@@ -2296,11 +2296,11 @@ fn decode_transient_budget_eliminates_dma_overflow_for_m6_k8_by_construction() {
         },
     };
     let mut directory = Directory::new(&[present], &vec![0; layers], &vec![experts; layers], host);
-    // Non-speculative M=1 decode reserves only K=8 slots (never 48!), preserving
-    // resident VRAM for Held experts.
+    // Non-speculative M=1 decode floors only K=8 slots (never 48!) and reserves
+    // them with the K promote headroom the replenish keeps free beside them.
     directory.configure_decode_budget(1, k, 3);
     assert_eq!(directory.decode_budget(0).demand_floor, k);
-    assert_eq!(directory.reserved(0), k);
+    assert_eq!(directory.reserved(0), 2 * k);
 
     // Speculative M=6 verify reserves expected unique misses `ceil(48 * p_miss)`
     // (`34` free slots), and `StageIdle` borrow absorbs any outlier burst up to
@@ -2312,7 +2312,7 @@ fn decode_transient_budget_eliminates_dma_overflow_for_m6_k8_by_construction() {
     let budget = directory.decode_budget(0);
     assert_eq!(budget.demand_floor, expected_floor, "demand_floor tracks expected unique misses ceil(W_max * p_miss)");
     assert_eq!(budget.promote_headroom, k);
-    assert_eq!(directory.reserved(0), budget.demand_floor);
+    assert_eq!(directory.reserved(0), budget.demand_floor + budget.promote_headroom);
     assert_eq!(directory.demand_free_floor(0), budget.demand_floor);
     assert_eq!(directory.demand_replenish_target(0), budget.demand_floor + budget.promote_headroom);
 
@@ -2382,6 +2382,48 @@ fn decode_transient_budget_eliminates_dma_overflow_for_m6_k8_by_construction() {
         claimed += reclaimed.len();
     }
     assert_eq!(claimed, m_max * k, "M=6, K=8 must have dma_overflow == 0 with served-victim reclaim");
+}
+
+#[test]
+fn promotions_follow_a_new_working_set_at_a_copy_budget_of_one() {
+    use crate::experts::host_records::{Claim, Taking};
+
+    let experts = 64usize;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let host = HostTier {
+        records: vec![experts as u32],
+        lent: vec![0],
+        reserve: 0,
+        placement: Placement::Tier {
+            bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
+            lent: (0, 0),
+            stage_slots: vec![0],
+        },
+    };
+    let mut directory = Directory::new(&[32], &[0], &[experts], host);
+    directory.configure_decode_budget(1, 8, 1);
+    for expert in 0..experts {
+        let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("the host tier holds every expert");
+        };
+        directory.landed(0, HostRecord(grant.record()), expert, Some(1));
+    }
+    directory.price_copies(0, Some(0.0));
+    let mut follow = |working_set: std::ops::Range<usize>, read: std::ops::RangeInclusive<Step>| {
+        let chosen: Vec<usize> = working_set.clone().collect();
+        read.for_each(|step| log(&directory, step, 0, &chosen));
+        for _ in 0..8 * experts {
+            let asked = steps().unbegun(|at| directory.promotions(at, 1));
+            asked.promotions.iter().for_each(|promotion| {
+                directory.complete(promotion);
+            });
+            directory.drain(Point::START, &steps());
+        }
+        working_set.filter(|&expert| directory.held(0, expert).is_none()).collect::<Vec<_>>()
+    };
+    assert_eq!(follow(0..16, 1..=16), Vec::<usize>::new());
+    assert_eq!(follow(16..32, 17..=80), Vec::<usize>::new(), "the bank holds the new working set");
 }
 
 #[test]
@@ -2583,7 +2625,7 @@ fn refill_short_bounds_by_file_only_lacked_experts_excluding_vram() {
 /// Dynamic `set_decode_rows` scales `DecodeTransientBudget::demand_floor` to
 /// actual active `M` (`1` -> `4` -> `1`) using `ceil(min(E, M * K) * p_miss)`
 /// rather than compile-time `VERIFY_ROWS = 16`, preserving permanent VRAM on
-/// 8-group DeepSeek-like banks (`~176` total reserve at M=4 instead of `701`).
+/// 8-group DeepSeek-like banks (`~176` total floor at M=4 instead of `701`).
 #[test]
 fn set_decode_rows_scales_dynamically_for_8_group_deepseek() {
     let group_layers = [20usize, 4, 4, 4, 2, 2, 2, 2];
@@ -2599,27 +2641,30 @@ fn set_decode_rows_scales_dynamically_for_8_group_deepseek() {
     let host = HostTier::replay(vec![200; 8]);
     let mut directory = Directory::new(&present, &layer_groups, &layer_experts, host);
     let k = 6usize;
+    let floors = |directory: &Directory| (0..8).map(|g| directory.decode_budget(g).demand_floor).sum::<usize>();
+    let reserved = |directory: &Directory| (0..8).map(|g| directory.reserved(g)).sum::<usize>();
 
-    // Initial M=1: each group reserves K=6 (48 total across 8 groups).
+    // Initial M=1: each group floors K=6 (48 total across 8 groups) and
+    // reserves them with its K promote headroom.
     directory.configure_decode_budget(1, k, 3);
-    let reserve_m1: usize = (0..8).map(|g| directory.reserved(g)).sum();
-    assert_eq!(reserve_m1, 8 * k);
+    assert_eq!(floors(&directory), 8 * k);
+    assert_eq!(reserved(&directory), 8 * 2 * k);
 
     // First M=4 verify step: each group scales to ceil(24 * (1 - 45/384)) = 22 (176 total, NOT 701!).
     directory.set_decode_rows(4);
-    let reserve_m4: usize = (0..8).map(|g| directory.reserved(g)).sum();
-    assert_eq!(reserve_m4, 8 * 22);
-    assert!(reserve_m4 < 200, "M=4 8-group reserve must stay ~176 (not 701!), got {reserve_m4}");
+    let floor_m4 = floors(&directory);
+    assert_eq!(floor_m4, 8 * 22);
+    assert!(floor_m4 < 200, "M=4 8-group floor must stay ~176 (not 701!), got {floor_m4}");
+    assert_eq!(reserved(&directory), 8 * (22 + k));
 
-    // Returning to M=1 plain decode shrinks reserve back to 8 * K = 48 instead
+    // Returning to M=1 plain decode shrinks reserve back to 8 * 2K = 96 instead
     // of permanently locking to a wide verify spike.
     directory.set_decode_rows(1);
-    let reserve_after_m1: usize = (0..8).map(|g| directory.reserved(g)).sum();
-    assert_eq!(reserve_after_m1, 8 * k, "live set_decode_rows shrinks back to M=1 floor");
+    assert_eq!(reserved(&directory), 8 * 2 * k, "live set_decode_rows shrinks back to M=1 floor");
 
     // 8 target groups + 1 non-splitting DSpark draft group (16 slots/layer = 48):
     // draft group 8 keeps `demand_floor == 0` (`vram_reserve == 0`) so total
-    // M=1 reserve is `8 * K = 48` (NOT `9 * K = 54`) and stays `0` at `M=4`.
+    // M=1 reserve is `8 * 2K = 96` (NOT `9 * 2K = 108`) and stays `0` at `M=4`.
     let mut with_draft_present: Vec<usize> = present.clone();
     with_draft_present.push(48);
     let mut with_draft_groups = layer_groups.clone();
@@ -2631,7 +2676,7 @@ fn set_decode_rows_scales_dynamically_for_8_group_deepseek() {
     let mut with_draft = Directory::new(&with_draft_present, &with_draft_groups, &with_draft_experts, HostTier::replay(vec![200; 9]));
     with_draft.configure_decode_budget(1, k, 3);
     with_draft.set_group_splitting(8, false);
-    assert_eq!((0..9).map(|g| with_draft.reserved(g)).sum::<usize>(), 8 * k, "M=1 reserve is 8*K=48, NOT 54");
+    assert_eq!((0..9).map(|g| with_draft.reserved(g)).sum::<usize>(), 8 * 2 * k, "M=1 reserve is 8*2K=96, NOT 108");
     with_draft.set_decode_rows(4);
     assert!(with_draft.reserved(0) > 0, "splitting target group retains M=4 demand_floor");
     assert_eq!(with_draft.decode_budget(8).demand_floor, 0, "non-splitting draft group 8 must have demand_floor == 0");
@@ -2683,14 +2728,17 @@ fn deepseek_v41_rtx5090_8_group_all_five_invariants() {
     let host = HostTier::replay(host_records).reserving(host_reserve_per_group);
     let mut directory = Directory::new(&present, &layer_groups, &layer_experts, host);
 
-    // Invariant 1: Dynamic M=4 decode reserve across all 8 groups < 200 (< 16% of 1,258, NOT 701!).
+    // Invariant 1: Dynamic M=4 decode floor across all 8 groups < 200 (< 16% of 1,258, NOT 701!),
+    // reserved with each group's K promote headroom.
     directory.configure_decode_budget(1, k, 3);
     directory.set_decode_rows(4);
-    let total_vram_reserve: usize = (0..8).map(|g| directory.reserved(g)).sum();
+    let total_demand_floor: usize = (0..8).map(|g| directory.decode_budget(g).demand_floor).sum();
     assert!(
-        total_vram_reserve < 200 && (total_vram_reserve as f64 / 1_258.0) < 0.16,
-        "expected total_vram_reserve < 200 (<16% of 1,258), got {total_vram_reserve}"
+        total_demand_floor < 200 && (total_demand_floor as f64 / 1_258.0) < 0.16,
+        "expected total_demand_floor < 200 (<16% of 1,258), got {total_demand_floor}"
     );
+    let total_vram_reserve: usize = (0..8).map(|g| directory.reserved(g)).sum();
+    assert_eq!(total_vram_reserve, total_demand_floor + 8 * k);
 
     // Invariant 2: Gen5 2-ch DDR5 (`B_dma_alone = 43.57 GB/s`, `B_mem = 47.80 GB/s`,
     // `resident = 12 µs`, `B_joint = 43.0 GB/s` <= `B_dma_alone`) suppresses CPU-site
@@ -3410,7 +3458,7 @@ fn three_tier_demand_finish_and_replenish_never_drop_resident_experts_to_nvme() 
 
     let layers = 2usize;
     let experts = 16usize;
-    let present = 6usize; // 4 held + 2 free
+    let present = 8usize; // 4 held + 4 free
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
@@ -3419,7 +3467,7 @@ fn three_tier_demand_finish_and_replenish_never_drop_resident_experts_to_nvme() 
         .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
-        records: vec![8], // 3-tier bank: 6 VRAM, 8 host, 32 total experts (!tier_complete)
+        records: vec![8], // 3-tier bank: 8 VRAM, 8 host, 32 total experts (!tier_complete)
         lent: vec![0],
         reserve: 0,
         placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },
@@ -3610,15 +3658,17 @@ fn decode_transient_budget_preserves_permanent_held_on_64_slot_bank() {
     }
     let mut glm_dir = Directory::new(&glm_present, &glm_layer_groups, &glm_layer_experts, HostTier::replay(vec![4032; 3]));
     glm_dir.configure_decode_budget(1, 8, 1);
-    assert_eq!((0..3).map(|g| glm_dir.reserved(g)).sum::<usize>(), 24, "M=1 reserve is 3*K=24");
+    assert_eq!((0..3).map(|g| glm_dir.reserved(g)).sum::<usize>(), 48, "M=1 reserve is 3*2K=48");
 
     // Observe empirical ~43.75% miss rate (14 misses out of 32 picks at M=4) across all 3 groups.
     glm_dir.set_decode_rows(4);
     for g in 0..3 {
         glm_dir.observe_demand_misses(g, 14, 4);
     }
+    let glm_floor_m4: usize = (0..3).map(|g| glm_dir.decode_budget(g).demand_floor).sum();
+    assert_eq!(glm_floor_m4, 42, "M=4 empirical 14/32 misses -> 14/group (42 total, 0 overflow, not 262!)");
     let glm_reserve_m4: usize = (0..3).map(|g| glm_dir.reserved(g)).sum();
-    assert_eq!(glm_reserve_m4, 42, "M=4 empirical 14/32 misses -> 14/group (42 total, 0 overflow, not 262!)");
+    assert_eq!(glm_reserve_m4, 42 + 3 * 8, "the floor reserved with each group's K promote headroom");
     assert!(glm_dir.demand_free_floor(0) >= 14, "M=4 floor must cover 14 simultaneous single-layer misses");
 
     // Occasional M=16 spike raises floor transiently, then M=4 immediately recovers it!
@@ -3627,10 +3677,10 @@ fn decode_transient_budget_preserves_permanent_held_on_64_slot_bank() {
     assert!(glm_reserve_m16 > glm_reserve_m4);
     glm_dir.set_decode_rows(4);
     let glm_reserve_recovered: usize = (0..3).map(|g| glm_dir.reserved(g)).sum();
-    assert_eq!(glm_reserve_recovered, glm_reserve_m4, "M=4 after M=16 spike must immediately recover to 42 (never lock at M=16!)");
+    assert_eq!(glm_reserve_recovered, glm_reserve_m4, "M=4 after M=16 spike must immediately recover to 66 (never lock at M=16!)");
 
     // 8-group DS4 RTX 5090 (1,836 VRAM slots, K=8, M=4, empirical 13/32 misses):
-    // total reserve == 8 * 13 = 104 (5.7% of 1,836, NOT 284!).
+    // total floor == 8 * 13 = 104 (5.7% of 1,836, NOT 284!), reserved with 8 * K headroom.
     let ds4_groups = [20usize, 4, 4, 4, 2, 2, 2, 2];
     let ds4_present = [918usize, 184, 184, 184, 92, 92, 92, 90];
     let mut ds4_layer_groups = Vec::new();
@@ -3647,8 +3697,10 @@ fn decode_transient_budget_preserves_permanent_held_on_64_slot_bank() {
     for g in 0..8 {
         ds4_dir.observe_demand_misses(g, 13, 4);
     }
+    let ds4_floor: usize = (0..8).map(|g| ds4_dir.decode_budget(g).demand_floor).sum();
+    assert_eq!(ds4_floor, 104, "8-group DS4 at M=4 empirical 13/32 misses -> 104 total (not 284!)");
     let ds4_reserve: usize = (0..8).map(|g| ds4_dir.reserved(g)).sum();
-    assert_eq!(ds4_reserve, 104, "8-group DS4 at M=4 empirical 13/32 misses -> 104 total (not 284!)");
+    assert_eq!(ds4_reserve, 104 + 8 * 8);
 }
 
 /// `finish_demand_landings_batch` promotes a high-rank demand miss by swapping
@@ -5213,7 +5265,7 @@ fn unpriced_write_backs_never_emit_link_move() {
 
     let layers = 2usize;
     let experts = 16usize;
-    let present = 6usize; // 4 held + 2 free
+    let present = 8usize; // 4 held + 4 free
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_maps = (0..layers)
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
@@ -5222,7 +5274,7 @@ fn unpriced_write_backs_never_emit_link_move() {
         .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
-        records: vec![8], // 3-tier bank: 6 VRAM, 8 host, 32 total experts (!tier_complete)
+        records: vec![8], // 3-tier bank: 8 VRAM, 8 host, 32 total experts (!tier_complete)
         lent: vec![0],
         reserve: 0,
         placement: Placement::Tier { bank_maps, tier_maps, lent: (0, 0), stage_slots: vec![0] },

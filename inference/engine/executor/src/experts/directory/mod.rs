@@ -388,6 +388,10 @@ impl DecodeTransientBudget {
         let stage_slots = want_stage.min(max_stage) & !1;
         Self { demand_floor, promote_headroom, stage_slots }
     }
+
+    pub(in crate::experts) fn reserve(&self) -> usize {
+        self.demand_floor + self.promote_headroom
+    }
 }
 
 /// Outcome of claiming a unified VRAM slot for an on-demand decode DMA landing.
@@ -1289,7 +1293,7 @@ impl Directory {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
             self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
-            self.reserve[group] = budget.demand_floor;
+            self.reserve[group] = budget.reserve();
         }
         self.reserve[group] = self.reserve[group].min(most_reserved(capacity, members));
         {
@@ -1304,9 +1308,10 @@ impl Directory {
     }
 
     /// Configure the single-owner [`DecodeTransientBudget`] for every group on
-    /// a discrete-GPU tiered bank and wire `Directory::reserve(group, demand_floor)`
-    /// so `demand_free_floor() == demand_floor` and
-    /// `demand_replenish_target() == demand_floor + promote_headroom`.
+    /// a discrete-GPU tiered bank and wire
+    /// `Directory::reserve(group, demand_floor + promote_headroom)` so the pool
+    /// leaves `demand_replenish_target()` records to the replenish it keeps free
+    /// and `demand_free_floor() == demand_floor`.
     pub(in crate::experts) fn configure_decode_budget(
         &mut self,
         m_active: usize,
@@ -1320,8 +1325,13 @@ impl Directory {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
             self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
-            self.reserve(group, budget.demand_floor);
+            self.reserve_decode(group);
         }
+    }
+
+    fn reserve_decode(&mut self, group: usize) {
+        let most = most_reserved(self.capacity(group), self.homes[group].len());
+        self.reserve(group, self.decode_budget[group].reserve().min(most));
     }
 
     /// Whether `group`'s current backed bank record count is large enough to
@@ -1442,7 +1452,7 @@ impl Directory {
         budget.demand_floor = steady_floor;
         self.decode_budget[group] = budget;
         if steady_floor != prev_floor {
-            self.reserve(group, steady_floor);
+            self.reserve_decode(group);
         }
     }
 
@@ -3456,7 +3466,7 @@ impl Directory {
     /// [`Self::finish_demand_landing`] can promote ranked landings in place
     /// without ever dipping below `demand_free_floor`.
     pub(in crate::experts) fn demand_replenish_target(&self, group: usize) -> usize {
-        self.decode_budget[group].demand_floor + self.decode_budget[group].promote_headroom
+        self.decode_budget[group].reserve()
     }
 
     /// Asynchronously release up to `want_free` lowest-ranked unpinned
