@@ -104,7 +104,7 @@ export function ContextRing({ context, compacting }: { context: ContextUsage; co
   )
 }
 
-function PendingRow({ message, onSendNow, onEdit, busy }: { message: PendingMessage; onSendNow: () => void; onEdit: () => void; busy: boolean }) {
+function PendingRow({ message, onSendNow, onEdit, canSendNow }: { message: PendingMessage; onSendNow: () => void; onEdit: () => void; canSendNow: boolean }) {
   // One action per queued message: Edit again would return its text a second time.
   const [acted, setActed] = useState(false)
   const rawText = userPartsText(message.parts)
@@ -114,10 +114,10 @@ function PendingRow({ message, onSendNow, onEdit, busy }: { message: PendingMess
     <div className="chat-pending-row">
       <span className="chat-pending-text" title={rawText}>{text.replace(/\s+/g, " ")}</span>
       <ActionTooltip label="Send now" trigger={
-        <button type="button" aria-label="Send now" className="chat-pending-action" disabled={busy || acted} onClick={() => { setActed(true); onSendNow() }}><PaperPlaneRightIcon /></button>
+        <button type="button" aria-label="Send now" className="chat-pending-action" disabled={!canSendNow || acted} onClick={() => { setActed(true); onSendNow() }}><PaperPlaneRightIcon /></button>
       } />
       <ActionTooltip label="Edit" trigger={
-        <button type="button" aria-label="Edit queued message" className="chat-pending-action" disabled={busy || acted} onClick={() => { setActed(true); onEdit() }}><PencilSimpleIcon /></button>
+        <button type="button" aria-label="Edit queued message" className="chat-pending-action" disabled={acted} onClick={() => { setActed(true); onEdit() }}><PencilSimpleIcon /></button>
       } />
     </div>
   )
@@ -276,7 +276,7 @@ export function Composer({
       {pending.length > 0 && (
         <div className="chat-pending" aria-label="Queued messages">
           {pending.map((message) => (
-            <PendingRow key={message.id} message={message} busy={!running} onSendNow={() => onSendNow(message)} onEdit={() => onEditPending(message)} />
+            <PendingRow key={message.id} message={message} canSendNow={running} onSendNow={() => onSendNow(message)} onEdit={() => onEditPending(message)} />
           ))}
         </div>
       )}

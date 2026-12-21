@@ -11,7 +11,7 @@ import {
   type WatchedSession,
 } from "@magnitudedev/client-common"
 import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
-import { DirectoryPathSchema, InferenceModelsResponseSchema, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
+import { DirectoryPathSchema, InferenceModelsResponseSchema, MessageId, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState, type PendingMessage } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
@@ -294,7 +294,7 @@ describe("ChatPage startup loading state", () => {
     expect(html).not.toContain('data-slot="skeleton"')
   })
 
-  const existingChat = () => {
+  const existingChat = (pending: ReadonlyArray<PendingMessage> = []) => {
     const legacyAlias = "setup-model:gguf:q4"
     const base = makeSetupModel(true)
     const aliasedLocal: LocalModelsState = {
@@ -324,7 +324,7 @@ describe("ChatPage startup loading state", () => {
               end: Option.some({ time: 200, outcome: { _tag: "completed", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }),
             },
           ],
-          pending: [],
+          pending,
         },
         live: idleLive,
       },
@@ -355,5 +355,20 @@ describe("ChatPage startup loading state", () => {
     expect(html).toContain('aria-label="Change permissions: Read only"')
     expect(html).not.toContain("setup-model:gguf:q4")
     expect(html).not.toContain("unavailable")
+  })
+
+  it("lets an idle chat edit a queued follow-up without starting a turn", () => {
+    const html = renderChat(existingChat([{
+      id: MessageId.make("queued"),
+      time: 150,
+      parts: [{ _tag: "text", text: "Keep this follow-up" }],
+    }]))
+    const edit = html.match(/<button\b[^>]*aria-label="Edit queued message"[^>]*>/)?.[0]
+    const sendNow = html.match(/<button\b[^>]*aria-label="Send now"[^>]*>/)?.[0]
+
+    expect(html).toContain("Keep this follow-up")
+    expect(edit).toBeDefined()
+    expect(edit).not.toContain(" disabled")
+    expect(sendNow).toContain(" disabled")
   })
 })
