@@ -23,7 +23,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import ab, dashboard, engine, gate, ledger, selectors, sources, state, store, waterfall
-from .connection import HostError, HostRun, HostUnavailable, connect, host_status, read, setup
+from .connection import (
+    HostError,
+    HostRun,
+    HostUnavailable,
+    android_setup,
+    connect,
+    host_status,
+    read,
+    setup,
+)
 from .hosts import Hosts
 from .instruments import KINDS, REGISTRY, Instrument
 from .instruments import cargo as instruments_cargo
@@ -74,6 +83,7 @@ def _run(instrument: Instrument, arguments, source: sources.Source) -> int:
             device=plan.device,
             acquires=plan.acquires,
             files=plan.files,
+            android=plan.android,
         )
 
     request = engine.Request(
@@ -369,7 +379,7 @@ def _setup(arguments) -> int:
     failed = 0
     for config in (c for name in arguments.names for c in hosts.resolve(name)):
         try:
-            print(f"{config.alias}:\n{setup(config).rstrip()}")
+            print(f"{config.alias}:\n{(setup if config.android is None else android_setup)(config).rstrip()}")
         except HostError as error:
             print(f"mrig: {error}", file=sys.stderr)
             failed = 1

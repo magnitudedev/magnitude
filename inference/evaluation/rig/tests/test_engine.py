@@ -1626,7 +1626,7 @@ def test_placement_prefers_idle_warm_and_closest_ancestor_over_cold(monkeypatch)
 
     def rank(candidates):
         monkeypatch.setattr(engine, "_candidates", lambda req, names, rid: (list(candidates), [], set()))
-        hosts = SimpleNamespace(known=lambda: tuple(c.remote.alias for c in candidates), host=lambda a: a)
+        hosts = SimpleNamespace(placeable=lambda: tuple(c.remote.alias for c in candidates))
         req = SimpleNamespace(host=None, backend="cuda")
         return [c.remote.alias for c in engine._ranked(req, hosts, "run-1")[0]]
 

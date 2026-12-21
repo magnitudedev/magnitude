@@ -950,11 +950,11 @@ def test_bench_takes_its_measurement_options_and_builds_our_binaries_apart():
     argv = jobs["bench"].argv
     assert argv[argv.index("--magnitude-device") + 1] == "vulkan"
     assert argv[argv.index("--passes") + 1] == "2" and argv.count("--engine") == 2
-    assert argv[argv.index("--magnitude-binary") + 1] == "{target}/release/magnitude-engine"
-    assert argv[argv.index("--harness") + 1] == "{target}/release/magnitude-render"
+    assert argv[argv.index("--magnitude-binary") + 1] == "{release}/magnitude-engine"
+    assert argv[argv.index("--harness") + 1] == "{release}/magnitude-render"
     # The product's measurer prices the run's own fresh cache, which the engine then serves from.
     assert argv[argv.index("--magnitude-cache-dir") + 1] == "{runs}/kernels"
-    assert jobs["measure"].argv == ("{target}/release/magnitude-assess", "--device", "vulkan",
+    assert jobs["measure"].argv == ("{release}/magnitude-assess", "--device", "vulkan",
                                     "--kernels", "{runs}/kernels", "--topology")
     # The template's file, its traffic lanes and its qualification lane, among the run's inputs.
     (template,) = plan.files
@@ -974,7 +974,7 @@ def test_bench_takes_its_measurement_options_and_builds_our_binaries_apart():
     gguf_cargo = [step.argv for step in gguf_plan.builds if step.argv[0] == "cargo"]
     assert gguf_cargo == [("cargo", "build", "--release", "--no-default-features",
                            "-p", "magnitude-harness", "--bin", "magnitude-render")]
-    assert dict(gguf_plan.jobs)["bench"].argv[dict(gguf_plan.jobs)["bench"].argv.index("--harness") + 1] == "{target}/release/magnitude-render"
+    assert dict(gguf_plan.jobs)["bench"].argv[dict(gguf_plan.jobs)["bench"].argv.index("--harness") + 1] == "{release}/magnitude-render"
     # A cache the run names is priced and served as given.
     named = parse("bench", "--backend", "cuda", "--model", MODEL, "--purpose", "p",
                   "--estimate", "5m", "--template", "retrieve:4k", "--magnitude-cache-dir", "/c")

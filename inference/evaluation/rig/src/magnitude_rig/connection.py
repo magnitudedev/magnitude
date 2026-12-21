@@ -1,9 +1,17 @@
-"""Connecting to a host: OS probe, host package deployment, and a run's runner on the host."""
+"""Connecting to a host: OS probe, host package deployment, and a run's runner on the host.
+
+An Android host (`hosts.Android`) is connected as this machine, whose rig it shares, with its
+device in its step environment (`host/android.py`): its platform is the device's, and it is
+unreachable while adb does not reach the device.
+"""
 
 import base64
 import contextlib
+import dataclasses
 import io
 import json
+import os
+import platform
 import shlex
 import subprocess
 import threading
@@ -12,8 +20,10 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from .host import android
 from .host.agent import MODULE as AGENT
-from .hosts import HostConfig
+from .host.agent import android_ready
+from .hosts import Android, HostConfig
 
 
 def _host_package() -> bytes:
@@ -111,6 +121,7 @@ class Remote:
     ready: bool  # `mrig setup` verified the host, probed on connect (`host_status`: now)
     temperatures: bool = True  # the host exposes temperature sensors (`HostConfig.temperatures`)
     builds: bool = True  # the host may run local cargo builds (`HostConfig.builds`)
+    android: Android | None = None  # the Android device its jobs run on (`HostConfig.android`)
 
     def command(self, argv: list[str], *, login: bool = False, cwd: str | None = None) -> list[str]:
         """The ssh argv running `argv` on the host (in a login shell when asked, on POSIX)."""
@@ -181,8 +192,27 @@ def _ssh(host, line: str, *, stdin: bytes | None = None, timeout: float = 60) ->
     return result.stdout.decode()
 
 
+NDK = "ANDROID_NDK_HOME"  # where an Android host's builds find the NDK: its `env`, else this machine's
+
+
+def environment(config: HostConfig) -> dict[str, str]:
+    """The host's step environment as its hosts file entry gives it; an Android host's also names
+    its device (`android.ENV`, its rig this machine's, so its paths are resolved here) and the NDK
+    its builds use."""
+    env = dict(config.env)
+    if config.android is None:
+        return env
+    here = lambda path: os.path.abspath(os.path.expanduser(path))
+    found = env.get(NDK, os.environ.get(NDK))
+    ndk = {NDK: here(found)} if found else {}
+    strip = android.tools(ndk[NDK], platform.system()) + "/llvm-strip" if ndk else None
+    device = android.Device(config.android.serial, config.android.root, here(config.root), here(config.models), strip)
+    return {**env, **ndk, android.ENV: device.to_env()}
+
+
 def connect(config: HostConfig) -> Remote:
-    """Probe the host's OS (`uname`; failure means Windows) and deploy the host package."""
+    """Probe the host's OS (`uname`; failure means Windows) and deploy the host package. An Android
+    host's platform is its device's; one adb does not reach is unreachable."""
     probe = _attempt(config, "uname -sm", None, 30)
     if probe.returncode == 0:
         system, machine = probe.stdout.decode().split()
@@ -190,18 +220,71 @@ def connect(config: HostConfig) -> Remote:
     else:
         system, machine, windows, python = "Windows", "unknown", True, "python"
     bootstrap = _BOOTSTRAP.format(source=base64.b64encode(HOST_PACKAGE).decode())
-    argv = [python, "-", config.root, config.models, json.dumps(dict(config.env))]
+    argv = [python, "-", config.root, config.models, json.dumps(environment(config))]
     line = windows_command(argv) if windows else shlex.join(argv)
     probed = json.loads(_ssh(config, line, stdin=bootstrap.encode()).strip().splitlines()[-1])
+    _reached(config.alias, probed)
     probed["backends"] = tuple(probed["backends"])
+    if config.android is not None:
+        system, machine = "Android", "aarch64"
     return Remote(
         config.alias, config.local, windows, system, machine, python, **probed,
         temperatures=config.temperatures,
         builds=config.builds,
+        android=config.android,
     )
 
 
+def _reached(alias: str, probed: dict) -> None:
+    """Raise `HostUnavailable` for a host whose capabilities say it is not reached now (an Android
+    host's device adb does not reach), which a later attempt may pass."""
+    if "unreachable" in probed:
+        raise HostUnavailable(f"{alias}: unreachable ({probed.pop('unreachable')})")
+
+
 SETUP_TOOLS = ("cargo", "rustc", "uv", "rsync")
+
+
+def android_setup(config: HostConfig) -> str:
+    """`setup` of an Android host: this machine's rig as `setup` prepares it, then what its builds
+    and jobs need: adb, the Rust target and the NDK's compilers for the device, and the device
+    reached with its directory writable. Ready (`agent.android_ready`) only when all are there."""
+    report = setup(dataclasses.replace(config, android=None)).rstrip()
+    device, env = config.android, environment(config)
+    clang = android.toolchain(env.get(NDK, ""), device.api, platform.system())["CC_" + android.TRIPLE.replace("-", "_")]
+
+    def output(*argv: str) -> str:
+        return subprocess.run(argv, check=False, capture_output=True, text=True).stdout
+
+    def writable() -> bool:
+        root = shlex.quote(device.root)
+        return subprocess.run(["adb", "-s", device.serial, "shell", f"mkdir -p {root} && test -w {root}"],
+                              check=False, capture_output=True).returncode == 0
+
+    checks = {
+        "adb": lambda: (output("adb", "version").splitlines() or [None])[0],
+        f"rust target {android.TRIPLE}": lambda: android.TRIPLE in output("rustup", "target", "list", "--installed").split(),
+        f"NDK clang ({NDK})": lambda: env.get(NDK) is not None and os.access(clang, os.X_OK) and clang,
+        f"device {device.serial}": lambda: android.attached(device.serial) and "reached",
+        f"device directory {device.root}": lambda: writable() and device.root,
+    }
+    lines, missing = [], []
+    for name, check in checks.items():
+        try:
+            found = check()
+        except OSError as error:
+            found, name = None, f"{name} ({error})"
+        lines.append(f"{name}: {found if isinstance(found, str) else 'present' if found else 'MISSING'}")
+        if not found:
+            missing.append(name)
+    marker = Path(os.path.expanduser(config.root)) / "rig" / android_ready(device.serial)
+    if missing or report.splitlines()[-1] != "ready":
+        marker.unlink(missing_ok=True)
+        lacking = ", ".join(missing) or "this machine's rig"
+        return "\n".join([report, *lines, f"not ready: missing {lacking}"])
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"serial": device.serial}))
+    return "\n".join([report, *lines, "ready"])
 
 
 def setup(config: HostConfig) -> str:
@@ -247,7 +330,9 @@ def host_status(remote: Remote, sides: list[tuple[str, str, str]] = (), ahead_of
         argv += ["--ahead-of", ahead_of]
     for source, tree, build in sides:
         argv += ["--source", source, "--tree", tree, "--build", build]
-    return _json_line(_ssh(remote, remote.command(argv)[-1]))
+    status = _json_line(_ssh(remote, remote.command(argv)[-1]))
+    _reached(remote.alias, status)
+    return status
 
 
 def run_state(remote: Remote, run: str) -> str:

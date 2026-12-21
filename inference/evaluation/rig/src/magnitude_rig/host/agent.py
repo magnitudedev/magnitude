@@ -41,7 +41,9 @@ Every request and hold is an entry `<root>/rig/entries/<sequence>-<pid>-<n>.json
 session keeps open under an exclusive OS lock for as long as it lives: an entry whose lock can
 be taken belongs to a dead session and is removed by whoever looks next, so nothing outlives
 its session. Entries are created, changed and judged only under `<root>/rig/guard.lock`. A
-device or timed hold also takes `<root>/lock`, the device lock other tools on the host take.
+device or timed hold also takes `<root>/lock`, the device lock other tools on the host take, and
+the locks its request names beside it (`hold`'s `locks`: an Android host's device, `android.py`,
+which other tools on its machine lock while they use it).
 
 A run's life on the host does not depend on its caller. Everything the caller provides (each
 side's source, the request's files) is in the run's directory before `start`, and the runner's
@@ -67,7 +69,9 @@ in `logs/<phase>.log`:
                                               seconds its caller priced it at, and hold its
                                               build output O; later operations name their
                                               directories `{checkout:S}` and `{output:S}`
-    {"op": "hold", "kind": K}                 events: waiting (blocking: [entry, ...]), held
+    {"op": "hold", "kind": K, "locks": [L]}   events: waiting (blocking: [entry, ...]), held;
+                                              a device or timed hold also takes each lock
+                                              file L (none by default)
     {"op": "release", "kind": K}
     {"op": "evict", "side": S, "host": H}     make room for the builds (below): waits, its
                                               install hold released, while live runs' checkouts
@@ -314,6 +318,8 @@ CONFLICTS = {
     ("models", "timed"),
 }
 DEVICE_KINDS = ("device", "timed")
+# The step environment's variable naming an Android host's device (`android.ENV`).
+ANDROID = "MRIG_ANDROID"
 ENTRY_LOCK_OFFSET = 1 << 30
 RUN_LOCK = "session.lock"  # in a run's directory, locked by its runner while it lives
 STAGE_LOCK = "stage.lock"  # in a run's directory, locked by `start` while its caller stages it
@@ -684,7 +690,7 @@ class Session:
         self.held = set()
         self.builds = {}  # checkout kind -> its `Owed` build, until that build ends
         self.claims = {}  # checkout kind -> the tree and build it holds it for, and whether installed
-        self.device = None
+        self.device = None  # the device locks a device or timed hold of the session holds
         self._count = 0
         self._waited, self._since = 0.0, None  # seconds of waits ended; when the current began
         # Told (waited, waiting) at each change to what the session waits for: its runner's events.
@@ -921,8 +927,9 @@ class Session:
 
         self.rig.guarded(mark)
 
-    def blocking(self, kind: str) -> list:
-        """Entries that keep `kind` from being held now; empty once it is held."""
+    def blocking(self, kind: str, locks=()) -> list:
+        """Entries that keep `kind` from being held now; empty once it is held. A device or timed
+        hold also takes the host's device lock and each of `locks`, all or none."""
 
         def judge():
             mine = os.path.basename(self.entries[kind][0])
@@ -944,12 +951,16 @@ class Session:
                 if len(ahead_builds) >= limit:
                     return ahead_builds
             if kind in DEVICE_KINDS and self.device is None:
-                device = FileLock(os.path.join(self.rig.root, "lock"))
-                if not device.try_acquire():
-                    device.close()
-                    return [{"kind": "device", "who": "a tool holding %s" % device.path,
-                             "run": None, "state": "held"}]
-                self.device = device
+                taken = []
+                for path in (os.path.join(self.rig.root, "lock"), *locks):
+                    device = FileLock(path)
+                    taken.append(device)
+                    if not device.try_acquire():
+                        for each in taken:
+                            each.close()
+                        return [{"kind": "device", "who": "a tool holding %s" % device.path,
+                                 "run": None, "state": "held"}]
+                self.device = taken
             self._write(kind, "held")
             self.held.add(kind)
             self._account()
@@ -970,7 +981,8 @@ class Session:
         self.held.discard(kind)
         self._account()
         if self.device is not None and not self.held.intersection(DEVICE_KINDS):
-            self.device.close()
+            for device in self.device:
+                device.close()
             self.device = None
 
     def release(self, kind: str) -> None:
@@ -1908,7 +1920,7 @@ class Runner:
         if self._stopping():
             raise Failed("stopped by mrig stop") if self.stopped else Moved("stopped by mrig to start on another host")
 
-    def hold(self, kind: str) -> None:
+    def hold(self, kind: str, locks=()) -> None:
         reported = None
         entered = False
         while True:
@@ -1916,7 +1928,7 @@ class Runner:
             if not entered:
                 others = self.session.request(kind)
                 entered = not others
-            blockers = [_public(e) for e in (self.session.blocking(kind) if entered else others)]
+            blockers = [_public(e) for e in (self.session.blocking(kind, locks) if entered else others)]
             if not blockers:
                 self.granted = self.granted or kind == "build"
                 self.events.emit("held", kind=kind)
@@ -2073,7 +2085,7 @@ class Runner:
             self.outputs[op["side"]] = os.path.join(self.rig.root, OUTPUTS, op["output"])
             self.bound["output:" + op["side"]] = self.outputs[op["side"]]
         elif kind == "hold":
-            self.hold(op["kind"])
+            self.hold(op["kind"], op.get("locks", ()))
         elif kind == "release":
             self.session.release(op["kind"])
         elif kind == "evict":
@@ -2412,7 +2424,16 @@ def status(arguments) -> int:
 
 def capabilities(root: str, env: dict) -> dict:
     """What the host can run now (`backends`; its step environment `env`, `~` expanded, may name
-    a Vulkan driver of its own) and whether `mrig setup` verified it (`ready`)."""
+    a Vulkan driver of its own) and whether `mrig setup` verified it (`ready`). An Android host's
+    environment names its device (`ANDROID`): it runs the CPU backend while adb reaches it, and
+    `unreachable` says why when it does not."""
+    if env.get(ANDROID):
+        serial = json.loads(env[ANDROID])["serial"]
+        ready = os.path.exists(os.path.join(root, "rig", android_ready(serial)))
+        why = adb_unreached(serial)
+        if why is not None:
+            return {"backends": [], "ready": ready, "unreachable": "adb does not reach device %s (%s)" % (serial, why)}
+        return {"backends": ["cpu"], "ready": ready}
     backends = ["cpu"]
     if sys.platform == "darwin" and platform.machine() == "arm64":
         backends.append("metal")
@@ -2423,6 +2444,25 @@ def capabilities(root: str, env: dict) -> dict:
     if any(os.path.exists(p) for p in icds):
         backends.append("vulkan")
     return {"backends": backends, "ready": os.path.exists(os.path.join(root, "rig", "ready.json"))}
+
+
+def adb_unreached(serial: str):
+    """Why adb does not reach the Android device with serial `serial` now (attached and
+    authorized, over USB or the network); None when it does."""
+    try:
+        state = subprocess.run(["adb", "-s", serial, "get-state"], check=False, capture_output=True, text=True,
+                               timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return "%s: %s" % (type(error).__name__, error)
+    if state.returncode == 0 and state.stdout.strip() == "device":
+        return None
+    return (state.stderr or state.stdout).strip() or "adb get-state exited %d" % state.returncode
+
+
+def android_ready(serial: str) -> str:
+    """The file in the rig directory `mrig setup` writes once it has verified an Android host whose
+    device has adb serial `serial` (a USB serial, or an address over the network)."""
+    return "ready-android-%s.json" % re.sub(r"[^A-Za-z0-9._-]", "_", serial)
 
 
 def waiting_request(live: list, run: str):

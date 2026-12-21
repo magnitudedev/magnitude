@@ -5,6 +5,7 @@
 - Linux: /sys/class/thermal zones, hwmon temperatures, nvidia-smi, /proc/stat, /proc/meminfo.
 - Windows: nvidia-smi, system CPU times and memory status; other temperatures are reported
   unsupported.
+- Android (a host's device over adb, `android.py`): its thermal HAL, /proc/stat, /proc/meminfo.
 
 Utilization is measured since the previous reading (the first since the probe opened).
 Memory is used and total bytes: `system` (what processes hold: total less what is available
@@ -50,6 +51,11 @@ class Reading:
             "thermal_pressure": self.thermal_pressure,
             "errors": self.errors,
         }
+
+
+class Gone(OSError):
+    """The probed device is no longer reachable (an Android host's device adb no longer reaches):
+    no later reading can be taken, so a caller waiting on readings stops, and a trace records it."""
 
 
 class Probe(Protocol):
@@ -427,6 +433,12 @@ class WindowsProbe:
 
 
 def open_probe() -> Probe:
+    from .android import Device
+    from .android import open_probe as android_probe
+
+    device = Device.from_env()
+    if device is not None:  # the host's device, not the machine it is attached to
+        return android_probe(device)
     if sys.platform == "darwin":
         return MacProbe()
     if sys.platform.startswith("linux"):

@@ -73,6 +73,7 @@ def _run(instrument: Instrument, arguments, resolved: dict[str, sources.Source],
             device=first.device,
             acquires=first.acquires,
             files=first.files,
+            android=first.android,
         )
 
     request = engine.Request(

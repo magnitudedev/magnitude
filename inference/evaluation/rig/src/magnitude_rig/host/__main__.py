@@ -10,6 +10,7 @@
     python3 -m magnitude_rig.host provenance --output FILE --source DIR... --target DIR [--tests FILE] -- TEXT...
     python3 -m magnitude_rig.host header-artifacts --export DIR --model REF --output FILE
     python3 -m magnitude_rig.host tests --list FILE --ran FILE [--selection FILE] -- ARGS...
+    python3 -m magnitude_rig.host android --run-dir DIR [--env NAME=VALUE]... -- ARGV...
 
 `record` writes `host.json`, records `thermal.jsonl` around the job, and completes the
 job's `result.json` (when it wrote one) with the host facts and the thermal trace path.
@@ -26,6 +27,8 @@ cargo: each one FILE lists (`host/agent.py`), with ARGS, from its package's dire
 when every one passed. With `--selection` (`{binary key: [test names] or null}`) it runs only
 the executables the selection keys, each on its named tests alone, or all of them for null.
 It writes what each executable ran to `--ran` as it goes (`ran_record`).
+`android` runs a job's device executable on an Android host's device (`android.py`); on such a
+host every command here describes and samples the device (`facts`, `probe`, `gate`, `record`).
 """
 
 from __future__ import annotations
@@ -41,10 +44,11 @@ import time
 from dataclasses import asdict, fields
 from pathlib import Path
 
-from . import agent, facts, fresh, gate, libtest, provenance, trace
-from .probes import open_probe
+from . import agent, android, facts, fresh, gate, libtest, provenance, trace
+from .probes import Gone, open_probe
 
 GATE_TIMEOUT_EXIT = 3
+GATE_GONE_EXIT = 4
 
 
 def _compiler(arguments) -> int:
@@ -228,10 +232,15 @@ def _gate(arguments) -> int:
     log = Path(arguments.log)
     log.parent.mkdir(parents=True, exist_ok=True)
     # The machine's CPU signals are the run's own only where its CPUs all are.
-    cpu_own = facts.cpus_allowed() >= os.cpu_count()
-    probe = open_probe()
+    cpu_own = facts.cpus_own()
+    try:
+        probe = open_probe()
+    except Gone as gone:  # nothing to wait for: the device is not there to measure
+        return _gone(gone)
     try:
         verdict = gate.wait(probe, settings, log, cpu_own)
+    except Gone as gone:
+        return _gone(gone)
     except gate.GateTimeout as timeout:
         print(
             json.dumps(
@@ -248,6 +257,11 @@ def _gate(arguments) -> int:
         probe.close()
     print(json.dumps(asdict(verdict)))
     return 0
+
+
+def _gone(gone: Gone) -> int:
+    print(json.dumps({"passed": False, "error": f"the device went away: {gone}"}))
+    return GATE_GONE_EXIT
 
 
 def _terminate(signum, frame):
@@ -292,6 +306,9 @@ def _record(arguments) -> int:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["android"]:  # its job command follows its own options whole
+        return android.main(argv[1:])
     parser = argparse.ArgumentParser(prog="magnitude_rig.host")
     commands = parser.add_subparsers(dest="command", required=True)
     command = commands.add_parser("facts")

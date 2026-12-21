@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from .probes import GROUPS, Probe, Reading, open_probe
+from .probes import GROUPS, Gone, Probe, Reading, open_probe
 
 TRACE = "thermal.jsonl"
 SUMMARY = "thermal-summary.json"
@@ -50,7 +50,8 @@ def sample_line(reading: Reading, at: str, offset: float, phase: str, duration: 
 
 
 def timed_read(probe: Optional[Probe], unavailable: Optional[str]):
-    """One reading with its wall-clock time and duration; failures become reading errors."""
+    """One reading with its wall-clock time and duration; failures become reading errors, but a
+    device gone (`Gone`) raises: no later reading can be taken."""
     started = time.monotonic()
     at = datetime.now(timezone.utc).isoformat()
     if probe is None:
@@ -58,6 +59,8 @@ def timed_read(probe: Optional[Probe], unavailable: Optional[str]):
     else:
         try:
             reading = probe.read()
+        except Gone:
+            raise
         except Exception as error:
             reading = Reading({}, {}, {}, {}, None, {"probe": f"{type(error).__name__}: {error}"})
     return reading, at, started, time.monotonic()
@@ -116,6 +119,7 @@ class ThermalRecorder:
         self._thread = None
         self._probe: Optional[Probe] = None
         self._error = None
+        self._gone: Optional[str] = None  # why the probe's device went away, once it has
         self._write_error = None
         self._series: Dict[str, TemperatureSeries] = {}
         self._errors: Dict[str, int] = {}
@@ -153,7 +157,11 @@ class ThermalRecorder:
             self._write_error = error
 
     def _sample(self, phase):
-        reading, at, started, ended = timed_read(self._probe, self._error)
+        try:
+            reading, at, started, ended = timed_read(None if self._gone else self._probe, self._gone or self._error)
+        except Gone as error:  # recorded, and read no more: every later sample says why
+            self._gone = f"{type(error).__name__}: {error}"
+            reading, at, started, ended = timed_read(None, self._gone)
         seconds = (started + ended) / 2 - self._origin
         values: Dict[str, Optional[float]] = dict(reading.sensors_c)
         values.update(group_aggregates(reading))

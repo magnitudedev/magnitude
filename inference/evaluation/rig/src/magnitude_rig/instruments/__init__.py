@@ -61,6 +61,9 @@ class Plan:
     device: str | None  # the jobs' hold: "device", "timed", or None for host work
     acquires: Weights | Headers | None = None  # what the jobs read of the catalog
     files: tuple[Path, ...] = ()  # local files the job reads, as `{inputs}/<name>`
+    # It runs on an Android host (`engine.Work.android`): its jobs run on the device where they name
+    # a `{release}` executable, and on its machine otherwise. An instrument says so once its jobs do.
+    android: bool = False
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,7 @@ from ..engine import Refused, Step
 from . import Answer, Instrument, JobResult, Plan
 from .binaries import ASSESS, SERVED_BUILD
 
-VULKAN_FACTS = "{target}/release/vulkan-facts"
+VULKAN_FACTS = "{release}/vulkan-facts"
 SHOWN = 30
 
 
@@ -38,7 +38,9 @@ def plan(arguments, source, host) -> Plan:
         builds.append(Step("vulkan facts", ("cargo", "build", "--release", "--manifest-path",
                                             "{src}/seismic/hardware/vulkan-facts/Cargo.toml")))
         jobs.append(("vulkan", Step("vulkan", (VULKAN_FACTS,))))
-    return Plan(builds=tuple(builds), jobs=tuple(jobs), device="timed")
+    # On an Android host the facts are the device's (`host/android.py`), and the topology and the
+    # driver's facts the device builds'.
+    return Plan(builds=tuple(builds), jobs=tuple(jobs), device="timed", android=True)
 
 
 def memory(host: str, backend: str) -> str:

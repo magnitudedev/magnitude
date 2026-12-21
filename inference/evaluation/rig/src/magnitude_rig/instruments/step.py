@@ -214,6 +214,7 @@ def plan(arguments, source, host) -> Plan:
         acquires=Weights(arguments.model),
         files=(template(arguments), *(() if arguments.resident is None else (_recorded(arguments),)),
                *((arguments.tuning_replay,) if arguments.tuning_replay else ())),
+        android=True,  # the harness runs on an Android host's device; its streamed cells are refused there
     ), bool(arguments.weight_cap), arguments.backend)
 
 

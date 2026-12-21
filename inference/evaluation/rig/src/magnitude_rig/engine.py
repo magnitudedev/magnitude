@@ -53,14 +53,24 @@ answered by the next `mrig` command and fetched whole by a `mrig fetch` it start
 Holds are taken in that order and build and models are released before the device hold is
 requested, so runs never wait on each other in a cycle (`host/agent.py`).
 
+An Android host (`hosts.Android`) is one of this machine's devices: its runs are this machine's
+(its rig, holds, checkouts and model store), so its builds and this machine's measurements never
+overlap, and its device holds also take the device's own lock. Only work that declares it runs
+there is planned for one (`Work.android`; any other is refused, naming why): its sides' cargo
+builds compile for the device (`android_work`), the rig's own tools still for this machine, and
+each job whose executable is a device build (`{release}/...`) runs on the device
+(`host/android.py`), its results back in its run directory, under a device hold; the gate and
+the record judge and sample the device.
+
 Every phase's time is kept in `rig.json` beside the results, with every `mrig wait` on the run
 and its justification. On SIGUSR1 the caller writes what it knows now (its phases, what it
 waits behind, its last output, the device's state) to `report.txt` in its results: what its
 caller shows when the run passes its estimate (`results.follow`).
 
 Tokens `{src}`, `{target}` (the side's: in its checkout, or in its build output once it releases
-the checkout), `{venv}` (the side's environment, in its build output), `{checkout}` (the side's,
-which its runner names as it claims it, until it is released), `{output}` (the side's build
+the checkout), `{release}` (its release executables for the host's device: `{target}/release`, or
+on an Android host `{target}/aarch64-linux-android/release`), `{venv}` (the side's environment,
+in its build output), `{checkout}` (the side's, which its runner names as it claims it, until it is released), `{output}` (the side's build
 output), `{root}`, `{models}`, `{python}`, `{artifacts}`, `{catalog}` (where the run acquires headers: the header export of
 the acquiring side's catalog, `catalog_key`), `{engine_cache}` (the
 host's engine cache, laid out as the service's cache root: `{engine_cache}/kernels` is the
@@ -93,6 +103,7 @@ from . import sources, state, store, sync
 from .connection import (
     AGENT, CommandFailed, HostError, HostRun, HostUnavailable, Remote, _ssh, connect, host_status, run_state,
 )
+from .host import android
 from .host.agent import ENDED, NOTE, SAME, short_reason
 from .host.gate import GateSettings
 from .host.provenance import WRAPPER
@@ -189,6 +200,37 @@ class Work:
     device: str | None = None  # "device" or "timed" for the jobs; None runs them under build
     acquires: Weights | Headers | None = None  # what the jobs read of the catalog
     files: tuple[Path, ...] = ()  # local files the jobs read, as `{inputs}/<name>`
+    android: bool = False  # it runs on an Android host: its device jobs name `{release}` executables
+
+
+# A job's executable that is a device build: on an Android host it runs on the device.
+RELEASE = "{release}/"
+
+
+def android_work(work: Work, remote: Remote, instrument: str) -> Work:
+    """`work` as it runs on Android host `remote`: each side's cargo builds compile for the device,
+    with the NDK's toolchain (`android.toolchain`); refused for work that does not run there, a
+    job that reads its model from storage (the clones `fresh` makes are this machine's), and a
+    device job outside a device hold (device jobs run only on a device held whole)."""
+    if not work.android:
+        raise Refused(f"an Android host; {instrument} does not run on one")
+    if (fresh := [job.name for job in work.jobs if job.step.fresh]):
+        raise Refused(f"an Android host; its jobs cannot read their model from storage ({', '.join(fresh)})")
+    if work.device is None and any(job.step.argv[0].startswith(RELEASE) for job in work.jobs):
+        raise Refused("an Android host; its device jobs need a device hold")
+    ndk = remote.env.get("ANDROID_NDK_HOME")
+    if not ndk:
+        raise Refused("an Android host without an NDK: set ANDROID_NDK_HOME in its env in hosts.json")
+    # The host's builds run on this machine, whose OS names the NDK's prebuilt tools.
+    toolchain = tuple(android.toolchain(ndk, remote.android.api, os.uname().sysname).items())
+
+    def device(step: Step) -> Step:
+        if step.argv[:2] != ("cargo", "build"):
+            return step
+        return replace(step, argv=(*step.argv[:2], "--target", android.TRIPLE, *step.argv[2:]),
+                       env=(*step.env, *toolchain))
+
+    return replace(work, sides=tuple(replace(side, builds=tuple(map(device, side.builds))) for side in work.sides))
 
 
 # Each side's build provenance in its run's results (`host/provenance.py`).
@@ -393,6 +435,8 @@ def _candidates(request: Request, names: tuple, run_id: str) -> tuple[list[Candi
             return None, str(error), True
         try:
             work = request.work(config.alias)
+            if remote.android is not None:
+                work = android_work(work, remote, request.instrument)
         except Refused as refused:
             return None, f"{config.alias}: {refused}", False
         try:
@@ -497,7 +541,7 @@ def _ranked(request: Request, hosts: Hosts, run_id: str) -> tuple[list[Candidate
     a cold host; when no idle host is warm (or comparing hosts of equal warmth), earliest expected
     job start (`_start`) governs, breaking ties by a hash of `run_id` and alias so simultaneous
     runs spread across equal idle hosts; and the hosts that could not be read (`_candidates`)."""
-    named = hosts.resolve(request.host) if request.host else tuple(hosts.host(a) for a in hosts.known())
+    named = hosts.resolve(request.host) if request.host else hosts.placeable()
     candidates, skipped, unreadable = _candidates(request, named, run_id)
     if not candidates:
         where = request.host or "any host"
@@ -567,10 +611,10 @@ def idle_elsewhere(request: Request, hosts: Hosts, candidate: Candidate, run_id:
     """When `--host` placed the run on a host that is not idle, the hosts outside what it names
     that could run the request and are idle (`_idle`): the run still goes where it is pinned, and
     is placed again within what `--host` names only (`replaced`)."""
-    if request.host is None or _idle(candidate):
-        return []
+    if request.host is None or _idle(candidate) or candidate.remote.android is not None:
+        return []  # an Android host's device is measured nowhere else
     pinned = {config.alias for config in hosts.resolve(request.host)}
-    others = tuple(hosts.host(alias) for alias in hosts.known() if alias not in pinned)
+    others = tuple(config for config in hosts.placeable() if config.alias not in pinned)
     return [found.remote.alias for found in _candidates(request, others, run_id)[0] if _idle(found)]
 
 
@@ -674,6 +718,7 @@ class Plan:
         tokens = {
             "src": f"{base}/src",
             "target": f"{base}/target",
+            "release": f"{base}/target/{android.TRIPLE}/release" if self.remote.android else f"{base}/target/release",
             "venv": f"{self.output(side)}/venv",  # its build syncs it there, from the checkout's source
             "output": self.output(side),
             "root": self.remote.root,
@@ -740,9 +785,10 @@ def host_module(remote: Remote, *arguments: str) -> tuple[list[str], dict[str, s
     own host package, deployed to the host when it connected (`connection.py`), never from the
     tree a run measures, so the controller and every host step speak one protocol whatever
     tree is built. The package is on PYTHONPATH for what the command starts (a job's host
-    modules)."""
+    modules); an Android host's device is in it, so the command describes and samples the device."""
+    device = {android.ENV: remote.env[android.ENV]} if android.ENV in remote.env else {}
     return remote.host("magnitude_rig.host", *arguments), {"PYTHONPATH": remote.package,
-                                                          "PYTHONDONTWRITEBYTECODE": "1"}
+                                                          "PYTHONDONTWRITEBYTECODE": "1", **device}
 
 
 def _fill(text: str, tokens: dict[str, str]) -> str:
@@ -843,7 +889,8 @@ def _jobs(plan: Plan) -> None:
     sides = {side.label: side for side in work.sides}
     if work.device is not None:
         plan.phase(f"queue-{work.device}")
-        plan.add("hold", kind=work.device)
+        lock = plan.remote.android.lock if plan.remote.android else None
+        plan.add("hold", kind=work.device, **({"locks": [lock]} if lock else {}))
     elif work.jobs:  # host work that needs no device still never runs during a measurement
         plan.phase("queue-build")
         plan.add("hold", kind="build")
@@ -874,6 +921,9 @@ def _jobs(plan: Plan) -> None:
             )
         else:
             argv = _substitute(job.step.argv, tokens)
+        if plan.remote.android and job.step.argv[0].startswith(RELEASE):  # a device build: on the device
+            argv, _ = host_module(plan.remote, "android", "--run-dir", tokens["run_dir"], *(
+                f"--env={name}={_fill(value, tokens)}" for name, value in job.step.env), "--", *argv)
         # The job inherits `record`'s environment, the host package on PYTHONPATH among it, so a
         # job running a host module names none of its own.
         record, record_env = host_module(

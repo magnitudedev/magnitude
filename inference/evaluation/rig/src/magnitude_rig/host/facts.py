@@ -48,6 +48,14 @@ class HostFacts:
         return asdict(self)
 
 
+def cpus_own() -> bool:
+    """Whether every CPU of the host is its runs' own (`cpus_allowed`): its CPU signals then move
+    only with their work. An Android host's device is held whole."""
+    from .android import Device
+
+    return Device.from_env() is not None or cpus_allowed() >= os.cpu_count()
+
+
 def cpus_allowed() -> float:
     """The logical CPUs this process may run on: on Linux its affinity (the container's cpuset),
     bounded by its cgroup's CPU quota on the way to the root; elsewhere the machine's. Fewer than
@@ -181,6 +189,14 @@ def _nvidia_gpus() -> List[Gpu]:
 
 
 def capture(alias: Optional[str]) -> HostFacts:
+    from .android import Device
+    from .android import facts as android_facts
+
+    device = Device.from_env()
+    if device is not None:  # the host's device, not the machine it is attached to
+        record = android_facts(alias, device)
+        return HostFacts(**dict(record, gpus=None if record["gpus"] is None else
+                                [Gpu(**gpu) for gpu in record["gpus"]]))
     errors: List[str] = []
 
     def attempt(what: str, read: Callable[[], T]) -> Optional[T]:

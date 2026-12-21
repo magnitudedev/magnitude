@@ -20,6 +20,15 @@
     "host-b": {
       "root": "/path/to/scratch/magnitude-evaluation",
       "models": "/path/to/scratch/magnitude/models"
+    },
+    "phone": {
+      "android": {
+        "serial": "SERIAL",
+        "lock": "/path/to/phone.lock"
+      },
+      "env": {
+        "ANDROID_NDK_HOME": "~/Android/ndk/android-ndk-r30"
+      }
     }
   }
 }

@@ -10,7 +10,7 @@ difference is the code's, and bit-identical outputs mean identical computation.
 
 from ..engine import Step
 
-EXECUTABLE = "{target}/release/magnitude-harness"
+EXECUTABLE = "{release}/magnitude-harness"  # the device's build (an Android host's too)
 BUILD = Step("harness", ("cargo", "build", "--release", "-p", "magnitude-harness"))
 PINS = "{runs}/tuning-pins.json"
 RECORD = ("--tuning-record", PINS)
