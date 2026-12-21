@@ -1,5 +1,5 @@
 import { Session as Rpcs } from "@magnitudedev/sdk"
-import { Group, QueryClient } from "@magnitudedev/effect-query"
+import { Group, Mutation, QueryClient } from "@magnitudedev/effect-query"
 import { applySessionWatch } from "../session/watch"
 import { mutation, query, streamQuery } from "./bind"
 
@@ -19,9 +19,11 @@ const ReadToolOutput = query(Rpcs.readToolOutput, (client) => client.session.rea
 const ReadBlob = query(Rpcs.readBlob, (client) => client.session.readBlob)
 const ListModelDefaults = query(Rpcs.listModelDefaults, (client) => client.session.listModelDefaults)
 const SaveModelDefaults = mutation(Rpcs.saveModelDefaults, (client) => client.session.saveModelDefaults, {
+  scope: ({ model }) => Mutation.MutationScope(`chat-defaults:${model}`),
   synchronize: () => QueryClient.invalidate(ListModelDefaults.match({})),
 })
 const ClearModelDefaults = mutation(Rpcs.clearModelDefaults, (client) => client.session.clearModelDefaults, {
+  scope: ({ model }) => Mutation.MutationScope(`chat-defaults:${model}`),
   synchronize: () => QueryClient.invalidate(ListModelDefaults.match({})),
 })
 

@@ -1,38 +1,68 @@
 import { formatStopSequences, parseStopSequences } from "./stop-sequences"
-import { useState, type ReactNode } from "react"
-import { Option } from "effect"
+import { useId, useState, type ReactNode } from "react"
+import { Option, ParseResult, Schema } from "effect"
+import { RequestedTurnSettings } from "@magnitudedev/sdk"
 import type { ChatDefaultsKey, SessionRequestSettings } from "@magnitudedev/client-common"
-import { CaretDownIcon, CaretRightIcon } from "@phosphor-icons/react"
+import { CaretDownIcon, CaretRightIcon, WarningCircleIcon } from "@phosphor-icons/react"
+import { ActionTooltip } from "../ui/tooltip"
 import { Input } from "../ui/input"
 import { none, number, value } from "./shared"
 
-export function ChangedDot() {
-  return (
-    <span
-      role="img"
-      aria-label="Changed"
-      className="inline-block size-1.5 shrink-0 rounded-full bg-blue-600 dark:bg-blue-400"
-    />
-  )
+const validateSettings = Schema.validateEither(RequestedTurnSettings, { errors: "all" })
+
+/** The same schema that gates autosave identifies each control that needs attention. */
+export function invalidChatFields(settings: SessionRequestSettings): ReadonlySet<PropertyKey> {
+  const result = validateSettings(settings)
+  return new Set(result._tag === "Left"
+    ? ParseResult.ArrayFormatter.formatErrorSync(result.left).map(issue => issue.path[0])
+    : [])
+}
+
+export const standardNumbers = (maxOutput?: number) => ({
+  maxOutputTokens: maxOutput,
+  temperature: 1,
+  topP: 0.95,
+  topK: 20,
+  minP: 0,
+  repetitionPenalty: 1,
+  presencePenalty: 0,
+  frequencyPenalty: 0,
+  seed: undefined,
+})
+
+export function CustomLabel() {
+  return <span className="text-xs font-normal text-slate-500 dark:text-slate-400">Custom</span>
 }
 
 function Setting({
   title,
   children,
   value: numberValue,
+  error,
   changed,
 }: {
   title: string
   children: ReactNode
   value?: ReactNode
+  error?: { id: string; message: string }
   changed?: boolean
 }) {
   return (
-    <div className="mt-5">
+    <div className="mt-5 first:mt-0">
       <div className="mb-3 flex items-center justify-between gap-3">
         <span className="inline-flex items-center gap-1.5 text-[13px] font-medium">
           {title}
-          {changed && <ChangedDot />}
+          {error ? (
+            <>
+              <ActionTooltip defaultOpen label={error.message} trigger={
+                <span role="img" tabIndex={0} aria-label={`Invalid ${title}`} aria-describedby={error.id}
+                  className="inline-flex size-5 cursor-help items-center justify-center rounded text-red-600 dark:text-red-400">
+                  <WarningCircleIcon aria-hidden="true" className="size-4" />
+                </span>
+              } />
+              <span id={error.id} role="alert" className="sr-only">{error.message}</span>
+            </>
+          ) : changed && <CustomLabel />}
         </span>
         {numberValue !== undefined && (
           <span className="text-xs tabular-nums text-slate-500 dark:text-slate-400">
@@ -60,21 +90,15 @@ const advancedKeys: ReadonlyArray<ChatDefaultsKey> = [
 export function ChatSettingsFields({
   settings: s,
   patch,
-  context,
-  contextLimit,
-  contextMode,
-  onOpenModels,
   maxOutput,
   changed: differs,
+  invalid = invalidChatFields(s),
 }: {
   settings: SessionRequestSettings
   patch: (change: Partial<SessionRequestSettings>) => void
-  context?: number
-  contextLimit?: number
-  contextMode?: "auto-native" | "auto-limited" | "custom"
-  onOpenModels?: () => void
   maxOutput?: number
   changed: ReadonlySet<ChatDefaultsKey>
+  invalid?: ReadonlySet<PropertyKey>
 }) {
   const [advanced, setAdvanced] = useState(false)
   const [stopText, setStopText] = useState(() => formatStopSequences(s.stop))
@@ -84,17 +108,13 @@ export function ChatSettingsFields({
       ? stopText
       : formatStopSequences(s.stop)
   const changed = (key: ChatDefaultsKey) => differs.has(key)
-  // Unset temperature uses the inference service's sampling default.
-  const temperature = value(s.temperature) ?? 1
-  const defaults = {
-    maxOutputTokens: maxOutput,
-    topK: 20,
-    minP: 0,
-    repetitionPenalty: 1,
-    presencePenalty: 0,
-    frequencyPenalty: 0,
-    seed: undefined,
-  }
+  const prefix = useId()
+  const defaults = standardNumbers(maxOutput)
+  const temperature = value(s.temperature) ?? defaults.temperature
+  const stopError = invalid.has("stop") ? {
+    id: prefix + "-stop",
+    message: s.stop.length > 16 ? "Use at most 16 sequences." : "Limit each sequence to 1,024 characters.",
+  } : undefined
   const numeric = (
     label: string,
     key:
@@ -108,148 +128,172 @@ export function ChatSettingsFields({
     min: number,
     max: number,
     step = 1
-  ) => (
-    <Setting title={label} changed={changed(key)}>
-      <Input
-        aria-label={label}
-        type="number"
-        min={min}
-        max={max}
-        step={step}
-        placeholder={key === "seed" ? "Random" : "—"}
-        disabled={key === "maxOutputTokens" && maxOutput === undefined && Option.isNone(s.maxOutputTokens)}
-        value={value(s[key]) ?? defaults[key] ?? ""}
-        onChange={(e) =>
-          patch({
-            [key]:
-              e.target.value === ""
-                ? none()
-                : Option.some(Number(e.target.value)),
-          })
-        }
-      />
-    </Setting>
-  )
+  ) => {
+    const error = invalid.has(key) ? {
+      id: prefix + "-" + key,
+      message: key === "repetitionPenalty"
+        ? "Enter a value greater than 0 and at most 100."
+        : `Enter ${step === 1 ? "a whole number" : "a value"} from ${number(min)} to ${number(max)}.`,
+    } : undefined
+    return (
+      <Setting title={label} changed={changed(key)} error={error}>
+        <Input
+          aria-label={label}
+          aria-invalid={error ? true : undefined}
+          className="aria-invalid:focus-visible:outline-none! aria-invalid:focus-visible:ring-0!"
+          aria-describedby={error?.id}
+          type="number"
+          min={min}
+          max={max}
+          step={step}
+          placeholder={key === "seed" ? "Random" : "—"}
+          disabled={key === "maxOutputTokens" && maxOutput === undefined && Option.isNone(s.maxOutputTokens)}
+          value={value(s[key]) ?? defaults[key] ?? ""}
+          onChange={(e) => patch({ [key]: e.target.value === "" ? none() : Option.some(e.target.valueAsNumber) })}
+        />
+      </Setting>
+    )
+  }
   return (
     <>
-      <Setting
-        title="Temperature"
-        value={temperature}
-        changed={changed("temperature")}
-      >
-        <input
-          aria-label="Temperature"
-          type="range"
-          min="0"
-          max="2"
-          step=".1"
+      <div className="px-4 py-5">
+        <Setting
+          title="Temperature"
           value={temperature}
-          onChange={(e) =>
-            patch({ temperature: Option.some(Number(e.target.value)) })
-          }
-          className="w-full accent-blue-700"
-        />
-        <div className="mt-2 flex justify-between text-[11px] text-slate-500">
-          <span>Precise</span>
-          <span>Creative</span>
-        </div>
-      </Setting>
-      {numeric("Max output tokens", "maxOutputTokens", 1, 2_000_000)}
-      <div className="mt-6 border-t border-slate-200 pt-4 dark:border-slate-750">
-        <button
-          type="button"
-          onClick={() => setAdvanced(!advanced)}
-          aria-expanded={advanced}
-          className="flex w-full items-center justify-between text-[13px] font-medium"
+          changed={changed("temperature")}
         >
-          <span className="inline-flex items-center gap-1.5">
-            Advanced
-            {!advanced && advancedKeys.some(changed) && <ChangedDot />}
-          </span>
-          {advanced ? <CaretDownIcon /> : <CaretRightIcon />}
-        </button>
-        {advanced && (
-          <>
-            <Setting title="Top P" value={value(s.topP) ?? 0.95} changed={changed("topP")}>
-              <input
-                aria-label="Top P"
-                type="range"
-                min=".01"
-                max="1"
-                step=".01"
-                value={value(s.topP) ?? 0.95}
-                onChange={(e) =>
-                  patch({ topP: Option.some(Number(e.target.value)) })
-                }
-                className="w-full accent-blue-700"
-              />
-            </Setting>
-            {numeric("Top K", "topK", 0, 1 << 24)}
-            {numeric("Min P", "minP", 0, 1, 0.01)}
-            {numeric(
-              "Repetition penalty",
-              "repetitionPenalty",
-              0.01,
-              100,
-              0.01
-            )}
-            {numeric("Presence penalty", "presencePenalty", -2, 2, 0.1)}
-            {numeric("Frequency penalty", "frequencyPenalty", -2, 2, 0.1)}
-            {numeric("Seed", "seed", 0, 0xffffffff)}
-            <Setting title="Stop sequences" changed={changed("stop")}>
-              <textarea
-                aria-label="Stop sequences"
-                placeholder="One sequence per line"
-                rows={3}
-                value={shownStopText}
-                onChange={(e) => {
-                  setStopText(e.target.value)
-                  patch({ stop: parseStopSequences(e.target.value) })
-                }}
-                className="w-full rounded-md border border-slate-300 bg-white p-2 text-[13px] dark:border-slate-700 dark:bg-slate-900"
-              />
-              <p className="mt-2 text-xs leading-5 text-slate-500">
-                One per line. Use {"\\n"} for a newline.
-              </p>
-            </Setting>
-          </>
-        )}
+          <input
+            aria-label="Temperature"
+            type="range"
+            min="0"
+            max="2"
+            step=".1"
+            value={temperature}
+            onChange={(e) =>
+              patch({ temperature: Option.some(Number(e.target.value)) })
+            }
+            className="w-full accent-blue-700"
+          />
+          <div className="mt-2 flex justify-between text-[11px] text-slate-500">
+            <span>Precise</span>
+            <span>Creative</span>
+          </div>
+        </Setting>
+        {numeric("Max output tokens", "maxOutputTokens", 1, 2_000_000)}
       </div>
-      <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-750">
-        <div className="flex items-center justify-between text-[13px]">
-          <span className="inline-flex items-center gap-2 font-medium">
-            Context window
-            {contextMode === "custom" && (
-              <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">
-                Custom
-              </span>
-            )}
-          </span>
-          <span className="tabular-nums text-slate-600 dark:text-slate-300">
-            {context === undefined
-              ? "—"
-              : contextLimit === undefined
-                ? number(context)
-                : `${number(context)} of ${number(contextLimit)}`}
-          </span>
-        </div>
-        <p className="mt-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
-          {contextMode === "custom"
-            ? "Applies to Chat, the local API, and connected coding agents. "
-            : contextMode === "auto-limited" || contextLimit !== undefined
-              ? "Largest context that fits on this computer. Lower it to free memory or increase speed. "
-              : "Full context window supported by this model. "}
-          {onOpenModels && (
-            <button
-              type="button"
-              onClick={onOpenModels}
-              className="font-medium text-blue-700 hover:underline dark:text-blue-400"
-            >
-              Change in Models
-            </button>
+      <button
+        type="button"
+        onClick={() => setAdvanced(!advanced)}
+        aria-expanded={advanced}
+        className="flex w-full cursor-pointer items-center justify-between px-4 py-3.5 text-left text-[13px] font-medium transition-colors hover:bg-slate-50/80 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 dark:hover:bg-slate-800/40"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          Advanced
+          {!advanced && (advancedKeys.some(key => invalid.has(key))
+            ? <ActionTooltip label="Expand Advanced to review invalid settings." trigger={
+                <span role="img" aria-label="Invalid advanced settings" className="inline-flex text-red-600 dark:text-red-400">
+                  <WarningCircleIcon aria-hidden="true" className="size-4" />
+                </span>
+              } />
+            : advancedKeys.some(changed) && <CustomLabel />)}
+        </span>
+        {advanced ? <CaretDownIcon /> : <CaretRightIcon />}
+      </button>
+      {advanced && (
+        <div className="px-4 py-5">
+          <Setting title="Top P" value={value(s.topP) ?? defaults.topP} changed={changed("topP")}>
+            <input
+              aria-label="Top P"
+              type="range"
+              min=".01"
+              max="1"
+              step=".01"
+              value={value(s.topP) ?? defaults.topP}
+              onChange={(e) =>
+                patch({ topP: Option.some(Number(e.target.value)) })
+              }
+              className="w-full accent-blue-700"
+            />
+          </Setting>
+          {numeric("Top K", "topK", 0, 1 << 24)}
+          {numeric("Min P", "minP", 0, 1, 0.01)}
+          {numeric(
+            "Repetition penalty",
+            "repetitionPenalty",
+            0.01,
+            100,
+            0.01
           )}
-        </p>
-      </div>
+          {numeric("Presence penalty", "presencePenalty", -2, 2, 0.1)}
+          {numeric("Frequency penalty", "frequencyPenalty", -2, 2, 0.1)}
+          {numeric("Seed", "seed", 0, 0xffffffff)}
+          <Setting title="Stop sequences" changed={changed("stop")} error={stopError}>
+            <textarea
+              aria-label="Stop sequences"
+              aria-invalid={stopError ? true : undefined}
+              aria-describedby={stopError?.id}
+              placeholder="One sequence per line"
+              rows={3}
+              value={shownStopText}
+              onChange={(e) => {
+                setStopText(e.target.value)
+                patch({ stop: parseStopSequences(e.target.value) })
+              }}
+              className="w-full rounded-md border border-slate-300 bg-white p-2 text-[13px] aria-invalid:border-red-600 aria-invalid:focus-visible:outline-none! dark:border-slate-700 dark:bg-slate-900 dark:aria-invalid:border-red-400"
+            />
+            <p className="mt-2 text-xs leading-5 text-slate-500">
+              One per line. Use {"\\n"} for a newline.
+            </p>
+          </Setting>
+        </div>
+      )}
     </>
+  )
+}
+
+export function ModelContext({
+  context,
+  contextLimit,
+  contextMode,
+  onOpenModels,
+}: {
+  context?: number
+  contextLimit?: number
+  contextMode: "auto-native" | "auto-limited" | "custom"
+  onOpenModels?: () => void
+}) {
+  return (
+    <div className="px-4 py-3">
+      <div className="flex items-center justify-between text-[13px]">
+        <span className="inline-flex items-center gap-2 font-medium">
+          Context window
+          {contextMode === "custom" && (
+            <span className="rounded border border-slate-300 px-1.5 text-[11px] font-medium text-slate-600 dark:border-slate-600 dark:text-slate-300">
+              Custom
+            </span>
+          )}
+        </span>
+        <span className="tabular-nums text-slate-600 dark:text-slate-300">
+          {context === undefined
+            ? "—"
+            : contextLimit === undefined
+              ? number(context)
+              : `${number(context)} of ${number(contextLimit)}`}
+        </span>
+      </div>
+      <p className="mt-1 text-xs leading-5 text-slate-500 dark:text-slate-400">
+        {contextMode === "auto-limited" && "Largest context that fits on this computer. "}
+        Shared by Chat, the local API, and connected agents.{" "}
+        {onOpenModels && (
+          <button
+            type="button"
+            onClick={onOpenModels}
+            className="font-medium text-blue-700 hover:underline dark:text-blue-400"
+          >
+            Change in Models
+          </button>
+        )}
+      </p>
+    </div>
   )
 }

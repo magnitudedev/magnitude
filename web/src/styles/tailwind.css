@@ -1175,9 +1175,8 @@
 .workspace-search input {height:34px;flex:1;min-width:0;width:100%;color:var(--ink)}
 /* Keep the switches' generous pointer targets within the row. */
 :root {
- [aria-label="Settings sections"]+div section>.divide-y>div {padding-inline:12px}
+ [aria-label="Settings sections"]+div section>.divide-y>:is(div,button) {padding-inline:12px}
  [aria-label="Settings sections"]+div section>.divide-y>div:first-child {border-top:0}
- [aria-label="Settings sections"]+div section>.divide-y>div:hover {background:var(--hover)}
  [aria-label="Settings sections"]+div section>.divide-y p.text-sm {font-weight:535}
  [aria-label="Settings sections"]+div .settings-status-card {background:none;border-color:var(--line)}
  [aria-label="Settings sections"]+div .settings-status-card .settings-status-head {padding-top:12px}

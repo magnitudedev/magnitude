@@ -13,7 +13,7 @@ export function SettingsRow({ label, hint, alert, control, children, nested = fa
         {hint && <div className="mt-0.5 text-xs text-slate-500">{hint}</div>}
 
       </div>
-      {control && <div className="flex shrink-0 flex-wrap items-center gap-2 md:flex-nowrap">{control}</div>}
+      {control && <div className="flex max-w-full shrink-0 flex-wrap items-center gap-2 md:flex-nowrap">{control}</div>}
     </div>
     {alert && <div className="mt-2">{alert}</div>}
     {children}
