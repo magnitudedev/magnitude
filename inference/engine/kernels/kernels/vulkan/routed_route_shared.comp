@@ -69,5 +69,5 @@ void routed_route_select() {
     const uint64_t row = uint64_t(gl_WorkGroupID.x) * SEISMIC_SUBGROUPS + SEISMIC_SUBGROUP;
     bool live;
     if (seismic_steer(live, row < SEISMIC_DIM_M))
-        route_select_row(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS), live ? row : SEISMIC_DIM_M - 1ul, live);
+        ROUTE_SELECT_ROW(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_LOGITS), live ? row : SEISMIC_DIM_M - 1ul, live);
 }

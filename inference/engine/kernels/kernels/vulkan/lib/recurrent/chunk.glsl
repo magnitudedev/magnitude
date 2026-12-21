@@ -498,12 +498,10 @@ bool wy_split_sg_tile(uint sg_f32, uint sg_hi, uint sg_lo) {
 }
 
 void wy_extract_seq_band(MATRIX_FRAGMENT_C state[WY_TILES], uint sg_f32, uint band,
-    out float seq_state[RECURRENT_MAX_ROWS][RECURRENT_CPL]) {
+    out recurrent_state seq_state) {
     const uint lane = SEISMIC_LANE;
     const uint col0 = lane * RECURRENT_CPL;
-    [[unroll]] for (uint s = 0u; s < RECURRENT_MAX_ROWS; ++s)
-        [[unroll]] for (uint k = 0u; k < RECURRENT_CPL; ++k)
-            seq_state[s][k] = 0.0;
+    seq_state = recurrent_state_zero();
     [[unroll]] for (uint c = 0u; c < WY_TILES; ++c) {
         coopMatStore(state[c], seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
         subgroupMemoryBarrierShared();
@@ -512,8 +510,10 @@ void wy_extract_seq_band(MATRIX_FRAGMENT_C state[WY_TILES], uint sg_f32, uint ba
             const uint col = col0 + k;
             if (col >= 16u * c && col < 16u * (c + 1u)) {
                 const uint local_col = col - 16u * c;
-                [[unroll]] for (uint s = 0u; s < RECURRENT_MAX_ROWS; ++s)
-                    seq_state[s][k] = seismic_shared_f32[sg_f32 + (band + s) * 16u + local_col];
+                recurrent_lane_set(seq_state.r0, k, seismic_shared_f32[sg_f32 + (band + 0u) * 16u + local_col]);
+                recurrent_lane_set(seq_state.r1, k, seismic_shared_f32[sg_f32 + (band + 1u) * 16u + local_col]);
+                recurrent_lane_set(seq_state.r2, k, seismic_shared_f32[sg_f32 + (band + 2u) * 16u + local_col]);
+                recurrent_lane_set(seq_state.r3, k, seismic_shared_f32[sg_f32 + (band + 3u) * 16u + local_col]);
             }
         }
         subgroupBarrier();
@@ -552,7 +552,7 @@ void chunk_wy_scan(uint64_t pieces) {
     if (slot.hi - slot.lo <= WY_SEQUENTIAL_ROWS || slot.stop == 0) {
         for (uint band = 0u; band < 16u; band += 4u) {
             const uint first_row = sg_row0 + band;
-            float seq_state[RECURRENT_MAX_ROWS][RECURRENT_CPL];
+            recurrent_state seq_state;
             recurrent_load_version(in_, slot, 4u, head, first_row, seq_state);
             recurrent_advance_rows(in_, slot, slot.lo, head, block_row0, WY_ROWS, 4u, first_row, seq_state, mixed);
         }
@@ -755,7 +755,7 @@ void chunk_wy_scan(uint64_t pieces) {
         if (overflow) {
             for (uint band = 0u; band < 16u; band += 4u) {
                 const uint first_row = sg_row0 + band;
-                float seq_state[RECURRENT_MAX_ROWS][RECURRENT_CPL];
+                recurrent_state seq_state;
                 if (local == 0u)
                     recurrent_load_version(in_, slot, 4u, head, first_row, seq_state);
                 else
@@ -825,7 +825,7 @@ void chunk_wy_scan(uint64_t pieces) {
         barrier();
         for (uint band = 0u; band < 16u; band += 4u) {
             const uint first_row = sg_row0 + band;
-            float seq_state[RECURRENT_MAX_ROWS][RECURRENT_CPL];
+            recurrent_state seq_state;
             wy_extract_seq_band(state, sg_f32, band, seq_state);
             barrier();
             recurrent_advance_rows(in_, slot, slot.lo + slot.stop, head, block_row0, WY_ROWS, 4u, first_row, seq_state,
@@ -905,116 +905,124 @@ bool chunk_row_slot(uint64_t row, out recurrent_slot slot) {
     return false;
 }
 
-// The inputs launch: one subgroup per (row, channel head) convolves the row
-// once with the step's arithmetic, W / 32 channels per lane. A hardware
-// subgroup without a channel head leaves; a logical subgroup past them on a
-// 64-lane one convolves the last head again and stores nothing.
-void chunk_inputs() {
-    const recurrent_inputs in_ = recurrent_inputs_of();
-    const uint64_t inputs = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INPUTS);
+// Convolve one lane's RECURRENT_CPL channels for `chunk_inputs`, returning the
+// post-SiLU values in a `recurrent_lane_vec` (zero `Function`-class arrays).
+recurrent_lane_vec chunk_convolve_lane(recurrent_inputs in_, recurrent_slot slot, int position, uint channel_head,
+    uint lane) {
     const uint W = RECURRENT_W, C = RECURRENT_C, CPL = RECURRENT_CPL;
-    const uint heads = 2u * RECURRENT_NK + RECURRENT_NV;
-    const uint placed = gl_WorkGroupID.y * SEISMIC_SUBGROUPS + SEISMIC_SUBGROUP;
-    const uint64_t row = gl_WorkGroupID.x;
-    bool live;
-    if (!seismic_steer(live, placed < heads))
-        return;
-    const uint channel_head = live ? placed : heads - 1u;
-    recurrent_slot slot;
-    if (!chunk_row_slot(row, slot))
-        return;
-    const uint lane = SEISMIC_LANE;
-    const int position = int(row) - slot.lo;
-    float values[RECURRENT_CPL];
-    float squares = 0.0;
+    recurrent_lane_vec values = recurrent_lane_zero();
     if (CPL == 4u && position >= int(C) - 1 && ELEMENT_BYTES(ACTIVATION_A) == 2u
         && (((in_.projection + (uint64_t(slot.lo + position) * SEISMIC_PROJECTION_STRIDE_0 + uint64_t(channel_head * W + lane * 4u)) * 2ul) & 7ul) == 0ul)
         && ((SEISMIC_PROJECTION_STRIDE_0 & 3ul) == 0ul)) {
         const uint ch0 = channel_head * W + lane * 4u;
-        vec4 raw[RECURRENT_MAX_C];
-        [[unroll]] for (uint tap = 0u; tap < RECURRENT_MAX_C; ++tap) {
-            if (tap < C) {
-                const uint64_t src_row = uint64_t(slot.lo + position + int(tap) - (int(C) - 1));
-                const uvec2 words = element_uvec2_at(in_.projection
-                    + (src_row * SEISMIC_PROJECTION_STRIDE_0 + uint64_t(ch0)) * 2ul);
-                const vec2 p0 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(words.x) : seismic_unpack_f16x2(words.x);
-                const vec2 p1 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(words.y) : seismic_unpack_f16x2(words.y);
-                raw[tap] = vec4(p0, p1);
-            }
+        vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0);
+        vec4 r4 = vec4(0.0), r5 = vec4(0.0), r6 = vec4(0.0), r7 = vec4(0.0);
+#define CHUNK_LOAD_RAW(TAP, DEST) \
+        if ((TAP) < C) { \
+            const uint64_t _clr_row = uint64_t(slot.lo + position + int(TAP) - (int(C) - 1)); \
+            const uvec2 _clr_w = element_uvec2_at(in_.projection + (_clr_row * SEISMIC_PROJECTION_STRIDE_0 + uint64_t(ch0)) * 2ul); \
+            const vec2 _clr_p0 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(_clr_w.x) : seismic_unpack_f16x2(_clr_w.x); \
+            const vec2 _clr_p1 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(_clr_w.y) : seismic_unpack_f16x2(_clr_w.y); \
+            DEST = vec4(_clr_p0, _clr_p1); \
         }
-        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        CHUNK_LOAD_RAW(0u, r0) CHUNK_LOAD_RAW(1u, r1) CHUNK_LOAD_RAW(2u, r2) CHUNK_LOAD_RAW(3u, r3)
+        CHUNK_LOAD_RAW(4u, r4) CHUNK_LOAD_RAW(5u, r5) CHUNK_LOAD_RAW(6u, r6) CHUNK_LOAD_RAW(7u, r7)
+#undef CHUNK_LOAD_RAW
+        for (uint c = 0u; c < 4u; ++c) {
             const uint channel = ch0 + c;
-            float weights[RECURRENT_MAX_C];
-            [[unroll]] for (uint tap = 0u; tap < RECURRENT_MAX_C; ++tap)
-                if (tap < C)
-                    weights[tap] = element_f32_at(in_.convolution
-                        + (uint64_t(channel) * SEISMIC_CONVOLUTION_STRIDE_0 + uint64_t(tap) * SEISMIC_CONVOLUTION_STRIDE_1) * 4ul);
-            float sum = weights[C - 1u] * raw[C - 1u][c];
-            [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
-                if (tap + 1u < C)
-                    sum = seismic_fma_rn(weights[tap], raw[tap][c], sum);
-            values[c] = seismic_div_rn(sum, 1.0 + exp(-sum));
-            squares = seismic_fma_rn(values[c], values[c], squares);
+            const vec4 c0 = vec4(recurrent_vec4_get(r0, c), recurrent_vec4_get(r1, c), recurrent_vec4_get(r2, c), recurrent_vec4_get(r3, c));
+            const vec4 c1 = vec4(recurrent_vec4_get(r4, c), recurrent_vec4_get(r5, c), recurrent_vec4_get(r6, c), recurrent_vec4_get(r7, c));
+            const float w_last = element_f32_at(in_.convolution + (uint64_t(channel) * SEISMIC_CONVOLUTION_STRIDE_0 + uint64_t(C - 1u) * SEISMIC_CONVOLUTION_STRIDE_1) * 4ul);
+            float sum = w_last * recurrent_vec8_get(c0, c1, C - 1u);
+            for (uint tap = 0u; tap + 1u < C; ++tap) {
+                const float wt = element_f32_at(in_.convolution + (uint64_t(channel) * SEISMIC_CONVOLUTION_STRIDE_0 + uint64_t(tap) * SEISMIC_CONVOLUTION_STRIDE_1) * 4ul);
+                sum = seismic_fma_rn(wt, recurrent_vec8_get(c0, c1, tap), sum);
+            }
+            recurrent_lane_set(values, c, seismic_div_rn(sum, 1.0 + exp(-sum)));
         }
     } else {
-        [[unroll]] for (uint c = 0u; c < CPL; ++c) {
+        for (uint c = 0u; c < CPL; ++c) {
             const uint channel = channel_head * W + lane * CPL + c;
-            float weights[RECURRENT_MAX_C];
-            [[unroll]] for (uint tap = 0u; tap < RECURRENT_MAX_C; ++tap)
-                if (tap < C)
-                    weights[tap] = element_f32_at(in_.convolution
-                        + (uint64_t(channel) * SEISMIC_CONVOLUTION_STRIDE_0 + uint64_t(tap) * SEISMIC_CONVOLUTION_STRIDE_1) * 4ul);
-            float sum = weights[C - 1u] * recurrent_raw_input(in_, slot, position, channel);
-            [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
-                if (tap + 1u < C)
-                    sum = seismic_fma_rn(weights[tap], recurrent_raw_input(in_, slot, position + int(tap) - (int(C) - 1), channel), sum);
-            values[c] = seismic_div_rn(sum, 1.0 + exp(-sum));
-            squares = seismic_fma_rn(values[c], values[c], squares);
+            const float w_last = element_f32_at(in_.convolution + (uint64_t(channel) * SEISMIC_CONVOLUTION_STRIDE_0 + uint64_t(C - 1u) * SEISMIC_CONVOLUTION_STRIDE_1) * 4ul);
+            float sum = w_last * recurrent_raw_input(in_, slot, position, channel);
+            for (uint tap = 0u; tap + 1u < C; ++tap) {
+                const float wt = element_f32_at(in_.convolution + (uint64_t(channel) * SEISMIC_CONVOLUTION_STRIDE_0 + uint64_t(tap) * SEISMIC_CONVOLUTION_STRIDE_1) * 4ul);
+                sum = seismic_fma_rn(wt, recurrent_raw_input(in_, slot, position + int(tap) - (int(C) - 1), channel), sum);
+            }
+            recurrent_lane_set(values, c, seismic_div_rn(sum, 1.0 + exp(-sum)));
         }
     }
-    // The q and k heads' square sum, taken wherever a hardware subgroup
-    // holds one (the logical subgroups of a 64-lane one may hold a value head
-    // beside it).
-    float total = 0.0;
-    bool normed;
-    if (seismic_steer(normed, channel_head < 2u * RECURRENT_NK))
-        total = seismic_subgroup_sum_f32(squares);
-    if (!live)
-        return;
-    if (channel_head < 2u * RECURRENT_NK) {
-        const bool key = channel_head >= RECURRENT_NK;
-        const float inverse = key ? inversesqrt(total + in_.epsilon)
-                                  : inversesqrt(total + in_.epsilon) * inversesqrt(float(W));
-        const uint64_t at = chunk_rows_at(inputs, channel_head % RECURRENT_NK, row)
-            + (uint64_t(key ? W : 0u) + uint64_t(lane * CPL)) * 4ul;
-        if (CPL % 4u == 0u && (at & 15ul) == 0ul) {
-            [[unroll]] for (uint c = 0u; c + 3u < CPL; c += 4u)
-                element_uvec4_put(at + uint64_t(c) * 4ul,
-                    floatBitsToUint(vec4(values[c], values[c + 1u], values[c + 2u], values[c + 3u]) * inverse));
-        } else {
-            [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                element_f32_put(at + uint64_t(c) * 4ul, values[c] * inverse);
-        }
+    return values;
+}
+
+void chunk_store_lane_f32(uint64_t at, recurrent_lane_vec values, float scale) {
+    const uint CPL = RECURRENT_CPL;
+    const vec4 a = values.a * scale;
+    const vec4 b = values.b * scale;
+    if (CPL == 4u && (at & 15ul) == 0ul) {
+        element_uvec4_put(at, floatBitsToUint(a));
+    } else if (CPL == 8u && (at & 15ul) == 0ul) {
+        element_uvec4_put(at, floatBitsToUint(a));
+        element_uvec4_put(at + 16ul, floatBitsToUint(b));
     } else {
-        const uint head = channel_head - 2u * RECURRENT_NK;
-        const uint64_t at = chunk_values_at(inputs, head, row) + uint64_t(lane * CPL) * 4ul;
-        if (CPL % 4u == 0u && (at & 15ul) == 0ul) {
-            [[unroll]] for (uint c = 0u; c + 3u < CPL; c += 4u)
-                element_uvec4_put(at + uint64_t(c) * 4ul,
-                    floatBitsToUint(vec4(values[c], values[c + 1u], values[c + 2u], values[c + 3u])));
-        } else {
-            [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                element_f32_put(at + uint64_t(c) * 4ul, values[c]);
-        }
-        for (uint channel = lane; channel < RECURRENT_DECAYS; channel += 32u) {
-            float beta, decay;
-            recurrent_row_gates(in_, row, head, channel, beta, decay);
-            element_f32_put(chunk_decays_at(inputs, head, row) + uint64_t(channel) * 4ul, decay);
-            if (channel == 0u)
-                element_f32_put(chunk_betas_at(inputs, head, row), beta);
-        }
+        if (0u < CPL) element_f32_put(at + 0ul, a.x);
+        if (1u < CPL) element_f32_put(at + 4ul, a.y);
+        if (2u < CPL) element_f32_put(at + 8ul, a.z);
+        if (3u < CPL) element_f32_put(at + 12ul, a.w);
+        if (4u < CPL) element_f32_put(at + 16ul, b.x);
+        if (5u < CPL) element_f32_put(at + 20ul, b.y);
+        if (6u < CPL) element_f32_put(at + 24ul, b.z);
+        if (7u < CPL) element_f32_put(at + 28ul, b.w);
     }
 }
+
+// The inputs launch: expanded via macro so the subgroup sum stays directly in
+// the entry function under `inline_calls = false` (`AMD_PROPRIETARY` LLPC).
+#define chunk_inputs() \
+    do { \
+        const recurrent_inputs _ci_in = recurrent_inputs_of(); \
+        const uint64_t _ci_inputs = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INPUTS); \
+        const uint _ci_W = RECURRENT_W, _ci_CPL = RECURRENT_CPL; \
+        const uint _ci_heads = 2u * RECURRENT_NK + RECURRENT_NV; \
+        const uint _ci_placed = gl_WorkGroupID.y * SEISMIC_SUBGROUPS + SEISMIC_SUBGROUP; \
+        const uint64_t _ci_row = gl_WorkGroupID.x; \
+        bool _ci_live; \
+        if (seismic_steer(_ci_live, _ci_placed < _ci_heads)) { \
+            const uint _ci_ch = _ci_live ? _ci_placed : _ci_heads - 1u; \
+            recurrent_slot _ci_slot; \
+            if (chunk_row_slot(_ci_row, _ci_slot)) { \
+                const uint _ci_lane = SEISMIC_LANE; \
+                const int _ci_pos = int(_ci_row) - _ci_slot.lo; \
+                const recurrent_lane_vec _ci_vals = chunk_convolve_lane(_ci_in, _ci_slot, _ci_pos, _ci_ch, _ci_lane); \
+                const float _ci_sq = recurrent_lane_dot(_ci_vals, _ci_vals); \
+                float _ci_total = 0.0; \
+                bool _ci_normed; \
+                if (seismic_steer(_ci_normed, _ci_ch < 2u * RECURRENT_NK)) \
+                    REDUCE_SUBGROUP_SUM_F32_INLINE(_ci_sq, _ci_total); \
+                if (_ci_live) { \
+                    if (_ci_ch < 2u * RECURRENT_NK) { \
+                        const bool _ci_key = _ci_ch >= RECURRENT_NK; \
+                        const float _ci_inv = _ci_key ? inversesqrt(_ci_total + _ci_in.epsilon) \
+                                                      : inversesqrt(_ci_total + _ci_in.epsilon) * inversesqrt(float(_ci_W)); \
+                        const uint64_t _ci_at = chunk_rows_at(_ci_inputs, _ci_ch % RECURRENT_NK, _ci_row) \
+                            + (uint64_t(_ci_key ? _ci_W : 0u) + uint64_t(_ci_lane * _ci_CPL)) * 4ul; \
+                        chunk_store_lane_f32(_ci_at, _ci_vals, _ci_inv); \
+                    } else { \
+                        const uint _ci_head = _ci_ch - 2u * RECURRENT_NK; \
+                        const uint64_t _ci_at = chunk_values_at(_ci_inputs, _ci_head, _ci_row) + uint64_t(_ci_lane * _ci_CPL) * 4ul; \
+                        chunk_store_lane_f32(_ci_at, _ci_vals, 1.0); \
+                        for (uint _ci_channel = _ci_lane; _ci_channel < RECURRENT_DECAYS; _ci_channel += 32u) { \
+                            float _ci_b, _ci_d; \
+                            recurrent_row_gates(_ci_in, _ci_row, _ci_head, _ci_channel, _ci_b, _ci_d); \
+                            element_f32_put(chunk_decays_at(_ci_inputs, _ci_head, _ci_row) + uint64_t(_ci_channel) * 4ul, _ci_d); \
+                            if (_ci_channel == 0u) \
+                                element_f32_put(chunk_betas_at(_ci_inputs, _ci_head, _ci_row), _ci_b); \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } while (false)
 
 // This lane's state row (block-local) and column part.
 uint chunk_row() { return SEISMIC_SUBGROUP * CHUNK_ROWS + SEISMIC_LANE / CHUNK_LANES; }
@@ -1022,49 +1030,81 @@ uint chunk_part() { return SEISMIC_LANE % CHUNK_LANES; }
 // The lane's group holds one of the subgroup's ROWS state rows.
 bool chunk_active() { return SEISMIC_LANE / CHUNK_LANES < CHUNK_ROWS; }
 
-// The lane's columns of its state row in the slot's source version (the
-// bank's state advanced by its first `taped` tape rows with the step's
-// update).
-void chunk_load_version(recurrent_inputs in_, recurrent_slot slot, uint head, uint state_row,
-    out float state[CHUNK_MAX_COLUMNS]) {
+// Register-only state columns for one lane in chunked layout (up to 32 columns
+// per lane -> W <= 256), avoiding `Function`-class arrays on LLPC (#716).
+struct chunk_state {
+    vec4 c0, c1, c2, c3;
+    vec4 c4, c5, c6, c7;
+};
+
+chunk_state chunk_state_zero() {
+    return chunk_state(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+}
+
+float chunk_state_get(chunk_state s, uint k) {
+    return k < 16u
+        ? recurrent_vec16_get(s.c0, s.c1, s.c2, s.c3, k)
+        : recurrent_vec16_get(s.c4, s.c5, s.c6, s.c7, k - 16u);
+}
+
+#define CHUNK_STATE_EACH_4(S_VAR, BASE_C, FN) \
+    if ((BASE_C) + 0u < CHUNK_COLUMNS) { FN((BASE_C) + 0u, (S_VAR).x); } \
+    if ((BASE_C) + 1u < CHUNK_COLUMNS) { FN((BASE_C) + 1u, (S_VAR).y); } \
+    if ((BASE_C) + 2u < CHUNK_COLUMNS) { FN((BASE_C) + 2u, (S_VAR).z); } \
+    if ((BASE_C) + 3u < CHUNK_COLUMNS) { FN((BASE_C) + 3u, (S_VAR).w); }
+
+#define CHUNK_STATE_EACH(S_VAR, FN) \
+    do { \
+        CHUNK_STATE_EACH_4((S_VAR).c0, 0u, FN) \
+        CHUNK_STATE_EACH_4((S_VAR).c1, 4u, FN) \
+        CHUNK_STATE_EACH_4((S_VAR).c2, 8u, FN) \
+        CHUNK_STATE_EACH_4((S_VAR).c3, 12u, FN) \
+        if (CHUNK_COLUMNS > 16u) { \
+            CHUNK_STATE_EACH_4((S_VAR).c4, 16u, FN) \
+            CHUNK_STATE_EACH_4((S_VAR).c5, 20u, FN) \
+            CHUNK_STATE_EACH_4((S_VAR).c6, 24u, FN) \
+            CHUNK_STATE_EACH_4((S_VAR).c7, 28u, FN) \
+        } \
+    } while (false)
+
+// The lane's columns of its state row in the slot's source version.
+void chunk_load_version(recurrent_inputs in_, recurrent_slot slot, uint head, uint state_row, out chunk_state state) {
     const bool live = chunk_active();
     const uint part = chunk_part();
     const uint key = recurrent_key_head(in_, head);
-    [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c)
-        state[c] = 0.0;
+    state = chunk_state_zero();
     if (live) {
         const Out source = recurrent_state_row(in_, slot.source, head, state_row);
-        [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c)
-            state[c] = out_at(source, uint64_t(part + CHUNK_LANES * c));
+#define CHUNK_LOAD_C(C_LIT, COMP) COMP = out_at(source, uint64_t(part + CHUNK_LANES * (C_LIT)))
+        CHUNK_STATE_EACH(state, CHUNK_LOAD_C);
+#undef CHUNK_LOAD_C
     }
-    // Keep the tape replay loop uniform across all lanes so subsequent
-    // subgroup shuffles in `chunk_scan_rows` / `chunk_sequential_rows` do not
-    // follow a lane-varying loop.
     for (int entry = 0; entry < slot.taped; ++entry) {
         if (live) {
             const Out tape = recurrent_tape_row(in_, slot.source, entry);
             const float u = out_at(tape, uint64_t(RECURRENT_TAPE_U + head * RECURRENT_W + state_row));
-            // One decay per value head is loaded once.
-            float factor[CHUNK_MAX_COLUMNS];
-            [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c)
-                factor[c] = RECURRENT_DECAYS == 1u && c > 0u ? factor[0]
-                    : out_at(tape, recurrent_tape_factor(head, part + CHUNK_LANES * c));
-            [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c) {
-                const uint column = part + CHUNK_LANES * c;
-                const float k = out_at(tape, uint64_t(RECURRENT_TAPE_K + key * RECURRENT_W + column));
-                state[c] = seismic_fma_rn(u, k, state[c] * factor[c]);
+            const float f0 = RECURRENT_DECAYS == 1u ? out_at(tape, recurrent_tape_factor(head, 0u)) : 0.0;
+#define CHUNK_TAPE_C(C_LIT, COMP) \
+            { \
+                const uint _ctc_col = part + CHUNK_LANES * (C_LIT); \
+                const float _ctc_f = RECURRENT_DECAYS == 1u ? f0 : out_at(tape, recurrent_tape_factor(head, _ctc_col)); \
+                const float _ctc_k = out_at(tape, uint64_t(RECURRENT_TAPE_K + key * RECURRENT_W + _ctc_col)); \
+                COMP = seismic_fma_rn(u, _ctc_k, COMP * _ctc_f); \
             }
+            CHUNK_STATE_EACH(state, CHUNK_TAPE_C);
+#undef CHUNK_TAPE_C
         }
     }
 }
 
-void chunk_store(recurrent_inputs in_, int bank, uint head, uint state_row, float state[CHUNK_MAX_COLUMNS]) {
+void chunk_store(recurrent_inputs in_, int bank, uint head, uint state_row, chunk_state state) {
     if (!chunk_active())
         return;
     const uint part = chunk_part();
     const Out target = recurrent_state_row(in_, bank, head, state_row);
-    [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c)
-        out_put(target, uint64_t(part + CHUNK_LANES * c), state[c]);
+#define CHUNK_STORE_C(C_LIT, COMP) out_put(target, uint64_t(part + CHUNK_LANES * (C_LIT)), COMP)
+    CHUNK_STATE_EACH(state, CHUNK_STORE_C);
+#undef CHUNK_STORE_C
 }
 
 // Shared floats of a staged piece: row r's q at r * CHUNK_PREPARED, its k at
@@ -1073,167 +1113,282 @@ void chunk_store(recurrent_inputs in_, int bank, uint head, uint state_row, floa
 #define CHUNK_DECAY (RECURRENT_SPAN * CHUNK_PREPARED)
 #define CHUNK_BETA (CHUNK_DECAY + RECURRENT_SPAN * RECURRENT_DECAYS)
 
-// The piece of rows [first, first + count): each invocation's float4 items and
-// gates, spread by `SEISMIC_THREAD`, as the group butterflies reading them
-// need.
+// Zero-array register container for staged piece items (up to 24 float4 items
+// and 24 float gates per thread) so `inline_calls = false` never emits dynamic
+// `OpAccessChain` into `Function`-class arrays (Issue #716).
 struct chunk_stage {
-    vec4 items[CHUNK_ITEMS_PER_THREAD];
-    float gates[CHUNK_GATES_PER_THREAD];
+    vec4 i0, i1, i2, i3, i4, i5, i6, i7;
+    vec4 i8, i9, i10, i11, i12, i13, i14, i15;
+    vec4 i16, i17, i18, i19, i20, i21, i22, i23;
+    vec4 g0, g1, g2, g3, g4, g5;
 };
 
+chunk_stage chunk_stage_zero() {
+    const vec4 z = vec4(0.0);
+    return chunk_stage(
+        z, z, z, z, z, z, z, z,
+        z, z, z, z, z, z, z, z,
+        z, z, z, z, z, z, z, z,
+        z, z, z, z, z, z);
+}
+
+vec4 chunk_stage_item_get(chunk_stage s, uint i) {
+    switch (i) {
+    case 0u: return s.i0; case 1u: return s.i1; case 2u: return s.i2; case 3u: return s.i3;
+    case 4u: return s.i4; case 5u: return s.i5; case 6u: return s.i6; case 7u: return s.i7;
+    case 8u: return s.i8; case 9u: return s.i9; case 10u: return s.i10; case 11u: return s.i11;
+    case 12u: return s.i12; case 13u: return s.i13; case 14u: return s.i14; case 15u: return s.i15;
+    case 16u: return s.i16; case 17u: return s.i17; case 18u: return s.i18; case 19u: return s.i19;
+    case 20u: return s.i20; case 21u: return s.i21; case 22u: return s.i22; default: return s.i23;
+    }
+}
+
+void chunk_stage_item_set(inout chunk_stage s, uint i, vec4 v) {
+    switch (i) {
+    case 0u: s.i0 = v; break; case 1u: s.i1 = v; break; case 2u: s.i2 = v; break; case 3u: s.i3 = v; break;
+    case 4u: s.i4 = v; break; case 5u: s.i5 = v; break; case 6u: s.i6 = v; break; case 7u: s.i7 = v; break;
+    case 8u: s.i8 = v; break; case 9u: s.i9 = v; break; case 10u: s.i10 = v; break; case 11u: s.i11 = v; break;
+    case 12u: s.i12 = v; break; case 13u: s.i13 = v; break; case 14u: s.i14 = v; break; case 15u: s.i15 = v; break;
+    case 16u: s.i16 = v; break; case 17u: s.i17 = v; break; case 18u: s.i18 = v; break; case 19u: s.i19 = v; break;
+    case 20u: s.i20 = v; break; case 21u: s.i21 = v; break; case 22u: s.i22 = v; break; default: s.i23 = v; break;
+    }
+}
+
+float chunk_stage_gate_get(chunk_stage s, uint i) {
+    const uint k = i & 3u;
+    switch (i >> 2u) {
+    case 0u: return recurrent_vec4_get(s.g0, k);
+    case 1u: return recurrent_vec4_get(s.g1, k);
+    case 2u: return recurrent_vec4_get(s.g2, k);
+    case 3u: return recurrent_vec4_get(s.g3, k);
+    case 4u: return recurrent_vec4_get(s.g4, k);
+    default: return recurrent_vec4_get(s.g5, k);
+    }
+}
+
+void chunk_vec4_set(inout vec4 v, uint k, float val) {
+    if (k == 0u) v.x = val;
+    else if (k == 1u) v.y = val;
+    else if (k == 2u) v.z = val;
+    else v.w = val;
+}
+
+void chunk_stage_gate_set(inout chunk_stage s, uint i, float v) {
+    const uint k = i & 3u;
+    switch (i >> 2u) {
+    case 0u: chunk_vec4_set(s.g0, k, v); break;
+    case 1u: chunk_vec4_set(s.g1, k, v); break;
+    case 2u: chunk_vec4_set(s.g2, k, v); break;
+    case 3u: chunk_vec4_set(s.g3, k, v); break;
+    case 4u: chunk_vec4_set(s.g4, k, v); break;
+    default: chunk_vec4_set(s.g5, k, v); break;
+    }
+}
+
 chunk_stage chunk_load_piece(uint64_t inputs, uint head, uint key_head, uint block_row, int first, int count) {
-    chunk_stage stage;
-    [[unroll]] for (uint i = 0u; i < CHUNK_ITEMS_PER_THREAD; ++i) {
+    chunk_stage stage = chunk_stage_zero();
+    for (uint i = 0u; i < CHUNK_ITEMS_PER_THREAD; ++i) {
         const uint item = SEISMIC_THREAD + i * CHUNK_THREADS;
-        stage.items[i] = vec4(0.0);
+        vec4 v = vec4(0.0);
         const uint r = item / (CHUNK_PREPARED / 4u), at = 4u * (item % (CHUNK_PREPARED / 4u));
         if (item < CHUNK_ITEMS && int(r) < count) {
             const uint64_t row = uint64_t(first + int(r));
-            stage.items[i] = at < 2u * RECURRENT_W
+            v = at < 2u * RECURRENT_W
                 ? element_vec4_at(chunk_rows_at(inputs, key_head, row) + uint64_t(at) * 4ul)
                 : element_vec4_at(chunk_values_at(inputs, head, row) + uint64_t(block_row + at - 2u * RECURRENT_W) * 4ul);
         }
+        chunk_stage_item_set(stage, i, v);
     }
-    [[unroll]] for (uint i = 0u; i < CHUNK_GATES_PER_THREAD; ++i) {
+    for (uint i = 0u; i < CHUNK_GATES_PER_THREAD; ++i) {
         const uint item = SEISMIC_THREAD + i * CHUNK_THREADS;
         const bool decay = item < RECURRENT_SPAN * RECURRENT_DECAYS;
         const uint r = decay ? item / RECURRENT_DECAYS : item - RECURRENT_SPAN * RECURRENT_DECAYS;
-        stage.gates[i] = 0.0;
+        float g = 0.0;
         if (item < CHUNK_GATES && int(r) < count)
-            stage.gates[i] = element_f32_at(decay
-                    ? chunk_decays_at(inputs, head, uint64_t(first + int(r))) + uint64_t(item % RECURRENT_DECAYS) * 4ul
-                    : chunk_betas_at(inputs, head, uint64_t(first + int(r))));
+            g = element_f32_at(decay
+                ? chunk_decays_at(inputs, head, uint64_t(first + int(r))) + uint64_t(item % RECURRENT_DECAYS) * 4ul
+                : chunk_betas_at(inputs, head, uint64_t(first + int(r))));
+        chunk_stage_gate_set(stage, i, g);
     }
     return stage;
 }
 
+// Writes exclusively through `seismic_shared_f32` so `gated_delta_chunk_scan`
+// keeps a single `Workgroup` block with zero RAW aliasing on LLPC (#716).
 void chunk_store_piece(chunk_stage stage) {
-    [[unroll]] for (uint i = 0u; i < CHUNK_ITEMS_PER_THREAD; ++i) {
+    for (uint i = 0u; i < CHUNK_ITEMS_PER_THREAD; ++i) {
         const uint item = SEISMIC_THREAD + i * CHUNK_THREADS;
         if (item < CHUNK_ITEMS) {
             const uint r = item / (CHUNK_PREPARED / 4u), at = 4u * (item % (CHUNK_PREPARED / 4u));
-            seismic_shared_uvec4[(r * CHUNK_PREPARED + at) / 4u] = floatBitsToUint(stage.items[i]);
+            const uint off = r * CHUNK_PREPARED + at;
+            const vec4 v = chunk_stage_item_get(stage, i);
+            seismic_shared_f32[off + 0u] = v.x;
+            seismic_shared_f32[off + 1u] = v.y;
+            seismic_shared_f32[off + 2u] = v.z;
+            seismic_shared_f32[off + 3u] = v.w;
         }
     }
-    [[unroll]] for (uint i = 0u; i < CHUNK_GATES_PER_THREAD; ++i) {
+    for (uint i = 0u; i < CHUNK_GATES_PER_THREAD; ++i) {
         const uint item = SEISMIC_THREAD + i * CHUNK_THREADS;
         if (item < CHUNK_GATES)
-            seismic_shared_f32[CHUNK_DECAY + item] = stage.gates[i];
+            seismic_shared_f32[CHUNK_DECAY + item] = chunk_stage_gate_get(stage, i);
     }
 }
 
-// Advance the lane's state row over the slot's rows [lo, lo + stop) and
-// write their raw outputs.
-void chunk_scan_rows(recurrent_inputs in_, recurrent_slot slot, uint head, uint block_row, uint64_t mixed,
-    inout float state[CHUNK_MAX_COLUMNS]) {
-    const uint64_t inputs = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INPUTS);
+// Per-row local dot products (pure leaf helpers, zero barriers/subgroups/arrays).
+float chunk_scan_row_decay_dot(uint base, uint factors, uint part, inout chunk_state state, out chunk_state kv) {
     const uint W = RECURRENT_W, L = CHUNK_LANES;
-    const uint key_head = recurrent_key_head(in_, head);
-    const uint local_row = chunk_row(), part = chunk_part();
-    const int end = slot.lo + slot.stop;
-    chunk_stage stage = chunk_load_piece(inputs, head, key_head, block_row, slot.lo, min(int(RECURRENT_SPAN), end - slot.lo));
-    for (int first = slot.lo; first < end; first += int(RECURRENT_SPAN)) {
-        const int count = min(int(RECURRENT_SPAN), end - first);
-        // The previous piece's reads of the region finish before it is
-        // restaged.
-        barrier();
-        chunk_store_piece(stage);
-        barrier();
-        const int next = first + int(RECURRENT_SPAN);
-        if (next < end)
-            stage = chunk_load_piece(inputs, head, key_head, block_row, next, min(int(RECURRENT_SPAN), end - next));
-        for (int r = 0; r < count; ++r) {
-            const uint base = uint(r) * CHUNK_PREPARED;
-            const uint factors = CHUNK_DECAY + uint(r) * RECURRENT_DECAYS;
-            const float beta = seismic_shared_f32[CHUNK_BETA + uint(r)];
-            float k[CHUNK_MAX_COLUMNS];
-            if (RECURRENT_DECAYS == 1u) {
-                const float decay = seismic_shared_f32[factors];
-                [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c)
-                    state[c] *= decay;
-            } else {
-                [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c)
-                    state[c] *= seismic_shared_f32[factors + RECURRENT_DECAY_COLUMN(part + L * c)];
-            }
-            float remembered = 0.0;
-            [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c) {
-                k[c] = seismic_shared_f32[base + W + part + L * c];
-                remembered = seismic_fma_rn(state[c], k[c], remembered);
-            }
-            remembered = reduce_lanes_sum(remembered, L);
-            const float residual = (seismic_shared_f32[base + 2u * W + local_row] - remembered) * beta;
-            float attended = 0.0;
-            [[unroll]] for (uint c = 0u; c < CHUNK_COLUMNS; ++c) {
-                state[c] = seismic_fma_rn(residual, k[c], state[c]);
-                attended = seismic_fma_rn(state[c], seismic_shared_f32[base + part + L * c], attended);
-            }
-            attended = reduce_lanes_sum(attended, L);
-            if (part == 0u && chunk_active())
-                element_put(ACTIVATION_A, mixed, recurrent_raw_index(uint64_t(first + r), head, block_row + local_row),
-                    attended);
-        }
+    kv = chunk_state_zero();
+    float remembered = 0.0;
+    const float d0 = RECURRENT_DECAYS == 1u ? seismic_shared_f32[factors] : 0.0;
+#define CHUNK_RD_STEP(C_LIT, S_COMP, K_COMP) \
+    if ((C_LIT) < CHUNK_COLUMNS) { \
+        const float _d = RECURRENT_DECAYS == 1u ? d0 : seismic_shared_f32[factors + RECURRENT_DECAY_COLUMN(part + L * (C_LIT))]; \
+        S_COMP *= _d; \
+        K_COMP = seismic_shared_f32[base + W + part + L * (C_LIT)]; \
+        remembered = seismic_fma_rn(S_COMP, K_COMP, remembered); \
     }
+#define CHUNK_RD_4(S_V, K_V, B) \
+    CHUNK_RD_STEP((B) + 0u, (S_V).x, (K_V).x) CHUNK_RD_STEP((B) + 1u, (S_V).y, (K_V).y) \
+    CHUNK_RD_STEP((B) + 2u, (S_V).z, (K_V).z) CHUNK_RD_STEP((B) + 3u, (S_V).w, (K_V).w)
+    CHUNK_RD_4(state.c0, kv.c0, 0u) CHUNK_RD_4(state.c1, kv.c1, 4u)
+    CHUNK_RD_4(state.c2, kv.c2, 8u) CHUNK_RD_4(state.c3, kv.c3, 12u)
+    if (CHUNK_COLUMNS > 16u) {
+        CHUNK_RD_4(state.c4, kv.c4, 16u) CHUNK_RD_4(state.c5, kv.c5, 20u)
+        CHUNK_RD_4(state.c6, kv.c6, 24u) CHUNK_RD_4(state.c7, kv.c7, 28u)
+    }
+#undef CHUNK_RD_4
+#undef CHUNK_RD_STEP
+    return remembered;
 }
 
-// The subgroup's ROWS state rows in the row-sequential layout (lane l holding
-// columns [l CPL, (l + 1) CPL) of each), from the chunked layout (row r on
-// the lanes [8r, 8r + 8), lane j holding columns j, j + 8, ...). The rows are
-// the subgroup's own, so the hand-off is a subgroup exchange of registers:
-// nothing is written to memory that another invocation then reads back, which
-// no barrier orders on every driver (the dispatch reads through `readonly`
-// references and enables no memory model; see `element.glsl`). Every lane
-// calls it.
-void chunk_sequential_rows(float state[CHUNK_MAX_COLUMNS], out float rows[RECURRENT_MAX_ROWS][RECURRENT_CPL]) {
-    const uint lane = SEISMIC_LANE;
-    [[unroll]] for (uint r = 0u; r < RECURRENT_MAX_ROWS; ++r) {
-        [[unroll]] for (uint c = 0u; c < RECURRENT_CPL; ++c)
-            rows[r][c] = 0.0;
-        if (r < CHUNK_ROWS) {
-            [[unroll]] for (uint c = 0u; c < RECURRENT_CPL; ++c) {
-                const uint column = lane * RECURRENT_CPL + c;
-                // Register k of the lane holding the column is the one every
-                // lane sends in this exchange; the lane that wants it keeps it.
-                [[unroll]] for (uint k = 0u; k < CHUNK_COLUMNS; ++k) {
-                    const float sent = seismic_shuffle(state[k], r * CHUNK_LANES + column % CHUNK_LANES);
-                    if (column / CHUNK_LANES == k)
-                        rows[r][c] = sent;
-                }
-            }
-        }
+float chunk_scan_row_update_dot(uint base, uint part, float residual, chunk_state kv, inout chunk_state state) {
+    const uint L = CHUNK_LANES;
+    float attended = 0.0;
+#define CHUNK_UD_STEP(C_LIT, S_COMP, K_COMP) \
+    if ((C_LIT) < CHUNK_COLUMNS) { \
+        S_COMP = seismic_fma_rn(residual, K_COMP, S_COMP); \
+        attended = seismic_fma_rn(S_COMP, seismic_shared_f32[base + part + L * (C_LIT)], attended); \
     }
+#define CHUNK_UD_4(S_V, K_V, B) \
+    CHUNK_UD_STEP((B) + 0u, (S_V).x, (K_V).x) CHUNK_UD_STEP((B) + 1u, (S_V).y, (K_V).y) \
+    CHUNK_UD_STEP((B) + 2u, (S_V).z, (K_V).z) CHUNK_UD_STEP((B) + 3u, (S_V).w, (K_V).w)
+    CHUNK_UD_4(state.c0, kv.c0, 0u) CHUNK_UD_4(state.c1, kv.c1, 4u)
+    CHUNK_UD_4(state.c2, kv.c2, 8u) CHUNK_UD_4(state.c3, kv.c3, 12u)
+    if (CHUNK_COLUMNS > 16u) {
+        CHUNK_UD_4(state.c4, kv.c4, 16u) CHUNK_UD_4(state.c5, kv.c5, 20u)
+        CHUNK_UD_4(state.c6, kv.c6, 24u) CHUNK_UD_4(state.c7, kv.c7, 28u)
+    }
+#undef CHUNK_UD_4
+#undef CHUNK_UD_STEP
+    return attended;
 }
 
-// The scan launch: a slot of more than CHUNK_SEQUENTIAL_ROWS rows with a
-// nonzero stop scans its rows before the stop row from the staged pieces,
-// then advances the rest row-sequentially; any other slot advances
-// row-sequentially throughout.
-void chunk_scan() {
-    const uint64_t slot_index = gl_WorkGroupID.z;
-    if (!chunk_long(recurrent_slot_of(slot_index))) {
-        recurrent_sequential(CHUNK_ROWS);
-        return;
+// Advance the lane's state row over the slot's rows [lo, lo + stop) and write
+// their raw outputs. Expanded via macro so `barrier()` and `REDUCE_LANES_SUM_INLINE`
+// stay in the entry function under `inline_calls = false` (#716).
+#define CHUNK_SCAN_ROWS_INLINE(IN_ARG, SLOT_ARG, HEAD_ARG, BLOCK_ROW_ARG, MIXED_ARG, STATE_VAR) \
+    do { \
+        const recurrent_inputs _csr_in = (IN_ARG); \
+        const recurrent_slot _csr_slot = (SLOT_ARG); \
+        const uint _csr_head = (HEAD_ARG), _csr_brow = (BLOCK_ROW_ARG); \
+        const uint64_t _csr_mixed = (MIXED_ARG); \
+        const uint64_t _csr_inputs = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INPUTS); \
+        const uint _csr_W = RECURRENT_W, _csr_L = CHUNK_LANES; \
+        const uint _csr_kh = recurrent_key_head(_csr_in, _csr_head); \
+        const uint _csr_lrow = chunk_row(), _csr_part = chunk_part(); \
+        const int _csr_end = _csr_slot.lo + _csr_slot.stop; \
+        chunk_stage _csr_stage = chunk_load_piece(_csr_inputs, _csr_head, _csr_kh, _csr_brow, _csr_slot.lo, min(int(RECURRENT_SPAN), _csr_end - _csr_slot.lo)); \
+        for (int _csr_first = _csr_slot.lo; _csr_first < _csr_end; _csr_first += int(RECURRENT_SPAN)) { \
+            const int _csr_count = min(int(RECURRENT_SPAN), _csr_end - _csr_first); \
+            barrier(); \
+            chunk_store_piece(_csr_stage); \
+            barrier(); \
+            const int _csr_next = _csr_first + int(RECURRENT_SPAN); \
+            if (_csr_next < _csr_end) \
+                _csr_stage = chunk_load_piece(_csr_inputs, _csr_head, _csr_kh, _csr_brow, _csr_next, min(int(RECURRENT_SPAN), _csr_end - _csr_next)); \
+            for (int _csr_r = 0; _csr_r < _csr_count; ++_csr_r) { \
+                const uint _csr_base = uint(_csr_r) * CHUNK_PREPARED; \
+                const uint _csr_factors = CHUNK_DECAY + uint(_csr_r) * RECURRENT_DECAYS; \
+                const float _csr_beta = seismic_shared_f32[CHUNK_BETA + uint(_csr_r)]; \
+                chunk_state _csr_kv; \
+                float _csr_rem = chunk_scan_row_decay_dot(_csr_base, _csr_factors, _csr_part, STATE_VAR, _csr_kv); \
+                REDUCE_LANES_SUM_INLINE(_csr_rem, _csr_L, _csr_rem); \
+                const float _csr_res = (seismic_shared_f32[_csr_base + 2u * _csr_W + _csr_lrow] - _csr_rem) * _csr_beta; \
+                float _csr_att = chunk_scan_row_update_dot(_csr_base, _csr_part, _csr_res, _csr_kv, STATE_VAR); \
+                REDUCE_LANES_SUM_INLINE(_csr_att, _csr_L, _csr_att); \
+                if (_csr_part == 0u && chunk_active()) \
+                    element_put(ACTIVATION_A, _csr_mixed, recurrent_raw_index(uint64_t(_csr_first + _csr_r), _csr_head, _csr_brow + _csr_lrow), _csr_att); \
+            } \
+        } \
+    } while (false)
+
+#define CHUNK_SEQ_ROW_EXCHANGE(R_LIT, DST_LANE_VEC, STATE_VAR) \
+    if ((R_LIT) < CHUNK_ROWS) { \
+        for (uint _csre_c = 0u; _csre_c < RECURRENT_CPL; ++_csre_c) { \
+            const uint _csre_col = _csqr_lane * RECURRENT_CPL + _csre_c; \
+            const uint _csre_src = (R_LIT) * CHUNK_LANES + _csre_col % CHUNK_LANES; \
+            const uint _csre_want = _csre_col / CHUNK_LANES; \
+            float _csre_val = 0.0; \
+            for (uint _csre_k = 0u; _csre_k < CHUNK_COLUMNS; ++_csre_k) { \
+                const float _csre_sent = seismic_shuffle(chunk_state_get((STATE_VAR), _csre_k), _csre_src); \
+                if (_csre_want == _csre_k) \
+                    _csre_val = _csre_sent; \
+            } \
+            recurrent_lane_set(DST_LANE_VEC, _csre_c, _csre_val); \
+        } \
     }
-    const recurrent_inputs in_ = recurrent_inputs_of();
-    const recurrent_slot slot = recurrent_slot_of(slot_index);
-    const uint64_t mixed = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_MIXED);
-    const uint head = gl_WorkGroupID.x;
-    const uint block_row = gl_WorkGroupID.y * CHUNK_BLOCK_ROWS;
-    float state[CHUNK_MAX_COLUMNS];
-    chunk_load_version(in_, slot, head, block_row + chunk_row(), state);
-    recurrent_publish_window(in_, slot, head * gl_NumWorkGroups.y + gl_WorkGroupID.y, RECURRENT_NV * gl_NumWorkGroups.y);
-    chunk_scan_rows(in_, slot, head, block_row, mixed, state);
-    if (slot.stop == slot.hi - slot.lo) {
-        chunk_store(in_, slot.target, head, block_row + chunk_row(), state);
-    } else {
-        // The rows after the stop row advance row-sequentially from the
-        // state at the stop row, which that advance publishes (their
-        // innovations feed the tape).
-        const uint first_row = block_row + SEISMIC_SUBGROUP * CHUNK_ROWS;
-        float rows[RECURRENT_MAX_ROWS][RECURRENT_CPL];
-        chunk_sequential_rows(state, rows);
-        recurrent_advance_rows(in_, slot, slot.lo + slot.stop, head, block_row, CHUNK_BLOCK_ROWS, CHUNK_ROWS, first_row,
-            rows, mixed);
-    }
-}
+
+// Subgroup register transpose from chunked layout to row-sequential layout.
+// Expanded via macro so `seismic_shuffle` stays in the entry function (#716).
+#define CHUNK_SEQUENTIAL_ROWS_INLINE(STATE_VAR, ROWS_VAR) \
+    do { \
+        const uint _csqr_lane = SEISMIC_LANE; \
+        ROWS_VAR = recurrent_state_zero(); \
+        CHUNK_SEQ_ROW_EXCHANGE(0u, (ROWS_VAR).r0, STATE_VAR) \
+        CHUNK_SEQ_ROW_EXCHANGE(1u, (ROWS_VAR).r1, STATE_VAR) \
+        CHUNK_SEQ_ROW_EXCHANGE(2u, (ROWS_VAR).r2, STATE_VAR) \
+        CHUNK_SEQ_ROW_EXCHANGE(3u, (ROWS_VAR).r3, STATE_VAR) \
+    } while (false)
+
+// The scan launch: unifies the short-slot sequential path and post-stop tail
+// path into a single `recurrent_advance_rows` expansion so `gated_delta_chunk_scan`
+// stays compact with 0 helper barriers, 0 helper subgroup ops, 0 dyn_arr, and
+// 1 shared block (`seismic_shared_f32`).
+#define chunk_scan() \
+    do { \
+        const uint64_t _cs_slot_idx = gl_WorkGroupID.z; \
+        const recurrent_slot _cs_slot = recurrent_slot_of(_cs_slot_idx); \
+        if (_cs_slot.lo == _cs_slot.hi) break; \
+        const recurrent_inputs _cs_in = recurrent_inputs_of(); \
+        const uint64_t _cs_mixed = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_MIXED); \
+        const uint _cs_head = gl_WorkGroupID.x; \
+        const uint _cs_brow = gl_WorkGroupID.y * CHUNK_BLOCK_ROWS; \
+        const uint _cs_frow = _cs_brow + SEISMIC_SUBGROUP * CHUNK_ROWS; \
+        bool _cs_run_adv = false; \
+        int _cs_adv_begin = _cs_slot.lo; \
+        recurrent_state _cs_rows = recurrent_state_zero(); \
+        if (!chunk_long(_cs_slot)) { \
+            recurrent_load_version(_cs_in, _cs_slot, CHUNK_ROWS, _cs_head, _cs_frow, _cs_rows); \
+            recurrent_publish_window(_cs_in, _cs_slot, _cs_head * gl_NumWorkGroups.y + gl_WorkGroupID.y, RECURRENT_NV * gl_NumWorkGroups.y); \
+            _cs_run_adv = true; \
+            _cs_adv_begin = _cs_slot.lo; \
+        } else { \
+            chunk_state _cs_state; \
+            chunk_load_version(_cs_in, _cs_slot, _cs_head, _cs_brow + chunk_row(), _cs_state); \
+            recurrent_publish_window(_cs_in, _cs_slot, _cs_head * gl_NumWorkGroups.y + gl_WorkGroupID.y, RECURRENT_NV * gl_NumWorkGroups.y); \
+            CHUNK_SCAN_ROWS_INLINE(_cs_in, _cs_slot, _cs_head, _cs_brow, _cs_mixed, _cs_state); \
+            if (_cs_slot.stop == _cs_slot.hi - _cs_slot.lo) { \
+                chunk_store(_cs_in, _cs_slot.target, _cs_head, _cs_brow + chunk_row(), _cs_state); \
+            } else { \
+                CHUNK_SEQUENTIAL_ROWS_INLINE(_cs_state, _cs_rows); \
+                _cs_run_adv = true; \
+                _cs_adv_begin = _cs_slot.lo + _cs_slot.stop; \
+            } \
+        } \
+        if (_cs_run_adv) { \
+            recurrent_advance_rows(_cs_in, _cs_slot, _cs_adv_begin, _cs_head, _cs_brow, CHUNK_BLOCK_ROWS, CHUNK_ROWS, _cs_frow, _cs_rows, _cs_mixed); \
+        } \
+    } while (false)
 
 #endif

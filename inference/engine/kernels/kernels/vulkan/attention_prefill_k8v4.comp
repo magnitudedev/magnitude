@@ -53,8 +53,8 @@ prefill_scratch prefill_scratch_planes() {
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_QUERY_FACTORS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ROUND));
 }
 
-void attention_prefill_k8v4_prepare() { prefill_prepare(prefill_history(), prefill_scratch_planes()); }
-void attention_prefill_k8v4_attend() { prefill_attend(prefill_history(), prefill_scratch_planes()); }
+void attention_prefill_k8v4_prepare() { PREFILL_PREPARE_INLINE(prefill_history(), prefill_scratch_planes()); }
+void attention_prefill_k8v4_attend() { PREFILL_ATTEND_INLINE(prefill_history(), prefill_scratch_planes()); }
 void attention_prefill_k8v4_advance() { prefill_advance(prefill_scratch_planes()); }
-void attention_prefill_k8v4_merge() { prefill_merge(prefill_scratch_planes(), prefill_picked(0ul, 0ul)); }
-void attention_prefill_k8v4_list() { prefill_list(); }
+void attention_prefill_k8v4_merge() { PREFILL_MERGE_INLINE(prefill_scratch_planes(), prefill_picked(0ul, 0ul)); }
+void attention_prefill_k8v4_list() { PREFILL_LIST_INLINE(); }

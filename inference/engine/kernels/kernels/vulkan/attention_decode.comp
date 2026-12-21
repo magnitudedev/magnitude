@@ -5,6 +5,7 @@
 // kv head's G (all G at GROUPS 1); SLICES slices of them, one a subgroup.
 #define ATTENTION_HEAD_GROUP (uint(SEISMIC_DIM_G) / uint(SEISMIC_TUNE_GROUPS))
 #define ATTENTION_HEADS (ATTENTION_HEAD_GROUP / uint(SEISMIC_TUNE_SLICES))
+#define ATTENTION_STATIC_HEADS ((SEISMIC_STATIC_G / SEISMIC_TUNE_GROUPS) / SEISMIC_TUNE_SLICES)
 #define ATTENTION_I uint(SEISMIC_DIM_I)
 #define ATTENTION_U uint(SEISMIC_DIM_U)
 #define ATTENTION_FRESH (SEISMIC_DIM_F != 0)
@@ -61,11 +62,11 @@ prefill_scratch decode_scratch() {
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_VALUES), 0ul, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_QUERY_FACTORS), 0ul);
 }
 
-void attention_decode_prepare() { prefill_prepare(decode_history(), decode_scratch()); }
+void attention_decode_prepare() { PREFILL_PREPARE_INLINE(decode_history(), decode_scratch()); }
 
-void attention_decode_partial() { prefill_attend(decode_history(), decode_scratch()); }
+void attention_decode_partial() { PREFILL_ATTEND_INLINE(decode_history(), decode_scratch()); }
 
-void attention_decode_merge() { prefill_decode_merge(); }
+void attention_decode_merge() { PREFILL_DECODE_MERGE_INLINE(); }
 
 #else
 #include "lib/attention/vector.glsl"
@@ -77,7 +78,7 @@ void attention_decode_merge() { prefill_decode_merge(); }
 // partial (`vector_partial`) over the kv head's GROUPS head groups.
 void attention_decode_partial() {
     const uint groups = ATTENTION_G / ATTENTION_HEAD_GROUP;
-    vector_partial(decode_history(), gl_WorkGroupID.x / groups, gl_WorkGroupID.x % groups, gl_WorkGroupID.y,
+    VECTOR_PARTIAL_INLINE(decode_history(), gl_WorkGroupID.x / groups, gl_WorkGroupID.x % groups, gl_WorkGroupID.y,
         gl_WorkGroupID.z, DECODE_PICKS, SEISMIC_TUNE_SPAN, SEISMIC_TUNE_PARTS);
 }
 
@@ -87,7 +88,7 @@ void attention_decode_partial() {
 // output gate.
 void attention_decode_merge() {
     const uvec2 place = attention_merge_place();
-    attention_decode_gate(ATTENTION_QUERY_BUFFER, ATTENTION_GATE_BUFFER, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
+    ATTENTION_DECODE_GATE_INLINE(ATTENTION_QUERY_BUFFER, ATTENTION_GATE_BUFFER, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
         SEISMIC_PTR(SEISMIC_BUFFER_FRESH), SEISMIC_RESULT_0_OUT,
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS), SEISMIC_DIM_R,
         DECODE_PICKS, place.x, gl_WorkGroupID.y, place.y, SEISMIC_TUNE_SPAN,
