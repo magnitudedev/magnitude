@@ -708,7 +708,7 @@ void projection_gemm_multiply(uint live) {
             _pgm_m_rows, _pgm_k, 0u, (_pgm_k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, (LIVE_ROWS_ARG)); \
         bool _pgm_live_epilogue; \
         if (seismic_steer(_pgm_live_epilogue, _pgm_m0 + projection_gemm_row0() < _pgm_m_rows)) { \
-            if (!_pgm_out.unrounded) { \
+            if (_pgm_out.unrounded == 0u) { \
                 PROJECTION_GEMM_EACH_PAIR(_pgm_c, _pgm_pr, _pgm_pc, { \
                     const uint _pgm_m = _pgm_m0 + _pgm_pr; \
                     const uint _pgm_n = _pgm_first + _pgm_pc; \
@@ -768,7 +768,7 @@ void projection_gemm_finalize(projection_epilogue out_, uint64_t partials, uint 
     float total = 0.0;
     for (uint part = 0u; part < split; ++part)
         total += element_f32_at(partials + (uint64_t(part) * m_rows * rows + index) * 4ul);
-    if (!out_.unrounded)
+    if (out_.unrounded == 0u)
         projection_put_as(out_, false, m, n, total);
     else
         projection_put_as(out_, true, m, n, total);

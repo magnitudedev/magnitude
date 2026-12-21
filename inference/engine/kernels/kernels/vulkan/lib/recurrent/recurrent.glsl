@@ -42,14 +42,14 @@ struct recurrent_inputs {
     SlabOut delta;
     SlabOut tape;
     float epsilon;
-    bool grouped;
+    uint grouped;
 };
 
 recurrent_inputs recurrent_inputs_of() {
     return recurrent_inputs(SEISMIC_PTR(SEISMIC_BUFFER_PROJECTION), SEISMIC_PTR(SEISMIC_BUFFER_CONVOLUTION),
         SEISMIC_PTR(SEISMIC_BUFFER_RATE), SEISMIC_PTR(SEISMIC_BUFFER_TIME_BIAS), SEISMIC_OUT_WINDOW,
         SEISMIC_OUT_DELTA, SEISMIC_OUT_TAPE,
-        element_word_f32(SEISMIC_PARAM_NORM_EPSILON), SEISMIC_PARAM_GROUPED != 0ul);
+        element_word_f32(SEISMIC_PARAM_NORM_EPSILON), SEISMIC_PARAM_GROUPED != 0ul ? 1u : 0u);
 }
 
 // One slot's rows [lo, hi), its publication row count, the version it reads
@@ -87,7 +87,7 @@ Out recurrent_tape_row(recurrent_inputs in_, int bank, int entry) {
 
 // The one value head of each key head that records the key in a tape row.
 bool recurrent_records_key(recurrent_inputs in_, uint head) {
-    return in_.grouped ? head % (RECURRENT_NV / RECURRENT_NK) == 0u : head < RECURRENT_NK;
+    return in_.grouped != 0u ? head % (RECURRENT_NV / RECURRENT_NK) == 0u : head < RECURRENT_NK;
 }
 
 // Element (row, value head, state row) of the raw outputs, an [M, NV, W]
@@ -113,7 +113,7 @@ Out recurrent_state_row(recurrent_inputs in_, int bank, uint head, uint state_ro
 
 // The key head of value head `head`.
 uint recurrent_key_head(recurrent_inputs in_, uint head) {
-    return in_.grouped ? head * RECURRENT_NK / RECURRENT_NV : head % RECURRENT_NK;
+    return in_.grouped != 0u ? head * RECURRENT_NK / RECURRENT_NV : head % RECURRENT_NK;
 }
 
 // beta = sigmoid(b) and the decay exp(log_decay), log_decay =

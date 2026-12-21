@@ -126,7 +126,7 @@ struct projection_epilogue {
     uint width;
     uint64_t outputs;   // the rows' outputs: 0, row m's at m y0; else row m's at the element offset
                         // outputs[m] (I32, `projection_gathered`)
-    bool unrounded;     // skip `element_round(act, value)` when publishing Residual/Scatter F32 partials
+    uint unrounded;     // skip `element_round(act, value)` when publishing Residual/Scatter F32 partials (0u / 1u)
 };
 
 // A weight's second-level scale (NVFP4 `.scale`, per tensor or per expert)
@@ -141,7 +141,7 @@ projection_epilogue projection_scaled(projection_epilogue out_, float first, flo
 }
 
 projection_epilogue projection_unrounded(projection_epilogue out_, bool unrounded) {
-    out_.unrounded = unrounded;
+    out_.unrounded = unrounded ? 1u : 0u;
     return out_;
 }
 
@@ -154,13 +154,13 @@ float projection_scale_factor(uint64_t scale, uint64_t extent, uint64_t stride, 
 
 projection_epilogue projection_store(Out y, uint64_t stride0, uint64_t stride1, uint64_t column) {
     return projection_epilogue(PROJECTION_STORE, 0, y, y, stride0, stride1, column, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 projection_epilogue projection_residual(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t residual, uint64_t residual0, uint64_t residual1, uint64_t rows) {
     return projection_epilogue(PROJECTION_RESIDUAL, act, y, y, stride0, stride1, 0ul, residual, residual0, residual1,
-        rows, 0, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        rows, 0, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 // `scatter`: `streams` hyper-connection streams of `width` columns, each the
@@ -172,7 +172,7 @@ projection_epilogue projection_scatter(const int act, Out y, uint64_t stride0, u
     uint64_t residual, uint64_t residual0, uint64_t residual1, uint64_t rows, uint64_t inject, uint64_t inject0,
     uint streams, uint width, const bool combed) {
     return projection_epilogue(combed ? PROJECTION_SCATTER_COMBED : PROJECTION_SCATTER, act, y, y, stride0, stride1,
-        0ul, residual, residual0, residual1, rows, 0, 0.0, 1.0, 1.0, inject, inject0, streams, width, 0ul, false);
+        0ul, residual, residual0, residual1, rows, 0, 0.0, 1.0, 1.0, inject, inject0, streams, width, 0ul, 0u);
 }
 
 // An output entry's epilogue by its inject extent `inject_extent`: the
@@ -192,13 +192,13 @@ projection_epilogue projection_output(const int act, Out y, uint64_t stride0, ui
 // constant across its branches.
 projection_epilogue projection_mix_low(Out low_y, Out inject_y, uint64_t stride0, uint64_t stride1, uint streams) {
     return projection_epilogue(PROJECTION_MIX_LOW, 0, low_y, inject_y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0,
-        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, false);
+        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, 0u);
 }
 
 // A mix site's inject values (`stream_mix_down`): 2 sigmoid(v / streams), F32.
 projection_epilogue projection_mix_inject(Out low_y, Out inject_y, uint64_t stride0, uint64_t stride1, uint streams) {
     return projection_epilogue(PROJECTION_MIX_INJECT, 0, low_y, inject_y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0,
-        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, false);
+        0.0, 1.0, 1.0, 0ul, 0ul, streams, 0u, 0ul, 0u);
 }
 
 // A mix site's per-stream partials (`stream_mix_up`): column n of stream
@@ -207,38 +207,38 @@ projection_epilogue projection_mix_inject(Out low_y, Out inject_y, uint64_t stri
 projection_epilogue projection_mix(Out y, uint64_t stride0, uint64_t stride1, uint64_t x, uint64_t x0,
     uint64_t x1, uint64_t inverse, uint64_t inverse0, uint64_t norm, const int norm_kind, uint streams, uint width) {
     return projection_epilogue(PROJECTION_MIX, 0, y, y, stride0, stride1, norm, x, x0, x1, 0ul, norm_kind,
-        0.0, 1.0, 1.0, inverse, inverse0, streams, width, 0ul, false);
+        0.0, 1.0, 1.0, inverse, inverse0, streams, width, 0ul, 0u);
 }
 
 projection_epilogue projection_silu_mul(const int act, Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_SILU_MUL, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 projection_epilogue projection_glu(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_GLU, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 projection_epilogue projection_activated(const int act, Out y, uint64_t stride0, uint64_t stride1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED, act, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, function,
-        0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 projection_epilogue projection_mul(Out y, uint64_t stride0, uint64_t stride1) {
     return projection_epilogue(PROJECTION_MUL, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, 0.0, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 projection_epilogue projection_activated_mul(const int act, Out y, uint64_t stride0, uint64_t stride1,
     uint64_t multiplier, uint64_t multiplier0, uint64_t multiplier1, int function) {
     return projection_epilogue(PROJECTION_ACTIVATED_MUL, act, y, y, stride0, stride1, 0ul, multiplier, multiplier0,
-        multiplier1, 0ul, function, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        multiplier1, 0ul, function, 0.0, 1.0, 1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 projection_epilogue projection_logits(Out y, uint64_t stride0, uint64_t stride1, float cap) {
     return projection_epilogue(PROJECTION_LOGITS, 0, y, y, stride0, stride1, 0ul, 0ul, 0ul, 0ul, 0ul, 0, cap, 1.0,
-        1.0, 0ul, 0ul, 1u, 0u, 0ul, false);
+        1.0, 0ul, 0ul, 1u, 0u, 0ul, 0u);
 }
 
 // Where row m's outputs start (element offset): m y0, or where the
@@ -299,7 +299,7 @@ void projection_put_as(projection_epilogue out_, const bool unrounded, uint m, u
 }
 
 void projection_put(projection_epilogue out_, uint m, uint n, float value) {
-    projection_put_as(out_, out_.unrounded, m, n, value);
+    projection_put_as(out_, out_.unrounded != 0u, m, n, value);
 }
 
 // Publishes one paired feature from its gate and up sums.

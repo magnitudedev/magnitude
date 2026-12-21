@@ -46,7 +46,7 @@ uint dp_wy_first_piece(uint64_t slot_index) {
 }
 
 uint dp_wy_member_head(dp_inputs in_, uint key_head, uint member) {
-    return in_.grouped ? key_head * DP_WY_GROUP + member : key_head + member * DP_NK;
+    return in_.grouped != 0u ? key_head * DP_WY_GROUP + member : key_head + member * DP_NK;
 }
 
 uint64_t dp_wy_operands_at(uint64_t pieces, uint piece, uint key_head) {
