@@ -83,6 +83,8 @@ export interface OpenedDirectory {
    */
   readonly walkFiles: (options: {
     readonly limit: number
+    readonly skipDirs?: ReadonlySet<string>
+    readonly skipTopLevel?: ReadonlySet<string>
   }) => Effect.Effect<ReadonlyArray<RelativePath>>
   readonly readFile: (
     path: RelativePath,
@@ -348,6 +350,8 @@ export const FileSystemManagerLive: Layer.Layer<
 
       const walkFiles = Effect.fn("acn.file-system-manager.walk-files")(function* (options: {
         readonly limit: number
+        readonly skipDirs?: ReadonlySet<string>
+        readonly skipTopLevel?: ReadonlySet<string>
       }) {
         const found: RelativePath[] = []
         const queue: RelativePath[] = [RelativePathSchema.make("")]
@@ -362,8 +366,12 @@ export const FileSystemManagerLive: Layer.Layer<
             const child = RelativePathSchema.make(
               directory === "" ? entry.name : `${directory}/${entry.name}`,
             )
-            if (entry.kind === "directory") queue.push(child)
-            else {
+            if (entry.kind === "directory") {
+              const lower = entry.name.toLowerCase()
+              if (options.skipDirs?.has(lower)) continue
+              if (directory === "" && options.skipTopLevel?.has(lower)) continue
+              queue.push(child)
+            } else {
               found.push(child)
               if (found.length >= options.limit) break
             }

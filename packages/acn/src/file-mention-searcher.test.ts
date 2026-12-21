@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -6,7 +6,7 @@ import { describe, expect, test } from "vitest"
 import { BunCommandExecutor, BunFileSystem, BunPath } from "@effect/platform-bun"
 import { Effect, Either, Layer, Option } from "effect"
 import { DirectoryPathSchema } from "@magnitudedev/acn-protocol"
-import { FileMentionSearcher, FileMentionSearcherLive } from "./file-mention-searcher"
+import { FileMentionSearcher, FileMentionSearcherLive, makeFileMentionSearcherLayer } from "./file-mention-searcher"
 import { FileSystemManagerLive } from "./file-system-manager"
 
 const platform = Layer.mergeAll(
@@ -26,12 +26,20 @@ async function makeCwd(): Promise<string> {
   return mkdtemp(join(tmpdir(), "magnitude-file-mentions-"))
 }
 
-async function search(cwd: string, query: string, recent: ReadonlyArray<string> = []) {
+async function search(cwd: string, query: string, recent: ReadonlyArray<string> = [], homeDirectory?: string) {
+  const layer = homeDirectory === undefined
+    ? searcherLayer
+    : makeFileMentionSearcherLayer(homeDirectory).pipe(
+      Layer.provide(Layer.mergeAll(
+        FileSystemManagerLive.pipe(Layer.provide(platform)),
+        platform,
+      )),
+    )
   return Effect.runPromise(
     FileMentionSearcher.pipe(
       Effect.flatMap((searcher) => searcher.searchMentions(DirectoryPathSchema.make(cwd), { query, limit: 40, visibleLimit: 8, includeRecent: true, recent })),
       Effect.map((result) => result.candidates.map((candidate) => candidate.path)),
-      Effect.provide(searcherLayer),
+      Effect.provide(layer),
     ),
   )
 }
@@ -69,6 +77,64 @@ describe("searchMentions", () => {
     await mkdir(join(cwd, "app", "src"), { recursive: true })
     await writeFile(join(cwd, "app", "src", "budget.ts"), "")
     expect(await search(cwd, "budget")).toEqual(["app/src/budget.ts"])
+  })
+
+  test("keeps home-directory mentions at depth 1 on empty query and skips protected/media folders until named explicitly", async () => {
+    const home = await makeCwd()
+    for (const folder of ["Desktop", "Documents", "Downloads", "Music", "Movies", "Pictures", "Library", "Applications", "Public"]) {
+      await mkdir(join(home, folder), { recursive: true })
+    }
+    await mkdir(join(home, "Downloads", "2026"), { recursive: true })
+    await mkdir(join(home, "Downloads", "empty-sub"), { recursive: true })
+    await writeFile(join(home, "Downloads", "budget.pdf"), "")
+    await writeFile(join(home, "Downloads", "2026", "budget-q1.csv"), "")
+    await writeFile(join(home, "Desktop", "budget-desk.txt"), "")
+    await writeFile(join(home, "Music", "budget-song.txt"), "")
+    await writeFile(join(home, "Pictures", "screenshot.png"), "")
+    await mkdir(join(home, "Projects", "desktop"), { recursive: true })
+    await writeFile(join(home, "Projects", "budget.csv"), "")
+    await writeFile(join(home, "Projects", "desktop", "main.ts"), "")
+    await writeFile(join(home, "todo.md"), "")
+
+    // Empty query at home: depth-1 only, hides system/media clutter, keeps Desktop/Documents/Downloads + user entries.
+    const empty = await search(home, "", [], home)
+    expect(empty).toEqual(["Desktop/", "Documents/", "Downloads/", "Projects/", "todo.md"])
+
+    // Bare query at home: searches non-protected folders (including nested `desktop/`), skips Downloads/Desktop/Music contents,
+    // and still matches top-level folder names without entering them.
+    expect(await search(home, "budget", [], home)).toEqual(["Projects/budget.csv"])
+    expect((await search(home, "down", [], home))[0]).toBe("Downloads/")
+    expect(await search(home, "desk", [], home)).toContain("Desktop/")
+    expect(await search(home, "desk", [], home)).toContain("Projects/desktop/")
+    expect(await search(home, "desk", [], home)).not.toContain("Desktop/budget-desk.txt")
+    expect(await search(home, "pict", [], home)).toContain("Pictures/")
+
+    // Explicit folder prefix roots the search inside that folder (case-insensitive and with optional ~/), even for media folders.
+    expect(await search(home, "Downloads/", [], home)).toEqual([
+      "Downloads/2026/",
+      "Downloads/2026/budget-q1.csv",
+      "Downloads/budget.pdf",
+      "Downloads/empty-sub/",
+    ])
+    expect(await search(home, "downloads/bud", [], home)).toEqual(["Downloads/budget.pdf", "Downloads/2026/budget-q1.csv"])
+    expect(await search(home, "~/Downloads/bud", [], home)).toEqual(["Downloads/budget.pdf", "Downloads/2026/budget-q1.csv"])
+    expect(await search(home, "Pictures/screen", [], home)).toEqual(["Pictures/screenshot.png"])
+    expect(await search(home, "Music/budget", [], home)).toEqual(["Music/budget-song.txt"])
+
+    if (process.platform !== "win32") {
+      await chmod(join(home, "Desktop"), 0o000)
+      await chmod(join(home, "Music"), 0o000)
+      try {
+        // Explicit Downloads search and bare search both succeed cleanly without touching unreadable siblings.
+        expect(await search(home, "Downloads/bud", [], home)).toEqual(["Downloads/budget.pdf", "Downloads/2026/budget-q1.csv"])
+        expect(await search(home, "budget", [], home)).toEqual(["Projects/budget.csv"])
+        // Explicit search into a denied folder returns empty cleanly instead of failing.
+        expect(await search(home, "Desktop/", [], home)).toEqual([])
+      } finally {
+        await chmod(join(home, "Desktop"), 0o755)
+        await chmod(join(home, "Music"), 0o755)
+      }
+    }
   })
 })
 

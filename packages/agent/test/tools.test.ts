@@ -275,6 +275,44 @@ describe("file tools", () => {
     }
   })
 
+  it("prunes top-level home media and system folders on home-wide searches, while allowing explicit searches inside them", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
+    for (const folder of ["Music", "Movies", "Pictures", "Library", "Applications", "Public"]) {
+      await mkdir(join(root, folder), { recursive: true })
+    }
+    await writeFile(join(root, "Pictures", "notes.txt"), "needle-in-pictures\n")
+    await writeFile(join(root, "Music", "track.txt"), "needle-in-music\n")
+    await mkdir(join(root, "Projects", "library"), { recursive: true })
+    await writeFile(join(root, "Projects", "library", "notes.txt"), "needle-in-project\n")
+
+    const homeGlob = await ok(globTool, { pattern: "**/*notes*" }, root)
+    expect(bodyText(homeGlob)).toBe(join(root, "Projects", "library", "notes.txt"))
+
+    const homeGrep = await ok(grepTool, { pattern: "needle" }, root)
+    expect(bodyText(homeGrep)).toContain(join(root, "Projects", "library", "notes.txt"))
+    expect(bodyText(homeGrep)).not.toContain("needle-in-pictures")
+    expect(bodyText(homeGrep)).not.toContain("needle-in-music")
+
+    // Explicit searches inside Pictures still work for glob (both path and ~/pattern) and grep (folder and single file).
+    expect(bodyText(await ok(globTool, { pattern: "*.txt", path: "~/Pictures" }, root))).toBe(join(root, "Pictures", "notes.txt"))
+    expect(bodyText(await ok(globTool, { pattern: "~/Pictures/*.txt" }, root))).toBe(join(root, "Pictures", "notes.txt"))
+    expect(bodyText(await ok(grepTool, { pattern: "needle", path: "~/Pictures" }, root))).toContain("needle-in-pictures")
+    expect(bodyText(await ok(grepTool, { pattern: "needle", path: "~/Pictures/notes.txt" }, root))).toContain("needle-in-pictures")
+
+    if (process.platform !== "win32") {
+      await chmod(join(root, "Music"), 0o000)
+      await chmod(join(root, "Movies"), 0o000)
+      try {
+        // Pruned before opendir: no permission-denied warnings reported when searching home.
+        const absent = await ok(grepTool, { pattern: "nothing-matches-this" }, root)
+        expect(bodyText(absent)).toBe("")
+      } finally {
+        await chmod(join(root, "Music"), 0o755)
+        await chmod(join(root, "Movies"), 0o755)
+      }
+    }
+  })
+
   it("passes full long lines from read and grep to the shared capper without pre-cutting", async () => {
     const root = await mkdtemp(join(tmpdir(), "magnitude-tools-"))
     const longLine = `prefix_${"x".repeat(3_000)}_suffix`

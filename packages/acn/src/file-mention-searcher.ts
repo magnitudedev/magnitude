@@ -154,11 +154,42 @@ function isSubsequence(query: string, text: string): boolean {
   return queryIndex === query.length
 }
 
-/** Folders of generated files skipped wherever they are. */
-const SKIPPED = ["!**/node_modules/**", "!**/dist/**", "!**/.git/**"]
+/** Folders of generated files pruned wherever they appear. */
+const SKIPPED = ["!node_modules/", "!dist/", "!.git/"]
+const SKIPPED_DIR_NAMES = new Set(["node_modules", "dist", ".git"])
 
-/** The system's application data in the home folder, which holds caches rather than the user's files. */
-const HOME_APPLICATION_DATA = ["!/Library/**", "!/AppData/**"]
+/**
+ * Top-level home folders never descended into during an implicit home-wide walk: system caches, media
+ * libraries, and OS-managed personal folders whose traversal triggers macOS permission prompts.
+ * An explicit path prefix (such as `Downloads/` or `Pictures/`) roots the search inside that folder instead.
+ */
+const HOME_SYSTEM_AND_MEDIA = [
+  "Library",
+  "AppData",
+  "Applications",
+  "Movies",
+  "Music",
+  "Pictures",
+  "Public",
+  ".Trash",
+  "$Recycle.Bin",
+] as const
+
+const HOME_PROTECTED_USER_FOLDERS = [
+  "Desktop",
+  "Documents",
+  "Downloads",
+] as const
+
+const HOME_IMPLICIT_SKIPPED_NAMES = [
+  ...HOME_SYSTEM_AND_MEDIA,
+  ...HOME_PROTECTED_USER_FOLDERS,
+] as const
+
+const HOME_IMPLICIT_SKIPPED = HOME_IMPLICIT_SKIPPED_NAMES.map((name) => `!/${name}/`)
+const HOME_IMPLICIT_SKIPPED_SET = new Set(HOME_IMPLICIT_SKIPPED_NAMES.map((name) => name.toLowerCase()))
+const HOME_HIDDEN_FROM_EMPTY = new Set(HOME_SYSTEM_AND_MEDIA.map((name) => name.toLowerCase()))
+const HOME_SYSTEM_HIDDEN = new Set(["library", "appdata", ".trash", "$recycle.bin"])
 
 /** How deep an empty mention query looks for nearby paths. */
 const NEARBY_DEPTH = 2
@@ -235,16 +266,20 @@ function isPathPrefix(query: string): boolean {
     || query.includes("/")
 }
 
-export const FileMentionSearcherLive: Layer.Layer<
+export const makeFileMentionSearcherLayer = (
+  homeDirectory: string = homedir(),
+): Layer.Layer<
   FileMentionSearcher,
   never,
   FileSystemManager | CommandExecutor.CommandExecutor | Path.Path
-> = Layer.effect(
+> => Layer.effect(
   FileMentionSearcher,
   Effect.gen(function* () {
     const fileSystem = yield* FileSystemManager
     const executor = yield* CommandExecutor.CommandExecutor
     const paths = yield* Path.Path
+    const resolvedHome = paths.resolve(homeDirectory)
+    const isHome = (directory: DirectoryPath) => paths.resolve(directory) === resolvedHome
     // Relative directory-picker queries resolve against the agent host cwd,
     // matching the existing product behavior of that host-wide surface.
     const hostBase = yield* fileSystem.normalizeDirectory(process.cwd()).pipe(Effect.orDie)
@@ -252,9 +287,10 @@ export const FileMentionSearcherLive: Layer.Layer<
     /**
      * Up to `limit` paths under `cwd`, relative to it, as ripgrep finds them. Globs narrow the walk inside
      * ripgrep, and reading stops at the limit, which ends the process, so a large folder such as the home
-     * folder costs one bounded walk. ripgrep is an optional accelerator: if it cannot run, the fallback walk
-     * is used. Its exit status is not consulted, since unreadable folders make it report an error while
-     * every path it could read is still valid.
+     * folder costs one bounded walk. Passing `.` lets rooted exclusions (`!/Desktop/`) prune top-level folders
+     * before `opendir`, avoiding OS permission prompts. ripgrep is an optional accelerator: if it cannot run,
+     * the fallback walk is used. Its exit status is not consulted, since unreadable folders make it report an
+     * error while every path it could read is still valid.
      */
     const ripgrepPaths = (
       cwd: DirectoryPath,
@@ -270,8 +306,8 @@ export const FileMentionSearcherLive: Layer.Layer<
           // Exclusions come last, in the same kind of flag: ripgrep follows the last matching glob only among
           // globs of one kind, so an exclusion given with -g does not override a match from --iglob.
           ...SKIPPED.flatMap((glob) => ["--iglob", glob]),
-          ...(paths.resolve(cwd) === paths.resolve(homedir()) ? HOME_APPLICATION_DATA.flatMap((glob) => ["--iglob", glob]) : []),
-          cwd,
+          ...(isHome(cwd) ? HOME_IMPLICIT_SKIPPED.flatMap((glob) => ["--iglob", glob]) : []),
+          ".",
         ).pipe(Command.workingDirectory(cwd))
         const lines = yield* Effect.scoped(executor.start(command).pipe(
           Effect.flatMap((process) => process.stdout.pipe(
@@ -282,13 +318,27 @@ export const FileMentionSearcherLive: Layer.Layer<
             Stream.runCollect,
           )),
         ))
-        return Option.some(Chunk.toReadonlyArray(lines).map((line) => paths.relative(cwd, line.trim())))
+        return Option.some(
+          Chunk.toReadonlyArray(lines).map((line) => line.trim().replace(/\\/g, "/").replace(/^\.\//, "")),
+        )
       }).pipe(
         Effect.catchAllCause(() => Effect.succeed(Option.none())),
       )
 
     const walkPaths = (cwd: DirectoryPath, limit: number) =>
-      fileSystem.openDirectory(cwd).pipe(Effect.flatMap((open) => open.walkFiles({ limit })))
+      fileSystem.openDirectory(cwd).pipe(
+        Effect.flatMap((open) => open.walkFiles({
+          limit,
+          skipDirs: SKIPPED_DIR_NAMES,
+          ...(isHome(cwd) ? { skipTopLevel: HOME_IMPLICIT_SKIPPED_SET } : {}),
+        })),
+      )
+
+    const listDirectEntries = (directory: DirectoryPath) =>
+      fileSystem.openDirectory(directory).pipe(
+        Effect.flatMap((open) => open.listDirectory(RelativePathSchema.make(""))),
+        Effect.catchAll(() => Effect.succeed([] as const)),
+      )
 
     const listFiles = Effect.fn("acn.file-mention-searcher.list-files")(function* (
       cwd: DirectoryPath,
@@ -318,6 +368,38 @@ export const FileMentionSearcherLive: Layer.Layer<
       return yield* walkPaths(cwd, limit)
     })
 
+    /**
+     * Resolves an explicit leading folder prefix in a mention query (such as `Downloads/budget` or
+     * `~/Pictures/shot`) by matching each directory segment against depth-1 listings. Only named
+     * folders are entered, so untouched siblings never trigger OS permission prompts.
+     */
+    const resolveExplicitPrefix = (cwd: DirectoryPath, normalizedPath: string) =>
+      Effect.gen(function* () {
+        if (!normalizedPath.includes("/") || normalizedPath.startsWith("/")) return Option.none()
+        const parts = normalizedPath.split("/")
+        const dirSegments = parts.slice(0, -1)
+        let currentDir = cwd
+        const matchedSegments: string[] = []
+        for (const segment of dirSegments) {
+          if (segment.length === 0 || segment === "." || segment === "..") break
+          const entries = yield* listDirectEntries(currentDir)
+          const segmentLower = segment.toLowerCase()
+          const hit = entries.find((entry) => entry.kind === "directory" && entry.name === segment)
+            ?? entries.find((entry) => entry.kind === "directory" && entry.name.toLowerCase() === segmentLower)
+          if (hit === undefined) break
+          const nextDir = yield* fileSystem.normalizeDirectory(paths.join(currentDir, hit.name)).pipe(Effect.option)
+          if (Option.isNone(nextDir)) break
+          currentDir = nextDir.value
+          matchedSegments.push(hit.name)
+        }
+        if (matchedSegments.length === 0) return Option.none()
+        return Option.some({
+          searchRoot: currentDir,
+          prefix: `${matchedSegments.join("/")}/`,
+          subQuery: parts.slice(matchedSegments.length).join("/"),
+        })
+      })
+
     const directoryLabel = (path: string): string => {
       const base = paths.basename(path)
       return base.length > 0 ? base : path
@@ -336,14 +418,13 @@ export const FileMentionSearcherLive: Layer.Layer<
         request,
       ) {
         const parsed = parsePathAndRange(request.query)
-        const queryLower = parsed.path.toLowerCase()
+        const slashNormalized = parsed.path.replace(/\\/g, "/")
+        const effectivePath = isHome(cwd) && slashNormalized.startsWith("~/")
+          ? slashNormalized.slice(2)
+          : slashNormalized
+        const queryLower = effectivePath.toLowerCase()
         const fileLimit = Math.max(request.limit * 25, 1000)
-        const files = (yield* mentionPaths(cwd, queryLower, fileLimit)).filter(shouldKeepMentionPath)
-        const directories = collectMentionDirectories(files)
-        const allCandidates: MentionCandidate[] = [
-          ...files.map((path) => toMentionFileCandidate(path, parsed.lineRange)),
-          ...directories.map(toMentionDirectoryCandidate),
-        ]
+
         // Recently mentioned paths that still exist and match the query come first, newest first.
         const recentCandidates: MentionCandidate[] = []
         for (const path of request.includeRecent ? request.recent : []) {
@@ -359,7 +440,95 @@ export const FileMentionSearcherLive: Layer.Layer<
         }
         const recentSet = new Set(recentCandidates.map((item) => item.path))
 
-        if (!queryLower) {
+        const scoped = yield* resolveExplicitPrefix(cwd, effectivePath)
+
+        let allCandidates: MentionCandidate[]
+        let rankTargetLower = queryLower
+        let stripPrefix = ""
+
+        if (Option.isSome(scoped)) {
+          const { searchRoot, prefix, subQuery } = scoped.value
+          const subQueryLower = subQuery.toLowerCase()
+          rankTargetLower = subQueryLower
+          stripPrefix = prefix
+          const files = (yield* mentionPaths(searchRoot, subQueryLower, fileLimit).pipe(
+            Effect.catchAll(() => Effect.succeed<ReadonlyArray<string>>([])),
+          )).filter(shouldKeepMentionPath)
+          const directories = collectMentionDirectories(files)
+          const direct = yield* listDirectEntries(searchRoot)
+          const seen = new Set<string>()
+          allCandidates = []
+          const addFile = (relative: string) => {
+            const full = `${prefix}${relative}`
+            if (seen.has(full)) return
+            seen.add(full)
+            allCandidates.push(toMentionFileCandidate(full, parsed.lineRange))
+          }
+          const addDir = (relative: string) => {
+            const full = `${prefix}${relative}`
+            if (seen.has(full)) return
+            seen.add(full)
+            allCandidates.push(toMentionDirectoryCandidate(full))
+          }
+          for (const entry of direct) {
+            if (entry.name.startsWith(".") && !subQueryLower.startsWith(".")) continue
+            if (entry.kind === "directory") {
+              if (!SKIPPED_DIR_NAMES.has(entry.name.toLowerCase())) addDir(`${entry.name}/`)
+            } else if (shouldKeepMentionPath(entry.name)) {
+              addFile(entry.name)
+            }
+          }
+          for (const file of files) addFile(file)
+          for (const dir of directories) addDir(dir)
+        } else if (isHome(cwd) && queryLower.length === 0) {
+          // Depth-1 home listing avoids entering TCC-protected folders while keeping Desktop/Documents/Downloads visible.
+          const direct = yield* listDirectEntries(cwd)
+          allCandidates = []
+          for (const entry of direct) {
+            if (entry.name.startsWith(".")) continue
+            if (HOME_HIDDEN_FROM_EMPTY.has(entry.name.toLowerCase())) continue
+            if (entry.kind === "directory") {
+              allCandidates.push(toMentionDirectoryCandidate(`${entry.name}/`))
+            } else if (shouldKeepMentionPath(entry.name)) {
+              allCandidates.push(toMentionFileCandidate(entry.name, parsed.lineRange))
+            }
+          }
+        } else {
+          const files = (yield* mentionPaths(cwd, queryLower, fileLimit)).filter(shouldKeepMentionPath)
+          const directories = collectMentionDirectories(files)
+          const seen = new Set<string>()
+          allCandidates = []
+          for (const file of files) {
+            if (seen.has(file)) continue
+            seen.add(file)
+            allCandidates.push(toMentionFileCandidate(file, parsed.lineRange))
+          }
+          for (const dir of directories) {
+            if (seen.has(dir)) continue
+            seen.add(dir)
+            allCandidates.push(toMentionDirectoryCandidate(dir))
+          }
+          if (isHome(cwd)) {
+            // Include top-level home folder names (e.g. Downloads/, Desktop/) without descending into them.
+            const direct = yield* listDirectEntries(cwd)
+            for (const entry of direct) {
+              if (entry.name.startsWith(".")) continue
+              if (HOME_SYSTEM_HIDDEN.has(entry.name.toLowerCase())) continue
+              if (entry.kind === "directory") {
+                const dirPath = `${entry.name}/`
+                if (!seen.has(dirPath)) {
+                  seen.add(dirPath)
+                  allCandidates.push(toMentionDirectoryCandidate(dirPath))
+                }
+              } else if (shouldKeepMentionPath(entry.name) && !seen.has(entry.name)) {
+                seen.add(entry.name)
+                allCandidates.push(toMentionFileCandidate(entry.name, parsed.lineRange))
+              }
+            }
+          }
+        }
+
+        if (!rankTargetLower) {
           const rest = allCandidates
             .filter((item) => !recentSet.has(item.path))
             .sort((left, right) => left.path.localeCompare(right.path))
@@ -378,10 +547,15 @@ export const FileMentionSearcherLive: Layer.Layer<
 
         const matched = allCandidates
           .filter((candidate) => !recentSet.has(candidate.path))
-          .map((candidate) => ({ candidate, rank: rankMentionPath(candidate.path, queryLower) }))
+          .map((candidate) => {
+            const pathForRank = stripPrefix && candidate.path.startsWith(stripPrefix)
+              ? candidate.path.slice(stripPrefix.length)
+              : candidate.path
+            return { candidate, pathForRank, rank: rankMentionPath(pathForRank, rankTargetLower) }
+          })
           .filter((entry) => entry.rank < 999)
           .sort((left, right) =>
-            (left.rank - right.rank) || (depthOf(left.candidate.path) - depthOf(right.candidate.path))
+            (left.rank - right.rank) || (depthOf(left.pathForRank) - depthOf(right.pathForRank))
             || left.candidate.path.localeCompare(right.candidate.path))
           .slice(0, request.limit)
           .map((entry) => entry.candidate)
@@ -580,3 +754,9 @@ export const FileMentionSearcherLive: Layer.Layer<
     })
   }),
 )
+
+export const FileMentionSearcherLive: Layer.Layer<
+  FileMentionSearcher,
+  never,
+  FileSystemManager | CommandExecutor.CommandExecutor | Path.Path
+> = makeFileMentionSearcherLayer()

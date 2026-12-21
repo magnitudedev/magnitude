@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Option } from "effect"
-import { Result, useAtomValue } from "@effect-atom/atom-react"
+import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
 import type { ContextUsage, MentionCandidate, PendingMessage, RawMentionOccurrence, RawMessageUpload, Skill } from "@magnitudedev/sdk"
 import { type PendingUpload, type SessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
 import { ArrowLeftIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
@@ -21,6 +21,10 @@ const TEXT_EXTENSIONS = /\.(txt|md|markdown|csv|tsv|json|ya?ml|toml|xml|html?|cs
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"] as const
 
 const MESSAGE_CHARS = 1_048_576
+
+const unsearched: Atom.Atom<{ readonly result: Result.Result<{ readonly candidates: ReadonlyArray<MentionCandidate> }, unknown> }> = Atom.make({
+  result: Result.initial<{ readonly candidates: ReadonlyArray<MentionCandidate> }, unknown>(),
+})
 
 /** A mention's path for the viewer: mentions are relative to the home folder unless already absolute. */
 const homePath =(path: string) => /^(\/|~|[A-Za-z]:[\\/])/.test(path) ? path : `~/${path}`
@@ -169,7 +173,11 @@ export function Composer({
   const backdrop = useRef<HTMLDivElement>(null)
   const [dragging, setDragging] = useState(false)
   const openInPanel = useOpenInPanel()
-  const candidatesResult = useAtomValue(client.Files.SearchMentions({ cwd: "~", query: mention?.query ?? "", limit: 40, visibleLimit: 8, includeRecent: true })).result
+  const candidatesResult = useAtomValue(
+    mention !== undefined
+      ? client.Files.SearchMentions({ cwd: "~", query: mention.query, limit: 40, visibleLimit: 8, includeRecent: true })
+      : unsearched,
+  ).result
   const candidates: ReadonlyArray<MentionCandidate> = mention !== undefined && Result.isSuccess(candidatesResult) ? candidatesResult.value.candidates.slice(0, 8) : []
 
   // Files are read one by one, which can take a moment; the draft they join is the one current when they are read.
@@ -213,6 +221,26 @@ export function Composer({
       attachment: candidate.kind === "directory" ? { type: "mention_directory", path: candidate.path } : { type: "mention_file", path: candidate.path },
     })
     commitDraft({ ...draft, text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
+  }
+
+  /** Completes a directory candidate as `@Folder/` and keeps the menu open to search inside it. */
+  const drillDirectory = (candidate: MentionCandidate) => {
+    if (mention === undefined) return
+    const path = candidate.path.endsWith("/") ? candidate.path : `${candidate.path}/`
+    const end = mention.start + 1 + mention.query.length
+    const nextText = `${draft.text.slice(0, mention.start)}@${path}${draft.text.slice(end)}`
+    const caret = mention.start + 1 + path.length
+    const nextMentions = shiftMentions(draft.text, nextText, draft.mentions)
+    flushSync(() => {
+      setDraft({ ...draft, text: nextText, mentions: nextMentions })
+      setMention({ start: mention.start, query: path })
+      setHighlight(0)
+    })
+    const node = inputRef.current
+    if (node) {
+      node.focus()
+      node.setSelectionRange(caret, caret)
+    }
   }
 
   // Paths chosen with the + menu join the message as mentions at the caret, as typing @ and picking them does.
@@ -394,9 +422,11 @@ export function Composer({
                 if (event.key === "Escape") { event.preventDefault(); setSkillQuery(undefined); return }
               }
               if (mention !== undefined && candidates.length > 0 && !event.nativeEvent.isComposing) {
+                const selected = candidates[Math.min(highlight, candidates.length - 1)]!
                 if (event.key === "ArrowDown") { event.preventDefault(); setHighlight((highlight + 1) % candidates.length); return }
                 if (event.key === "ArrowUp") { event.preventDefault(); setHighlight((highlight + candidates.length - 1) % candidates.length); return }
-                if (event.key === "Enter" || event.key === "Tab") { event.preventDefault(); choose(candidates[highlight]!); return }
+                if (event.key === "Tab" && selected.kind === "directory") { event.preventDefault(); drillDirectory(selected); return }
+                if (event.key === "Enter" || event.key === "Tab") { event.preventDefault(); choose(selected); return }
                 if (event.key === "Escape") { event.preventDefault(); setMention(undefined); return }
               }
               if (submitsChatMessage(event.key, event.shiftKey, event.nativeEvent.isComposing, event.keyCode)) {
