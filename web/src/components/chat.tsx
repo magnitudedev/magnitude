@@ -366,7 +366,7 @@ function ChatView({
         {loadingConversation ? (
           <SkeletonLine className="h-7 text-[17px]" width="12rem" />
         ) : (
-          <ChatTitle session={view?.session ?? null} />
+          <ChatTitle session={view?.session ?? null} homeDirectory={homeDirectory} />
         )}
         <Button variant="ghost" className="shrink-0" disabled={sendState.waiting} onClick={() => select(null)}>
           <PlusIcon />
