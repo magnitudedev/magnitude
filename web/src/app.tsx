@@ -203,7 +203,10 @@ function ModelsPage({ observation, occluded = false }: { observation: ServiceObs
       {!ready ? (
         Result.isFailure(observation.service)
           ? <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
-          : <ModelsSkeleton startingService />
+          : (() => {
+              const stopping = Result.isSuccess(observation.service) && observation.service.value._tag === "Stopping"
+              return <ModelsSkeleton startingService={!stopping} stoppingService={stopping} />
+            })()
       ) : activeTab === "explore" ? (
         <Explore
           query={Option.getOrElse(linkedQuery, () => typed)}

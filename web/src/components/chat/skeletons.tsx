@@ -33,8 +33,8 @@ export function ModelPickerSkeleton() {
  * geometry (for a new chat) or the bottom-anchored transcript geometry (for an existing chat) with
  * non-interactive placeholders so nothing jumps or becomes prematurely clickable.
  */
-export function ChatSkeleton({ startingService = false, existing = false }: { startingService?: boolean; existing?: boolean }) {
-  const label = startingService ? "Starting Magnitude…" : "Loading chat…"
+export function ChatSkeleton({ startingService = false, stoppingService = false, existing = false }: { startingService?: boolean; stoppingService?: boolean; existing?: boolean }) {
+  const label = stoppingService ? "Stopping Magnitude…" : startingService ? "Starting Magnitude…" : "Loading chat…"
   const composer = (
     <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
       <div className="chat-composer rounded-xl border border-slate-300 bg-white p-3 dark:border-slate-700 dark:bg-slate-850">
@@ -89,7 +89,7 @@ export function ChatSkeleton({ startingService = false, existing = false }: { st
       </div>
       <LoadingRegion label={label} className="flex min-h-0 flex-1 flex-col" innerClassName="flex min-h-0 flex-1 flex-col">
         <div className="chat-scroll min-h-0 flex-1 overflow-y-auto">
-          {startingService ? (
+          {startingService || stoppingService ? (
             <div className="flex h-full min-h-40 items-center justify-center">
               <div className="flex items-center gap-2 whitespace-nowrap text-xs text-slate-500">
                 <CircleNotchIcon className="size-3.5 shrink-0 motion-safe:animate-spin" />

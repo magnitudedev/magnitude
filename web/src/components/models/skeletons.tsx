@@ -78,9 +78,11 @@ export function OfferedModelsSkeleton({ count = 3, firstOpened = false, footer =
  * the card that says so, then "Recommended for your machine" with its filter and its cards, the first opened with its
  * download. While the service is still starting, only assistive technology hears so; nothing visible is added.
  */
-export function ModelsSkeleton({ startingService = false }: { startingService?: boolean }) {
+export function ModelsSkeleton({ startingService = false, stoppingService = false }: { startingService?: boolean; stoppingService?: boolean }) {
   return <div>
-    {startingService && <span role="status" className="sr-only">Starting Magnitude…</span>}
+    {stoppingService
+      ? <span role="status" className="sr-only">Stopping Magnitude…</span>
+      : startingService && <span role="status" className="sr-only">Starting Magnitude…</span>}
     <LoadingRegion label="Loading your models">
       <SkeletonLine className="h-5 text-sm" width="22rem" />
     </LoadingRegion>

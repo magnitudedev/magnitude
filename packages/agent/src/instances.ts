@@ -24,6 +24,8 @@ export interface Instances<Key, Runtime, E> {
   readonly remove: (key: Key) => Effect.Effect<void, E>
   /** The key's instance if it is open, or once it opens if it is opening, without opening or holding it. */
   readonly current: (key: Key) => Effect.Effect<Option.Option<Runtime>>
+  /** Closes every open instance as closed and waits for its workers to stop. */
+  readonly closeAll: Effect.Effect<void>
 }
 
 /** One open of a key. `holders` and `idle` change only under the pool's lock. */
@@ -194,6 +196,31 @@ export const makeInstances = <Key, Runtime extends Instance, E, R>(config: {
     return yield* deleted
   }))
 
+  const closeAll: Effect.Effect<void> = Effect.gen(function* () {
+    const entries = yield* SynchronizedRef.modifyEffect(pool, (current) => {
+      const active: Array<Entry<Key, Runtime, E>> = []
+      let next = current
+      for (const [key, slot] of current) {
+        if (slot._tag === "Entry") {
+          active.push(slot)
+          next = HashMap.remove(next, key)
+        }
+      }
+      return Effect.forEach(active, hold, { discard: true }).pipe(
+        Effect.as([active, next] as const),
+      )
+    })
+    yield* Effect.forEach(
+      entries,
+      (entry) => Effect.gen(function* () {
+        const opened = yield* Effect.exit(Deferred.await(entry.opened))
+        if (Exit.isSuccess(opened)) yield* opened.value.close("closed")
+        yield* release(entry)
+      }),
+      { concurrency: "unbounded", discard: true },
+    )
+  })
+
   return {
     get,
     current: (key) => Effect.flatMap(SynchronizedRef.get(pool), (current) => Option.match(HashMap.get(current, key), {
@@ -202,5 +229,6 @@ export const makeInstances = <Key, Runtime extends Instance, E, R>(config: {
       onSome: (slot) => slot._tag === "Entry" ? Effect.option(Deferred.await(slot.opened)) : Effect.succeedNone,
     })),
     remove,
+    closeAll,
   }
 })

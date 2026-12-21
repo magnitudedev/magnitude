@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
@@ -920,5 +920,42 @@ describe("turn control", () => {
     expect(serialized).toContain("Edited follow-up after restart")
     expect(serialized).toContain("attached note")
     expect(serialized).not.toContain("Queued before restart")
+  })
+
+  it("closeAll stops active turns and releases their inference activity holds immediately", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-agent-closeall-"))
+    let activeHolds = 0
+    const held = Effect.runSync(Deferred.make<void>())
+    const inference = AgentInference.of({
+      models: Effect.sync(() => modelsWith(32768)),
+      generate: () => Stream.unwrap(Effect.as(Effect.never, Stream.empty)),
+    })
+    const layer = SessionsLive.pipe(Layer.provide(Layer.mergeAll(
+      SessionStoreLive.pipe(Layer.provide(Layer.mergeAll(Layer.succeed(GlobalStorage, makeGlobalStorage({ root })), BunSqliteDriverLayer, BunContext.layer))),
+      Layer.succeed(AgentInference, inference),
+      Layer.succeed(InferenceObserver, {
+        hold: Effect.acquireRelease(
+          Effect.sync(() => { activeHolds += 1 }).pipe(Effect.zipRight(Deferred.succeed(held, undefined))),
+          () => Effect.sync(() => { activeHolds -= 1 }),
+        ).pipe(Effect.asVoid),
+        record: () => Effect.void,
+      }),
+      Layer.succeed(SessionListObserver, { changed: Effect.void }),
+      Layer.succeed(AgentSkills, { offered: Effect.succeed([]) }),
+      BunContext.layer,
+    )))
+
+    try {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const sessions = yield* Sessions
+        yield* send("m1", "Start a slow turn")
+        yield* Deferred.await(held)
+        expect(activeHolds).toBe(1)
+        yield* sessions.closeAll
+        expect(activeHolds).toBe(0)
+      }).pipe(Effect.provide(layer))))
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

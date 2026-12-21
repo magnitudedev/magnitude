@@ -68,7 +68,8 @@ export function ChatPage({ observation }: { observation?: ServiceObservation }) 
       if (Result.isFailure(observation.service)) {
         return <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
       }
-      return <ChatSkeleton startingService existing={id !== null} />
+      const stopping = service?._tag === "Stopping"
+      return <ChatSkeleton startingService={!stopping} stoppingService={stopping} existing={id !== null} />
     }
   }
   return <ChatView key={id ?? "new"} id={id} select={select} modelsSettled={modelsSettled} />

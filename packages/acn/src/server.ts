@@ -1,5 +1,5 @@
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
-import { AgentInferenceLive, SessionsLive } from "@magnitudedev/agent"
+import { AgentInferenceLive, Sessions, SessionsLive } from "@magnitudedev/agent"
 import { AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive } from "./agent-host"
 import { skillCatalogLayer } from "./skills/service"
 import { ModelDefaultsStoreLive } from "./model-defaults"
@@ -1087,6 +1087,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       )
       return {
         subscriptions: Context.get(applicationContext, AcnSubscriptions),
+        sessions: Context.get(applicationContext, Sessions),
         activity,
         icn,
       }
@@ -1115,12 +1116,16 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     if (Option.isNone(started)) {
       yield* closeServerScopes
     } else {
-      const { subscriptions, activity, icn } = started.value
+      const { subscriptions, sessions, activity, icn } = started.value
       yield* (request.reason === "administrative" ? Effect.logDebug : Effect.logInfo)("ACN shutdown requested").pipe(Effect.annotateLogs({
         reason: request.reason,
         detail: Option.getOrNull(request.safeDetail),
       }))
       yield* boundedShutdownStep(subscriptions.terminate)
+      // Stop in-app agent turns before draining external inference requests: an in-app turn holds
+      // `InferenceActivity` inside `servicesScope` and would otherwise self-deadlock `activity.drain`
+      // for the full timeout instead of cancelling its ICN call cleanly.
+      yield* boundedShutdownStep(sessions.closeAll)
       if (isCooperativeStopReason(request.reason)) {
         const activeBeforeDrain = yield* activity.count
         if (activeBeforeDrain > 0) {
@@ -1144,7 +1149,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       // Close HTTP listeners first so no request can reach a shutting-down engine, then stop
       // ICN so its event stream closes cleanly before tearing down the remaining services.
       yield* closeHttpScope
-      yield* boundedShutdownStep(icn.shutdown, Duration.seconds(5))
+      yield* boundedShutdownStep(icn.shutdown, Duration.seconds(9))
       yield* closeServerScopes
     }
     if (request.reason === "fatal"

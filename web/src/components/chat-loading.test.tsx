@@ -250,6 +250,17 @@ describe("ChatPage startup loading state", () => {
     }
   })
 
+  it("shows Stopping Magnitude instead of Starting Magnitude while the service is stopping", () => {
+    for (const chatId of [null, SessionId.make("existing-chat")]) {
+      const html = renderChat({
+        observation: { service: Result.success({ _tag: "Stopping" as const }), tray: Option.none(), canRetry: false },
+        chatId,
+      })
+      expect(html).toContain("Stopping Magnitude…")
+      expect(html).not.toContain("Starting Magnitude")
+    }
+  })
+
   it("shows an error instead of a skeleton when service observation fails", () => {
     const html = renderChat({ observation: { service: Result.fail("boom"), tray: Option.none(), canRetry: true } })
     expect(html).toContain("Magnitude needs your attention")

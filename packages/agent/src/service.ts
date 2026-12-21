@@ -78,6 +78,8 @@ export interface Sessions {
   readonly watch: (sessionId: SessionId) => Stream.Stream<SessionWatchEvent, SessionNotFound | SessionStorageFailed>
   readonly readToolOutput: (sessionId: SessionId, blobId: BlobId, offset: number, limit: number) => Effect.Effect<ToolOutputPage, Failures>
   readonly readBlob: (sessionId: SessionId, blobId: BlobId) => Effect.Effect<BlobBytes, Failures>
+  /** Closes all active session runtimes and stops their running turns (used during service shutdown). */
+  readonly closeAll: Effect.Effect<void>
 }
 export const Sessions = Context.GenericTag<Sessions>("@magnitudedev/agent/Sessions")
 
@@ -702,6 +704,8 @@ export const SessionsLive = Layer.scoped(
         const bytes = yield* fs.readFile(file).pipe(Effect.mapError(() => invalid("blob_rejected", "The saved file is missing.")))
         return { mediaType: blob.value.mediaType, data: Buffer.from(bytes).toString("base64") } satisfies BlobBytes
       })),
+
+      closeAll: instances.closeAll,
     })
   }),
 )
