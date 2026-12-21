@@ -29,17 +29,56 @@ export function ModelPickerSkeleton() {
 }
 
 /**
- * The Chat page before the service or its models are ready, matching the loaded page's header and
- * composer geometry with non-interactive placeholders so nothing is prematurely clickable.
+ * The Chat page before the service or its models are ready, matching either the centered empty-chat
+ * geometry (for a new chat) or the bottom-anchored transcript geometry (for an existing chat) with
+ * non-interactive placeholders so nothing jumps or becomes prematurely clickable.
  */
-export function ChatSkeleton({ startingService = false }: { startingService?: boolean }) {
+export function ChatSkeleton({ startingService = false, existing = false }: { startingService?: boolean; existing?: boolean }) {
   const label = startingService ? "Starting Magnitude…" : "Loading chat…"
+  const composer = (
+    <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
+      <div className="chat-composer rounded-xl border border-slate-300 bg-white p-3 dark:border-slate-700 dark:bg-slate-850">
+        <div className="min-h-14 select-none px-1 py-1 text-sm leading-6 text-slate-500 dark:text-slate-600">
+          Ask Magnitude to do something…
+        </div>
+        <div className="mt-3 flex items-end justify-end gap-2">
+          <ModelPickerSkeleton />
+          <Skeleton className="size-8 shrink-0" />
+        </div>
+      </div>
+    </div>
+  )
+  if (!existing) {
+    return (
+      <section aria-label="Chat" className="flex min-h-0 flex-1 flex-col" data-skeleton="new-chat">
+        <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
+          <h1 className="min-w-0 truncate border border-transparent font-heading text-[13.5px] font-medium leading-6 tracking-tight">
+            Chat
+          </h1>
+        </div>
+        <LoadingRegion
+          label={label}
+          className="flex min-h-0 flex-1 flex-col"
+          innerClassName="flex min-h-0 flex-1 flex-col justify-center pb-[12vh]"
+        >
+          <div className="chat-scroll min-h-0 flex-[0_1_150px] overflow-y-auto">
+            <div className="flex h-full flex-col items-center justify-end gap-[21px] pb-[26px]">
+              <MagnitudeMark className="chat-mark opacity-25" />
+              <div className="flex items-center gap-2 whitespace-nowrap text-xs text-slate-500">
+                <CircleNotchIcon className="size-3.5 shrink-0 motion-safe:animate-spin" />
+                <span>{label}</span>
+              </div>
+            </div>
+          </div>
+          {composer}
+        </LoadingRegion>
+      </section>
+    )
+  }
   return (
-    <section aria-label="Chat" className="flex min-h-0 flex-1 flex-col">
+    <section aria-label="Chat" className="flex min-h-0 flex-1 flex-col" data-skeleton="existing-chat">
       <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
-        <h1 className="min-w-0 truncate border border-transparent font-heading text-[17px] font-semibold leading-7 tracking-tight">
-          Chat
-        </h1>
+        <SkeletonLine className="h-6 text-[13.5px]" width="12rem" />
         <span
           aria-hidden="true"
           className="inline-flex h-8 shrink-0 select-none items-center gap-1.5 px-2.5 text-[13px] font-medium text-slate-600 opacity-50 dark:text-slate-400"
@@ -50,27 +89,29 @@ export function ChatSkeleton({ startingService = false }: { startingService?: bo
       </div>
       <LoadingRegion label={label} className="flex min-h-0 flex-1 flex-col" innerClassName="flex min-h-0 flex-1 flex-col">
         <div className="chat-scroll min-h-0 flex-1 overflow-y-auto">
-          <div className="flex h-full min-h-40 items-center justify-center">
-            <div className="relative flex items-center justify-center">
-              <MagnitudeMark className="size-12 opacity-20" />
-              <div className="absolute top-full left-1/2 mt-3 flex -translate-x-1/2 items-center gap-2 whitespace-nowrap text-xs text-slate-500">
+          {startingService ? (
+            <div className="flex h-full min-h-40 items-center justify-center">
+              <div className="flex items-center gap-2 whitespace-nowrap text-xs text-slate-500">
                 <CircleNotchIcon className="size-3.5 shrink-0 motion-safe:animate-spin" />
                 <span>{label}</span>
               </div>
             </div>
-          </div>
-        </div>
-        <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
-          <div className="rounded-xl border border-slate-300 bg-white p-3 dark:border-slate-700 dark:bg-slate-850">
-            <div className="min-h-14 select-none px-1 py-1 text-sm leading-6 text-slate-500 dark:text-slate-600">
-              Message…
+          ) : (
+            <div className="mx-auto max-w-[760px] space-y-8 pb-8 pt-7 pr-1">
+              <div className="ml-auto flex w-48 max-w-[88%] flex-col items-end">
+                <div className="w-full rounded-2xl bg-slate-150 px-4 py-3 dark:bg-slate-800">
+                  <SkeletonLine className="h-6 text-sm" width="82%" />
+                </div>
+              </div>
+              <div className="space-y-2">
+                <SkeletonLine className="h-5 text-sm" width="92%" />
+                <SkeletonLine className="h-5 text-sm" width="76%" />
+                <SkeletonLine className="h-5 text-sm" width="48%" />
+              </div>
             </div>
-            <div className="mt-3 flex items-end justify-end gap-2">
-              <ModelPickerSkeleton />
-              <Skeleton className="size-8 shrink-0" />
-            </div>
-          </div>
+          )}
         </div>
+        {composer}
       </LoadingRegion>
     </section>
   )

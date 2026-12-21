@@ -222,6 +222,24 @@ describe("ChatPage startup loading state", () => {
     expect(calls).toBe(0)
   })
 
+  it("uses the centered skeleton for a new chat and the bottom-anchored transcript skeleton for an existing chat", () => {
+    const newChat = renderChat({
+      observation: { service: Result.success({ _tag: "Ready" as const }), tray: Option.none(), canRetry: false },
+      chatId: null,
+    })
+    expect(newChat).toContain('data-skeleton="new-chat"')
+    expect(newChat).toContain("justify-center pb-[12vh]")
+    expect(newChat).not.toContain("New chat")
+
+    const existing = renderChat({
+      observation: { service: Result.success({ _tag: "Ready" as const }), tray: Option.none(), canRetry: false },
+      chatId: SessionId.make("existing-chat"),
+    })
+    expect(existing).toContain('data-skeleton="existing-chat"')
+    expect(existing).not.toContain("pb-[12vh]")
+    expect(existing).toContain("rounded-2xl")
+  })
+
   it("shows a non-interactive starting skeleton before the service is ready", () => {
     for (const service of [Result.initial(), Result.success({ _tag: "Starting" as const })]) {
       const html = renderChat({ observation: { service, tray: Option.none(), canRetry: true } })

@@ -67,7 +67,7 @@ export function ChatPage({ observation }: { observation?: ServiceObservation }) 
       if (Result.isFailure(observation.service)) {
         return <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
       }
-      return <ChatSkeleton startingService />
+      return <ChatSkeleton startingService existing={id !== null} />
     }
   }
   return <ChatView key={id ?? "new"} id={id} select={select} modelsSettled={modelsSettled} />
@@ -328,7 +328,7 @@ function ChatView({
   })
 
   if ((inheritsMode && Result.isInitial(defaultMode)) || chatModelsPending({ servable: modelResult, local, defaults: savedResult, models, settled: modelsSettled.current })) {
-    return <ChatSkeleton />
+    return <ChatSkeleton existing={id !== null} />
   }
   modelsSettled.current = true
   const loadingConversation = id !== null && Result.isInitial(watched) && opening?.sessionId !== id
