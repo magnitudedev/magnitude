@@ -294,17 +294,25 @@ function ChatView({
       failed(registry.get(client.Session.StopTurn))
     }
   }
-  const onEditPending = async (message: PendingMessage) => {
-    if (!id) return
+  const onEditPending = async (message: PendingMessage): Promise<boolean> => {
+    if (!id) return false
     try {
       returnToComposer([await withdraw({ sessionId: id, messageId: message.id })])
+      return true
     } catch {
       failed(registry.get(client.Session.WithdrawMessage))
+      return false
     }
   }
-  const onSendNow = (message: PendingMessage) => {
-    if (!id) return
-    sendNow({ sessionId: id, messageId: message.id }).catch(() => failed(registry.get(client.Session.SendNow)))
+  const onSendNow = async (message: PendingMessage): Promise<boolean> => {
+    if (!id) return false
+    try {
+      await sendNow({ sessionId: id, messageId: message.id })
+      return true
+    } catch {
+      failed(registry.get(client.Session.SendNow))
+      return false
+    }
   }
   const openInPanel = useOpenInPanel()
   const openFile = useCallback((path: string) => openInPanel({ _tag: "path", path }), [openInPanel])
@@ -434,7 +442,7 @@ function ChatView({
               onSubmit={() => void submit()}
               onStop={() => void onStop()}
               onSendNow={onSendNow}
-              onEditPending={(message) => void onEditPending(message)}
+              onEditPending={onEditPending}
               context={view?.context}
               compacting={view?.live.compacting ?? false}
               inputRef={input}

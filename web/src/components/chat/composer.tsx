@@ -104,20 +104,53 @@ export function ContextRing({ context, compacting }: { context: ContextUsage; co
   )
 }
 
-function PendingRow({ message, onSendNow, onEdit, busy }: { message: PendingMessage; onSendNow: () => void; onEdit: () => void; busy: boolean }) {
-  // One action per queued message: Edit again would return its text a second time.
-  const [acted, setActed] = useState(false)
+function PendingRow({
+  message,
+  running,
+  onSendNow,
+  onEdit,
+}: {
+  message: PendingMessage
+  running: boolean
+  onSendNow: () => Promise<boolean>
+  onEdit: () => Promise<boolean>
+}) {
+  // One withdrawal per queued message: Edit again would return its text a second time.
+  const [state, setState] = useState<"idle" | "sending" | "withdrawing">("idle")
+  const acting = state === "withdrawing" || (state === "sending" && running)
   const rawText = userPartsText(message.parts)
   const fileCount = message.parts.filter((part) => part._tag === "file").length
   const text = rawText.length > 0 ? rawText : fileCount > 0 ? `${fileCount} attachment${fileCount === 1 ? "" : "s"}` : ""
   return (
     <div className="chat-pending-row">
       <span className="chat-pending-text" title={rawText}>{text.replace(/\s+/g, " ")}</span>
-      <ActionTooltip label="Send now" trigger={
-        <button type="button" aria-label="Send now" className="chat-pending-action" disabled={busy || acted} onClick={() => { setActed(true); onSendNow() }}><PaperPlaneRightIcon /></button>
-      } />
+      {running && (
+        <ActionTooltip label="Send now" trigger={
+          <button
+            type="button"
+            aria-label="Send now"
+            className="chat-pending-action"
+            disabled={acting}
+            onClick={() => {
+              if (acting) return
+              setState("sending")
+              void onSendNow().then((ok) => { if (!ok) setState("idle") })
+            }}
+          ><PaperPlaneRightIcon /></button>
+        } />
+      )}
       <ActionTooltip label="Edit" trigger={
-        <button type="button" aria-label="Edit queued message" className="chat-pending-action" disabled={busy || acted} onClick={() => { setActed(true); onEdit() }}><PencilSimpleIcon /></button>
+        <button
+          type="button"
+          aria-label="Edit queued message"
+          className="chat-pending-action"
+          disabled={acting}
+          onClick={() => {
+            if (acting) return
+            setState("withdrawing")
+            void onEdit().then((ok) => { if (!ok) setState("idle") })
+          }}
+        ><PencilSimpleIcon /></button>
       } />
     </div>
   )
@@ -153,8 +186,8 @@ export function Composer({
   stopping: boolean
   onSubmit: () => void
   onStop: () => void
-  onSendNow: (message: PendingMessage) => void
-  onEditPending: (message: PendingMessage) => void
+  onSendNow: (message: PendingMessage) => Promise<boolean>
+  onEditPending: (message: PendingMessage) => Promise<boolean>
   context: ContextUsage | undefined
   compacting: boolean
   permissions: ReactNode
@@ -276,7 +309,7 @@ export function Composer({
       {pending.length > 0 && (
         <div className="chat-pending" aria-label="Queued messages">
           {pending.map((message) => (
-            <PendingRow key={message.id} message={message} busy={!running} onSendNow={() => onSendNow(message)} onEdit={() => onEditPending(message)} />
+            <PendingRow key={message.id} message={message} running={running} onSendNow={() => onSendNow(message)} onEdit={() => onEditPending(message)} />
           ))}
         </div>
       )}

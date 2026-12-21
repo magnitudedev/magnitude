@@ -11,7 +11,7 @@ import {
   type WatchedSession,
 } from "@magnitudedev/client-common"
 import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
-import { DirectoryPathSchema, InferenceModelsResponseSchema, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
+import { DirectoryPathSchema, InferenceModelsResponseSchema, MessageId, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
@@ -355,5 +355,54 @@ describe("ChatPage startup loading state", () => {
     expect(html).toContain('aria-label="Change permissions: Read only"')
     expect(html).not.toContain("setup-model:gguf:q4")
     expect(html).not.toContain("unavailable")
+  })
+
+  it("keeps Edit enabled for a queued message surviving a restart while idle, and shows Send now only while running", () => {
+    const base = existingChat()
+    const baseView = (base.watched as Result.Success<WatchedSession>).value
+    if (baseView._tag !== "open") throw new Error("expected open session")
+    const queued = [
+      { id: MessageId.make("m-queued"), time: 300, parts: [{ _tag: "text" as const, text: "Queued follow-up after restart" }] },
+    ]
+    const idleQueued: WatchedSession = {
+      _tag: "open",
+      view: {
+        ...baseView.view,
+        session: { ...baseView.view.session, running: false },
+        transcript: {
+          entries: [
+            ...baseView.view.transcript.entries,
+            { _tag: "notice", time: 250, turnId: TurnId.make("turn-1"), kind: "closed" },
+          ],
+          pending: queued,
+        },
+      },
+    }
+    const idleHtml = renderChat({ ...base, watched: Result.success(idleQueued) })
+    expect(idleHtml).toContain("Queued follow-up after restart")
+    const idleEditButton = idleHtml.match(/<button[^>]*aria-label="Edit queued message"[^>]*>/)?.[0]
+    expect(idleEditButton).toBeDefined()
+    expect(idleEditButton).not.toContain("disabled")
+    expect(idleHtml).not.toContain('aria-label="Send now"')
+
+    const runningQueued: WatchedSession = {
+      _tag: "open",
+      view: {
+        ...baseView.view,
+        session: { ...baseView.view.session, running: true },
+        activeTurnId: Option.some(TurnId.make("turn-1")),
+        transcript: {
+          ...baseView.view.transcript,
+          pending: queued,
+        },
+      },
+    }
+    const runningHtml = renderChat({ ...base, watched: Result.success(runningQueued) })
+    const runningEditButton = runningHtml.match(/<button[^>]*aria-label="Edit queued message"[^>]*>/)?.[0]
+    const runningSendNowButton = runningHtml.match(/<button[^>]*aria-label="Send now"[^>]*>/)?.[0]
+    expect(runningEditButton).toBeDefined()
+    expect(runningEditButton).not.toContain("disabled")
+    expect(runningSendNowButton).toBeDefined()
+    expect(runningSendNowButton).not.toContain("disabled")
   })
 })

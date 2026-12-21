@@ -45,9 +45,9 @@ type Script = { readonly chunks: ReadonlyArray<Native.ChatCompletionChunk>; read
 const hangs = (text: string): Script => ({ chunks: [chunk({ content: text })], hang: true })
 const answers = (text: string): Script => ({ chunks: [chunk({ content: text }), chunk({}, "stop")], hang: false })
 
-const harness = async (scripts: ReadonlyArray<Script>, contextLength = 32768, skills: readonly OfferedSkill[] = []) => {
+const harness = async (scripts: ReadonlyArray<Script>, contextLength = 32768, skills: readonly OfferedSkill[] = [], existingRoot?: string) => {
   const servedState = { contextLength, beforeModels: Effect.void as Effect.Effect<void> }
-  const root = await mkdtemp(join(tmpdir(), "magnitude-agent-control-"))
+  const root = existingRoot ?? await mkdtemp(join(tmpdir(), "magnitude-agent-control-"))
   const requests = Ref.unsafeMake<ReadonlyArray<Native.ChatCompletionRequest>>([])
   let call = 0
   const inference = AgentInference.of({
@@ -850,5 +850,75 @@ describe("turn control", () => {
     const sent = Effect.runSync(Ref.get(requests))[0]!
     expect(Option.isNone(sent.tools)).toBe(true)
     expect(JSON.stringify(sent.messages[0])).toContain("You are Magnitude, a helpful assistant")
+  })
+
+  it("lets an idle queued follow-up surviving a service restart be withdrawn, edited, and resent with its attachment", async () => {
+    const firstRun = await harness([hangs("Still replying...")])
+    const upload = { type: "raw_text_file" as const, data: Buffer.from("attached note").toString("base64"), filename: "note.txt" }
+
+    // 1. Send a message, queue a follow-up while replying, then shut down the service before the follow-up starts.
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const sessions = yield* Sessions
+      yield* send("m1", "First message")
+      yield* until(streaming)
+      yield* sessions.send({
+        sessionId,
+        messageId: MessageId.make("m2"),
+        text: "Queued before restart",
+        uploads: [upload],
+        savedBlobs: [],
+        mentions: [],
+        model,
+        mode: "full",
+        cwd: Option.none(),
+        reasoningEffort: Option.none(),
+        settings,
+      })
+      yield* until((current) => current.transcript.pending.length === 1)
+    }).pipe(Effect.provide(firstRun.layer))))
+
+    // 2. Restart the service against the same persisted session root and reopen the chat while idle.
+    const restarted = await harness([answers("Handled edited follow-up.")], 32768, [], firstRun.root)
+    const outcome = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const sessions = yield* Sessions
+      const reopened = yield* until((current) => !current.session.running && current.transcript.pending.length === 1)
+      expect(reopened.transcript.entries.some((entry) => entry._tag === "notice" && entry.kind === "closed")).toBe(true)
+
+      // 3. Withdraw the surviving queued message while idle, verify idempotency and empty queue.
+      const withdrawn = yield* sessions.withdraw(sessionId, MessageId.make("m2"))
+      const withdrawnAgain = yield* sessions.withdraw(sessionId, MessageId.make("m2"))
+      const afterWithdraw = yield* until((current) => !current.session.running && current.transcript.pending.length === 0)
+
+      // 4. Edit and resend reusing the withdrawn message's saved blob.
+      const savedBlobs = withdrawn.parts.flatMap((part) => (part._tag === "file" ? [part.file.id] : []))
+      expect(savedBlobs).toHaveLength(1)
+      yield* sessions.send({
+        sessionId,
+        messageId: MessageId.make("m3"),
+        text: "Edited follow-up after restart",
+        uploads: [],
+        savedBlobs,
+        mentions: [],
+        model,
+        mode: "full",
+        cwd: Option.none(),
+        reasoningEffort: Option.none(),
+        settings,
+      })
+      const finished = yield* until((current) => !current.session.running && current.transcript.entries.filter((entry) => entry._tag === "step").length === 2)
+      return { withdrawn, withdrawnAgain, afterWithdraw, finished }
+    }).pipe(Effect.provide(restarted.layer))))
+
+    expect(partText(outcome.withdrawn.parts)).toBe("Queued before restart")
+    expect(outcome.withdrawnAgain).toEqual(outcome.withdrawn)
+    expect(outcome.afterWithdraw.session.running).toBe(false)
+    expect(outcome.afterWithdraw.transcript.pending).toHaveLength(0)
+    expect(outcome.finished.transcript.pending).toHaveLength(0)
+    const sentAfterRestart = Effect.runSync(Ref.get(restarted.requests))
+    expect(sentAfterRestart).toHaveLength(1)
+    const serialized = JSON.stringify(sentAfterRestart[0]!.messages)
+    expect(serialized).toContain("Edited follow-up after restart")
+    expect(serialized).toContain("attached note")
+    expect(serialized).not.toContain("Queued before restart")
   })
 })

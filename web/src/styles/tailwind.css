@@ -624,6 +624,7 @@
 [data-theme=dark] .chat-pending-row + .chat-pending-row { border-color: var(--magnitude-slate-800); }
 .chat-pending-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-pending-action { display: inline-flex; width: 26px; height: 26px; align-items: center; justify-content: center; border-radius: 6px; color: var(--magnitude-slate-500); }
+.chat-pending-action:disabled { opacity: 0.4; }
 .chat-pending-action:hover:enabled { background: var(--magnitude-slate-200); color: var(--magnitude-slate-900); }
 [data-theme=dark] .chat-pending-action:hover:enabled { background: var(--magnitude-slate-800); color: var(--magnitude-slate-100); }
 .chat-composer[data-dragging=true] { border-color: var(--magnitude-blue-500); border-style: dashed; }
