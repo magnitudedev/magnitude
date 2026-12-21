@@ -45,6 +45,12 @@ static void write_fixture(LPCWSTR path, LPCWSTR contents) {
 }
 static HANDLE close_handle_after(HANDLE handle, DWORD delayMs);
 
+#define RESOLVE_FUNCTION(library, variable, name) do { \
+  FARPROC pointer = GetProcAddress(library, name); \
+  require(pointer != NULL && sizeof(pointer) == sizeof(variable), "resolve " name); \
+  memcpy(&variable, &pointer, sizeof(variable)); \
+} while (0)
+
 static void check_inventory(HMODULE library) {
   typedef DWORD (WINAPI *ValidateInstallation)(LPCWSTR, LPCWSTR);
   typedef DWORD (WINAPI *LogEvent)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD);
@@ -166,11 +172,6 @@ static void require_stage_accepts_renames(LPCWSTR payload, const char *message) 
   require(target != INVALID_HANDLE_VALUE, message);
   CloseHandle(target);
 }
-#define RESOLVE_FUNCTION(library, variable, name) do { \
-  FARPROC pointer = GetProcAddress(library, name); \
-  require(pointer != NULL && sizeof(pointer) == sizeof(variable), "resolve " name); \
-  memcpy(&variable, &pointer, sizeof(variable)); \
-} while (0)
 typedef struct {
   HANDLE handle;
   DWORD delayMs;

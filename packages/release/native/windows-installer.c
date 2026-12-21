@@ -883,7 +883,7 @@ __declspec(dllexport) DWORD WINAPI RemoveRemovalExecutable(void) {
     return GetLastError();
   CloseHandle(removalExecutable); removalExecutable = INVALID_HANDLE_VALUE;
   /* Empty root cleanup is optional: unrelated files or an open Explorer/CWD keep their directory. */
-  BY_HANDLE_FILE_INFORMATION retained;
+  BY_HANDLE_FILE_INFORMATION retained = {0};
   BOOL known = removalDirectory != INVALID_HANDLE_VALUE && GetFileInformationByHandle(removalDirectory, &retained);
   if (removalDirectory != INVALID_HANDLE_VALUE) {
     CloseHandle(removalDirectory); removalDirectory = INVALID_HANDLE_VALUE;
@@ -892,7 +892,7 @@ __declspec(dllexport) DWORD WINAPI RemoveRemovalExecutable(void) {
     HANDLE directory = INVALID_HANDLE_VALUE;
     if (!open_absolute_without_reparse(removalDirectoryPath, wcslen(removalDirectoryPath), DELETE | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &directory)) {
-      BY_HANDLE_FILE_INFORMATION reopened;
+      BY_HANDLE_FILE_INFORMATION reopened = {0};
       if (GetFileInformationByHandle(directory, &reopened) &&
           reopened.dwVolumeSerialNumber == retained.dwVolumeSerialNumber &&
           reopened.nFileIndexHigh == retained.nFileIndexHigh &&
