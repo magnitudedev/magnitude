@@ -7,9 +7,10 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from "../ui/dia
 import { ActionTooltip } from "../ui/tooltip"
 import { ArrowsInSimpleIcon, ArrowsOutSimpleIcon, ArrowCounterClockwiseIcon, CheckIcon, CodeIcon, EyeIcon, PlusIcon, CopyIcon, ArrowSquareOutIcon, FolderOpenIcon, CaretLeftIcon, CaretRightIcon, DotsThreeIcon, PencilSimpleIcon, TreeViewIcon } from "@phosphor-icons/react"
 import { writeClipboardText } from "../../lib/clipboard"
+import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { FileBody, MARKDOWN, MAX_TEXT_BYTES, extension, isTextFile, type TextView } from "./file-body"
 import { FileTree } from "./file-tree"
-import { addTab, setExpanded, goBack, goForward, navigate, openFile, setRoot, setTree, usePanel, type FilesTab as FilesTabState } from "./state"
+import { activeSessionCwd, addTab, setExpanded, goBack, goForward, navigate, openFile, setRoot, setTree, usePanel, type FilesTab as FilesTabState } from "./state"
 import { MIN_FILE_WIDTH, MIN_TREE_WIDTH, useTreeWidth } from "./widths"
 
 type Editing = { readonly path: string; readonly session: string; readonly base: string; readonly draft: string }
@@ -46,6 +47,9 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
 }) {
   const client = useAgentClient()
   const [panel, update] = usePanel()
+  const sessionCwd = useAtomValue(activeSessionCwd)
+  const native = useNativeOpenPath()
+  const [browsingRoot, setBrowsingRoot] = useState(false)
   const revealPath = useAtomSet(client.Files.RevealPath)
   const openPath = useAtomSet(client.Files.OpenPath)
   const [preview, setPreview] = useState(false)
@@ -56,7 +60,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
   const [problem, setProblem] = useState<SaveProblem | null>(null)
   const [saving, setSaving] = useState(false)
   const write = useAtomSet(client.Files.WriteFile, { mode: "promiseExit" })
-  const root = useAtomValue(client.Files.ListDirectory({ cwd: "~", path: tab.root })).result
+  const root = useAtomValue(client.Files.ListDirectory({ cwd: sessionCwd, path: tab.root })).result
   const path = Option.flatMap(tab.target, (target) => target._tag === "path" ? Option.some(target.path) : Option.none())
   const editable = Option.exists(path, isTextFile)
   const [loaded, setLoaded] = useState<Option.Option<string>>(Option.none())
@@ -80,7 +84,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
   // A file chosen while this tab has unsaved edits opens in a tab of its own, so the edits are never dropped.
   const open = (target: string) => {
     if (editing) {
-      update((state, id) => openFile(state, { _tag: "path", path: target }, id))
+      update((state, id) => openFile(state, { _tag: "path", path: target }, id, sessionCwd))
       return
     }
     update((state) => navigate(treeFills ? setTree(state, tab.id, false) : state, tab.id, { _tag: "path", path: target }))
@@ -100,7 +104,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
     if (saving) return
     if (!dirty) return finish()
     setSaving(true)
-    const exit = await write({ cwd: "~", path: path.value, content: editing.draft, baseSha256: await sha256(base) })
+    const exit = await write({ cwd: sessionCwd, path: path.value, content: editing.draft, baseSha256: await sha256(base) })
     setSaving(false)
     if (Exit.isSuccess(exit)) {
       finish()
@@ -131,9 +135,16 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
     if (file && Option.isSome(loaded)) setEditing({ path: file, session: crypto.randomUUID(), base: loaded.value, draft: loaded.value })
   }
 
+  const chooseFallbackRoot = choosePath(
+    native,
+    { title: "Show a folder", defaultPath: Option.none() },
+    (folder) => update((state) => setRoot(state, tab.id, folder)),
+    () => setBrowsingRoot(true),
+  )
+
   return (
     <div className="panel-tab-body" onKeyDownCapture={onKeyDown}>
-      {editable && Option.isSome(path) && <LoadedText key={path.value} path={path.value} onText={setLoaded} />}
+      {editable && Option.isSome(path) && <LoadedText key={path.value} cwd={sessionCwd} path={path.value} onText={setLoaded} />}
       <div className="workspace-panelhead">
         {tabs}
         {preview && editing && <button className="workspace-icon" aria-label="Resume editing" onClick={() => setPreview(false)}><PencilSimpleIcon size={18} /></button>}
@@ -149,7 +160,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
                 {canDock && <Menu.Item onClick={() => update(s => setExpanded(s, !s.expanded))}>
                   {panel.expanded ? <ArrowsInSimpleIcon /> : <ArrowsOutSimpleIcon />}{panel.expanded ? "Restore panel" : "Expand panel"}
                 </Menu.Item>}
-                <Menu.Item onClick={() => update(addTab)}><PlusIcon />Open another file</Menu.Item>
+                <Menu.Item onClick={() => update((s, id) => addTab(s, id, sessionCwd))}><PlusIcon />Open another file</Menu.Item>
                 {!treeFills && <Menu.Item onClick={() => update(s => setTree(s, tab.id, !tab.tree))}><TreeViewIcon />{tab.tree ? "Hide file tree" : "Show file tree"}</Menu.Item>}
                 {!editing && tab.back.length > 0 && <Menu.Item onClick={() => update(s => goBack(s, tab.id))}><CaretLeftIcon />Back</Menu.Item>}
                 {!editing && tab.forward.length > 0 && <Menu.Item onClick={() => update(s => goForward(s, tab.id))}><CaretRightIcon />Forward</Menu.Item>}
@@ -206,17 +217,28 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
             />
           </div>
         </div>}
-        {tab.tree && rootPath !== undefined && (
+        {tab.tree && (rootPath !== undefined || Result.isFailure(root)) && (
           <div className="panel-tree-column" data-fill={treeFills ? "" : undefined} style={treeFills ? undefined : { width: Math.min(treeWidth, width - MIN_FILE_WIDTH) }}>
-            <FileTree
-              key={rootPath}
-              root={tab.root}
-              rootPath={rootPath}
-              selected={path}
-              onOpen={open}
-              onRoot={(folder) => update((state) => setRoot(state, tab.id, folder))}
-              onClose={treeFills ? undefined : () => update((state) => setTree(state, tab.id, false))}
-            />
+            {rootPath !== undefined ? (
+              <FileTree
+                key={rootPath}
+                root={tab.root}
+                rootPath={rootPath}
+                selected={path}
+                onOpen={open}
+                onRoot={(folder) => update((state) => setRoot(state, tab.id, folder))}
+                onClose={treeFills ? undefined : () => update((state) => setTree(state, tab.id, false))}
+              />
+            ) : (
+              <div className="panel-tree p-4 space-y-3">
+                <p className="panel-note p-0">This folder couldn’t be opened.</p>
+                <button type="button" className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800" onClick={chooseFallbackRoot}>
+                  <FolderOpenIcon className="size-3.5" aria-hidden="true" />
+                  Show another folder
+                </button>
+                <FolderPicker open={browsingRoot} onOpenChange={setBrowsingRoot} initialPath={Option.none()} title="Show a folder" description="Choose the folder the file tree starts from." confirmLabel="Show folder" onChoose={(folder) => update((state) => setRoot(state, tab.id, folder))} />
+              </div>
+            )}
             {!treeFills && <ColumnResizeHandle width={treeWidth} onResize={setTreeWidth} max={width - MIN_FILE_WIDTH} />}
           </div>
         )}
@@ -226,8 +248,8 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
 }
 
 /** Reads a text file whole, for editing; a file larger than the editor takes is not offered for editing. */
-function LoadedText({ path, onText }: { path: string; onText: (text: Option.Option<string>) => void }) {
-  const read = useFileRead({ cwd: "~", path, format: "text", offset: 0, limit: Option.some(MAX_TEXT_BYTES) })
+function LoadedText({ cwd, path, onText }: { cwd: string; path: string; onText: (text: Option.Option<string>) => void }) {
+  const read = useFileRead({ cwd, path, format: "text", offset: 0, limit: Option.some(MAX_TEXT_BYTES) })
   const text = Result.isSuccess(read) && Option.isNone(read.value.next) ? read.value.content : undefined
   useEffect(() => { onText(Option.fromNullable(text)) }, [text])
   useEffect(() => () => onText(Option.none()), [])

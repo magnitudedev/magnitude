@@ -8,7 +8,7 @@ import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import { ChatMarkdown } from "../chat/markdown"
 import { storedFileLabel } from "../chat/transcript"
 import { CodeView } from "./code-view"
-import type { FileTarget } from "./state"
+import { activeSessionCwd, type FileTarget } from "./state"
 import type { OfficeKind } from "./office-viewer"
 
 const OfficeViewer = lazy(() => import("./office-viewer"))
@@ -192,10 +192,11 @@ export const joinPath = (folder: string, entry: string) => {
 
 function PathBody({ path, view, editText, editKey, onOpen, onEdit }: { path: string; view: TextView; editText?: string; editKey?: string; onOpen: (path: string) => void; onEdit?: (text: string) => void }) {
   const client = useAgentClient()
+  const sessionCwd = useAtomValue(activeSessionCwd)
   const openPath = useAtomSet(client.Files.OpenPath)
   const ext = extension(path)
   const binary = IMAGE.has(ext) || BINARY.has(ext)
-  const read = useFileRead({ cwd: "~", path, format: binary ? "base64" : "text", offset: 0, limit: binary ? Option.none() : Option.some(MAX_TEXT_BYTES) })
+  const read = useFileRead({ cwd: sessionCwd, path, format: binary ? "base64" : "text", offset: 0, limit: binary ? Option.none() : Option.some(MAX_TEXT_BYTES) })
   const open = () => openPath({ path })
   if (Result.isInitial(read)) return <Note>Loading…</Note>
   if (Result.isFailure(read)) {

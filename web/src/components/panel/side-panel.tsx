@@ -1,17 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react"
-import { useAtom } from "@effect-atom/atom-react"
+import { useAtom, useAtomValue } from "@effect-atom/atom-react"
 import { Option } from "effect"
 import { FileTextIcon, FolderSimpleIcon, PlusIcon, SidebarSimpleIcon, TableIcon, XIcon } from "@phosphor-icons/react"
 import { ActionTooltip, TooltipProvider } from "../ui/tooltip"
 import { CodeHighlighting } from "./code-view"
 import { targetName } from "./file-body"
 import { FilesTab, fileEdits, unsavedOf } from "./files-tab"
-import { activate, activeTab, addTab, closePanel, closeTab, openPanel, setExpanded, usePanel, type TabId } from "./state"
+import { activate, activeSessionCwd, activeTab, addTab, closePanel, closeTab, openPanel, setExpanded, usePanel, type TabId } from "./state"
 import { MIN_PANEL_WIDTH, MIN_CHAT_WIDTH, panelWidth, usePreferredWidths, useTreeWidth } from "./widths"
 
 /** The strip and both window controls stay put while the document slides over the space chat gives up. */
 export function SidePanel({ platform, sidebarHidden }: { platform: string | undefined; sidebarHidden: boolean }) {
   const [state, update] = usePanel()
+  const sessionCwd = useAtomValue(activeSessionCwd)
   const dock = useRef<HTMLDivElement>(null)
   const [layout, setLayout] = useState({space: 0, full: false})
   const [preferred, savePreferred] = usePreferredWidths()
@@ -93,7 +94,7 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
         </div>
         <span className="workspace-add">
           <ActionTooltip side="bottom" label="Open another file" trigger={
-            <button className="workspace-icon" aria-label="Open another file" onClick={() => update(addTab)}><PlusIcon size={18} /></button>
+            <button className="workspace-icon" aria-label="Open another file" onClick={() => update((s, id) => addTab(s, id, sessionCwd))}><PlusIcon size={18} /></button>
           } />
         </span>
       </>}
@@ -122,7 +123,7 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
     </div>
     <ActionTooltip side="bottom" label={label} trigger={
       <button className="workspace-icon workspace-panel-toggle" aria-controls="right-panel" aria-label={label}
-        aria-expanded={state.open} onClick={() => update(state.open ? closePanel : openPanel)}>
+        aria-expanded={state.open} onClick={() => update((s, id) => state.open ? closePanel(s) : openPanel(s, id, sessionCwd))}>
         <SidebarSimpleIcon size={19} /><XIcon size={18} />
       </button>
     } />

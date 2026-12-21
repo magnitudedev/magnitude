@@ -26,9 +26,6 @@ const unsearched: Atom.Atom<{ readonly result: Result.Result<{ readonly candidat
   result: Result.initial<{ readonly candidates: ReadonlyArray<MentionCandidate> }, unknown>(),
 })
 
-/** A mention's path for the viewer: mentions are relative to the home folder unless already absolute. */
-const homePath =(path: string) => /^(\/|~|[A-Za-z]:[\\/])/.test(path) ? path : `~/${path}`
-
 const toBase64 = (buffer: ArrayBuffer) => {
   let binary = ""
   const bytes = new Uint8Array(buffer)
@@ -127,6 +124,7 @@ function PendingRow({ message, onSendNow, onEdit, busy }: { message: PendingMess
 }
 
 export function Composer({
+  cwd,
   draft,
   setDraft,
   pending,
@@ -145,6 +143,7 @@ export function Composer({
   inputRef,
   notify,
 }: {
+  cwd: string
   draft: SessionDraft
   setDraft: (next: SessionDraft) => void
   pending: ReadonlyArray<PendingMessage>
@@ -175,7 +174,7 @@ export function Composer({
   const openInPanel = useOpenInPanel()
   const candidatesResult = useAtomValue(
     mention !== undefined
-      ? client.Files.SearchMentions({ cwd: "~", query: mention.query, limit: 40, visibleLimit: 8, includeRecent: true })
+      ? client.Files.SearchMentions({ cwd, query: mention.query, limit: 40, visibleLimit: 8, includeRecent: true })
       : unsearched,
   ).result
   const candidates: ReadonlyArray<MentionCandidate> = mention !== undefined && Result.isSuccess(candidatesResult) ? candidatesResult.value.candidates.slice(0, 8) : []
@@ -443,7 +442,7 @@ export function Composer({
               if (event.target.files) void addFiles(event.target.files)
               event.target.value = ""
             }} />
-            <AddMenu input={inputRef} onSkill={chooseSkill} onFiles={(paths) => mentionPaths(paths, "file")} onFolder={(path) => mentionPaths([path], "directory")} onUpload={() => files.current?.click()} />
+            <AddMenu cwd={cwd} input={inputRef} onSkill={chooseSkill} onFiles={(paths) => mentionPaths(paths, "file")} onFolder={(path) => mentionPaths([path], "directory")} onUpload={() => files.current?.click()} />
             {permissions}
           </div>
           <div className="flex min-w-0 items-center justify-end gap-1">
@@ -473,7 +472,7 @@ export function Composer({
  * skill chosen from its list joins it as instructions. A browser has no dialog for the computer running Magnitude,
  * so it uploads files from this device and browses that computer's folders in the app.
  */
-function AddMenu({ onSkill, onFiles, onFolder, onUpload, input }: { onSkill: (skill: Skill) => void; onFiles: (paths: ReadonlyArray<string>) => void; onFolder: (path: string) => void; onUpload: () => void; input: React.RefObject<HTMLTextAreaElement | null> }) {
+function AddMenu({ cwd, onSkill, onFiles, onFolder, onUpload, input }: { cwd: string; onSkill: (skill: Skill) => void; onFiles: (paths: ReadonlyArray<string>) => void; onFolder: (path: string) => void; onUpload: () => void; input: React.RefObject<HTMLTextAreaElement | null> }) {
   const native = useNativeOpenPath()
   const [open, setOpen] = useState(false)
   const [choosingSkill, setChoosingSkill] = useState(false)
@@ -492,7 +491,7 @@ function AddMenu({ onSkill, onFiles, onFolder, onUpload, input }: { onSkill: (sk
     changeOpen(false)
     onUpload()
   }
-  const browseFolder = choosePath(native, { title: "Add a folder", defaultPath: Option.none() }, onFolder, () => setBrowsing(true))
+  const browseFolder = choosePath(native, { title: "Add a folder", defaultPath: Option.some(cwd) }, onFolder, () => setBrowsing(true))
   const chooseFolder = () => {
     changeOpen(false)
     browseFolder()
@@ -532,6 +531,6 @@ function AddMenu({ onSkill, onFiles, onFolder, onUpload, input }: { onSkill: (sk
         </Popover.Positioner>
       </Popover.Portal>
     </Popover.Root>
-    <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.none()} title="Add a folder" description="Choose a folder on the computer running Magnitude to mention in your message." confirmLabel="Add folder" onChoose={onFolder} />
+    <FolderPicker open={browsing} onOpenChange={setBrowsing} initialPath={Option.some(cwd)} title="Add a folder" description="Choose a folder on the computer running Magnitude to mention in your message." confirmLabel="Add folder" onChoose={onFolder} />
   </>
 }

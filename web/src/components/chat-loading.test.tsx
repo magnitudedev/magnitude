@@ -15,7 +15,7 @@ import {
   type WatchedSession,
 } from "@magnitudedev/client-common"
 import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
-import { InvalidSessionRequest, type SessionConfigAck, InferenceModelsResponseSchema, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
+import { DirectoryPathSchema, InvalidSessionRequest, type SessionConfigAck, InferenceModelsResponseSchema, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
@@ -294,8 +294,8 @@ describe("ChatPage startup loading state", () => {
     const watched: WatchedSession = {
       _tag: "open",
       view: {
-        session: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, messageCount: 1, running: false },
-        config: { model: Option.none(), reasoningEffort: Option.none(), mode: "read_only", revision: 1 },
+        session: { id: chatId, title: "Old chat", cwd: DirectoryPathSchema.make("/Users/sam"), time: { created: 100, updated: 200 }, messageCount: 1, running: false },
+        config: { model: Option.none(), reasoningEffort: Option.none(), mode: "read_only", cwd: Option.none(), revision: 1 },
         activeTurnId: Option.none(),
         model: Option.some(ServingModelId.make(legacyAlias)),
         context: { used: 100, limit: Option.some(32768) },

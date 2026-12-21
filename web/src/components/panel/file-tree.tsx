@@ -41,7 +41,7 @@ const ancestorsOf = (treePath: string) => {
 /** Reads one folder and hands back its listing; mounted for each folder being opened. */
 function FolderRead({ root, folder, onRead }: { root: string; folder: string; onRead: (folder: string, listing: Option.Option<FolderListing>) => void }) {
   const client = useAgentClient()
-  const result = useAtomValue(client.Files.ListDirectory({ cwd: "~", path: folder === "" ? root : absoluteOf(root, folder) })).result
+  const result = useAtomValue(client.Files.ListDirectory({ cwd: root, path: folder === "" ? root : absoluteOf(root, folder) })).result
   useEffect(() => {
     if (Result.isSuccess(result)) onRead(folder, Option.some(result.value))
     else if (Result.isFailure(result)) onRead(folder, Option.none())

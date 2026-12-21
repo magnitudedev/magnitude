@@ -40,10 +40,10 @@ export const HOME = "~"
 
 export const emptyPanel: PanelState = { open: false, expanded: false, tabs: [], active: Option.none() }
 
-const blankFilesTab = (id: TabId): FilesTab => ({
+const blankFilesTab = (id: TabId, root: string = HOME): FilesTab => ({
   _tag: "files",
   id,
-  root: HOME,
+  root,
   target: Option.none(),
   back: [],
   forward: [],
@@ -62,14 +62,14 @@ export const activeTab = (state: PanelState): Option.Option<PanelTab> =>
   Option.flatMap(state.active, (id) => Option.fromNullable(state.tabs.find((tab) => tab.id === id)))
 
 /** Opens the panel, with a new Files tab when it has none. */
-export const openPanel = (state: PanelState, id: TabId): PanelState =>
-  state.tabs.length > 0 ? { ...state, open: true } : { ...state, open: true, tabs: [blankFilesTab(id)], active: Option.some(id) }
+export const openPanel = (state: PanelState, id: TabId, root: string = HOME): PanelState =>
+  state.tabs.length > 0 ? { ...state, open: true } : { ...state, open: true, tabs: [blankFilesTab(id, root)], active: Option.some(id) }
 
 /** Closes the panel, leaving full screen; its tabs stay for the next time it opens. */
 export const closePanel = (state: PanelState): PanelState => ({ ...state, open: false, expanded: false })
 
-export const addTab = (state: PanelState, id: TabId): PanelState =>
-  ({ ...state, open: true, tabs: [...state.tabs, blankFilesTab(id)], active: Option.some(id) })
+export const addTab = (state: PanelState, id: TabId, root: string = HOME): PanelState =>
+  ({ ...state, open: true, tabs: [...state.tabs, blankFilesTab(id, root)], active: Option.some(id) })
 
 /** Closes a tab, moving to its neighbour; closing the last one closes the panel. */
 export const closeTab = (state: PanelState, id: TabId): PanelState => {
@@ -87,7 +87,7 @@ export const activate = (state: PanelState, id: TabId): PanelState => ({ ...stat
  * Shows a file from the chat: its tab when one already shows it, else a new Files tab with the tree tucked away so
  * the file gets the width.
  */
-export const openFile = (state: PanelState, target: FileTarget, id: TabId): PanelState => {
+export const openFile = (state: PanelState, target: FileTarget, id: TabId, root: string = HOME): PanelState => {
   const existing = state.tabs.find((tab) => Option.exists(tab.target, (shown) => sameTarget(shown, target)))
   if (existing) {
     const opened = { ...state, open: true, active: Option.some(existing.id) }
@@ -96,7 +96,7 @@ export const openFile = (state: PanelState, target: FileTarget, id: TabId): Pane
       ? replaceTab(opened, existing.id, tab => ({ ...tab, target: Option.some(target) }))
       : opened
   }
-  const tab: FilesTab = { _tag: "files", id, root: HOME, target: Option.some(target), back: [], forward: [], tree: false }
+  const tab: FilesTab = { _tag: "files", id, root, target: Option.some(target), back: [], forward: [], tree: false }
   return { ...state, open: true, tabs: [...state.tabs, tab], active: Option.some(id) }
 }
 
@@ -127,6 +127,22 @@ export const closeAttachmentsOf = (state: PanelState, sessionId: SessionId | nul
     .filter((tab) => Option.exists(tab.target, (target) => target._tag === "blob" && target.sessionId !== sessionId))
     .reduce((current, tab) => closeTab(current, tab.id), state)
 
+/** Updates any blank (no-file) Files tabs to follow the active session's working folder. */
+export const syncBlankTabsRoot = (state: PanelState, root: string): PanelState => {
+  let changed = false
+  const tabs = state.tabs.map((tab) => {
+    if (Option.isNone(tab.target) && tab.root !== root) {
+      changed = true
+      return { ...tab, root }
+    }
+    return tab
+  })
+  return changed ? { ...state, tabs } : state
+}
+
+/** The active chat's working folder, shared between Chat and the sibling SidePanel. */
+export const activeSessionCwd = Atom.keepAlive(Atom.make<string>(HOME))
+
 /** The panel for the window, kept while the user moves between chats. */
 export const panelState = Atom.keepAlive(Atom.make<PanelState>(emptyPanel))
 
@@ -140,8 +156,9 @@ export const usePanel = () => {
   return [state, update] as const
 }
 
-/** Opens a file or session blob in the panel. */
+/** Opens a file or session blob in the panel, rooted in the active session's working folder. */
 export const useOpenInPanel = () => {
   const [, update] = usePanel()
-  return useCallback((target: FileTarget) => update((state, id) => openFile(state, target, id)), [update])
+  const cwd = useAtomValue(activeSessionCwd)
+  return useCallback((target: FileTarget) => update((state, id) => openFile(state, target, id, cwd)), [update, cwd])
 }

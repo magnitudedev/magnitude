@@ -44,12 +44,14 @@ import { ChatTitle } from "./chat/chat-title"
 import { PermissionsPicker } from "./chat/permissions-picker"
 import { acknowledged, configConflict, sendWithLatestConfig } from "./chat/send"
 import { Composer } from "./chat/composer"
+import { readLastFolder, saveLastFolder } from "./chat/folder"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
+import { SessionFolderPicker } from "./chat/session-folder-picker"
 import { chatModelsPending, useChatModels } from "./chat/served-models"
 import { ChatSkeleton, ChatTranscriptSkeleton } from "./chat/skeletons"
 import { Transcript } from "./chat/transcript"
-import { closeAttachmentsOf, skillFile, useOpenInPanel, usePanel } from "./panel/state"
-import { useNavigate } from "../session"
+import { activeSessionCwd, closeAttachmentsOf, HOME, skillFile, syncBlankTabsRoot, useOpenInPanel, usePanel } from "./panel/state"
+import { useNavigate, useServerHomeDirectory } from "../session"
 import type { ServiceObservation } from "../service-view"
 
 /** A new conversation's opening message, shown while its watch opens so the user's message never flashes away. */
@@ -86,6 +88,9 @@ function ChatView({
   const client = useAgentClient()
   const registry = useContext(RegistryContext)
   const navigate = useNavigate()
+  const homeDirectory = useServerHomeDirectory()
+  const setActiveCwd = useAtomSet(activeSessionCwd)
+  const [, updatePanel] = usePanel()
   const draftAtom = sessionDraft(id)
   const draft = useAtomValue(draftAtom)
   const setDraft = useAtomSet(draftAtom)
@@ -93,6 +98,21 @@ function ChatView({
   const watched = useAtomValue(watch).result
   const state = Result.isSuccess(watched) ? watched.value : null
   const view = state?._tag === "open" ? state.view : null
+  const recentListed = useAtomValue(
+    id === null && client.Session?.ListSessions
+      ? client.Session.ListSessions({ offset: 0, limit: 30 })
+      : noSessions,
+  ).result
+  const recentSessions = Result.isSuccess(recentListed) ? recentListed.value.sessions : []
+  const cwd = view?.session.cwd ?? draft.cwd ?? readLastFolder() ?? homeDirectory ?? HOME
+  useEffect(() => {
+    setActiveCwd(cwd)
+    updatePanel((panel) => syncBlankTabsRoot(panel, cwd))
+  }, [cwd, setActiveCwd, updatePanel])
+  const chooseFolder = (folder: string) => {
+    saveLastFolder(folder)
+    setDraft({ ...draft, cwd: folder })
+  }
   const removed = (state?._tag === "removed")
     || (Result.isFailure(watched) && Option.exists(Cause.failureOption(watched.cause), (error) => error._tag === "SessionNotFound"))
   const running = view?.session.running ?? false
@@ -107,6 +127,7 @@ function ChatView({
   // from a failed settings read.
   const config: SessionConfig = view?.config ?? {
     ...draft.settings,
+    cwd: Option.none(),
     revision: 0,
     mode: draft.settings.mode ?? (Result.isSuccess(defaultMode) ? defaultMode.value : "read_only"),
   }
@@ -214,14 +235,15 @@ function ChatView({
     if (isStatus) setNotice(null)
     const sessionId = id ?? Effect.runSync(generateSessionId)
     const current = registry.get(draftAtom)
-    const payload = Effect.runSync(sessionSend(sessionId, current, { ...request, mode, expectedRevision: config.revision }))
+    const payload = Effect.runSync(sessionSend(sessionId, current, { ...request, mode, cwd, expectedRevision: config.revision }))
+    if (id === null) saveLastFolder(cwd)
     follow.current = true
     if (scroller.current) {
       scroller.current.scrollTop = scroller.current.scrollHeight
       lastScrollTop.current = scroller.current.scrollTop
     }
     // The draft empties as the message leaves, so what is typed while it is sent stays; a failed send puts it back.
-    setDraft({ ...emptyDraft, settings: current.settings })
+    setDraft({ ...emptyDraft, settings: current.settings, ...(current.cwd !== undefined ? { cwd: current.cwd } : {}) })
     setSubmitting(true)
     try {
       const changedMode = await sendWithLatestConfig({
@@ -367,7 +389,16 @@ function ChatView({
             ) : !view || view.transcript.entries.length === 0 ? (
               <div className="flex h-full min-h-40 items-center justify-center">
                 <MagnitudeMark className="chat-mark" />
-                <h2 className="workspace-welcome">What do you want to work on today?</h2>
+                <h2 className="workspace-welcome">
+                  What would you like to work on in{" "}
+                  <SessionFolderPicker
+                    cwd={cwd}
+                    homeDirectory={homeDirectory}
+                    recentSessions={recentSessions}
+                    onChoose={chooseFolder}
+                  />
+                  ?
+                </h2>
               </div>
             ) : (
               <div ref={pinTranscript} className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">
@@ -393,6 +424,7 @@ function ChatView({
             {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">Check this model’s values in Settings → Chat before sending.</p>}
             {overflows && <p className="mb-2 text-xs text-slate-500">The conversation will be compacted to fit this model.</p>}
             <Composer
+              cwd={cwd}
               draft={draft}
               setDraft={setDraft}
               pending={view?.transcript.pending ?? []}
@@ -436,4 +468,8 @@ const unwatched = Atom.make({
   isStale: false,
   dataUpdatedAt: Option.none<number>(),
   failureCount: 0,
+})
+
+const noSessions: Atom.Atom<{ readonly result: Result.Result<{ readonly sessions: ReadonlyArray<{ readonly cwd: string }> }, unknown> }> = Atom.make({
+  result: Result.initial<{ readonly sessions: ReadonlyArray<{ readonly cwd: string }> }, unknown>(),
 })

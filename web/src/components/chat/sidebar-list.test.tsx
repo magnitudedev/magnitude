@@ -2,12 +2,19 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { Atom, RegistryProvider, Result } from "@effect-atom/atom-react"
 import { describe, expect, it } from "vitest"
 import { AgentClientProvider, selectedSession, type AgentClient } from "@magnitudedev/client-common"
-import { SessionId, TurnId, type SessionPage } from "@magnitudedev/sdk"
+import { DirectoryPathSchema, SessionId, TurnId, type SessionPage } from "@magnitudedev/sdk"
 import type { MainPage } from "@magnitudedev/client-common"
 import { chatStatus, SidebarChats, type SidebarServiceState } from "./sidebar-list"
 
 const time = { created: 0, updated: 0 }
-const session = (id: string, title: string, running = false) => ({ id: SessionId.make(id), title, time, messageCount: 2, running })
+const session = (id: string, title: string, running = false, cwd = "/Users/sam/project") => ({
+  id: SessionId.make(id),
+  title,
+  cwd: DirectoryPathSchema.make(cwd),
+  time,
+  messageCount: 2,
+  running,
+})
 
 const renderResult = (
   listed: Result.Result<SessionPage, unknown>,
@@ -90,6 +97,23 @@ describe("sidebar chat list", () => {
       expect(html).toContain("Loading chats")
       expect(html).not.toMatch(/<(button|input|a)\b/)
     }
+  })
+
+  it("groups chats by folder in newest-first folder order with per-folder new-chat triggers", () => {
+    const html = render({
+      sessions: [
+        session("a", "Fix TCC prompts", false, "/Users/sam/magnitude"),
+        session("b", "Tax notes", false, "/Users/sam/Documents"),
+        session("c", "Refactor store", false, "/Users/sam/magnitude"),
+      ],
+      hasMore: false,
+    })
+    const magIdx = html.indexOf('aria-label="New chat in magnitude"')
+    const docsIdx = html.indexOf('aria-label="New chat in Documents"')
+    expect(magIdx).toBeGreaterThan(-1)
+    expect(docsIdx).toBeGreaterThan(magIdx)
+    expect(html.indexOf("Fix TCC prompts")).toBeLessThan(html.indexOf("Refactor store"))
+    expect(html.indexOf("Refactor store")).toBeLessThan(docsIdx)
   })
 
   it("never leaves a skeleton when the service is unavailable or loading chats fails", () => {
