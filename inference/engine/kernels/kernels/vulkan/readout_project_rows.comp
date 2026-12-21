@@ -98,19 +98,25 @@ void readout_project_rows_gather_choice() {
     const Out row = out_offset(SEISMIC_RESULT_0_OUT, m * SEISMIC_RESULT_0_STRIDE_0);
     const projection_weights w = projection_weights(SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT), PACKETS_W0_ROWS, HEAD_K,
         selected, SEISMIC_TOKEN_ROWS_STRIDE_2, 0u);
-    float totals[PROJECTION_GEMV_SUMS], totals2[PROJECTION_GEMV_SUMS];
+    projection_gemv_acc totals, totals2;
     projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, r_rows, lanes, 1u, false, false, PROJECTION_NORM_NONE,
         feature_rows(m), w, w, 1u, s, HEAD_K, tile, totals, totals2);
     const uint sub = SEISMIC_LANE % lanes;
     const uint first_row = projection_gemv_first_row(r_rows, lanes, tile);
-    [[unroll]] for (uint r = 0u; r < r_rows; ++r) {
-        const uint n = first_row + r;
-        if (sub == r % lanes && n < s) {
-            const int token = element_i32_at(selected + uint64_t(n) * SEISMIC_TOKEN_ROWS_STRIDE_2 * 4ul);
-            if (token < 0 || uint64_t(token) >= SEISMIC_DIM_V)
-                out_put(row, uint64_t(n) * SEISMIC_RESULT_0_STRIDE_1, uintBitsToFloat(0xff800000u));
-            else
-                projection_put(logits_at(row), 0u, n, totals[r * PROJECTION_GEMV_MAX_M]);
-        }
+#define READOUT_GATHER_PUT_R(R_LIT) \
+    if ((R_LIT) < r_rows) { \
+        const uint n = first_row + (R_LIT); \
+        if (sub == (R_LIT) % lanes && n < s) { \
+            const int token = element_i32_at(selected + uint64_t(n) * SEISMIC_TOKEN_ROWS_STRIDE_2 * 4ul); \
+            if (token < 0 || uint64_t(token) >= SEISMIC_DIM_V) \
+                out_put(row, uint64_t(n) * SEISMIC_RESULT_0_STRIDE_1, uintBitsToFloat(0xff800000u)); \
+            else \
+                projection_put(logits_at(row), 0u, n, projection_gemv_acc_get(totals, (R_LIT), 0u)); \
+        } \
     }
+    READOUT_GATHER_PUT_R(0u)
+    READOUT_GATHER_PUT_R(1u)
+    READOUT_GATHER_PUT_R(2u)
+    READOUT_GATHER_PUT_R(3u)
+#undef READOUT_GATHER_PUT_R
 }

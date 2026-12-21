@@ -8,7 +8,7 @@
 #include "lib/routed/output.glsl"
 
 void routed_output_project_project() { routed_output_projection(); }
-void routed_output_project_gather() { routed_output_gather_worklist(); }
+void routed_output_project_gather() { ROUTED_OUTPUT_GATHER_WORKLIST(); }
 void routed_output_project_gathered2() { ROUTED_OUTPUT_GATHERED_BOUNDED(2u); }
 void routed_output_project_gathered4() { ROUTED_OUTPUT_GATHERED_BOUNDED(4u); }
 void routed_output_project_gathered8() { ROUTED_OUTPUT_GATHERED_BOUNDED(8u); }

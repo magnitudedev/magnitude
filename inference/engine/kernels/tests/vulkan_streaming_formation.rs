@@ -1561,10 +1561,13 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
             const OP_NAME: u32 = 5;
             const OP_ENTRY_POINT: u32 = 15;
             const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
             const OP_TYPE_POINTER: u32 = 32;
             const OP_CONSTANT: u32 = 43;
             const OP_SPEC_CONSTANT: u32 = 50;
+            const OP_SPEC_CONSTANT_OP: u32 = 52;
             const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_PARAMETER: u32 = 55;
             const OP_FUNCTION_END: u32 = 56;
             const OP_VARIABLE: u32 = 59;
             const OP_ACCESS_CHAIN: u32 = 65;
@@ -1607,6 +1610,7 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                 let mut names: HashMap<u32, String> = HashMap::new();
                 let mut entry_fn_id = None;
                 let mut array_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_array_types: HashSet<u32> = HashSet::new();
                 let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
                 let mut constant_ids: HashSet<u32> = HashSet::new();
                 let mut workgroup_var_ids: HashSet<u32> = HashSet::new();
@@ -1636,14 +1640,23 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                         OP_TYPE_ARRAY if words >= 4 => {
                             array_types.insert(module[at + 1]);
                         }
+                        OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
+                            {
+                                struct_with_array_types.insert(module[at + 1]);
+                            }
+                        }
                         OP_TYPE_POINTER if words >= 4 => {
                             if module[at + 2] == STORAGE_FUNCTION
-                                && array_types.contains(&module[at + 3])
+                                && (array_types.contains(&module[at + 3])
+                                    || struct_with_array_types.contains(&module[at + 3]))
                             {
                                 fn_array_ptr_types.insert(module[at + 1]);
                             }
                         }
-                        OP_CONSTANT | OP_SPEC_CONSTANT if words >= 3 => {
+                        OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if words >= 3 => {
                             constant_ids.insert(module[at + 2]);
                         }
                         OP_VARIABLE if words >= 4 => {
@@ -1652,6 +1665,16 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                             } else if module[at + 3] == STORAGE_FUNCTION
                                 && fn_array_ptr_types.contains(&module[at + 1])
                             {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_FUNCTION_PARAMETER if words >= 3 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
                                 fn_array_vars.insert(module[at + 2]);
                             }
                         }
@@ -1668,7 +1691,8 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                 let mut helper_subgroup_ops = 0usize;
                 let mut helper_subgroup_fns: Vec<String> = Vec::new();
                 let mut accessed_wg_vars: HashSet<u32> = HashSet::new();
-                let mut entry_dyn_fn_array_accesses = 0usize;
+                let mut dyn_fn_array_accesses = 0usize;
+                let mut dyn_fn_array_fns: Vec<String> = Vec::new();
 
                 let mut at = 5;
                 while at < module.len() {
@@ -1710,10 +1734,13 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                             if workgroup_var_ids.contains(&base_ptr) {
                                 accessed_wg_vars.insert(base_ptr);
                             }
-                            if in_entry && fn_array_vars.contains(&base_ptr) {
+                            if fn_array_vars.contains(&base_ptr) {
                                 for idx in &module[at + 4..at + words] {
                                     if !constant_ids.contains(idx) {
-                                        entry_dyn_fn_array_accesses += 1;
+                                        dyn_fn_array_accesses += 1;
+                                        if !dyn_fn_array_fns.contains(&current_fn) {
+                                            dyn_fn_array_fns.push(current_fn.clone());
+                                        }
                                     }
                                 }
                             }
@@ -1724,42 +1751,25 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                 }
 
                 let sym = entry.symbol.as_str();
-                let strict_single_block = matches!(
-                    sym,
-                    "draft_rows"
-                        | "sample_rows_partition"
-                        | "routed_output_combine"
-                        | "routed_down_sited"
-                        | "rms_concat"
-                        | "rms_concat_project"
-                        | "post_norm_residual"
-                        | "gated_post_norm_residual"
-                        | "embedding_rows_inverse"
-                        | "routed_expert_norm"
-                        | "routed_down_norm_combine_rms"
-                );
-                if strict_single_block {
-                    if helper_barriers > 0 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {sym} has {helper_barriers} helper barrier(s) in {helper_barrier_fns:?}"
-                        ));
-                    }
-                    if helper_subgroup_ops > 0 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {sym} has {helper_subgroup_ops} helper subgroup op(s) in {helper_subgroup_fns:?}"
-                        ));
-                    }
-                    if accessed_wg_vars.len() > 1 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {sym} accesses {} Workgroup OpVariable blocks (expected <= 1)",
-                            accessed_wg_vars.len()
-                        ));
-                    }
-                }
-                if sym.starts_with("routed_output_") && accessed_wg_vars.len() > 2 {
+                if helper_barriers > 0 {
                     return Verdict::Failed(format!(
-                        "[{label}] {sym} accesses {} Workgroup OpVariable blocks (expected <= 2, no 3rd u32 alias)",
+                        "[{label}] {sym} has {helper_barriers} helper barrier(s) in {helper_barrier_fns:?}"
+                    ));
+                }
+                if helper_subgroup_ops > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {helper_subgroup_ops} helper subgroup op(s) in {helper_subgroup_fns:?}"
+                    ));
+                }
+                if accessed_wg_vars.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} accesses {} Workgroup OpVariable blocks (expected <= 1)",
                         accessed_wg_vars.len()
+                    ));
+                }
+                if dyn_fn_array_accesses > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {dyn_fn_array_accesses} dynamic Function-array OpAccessChain(s) in {dyn_fn_array_fns:?}"
                     ));
                 }
                 if matches!(
@@ -1767,35 +1777,10 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                     "routed_output_gathered2"
                         | "routed_output_gathered4"
                         | "routed_output_gathered8"
-                ) {
-                    if entry_barriers < 2 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {sym} has only {entry_barriers} entry barrier(s) (ROUTED_OUTPUT_ARRIVE_LAST must be in entry)"
-                        ));
-                    }
-                    if helper_barrier_fns.iter().any(|name| name.contains("routed_output_gathered")) {
-                        return Verdict::Failed(format!(
-                            "[{label}] {sym} left barriers in helper {helper_barrier_fns:?}"
-                        ));
-                    }
-                }
-                if !facts.inline_calls
-                    && matches!(
-                        sym,
-                        "routed_output_gathered2"
-                            | "routed_output_gathered4"
-                            | "routed_output_gathered8"
-                            | "routed_output_project_gathered2"
-                            | "routed_output_project_gathered4"
-                            | "routed_output_project_gathered8"
-                            | "routed_down_gathered2"
-                            | "routed_down_gathered4"
-                            | "routed_down_gathered8"
-                    )
-                    && entry_dyn_fn_array_accesses > 0
+                ) && entry_barriers < 2
                 {
                     return Verdict::Failed(format!(
-                        "[{label}] {sym} has {entry_dyn_fn_array_accesses} dynamic Function-array OpAccessChain(s) in entry (totals loop must unroll over literal MAXM)"
+                        "[{label}] {sym} has only {entry_barriers} entry barrier(s) (ROUTED_OUTPUT_ARRIVE_LAST must be in entry)"
                     ));
                 }
             }
@@ -1920,5 +1905,558 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
     assert!(
         fence_pos < pub_pos,
         "vulkan/routed_land.comp must emit streaming_system_fence() before streaming_site_publish()"
+    );
+}
+
+#[test]
+fn vulkan_amd_llpc_qwen_matrix_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Mutex;
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    #[derive(Default)]
+    struct Report {
+        rows: BTreeMap<(String, String), String>,
+    }
+
+    struct FullLlpcAuditVerifier {
+        report: Mutex<Report>,
+    }
+
+    impl Forming for FullLlpcAuditVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_SPEC_CONSTANT: u32 = 50;
+            const OP_SPEC_CONSTANT_OP: u32 = 52;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_PARAMETER: u32 = 55;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+            const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_FUNCTION: u32 = 7;
+
+            let label = format!(
+                "W{}_{}",
+                facts.subgroup_lanes,
+                if facts.inline_calls {
+                    "RADV"
+                } else if facts.merge_maximal_reconvergence_returns {
+                    "AMD_LLPC"
+                } else {
+                    "FLOOR"
+                }
+            );
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+
+                let mut names: HashMap<u32, String> = HashMap::new();
+                let mut entry_fn_id = None;
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_array_types: HashSet<u32> = HashSet::new();
+                let mut ptr_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut constant_ids: HashSet<u32> = HashSet::new();
+                let mut workgroup_var_ids: HashMap<u32, u32> = HashMap::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_NAME if words >= 3 => {
+                            let id = module[at + 1];
+                            let mut bytes = Vec::new();
+                            for &word in &module[at + 2..at + words] {
+                                for b in word.to_le_bytes() {
+                                    if b == 0 {
+                                        break;
+                                    }
+                                    bytes.push(b);
+                                }
+                            }
+                            names.insert(id, String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        OP_ENTRY_POINT if words >= 3 => {
+                            entry_fn_id = Some(module[at + 2]);
+                        }
+                        OP_TYPE_ARRAY if words >= 4 => {
+                            array_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
+                            {
+                                struct_with_array_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_TYPE_POINTER if words >= 4 => {
+                            ptr_pointee.insert(module[at + 1], (module[at + 2], module[at + 3]));
+                            if module[at + 2] == STORAGE_FUNCTION
+                                && (array_types.contains(&module[at + 3])
+                                    || struct_with_array_types.contains(&module[at + 3]))
+                            {
+                                fn_array_ptr_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if words >= 3 => {
+                            constant_ids.insert(module[at + 2]);
+                        }
+                        OP_VARIABLE if words >= 4 => {
+                            if module[at + 3] == STORAGE_WORKGROUP {
+                                workgroup_var_ids.insert(module[at + 2], module[at + 1]);
+                            } else if module[at + 3] == STORAGE_FUNCTION
+                                && fn_array_ptr_types.contains(&module[at + 1])
+                            {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_FUNCTION_PARAMETER if words >= 3 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let mut in_entry = false;
+                let mut current_fn = String::new();
+                let mut function_calls = 0usize;
+                let mut entry_barriers = 0usize;
+                let mut helper_barriers = 0usize;
+                let mut helper_barrier_fns: Vec<String> = Vec::new();
+                let mut helper_subgroup_ops = 0usize;
+                let mut helper_subgroup_fns: Vec<String> = Vec::new();
+                let mut accessed_wg_vars: HashSet<u32> = HashSet::new();
+                let mut entry_dyn_fn_array_accesses = 0usize;
+                let mut helper_dyn_fn_array_accesses = 0usize;
+                let mut dyn_fn_array_fns: Vec<String> = Vec::new();
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_FUNCTION if words >= 5 => {
+                            let fn_id = module[at + 2];
+                            let fn_name = names.get(&fn_id).map(String::as_str);
+                            current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                            in_entry = entry_fn_id == Some(fn_id)
+                                || fn_name.is_some_and(|n| {
+                                    n.starts_with(&format!("{}(", entry.symbol))
+                                });
+                        }
+                        OP_FUNCTION_END => {
+                            in_entry = false;
+                        }
+                        OP_FUNCTION_CALL => {
+                            function_calls += 1;
+                        }
+                        OP_CONTROL_BARRIER => {
+                            if in_entry {
+                                entry_barriers += 1;
+                            } else {
+                                helper_barriers += 1;
+                                if !helper_barrier_fns.contains(&current_fn) {
+                                    helper_barrier_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                        OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST => {
+                            if !in_entry {
+                                helper_subgroup_ops += 1;
+                                if !helper_subgroup_fns.contains(&current_fn) {
+                                    helper_subgroup_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            let base_ptr = module[at + 3];
+                            if workgroup_var_ids.contains_key(&base_ptr) {
+                                accessed_wg_vars.insert(base_ptr);
+                            }
+                            if fn_array_vars.contains(&base_ptr) {
+                                for idx in &module[at + 4..at + words] {
+                                    if !constant_ids.contains(idx) {
+                                        if in_entry {
+                                            entry_dyn_fn_array_accesses += 1;
+                                        } else {
+                                            helper_dyn_fn_array_accesses += 1;
+                                        }
+                                        if !dyn_fn_array_fns.contains(&current_fn) {
+                                            dyn_fn_array_fns.push(current_fn.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let mut wg_names: Vec<String> = accessed_wg_vars
+                    .iter()
+                    .map(|id| {
+                        workgroup_var_ids
+                            .get(id)
+                            .and_then(|ptr_ty| ptr_pointee.get(ptr_ty))
+                            .and_then(|&(_, pointee)| names.get(&pointee).cloned())
+                            .or_else(|| names.get(id).cloned())
+                            .unwrap_or_else(|| format!("%{id}"))
+                    })
+                    .collect();
+                wg_names.sort();
+
+                let summary = format!(
+                    "words={:6} calls={:3} wg={}({:?}) dyn_arr={}+{}({:?}) bar={}+{}({:?}) h_sg={}({:?})",
+                    module.len(),
+                    function_calls,
+                    accessed_wg_vars.len(),
+                    wg_names,
+                    entry_dyn_fn_array_accesses,
+                    helper_dyn_fn_array_accesses,
+                    dyn_fn_array_fns,
+                    entry_barriers,
+                    helper_barriers,
+                    helper_barrier_fns,
+                    helper_subgroup_ops,
+                    helper_subgroup_fns,
+                );
+                self.report
+                    .lock()
+                    .unwrap()
+                    .rows
+                    .insert((label.clone(), entry.symbol.clone()), summary);
+
+                // Strictly enforce all 4 Windows AMDVLK LLPC invariants (Issue #716)
+                // and guard against #469/#473 SPIR-V word-count bloat under
+                // `inline_calls = false`.
+                let sym = entry.symbol.as_str();
+                if accessed_wg_vars.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} accesses {} Workgroup OpVariable blocks ({wg_names:?}); expected <= 1",
+                        accessed_wg_vars.len()
+                    ));
+                }
+                let total_dyn_arr = entry_dyn_fn_array_accesses + helper_dyn_fn_array_accesses;
+                if total_dyn_arr > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {entry_dyn_fn_array_accesses}+{helper_dyn_fn_array_accesses} dynamic Function-array OpAccessChain(s) in {dyn_fn_array_fns:?}"
+                    ));
+                }
+                if helper_barriers > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {helper_barriers} OpControlBarrier(s) in non-entry helpers {helper_barrier_fns:?}"
+                    ));
+                }
+                if helper_subgroup_ops > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {helper_subgroup_ops} OpGroupNonUniform* op(s) in non-entry helpers {helper_subgroup_fns:?}"
+                    ));
+                }
+                let word_limit = if facts.maximal_reconvergence { 110_000 } else { 140_000 };
+                if !facts.inline_calls && module.len() > word_limit {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} SPIR-V word count {} exceeds {word_limit} word #469/#473 bloat guard",
+                        module.len()
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let w = Element::named("q4k@rows16").unwrap();
+    let decode = [("H", 2048u64), ("K", 8), ("F", 512)];
+    let route = [
+        ("H", 2048u64),
+        ("PT", 1),
+        ("NM", 2048),
+        ("E", 256),
+        ("K", 8),
+        ("S", 512),
+        ("ES", 0),
+    ];
+    let route_elements = [
+        ("A", bf16),
+        ("NW", bf16),
+        ("RW", bf16),
+        ("SRW", f32_el),
+        ("SGW", w),
+        ("SUW", w),
+    ];
+    let select = [("H", 2048u64), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)];
+    let select_elements = [("A", bf16), ("NW", bf16), ("RNW", bf16), ("RW", bf16)];
+
+    let requests = vec![
+        request(
+            "routed_route_streamed",
+            &route_elements,
+            &route.iter().copied().chain([("TM", 256)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_select_streamed",
+            &select_elements,
+            &select.iter().copied().chain([("TM", 64)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_route",
+            &route_elements[..4],
+            &route
+                .iter()
+                .copied()
+                .filter(|(k, _)| *k != "S")
+                .collect::<Vec<_>>(),
+        ),
+        request("routed_route_shared", &route_elements, &route),
+        request(
+            "routed_gate_up",
+            &[("A", bf16), ("EGW", w), ("EUW", w)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("GS", 0), ("US", 0), ("LB", 0)])
+                .collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_gate_up_part",
+            &[("A", bf16), ("EGW", w), ("EUW", w)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("GS", 0), ("US", 0), ("LB", 0)])
+                .collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_up",
+            &[("A", bf16), ("EUW", w)],
+            &decode.iter().copied().chain([("US", 0)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_up_part",
+            &[("A", bf16), ("EUW", w)],
+            &decode.iter().copied().chain([("US", 0)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("SN", 1), ("IN", 0), ("S", 512)])
+                .collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output_project",
+            &[("A", bf16), ("EDW", w), ("SDW", w)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ),
+        request("routed_down", &[("A", bf16), ("R", f32_el), ("EDW", w)], &decode),
+        request("routed_down_project", &[("A", bf16), ("EDW", w)], &decode),
+        request(
+            "routed_expand",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("SGW", w), ("SUW", w)],
+            &[("H", 2048), ("K", 8), ("F", 512), ("S", 512), ("GS", 0), ("US", 0)],
+        ),
+        request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("EDW", w)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "routed_combine",
+            &[("A", bf16), ("SGW", w), ("SUW", w), ("SDW", w)],
+            &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("S", 512)],
+        ),
+        request(
+            "gated_delta_step",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "gated_delta_chunk",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "gated_delta_project",
+            &[
+                ("A", bf16),
+                ("NW", bf16),
+                ("QW", w),
+                ("GW", w),
+                ("AW", bf16),
+                ("BW", bf16),
+            ],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "attention_decode",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_prefill",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_decode_k8v4",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0),
+            ],
+        ),
+        request(
+            "attention_prefill_k8v4",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0),
+            ],
+        ),
+        request("shape_rows", &[], &[("V", 32000), ("Hn", 64)]),
+        request("sample_rows", &[], &[("V", 32000)]),
+        request(
+            "draft_rows",
+            &[
+                ("EW", w),
+                ("C", bf16),
+                ("EN", f32_el),
+                ("HN", f32_el),
+                ("CW", w),
+                ("A", bf16),
+            ],
+            &[("D", 2048)],
+        ),
+    ];
+
+    let verifier = FullLlpcAuditVerifier {
+        report: Mutex::new(Report::default()),
+    };
+    let configs = [
+        Configuration::Vulkan(AMD_RDNA1_LLPC),
+        Configuration::Vulkan(RADV_RENOIR_WAVE64),
+        Configuration::Vulkan(FLOOR_NO_MR),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &verifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    let report = verifier.report.lock().unwrap();
+    for ((label, sym), line) in &report.rows {
+        if label == "W32_AMD_LLPC" {
+            eprintln!("[{label}] {sym:42} {line}");
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {} Qwen matrix requests failed:\n{}",
+        failed.len(),
+        requests.len(),
+        failed.join("\n")
     );
 }

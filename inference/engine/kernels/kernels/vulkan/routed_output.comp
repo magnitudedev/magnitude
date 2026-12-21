@@ -30,9 +30,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer routed_outpu
 // the last arriving workgroup). Inlined via macro so `barrier()` stays inside
 // the entry function body without requiring `spirv-opt InlineExhaustive` on
 // `projection_gemv_sums` (Issues #355, #469, #473, #716), and reusing
-// `seismic_shared_f32[0]` (already declared by `projection_gemv_sums`) avoids
-// adding a third aliasing `WorkgroupMemoryExplicitLayoutKHR` `OpVariable`
-// (`seismic_shared_u32`) on Windows `AMD_PROPRIETARY` LLPC (#500, #716).
+// `seismic_shared_u32[0]` (matching `projection.glsl`'s unified single-block
+// `seismic_shared_u32`) keeps `WorkgroupMemoryExplicitLayoutKHR` to one block
+// on Windows `AMD_PROPRIETARY` LLPC (#500, #716).
 #define ROUTED_OUTPUT_ARRIVE_LAST(counter_expr, expected_expr, out_is_last)                                            \
     bool out_is_last;                                                                                                  \
     do {                                                                                                               \
@@ -49,10 +49,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) buffer routed_outpu
                 atomicStore(routed_output_arrival_u32(routed_arrive_counter).v, 0u,                                    \
                     gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);                                   \
             }                                                                                                          \
-            seismic_shared_f32[0] = ticket_last ? 1.0 : 0.0;                                                           \
+            seismic_shared_u32[0] = ticket_last ? 1u : 0u;                                                             \
         }                                                                                                              \
         barrier();                                                                                                     \
-        out_is_last = (seismic_shared_f32[0] != 0.0);                                                                  \
+        out_is_last = (seismic_shared_u32[0] != 0u);                                                                   \
         if (out_is_last) {                                                                                             \
             memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,                                                   \
                 gl_SemanticsAcquire | gl_SemanticsMakeVisible);                                                        \
@@ -81,7 +81,7 @@ void routed_output_project() {
         routed_output_join_channel(m, uint64_t(first + c), false, 0ul);
 }
 
-void routed_output_gather() { routed_output_gather_worklist(); }
+void routed_output_gather() { ROUTED_OUTPUT_GATHER_WORKLIST(); }
 
 // Expanded via macro directly inside `routed_output_gathered{2,4,8}` so
 // `ROUTED_OUTPUT_GATHERED_BOUNDED`'s slice barrier and `ROUTED_OUTPUT_ARRIVE_LAST`'s

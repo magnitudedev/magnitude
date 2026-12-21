@@ -28,78 +28,87 @@
 // columns), so fewer than a subgroup keep every lane loading.
 #define DOWN_LANES SEISMIC_TUNE_LANES
 
-// Choice (m, k)'s projection sums of workgroup tile `tile` into `totals`
-// (row r's at r * PROJECTION_GEMV_MAX_M): zero where the device computes
-// nothing of it.
-void routed_down_choice(const uint64_t m, const uint64_t k, const uint tile, out float totals[PROJECTION_GEMV_SUMS]) {
-    const uint hidden = uint(SEISMIC_DIM_H);
-    const uint bytes = ELEMENT_BYTES(ROUTED_ACT);
-    float unused[PROJECTION_GEMV_SUMS];
-    const slab_source source = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS,
-        SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, m, k,
-        element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)
-            + (m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1) * 4ul));
-    if (slab_source_none(source)) {
-        // A choice with no record (the CPU's, or a failed one) reads none:
-        // a zero projection.
-        [[unroll]] for (uint sum = 0u; sum < PROJECTION_GEMV_SUMS; ++sum)
-            totals[sum] = 0.0;
-        return;
-    }
-    const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,
-            SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT)
-            + (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * uint64_t(bytes),
-        0ul, SEISMIC_PRODUCT_STRIDE_2, uint(SEISMIC_DIM_F), 0ul), DOWN_OPERANDS);
-    const projection_weights down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN),
-        SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), source, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F));
-    projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, 1u, false, false, PROJECTION_NORM_NONE, x,
-        down, down, 1u, hidden, uint(SEISMIC_DIM_F), tile, totals, unused);
-}
+// Choice (m, k)'s projection sums of workgroup tile `tile` into `TOTALS_ACC`
+// (`projection_gemv_acc`): zero where the device computes nothing of it.
+// Expanded via macro so `barrier()` and subgroup ops stay in the entry
+// function under `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issue #716).
+#define routed_down_choice(M_ARG, K_ARG, TILE_ARG, TOTALS_ACC) \
+    do { \
+        const uint64_t _rdc_m = (M_ARG), _rdc_k = (K_ARG); \
+        const uint _rdc_tile = (TILE_ARG); \
+        const uint _rdc_hidden = uint(SEISMIC_DIM_H); \
+        const uint _rdc_bytes = ELEMENT_BYTES(ROUTED_ACT); \
+        projection_gemv_acc _rdc_unused; \
+        const slab_source _rdc_src = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS, \
+            SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, _rdc_m, _rdc_k, \
+            element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES) \
+                + (_rdc_m * SEISMIC_ROUTES_STRIDE_0 + _rdc_k * SEISMIC_ROUTES_STRIDE_1) * 4ul)); \
+        if (slab_source_none(_rdc_src)) { \
+            TOTALS_ACC = projection_gemv_acc_zero(); \
+        } else { \
+            const projection_prologue _rdc_x = projection_operands(projection_plain(ROUTED_ACT, \
+                    SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) \
+                    + (_rdc_m * SEISMIC_PRODUCT_STRIDE_0 + _rdc_k * SEISMIC_PRODUCT_STRIDE_1) * uint64_t(_rdc_bytes), \
+                0ul, SEISMIC_PRODUCT_STRIDE_2, uint(SEISMIC_DIM_F), 0ul), DOWN_OPERANDS); \
+            const projection_weights _rdc_down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN), \
+                SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), _rdc_src, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F)); \
+            projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, 1u, false, false, PROJECTION_NORM_NONE, \
+                _rdc_x, _rdc_down, _rdc_down, 1u, _rdc_hidden, uint(SEISMIC_DIM_F), _rdc_tile, TOTALS_ACC, _rdc_unused); \
+        } \
+    } while (false)
 
 #ifndef ROUTED_DOWN_MODE
 #define ROUTED_DOWN_MODE 0
 #endif
 
 #ifdef ROUTED_PROJECTED_PUT
-// Workgroup (x, m)'s projections of every choice, each channel's by one lane.
-void routed_down_publish() {
-    const uint tile = gl_WorkGroupID.x;
-    const uint64_t m = gl_WorkGroupID.y;
-    const uint hidden = uint(SEISMIC_DIM_H);
-    const uint first = projection_gemv_first_row(DOWN_R, DOWN_LANES, tile);
-    float totals[PROJECTION_GEMV_SUMS];
-    for (uint64_t k = 0ul; k < SEISMIC_DIM_K; ++k) {
-        const slab_source src = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS,
-            SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, m, k,
-            element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)
-                + (m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1) * 4ul));
-        if (!ROUTED_CHOICE_ACTIVE(uint(m * SEISMIC_DIM_K + k), src))
-            continue;
-        if (ROUTED_DOWN_MODE == 1 && src.code < 0) {
-            [[unroll]] for (uint sum = 0u; sum < PROJECTION_GEMV_SUMS; ++sum)
-                totals[sum] = 0.0;
-        } else {
-            routed_down_choice(m, k, tile, totals);
-        }
-        [[unroll]] for (uint r = 0u; r < PROJECTION_GEMV_MAX_R; ++r) {
-            const uint n = first + r;
-            if (r < DOWN_R && n < hidden && SEISMIC_LANE % DOWN_LANES == r)
-                ROUTED_PROJECTED_PUT(m, k, uint64_t(n), totals[r * PROJECTION_GEMV_MAX_M]);
-        }
+#define ROUTED_DOWN_PUB_R(R_LIT, FIRST_VAR, HIDDEN_VAR, M_VAR, K_VAR, TOT) \
+    if ((R_LIT) < DOWN_R) { \
+        const uint _rdpr_n = (FIRST_VAR) + (R_LIT); \
+        if (_rdpr_n < (HIDDEN_VAR) && SEISMIC_LANE % DOWN_LANES == (R_LIT)) \
+            ROUTED_PROJECTED_PUT((M_VAR), (K_VAR), uint64_t(_rdpr_n), projection_gemv_acc_get((TOT), (R_LIT), 0u)); \
     }
-}
 
-void routed_down_gather_worklist() {
-    const uint per_group = SEISMIC_TUNE_SIMDGROUPS * DOWN_R * (32u / DOWN_LANES);
-    const uint x_groups = (uint(SEISMIC_DIM_H) + per_group - 1u) / per_group;
-    const uint mode = (SEISMIC_PRODUCT_STRIDE_0 == SEISMIC_DIM_K * SEISMIC_PRODUCT_STRIDE_1) ? 1u : 2u;
-    routed_build_worklist(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,
-        SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS,
-        SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2,
-        uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_K),
-        SEISMIC_PRODUCT_STRIDE_0, SEISMIC_PRODUCT_STRIDE_1, mode, x_groups, 0u,
-        SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_GRID));
-}
+// Workgroup (x, m)'s projections of every choice, each channel's by one lane.
+#define routed_down_publish() \
+    do { \
+        const uint _rdp_tile = gl_WorkGroupID.x; \
+        const uint64_t _rdp_m = gl_WorkGroupID.y; \
+        const uint _rdp_hidden = uint(SEISMIC_DIM_H); \
+        const uint _rdp_first = projection_gemv_first_row(DOWN_R, DOWN_LANES, _rdp_tile); \
+        projection_gemv_acc _rdp_totals; \
+        for (uint64_t _rdp_k = 0ul; _rdp_k < SEISMIC_DIM_K; ++_rdp_k) { \
+            const slab_source _rdp_src = routed_decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS, \
+                SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, _rdp_m, _rdp_k, \
+                element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES) \
+                    + (_rdp_m * SEISMIC_ROUTES_STRIDE_0 + _rdp_k * SEISMIC_ROUTES_STRIDE_1) * 4ul)); \
+            if (!ROUTED_CHOICE_ACTIVE(uint(_rdp_m * SEISMIC_DIM_K + _rdp_k), _rdp_src)) \
+                continue; \
+            if (ROUTED_DOWN_MODE == 1 && _rdp_src.code < 0) { \
+                _rdp_totals = projection_gemv_acc_zero(); \
+            } else { \
+                routed_down_choice(_rdp_m, _rdp_k, _rdp_tile, _rdp_totals); \
+            } \
+            ROUTED_DOWN_PUB_R(0u, _rdp_first, _rdp_hidden, _rdp_m, _rdp_k, _rdp_totals) \
+            ROUTED_DOWN_PUB_R(1u, _rdp_first, _rdp_hidden, _rdp_m, _rdp_k, _rdp_totals) \
+            ROUTED_DOWN_PUB_R(2u, _rdp_first, _rdp_hidden, _rdp_m, _rdp_k, _rdp_totals) \
+            ROUTED_DOWN_PUB_R(3u, _rdp_first, _rdp_hidden, _rdp_m, _rdp_k, _rdp_totals) \
+        } \
+    } while (false)
+
+#define ROUTED_DOWN_GATHER_WORKLIST()                                                                                  \
+    do {                                                                                                               \
+        const uint _dgw_per_group = SEISMIC_TUNE_SIMDGROUPS * DOWN_R * (32u / DOWN_LANES);                             \
+        const uint _dgw_x_groups = (uint(SEISMIC_DIM_H) + _dgw_per_group - 1u) / _dgw_per_group;                       \
+        const uint _dgw_mode =                                                                                         \
+            (SEISMIC_PRODUCT_STRIDE_0 == SEISMIC_DIM_K * SEISMIC_PRODUCT_STRIDE_1) ? 1u : 2u;                          \
+        ROUTED_BUILD_WORKLIST(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,    \
+            SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS,                                                   \
+            SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2,                              \
+            uint(SEISMIC_DIM_M), uint(SEISMIC_DIM_K),                                                                  \
+            SEISMIC_PRODUCT_STRIDE_0, SEISMIC_PRODUCT_STRIDE_1, _dgw_mode, _dgw_x_groups, 0u,                          \
+            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_WORKLIST), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_GATHER_GRID));            \
+    } while (false)
 
 // Statically indexed publication of one gathered slice row `I` (0..MAXM-1)
 // across all `r < DOWN_R` (<= PROJECTION_GEMV_MAX_R = 4) using compile-time
@@ -110,7 +119,7 @@ void routed_down_gather_worklist() {
         if ((R) < DOWN_R) {                                                                                            \
             const uint _dpr_n = first + (R);                                                                           \
             if (_dpr_n < hidden && SEISMIC_LANE % DOWN_LANES == (R)) {                                                 \
-                const float _dpr_v = totals[(R) * PROJECTION_GEMV_MAX_M + (I)];                                        \
+                const float _dpr_v = projection_gemv_acc_get(totals, (R), (I));                                        \
                 ROUTED_PROJECTED_PUT((M_VAL), (K_VAL), uint64_t(_dpr_n), _dpr_v);                                      \
             }                                                                                                          \
         }                                                                                                              \
@@ -138,7 +147,6 @@ void routed_down_gather_worklist() {
 // LLPC, Issues #500, #716).
 #define ROUTED_DOWN_GATHERED_BOUNDED(MAXM)                                                                             \
     do {                                                                                                               \
-        const uint _dg_maxm = (MAXM);                                                                                  \
         const uint tile = gl_WorkGroupID.x;                                                                            \
         const uint hidden = uint(SEISMIC_DIM_H);                                                                       \
         const uint first = projection_gemv_first_row(DOWN_R, DOWN_LANES, tile);                                        \
@@ -162,13 +170,13 @@ void routed_down_gather_worklist() {
             ? SEISMIC_PRODUCT_STRIDE_1 : 1ul;                                                                          \
         const projection_weights down = routed_expert_matrix(slab_experts(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN),     \
             SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)), entry.source, PACKETS_W0_STACKED_ROWS, uint(SEISMIC_DIM_F));       \
-        float totals[PROJECTION_GEMV_SUMS], unused[PROJECTION_GEMV_SUMS];                                              \
-        for (uint row_base = 0u; row_base < entry.count; row_base += _dg_maxm) {                                       \
-            const uint slice_m = min(_dg_maxm, entry.count - row_base);                                                \
+        projection_gemv_acc totals, unused;                                                                            \
+        for (uint row_base = 0u; row_base < entry.count; row_base += (MAXM)) {                                         \
+            const uint slice_m = min((MAXM), entry.count - row_base);                                                  \
             const projection_prologue x = projection_operands(projection_plain(ROUTED_ACT,                             \
                 SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT), row_stride, SEISMIC_PRODUCT_STRIDE_2,                             \
                 uint(SEISMIC_DIM_F), entry.rows + uint64_t(row_base) * 4ul), DOWN_OPERANDS);                           \
-            projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, _dg_maxm, false, false,            \
+            projection_gemv_sums(PACKETS_W0, PACKETS_W0, false, DOWN_R, DOWN_LANES, (MAXM), false, false,              \
                 PROJECTION_NORM_NONE, x, down, down, slice_m, hidden, uint(SEISMIC_DIM_F), tile, totals, unused);      \
             ROUTED_DOWN_EMIT_ROW(0u);                                                                                  \
             if ((MAXM) > 1u) {                                                                                         \
@@ -184,7 +192,7 @@ void routed_down_gather_worklist() {
                 ROUTED_DOWN_EMIT_ROW(6u);                                                                              \
                 ROUTED_DOWN_EMIT_ROW(7u);                                                                              \
             }                                                                                                          \
-            if (row_base + _dg_maxm < entry.count)                                                                     \
+            if (row_base + (MAXM) < entry.count)                                                                       \
                 barrier();                                                                                             \
         }                                                                                                              \
     } while (false)
