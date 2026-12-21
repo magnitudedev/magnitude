@@ -3173,6 +3173,16 @@ fn vulkan_no_bool_in_struct_under_non_inlined_spirv() {
             &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
         ),
         request(
+            "kimi_delta_step",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 4), ("NV", 4), ("W", 128)],
+        ),
+        request(
+            "kimi_delta_chunk",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 4), ("NV", 4), ("W", 128)],
+        ),
+        request(
             "delta_product_step",
             &[("RN", f32_el), ("A", bf16)],
             &[("C", 4), ("NK", 2), ("NV", 4), ("DK", 64), ("DV", 64), ("P", 2)],
