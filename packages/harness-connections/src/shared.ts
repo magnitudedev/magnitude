@@ -252,7 +252,7 @@ interface ConnectorDefinition extends Omit<HarnessConnector, "id" | "detect"> {
   readonly id: Parameters<typeof HarnessIdSchema.make>[0]
   readonly executable: string
   readonly versionArguments?: ReadonlyArray<string>
-  readonly fallbackInstallation?: () => FallbackInstallation | undefined
+  readonly fallbackInstallation?: (searchPath: string) => FallbackInstallation | undefined
 }
 
 /** The version an installed executable reports, for a harness whose command line differs between versions. */
@@ -281,7 +281,7 @@ export const defineConnector = (definition: ConnectorDefinition): HarnessConnect
       const onPath = findExecutable(definition.executable, searchPath)
       const resolved: FallbackInstallation | undefined = onPath !== undefined
         ? { executable: onPath, probeVersion: true }
-        : definition.fallbackInstallation?.()
+        : definition.fallbackInstallation?.(searchPath)
       if (resolved === undefined) return Effect.succeed(Option.none())
       if (!resolved.probeVersion || definition.versionArguments === undefined) {
         return Effect.succeed(Option.some({ executable: resolved.executable }))

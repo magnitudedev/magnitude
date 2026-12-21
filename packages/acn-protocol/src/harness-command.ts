@@ -47,7 +47,7 @@ const installationUrls: Record<Brand.Brand.Unbranded<HarnessId>, string> = {
   openclaw: "https://docs.openclaw.ai/install",
   codex: "https://developers.openai.com/codex/cli",
   "claude-code": "https://code.claude.com/docs/en/overview",
-  "oh-my-pi": "https://github.com/can1357/oh-my-pi#installation",
+  "oh-my-pi": "https://github.com/can1357/oh-my-pi#install",
   cline: "https://docs.cline.bot/getting-started/installing-cline",
 }
 
