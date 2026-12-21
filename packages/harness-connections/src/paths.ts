@@ -148,12 +148,33 @@ export const resolveHarnessConnectionPaths = (
     catch: error => new HarnessConnectionError({ operation: "list", message: String(error) }),
   })
   const fs = yield* FileSystem.FileSystem
-  const globalRoot = path.join(isolatedHome === undefined ? environment.XDG_CONFIG_HOME || path.join(homedir(), ".config") : path.join(isolatedHome, ".config"), "opencode")
+  const home = isolatedHome ?? homedir()
+  const globalRoot = path.join(isolatedHome === undefined ? environment.XDG_CONFIG_HOME || path.join(home, ".config") : path.join(isolatedHome, ".config"), "opencode")
   const candidates = [path.join(globalRoot, "config.json"), path.join(globalRoot, "opencode.json"), path.join(globalRoot, "opencode.jsonc")]
   const explicit = isolatedHome === undefined ? environment.OPENCODE_CONFIG : undefined
   const existing = yield* Effect.filter(candidates, candidate => fs.exists(candidate))
   const target = explicit || existing.at(-1) || paths.opencode
   const files = [...new Set([...existing.filter(candidate => candidate !== target), target])]
-  return { ...paths, opencode: target, opencodeFiles: files }
+  // Mirror Hermes Desktop's legacy Windows fallback (apps/desktop/electron/data-paths.mjs):
+  // when HERMES_HOME is unset and %LOCALAPPDATA%\hermes does not exist, use an existing %USERPROFILE%\.hermes directory.
+  const directoryExists = (directory: string) => fs.stat(directory).pipe(
+    Effect.map(info => info.type === "Directory"),
+    Effect.orElseSucceed(() => false),
+  )
+  let hermes = paths.hermes
+  let skillInstallations = paths.skillInstallations
+  const explicitHermesHome = isolatedHome === undefined ? environment.HERMES_HOME?.trim() : undefined
+  if (platform === "win32" && !explicitHermesHome) {
+    const defaultHermesRoot = path.dirname(paths.hermes)
+    const legacyHermesRoot = path.join(home, ".hermes")
+    if (!(yield* directoryExists(defaultHermesRoot)) && (yield* directoryExists(legacyHermesRoot))) {
+      hermes = path.join(legacyHermesRoot, "config.yaml")
+      skillInstallations = {
+        ...paths.skillInstallations,
+        "hermes-user": { skillFile: path.join(legacyHermesRoot, "skills", "magnitude", "SKILL.md") },
+      }
+    }
+  }
+  return { ...paths, opencode: target, opencodeFiles: files, hermes, skillInstallations }
 }).pipe(Effect.mapError(error => error instanceof HarnessConnectionError ? error
   : new HarnessConnectionError({ operation: "list", message: `Could not resolve harness configuration: ${error.message}` })))

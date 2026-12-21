@@ -76,3 +76,33 @@ it("prefers existing global JSONC without creating files", () => Effect.runPromi
   expect((yield* resolveHarnessConnectionPaths(root)).opencode).toBe(`${paths.opencode}c`)
   expect((yield* resolveHarnessConnectionPaths(undefined, { OPENCODE_CONFIG: paths.opencode })).opencode).toBe(paths.opencode)
 })).pipe(Effect.provide(BunContext.layer))))
+
+it("falls back to legacy Windows ~/.hermes when %LOCALAPPDATA%\\hermes is absent", () => Effect.runPromise(Effect.gen(function* () {
+  const root = "C:\\Users\\qa"
+  const dirs = new Set<string>([`${root}\\.hermes`])
+  const mockFs = FileSystem.makeNoop({
+    exists: () => Effect.succeed(false),
+    stat: (target) => dirs.has(target)
+      ? Effect.succeed({ type: "Directory" } as FileSystem.File.Info)
+      : Effect.fail(new Error("ENOENT") as never),
+  })
+  const legacyResolved = yield* resolveHarnessConnectionPaths(root, {}, "win32").pipe(
+    Effect.provideService(FileSystem.FileSystem, mockFs),
+  )
+  expect(legacyResolved.hermes).toBe(`${root}\\.hermes\\config.yaml`)
+  expect(legacyResolved.skillInstallations["hermes-user"].skillFile).toBe(`${root}\\.hermes\\skills\\magnitude\\SKILL.md`)
+
+  dirs.add(`${root}\\AppData\\Local\\hermes`)
+  const defaultResolved = yield* resolveHarnessConnectionPaths(root, {}, "win32").pipe(
+    Effect.provideService(FileSystem.FileSystem, mockFs),
+  )
+  expect(defaultResolved.hermes).toBe(`${root}\\AppData\\Local\\hermes\\config.yaml`)
+  expect(defaultResolved.skillInstallations["hermes-user"].skillFile).toBe(`${root}\\AppData\\Local\\hermes\\skills\\magnitude\\SKILL.md`)
+
+  dirs.clear()
+  dirs.add(`${root}\\.hermes`)
+  const explicitResolved = yield* resolveHarnessConnectionPaths(undefined, { HERMES_HOME: "D:\\custom-hermes" }, "win32").pipe(
+    Effect.provideService(FileSystem.FileSystem, mockFs),
+  )
+  expect(explicitResolved.hermes).toBe("D:\\custom-hermes\\config.yaml")
+})))

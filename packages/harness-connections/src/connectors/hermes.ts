@@ -1,4 +1,8 @@
 import { Effect, Option } from "effect"
+import { readdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, isAbsolute, join } from "node:path"
+import { isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
 import {
   HERMES_PROXY_BASE_URL,
@@ -15,9 +19,191 @@ import {
   updateYaml,
   valueAt,
   writeIfChanged,
+  type FallbackInstallation,
 } from "../shared"
 import { parseDocument } from "yaml"
 import type { HarnessConnectionSpec } from "../contract"
+
+// Local Hermes Desktop product display names from NousResearch/hermes-agent `apps/desktop/product-identity.cjs`
+// (excluding remote-only "Hermes Light", which carries no local agent or config).
+const HERMES_DESKTOP_PRODUCTS = [
+  "Hermes Agent",
+  "Hermes",
+  "Hermes Agent Canary",
+  "Hermes Canary",
+] as const
+
+const HERMES_WINDOWS_APP_PACKAGE_PATTERN = /^NousResearch(?:Inc)?\.Hermes(?:Agent|Bundled)?(?:Canary)?_/i
+const HERMES_WINDOWS_UNPACKED_DIRS = ["win-unpacked", "win-arm64-unpacked", "win-ia32-unpacked"] as const
+
+const readDirectoryNames = (directory: string): ReadonlyArray<string> => {
+  try {
+    return readdirSync(directory)
+  } catch {
+    return []
+  }
+}
+
+const uniqueStrings = (values: ReadonlyArray<string | undefined>): ReadonlyArray<string> => {
+  const seen = new Set<string>()
+  const result: Array<string> = []
+  for (const value of values) {
+    const trimmed = value?.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
+/**
+ * Well-known Hermes Desktop (Electron macOS `.app`, Windows MSIX / unpacked, Linux AppImage payload)
+ * and standalone Hermes CLI install locations when `hermes` is not on `PATH` (#762).
+ * Bundled and published CLI launchers are checked before GUI binaries so version probing stays safe
+ * and GUI desktop executables are never spawned with `--version`.
+ */
+export const findHermesDesktopInstallation = (options?: {
+  readonly platform?: NodeJS.Platform
+  readonly environment?: Readonly<Record<string, string | undefined>>
+  readonly home?: string
+  readonly hermesHome?: string
+}): FallbackInstallation | undefined => {
+  const platform = options?.platform ?? process.platform
+  const environment = options?.environment ?? process.env
+  const home = options?.home ?? homedir()
+  const candidates: Array<FallbackInstallation> = []
+
+  if (platform === "win32") {
+    const localAppData = environment.LOCALAPPDATA?.trim() || join(home, "AppData", "Local")
+    const programFiles = environment.ProgramFiles?.trim()
+    const hermesRoots = uniqueStrings([
+      options?.hermesHome,
+      environment.HERMES_HOME,
+      join(localAppData, "hermes"),
+      join(home, ".hermes"),
+    ])
+    const windowsApps = join(localAppData, "Microsoft", "WindowsApps")
+    const packageAliasDirs = readDirectoryNames(windowsApps)
+      .filter((entry) => HERMES_WINDOWS_APP_PACKAGE_PATTERN.test(entry))
+      .sort()
+    const installRoots = HERMES_DESKTOP_PRODUCTS.flatMap((product) => [
+      join(localAppData, product),
+      join(localAppData, "Programs", product),
+      ...(programFiles ? [join(programFiles, product)] : []),
+    ])
+
+    for (const root of hermesRoots) {
+      candidates.push(
+        { executable: join(root, "bin", "hermes.exe"), probeVersion: true },
+        { executable: join(root, "bin", "hermes.cmd"), probeVersion: true },
+        { executable: join(root, "hermes-agent", "venv", "Scripts", "hermes.exe"), probeVersion: true },
+      )
+    }
+    candidates.push(
+      { executable: join(windowsApps, "hermes.exe"), probeVersion: true },
+      { executable: join(windowsApps, "hermes-canary.exe"), probeVersion: true },
+    )
+    for (const dir of packageAliasDirs) {
+      candidates.push(
+        { executable: join(windowsApps, dir, "hermes.exe"), probeVersion: true },
+        { executable: join(windowsApps, dir, "hermes-canary.exe"), probeVersion: true },
+      )
+    }
+    for (const root of installRoots) {
+      candidates.push(
+        { executable: join(root, "resources", "agent-payload", "bin", "hermes.exe"), probeVersion: true },
+      )
+    }
+    for (const root of hermesRoots) {
+      for (const unpacked of HERMES_WINDOWS_UNPACKED_DIRS) {
+        const releaseDir = join(root, "hermes-agent", "apps", "desktop", "release", unpacked)
+        candidates.push(
+          { executable: join(releaseDir, "Hermes Agent.exe"), probeVersion: false },
+          { executable: join(releaseDir, "Hermes.exe"), probeVersion: false },
+        )
+      }
+    }
+    for (const product of HERMES_DESKTOP_PRODUCTS) {
+      for (const root of [
+        join(localAppData, product),
+        join(localAppData, "Programs", product),
+        ...(programFiles ? [join(programFiles, product)] : []),
+      ]) {
+        candidates.push({ executable: join(root, `${product}.exe`), probeVersion: false })
+        if (product !== "Hermes") {
+          candidates.push({ executable: join(root, "Hermes.exe"), probeVersion: false })
+        }
+      }
+    }
+  } else if (platform === "darwin") {
+    const hermesRoots = uniqueStrings([
+      options?.hermesHome,
+      environment.HERMES_HOME,
+      join(home, ".hermes"),
+    ])
+    const appBundles = HERMES_DESKTOP_PRODUCTS.flatMap((product) => [
+      { product, bundle: `/Applications/${product}.app` },
+      { product, bundle: join(home, "Applications", `${product}.app`) },
+    ])
+
+    for (const { bundle } of appBundles) {
+      candidates.push(
+        { executable: join(bundle, "Contents", "Resources", "agent-payload", "bin", "hermes"), probeVersion: true },
+        { executable: join(bundle, "Contents", "Resources", "agent-payload", "bin", "hermes-canary"), probeVersion: true },
+      )
+    }
+    candidates.push({ executable: join(home, ".local", "bin", "hermes"), probeVersion: true })
+    for (const root of hermesRoots) {
+      candidates.push(
+        { executable: join(root, "bin", "hermes"), probeVersion: true },
+        { executable: join(root, "hermes-agent", "venv", "bin", "hermes"), probeVersion: true },
+      )
+    }
+    for (const { product, bundle } of appBundles) {
+      candidates.push({ executable: join(bundle, "Contents", "MacOS", product), probeVersion: false })
+    }
+  } else if (platform === "linux") {
+    const hermesRoots = uniqueStrings([
+      options?.hermesHome,
+      environment.HERMES_HOME,
+      join(home, ".hermes"),
+    ])
+    const xdgDataHome = environment.XDG_DATA_HOME?.trim()
+    const bundlesRoot = join(
+      xdgDataHome && isAbsolute(xdgDataHome) ? xdgDataHome : join(home, ".local", "share"),
+      "hermes",
+      "bundles",
+    )
+    const bundleDirs = readDirectoryNames(bundlesRoot)
+      .filter((entry) => !entry.startsWith(".partial-"))
+      .sort()
+      .reverse()
+
+    candidates.push({ executable: join(home, ".local", "bin", "hermes"), probeVersion: true })
+    for (const root of hermesRoots) {
+      candidates.push(
+        { executable: join(root, "bin", "hermes"), probeVersion: true },
+        { executable: join(root, "hermes-agent", "venv", "bin", "hermes"), probeVersion: true },
+      )
+    }
+    for (const dir of bundleDirs) {
+      candidates.push(
+        { executable: join(bundlesRoot, dir, "agent-payload", "bin", "hermes"), probeVersion: true },
+      )
+    }
+    for (const product of HERMES_DESKTOP_PRODUCTS) {
+      candidates.push(
+        { executable: `/opt/${product}/resources/agent-payload/bin/hermes`, probeVersion: true },
+      )
+    }
+    candidates.push({ executable: "/usr/bin/hermes-agent", probeVersion: false })
+    for (const product of HERMES_DESKTOP_PRODUCTS) {
+      candidates.push({ executable: `/opt/${product}/${product}`, probeVersion: false })
+    }
+  }
+
+  return candidates.find((candidate) => isExecutableFile(candidate.executable, platform))
+}
 
 export const hermesProviderConfig = (
   models: HarnessConnectionSpec["models"] = [],
@@ -56,6 +242,7 @@ export const makeHermesConnector = (paths: HarnessConnectionPaths, baseUrl = HER
   id: "hermes",
   name: "Hermes",
   executable: "hermes",
+  fallbackInstallation: () => findHermesDesktopInstallation({ hermesHome: dirname(paths.hermes) }),
   skillInstallationTarget: "hermes-user",
   configurationFiles: [paths.hermes],
   selectedModel: readOr(paths.hermes, "{}\n").pipe(Effect.map((source) => {
