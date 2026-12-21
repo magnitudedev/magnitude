@@ -47,7 +47,8 @@
 
 #define WY_PIECE uint(SEISMIC_CONST_VULKAN_CHUNK_PIECE)
 #define WY_GROUP (RECURRENT_NV / RECURRENT_NK)
-#define WY_TILES (RECURRENT_W / 16u)
+#define WY_TILES (SEISMIC_STATIC_W / 16)
+#define WY_STATIC_CPL (SEISMIC_STATIC_W / 32)
 #define WY_OPERAND_WIDTH (3u * RECURRENT_W)
 #define WY_OPERAND_BYTES (uint64_t(RECURRENT_NK) * uint64_t(WY_PIECE) * uint64_t(WY_OPERAND_WIDTH) * 2ul)
 #define WY_RECORD_V 0ul
@@ -57,6 +58,16 @@
 #define WY_GATES (2u * WY_PIECE + 4u)
 #define WY_RECORD_BYTES (WY_RECORD_GATES + uint64_t(WY_GATES) * 4ul)
 #define WY_PIECE_BYTES (WY_OPERAND_BYTES + uint64_t(RECURRENT_NV) * WY_RECORD_BYTES)
+
+#if (SEISMIC_STATIC_W % 16) != 0 || WY_TILES < 1 || WY_TILES > 16
+#error "WY chunk requires W to be a multiple of 16, at most 256 (WY_TILES <= 16)"
+#endif
+#if WY_STATIC_CPL < 1 || WY_STATIC_CPL > 8
+#error "WY chunk requires 1 <= W / 32 <= 8"
+#endif
+#if SEISMIC_STATIC_C < 1 || SEISMIC_STATIC_C > 8
+#error "WY chunk requires 1 <= C <= 8"
+#endif
 
 #define WY_SEQUENTIAL_ROWS int(SEISMIC_CONST_SEQUENTIAL_ROWS)
 
@@ -87,44 +98,105 @@ uint64_t wy_record_at(uint64_t pieces, uint piece, uint head) {
         + uint64_t(head) * WY_RECORD_BYTES;
 }
 
-void wy_store_f16_span(uint64_t dst, float values[RECURRENT_CPL]) {
-#if (SEISMIC_STATIC_W / 32) == 4
+void wy_store_f16_span(uint64_t dst, recurrent_lane_vec values) {
+#if WY_STATIC_CPL == 4
     element_uvec2_put(dst, uvec2(
-        packHalf2x16(vec2(values[0], values[1])),
-        packHalf2x16(vec2(values[2], values[3]))));
-#elif ((SEISMIC_STATIC_W / 32) & 1) == 0
-    [[unroll]] for (uint c = 0u; c < RECURRENT_CPL; c += 2u)
-        element_u32_put(dst + uint64_t(c) * 2ul, packHalf2x16(vec2(values[c], values[c + 1u])));
+        packHalf2x16(values.a.xy),
+        packHalf2x16(values.a.zw)));
+#elif (WY_STATIC_CPL & 1) == 0
+    element_u32_put(dst + 0ul, packHalf2x16(values.a.xy));
+#if WY_STATIC_CPL >= 4
+    element_u32_put(dst + 4ul, packHalf2x16(values.a.zw));
+#endif
+#if WY_STATIC_CPL >= 6
+    element_u32_put(dst + 8ul, packHalf2x16(values.b.xy));
+#endif
+#if WY_STATIC_CPL >= 8
+    element_u32_put(dst + 12ul, packHalf2x16(values.b.zw));
+#endif
 #else
-    [[unroll]] for (uint c = 0u; c < RECURRENT_CPL; ++c)
-        element_put(ELEMENT_F16, dst, uint64_t(c), values[c]);
+    element_put(ELEMENT_F16, dst, 0ul, values.a.x);
+#if WY_STATIC_CPL > 1
+    element_put(ELEMENT_F16, dst, 1ul, values.a.y);
+#endif
+#if WY_STATIC_CPL > 2
+    element_put(ELEMENT_F16, dst, 2ul, values.a.z);
+#endif
+#if WY_STATIC_CPL > 3
+    element_put(ELEMENT_F16, dst, 3ul, values.a.w);
+#endif
+#if WY_STATIC_CPL > 4
+    element_put(ELEMENT_F16, dst, 4ul, values.b.x);
+#endif
+#if WY_STATIC_CPL > 5
+    element_put(ELEMENT_F16, dst, 5ul, values.b.y);
+#endif
+#if WY_STATIC_CPL > 6
+    element_put(ELEMENT_F16, dst, 6ul, values.b.z);
+#endif
+#if WY_STATIC_CPL > 7
+    element_put(ELEMENT_F16, dst, 7ul, values.b.w);
+#endif
 #endif
 }
 
-void wy_store_f16_split_span(uint64_t dst_hi, uint64_t dst_lo, float values[RECURRENT_CPL]) {
-#if (SEISMIC_STATIC_W / 32) == 4
-    const vec2 v0 = vec2(values[0], values[1]);
-    const vec2 v1 = vec2(values[2], values[3]);
+void wy_store_f16_split_pair(uint64_t dst_hi, uint64_t dst_lo, uint64_t byte_off, vec2 v) {
+    const uint hi = packHalf2x16(v);
+    const vec2 r = seismic_unpack_f16x2(hi);
+    element_u32_put(dst_hi + byte_off, hi);
+    element_u32_put(dst_lo + byte_off, packHalf2x16(v - r));
+}
+
+void wy_store_f16_split_scalar(uint64_t dst_hi, uint64_t dst_lo, uint64_t idx, float v) {
+    const uint16_t hi = seismic_f32_to_f16(v);
+    element_put(ELEMENT_F16, dst_hi, idx, seismic_f16_to_f32(hi));
+    element_put(ELEMENT_F16, dst_lo, idx, v - seismic_f16_to_f32(hi));
+}
+
+void wy_store_f16_split_span(uint64_t dst_hi, uint64_t dst_lo, recurrent_lane_vec values) {
+#if WY_STATIC_CPL == 4
+    const vec2 v0 = values.a.xy;
+    const vec2 v1 = values.a.zw;
     const uint h0 = packHalf2x16(v0);
     const uint h1 = packHalf2x16(v1);
     element_uvec2_put(dst_hi, uvec2(h0, h1));
     element_uvec2_put(dst_lo, uvec2(
         packHalf2x16(v0 - seismic_unpack_f16x2(h0)),
         packHalf2x16(v1 - seismic_unpack_f16x2(h1))));
-#elif ((SEISMIC_STATIC_W / 32) & 1) == 0
-    [[unroll]] for (uint c = 0u; c < RECURRENT_CPL; c += 2u) {
-        const vec2 v = vec2(values[c], values[c + 1u]);
-        const uint hi = packHalf2x16(v);
-        const vec2 r = seismic_unpack_f16x2(hi);
-        element_u32_put(dst_hi + uint64_t(c) * 2ul, hi);
-        element_u32_put(dst_lo + uint64_t(c) * 2ul, packHalf2x16(v - r));
-    }
+#elif (WY_STATIC_CPL & 1) == 0
+    wy_store_f16_split_pair(dst_hi, dst_lo, 0ul, values.a.xy);
+#if WY_STATIC_CPL >= 4
+    wy_store_f16_split_pair(dst_hi, dst_lo, 4ul, values.a.zw);
+#endif
+#if WY_STATIC_CPL >= 6
+    wy_store_f16_split_pair(dst_hi, dst_lo, 8ul, values.b.xy);
+#endif
+#if WY_STATIC_CPL >= 8
+    wy_store_f16_split_pair(dst_hi, dst_lo, 12ul, values.b.zw);
+#endif
 #else
-    [[unroll]] for (uint c = 0u; c < RECURRENT_CPL; ++c) {
-        const uint16_t hi = seismic_f32_to_f16(values[c]);
-        element_put(ELEMENT_F16, dst_hi, uint64_t(c), seismic_f16_to_f32(hi));
-        element_put(ELEMENT_F16, dst_lo, uint64_t(c), values[c] - seismic_f16_to_f32(hi));
-    }
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 0ul, values.a.x);
+#if WY_STATIC_CPL > 1
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 1ul, values.a.y);
+#endif
+#if WY_STATIC_CPL > 2
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 2ul, values.a.z);
+#endif
+#if WY_STATIC_CPL > 3
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 3ul, values.a.w);
+#endif
+#if WY_STATIC_CPL > 4
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 4ul, values.b.x);
+#endif
+#if WY_STATIC_CPL > 5
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 5ul, values.b.y);
+#endif
+#if WY_STATIC_CPL > 6
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 6ul, values.b.z);
+#endif
+#if WY_STATIC_CPL > 7
+    wy_store_f16_split_scalar(dst_hi, dst_lo, 7ul, values.b.w);
+#endif
 #endif
 }
 
@@ -135,238 +207,542 @@ void wy_store_f16_split_span(uint64_t dst_hi, uint64_t dst_lo, float values[RECU
 #define WY_SH_BETA (WY_SH_CUM + WY_GROUP * WY_PIECE)
 #define WY_SH_SYS (WY_SH_BETA + WY_GROUP * WY_PIECE)
 
-void chunk_wy_prepare(uint64_t pieces) {
-    const recurrent_inputs in_ = recurrent_inputs_of();
-    const uint piece_id = gl_WorkGroupID.x;
-    const uint key_head = gl_WorkGroupID.y;
-    uint remaining = piece_id;
-    recurrent_slot slot;
-    int piece_first = 0;
-    int piece_count = 0;
-    bool owned = false;
-    for (uint64_t s = 0ul; s < SEISMIC_DIM_B && !owned; ++s) {
-        const recurrent_slot candidate = recurrent_slot_of(s);
-        const uint count = wy_scratch_pieces(candidate);
-        if (remaining < count) {
-            slot = candidate;
-            piece_first = candidate.lo + int(remaining * WY_PIECE);
-            piece_count = min(int(WY_PIECE), candidate.lo + candidate.stop - piece_first);
-            owned = true;
-        } else {
-            remaining -= count;
-        }
-    }
-    if (!owned)
-        return;
-
-    const uint W = RECURRENT_W, C = RECURRENT_C, CPL = RECURRENT_CPL;
-    const uint parts = 2u + WY_GROUP;
-    const uint row_run = parts <= 4u ? 8u : 16u;
-    const uint runs = WY_PIECE / row_run;
-    const uint sg = SEISMIC_SUBGROUP;
-    const uint lane = SEISMIC_LANE;
-    const uint thread = SEISMIC_THREAD;
-    const uint column = lane * CPL;
-    const uint64_t operands = wy_operands_at(pieces, piece_id, key_head);
-
-    for (uint item = sg; item < parts * runs; item += 8u) {
-        const uint part = item % parts;
-        const uint first_row = row_run * (item / parts);
-        const uint channel0 = (part == 0u ? key_head * W
-            : part == 1u                  ? (RECURRENT_NK + key_head) * W
-                                          : (2u * RECURRENT_NK + wy_member_head(in_, key_head, part - 2u)) * W)
-            + column;
-        float weights[RECURRENT_MAX_C][RECURRENT_CPL];
-        [[unroll]] for (uint c = 0u; c < CPL; ++c) {
-            [[unroll]] for (uint tap = 0u; tap < RECURRENT_MAX_C; ++tap) {
-                if (tap < C) {
-                    weights[tap][c] = element_f32_at(in_.convolution
-                        + (uint64_t(channel0 + c) * SEISMIC_CONVOLUTION_STRIDE_0
-                              + uint64_t(tap) * SEISMIC_CONVOLUTION_STRIDE_1)
-                            * 4ul);
-                }
-            }
-        }
-        const int local = piece_first - slot.lo + int(first_row);
-        float inputs[RECURRENT_MAX_C][RECURRENT_CPL];
-        [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap) {
-            if (tap + 1u < C) {
-                if (int(first_row) < piece_count) {
-                    const int pos = local + int(tap) - (int(C) - 1);
-                    [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                        inputs[tap][c] = recurrent_raw_input(in_, slot, pos, channel0 + c);
-                } else {
-                    [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                        inputs[tap][c] = 0.0;
-                }
-            }
-        }
-        const uint64_t v_dst = part < 2u
-            ? 0ul
-            : wy_record_at(pieces, piece_id, wy_member_head(in_, key_head, part - 2u)) + WY_RECORD_V;
-        const float scale = part == 0u ? inversesqrt(float(W)) : 1.0;
-        for (uint i = 0u; i < row_run; ++i) {
-            const uint t = first_row + i;
-            if (int(t) < piece_count) {
-                const int pos = local + int(i);
-#if (SEISMIC_STATIC_W / 32) == 4
-                if (pos >= 0 && ELEMENT_BYTES(ACTIVATION_A) == 2u
-                    && (((in_.projection + (uint64_t(slot.lo + pos) * SEISMIC_PROJECTION_STRIDE_0 + uint64_t(channel0)) * 2ul) & 7ul) == 0ul)) {
-                    const uvec2 words = element_uvec2_at(in_.projection
-                        + (uint64_t(slot.lo + pos) * SEISMIC_PROJECTION_STRIDE_0 + uint64_t(channel0)) * 2ul);
-                    const vec2 p0 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(words.x) : seismic_unpack_f16x2(words.x);
-                    const vec2 p1 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(words.y) : seismic_unpack_f16x2(words.y);
-                    inputs[C - 1u][0] = p0.x;
-                    inputs[C - 1u][1] = p0.y;
-                    inputs[C - 1u][2] = p1.x;
-                    inputs[C - 1u][3] = p1.y;
-                } else {
-                    [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                        inputs[C - 1u][c] = recurrent_raw_input(in_, slot, pos, channel0 + c);
-                }
-#else
-                [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                    inputs[C - 1u][c] = recurrent_raw_input(in_, slot, pos, channel0 + c);
+// Register-only short-convolution window (`SEISMIC_STATIC_C` taps of
+// `recurrent_lane_vec`, zero `Function`-class arrays for LLPC #716).
+struct wy_conv_window {
+    recurrent_lane_vec t0;
+#if SEISMIC_STATIC_C > 1
+    recurrent_lane_vec t1;
 #endif
-            } else {
-                [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                    inputs[C - 1u][c] = 0.0;
-            }
-            float values[RECURRENT_CPL];
-            float squares = 0.0;
-            [[unroll]] for (uint c = 0u; c < CPL; ++c) {
-                float sum = weights[C - 1u][c] * inputs[C - 1u][c];
-                [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
-                    if (tap + 1u < C)
-                        sum = seismic_fma_rn(weights[tap][c], inputs[tap][c], sum);
-                values[c] = int(t) < piece_count ? seismic_div_rn(sum, 1.0 + exp(-sum)) : 0.0;
-                squares = seismic_fma_rn(values[c], values[c], squares);
-            }
-            [[unroll]] for (uint tap = 0u; tap + 1u < RECURRENT_MAX_C; ++tap)
-                if (tap + 1u < C)
-                    [[unroll]] for (uint c = 0u; c < CPL; ++c)
-                        inputs[tap][c] = inputs[tap + 1u][c];
-            if (part < 2u) {
-                const float total = seismic_subgroup_sum_f32(squares);
-                const float inverse = int(t) < piece_count ? inversesqrt(total + in_.epsilon) * scale : 0.0;
-                const uint sh_base = (part == 0u ? WY_SH_Q : WY_SH_K) + t * WY_SH_Q_STRIDE + column;
-#if (SEISMIC_STATIC_W / 32) == 4
-                [[unroll]] for (uint c = 0u; c < 4u; ++c)
-                    values[c] *= inverse;
-                seismic_shared_uvec4[sh_base / 4u] = floatBitsToUint(vec4(values[0], values[1], values[2], values[3]));
-#else
-                [[unroll]] for (uint c = 0u; c < CPL; ++c) {
-                    values[c] *= inverse;
-                    seismic_shared_f32[sh_base + c] = values[c];
-                }
+#if SEISMIC_STATIC_C > 2
+    recurrent_lane_vec t2;
 #endif
-                const uint64_t op_row = operands + uint64_t(t * WY_OPERAND_WIDTH + column) * 2ul;
-                if (part == 0u) {
-                    wy_store_f16_span(op_row, values);
-                } else {
-                    wy_store_f16_split_span(op_row + uint64_t(W) * 2ul, op_row + uint64_t(2u * W) * 2ul, values);
-                }
-            } else {
-                wy_store_f16_span(v_dst + uint64_t(t * W + column) * 2ul, values);
-            }
-        }
-    }
+#if SEISMIC_STATIC_C > 3
+    recurrent_lane_vec t3;
+#endif
+#if SEISMIC_STATIC_C > 4
+    recurrent_lane_vec t4;
+#endif
+#if SEISMIC_STATIC_C > 5
+    recurrent_lane_vec t5;
+#endif
+#if SEISMIC_STATIC_C > 6
+    recurrent_lane_vec t6;
+#endif
+#if SEISMIC_STATIC_C > 7
+    recurrent_lane_vec t7;
+#endif
+};
 
-    if (sg < (WY_GROUP + 1u) / 2u) {
-        const uint member = thread / WY_PIECE;
-        const uint t = thread % WY_PIECE;
-        float log_decay = 0.0, b = 0.0;
-        if (member < WY_GROUP && int(t) < piece_count) {
-            float dummy;
-            recurrent_gates(in_, uint64_t(piece_first + int(t)), wy_member_head(in_, key_head, member), b, log_decay,
-                dummy);
-        }
-        const uint half_base = lane & 16u;
-        [[unroll]] for (uint offset = 1u; offset < WY_PIECE; offset <<= 1u) {
-            const float up = seismic_shuffle(log_decay, half_base | ((t >= offset) ? (t - offset) : 0u));
-            if (t >= offset)
-                log_decay += up;
-        }
-        if (member < WY_GROUP) {
-            seismic_shared_f32[WY_SH_CUM + member * WY_PIECE + t] = log_decay;
-            seismic_shared_f32[WY_SH_BETA + member * WY_PIECE + t] = b;
-        }
-    }
-    barrier();
-
-    {
-        const uint t = thread / WY_PIECE;
-        const uint s = thread % WY_PIECE;
-        vec4 kk = vec4(0.0), qk = vec4(0.0);
-        if (s <= t && int(t) < piece_count) {
-            const uint kt4 = (WY_SH_K + t * WY_SH_Q_STRIDE) / 4u;
-            const uint ks4 = (WY_SH_K + s * WY_SH_Q_STRIDE) / 4u;
-            const uint qt4 = (WY_SH_Q + t * WY_SH_Q_STRIDE) / 4u;
-            for (uint c4 = 0u; c4 < W / 4u; ++c4) {
-                const vec4 ks_v = uintBitsToFloat(seismic_shared_uvec4[ks4 + c4]);
-                const vec4 kt_v = uintBitsToFloat(seismic_shared_uvec4[kt4 + c4]);
-                const vec4 qt_v = uintBitsToFloat(seismic_shared_uvec4[qt4 + c4]);
-                kk = fma(kt_v, ks_v, kk);
-                qk = fma(qt_v, ks_v, qk);
-            }
-        }
-        const float key_dot = (kk.x + kk.y) + (kk.z + kk.w);
-        const float query_dot = (qk.x + qk.y) + (qk.z + qk.w);
-        [[unroll]] for (uint member = 0u; member < WY_GROUP; ++member) {
-            const uint cum_base = WY_SH_CUM + member * WY_PIECE;
-            const float gt = seismic_shared_f32[cum_base + t];
-            const float gs = seismic_shared_f32[cum_base + s];
-            const float decay = (s <= t && int(t) < piece_count) ? (s < t ? exp(gt - gs) : 1.0) : 0.0;
-            const float b = seismic_shared_f32[WY_SH_BETA + member * WY_PIECE + t];
-            seismic_shared_f32[WY_SH_SYS + (member * WY_PIECE + t) * 17u + s] = s < t ? b * decay * key_dot : 0.0;
-            const uint64_t rec = wy_record_at(pieces, piece_id, wy_member_head(in_, key_head, member));
-            const float d_val = (s <= t && int(t) < piece_count) ? decay * query_dot : 0.0;
-            const float d_peer = subgroupShuffleXor(d_val, 1u);
-            if ((s & 1u) == 0u)
-                element_u32_put(rec + WY_RECORD_D + uint64_t(t * WY_PIECE + s) * 2ul, packHalf2x16(vec2(d_val, d_peer)));
-            if (thread < WY_PIECE) {
-                const float last = seismic_shared_f32[cum_base + WY_PIECE - 1u];
-                const uint64_t gdst = rec + WY_RECORD_GATES;
-                element_f32_put(gdst + uint64_t(s) * 4ul, exp(gs));
-                element_f32_put(gdst + uint64_t(WY_PIECE + s) * 4ul, exp(last - gs));
-                if (s == 0u)
-                    element_f32_put(gdst + uint64_t(2u * WY_PIECE) * 4ul, exp(last));
-            }
-        }
-    }
-    barrier();
-
-    const uint member = thread / WY_PIECE;
-    const uint lane16 = thread % WY_PIECE;
-    if (member < WY_GROUP) {
-        float x[16];
-        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
-            float value = i == lane16 ? 1.0 : 0.0;
-            [[unroll]] for (uint k = 0u; k < i; ++k)
-                value = seismic_fma_rn(-seismic_shared_f32[WY_SH_SYS + (member * WY_PIECE + i) * 17u + k], x[k], value);
-            x[i] = value;
-        }
-        const float b = seismic_shared_f32[WY_SH_BETA + member * WY_PIECE + lane16];
-        [[unroll]] for (uint i = 0u; i < 16u; ++i)
-            seismic_shared_f32[WY_SH_SYS + (member * WY_PIECE + i) * 17u + lane16] = x[i] * b;
-    }
-    subgroupMemoryBarrierShared();
-    subgroupBarrier();
-    if (member < WY_GROUP) {
-        const uint64_t tb_dst = wy_record_at(pieces, piece_id, wy_member_head(in_, key_head, member)) + WY_RECORD_TB;
-        const uint row_base = WY_SH_SYS + (member * WY_PIECE + lane16) * 17u;
-        element_uvec4_put(tb_dst + uint64_t(lane16 * 16u) * 2ul, uvec4(
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 0u], seismic_shared_f32[row_base + 1u])),
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 2u], seismic_shared_f32[row_base + 3u])),
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 4u], seismic_shared_f32[row_base + 5u])),
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 6u], seismic_shared_f32[row_base + 7u]))));
-        element_uvec4_put(tb_dst + uint64_t(lane16 * 16u + 8u) * 2ul, uvec4(
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 8u], seismic_shared_f32[row_base + 9u])),
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 10u], seismic_shared_f32[row_base + 11u])),
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 12u], seismic_shared_f32[row_base + 13u])),
-            packHalf2x16(vec2(seismic_shared_f32[row_base + 14u], seismic_shared_f32[row_base + 15u]))));
-    }
+recurrent_lane_vec wy_load_conv_tap(recurrent_inputs in_, uint ch0, uint tap) {
+    recurrent_lane_vec v = recurrent_lane_zero();
+    const uint64_t tap_off = uint64_t(tap) * SEISMIC_CONVOLUTION_STRIDE_1;
+    v.a.x = element_f32_at(in_.convolution + (uint64_t(ch0 + 0u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#if WY_STATIC_CPL > 1
+    v.a.y = element_f32_at(in_.convolution + (uint64_t(ch0 + 1u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#endif
+#if WY_STATIC_CPL > 2
+    v.a.z = element_f32_at(in_.convolution + (uint64_t(ch0 + 2u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#endif
+#if WY_STATIC_CPL > 3
+    v.a.w = element_f32_at(in_.convolution + (uint64_t(ch0 + 3u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#endif
+#if WY_STATIC_CPL > 4
+    v.b.x = element_f32_at(in_.convolution + (uint64_t(ch0 + 4u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#endif
+#if WY_STATIC_CPL > 5
+    v.b.y = element_f32_at(in_.convolution + (uint64_t(ch0 + 5u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#endif
+#if WY_STATIC_CPL > 6
+    v.b.z = element_f32_at(in_.convolution + (uint64_t(ch0 + 6u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#endif
+#if WY_STATIC_CPL > 7
+    v.b.w = element_f32_at(in_.convolution + (uint64_t(ch0 + 7u) * SEISMIC_CONVOLUTION_STRIDE_0 + tap_off) * 4ul);
+#endif
+    return v;
 }
+
+wy_conv_window wy_load_conv_window(recurrent_inputs in_, uint ch0) {
+    wy_conv_window w;
+    w.t0 = wy_load_conv_tap(in_, ch0, 0u);
+#if SEISMIC_STATIC_C > 1
+    w.t1 = wy_load_conv_tap(in_, ch0, 1u);
+#endif
+#if SEISMIC_STATIC_C > 2
+    w.t2 = wy_load_conv_tap(in_, ch0, 2u);
+#endif
+#if SEISMIC_STATIC_C > 3
+    w.t3 = wy_load_conv_tap(in_, ch0, 3u);
+#endif
+#if SEISMIC_STATIC_C > 4
+    w.t4 = wy_load_conv_tap(in_, ch0, 4u);
+#endif
+#if SEISMIC_STATIC_C > 5
+    w.t5 = wy_load_conv_tap(in_, ch0, 5u);
+#endif
+#if SEISMIC_STATIC_C > 6
+    w.t6 = wy_load_conv_tap(in_, ch0, 6u);
+#endif
+#if SEISMIC_STATIC_C > 7
+    w.t7 = wy_load_conv_tap(in_, ch0, 7u);
+#endif
+    return w;
+}
+
+recurrent_lane_vec wy_load_raw_lane(recurrent_inputs in_, recurrent_slot slot, int pos, uint ch0, bool fast_vec) {
+    recurrent_lane_vec v = recurrent_lane_zero();
+#if WY_STATIC_CPL == 4
+    if (fast_vec && pos >= 0 && ELEMENT_BYTES(ACTIVATION_A) == 2u
+        && (((in_.projection + (uint64_t(slot.lo + pos) * SEISMIC_PROJECTION_STRIDE_0 + uint64_t(ch0)) * 2ul) & 7ul) == 0ul)) {
+        const uvec2 w = element_uvec2_at(in_.projection
+            + (uint64_t(slot.lo + pos) * SEISMIC_PROJECTION_STRIDE_0 + uint64_t(ch0)) * 2ul);
+        const vec2 p0 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(w.x) : seismic_unpack_f16x2(w.x);
+        const vec2 p1 = ACTIVATION_A == ELEMENT_BF16 ? seismic_unpack_bf16x2(w.y) : seismic_unpack_f16x2(w.y);
+        v.a = vec4(p0, p1);
+        return v;
+    }
+#endif
+    v.a.x = recurrent_raw_input(in_, slot, pos, ch0 + 0u);
+#if WY_STATIC_CPL > 1
+    v.a.y = recurrent_raw_input(in_, slot, pos, ch0 + 1u);
+#endif
+#if WY_STATIC_CPL > 2
+    v.a.z = recurrent_raw_input(in_, slot, pos, ch0 + 2u);
+#endif
+#if WY_STATIC_CPL > 3
+    v.a.w = recurrent_raw_input(in_, slot, pos, ch0 + 3u);
+#endif
+#if WY_STATIC_CPL > 4
+    v.b.x = recurrent_raw_input(in_, slot, pos, ch0 + 4u);
+#endif
+#if WY_STATIC_CPL > 5
+    v.b.y = recurrent_raw_input(in_, slot, pos, ch0 + 5u);
+#endif
+#if WY_STATIC_CPL > 6
+    v.b.z = recurrent_raw_input(in_, slot, pos, ch0 + 6u);
+#endif
+#if WY_STATIC_CPL > 7
+    v.b.w = recurrent_raw_input(in_, slot, pos, ch0 + 7u);
+#endif
+    return v;
+}
+
+wy_conv_window wy_init_input_window(recurrent_inputs in_, recurrent_slot slot, int local_pos, uint frow, int pcount, uint ch0) {
+    wy_conv_window inp;
+    const bool live = int(frow) < pcount;
+    inp.t0 = (live && SEISMIC_STATIC_C > 1) ? wy_load_raw_lane(in_, slot, local_pos + 0 - (SEISMIC_STATIC_C - 1), ch0, false) : recurrent_lane_zero();
+#if SEISMIC_STATIC_C > 1
+    inp.t1 = (live && SEISMIC_STATIC_C > 2) ? wy_load_raw_lane(in_, slot, local_pos + 1 - (SEISMIC_STATIC_C - 1), ch0, false) : recurrent_lane_zero();
+#endif
+#if SEISMIC_STATIC_C > 2
+    inp.t2 = (live && SEISMIC_STATIC_C > 3) ? wy_load_raw_lane(in_, slot, local_pos + 2 - (SEISMIC_STATIC_C - 1), ch0, false) : recurrent_lane_zero();
+#endif
+#if SEISMIC_STATIC_C > 3
+    inp.t3 = (live && SEISMIC_STATIC_C > 4) ? wy_load_raw_lane(in_, slot, local_pos + 3 - (SEISMIC_STATIC_C - 1), ch0, false) : recurrent_lane_zero();
+#endif
+#if SEISMIC_STATIC_C > 4
+    inp.t4 = (live && SEISMIC_STATIC_C > 5) ? wy_load_raw_lane(in_, slot, local_pos + 4 - (SEISMIC_STATIC_C - 1), ch0, false) : recurrent_lane_zero();
+#endif
+#if SEISMIC_STATIC_C > 5
+    inp.t5 = (live && SEISMIC_STATIC_C > 6) ? wy_load_raw_lane(in_, slot, local_pos + 5 - (SEISMIC_STATIC_C - 1), ch0, false) : recurrent_lane_zero();
+#endif
+#if SEISMIC_STATIC_C > 6
+    inp.t6 = (live && SEISMIC_STATIC_C > 7) ? wy_load_raw_lane(in_, slot, local_pos + 6 - (SEISMIC_STATIC_C - 1), ch0, false) : recurrent_lane_zero();
+#endif
+#if SEISMIC_STATIC_C > 7
+    inp.t7 = recurrent_lane_zero();
+#endif
+    return inp;
+}
+
+void wy_window_set_last(inout wy_conv_window inp, recurrent_lane_vec v) {
+#if SEISMIC_STATIC_C == 1
+    inp.t0 = v;
+#elif SEISMIC_STATIC_C == 2
+    inp.t1 = v;
+#elif SEISMIC_STATIC_C == 3
+    inp.t2 = v;
+#elif SEISMIC_STATIC_C == 4
+    inp.t3 = v;
+#elif SEISMIC_STATIC_C == 5
+    inp.t4 = v;
+#elif SEISMIC_STATIC_C == 6
+    inp.t5 = v;
+#elif SEISMIC_STATIC_C == 7
+    inp.t6 = v;
+#else
+    inp.t7 = v;
+#endif
+}
+
+recurrent_lane_vec wy_lane_mul(recurrent_lane_vec w, recurrent_lane_vec x) {
+    recurrent_lane_vec o = recurrent_lane_zero();
+    o.a = w.a * x.a;
+#if WY_STATIC_CPL > 4
+    o.b = w.b * x.b;
+#endif
+    return o;
+}
+
+recurrent_lane_vec wy_lane_fma(recurrent_lane_vec w, recurrent_lane_vec x, recurrent_lane_vec acc) {
+    recurrent_lane_vec o = acc;
+    o.a.x = seismic_fma_rn(w.a.x, x.a.x, acc.a.x);
+#if WY_STATIC_CPL > 1
+    o.a.y = seismic_fma_rn(w.a.y, x.a.y, acc.a.y);
+#endif
+#if WY_STATIC_CPL > 2
+    o.a.z = seismic_fma_rn(w.a.z, x.a.z, acc.a.z);
+#endif
+#if WY_STATIC_CPL > 3
+    o.a.w = seismic_fma_rn(w.a.w, x.a.w, acc.a.w);
+#endif
+#if WY_STATIC_CPL > 4
+    o.b.x = seismic_fma_rn(w.b.x, x.b.x, acc.b.x);
+#endif
+#if WY_STATIC_CPL > 5
+    o.b.y = seismic_fma_rn(w.b.y, x.b.y, acc.b.y);
+#endif
+#if WY_STATIC_CPL > 6
+    o.b.z = seismic_fma_rn(w.b.z, x.b.z, acc.b.z);
+#endif
+#if WY_STATIC_CPL > 7
+    o.b.w = seismic_fma_rn(w.b.w, x.b.w, acc.b.w);
+#endif
+    return o;
+}
+
+recurrent_lane_vec wy_window_convolve_silu(wy_conv_window w, wy_conv_window inp, bool live) {
+    if (!live)
+        return recurrent_lane_zero();
+#if SEISMIC_STATIC_C == 1
+    recurrent_lane_vec s = wy_lane_mul(w.t0, inp.t0);
+#elif SEISMIC_STATIC_C == 2
+    recurrent_lane_vec s = wy_lane_mul(w.t1, inp.t1);
+    s = wy_lane_fma(w.t0, inp.t0, s);
+#elif SEISMIC_STATIC_C == 3
+    recurrent_lane_vec s = wy_lane_mul(w.t2, inp.t2);
+    s = wy_lane_fma(w.t0, inp.t0, s);
+    s = wy_lane_fma(w.t1, inp.t1, s);
+#elif SEISMIC_STATIC_C == 4
+    recurrent_lane_vec s = wy_lane_mul(w.t3, inp.t3);
+    s = wy_lane_fma(w.t0, inp.t0, s);
+    s = wy_lane_fma(w.t1, inp.t1, s);
+    s = wy_lane_fma(w.t2, inp.t2, s);
+#elif SEISMIC_STATIC_C == 5
+    recurrent_lane_vec s = wy_lane_mul(w.t4, inp.t4);
+    s = wy_lane_fma(w.t0, inp.t0, s);
+    s = wy_lane_fma(w.t1, inp.t1, s);
+    s = wy_lane_fma(w.t2, inp.t2, s);
+    s = wy_lane_fma(w.t3, inp.t3, s);
+#elif SEISMIC_STATIC_C == 6
+    recurrent_lane_vec s = wy_lane_mul(w.t5, inp.t5);
+    s = wy_lane_fma(w.t0, inp.t0, s);
+    s = wy_lane_fma(w.t1, inp.t1, s);
+    s = wy_lane_fma(w.t2, inp.t2, s);
+    s = wy_lane_fma(w.t3, inp.t3, s);
+    s = wy_lane_fma(w.t4, inp.t4, s);
+#elif SEISMIC_STATIC_C == 7
+    recurrent_lane_vec s = wy_lane_mul(w.t6, inp.t6);
+    s = wy_lane_fma(w.t0, inp.t0, s);
+    s = wy_lane_fma(w.t1, inp.t1, s);
+    s = wy_lane_fma(w.t2, inp.t2, s);
+    s = wy_lane_fma(w.t3, inp.t3, s);
+    s = wy_lane_fma(w.t4, inp.t4, s);
+    s = wy_lane_fma(w.t5, inp.t5, s);
+#else
+    recurrent_lane_vec s = wy_lane_mul(w.t7, inp.t7);
+    s = wy_lane_fma(w.t0, inp.t0, s);
+    s = wy_lane_fma(w.t1, inp.t1, s);
+    s = wy_lane_fma(w.t2, inp.t2, s);
+    s = wy_lane_fma(w.t3, inp.t3, s);
+    s = wy_lane_fma(w.t4, inp.t4, s);
+    s = wy_lane_fma(w.t5, inp.t5, s);
+    s = wy_lane_fma(w.t6, inp.t6, s);
+#endif
+    recurrent_lane_vec o = recurrent_lane_zero();
+    o.a.x = seismic_div_rn(s.a.x, 1.0 + exp(-s.a.x));
+#if WY_STATIC_CPL > 1
+    o.a.y = seismic_div_rn(s.a.y, 1.0 + exp(-s.a.y));
+#endif
+#if WY_STATIC_CPL > 2
+    o.a.z = seismic_div_rn(s.a.z, 1.0 + exp(-s.a.z));
+#endif
+#if WY_STATIC_CPL > 3
+    o.a.w = seismic_div_rn(s.a.w, 1.0 + exp(-s.a.w));
+#endif
+#if WY_STATIC_CPL > 4
+    o.b.x = seismic_div_rn(s.b.x, 1.0 + exp(-s.b.x));
+#endif
+#if WY_STATIC_CPL > 5
+    o.b.y = seismic_div_rn(s.b.y, 1.0 + exp(-s.b.y));
+#endif
+#if WY_STATIC_CPL > 6
+    o.b.z = seismic_div_rn(s.b.z, 1.0 + exp(-s.b.z));
+#endif
+#if WY_STATIC_CPL > 7
+    o.b.w = seismic_div_rn(s.b.w, 1.0 + exp(-s.b.w));
+#endif
+    return o;
+}
+
+void wy_window_shift(inout wy_conv_window inp) {
+#if SEISMIC_STATIC_C > 1
+    inp.t0 = inp.t1;
+#endif
+#if SEISMIC_STATIC_C > 2
+    inp.t1 = inp.t2;
+#endif
+#if SEISMIC_STATIC_C > 3
+    inp.t2 = inp.t3;
+#endif
+#if SEISMIC_STATIC_C > 4
+    inp.t3 = inp.t4;
+#endif
+#if SEISMIC_STATIC_C > 5
+    inp.t4 = inp.t5;
+#endif
+#if SEISMIC_STATIC_C > 6
+    inp.t5 = inp.t6;
+#endif
+#if SEISMIC_STATIC_C > 7
+    inp.t6 = inp.t7;
+#endif
+}
+
+void wy_prepare_store_sh_qk(uint sh_base, inout recurrent_lane_vec vals, float inv) {
+    vals.a *= inv;
+#if WY_STATIC_CPL > 4
+    vals.b *= inv;
+#endif
+#if WY_STATIC_CPL == 4
+    seismic_shared_uvec4[sh_base / 4u] = floatBitsToUint(vals.a);
+#else
+    seismic_shared_f32[sh_base + 0u] = vals.a.x;
+#if WY_STATIC_CPL > 1
+    seismic_shared_f32[sh_base + 1u] = vals.a.y;
+#endif
+#if WY_STATIC_CPL > 2
+    seismic_shared_f32[sh_base + 2u] = vals.a.z;
+#endif
+#if WY_STATIC_CPL > 3
+    seismic_shared_f32[sh_base + 3u] = vals.a.w;
+#endif
+#if WY_STATIC_CPL > 4
+    seismic_shared_f32[sh_base + 4u] = vals.b.x;
+#endif
+#if WY_STATIC_CPL > 5
+    seismic_shared_f32[sh_base + 5u] = vals.b.y;
+#endif
+#if WY_STATIC_CPL > 6
+    seismic_shared_f32[sh_base + 6u] = vals.b.z;
+#endif
+#if WY_STATIC_CPL > 7
+    seismic_shared_f32[sh_base + 7u] = vals.b.w;
+#endif
+#endif
+}
+
+// Forward-substitute one column `l16` of `(I + A)^-1 diag(beta)` in pure
+// scalar registers (zero `Function`-class arrays for LLPC #716).
+void wy_invert_tri16(uint sys_base, float b, uint l16) {
+#define WY_TRI_A(R, K, XK) _v = seismic_fma_rn(-seismic_shared_f32[sys_base + (R) * 17u + (K)], (XK), _v)
+    float x0 = (0u == l16) ? 1.0 : 0.0;
+    float _v;
+    _v = (1u == l16) ? 1.0 : 0.0; WY_TRI_A(1u, 0u, x0); float x1 = _v;
+    _v = (2u == l16) ? 1.0 : 0.0; WY_TRI_A(2u, 0u, x0); WY_TRI_A(2u, 1u, x1); float x2 = _v;
+    _v = (3u == l16) ? 1.0 : 0.0; WY_TRI_A(3u, 0u, x0); WY_TRI_A(3u, 1u, x1); WY_TRI_A(3u, 2u, x2); float x3 = _v;
+    _v = (4u == l16) ? 1.0 : 0.0; WY_TRI_A(4u, 0u, x0); WY_TRI_A(4u, 1u, x1); WY_TRI_A(4u, 2u, x2); WY_TRI_A(4u, 3u, x3); float x4 = _v;
+    _v = (5u == l16) ? 1.0 : 0.0; WY_TRI_A(5u, 0u, x0); WY_TRI_A(5u, 1u, x1); WY_TRI_A(5u, 2u, x2); WY_TRI_A(5u, 3u, x3); WY_TRI_A(5u, 4u, x4); float x5 = _v;
+    _v = (6u == l16) ? 1.0 : 0.0; WY_TRI_A(6u, 0u, x0); WY_TRI_A(6u, 1u, x1); WY_TRI_A(6u, 2u, x2); WY_TRI_A(6u, 3u, x3); WY_TRI_A(6u, 4u, x4); WY_TRI_A(6u, 5u, x5); float x6 = _v;
+    _v = (7u == l16) ? 1.0 : 0.0; WY_TRI_A(7u, 0u, x0); WY_TRI_A(7u, 1u, x1); WY_TRI_A(7u, 2u, x2); WY_TRI_A(7u, 3u, x3); WY_TRI_A(7u, 4u, x4); WY_TRI_A(7u, 5u, x5); WY_TRI_A(7u, 6u, x6); float x7 = _v;
+    _v = (8u == l16) ? 1.0 : 0.0; WY_TRI_A(8u, 0u, x0); WY_TRI_A(8u, 1u, x1); WY_TRI_A(8u, 2u, x2); WY_TRI_A(8u, 3u, x3); WY_TRI_A(8u, 4u, x4); WY_TRI_A(8u, 5u, x5); WY_TRI_A(8u, 6u, x6); WY_TRI_A(8u, 7u, x7); float x8 = _v;
+    _v = (9u == l16) ? 1.0 : 0.0; WY_TRI_A(9u, 0u, x0); WY_TRI_A(9u, 1u, x1); WY_TRI_A(9u, 2u, x2); WY_TRI_A(9u, 3u, x3); WY_TRI_A(9u, 4u, x4); WY_TRI_A(9u, 5u, x5); WY_TRI_A(9u, 6u, x6); WY_TRI_A(9u, 7u, x7); WY_TRI_A(9u, 8u, x8); float x9 = _v;
+    _v = (10u == l16) ? 1.0 : 0.0; WY_TRI_A(10u, 0u, x0); WY_TRI_A(10u, 1u, x1); WY_TRI_A(10u, 2u, x2); WY_TRI_A(10u, 3u, x3); WY_TRI_A(10u, 4u, x4); WY_TRI_A(10u, 5u, x5); WY_TRI_A(10u, 6u, x6); WY_TRI_A(10u, 7u, x7); WY_TRI_A(10u, 8u, x8); WY_TRI_A(10u, 9u, x9); float x10 = _v;
+    _v = (11u == l16) ? 1.0 : 0.0; WY_TRI_A(11u, 0u, x0); WY_TRI_A(11u, 1u, x1); WY_TRI_A(11u, 2u, x2); WY_TRI_A(11u, 3u, x3); WY_TRI_A(11u, 4u, x4); WY_TRI_A(11u, 5u, x5); WY_TRI_A(11u, 6u, x6); WY_TRI_A(11u, 7u, x7); WY_TRI_A(11u, 8u, x8); WY_TRI_A(11u, 9u, x9); WY_TRI_A(11u, 10u, x10); float x11 = _v;
+    _v = (12u == l16) ? 1.0 : 0.0; WY_TRI_A(12u, 0u, x0); WY_TRI_A(12u, 1u, x1); WY_TRI_A(12u, 2u, x2); WY_TRI_A(12u, 3u, x3); WY_TRI_A(12u, 4u, x4); WY_TRI_A(12u, 5u, x5); WY_TRI_A(12u, 6u, x6); WY_TRI_A(12u, 7u, x7); WY_TRI_A(12u, 8u, x8); WY_TRI_A(12u, 9u, x9); WY_TRI_A(12u, 10u, x10); WY_TRI_A(12u, 11u, x11); float x12 = _v;
+    _v = (13u == l16) ? 1.0 : 0.0; WY_TRI_A(13u, 0u, x0); WY_TRI_A(13u, 1u, x1); WY_TRI_A(13u, 2u, x2); WY_TRI_A(13u, 3u, x3); WY_TRI_A(13u, 4u, x4); WY_TRI_A(13u, 5u, x5); WY_TRI_A(13u, 6u, x6); WY_TRI_A(13u, 7u, x7); WY_TRI_A(13u, 8u, x8); WY_TRI_A(13u, 9u, x9); WY_TRI_A(13u, 10u, x10); WY_TRI_A(13u, 11u, x11); WY_TRI_A(13u, 12u, x12); float x13 = _v;
+    _v = (14u == l16) ? 1.0 : 0.0; WY_TRI_A(14u, 0u, x0); WY_TRI_A(14u, 1u, x1); WY_TRI_A(14u, 2u, x2); WY_TRI_A(14u, 3u, x3); WY_TRI_A(14u, 4u, x4); WY_TRI_A(14u, 5u, x5); WY_TRI_A(14u, 6u, x6); WY_TRI_A(14u, 7u, x7); WY_TRI_A(14u, 8u, x8); WY_TRI_A(14u, 9u, x9); WY_TRI_A(14u, 10u, x10); WY_TRI_A(14u, 11u, x11); WY_TRI_A(14u, 12u, x12); WY_TRI_A(14u, 13u, x13); float x14 = _v;
+    _v = (15u == l16) ? 1.0 : 0.0; WY_TRI_A(15u, 0u, x0); WY_TRI_A(15u, 1u, x1); WY_TRI_A(15u, 2u, x2); WY_TRI_A(15u, 3u, x3); WY_TRI_A(15u, 4u, x4); WY_TRI_A(15u, 5u, x5); WY_TRI_A(15u, 6u, x6); WY_TRI_A(15u, 7u, x7); WY_TRI_A(15u, 8u, x8); WY_TRI_A(15u, 9u, x9); WY_TRI_A(15u, 10u, x10); WY_TRI_A(15u, 11u, x11); WY_TRI_A(15u, 12u, x12); WY_TRI_A(15u, 13u, x13); WY_TRI_A(15u, 14u, x14); float x15 = _v;
+#undef WY_TRI_A
+    seismic_shared_f32[sys_base + 0u * 17u + l16] = x0 * b;
+    seismic_shared_f32[sys_base + 1u * 17u + l16] = x1 * b;
+    seismic_shared_f32[sys_base + 2u * 17u + l16] = x2 * b;
+    seismic_shared_f32[sys_base + 3u * 17u + l16] = x3 * b;
+    seismic_shared_f32[sys_base + 4u * 17u + l16] = x4 * b;
+    seismic_shared_f32[sys_base + 5u * 17u + l16] = x5 * b;
+    seismic_shared_f32[sys_base + 6u * 17u + l16] = x6 * b;
+    seismic_shared_f32[sys_base + 7u * 17u + l16] = x7 * b;
+    seismic_shared_f32[sys_base + 8u * 17u + l16] = x8 * b;
+    seismic_shared_f32[sys_base + 9u * 17u + l16] = x9 * b;
+    seismic_shared_f32[sys_base + 10u * 17u + l16] = x10 * b;
+    seismic_shared_f32[sys_base + 11u * 17u + l16] = x11 * b;
+    seismic_shared_f32[sys_base + 12u * 17u + l16] = x12 * b;
+    seismic_shared_f32[sys_base + 13u * 17u + l16] = x13 * b;
+    seismic_shared_f32[sys_base + 14u * 17u + l16] = x14 * b;
+    seismic_shared_f32[sys_base + 15u * 17u + l16] = x15 * b;
+}
+
+// Macro-inlined WY prepare body so all `barrier()`, `subgroupBarrier()`,
+// `REDUCE_SUBGROUP_SUM_F32_INLINE`, and shuffles stay in the entry function
+// under `inline_calls = false` (Windows `AMD_PROPRIETARY` LLPC, Issue #716).
+#define CHUNK_WY_PREPARE(PIECES_ARG) \
+    do { \
+        const uint64_t _cwp_pieces = (PIECES_ARG); \
+        const recurrent_inputs _cwp_in = recurrent_inputs_of(); \
+        const uint _cwp_pid = gl_WorkGroupID.x; \
+        const uint _cwp_kh = gl_WorkGroupID.y; \
+        uint _cwp_rem = _cwp_pid; \
+        recurrent_slot _cwp_slot; \
+        int _cwp_pfirst = 0; \
+        int _cwp_pcount = 0; \
+        bool _cwp_owned = false; \
+        for (uint64_t _cwp_s = 0ul; _cwp_s < SEISMIC_DIM_B && !_cwp_owned; ++_cwp_s) { \
+            const recurrent_slot _cwp_cand = recurrent_slot_of(_cwp_s); \
+            const uint _cwp_cnt = wy_scratch_pieces(_cwp_cand); \
+            if (_cwp_rem < _cwp_cnt) { \
+                _cwp_slot = _cwp_cand; \
+                _cwp_pfirst = _cwp_cand.lo + int(_cwp_rem * WY_PIECE); \
+                _cwp_pcount = min(int(WY_PIECE), _cwp_cand.lo + _cwp_cand.stop - _cwp_pfirst); \
+                _cwp_owned = true; \
+            } else { \
+                _cwp_rem -= _cwp_cnt; \
+            } \
+        } \
+        if (!_cwp_owned) \
+            break; \
+        const uint _cwp_W = RECURRENT_W; \
+        const uint _cwp_parts = 2u + WY_GROUP; \
+        const uint _cwp_rrun = _cwp_parts <= 4u ? 8u : 16u; \
+        const uint _cwp_runs = WY_PIECE / _cwp_rrun; \
+        const uint _cwp_sg = SEISMIC_SUBGROUP; \
+        const uint _cwp_lane = SEISMIC_LANE; \
+        const uint _cwp_thread = SEISMIC_THREAD; \
+        const uint _cwp_col = _cwp_lane * uint(WY_STATIC_CPL); \
+        const uint64_t _cwp_ops = wy_operands_at(_cwp_pieces, _cwp_pid, _cwp_kh); \
+        for (uint _cwp_item = _cwp_sg; _cwp_item < _cwp_parts * _cwp_runs; _cwp_item += 8u) { \
+            const uint _cwp_part = _cwp_item % _cwp_parts; \
+            const uint _cwp_frow = _cwp_rrun * (_cwp_item / _cwp_parts); \
+            const uint _cwp_ch0 = (_cwp_part == 0u ? _cwp_kh * _cwp_W \
+                : _cwp_part == 1u                  ? (RECURRENT_NK + _cwp_kh) * _cwp_W \
+                                                   : (2u * RECURRENT_NK + wy_member_head(_cwp_in, _cwp_kh, _cwp_part - 2u)) * _cwp_W) \
+                + _cwp_col; \
+            const wy_conv_window _cwp_w = wy_load_conv_window(_cwp_in, _cwp_ch0); \
+            const int _cwp_local = _cwp_pfirst - _cwp_slot.lo + int(_cwp_frow); \
+            wy_conv_window _cwp_inp = wy_init_input_window(_cwp_in, _cwp_slot, _cwp_local, _cwp_frow, _cwp_pcount, _cwp_ch0); \
+            const uint64_t _cwp_vdst = _cwp_part < 2u \
+                ? 0ul \
+                : wy_record_at(_cwp_pieces, _cwp_pid, wy_member_head(_cwp_in, _cwp_kh, _cwp_part - 2u)) + WY_RECORD_V; \
+            const float _cwp_scale = _cwp_part == 0u ? inversesqrt(float(_cwp_W)) : 1.0; \
+            for (uint _cwp_i = 0u; _cwp_i < _cwp_rrun; ++_cwp_i) { \
+                const uint _cwp_t = _cwp_frow + _cwp_i; \
+                const bool _cwp_live = int(_cwp_t) < _cwp_pcount; \
+                wy_window_set_last(_cwp_inp, _cwp_live \
+                    ? wy_load_raw_lane(_cwp_in, _cwp_slot, _cwp_local + int(_cwp_i), _cwp_ch0, true) \
+                    : recurrent_lane_zero()); \
+                recurrent_lane_vec _cwp_vals = wy_window_convolve_silu(_cwp_w, _cwp_inp, _cwp_live); \
+                const float _cwp_sq = recurrent_lane_dot(_cwp_vals, _cwp_vals); \
+                wy_window_shift(_cwp_inp); \
+                if (_cwp_part < 2u) { \
+                    float _cwp_tot; \
+                    REDUCE_SUBGROUP_SUM_F32_INLINE(_cwp_sq, _cwp_tot); \
+                    const float _cwp_inv = _cwp_live ? inversesqrt(_cwp_tot + _cwp_in.epsilon) * _cwp_scale : 0.0; \
+                    const uint _cwp_sh = (_cwp_part == 0u ? WY_SH_Q : WY_SH_K) + _cwp_t * WY_SH_Q_STRIDE + _cwp_col; \
+                    wy_prepare_store_sh_qk(_cwp_sh, _cwp_vals, _cwp_inv); \
+                    const uint64_t _cwp_oprow = _cwp_ops + uint64_t(_cwp_t * WY_OPERAND_WIDTH + _cwp_col) * 2ul; \
+                    if (_cwp_part == 0u) { \
+                        wy_store_f16_span(_cwp_oprow, _cwp_vals); \
+                    } else { \
+                        wy_store_f16_split_span(_cwp_oprow + uint64_t(_cwp_W) * 2ul, _cwp_oprow + uint64_t(2u * _cwp_W) * 2ul, _cwp_vals); \
+                    } \
+                } else { \
+                    wy_store_f16_span(_cwp_vdst + uint64_t(_cwp_t * _cwp_W + _cwp_col) * 2ul, _cwp_vals); \
+                } \
+            } \
+        } \
+        if (_cwp_sg < (WY_GROUP + 1u) / 2u) { \
+            const uint _cwp_mem = _cwp_thread / WY_PIECE; \
+            const uint _cwp_t = _cwp_thread % WY_PIECE; \
+            float _cwp_ld = 0.0, _cwp_b = 0.0; \
+            if (_cwp_mem < WY_GROUP && int(_cwp_t) < _cwp_pcount) { \
+                float _cwp_dummy; \
+                recurrent_gates(_cwp_in, uint64_t(_cwp_pfirst + int(_cwp_t)), wy_member_head(_cwp_in, _cwp_kh, _cwp_mem), _cwp_b, _cwp_ld, _cwp_dummy); \
+            } \
+            const uint _cwp_hbase = _cwp_lane & 16u; \
+            [[unroll]] for (uint _cwp_off = 1u; _cwp_off < WY_PIECE; _cwp_off <<= 1u) { \
+                const float _cwp_up = seismic_shuffle(_cwp_ld, _cwp_hbase | ((_cwp_t >= _cwp_off) ? (_cwp_t - _cwp_off) : 0u)); \
+                if (_cwp_t >= _cwp_off) \
+                    _cwp_ld += _cwp_up; \
+            } \
+            if (_cwp_mem < WY_GROUP) { \
+                seismic_shared_f32[WY_SH_CUM + _cwp_mem * WY_PIECE + _cwp_t] = _cwp_ld; \
+                seismic_shared_f32[WY_SH_BETA + _cwp_mem * WY_PIECE + _cwp_t] = _cwp_b; \
+            } \
+        } \
+        barrier(); \
+        { \
+            const uint _cwp_t = _cwp_thread / WY_PIECE; \
+            const uint _cwp_s = _cwp_thread % WY_PIECE; \
+            vec4 _cwp_kk = vec4(0.0), _cwp_qk = vec4(0.0); \
+            if (_cwp_s <= _cwp_t && int(_cwp_t) < _cwp_pcount) { \
+                const uint _cwp_kt4 = (WY_SH_K + _cwp_t * WY_SH_Q_STRIDE) / 4u; \
+                const uint _cwp_ks4 = (WY_SH_K + _cwp_s * WY_SH_Q_STRIDE) / 4u; \
+                const uint _cwp_qt4 = (WY_SH_Q + _cwp_t * WY_SH_Q_STRIDE) / 4u; \
+                for (uint _cwp_c4 = 0u; _cwp_c4 < _cwp_W / 4u; ++_cwp_c4) { \
+                    const vec4 _cwp_ksv = uintBitsToFloat(seismic_shared_uvec4[_cwp_ks4 + _cwp_c4]); \
+                    const vec4 _cwp_ktv = uintBitsToFloat(seismic_shared_uvec4[_cwp_kt4 + _cwp_c4]); \
+                    const vec4 _cwp_qtv = uintBitsToFloat(seismic_shared_uvec4[_cwp_qt4 + _cwp_c4]); \
+                    _cwp_kk = fma(_cwp_ktv, _cwp_ksv, _cwp_kk); \
+                    _cwp_qk = fma(_cwp_qtv, _cwp_ksv, _cwp_qk); \
+                } \
+            } \
+            const float _cwp_kdot = (_cwp_kk.x + _cwp_kk.y) + (_cwp_kk.z + _cwp_kk.w); \
+            const float _cwp_qdot = (_cwp_qk.x + _cwp_qk.y) + (_cwp_qk.z + _cwp_qk.w); \
+            [[unroll]] for (uint _cwp_mem = 0u; _cwp_mem < WY_GROUP; ++_cwp_mem) { \
+                const uint _cwp_cbase = WY_SH_CUM + _cwp_mem * WY_PIECE; \
+                const float _cwp_gt = seismic_shared_f32[_cwp_cbase + _cwp_t]; \
+                const float _cwp_gs = seismic_shared_f32[_cwp_cbase + _cwp_s]; \
+                const float _cwp_dec = (_cwp_s <= _cwp_t && int(_cwp_t) < _cwp_pcount) ? (_cwp_s < _cwp_t ? exp(_cwp_gt - _cwp_gs) : 1.0) : 0.0; \
+                const float _cwp_b = seismic_shared_f32[WY_SH_BETA + _cwp_mem * WY_PIECE + _cwp_t]; \
+                seismic_shared_f32[WY_SH_SYS + (_cwp_mem * WY_PIECE + _cwp_t) * 17u + _cwp_s] = _cwp_s < _cwp_t ? _cwp_b * _cwp_dec * _cwp_kdot : 0.0; \
+                const uint64_t _cwp_rec = wy_record_at(_cwp_pieces, _cwp_pid, wy_member_head(_cwp_in, _cwp_kh, _cwp_mem)); \
+                const float _cwp_dval = (_cwp_s <= _cwp_t && int(_cwp_t) < _cwp_pcount) ? _cwp_dec * _cwp_qdot : 0.0; \
+                const float _cwp_dpeer = subgroupShuffleXor(_cwp_dval, 1u); \
+                if ((_cwp_s & 1u) == 0u) \
+                    element_u32_put(_cwp_rec + WY_RECORD_D + uint64_t(_cwp_t * WY_PIECE + _cwp_s) * 2ul, packHalf2x16(vec2(_cwp_dval, _cwp_dpeer))); \
+                if (_cwp_thread < WY_PIECE) { \
+                    const float _cwp_last = seismic_shared_f32[_cwp_cbase + WY_PIECE - 1u]; \
+                    const uint64_t _cwp_gdst = _cwp_rec + WY_RECORD_GATES; \
+                    element_f32_put(_cwp_gdst + uint64_t(_cwp_s) * 4ul, exp(_cwp_gs)); \
+                    element_f32_put(_cwp_gdst + uint64_t(WY_PIECE + _cwp_s) * 4ul, exp(_cwp_last - _cwp_gs)); \
+                    if (_cwp_s == 0u) \
+                        element_f32_put(_cwp_gdst + uint64_t(2u * WY_PIECE) * 4ul, exp(_cwp_last)); \
+                } \
+            } \
+        } \
+        barrier(); \
+        const uint _cwp_mem = _cwp_thread / WY_PIECE; \
+        const uint _cwp_l16 = _cwp_thread % WY_PIECE; \
+        if (_cwp_mem < WY_GROUP) { \
+            const float _cwp_b = seismic_shared_f32[WY_SH_BETA + _cwp_mem * WY_PIECE + _cwp_l16]; \
+            wy_invert_tri16(WY_SH_SYS + _cwp_mem * WY_PIECE * 17u, _cwp_b, _cwp_l16); \
+        } \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        if (_cwp_mem < WY_GROUP) { \
+            const uint64_t _cwp_tbdst = wy_record_at(_cwp_pieces, _cwp_pid, wy_member_head(_cwp_in, _cwp_kh, _cwp_mem)) + WY_RECORD_TB; \
+            const uint _cwp_rbase = WY_SH_SYS + (_cwp_mem * WY_PIECE + _cwp_l16) * 17u; \
+            element_uvec4_put(_cwp_tbdst + uint64_t(_cwp_l16 * 16u) * 2ul, uvec4( \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 0u], seismic_shared_f32[_cwp_rbase + 1u])), \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 2u], seismic_shared_f32[_cwp_rbase + 3u])), \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 4u], seismic_shared_f32[_cwp_rbase + 5u])), \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 6u], seismic_shared_f32[_cwp_rbase + 7u])))); \
+            element_uvec4_put(_cwp_tbdst + uint64_t(_cwp_l16 * 16u + 8u) * 2ul, uvec4( \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 8u], seismic_shared_f32[_cwp_rbase + 9u])), \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 10u], seismic_shared_f32[_cwp_rbase + 11u])), \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 12u], seismic_shared_f32[_cwp_rbase + 13u])), \
+                packHalf2x16(vec2(seismic_shared_f32[_cwp_rbase + 14u], seismic_shared_f32[_cwp_rbase + 15u])))); \
+        } \
+    } while (false)
 
 #define WY_ROWS uint(SEISMIC_TUNE_ROWS)
 #define WY_QK_PITCH (WY_OPERAND_WIDTH + 8u)
@@ -385,61 +761,130 @@ void chunk_wy_prepare(uint64_t pieces) {
 #define WY_STAGE_TD_CHUNKS (2u * WY_PIECE * WY_PIECE / 8u)
 #define WY_STAGE_GATE_CHUNKS (WY_GATES / 4u)
 #define WY_STAGE_TOTAL (WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS + WY_STAGE_TD_CHUNKS + WY_STAGE_GATE_CHUNKS)
-#define WY_STAGE_PER_THREAD ((WY_STAGE_TOTAL + WY_STAGE_THREADS - 1u) / WY_STAGE_THREADS)
-#define WY_PREFETCH_ENABLE ((((16 * (3 * SEISMIC_STATIC_W / 8) + 16 * (SEISMIC_TUNE_ROWS / 8) + 64 + 9) + (2 * SEISMIC_TUNE_ROWS) - 1) / (2 * SEISMIC_TUNE_ROWS)) <= 8)
+#define WY_STAGE_STATIC_PER_THREAD (((16 * (3 * SEISMIC_STATIC_W / 8) + 16 * (SEISMIC_TUNE_ROWS / 8) + 64 + 9) + (2 * SEISMIC_TUNE_ROWS) - 1) / (2 * SEISMIC_TUNE_ROWS))
+#define WY_PREFETCH_ENABLE (WY_STAGE_STATIC_PER_THREAD <= 8)
 
 #if WY_PREFETCH_ENABLE
+// `#if`-gated register staging buffer (zero `Function`-class arrays for LLPC #716).
 struct wy_stage_buf {
-    uvec4 v[WY_STAGE_PER_THREAD];
+    uvec4 v0;
+#if WY_STAGE_STATIC_PER_THREAD > 1
+    uvec4 v1;
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 2
+    uvec4 v2;
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 3
+    uvec4 v3;
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 4
+    uvec4 v4;
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 5
+    uvec4 v5;
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 6
+    uvec4 v6;
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 7
+    uvec4 v7;
+#endif
 };
+
+uvec4 wy_load_chunk(uint64_t qk_src, uint64_t rec, uint block_row0, uint idx) {
+    if (idx < WY_STAGE_QK_CHUNKS) {
+        const uint t = idx / (WY_OPERAND_WIDTH / 8u);
+        const uint c = 8u * (idx % (WY_OPERAND_WIDTH / 8u));
+        return element_uvec4_at(qk_src + uint64_t(t * WY_OPERAND_WIDTH + c) * 2ul);
+    }
+    if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS) {
+        const uint local = idx - WY_STAGE_QK_CHUNKS;
+        const uint t = local / (WY_ROWS / 8u);
+        const uint c = 8u * (local % (WY_ROWS / 8u));
+        return element_uvec4_at(rec + WY_RECORD_V + uint64_t(t * RECURRENT_W + block_row0 + c) * 2ul);
+    }
+    if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS + WY_STAGE_TD_CHUNKS) {
+        const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS;
+        return element_uvec4_at(rec + WY_RECORD_TB + uint64_t(local) * 16ul);
+    }
+    if (idx < WY_STAGE_TOTAL) {
+        const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS - WY_STAGE_TD_CHUNKS;
+        return element_uvec4_at(rec + WY_RECORD_GATES + uint64_t(local) * 16ul);
+    }
+    return uvec4(0u);
+}
+
+void wy_store_chunk(uint idx, uvec4 val) {
+    if (idx < WY_STAGE_QK_CHUNKS) {
+        const uint t = idx / (WY_OPERAND_WIDTH / 8u);
+        const uint c = 8u * (idx % (WY_OPERAND_WIDTH / 8u));
+        seismic_shared_uvec4[(WY_SCAN_QK + t * WY_QK_PITCH + c) / 8u] = val;
+    } else if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS) {
+        const uint local = idx - WY_STAGE_QK_CHUNKS;
+        const uint t = local / (WY_ROWS / 8u);
+        const uint c = 8u * (local % (WY_ROWS / 8u));
+        seismic_shared_uvec4[(WY_SCAN_V + t * WY_V_PITCH + c) / 8u] = val;
+    } else if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS + WY_STAGE_TD_CHUNKS) {
+        const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS;
+        seismic_shared_uvec4[WY_SCAN_TB / 8u + local] = val;
+    } else if (idx < WY_STAGE_TOTAL) {
+        const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS - WY_STAGE_TD_CHUNKS;
+        seismic_shared_uvec4[WY_SCAN_GATES / 4u + local] = val;
+    }
+}
 
 wy_stage_buf wy_load_piece(uint64_t pieces, uint piece, uint key_head, uint head, uint block_row0) {
     wy_stage_buf buf;
     const uint64_t qk_src = wy_operands_at(pieces, piece, key_head);
     const uint64_t rec = wy_record_at(pieces, piece, head);
-    [[unroll]] for (uint i = 0u; i < WY_STAGE_PER_THREAD; ++i) {
-        const uint idx = SEISMIC_THREAD + i * WY_STAGE_THREADS;
-        buf.v[i] = uvec4(0u);
-        if (idx < WY_STAGE_QK_CHUNKS) {
-            const uint t = idx / (WY_OPERAND_WIDTH / 8u);
-            const uint c = 8u * (idx % (WY_OPERAND_WIDTH / 8u));
-            buf.v[i] = element_uvec4_at(qk_src + uint64_t(t * WY_OPERAND_WIDTH + c) * 2ul);
-        } else if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS) {
-            const uint local = idx - WY_STAGE_QK_CHUNKS;
-            const uint t = local / (WY_ROWS / 8u);
-            const uint c = 8u * (local % (WY_ROWS / 8u));
-            buf.v[i] = element_uvec4_at(rec + WY_RECORD_V + uint64_t(t * RECURRENT_W + block_row0 + c) * 2ul);
-        } else if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS + WY_STAGE_TD_CHUNKS) {
-            const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS;
-            buf.v[i] = element_uvec4_at(rec + WY_RECORD_TB + uint64_t(local) * 16ul);
-        } else if (idx < WY_STAGE_TOTAL) {
-            const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS - WY_STAGE_TD_CHUNKS;
-            buf.v[i] = element_uvec4_at(rec + WY_RECORD_GATES + uint64_t(local) * 16ul);
-        }
-    }
+    buf.v0 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 0u * WY_STAGE_THREADS);
+#if WY_STAGE_STATIC_PER_THREAD > 1
+    buf.v1 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 1u * WY_STAGE_THREADS);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 2
+    buf.v2 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 2u * WY_STAGE_THREADS);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 3
+    buf.v3 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 3u * WY_STAGE_THREADS);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 4
+    buf.v4 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 4u * WY_STAGE_THREADS);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 5
+    buf.v5 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 5u * WY_STAGE_THREADS);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 6
+    buf.v6 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 6u * WY_STAGE_THREADS);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 7
+    buf.v7 = wy_load_chunk(qk_src, rec, block_row0, SEISMIC_THREAD + 7u * WY_STAGE_THREADS);
+#endif
     return buf;
 }
 
 void wy_store_piece(wy_stage_buf buf) {
-    [[unroll]] for (uint i = 0u; i < WY_STAGE_PER_THREAD; ++i) {
-        const uint idx = SEISMIC_THREAD + i * WY_STAGE_THREADS;
-        if (idx < WY_STAGE_QK_CHUNKS) {
-            const uint t = idx / (WY_OPERAND_WIDTH / 8u);
-            const uint c = 8u * (idx % (WY_OPERAND_WIDTH / 8u));
-            seismic_shared_uvec4[(WY_SCAN_QK + t * WY_QK_PITCH + c) / 8u] = buf.v[i];
-        } else if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS) {
-            const uint local = idx - WY_STAGE_QK_CHUNKS;
-            const uint t = local / (WY_ROWS / 8u);
-            const uint c = 8u * (local % (WY_ROWS / 8u));
-            seismic_shared_uvec4[(WY_SCAN_V + t * WY_V_PITCH + c) / 8u] = buf.v[i];
-        } else if (idx < WY_STAGE_QK_CHUNKS + WY_STAGE_V_CHUNKS + WY_STAGE_TD_CHUNKS) {
-            const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS;
-            seismic_shared_uvec4[WY_SCAN_TB / 8u + local] = buf.v[i];
-        } else if (idx < WY_STAGE_TOTAL) {
-            const uint local = idx - WY_STAGE_QK_CHUNKS - WY_STAGE_V_CHUNKS - WY_STAGE_TD_CHUNKS;
-            seismic_shared_uvec4[WY_SCAN_GATES / 4u + local] = buf.v[i];
-        }
-    }
+    wy_store_chunk(SEISMIC_THREAD + 0u * WY_STAGE_THREADS, buf.v0);
+#if WY_STAGE_STATIC_PER_THREAD > 1
+    wy_store_chunk(SEISMIC_THREAD + 1u * WY_STAGE_THREADS, buf.v1);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 2
+    wy_store_chunk(SEISMIC_THREAD + 2u * WY_STAGE_THREADS, buf.v2);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 3
+    wy_store_chunk(SEISMIC_THREAD + 3u * WY_STAGE_THREADS, buf.v3);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 4
+    wy_store_chunk(SEISMIC_THREAD + 4u * WY_STAGE_THREADS, buf.v4);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 5
+    wy_store_chunk(SEISMIC_THREAD + 5u * WY_STAGE_THREADS, buf.v5);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 6
+    wy_store_chunk(SEISMIC_THREAD + 6u * WY_STAGE_THREADS, buf.v6);
+#endif
+#if WY_STAGE_STATIC_PER_THREAD > 7
+    wy_store_chunk(SEISMIC_THREAD + 7u * WY_STAGE_THREADS, buf.v7);
+#endif
 }
 #else
 void wy_stage_piece(uint64_t pieces, uint piece, uint key_head, uint head, uint block_row0) {
@@ -497,342 +942,656 @@ bool wy_split_sg_tile(uint sg_f32, uint sg_hi, uint sg_lo) {
     return wy_exceeds_f16(f0) || wy_exceeds_f16(f1);
 }
 
-void wy_extract_seq_band(MATRIX_FRAGMENT_C state[WY_TILES], uint sg_f32, uint band,
-    out recurrent_state seq_state) {
-    const uint lane = SEISMIC_LANE;
-    const uint col0 = lane * RECURRENT_CPL;
-    seq_state = recurrent_state_zero();
-    [[unroll]] for (uint c = 0u; c < WY_TILES; ++c) {
-        coopMatStore(state[c], seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        [[unroll]] for (uint k = 0u; k < RECURRENT_CPL; ++k) {
-            const uint col = col0 + k;
-            if (col >= 16u * c && col < 16u * (c + 1u)) {
-                const uint local_col = col - 16u * c;
-                recurrent_lane_set(seq_state.r0, k, seismic_shared_f32[sg_f32 + (band + 0u) * 16u + local_col]);
-                recurrent_lane_set(seq_state.r1, k, seismic_shared_f32[sg_f32 + (band + 1u) * 16u + local_col]);
-                recurrent_lane_set(seq_state.r2, k, seismic_shared_f32[sg_f32 + (band + 2u) * 16u + local_col]);
-                recurrent_lane_set(seq_state.r3, k, seismic_shared_f32[sg_f32 + (band + 3u) * 16u + local_col]);
-            }
-        }
-        subgroupBarrier();
-    }
+vec4 wy_fma4(float u, vec4 k, vec4 v, float fac) {
+    return vec4(
+        seismic_fma_rn(u, k.x, v.x * fac),
+        seismic_fma_rn(u, k.y, v.y * fac),
+        seismic_fma_rn(u, k.z, v.z * fac),
+        seismic_fma_rn(u, k.w, v.w * fac));
 }
 
-void wy_store_mixed8(uint64_t mixed, uint64_t idx, float vals[8]) {
+#if WY_PREFETCH_ENABLE
+#define WY_SCAN_PREFETCH_DECL(STAGED_VAR, COUNT_V, PIECES_V, FIRST_G, KH_V, HEAD_V, BROW0_V) \
+    wy_stage_buf STAGED_VAR; \
+    if ((COUNT_V) > 0u) \
+        STAGED_VAR = wy_load_piece((PIECES_V), (FIRST_G), (KH_V), (HEAD_V), (BROW0_V));
+#define WY_SCAN_STAGE_CURRENT(STAGED_VAR, PIECES_V, PIECE_IDX, KH_V, HEAD_V, BROW0_V) \
+    wy_store_piece((STAGED_VAR));
+#define WY_SCAN_PREFETCH_NEXT(STAGED_VAR, LOCAL_V, COUNT_V, PIECES_V, FIRST_G, KH_V, HEAD_V, BROW0_V) \
+    if ((LOCAL_V) + 1u < (COUNT_V)) \
+        (STAGED_VAR) = wy_load_piece((PIECES_V), (FIRST_G) + (LOCAL_V) + 1u, (KH_V), (HEAD_V), (BROW0_V));
+#else
+#define WY_SCAN_PREFETCH_DECL(STAGED_VAR, COUNT_V, PIECES_V, FIRST_G, KH_V, HEAD_V, BROW0_V)
+#define WY_SCAN_STAGE_CURRENT(STAGED_VAR, PIECES_V, PIECE_IDX, KH_V, HEAD_V, BROW0_V) \
+    wy_stage_piece((PIECES_V), (PIECE_IDX), (KH_V), (HEAD_V), (BROW0_V));
+#define WY_SCAN_PREFETCH_NEXT(STAGED_VAR, LOCAL_V, COUNT_V, PIECES_V, FIRST_G, KH_V, HEAD_V, BROW0_V)
+#endif
+
+void wy_extract_tile_band(inout recurrent_state seq, uint sg_f32, uint band, uint tile_c, uint col0) {
+#define WY_ETB_COL(K_LIT) \
+    { \
+        const uint _col = col0 + (K_LIT); \
+        if (_col >= 16u * tile_c && _col < 16u * (tile_c + 1u)) { \
+            const uint _lc = _col - 16u * tile_c; \
+            recurrent_lane_set(seq.r0, (K_LIT), seismic_shared_f32[sg_f32 + (band + 0u) * 16u + _lc]); \
+            recurrent_lane_set(seq.r1, (K_LIT), seismic_shared_f32[sg_f32 + (band + 1u) * 16u + _lc]); \
+            recurrent_lane_set(seq.r2, (K_LIT), seismic_shared_f32[sg_f32 + (band + 2u) * 16u + _lc]); \
+            recurrent_lane_set(seq.r3, (K_LIT), seismic_shared_f32[sg_f32 + (band + 3u) * 16u + _lc]); \
+        } \
+    }
+    WY_ETB_COL(0u)
+#if WY_STATIC_CPL > 1
+    WY_ETB_COL(1u)
+#endif
+#if WY_STATIC_CPL > 2
+    WY_ETB_COL(2u)
+#endif
+#if WY_STATIC_CPL > 3
+    WY_ETB_COL(3u)
+#endif
+#if WY_STATIC_CPL > 4
+    WY_ETB_COL(4u)
+#endif
+#if WY_STATIC_CPL > 5
+    WY_ETB_COL(5u)
+#endif
+#if WY_STATIC_CPL > 6
+    WY_ETB_COL(6u)
+#endif
+#if WY_STATIC_CPL > 7
+    WY_ETB_COL(7u)
+#endif
+#undef WY_ETB_COL
+}
+
+// Statically expanded cooperative-matrix state tiles (1..16 tiles -> W <= 256,
+// zero `Function`-class arrays for LLPC #716).
+#if WY_TILES > 1
+#define WY_STATE_DECL_1 MATRIX_FRAGMENT_C _cws_s1;
+#define WY_STATE_EACH_1(FN) FN(1u, _cws_s1)
+#else
+#define WY_STATE_DECL_1
+#define WY_STATE_EACH_1(FN)
+#endif
+#if WY_TILES > 2
+#define WY_STATE_DECL_2 MATRIX_FRAGMENT_C _cws_s2;
+#define WY_STATE_EACH_2(FN) FN(2u, _cws_s2)
+#else
+#define WY_STATE_DECL_2
+#define WY_STATE_EACH_2(FN)
+#endif
+#if WY_TILES > 3
+#define WY_STATE_DECL_3 MATRIX_FRAGMENT_C _cws_s3;
+#define WY_STATE_EACH_3(FN) FN(3u, _cws_s3)
+#else
+#define WY_STATE_DECL_3
+#define WY_STATE_EACH_3(FN)
+#endif
+#if WY_TILES > 4
+#define WY_STATE_DECL_4 MATRIX_FRAGMENT_C _cws_s4;
+#define WY_STATE_EACH_4(FN) FN(4u, _cws_s4)
+#else
+#define WY_STATE_DECL_4
+#define WY_STATE_EACH_4(FN)
+#endif
+#if WY_TILES > 5
+#define WY_STATE_DECL_5 MATRIX_FRAGMENT_C _cws_s5;
+#define WY_STATE_EACH_5(FN) FN(5u, _cws_s5)
+#else
+#define WY_STATE_DECL_5
+#define WY_STATE_EACH_5(FN)
+#endif
+#if WY_TILES > 6
+#define WY_STATE_DECL_6 MATRIX_FRAGMENT_C _cws_s6;
+#define WY_STATE_EACH_6(FN) FN(6u, _cws_s6)
+#else
+#define WY_STATE_DECL_6
+#define WY_STATE_EACH_6(FN)
+#endif
+#if WY_TILES > 7
+#define WY_STATE_DECL_7 MATRIX_FRAGMENT_C _cws_s7;
+#define WY_STATE_EACH_7(FN) FN(7u, _cws_s7)
+#else
+#define WY_STATE_DECL_7
+#define WY_STATE_EACH_7(FN)
+#endif
+#if WY_TILES > 8
+#define WY_STATE_DECL_8 MATRIX_FRAGMENT_C _cws_s8;
+#define WY_STATE_EACH_8(FN) FN(8u, _cws_s8)
+#else
+#define WY_STATE_DECL_8
+#define WY_STATE_EACH_8(FN)
+#endif
+#if WY_TILES > 9
+#define WY_STATE_DECL_9 MATRIX_FRAGMENT_C _cws_s9;
+#define WY_STATE_EACH_9(FN) FN(9u, _cws_s9)
+#else
+#define WY_STATE_DECL_9
+#define WY_STATE_EACH_9(FN)
+#endif
+#if WY_TILES > 10
+#define WY_STATE_DECL_10 MATRIX_FRAGMENT_C _cws_s10;
+#define WY_STATE_EACH_10(FN) FN(10u, _cws_s10)
+#else
+#define WY_STATE_DECL_10
+#define WY_STATE_EACH_10(FN)
+#endif
+#if WY_TILES > 11
+#define WY_STATE_DECL_11 MATRIX_FRAGMENT_C _cws_s11;
+#define WY_STATE_EACH_11(FN) FN(11u, _cws_s11)
+#else
+#define WY_STATE_DECL_11
+#define WY_STATE_EACH_11(FN)
+#endif
+#if WY_TILES > 12
+#define WY_STATE_DECL_12 MATRIX_FRAGMENT_C _cws_s12;
+#define WY_STATE_EACH_12(FN) FN(12u, _cws_s12)
+#else
+#define WY_STATE_DECL_12
+#define WY_STATE_EACH_12(FN)
+#endif
+#if WY_TILES > 13
+#define WY_STATE_DECL_13 MATRIX_FRAGMENT_C _cws_s13;
+#define WY_STATE_EACH_13(FN) FN(13u, _cws_s13)
+#else
+#define WY_STATE_DECL_13
+#define WY_STATE_EACH_13(FN)
+#endif
+#if WY_TILES > 14
+#define WY_STATE_DECL_14 MATRIX_FRAGMENT_C _cws_s14;
+#define WY_STATE_EACH_14(FN) FN(14u, _cws_s14)
+#else
+#define WY_STATE_DECL_14
+#define WY_STATE_EACH_14(FN)
+#endif
+#if WY_TILES > 15
+#define WY_STATE_DECL_15 MATRIX_FRAGMENT_C _cws_s15;
+#define WY_STATE_EACH_15(FN) FN(15u, _cws_s15)
+#else
+#define WY_STATE_DECL_15
+#define WY_STATE_EACH_15(FN)
+#endif
+
+#define WY_STATE_DECL \
+    MATRIX_FRAGMENT_C _cws_s0; \
+    WY_STATE_DECL_1 WY_STATE_DECL_2 WY_STATE_DECL_3 WY_STATE_DECL_4 \
+    WY_STATE_DECL_5 WY_STATE_DECL_6 WY_STATE_DECL_7 WY_STATE_DECL_8 \
+    WY_STATE_DECL_9 WY_STATE_DECL_10 WY_STATE_DECL_11 WY_STATE_DECL_12 \
+    WY_STATE_DECL_13 WY_STATE_DECL_14 WY_STATE_DECL_15
+
+#define WY_STATE_FOR_EACH(FN) \
+    FN(0u, _cws_s0) \
+    WY_STATE_EACH_1(FN) WY_STATE_EACH_2(FN) WY_STATE_EACH_3(FN) WY_STATE_EACH_4(FN) \
+    WY_STATE_EACH_5(FN) WY_STATE_EACH_6(FN) WY_STATE_EACH_7(FN) WY_STATE_EACH_8(FN) \
+    WY_STATE_EACH_9(FN) WY_STATE_EACH_10(FN) WY_STATE_EACH_11(FN) WY_STATE_EACH_12(FN) \
+    WY_STATE_EACH_13(FN) WY_STATE_EACH_14(FN) WY_STATE_EACH_15(FN)
+
+// Pipelined forward step over tiles `0 .. WY_TILES - 1` without a `coopmat` array.
+#define WY_FWD_TILE_NEXT(C_LIT, NEXT_TILE) \
+    { \
+        _cws_lane_ovf = _cws_lane_ovf || wy_split_sg_tile(_cws_sg_f32, _cws_sg_hi, _cws_sg_lo); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        MATRIX_FRAGMENT_A _cws_ahi, _cws_alo; \
+        coopMatLoad(_cws_ahi, seismic_shared_f16, _cws_sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatLoad(_cws_alo, seismic_shared_f16, _cws_sg_lo, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatStore((NEXT_TILE), seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        MATRIX_FRAGMENT_B _cws_bq, _cws_bkhi, _cws_bklo; \
+        coopMatLoad(_cws_bq, seismic_shared_f16, WY_SCAN_QK + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(_cws_bkhi, seismic_shared_f16, WY_SCAN_QK + RECURRENT_W + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(_cws_bklo, seismic_shared_f16, WY_SCAN_QK + 2u * RECURRENT_W + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        _cws_rem = coopMatMulAdd(_cws_ahi, _cws_bkhi, _cws_rem); \
+        _cws_out_m = coopMatMulAdd(_cws_ahi, _cws_bq, _cws_out_m); \
+        _cws_rem_lo = coopMatMulAdd(_cws_alo, _cws_bkhi, _cws_rem_lo); \
+        _cws_rem_klo = coopMatMulAdd(_cws_ahi, _cws_bklo, _cws_rem_klo); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+    }
+
+#define WY_FWD_TILE_LAST(C_LIT) \
+    { \
+        _cws_lane_ovf = _cws_lane_ovf || wy_split_sg_tile(_cws_sg_f32, _cws_sg_hi, _cws_sg_lo); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        MATRIX_FRAGMENT_A _cws_ahi, _cws_alo; \
+        coopMatLoad(_cws_ahi, seismic_shared_f16, _cws_sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatLoad(_cws_alo, seismic_shared_f16, _cws_sg_lo, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        MATRIX_FRAGMENT_B _cws_bq, _cws_bkhi, _cws_bklo; \
+        coopMatLoad(_cws_bq, seismic_shared_f16, WY_SCAN_QK + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(_cws_bkhi, seismic_shared_f16, WY_SCAN_QK + RECURRENT_W + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(_cws_bklo, seismic_shared_f16, WY_SCAN_QK + 2u * RECURRENT_W + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        _cws_rem = coopMatMulAdd(_cws_ahi, _cws_bkhi, _cws_rem); \
+        _cws_out_m = coopMatMulAdd(_cws_ahi, _cws_bq, _cws_out_m); \
+        _cws_rem_lo = coopMatMulAdd(_cws_alo, _cws_bkhi, _cws_rem_lo); \
+        _cws_rem_klo = coopMatMulAdd(_cws_ahi, _cws_bklo, _cws_rem_klo); \
+    }
+
+#if WY_TILES > 1
+#define WY_FWD_0 WY_FWD_TILE_NEXT(0u, _cws_s1)
+#else
+#define WY_FWD_0 WY_FWD_TILE_LAST(0u)
+#endif
+#if WY_TILES > 2
+#define WY_FWD_1 WY_FWD_TILE_NEXT(1u, _cws_s2)
+#elif WY_TILES == 2
+#define WY_FWD_1 WY_FWD_TILE_LAST(1u)
+#else
+#define WY_FWD_1
+#endif
+#if WY_TILES > 3
+#define WY_FWD_2 WY_FWD_TILE_NEXT(2u, _cws_s3)
+#elif WY_TILES == 3
+#define WY_FWD_2 WY_FWD_TILE_LAST(2u)
+#else
+#define WY_FWD_2
+#endif
+#if WY_TILES > 4
+#define WY_FWD_3 WY_FWD_TILE_NEXT(3u, _cws_s4)
+#elif WY_TILES == 4
+#define WY_FWD_3 WY_FWD_TILE_LAST(3u)
+#else
+#define WY_FWD_3
+#endif
+#if WY_TILES > 5
+#define WY_FWD_4 WY_FWD_TILE_NEXT(4u, _cws_s5)
+#elif WY_TILES == 5
+#define WY_FWD_4 WY_FWD_TILE_LAST(4u)
+#else
+#define WY_FWD_4
+#endif
+#if WY_TILES > 6
+#define WY_FWD_5 WY_FWD_TILE_NEXT(5u, _cws_s6)
+#elif WY_TILES == 6
+#define WY_FWD_5 WY_FWD_TILE_LAST(5u)
+#else
+#define WY_FWD_5
+#endif
+#if WY_TILES > 7
+#define WY_FWD_6 WY_FWD_TILE_NEXT(6u, _cws_s7)
+#elif WY_TILES == 7
+#define WY_FWD_6 WY_FWD_TILE_LAST(6u)
+#else
+#define WY_FWD_6
+#endif
+#if WY_TILES > 8
+#define WY_FWD_7 WY_FWD_TILE_NEXT(7u, _cws_s8)
+#elif WY_TILES == 8
+#define WY_FWD_7 WY_FWD_TILE_LAST(7u)
+#else
+#define WY_FWD_7
+#endif
+#if WY_TILES > 9
+#define WY_FWD_8 WY_FWD_TILE_NEXT(8u, _cws_s9)
+#elif WY_TILES == 9
+#define WY_FWD_8 WY_FWD_TILE_LAST(8u)
+#else
+#define WY_FWD_8
+#endif
+#if WY_TILES > 10
+#define WY_FWD_9 WY_FWD_TILE_NEXT(9u, _cws_s10)
+#elif WY_TILES == 10
+#define WY_FWD_9 WY_FWD_TILE_LAST(9u)
+#else
+#define WY_FWD_9
+#endif
+#if WY_TILES > 11
+#define WY_FWD_10 WY_FWD_TILE_NEXT(10u, _cws_s11)
+#elif WY_TILES == 11
+#define WY_FWD_10 WY_FWD_TILE_LAST(10u)
+#else
+#define WY_FWD_10
+#endif
+#if WY_TILES > 12
+#define WY_FWD_11 WY_FWD_TILE_NEXT(11u, _cws_s12)
+#elif WY_TILES == 12
+#define WY_FWD_11 WY_FWD_TILE_LAST(11u)
+#else
+#define WY_FWD_11
+#endif
+#if WY_TILES > 13
+#define WY_FWD_12 WY_FWD_TILE_NEXT(12u, _cws_s13)
+#elif WY_TILES == 13
+#define WY_FWD_12 WY_FWD_TILE_LAST(12u)
+#else
+#define WY_FWD_12
+#endif
+#if WY_TILES > 14
+#define WY_FWD_13 WY_FWD_TILE_NEXT(13u, _cws_s14)
+#elif WY_TILES == 14
+#define WY_FWD_13 WY_FWD_TILE_LAST(13u)
+#else
+#define WY_FWD_13
+#endif
+#if WY_TILES > 15
+#define WY_FWD_14 WY_FWD_TILE_NEXT(14u, _cws_s15)
+#elif WY_TILES == 15
+#define WY_FWD_14 WY_FWD_TILE_LAST(14u)
+#else
+#define WY_FWD_14
+#endif
+#if WY_TILES == 16
+#define WY_FWD_15 WY_FWD_TILE_LAST(15u)
+#else
+#define WY_FWD_15
+#endif
+
+#define WY_FWD_ALL \
+    WY_FWD_0 WY_FWD_1 WY_FWD_2 WY_FWD_3 \
+    WY_FWD_4 WY_FWD_5 WY_FWD_6 WY_FWD_7 \
+    WY_FWD_8 WY_FWD_9 WY_FWD_10 WY_FWD_11 \
+    WY_FWD_12 WY_FWD_13 WY_FWD_14 WY_FWD_15
+
+// Macro-inlined band extraction so `subgroupMemoryBarrierShared()` and
+// `subgroupBarrier()` stay in the entry function under `inline_calls = false`
+// (Windows RDNA3/4 `AMD_PROPRIETARY` LLPC, Issue #716).
+#define WY_EXTRACT_TILE_STEP(C_LIT, TILE_VAR) \
+    { \
+        coopMatStore((TILE_VAR), seismic_shared_f32, _wesb_sg, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        wy_extract_tile_band(_cws_seq, _wesb_sg, _wesb_band, (C_LIT), _wesb_col0); \
+        subgroupBarrier(); \
+    }
+
+#define WY_LOAD_TILE_STEP(C_LIT, TILE_VAR) \
+    { \
+        const uint _cws_k0 = 16u * (C_LIT) + _cws_col0; \
+        vec4 _cws_v0 = stored_load4(_cws_srow, uint64_t(_cws_k0)); \
+        vec4 _cws_v1 = stored_load4(_cws_srow, uint64_t(_cws_k0 + 4u)); \
+        for (int _cws_e = 0; _cws_e < _cws_slot.taped; ++_cws_e) { \
+            const Stored _cws_tape = out_stored(recurrent_tape_row(_cws_in, _cws_slot.source, _cws_e), 0ul); \
+            const float _cws_fac = stored_at(_cws_tape, recurrent_tape_factor(_cws_head, 0u)); \
+            const float _cws_u = stored_at(_cws_tape, uint64_t(RECURRENT_TAPE_U + _cws_head * RECURRENT_W + _cws_sg_row0 + _cws_r)); \
+            const vec4 _cws_klo = stored_load4(_cws_tape, uint64_t(RECURRENT_TAPE_K + _cws_kh * RECURRENT_W + _cws_k0)); \
+            const vec4 _cws_khi = stored_load4(_cws_tape, uint64_t(RECURRENT_TAPE_K + _cws_kh * RECURRENT_W + _cws_k0 + 4u)); \
+            _cws_v0 = wy_fma4(_cws_u, _cws_klo, _cws_v0, _cws_fac); \
+            _cws_v1 = wy_fma4(_cws_u, _cws_khi, _cws_v1, _cws_fac); \
+        } \
+        seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane] = floatBitsToUint(_cws_v0); \
+        seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane + 1u] = floatBitsToUint(_cws_v1); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        coopMatLoad((TILE_VAR), seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupBarrier(); \
+    }
+
+#define WY_UPDATE_TILE_STEP(C_LIT, TILE_VAR) \
+    { \
+        (TILE_VAR) *= _cws_lfac; \
+        MATRIX_FRAGMENT_B _cws_bkhi, _cws_bklo; \
+        coopMatLoad(_cws_bkhi, seismic_shared_f16, WY_SCAN_QK + RECURRENT_W + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutRowMajor); \
+        coopMatLoad(_cws_bklo, seismic_shared_f16, WY_SCAN_QK + 2u * RECURRENT_W + 16u * (C_LIT), WY_QK_PITCH, gl_CooperativeMatrixLayoutRowMajor); \
+        (TILE_VAR) = coopMatMulAdd(_cws_whi, _cws_bkhi, (TILE_VAR)); \
+        (TILE_VAR) = coopMatMulAdd(_cws_wlo, _cws_bkhi, (TILE_VAR)); \
+        (TILE_VAR) = coopMatMulAdd(_cws_whi, _cws_bklo, (TILE_VAR)); \
+    }
+
+#define WY_STORE_TILE_STEP(C_LIT, TILE_VAR) \
+    { \
+        coopMatStore((TILE_VAR), seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+        subgroupMemoryBarrierShared(); \
+        subgroupBarrier(); \
+        const uint _cws_k0 = 16u * (C_LIT) + _cws_col0; \
+        const vec4 _cws_v0 = uintBitsToFloat(seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane]); \
+        const vec4 _cws_v1 = uintBitsToFloat(seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane + 1u]); \
+        out_put4(_cws_drow, uint64_t(_cws_k0), _cws_v0); \
+        out_put4(_cws_drow, uint64_t(_cws_k0 + 4u), _cws_v1); \
+        subgroupBarrier(); \
+    }
+
+void wy_store_mixed8(uint64_t mixed, uint64_t idx, vec4 v0, vec4 v1) {
     if (ELEMENT_BYTES(ACTIVATION_A) == 2u && ((mixed + idx * 2ul) & 15ul) == 0ul) {
         element_uvec4_put(mixed + idx * 2ul, element_pack8(ACTIVATION_A,
-            vec4(vals[0], vals[2], vals[4], vals[6]), vec4(vals[1], vals[3], vals[5], vals[7])));
+            vec4(v0.x, v0.z, v1.x, v1.z), vec4(v0.y, v0.w, v1.y, v1.w)));
     } else if (ELEMENT_BYTES(ACTIVATION_A) == 4u && ((mixed + idx * 4ul) & 15ul) == 0ul) {
-        element_uvec4_put(mixed + idx * 4ul, floatBitsToUint(vec4(vals[0], vals[1], vals[2], vals[3])));
-        element_uvec4_put(mixed + (idx + 4ul) * 4ul, floatBitsToUint(vec4(vals[4], vals[5], vals[6], vals[7])));
+        element_uvec4_put(mixed + idx * 4ul, floatBitsToUint(v0));
+        element_uvec4_put(mixed + (idx + 4ul) * 4ul, floatBitsToUint(v1));
     } else {
-        [[unroll]] for (uint k = 0u; k < 8u; ++k)
-            element_put(ACTIVATION_A, mixed, idx + uint64_t(k), vals[k]);
+        element_put(ACTIVATION_A, mixed, idx + 0ul, v0.x);
+        element_put(ACTIVATION_A, mixed, idx + 1ul, v0.y);
+        element_put(ACTIVATION_A, mixed, idx + 2ul, v0.z);
+        element_put(ACTIVATION_A, mixed, idx + 3ul, v0.w);
+        element_put(ACTIVATION_A, mixed, idx + 4ul, v1.x);
+        element_put(ACTIVATION_A, mixed, idx + 5ul, v1.y);
+        element_put(ACTIVATION_A, mixed, idx + 6ul, v1.z);
+        element_put(ACTIVATION_A, mixed, idx + 7ul, v1.w);
     }
 }
 
-void chunk_wy_scan(uint64_t pieces) {
-    const recurrent_inputs in_ = recurrent_inputs_of();
-    const uint64_t mixed = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_MIXED);
-    const uint block_row0 = gl_WorkGroupID.x * WY_ROWS;
-    const uint head = gl_WorkGroupID.y;
-    const uint64_t slot_index = gl_WorkGroupID.z;
-    const uint sg = SEISMIC_SUBGROUP;
-    const uint lane = SEISMIC_LANE;
-    const uint sg_row0 = block_row0 + 16u * sg;
-    const recurrent_slot slot = recurrent_slot_of(slot_index);
-    if (slot.lo == slot.hi)
-        return;
-
-    recurrent_publish_window(in_, slot, head * gl_NumWorkGroups.x + gl_WorkGroupID.x,
-        RECURRENT_NV * gl_NumWorkGroups.x);
-
-    if (slot.hi - slot.lo <= WY_SEQUENTIAL_ROWS || slot.stop == 0) {
-        for (uint band = 0u; band < 16u; band += 4u) {
-            const uint first_row = sg_row0 + band;
-            recurrent_state seq_state;
-            recurrent_load_version(in_, slot, 4u, head, first_row, seq_state);
-            recurrent_advance_rows(in_, slot, slot.lo, head, block_row0, WY_ROWS, 4u, first_row, seq_state, mixed);
-        }
-        return;
-    }
-
-    const uint key_head = recurrent_key_head(in_, head);
-    const uint sg_f32 = WY_SCAN_SG_BASE + sg * WY_SCAN_SG_FLOATS;
-    const uint sg_hi = (sg_f32 + 256u) * 2u;
-    const uint sg_lo = sg_hi + 256u;
-
-    MATRIX_FRAGMENT_C state[WY_TILES];
-    {
-        const uint r = lane / 2u;
-        const uint col0 = (lane % 2u) * 8u;
-        const Stored src_row = out_stored(recurrent_state_row(in_, slot.source, head, sg_row0 + r), 0ul);
-        [[unroll]] for (uint c = 0u; c < WY_TILES; ++c) {
-            const uint k0 = 16u * c + col0;
-            vec4 v0 = stored_load4(src_row, uint64_t(k0));
-            vec4 v1 = stored_load4(src_row, uint64_t(k0 + 4u));
-            for (int entry = 0; entry < slot.taped; ++entry) {
-                const Stored tape = out_stored(recurrent_tape_row(in_, slot.source, entry), 0ul);
-                const float factor = stored_at(tape, recurrent_tape_factor(head, 0u));
-                const float u = stored_at(tape, uint64_t(RECURRENT_TAPE_U + head * RECURRENT_W + sg_row0 + r));
-                const vec4 k_lo = stored_load4(tape, uint64_t(RECURRENT_TAPE_K + key_head * RECURRENT_W + k0));
-                const vec4 k_hi = stored_load4(tape, uint64_t(RECURRENT_TAPE_K + key_head * RECURRENT_W + k0 + 4u));
-                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                    v0[i] = seismic_fma_rn(u, k_lo[i], v0[i] * factor);
-                    v1[i] = seismic_fma_rn(u, k_hi[i], v1[i] * factor);
-                }
-            }
-            seismic_shared_uvec4[sg_f32 / 4u + 2u * lane] = floatBitsToUint(v0);
-            seismic_shared_uvec4[sg_f32 / 4u + 2u * lane + 1u] = floatBitsToUint(v1);
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
-            coopMatLoad(state[c], seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            subgroupBarrier();
-        }
-    }
-
-    const uint count = wy_scratch_pieces(slot);
-    const uint first_global = wy_first_piece(slot_index);
-#if WY_PREFETCH_ENABLE
-    wy_stage_buf staged;
-    if (count > 0u)
-        staged = wy_load_piece(pieces, first_global, key_head, head, block_row0);
-#endif
-    for (uint local = 0u; local < count; ++local) {
-        const int piece_first = slot.lo + int(local * WY_PIECE);
-        const int piece_count = min(int(WY_PIECE), slot.lo + slot.stop - piece_first);
-#if WY_PREFETCH_ENABLE
-        wy_store_piece(staged);
-#else
-        wy_stage_piece(pieces, first_global + local, key_head, head, block_row0);
-#endif
-        barrier();
-
-        bool lane_overflow = false;
-        MATRIX_FRAGMENT_C removed = matrix_zero();
-        MATRIX_FRAGMENT_C removed_lo = matrix_zero();
-        MATRIX_FRAGMENT_C removed_klo = matrix_zero();
-        MATRIX_FRAGMENT_C output_m = matrix_zero();
-        coopMatStore(state[0], seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        [[unroll]] for (uint c = 0u; c < WY_TILES; ++c) {
-            lane_overflow = lane_overflow || wy_split_sg_tile(sg_f32, sg_hi, sg_lo);
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
-            MATRIX_FRAGMENT_A a_hi, a_lo;
-            coopMatLoad(a_hi, seismic_shared_f16, sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a_lo, seismic_shared_f16, sg_lo, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            if (c + 1u < WY_TILES)
-                coopMatStore(state[c + 1u], seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            MATRIX_FRAGMENT_B b_q, b_khi, b_klo;
-            coopMatLoad(b_q, seismic_shared_f16, WY_SCAN_QK + 16u * c, WY_QK_PITCH,
-                gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b_khi, seismic_shared_f16, WY_SCAN_QK + RECURRENT_W + 16u * c, WY_QK_PITCH,
-                gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b_klo, seismic_shared_f16, WY_SCAN_QK + 2u * RECURRENT_W + 16u * c, WY_QK_PITCH,
-                gl_CooperativeMatrixLayoutColumnMajor);
-            removed = coopMatMulAdd(a_hi, b_khi, removed);
-            output_m = coopMatMulAdd(a_hi, b_q, output_m);
-            removed_lo = coopMatMulAdd(a_lo, b_khi, removed_lo);
-            removed_klo = coopMatMulAdd(a_hi, b_klo, removed_klo);
-            if (c + 1u < WY_TILES) {
-                subgroupMemoryBarrierShared();
-                subgroupBarrier();
-            }
-        }
-        subgroupBarrier();
-        removed = removed + removed_lo + removed_klo;
-
-        coopMatStore(removed, seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        {
-            const uint r = lane / 2u;
-            const uint t0 = (lane % 2u) * 8u;
-            const uint v_col = 16u * sg + r;
-            const uvec4 x0 = seismic_shared_uvec4[sg_f32 / 4u + 2u * lane];
-            const uvec4 x1 = seismic_shared_uvec4[sg_f32 / 4u + 2u * lane + 1u];
-            float z[8];
-            float g[8];
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                g[k] = seismic_shared_f32[WY_SCAN_GATES + t0 + k];
-                const float vk = seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (t0 + k) * WY_V_PITCH + v_col]);
-                z[k] = vk - uintBitsToFloat(x0[k]) * g[k];
-                if (!(abs(vk) <= 65504.0))
-                    lane_overflow = true;
-            }
-            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
-                g[4u + k] = seismic_shared_f32[WY_SCAN_GATES + t0 + 4u + k];
-                const float vk = seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (t0 + 4u + k) * WY_V_PITCH + v_col]);
-                z[4u + k] = vk - uintBitsToFloat(x1[k]) * g[4u + k];
-                if (!(abs(vk) <= 65504.0))
-                    lane_overflow = true;
-            }
-            const vec4 zf0 = vec4(z[0], z[1], z[2], z[3]);
-            const vec4 zf1 = vec4(z[4], z[5], z[6], z[7]);
-            lane_overflow = lane_overflow || wy_exceeds_f16(zf0) || wy_exceeds_f16(zf1);
-            const vec2 p0 = zf0.xy, p1 = zf0.zw;
-            const vec2 p2 = zf1.xy, p3 = zf1.zw;
-            const uint h0 = packHalf2x16(p0), h1 = packHalf2x16(p1);
-            const uint h2 = packHalf2x16(p2), h3 = packHalf2x16(p3);
-            seismic_shared_uvec4[sg_hi / 8u + lane] = uvec4(h0, h1, h2, h3);
-            seismic_shared_uvec4[sg_lo / 8u + lane] = uvec4(
-                packHalf2x16(p0 - seismic_unpack_f16x2(h0)),
-                packHalf2x16(p1 - seismic_unpack_f16x2(h1)),
-                packHalf2x16(p2 - seismic_unpack_f16x2(h2)),
-                packHalf2x16(p3 - seismic_unpack_f16x2(h3)));
-            seismic_shared_uvec4[sg_f32 / 4u + 2u * lane] = floatBitsToUint(vec4(g[0], g[1], g[2], g[3]));
-            seismic_shared_uvec4[sg_f32 / 4u + 2u * lane + 1u] = floatBitsToUint(vec4(g[4], g[5], g[6], g[7]));
-        }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        MATRIX_FRAGMENT_A z_hi, z_lo;
-        coopMatLoad(z_hi, seismic_shared_f16, sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(z_lo, seismic_shared_f16, sg_lo, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        MATRIX_FRAGMENT_C gamma_m;
-        coopMatLoad(gamma_m, seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        output_m = output_m * gamma_m;
-        subgroupBarrier();
-
-        MATRIX_FRAGMENT_B b_tb;
-        coopMatLoad(b_tb, seismic_shared_f16, WY_SCAN_TB, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-        MATRIX_FRAGMENT_C update_m = matrix_zero();
-        update_m = coopMatMulAdd(z_hi, b_tb, update_m);
-        update_m = coopMatMulAdd(z_lo, b_tb, update_m);
-
-        coopMatStore(update_m, seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        {
-            const uint t0 = (lane % 2u) * 8u;
-            const uvec4 u0 = seismic_shared_uvec4[sg_f32 / 4u + 2u * lane];
-            const uvec4 u1 = seismic_shared_uvec4[sg_f32 / 4u + 2u * lane + 1u];
-            const vec4 uf0 = uintBitsToFloat(u0);
-            const vec4 uf1 = uintBitsToFloat(u1);
-            lane_overflow = lane_overflow || wy_exceeds_f16(uf0) || wy_exceeds_f16(uf1);
-            seismic_shared_uvec4[sg_hi / 8u + lane] = uvec4(
-                packHalf2x16(uf0.xy), packHalf2x16(uf0.zw),
-                packHalf2x16(uf1.xy), packHalf2x16(uf1.zw));
-            const vec4 tl0 = vec4(
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 0u],
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 1u],
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 2u],
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 3u]);
-            const vec4 tl1 = vec4(
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 4u],
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 5u],
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 6u],
-                seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + t0 + 7u]);
-            seismic_shared_uvec4[sg_f32 / 4u + 2u * lane] = floatBitsToUint(uf0 * tl0);
-            seismic_shared_uvec4[sg_f32 / 4u + 2u * lane + 1u] = floatBitsToUint(uf1 * tl1);
-        }
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        MATRIX_FRAGMENT_A u_a;
-        MATRIX_FRAGMENT_B b_d;
-        coopMatLoad(u_a, seismic_shared_f16, sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b_d, seismic_shared_f16, WY_SCAN_D, 16u, gl_CooperativeMatrixLayoutColumnMajor);
-        output_m = coopMatMulAdd(u_a, b_d, output_m);
-        subgroupBarrier();
-
-        lane_overflow = lane_overflow || wy_split_sg_tile(sg_f32, sg_hi, sg_lo);
-        const bool sg_overflow = seismic_ballot(lane_overflow) != 0u;
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        // Each subgroup uniquely owns sg_f32 (now dead after wy_split_sg_tile),
-        // so one lane per subgroup writes a race-free, disjoint flag.
-        if (lane == 0u)
-            seismic_shared_u32[sg_f32] = sg_overflow ? 1u : 0u;
-        barrier();
-        uint any_overflow = 0u;
-        for (uint s = 0u; s < SEISMIC_SUBGROUPS; ++s)
-            any_overflow |= seismic_shared_u32[WY_SCAN_SG_BASE + s * WY_SCAN_SG_FLOATS];
-        const bool overflow = any_overflow != 0u;
-        barrier();
-        if (overflow) {
-            for (uint band = 0u; band < 16u; band += 4u) {
-                const uint first_row = sg_row0 + band;
-                recurrent_state seq_state;
-                if (local == 0u)
-                    recurrent_load_version(in_, slot, 4u, head, first_row, seq_state);
-                else
-                    wy_extract_seq_band(state, sg_f32, band, seq_state);
-                barrier();
-                recurrent_advance_rows(in_, slot, piece_first, head, block_row0, WY_ROWS, 4u, first_row, seq_state,
-                    mixed);
-            }
-            return;
-        }
-        MATRIX_FRAGMENT_A w_hi, w_lo;
-        coopMatLoad(w_hi, seismic_shared_f16, sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(w_lo, seismic_shared_f16, sg_lo, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupBarrier();
-
-        coopMatStore(output_m, seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-        subgroupMemoryBarrierShared();
-        subgroupBarrier();
-        {
-            const uint t = lane / 2u;
-            const uint r0 = (lane % 2u) * 8u;
-            if (int(t) < piece_count) {
-                float vals[8];
-                [[unroll]] for (uint k = 0u; k < 8u; ++k)
-                    vals[k] = seismic_shared_f32[sg_f32 + (r0 + k) * 16u + t];
-                wy_store_mixed8(mixed, recurrent_raw_index(uint64_t(piece_first + int(t)), head, sg_row0 + r0), vals);
-            }
-        }
-
-        const float last_factor = seismic_shared_f32[WY_SCAN_GATES + 2u * WY_PIECE];
-#if WY_PREFETCH_ENABLE
-        if (local + 1u < count)
-            staged = wy_load_piece(pieces, first_global + local + 1u, key_head, head, block_row0);
-#endif
-        [[unroll]] for (uint c = 0u; c < WY_TILES; ++c) {
-            state[c] *= last_factor;
-            MATRIX_FRAGMENT_B b_khi, b_klo;
-            coopMatLoad(b_khi, seismic_shared_f16, WY_SCAN_QK + RECURRENT_W + 16u * c, WY_QK_PITCH,
-                gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b_klo, seismic_shared_f16, WY_SCAN_QK + 2u * RECURRENT_W + 16u * c, WY_QK_PITCH,
-                gl_CooperativeMatrixLayoutRowMajor);
-            state[c] = coopMatMulAdd(w_hi, b_khi, state[c]);
-            state[c] = coopMatMulAdd(w_lo, b_khi, state[c]);
-            state[c] = coopMatMulAdd(w_hi, b_klo, state[c]);
-        }
-        barrier();
-    }
-
-    {
-        const uint r = lane / 2u;
-        const uint col0 = (lane % 2u) * 8u;
-        const Out dst_row = recurrent_state_row(in_, slot.target, head, sg_row0 + r);
-        [[unroll]] for (uint c = 0u; c < WY_TILES; ++c) {
-            coopMatStore(state[c], seismic_shared_f32, sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            subgroupMemoryBarrierShared();
-            subgroupBarrier();
-            const uint k0 = 16u * c + col0;
-            const vec4 v0 = uintBitsToFloat(seismic_shared_uvec4[sg_f32 / 4u + 2u * lane]);
-            const vec4 v1 = uintBitsToFloat(seismic_shared_uvec4[sg_f32 / 4u + 2u * lane + 1u]);
-            out_put4(dst_row, uint64_t(k0), v0);
-            out_put4(dst_row, uint64_t(k0 + 4u), v1);
-            subgroupBarrier();
-        }
-    }
-
-    if (slot.stop < slot.hi - slot.lo) {
-        barrier();
-        for (uint band = 0u; band < 16u; band += 4u) {
-            const uint first_row = sg_row0 + band;
-            recurrent_state seq_state;
-            wy_extract_seq_band(state, sg_f32, band, seq_state);
-            barrier();
-            recurrent_advance_rows(in_, slot, slot.lo + slot.stop, head, block_row0, WY_ROWS, 4u, first_row, seq_state,
-                mixed);
-        }
-    }
-}
+// Macro-inlined WY scan body: keeps all `barrier()`, `subgroupBarrier()`,
+// `subgroupMemoryBarrierShared()`, and band extraction in the entry function
+// under `inline_calls = false` with zero `Function`-class arrays, and unifies
+// the sequential short-slot / overflow / post-stop tail into a single
+// `recurrent_advance_rows` expansion to prevent SPIR-V word-count bloat
+// (#469/#473/#716).
+#define CHUNK_WY_SCAN(PIECES_ARG) \
+    do { \
+        const uint64_t _cws_pieces = (PIECES_ARG); \
+        const recurrent_inputs _cws_in = recurrent_inputs_of(); \
+        const uint64_t _cws_mixed = SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_MIXED); \
+        const uint _cws_brow0 = gl_WorkGroupID.x * WY_ROWS; \
+        const uint _cws_head = gl_WorkGroupID.y; \
+        const uint64_t _cws_sidx = gl_WorkGroupID.z; \
+        const uint _cws_sg = SEISMIC_SUBGROUP; \
+        const uint _cws_lane = SEISMIC_LANE; \
+        const uint _cws_sg_row0 = _cws_brow0 + 16u * _cws_sg; \
+        const recurrent_slot _cws_slot = recurrent_slot_of(_cws_sidx); \
+        if (_cws_slot.lo == _cws_slot.hi) \
+            break; \
+        recurrent_publish_window(_cws_in, _cws_slot, _cws_head * gl_NumWorkGroups.x + gl_WorkGroupID.x, \
+            RECURRENT_NV * gl_NumWorkGroups.x); \
+        const uint _cws_sg_f32 = WY_SCAN_SG_BASE + _cws_sg * WY_SCAN_SG_FLOATS; \
+        WY_STATE_DECL \
+        bool _cws_run_seq = false; \
+        bool _cws_seq_from_ver = false; \
+        int _cws_seq_begin = _cws_slot.lo; \
+        if (_cws_slot.hi - _cws_slot.lo <= WY_SEQUENTIAL_ROWS || _cws_slot.stop == 0) { \
+            _cws_run_seq = true; \
+            _cws_seq_from_ver = true; \
+            _cws_seq_begin = _cws_slot.lo; \
+        } else { \
+            const uint _cws_kh = recurrent_key_head(_cws_in, _cws_head); \
+            const uint _cws_sg_hi = (_cws_sg_f32 + 256u) * 2u; \
+            const uint _cws_sg_lo = _cws_sg_hi + 256u; \
+            { \
+                const uint _cws_r = _cws_lane / 2u; \
+                const uint _cws_col0 = (_cws_lane % 2u) * 8u; \
+                const Stored _cws_srow = out_stored(recurrent_state_row(_cws_in, _cws_slot.source, _cws_head, _cws_sg_row0 + _cws_r), 0ul); \
+                WY_STATE_FOR_EACH(WY_LOAD_TILE_STEP) \
+            } \
+            const uint _cws_count = wy_scratch_pieces(_cws_slot); \
+            const uint _cws_first_g = wy_first_piece(_cws_sidx); \
+            WY_SCAN_PREFETCH_DECL(_cws_staged, _cws_count, _cws_pieces, _cws_first_g, _cws_kh, _cws_head, _cws_brow0) \
+            for (uint _cws_local = 0u; _cws_local < _cws_count; ++_cws_local) { \
+                const int _cws_pfirst = _cws_slot.lo + int(_cws_local * WY_PIECE); \
+                const int _cws_pcount = min(int(WY_PIECE), _cws_slot.lo + _cws_slot.stop - _cws_pfirst); \
+                WY_SCAN_STAGE_CURRENT(_cws_staged, _cws_pieces, _cws_first_g + _cws_local, _cws_kh, _cws_head, _cws_brow0) \
+                barrier(); \
+                bool _cws_lane_ovf = false; \
+                MATRIX_FRAGMENT_C _cws_rem = matrix_zero(); \
+                MATRIX_FRAGMENT_C _cws_rem_lo = matrix_zero(); \
+                MATRIX_FRAGMENT_C _cws_rem_klo = matrix_zero(); \
+                MATRIX_FRAGMENT_C _cws_out_m = matrix_zero(); \
+                coopMatStore(_cws_s0, seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                subgroupMemoryBarrierShared(); \
+                subgroupBarrier(); \
+                WY_FWD_ALL \
+                subgroupBarrier(); \
+                _cws_rem = _cws_rem + _cws_rem_lo + _cws_rem_klo; \
+                coopMatStore(_cws_rem, seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                subgroupMemoryBarrierShared(); \
+                subgroupBarrier(); \
+                { \
+                    const uint _cws_r = _cws_lane / 2u; \
+                    const uint _cws_t0 = (_cws_lane % 2u) * 8u; \
+                    const uint _cws_vcol = 16u * _cws_sg + _cws_r; \
+                    const vec4 _cws_xf0 = uintBitsToFloat(seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane]); \
+                    const vec4 _cws_xf1 = uintBitsToFloat(seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane + 1u]); \
+                    const vec4 _cws_g0 = vec4( \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 0u], \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 1u], \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 2u], \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 3u]); \
+                    const vec4 _cws_g1 = vec4( \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 4u], \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 5u], \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 6u], \
+                        seismic_shared_f32[WY_SCAN_GATES + _cws_t0 + 7u]); \
+                    const vec4 _cws_vk0 = vec4( \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 0u) * WY_V_PITCH + _cws_vcol]), \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 1u) * WY_V_PITCH + _cws_vcol]), \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 2u) * WY_V_PITCH + _cws_vcol]), \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 3u) * WY_V_PITCH + _cws_vcol])); \
+                    const vec4 _cws_vk1 = vec4( \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 4u) * WY_V_PITCH + _cws_vcol]), \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 5u) * WY_V_PITCH + _cws_vcol]), \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 6u) * WY_V_PITCH + _cws_vcol]), \
+                        seismic_f16_to_f32(seismic_shared_u16[WY_SCAN_V + (_cws_t0 + 7u) * WY_V_PITCH + _cws_vcol])); \
+                    const vec4 _cws_zf0 = _cws_vk0 - _cws_xf0 * _cws_g0; \
+                    const vec4 _cws_zf1 = _cws_vk1 - _cws_xf1 * _cws_g1; \
+                    _cws_lane_ovf = _cws_lane_ovf || wy_exceeds_f16(_cws_vk0) || wy_exceeds_f16(_cws_vk1) \
+                        || wy_exceeds_f16(_cws_zf0) || wy_exceeds_f16(_cws_zf1); \
+                    const vec2 _cws_p0 = _cws_zf0.xy, _cws_p1 = _cws_zf0.zw; \
+                    const vec2 _cws_p2 = _cws_zf1.xy, _cws_p3 = _cws_zf1.zw; \
+                    const uint _cws_h0 = packHalf2x16(_cws_p0), _cws_h1 = packHalf2x16(_cws_p1); \
+                    const uint _cws_h2 = packHalf2x16(_cws_p2), _cws_h3 = packHalf2x16(_cws_p3); \
+                    seismic_shared_uvec4[_cws_sg_hi / 8u + _cws_lane] = uvec4(_cws_h0, _cws_h1, _cws_h2, _cws_h3); \
+                    seismic_shared_uvec4[_cws_sg_lo / 8u + _cws_lane] = uvec4( \
+                        packHalf2x16(_cws_p0 - seismic_unpack_f16x2(_cws_h0)), \
+                        packHalf2x16(_cws_p1 - seismic_unpack_f16x2(_cws_h1)), \
+                        packHalf2x16(_cws_p2 - seismic_unpack_f16x2(_cws_h2)), \
+                        packHalf2x16(_cws_p3 - seismic_unpack_f16x2(_cws_h3))); \
+                    seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane] = floatBitsToUint(_cws_g0); \
+                    seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane + 1u] = floatBitsToUint(_cws_g1); \
+                } \
+                subgroupMemoryBarrierShared(); \
+                subgroupBarrier(); \
+                MATRIX_FRAGMENT_A _cws_zhi, _cws_zlo; \
+                coopMatLoad(_cws_zhi, seismic_shared_f16, _cws_sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(_cws_zlo, seismic_shared_f16, _cws_sg_lo, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                MATRIX_FRAGMENT_C _cws_gam; \
+                coopMatLoad(_cws_gam, seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                _cws_out_m = _cws_out_m * _cws_gam; \
+                subgroupBarrier(); \
+                MATRIX_FRAGMENT_B _cws_btb; \
+                coopMatLoad(_cws_btb, seismic_shared_f16, WY_SCAN_TB, 16u, gl_CooperativeMatrixLayoutColumnMajor); \
+                MATRIX_FRAGMENT_C _cws_upd = matrix_zero(); \
+                _cws_upd = coopMatMulAdd(_cws_zhi, _cws_btb, _cws_upd); \
+                _cws_upd = coopMatMulAdd(_cws_zlo, _cws_btb, _cws_upd); \
+                coopMatStore(_cws_upd, seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                subgroupMemoryBarrierShared(); \
+                subgroupBarrier(); \
+                { \
+                    const uint _cws_t0 = (_cws_lane % 2u) * 8u; \
+                    const uvec4 _cws_u0 = seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane]; \
+                    const uvec4 _cws_u1 = seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane + 1u]; \
+                    const vec4 _cws_uf0 = uintBitsToFloat(_cws_u0); \
+                    const vec4 _cws_uf1 = uintBitsToFloat(_cws_u1); \
+                    _cws_lane_ovf = _cws_lane_ovf || wy_exceeds_f16(_cws_uf0) || wy_exceeds_f16(_cws_uf1); \
+                    seismic_shared_uvec4[_cws_sg_hi / 8u + _cws_lane] = uvec4( \
+                        packHalf2x16(_cws_uf0.xy), packHalf2x16(_cws_uf0.zw), \
+                        packHalf2x16(_cws_uf1.xy), packHalf2x16(_cws_uf1.zw)); \
+                    const vec4 _cws_tl0 = vec4( \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 0u], \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 1u], \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 2u], \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 3u]); \
+                    const vec4 _cws_tl1 = vec4( \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 4u], \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 5u], \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 6u], \
+                        seismic_shared_f32[WY_SCAN_GATES + WY_PIECE + _cws_t0 + 7u]); \
+                    seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane] = floatBitsToUint(_cws_uf0 * _cws_tl0); \
+                    seismic_shared_uvec4[_cws_sg_f32 / 4u + 2u * _cws_lane + 1u] = floatBitsToUint(_cws_uf1 * _cws_tl1); \
+                } \
+                subgroupMemoryBarrierShared(); \
+                subgroupBarrier(); \
+                MATRIX_FRAGMENT_A _cws_ua; \
+                MATRIX_FRAGMENT_B _cws_bd; \
+                coopMatLoad(_cws_ua, seismic_shared_f16, _cws_sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(_cws_bd, seismic_shared_f16, WY_SCAN_D, 16u, gl_CooperativeMatrixLayoutColumnMajor); \
+                _cws_out_m = coopMatMulAdd(_cws_ua, _cws_bd, _cws_out_m); \
+                subgroupBarrier(); \
+                _cws_lane_ovf = _cws_lane_ovf || wy_split_sg_tile(_cws_sg_f32, _cws_sg_hi, _cws_sg_lo); \
+                const bool _cws_sg_ovf = !seismic_subgroup_all(!_cws_lane_ovf); \
+                subgroupMemoryBarrierShared(); \
+                subgroupBarrier(); \
+                if (_cws_lane == 0u) \
+                    seismic_shared_u32[_cws_sg_f32] = _cws_sg_ovf ? 1u : 0u; \
+                barrier(); \
+                uint _cws_any_ovf = 0u; \
+                for (uint _cws_s = 0u; _cws_s < SEISMIC_SUBGROUPS; ++_cws_s) \
+                    _cws_any_ovf |= seismic_shared_u32[WY_SCAN_SG_BASE + _cws_s * WY_SCAN_SG_FLOATS]; \
+                const bool _cws_ovf = _cws_any_ovf != 0u; \
+                barrier(); \
+                if (_cws_ovf) { \
+                    _cws_run_seq = true; \
+                    _cws_seq_from_ver = (_cws_local == 0u); \
+                    _cws_seq_begin = _cws_pfirst; \
+                    break; \
+                } \
+                MATRIX_FRAGMENT_A _cws_whi, _cws_wlo; \
+                coopMatLoad(_cws_whi, seismic_shared_f16, _cws_sg_hi, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(_cws_wlo, seismic_shared_f16, _cws_sg_lo, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                subgroupBarrier(); \
+                coopMatStore(_cws_out_m, seismic_shared_f32, _cws_sg_f32, 16u, gl_CooperativeMatrixLayoutRowMajor); \
+                subgroupMemoryBarrierShared(); \
+                subgroupBarrier(); \
+                { \
+                    const uint _cws_t = _cws_lane / 2u; \
+                    const uint _cws_r0 = (_cws_lane % 2u) * 8u; \
+                    if (int(_cws_t) < _cws_pcount) { \
+                        const vec4 _cws_mv0 = vec4( \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 0u) * 16u + _cws_t], \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 1u) * 16u + _cws_t], \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 2u) * 16u + _cws_t], \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 3u) * 16u + _cws_t]); \
+                        const vec4 _cws_mv1 = vec4( \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 4u) * 16u + _cws_t], \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 5u) * 16u + _cws_t], \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 6u) * 16u + _cws_t], \
+                            seismic_shared_f32[_cws_sg_f32 + (_cws_r0 + 7u) * 16u + _cws_t]); \
+                        wy_store_mixed8(_cws_mixed, recurrent_raw_index(uint64_t(_cws_pfirst + int(_cws_t)), _cws_head, _cws_sg_row0 + _cws_r0), _cws_mv0, _cws_mv1); \
+                    } \
+                } \
+                const float _cws_lfac = seismic_shared_f32[WY_SCAN_GATES + 2u * WY_PIECE]; \
+                WY_SCAN_PREFETCH_NEXT(_cws_staged, _cws_local, _cws_count, _cws_pieces, _cws_first_g, _cws_kh, _cws_head, _cws_brow0) \
+                WY_STATE_FOR_EACH(WY_UPDATE_TILE_STEP) \
+                barrier(); \
+            } \
+            if (!_cws_run_seq) { \
+                { \
+                    const uint _cws_r = _cws_lane / 2u; \
+                    const uint _cws_col0 = (_cws_lane % 2u) * 8u; \
+                    const Out _cws_drow = recurrent_state_row(_cws_in, _cws_slot.target, _cws_head, _cws_sg_row0 + _cws_r); \
+                    WY_STATE_FOR_EACH(WY_STORE_TILE_STEP) \
+                } \
+                if (_cws_slot.stop < _cws_slot.hi - _cws_slot.lo) { \
+                    _cws_run_seq = true; \
+                    _cws_seq_from_ver = false; \
+                    _cws_seq_begin = _cws_slot.lo + _cws_slot.stop; \
+                } \
+            } \
+        } \
+        if (_cws_run_seq) { \
+            barrier(); \
+            for (uint _cws_band = 0u; _cws_band < 16u; _cws_band += 4u) { \
+                const uint _cws_frow = _cws_sg_row0 + _cws_band; \
+                recurrent_state _cws_seq; \
+                if (_cws_seq_from_ver) { \
+                    recurrent_load_version(_cws_in, _cws_slot, 4u, _cws_head, _cws_frow, _cws_seq); \
+                } else { \
+                    const uint _wesb_col0 = _cws_lane * uint(WY_STATIC_CPL); \
+                    const uint _wesb_sg = _cws_sg_f32; \
+                    const uint _wesb_band = _cws_band; \
+                    _cws_seq = recurrent_state_zero(); \
+                    WY_STATE_FOR_EACH(WY_EXTRACT_TILE_STEP) \
+                } \
+                barrier(); \
+                recurrent_advance_rows(_cws_in, _cws_slot, _cws_seq_begin, _cws_head, _cws_brow0, WY_ROWS, 4u, _cws_frow, _cws_seq, _cws_mixed); \
+            } \
+        } \
+    } while (false)
 
 #else
 
@@ -859,6 +1618,24 @@ void chunk_wy_scan(uint64_t pieces) {
 // and the floats each invocation carries between pieces.
 #define CHUNK_GATES (RECURRENT_SPAN * (RECURRENT_DECAYS + 1u))
 #define CHUNK_GATES_PER_THREAD ((CHUNK_GATES + CHUNK_THREADS - 1u) / CHUNK_THREADS)
+
+#define CHUNK_STATIC_THREADS (32 * SEISMIC_TUNE_WARPS)
+#define CHUNK_STATIC_PREPARED (2 * SEISMIC_STATIC_W + SEISMIC_TUNE_ROWS * SEISMIC_TUNE_WARPS)
+#define CHUNK_STATIC_ITEMS (8 * CHUNK_STATIC_PREPARED / 4)
+#define CHUNK_STATIC_ITEMS_PER_THREAD ((CHUNK_STATIC_ITEMS + CHUNK_STATIC_THREADS - 1) / CHUNK_STATIC_THREADS)
+#define CHUNK_STATIC_GATES (8 * (RECURRENT_STATIC_DECAYS + 1))
+#define CHUNK_STATIC_GATES_PER_THREAD ((CHUNK_STATIC_GATES + CHUNK_STATIC_THREADS - 1) / CHUNK_STATIC_THREADS)
+#define CHUNK_STATIC_COLUMNS (SEISMIC_STATIC_W / 8)
+
+#if CHUNK_STATIC_COLUMNS > 32
+#error "chunk_state holds at most 32 columns per lane (W <= 256)"
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 24
+#error "chunk_stage holds at most 24 float4 items per thread"
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 24
+#error "chunk_stage holds at most 24 float gates per thread"
+#endif
 
 // Byte addresses of the scratch regions.
 uint64_t chunk_rows_at(uint64_t inputs, uint key_head, uint64_t row) {
@@ -1034,17 +1811,28 @@ bool chunk_active() { return SEISMIC_LANE / CHUNK_LANES < CHUNK_ROWS; }
 // per lane -> W <= 256), avoiding `Function`-class arrays on LLPC (#716).
 struct chunk_state {
     vec4 c0, c1, c2, c3;
+#if CHUNK_STATIC_COLUMNS > 16
     vec4 c4, c5, c6, c7;
+#endif
 };
 
 chunk_state chunk_state_zero() {
-    return chunk_state(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    chunk_state s;
+    s.c0 = vec4(0.0); s.c1 = vec4(0.0); s.c2 = vec4(0.0); s.c3 = vec4(0.0);
+#if CHUNK_STATIC_COLUMNS > 16
+    s.c4 = vec4(0.0); s.c5 = vec4(0.0); s.c6 = vec4(0.0); s.c7 = vec4(0.0);
+#endif
+    return s;
 }
 
 float chunk_state_get(chunk_state s, uint k) {
+#if CHUNK_STATIC_COLUMNS > 16
     return k < 16u
         ? recurrent_vec16_get(s.c0, s.c1, s.c2, s.c3, k)
         : recurrent_vec16_get(s.c4, s.c5, s.c6, s.c7, k - 16u);
+#else
+    return recurrent_vec16_get(s.c0, s.c1, s.c2, s.c3, k);
+#endif
 }
 
 #define CHUNK_STATE_EACH_4(S_VAR, BASE_C, FN) \
@@ -1053,18 +1841,23 @@ float chunk_state_get(chunk_state s, uint k) {
     if ((BASE_C) + 2u < CHUNK_COLUMNS) { FN((BASE_C) + 2u, (S_VAR).z); } \
     if ((BASE_C) + 3u < CHUNK_COLUMNS) { FN((BASE_C) + 3u, (S_VAR).w); }
 
+#if CHUNK_STATIC_COLUMNS > 16
+#define CHUNK_STATE_EACH_HI(S_VAR, FN) \
+    CHUNK_STATE_EACH_4((S_VAR).c4, 16u, FN) \
+    CHUNK_STATE_EACH_4((S_VAR).c5, 20u, FN) \
+    CHUNK_STATE_EACH_4((S_VAR).c6, 24u, FN) \
+    CHUNK_STATE_EACH_4((S_VAR).c7, 28u, FN)
+#else
+#define CHUNK_STATE_EACH_HI(S_VAR, FN)
+#endif
+
 #define CHUNK_STATE_EACH(S_VAR, FN) \
     do { \
         CHUNK_STATE_EACH_4((S_VAR).c0, 0u, FN) \
         CHUNK_STATE_EACH_4((S_VAR).c1, 4u, FN) \
         CHUNK_STATE_EACH_4((S_VAR).c2, 8u, FN) \
         CHUNK_STATE_EACH_4((S_VAR).c3, 12u, FN) \
-        if (CHUNK_COLUMNS > 16u) { \
-            CHUNK_STATE_EACH_4((S_VAR).c4, 16u, FN) \
-            CHUNK_STATE_EACH_4((S_VAR).c5, 20u, FN) \
-            CHUNK_STATE_EACH_4((S_VAR).c6, 24u, FN) \
-            CHUNK_STATE_EACH_4((S_VAR).c7, 28u, FN) \
-        } \
+        CHUNK_STATE_EACH_HI(S_VAR, FN) \
     } while (false)
 
 // The lane's columns of its state row in the slot's source version.
@@ -1114,55 +1907,378 @@ void chunk_store(recurrent_inputs in_, int bank, uint head, uint state_row, chun
 #define CHUNK_BETA (CHUNK_DECAY + RECURRENT_SPAN * RECURRENT_DECAYS)
 
 // Zero-array register container for staged piece items (up to 24 float4 items
-// and 24 float gates per thread) so `inline_calls = false` never emits dynamic
-// `OpAccessChain` into `Function`-class arrays (Issue #716).
+// and 24 float gates per thread), `#if`-gated to exact static item/gate counts
+// so `chunk_load_piece` / `chunk_store_piece` keep minimum VGPR pressure under
+// `inline_calls = false` while emitting zero `Function`-class arrays (#716).
 struct chunk_stage {
-    vec4 i0, i1, i2, i3, i4, i5, i6, i7;
-    vec4 i8, i9, i10, i11, i12, i13, i14, i15;
-    vec4 i16, i17, i18, i19, i20, i21, i22, i23;
-    vec4 g0, g1, g2, g3, g4, g5;
+    vec4 i0;
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 1
+    vec4 i1;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 2
+    vec4 i2;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 3
+    vec4 i3;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 4
+    vec4 i4;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 5
+    vec4 i5;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 6
+    vec4 i6;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 7
+    vec4 i7;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 8
+    vec4 i8;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 9
+    vec4 i9;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 10
+    vec4 i10;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 11
+    vec4 i11;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 12
+    vec4 i12;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 13
+    vec4 i13;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 14
+    vec4 i14;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 15
+    vec4 i15;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 16
+    vec4 i16;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 17
+    vec4 i17;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 18
+    vec4 i18;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 19
+    vec4 i19;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 20
+    vec4 i20;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 21
+    vec4 i21;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 22
+    vec4 i22;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 23
+    vec4 i23;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD <= 1
+    float g0;
+#else
+    vec4 g0;
+#if CHUNK_STATIC_GATES_PER_THREAD > 4
+    vec4 g1;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 8
+    vec4 g2;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 12
+    vec4 g3;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 16
+    vec4 g4;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 20
+    vec4 g5;
+#endif
+#endif
 };
 
 chunk_stage chunk_stage_zero() {
     const vec4 z = vec4(0.0);
-    return chunk_stage(
-        z, z, z, z, z, z, z, z,
-        z, z, z, z, z, z, z, z,
-        z, z, z, z, z, z, z, z,
-        z, z, z, z, z, z);
+    chunk_stage s;
+    s.i0 = z;
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 1
+    s.i1 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 2
+    s.i2 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 3
+    s.i3 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 4
+    s.i4 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 5
+    s.i5 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 6
+    s.i6 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 7
+    s.i7 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 8
+    s.i8 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 9
+    s.i9 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 10
+    s.i10 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 11
+    s.i11 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 12
+    s.i12 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 13
+    s.i13 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 14
+    s.i14 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 15
+    s.i15 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 16
+    s.i16 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 17
+    s.i17 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 18
+    s.i18 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 19
+    s.i19 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 20
+    s.i20 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 21
+    s.i21 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 22
+    s.i22 = z;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 23
+    s.i23 = z;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD <= 1
+    s.g0 = 0.0;
+#else
+    s.g0 = z;
+#if CHUNK_STATIC_GATES_PER_THREAD > 4
+    s.g1 = z;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 8
+    s.g2 = z;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 12
+    s.g3 = z;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 16
+    s.g4 = z;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 20
+    s.g5 = z;
+#endif
+#endif
+    return s;
 }
 
 vec4 chunk_stage_item_get(chunk_stage s, uint i) {
     switch (i) {
-    case 0u: return s.i0; case 1u: return s.i1; case 2u: return s.i2; case 3u: return s.i3;
-    case 4u: return s.i4; case 5u: return s.i5; case 6u: return s.i6; case 7u: return s.i7;
-    case 8u: return s.i8; case 9u: return s.i9; case 10u: return s.i10; case 11u: return s.i11;
-    case 12u: return s.i12; case 13u: return s.i13; case 14u: return s.i14; case 15u: return s.i15;
-    case 16u: return s.i16; case 17u: return s.i17; case 18u: return s.i18; case 19u: return s.i19;
-    case 20u: return s.i20; case 21u: return s.i21; case 22u: return s.i22; default: return s.i23;
+    case 0u: return s.i0;
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 1
+    case 1u: return s.i1;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 2
+    case 2u: return s.i2;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 3
+    case 3u: return s.i3;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 4
+    case 4u: return s.i4;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 5
+    case 5u: return s.i5;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 6
+    case 6u: return s.i6;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 7
+    case 7u: return s.i7;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 8
+    case 8u: return s.i8;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 9
+    case 9u: return s.i9;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 10
+    case 10u: return s.i10;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 11
+    case 11u: return s.i11;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 12
+    case 12u: return s.i12;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 13
+    case 13u: return s.i13;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 14
+    case 14u: return s.i14;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 15
+    case 15u: return s.i15;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 16
+    case 16u: return s.i16;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 17
+    case 17u: return s.i17;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 18
+    case 18u: return s.i18;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 19
+    case 19u: return s.i19;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 20
+    case 20u: return s.i20;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 21
+    case 21u: return s.i21;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 22
+    case 22u: return s.i22;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 23
+    case 23u: return s.i23;
+#endif
+    default: return vec4(0.0);
     }
 }
 
 void chunk_stage_item_set(inout chunk_stage s, uint i, vec4 v) {
     switch (i) {
-    case 0u: s.i0 = v; break; case 1u: s.i1 = v; break; case 2u: s.i2 = v; break; case 3u: s.i3 = v; break;
-    case 4u: s.i4 = v; break; case 5u: s.i5 = v; break; case 6u: s.i6 = v; break; case 7u: s.i7 = v; break;
-    case 8u: s.i8 = v; break; case 9u: s.i9 = v; break; case 10u: s.i10 = v; break; case 11u: s.i11 = v; break;
-    case 12u: s.i12 = v; break; case 13u: s.i13 = v; break; case 14u: s.i14 = v; break; case 15u: s.i15 = v; break;
-    case 16u: s.i16 = v; break; case 17u: s.i17 = v; break; case 18u: s.i18 = v; break; case 19u: s.i19 = v; break;
-    case 20u: s.i20 = v; break; case 21u: s.i21 = v; break; case 22u: s.i22 = v; break; default: s.i23 = v; break;
+    case 0u: s.i0 = v; break;
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 1
+    case 1u: s.i1 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 2
+    case 2u: s.i2 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 3
+    case 3u: s.i3 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 4
+    case 4u: s.i4 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 5
+    case 5u: s.i5 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 6
+    case 6u: s.i6 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 7
+    case 7u: s.i7 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 8
+    case 8u: s.i8 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 9
+    case 9u: s.i9 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 10
+    case 10u: s.i10 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 11
+    case 11u: s.i11 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 12
+    case 12u: s.i12 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 13
+    case 13u: s.i13 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 14
+    case 14u: s.i14 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 15
+    case 15u: s.i15 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 16
+    case 16u: s.i16 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 17
+    case 17u: s.i17 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 18
+    case 18u: s.i18 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 19
+    case 19u: s.i19 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 20
+    case 20u: s.i20 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 21
+    case 21u: s.i21 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 22
+    case 22u: s.i22 = v; break;
+#endif
+#if CHUNK_STATIC_ITEMS_PER_THREAD > 23
+    case 23u: s.i23 = v; break;
+#endif
+    default: break;
     }
 }
 
+#if CHUNK_STATIC_GATES_PER_THREAD <= 1
+float chunk_stage_gate_get(chunk_stage s, uint i) {
+    return s.g0;
+}
+void chunk_stage_gate_set(inout chunk_stage s, uint i, float v) {
+    s.g0 = v;
+}
+#else
 float chunk_stage_gate_get(chunk_stage s, uint i) {
     const uint k = i & 3u;
     switch (i >> 2u) {
     case 0u: return recurrent_vec4_get(s.g0, k);
+#if CHUNK_STATIC_GATES_PER_THREAD > 4
     case 1u: return recurrent_vec4_get(s.g1, k);
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 8
     case 2u: return recurrent_vec4_get(s.g2, k);
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 12
     case 3u: return recurrent_vec4_get(s.g3, k);
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 16
     case 4u: return recurrent_vec4_get(s.g4, k);
-    default: return recurrent_vec4_get(s.g5, k);
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 20
+    case 5u: return recurrent_vec4_get(s.g5, k);
+#endif
+    default: return 0.0;
     }
 }
 
@@ -1177,13 +2293,25 @@ void chunk_stage_gate_set(inout chunk_stage s, uint i, float v) {
     const uint k = i & 3u;
     switch (i >> 2u) {
     case 0u: chunk_vec4_set(s.g0, k, v); break;
+#if CHUNK_STATIC_GATES_PER_THREAD > 4
     case 1u: chunk_vec4_set(s.g1, k, v); break;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 8
     case 2u: chunk_vec4_set(s.g2, k, v); break;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 12
     case 3u: chunk_vec4_set(s.g3, k, v); break;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 16
     case 4u: chunk_vec4_set(s.g4, k, v); break;
-    default: chunk_vec4_set(s.g5, k, v); break;
+#endif
+#if CHUNK_STATIC_GATES_PER_THREAD > 20
+    case 5u: chunk_vec4_set(s.g5, k, v); break;
+#endif
+    default: break;
     }
 }
+#endif
 
 chunk_stage chunk_load_piece(uint64_t inputs, uint head, uint key_head, uint block_row, int first, int count) {
     chunk_stage stage = chunk_stage_zero();
@@ -1253,10 +2381,10 @@ float chunk_scan_row_decay_dot(uint base, uint factors, uint part, inout chunk_s
     CHUNK_RD_STEP((B) + 2u, (S_V).z, (K_V).z) CHUNK_RD_STEP((B) + 3u, (S_V).w, (K_V).w)
     CHUNK_RD_4(state.c0, kv.c0, 0u) CHUNK_RD_4(state.c1, kv.c1, 4u)
     CHUNK_RD_4(state.c2, kv.c2, 8u) CHUNK_RD_4(state.c3, kv.c3, 12u)
-    if (CHUNK_COLUMNS > 16u) {
-        CHUNK_RD_4(state.c4, kv.c4, 16u) CHUNK_RD_4(state.c5, kv.c5, 20u)
-        CHUNK_RD_4(state.c6, kv.c6, 24u) CHUNK_RD_4(state.c7, kv.c7, 28u)
-    }
+#if CHUNK_STATIC_COLUMNS > 16
+    CHUNK_RD_4(state.c4, kv.c4, 16u) CHUNK_RD_4(state.c5, kv.c5, 20u)
+    CHUNK_RD_4(state.c6, kv.c6, 24u) CHUNK_RD_4(state.c7, kv.c7, 28u)
+#endif
 #undef CHUNK_RD_4
 #undef CHUNK_RD_STEP
     return remembered;
@@ -1275,10 +2403,10 @@ float chunk_scan_row_update_dot(uint base, uint part, float residual, chunk_stat
     CHUNK_UD_STEP((B) + 2u, (S_V).z, (K_V).z) CHUNK_UD_STEP((B) + 3u, (S_V).w, (K_V).w)
     CHUNK_UD_4(state.c0, kv.c0, 0u) CHUNK_UD_4(state.c1, kv.c1, 4u)
     CHUNK_UD_4(state.c2, kv.c2, 8u) CHUNK_UD_4(state.c3, kv.c3, 12u)
-    if (CHUNK_COLUMNS > 16u) {
-        CHUNK_UD_4(state.c4, kv.c4, 16u) CHUNK_UD_4(state.c5, kv.c5, 20u)
-        CHUNK_UD_4(state.c6, kv.c6, 24u) CHUNK_UD_4(state.c7, kv.c7, 28u)
-    }
+#if CHUNK_STATIC_COLUMNS > 16
+    CHUNK_UD_4(state.c4, kv.c4, 16u) CHUNK_UD_4(state.c5, kv.c5, 20u)
+    CHUNK_UD_4(state.c6, kv.c6, 24u) CHUNK_UD_4(state.c7, kv.c7, 28u)
+#endif
 #undef CHUNK_UD_4
 #undef CHUNK_UD_STEP
     return attended;
