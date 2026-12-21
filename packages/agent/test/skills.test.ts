@@ -66,6 +66,13 @@ describe("skills note", () => {
     expect(removed).toContain("No longer available: meeting-notes.")
   })
 
+  it("counts JSON escaping in the budget and leaves a valid quoted description", () => {
+    const note = skillsNote([skill("quoted", '"\\\n🧠'.repeat(500))], 1)
+    const quoted = note!.split("\n")[1]!.slice("- quoted: ".length)
+    expect(quoted.length).toBeLessThanOrEqual(570)
+    expect(JSON.parse(quoted)).toMatch(/…$/)
+  })
+
   it("shortens descriptions to fit a small context", () => {
     const many = Array.from({ length: 40 }, (_, index) => skill(`skill-${index}`, "word ".repeat(200)))
     const note = skillsNote(many, 8_192)

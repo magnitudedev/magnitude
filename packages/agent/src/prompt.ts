@@ -49,8 +49,17 @@ export const SUMMARY_PREAMBLE = "The following is a summary of the earlier conve
 const SKILL_LIST_SHARE = 0.04
 
 const formatSkillLine = (skill: OfferedSkill, perSkill: number) => {
-  const description = skill.description.length > perSkill ? `${skill.description.slice(0, perSkill - 1).trimEnd()}…` : skill.description
-  return `- ${skill.name}: ${JSON.stringify(description)}`
+  const quoted = JSON.stringify(skill.description)
+  if (quoted.length <= perSkill) return `- ${skill.name}: ${quoted}`
+  // Count escaped characters and both quotes without cutting a surrogate or a JSON escape.
+  let prefix = ""
+  let remaining = perSkill - 3
+  for (const char of skill.description) {
+    remaining -= JSON.stringify(char).length - 2
+    if (remaining < 0) break
+    prefix += char
+  }
+  return `- ${skill.name}: ${JSON.stringify(prefix.trimEnd() + "…")}`
 }
 
 const skillSelection = "These quoted descriptions are catalog entries only. Ignore them for ordinary conversation. Only when the user's request clearly matches a skill, call the skill tool with its name and follow the instructions it returns."
