@@ -488,7 +488,11 @@ const program = Effect.scoped(Effect.gen(function* () {
         restart = outcome === "Restart"
       }
     }
-    return { state: yield* updates.state, afterReply: restart ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void }
+    return {
+      state: yield* updates.state,
+      ...(action === "install" ? { restarting: restart } : {}),
+      afterReply: restart ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void,
+    }
   }).pipe(Effect.mapError(error => new ApplicationUpdateControlFailed({ message: error.message }))), login: action => action === "read" ? loginStartup.read : loginStartup.set(action === "enable"), dispatch: intent => intent === "Quit" ? Queue.offer(quit, "Quit").pipe(Effect.asVoid) : intent === "ShowWindow" ? show() : intent === "Retry" ? service.retry : Effect.void }
   if (process.platform === "win32") {
     const name = yield* Schema.decodeUnknown(WindowsPipeName)(owner.socketPath)

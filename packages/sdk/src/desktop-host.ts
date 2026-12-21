@@ -26,7 +26,13 @@ export const ApplicationUpdateRequest = Schema.Struct({
   targetVersion: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
 })
 export type ApplicationUpdateRequest = typeof ApplicationUpdateRequest.Type
-export const ApplicationUpdateReply = Schema.Union(Schema.TaggedStruct("Update", { state: ApplicationUpdateState }), ApplicationUpdateControlFailed)
+export const ApplicationUpdateReply = Schema.Union(
+  Schema.TaggedStruct("Update", {
+    state: ApplicationUpdateState,
+    restarting: Schema.optionalWith(Schema.Boolean, { exact: true }),
+  }),
+  ApplicationUpdateControlFailed,
+)
 
 export class Starting extends Schema.TaggedClass<Starting>()("Starting", {
   attempt: Schema.Int,

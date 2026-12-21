@@ -409,9 +409,17 @@ export const makeApplicationUpdate = (
       )
       return yield* gate.withPermits(1)(Effect.gen(function* () {
         const current = yield* syncPreference
+        if (current.transfer._tag === "Closed") return yield* closed
         if (current.transfer._tag === "Ready") return "Restart" as const
         if (current.transfer._tag !== "InstallationFailed") {
           if (current.transfer._tag === "Downloading" || current.transfer._tag === "Staging") return "Superseding" as const
+          if (current.transfer._tag === "Available") {
+            const pinned = pinnedVersionOf(current)
+            if (Option.isSome(pinned)) return yield* new ApplicationUpdateFailed({ message: pinnedUpdateRefusal(pinned.value) })
+            yield* releaseHold
+            yield* startDownload(current.transfer.candidate, false)
+            return "Superseding" as const
+          }
           return yield* new ApplicationUpdateFailed({ message: "Download the application update before restarting." })
         }
         if (
