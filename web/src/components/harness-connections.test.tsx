@@ -23,7 +23,7 @@ it("puts installed harnesses first without changing the observed array", () => {
   expect(html.indexOf('aria-label="Pi"')).toBeLessThan(html.indexOf('aria-label="OpenClaw"'))
   expect(rows[0]).toBe(missing)
   expect(html).not.toContain("Detected on your machine")
-  expect(html).toContain("Not connected")
+  expect(html).toContain("Installed")
 })
 it("hides stale configuration and all controls for uninstalled harnesses", () => {
   const html = render([missing])
@@ -44,9 +44,9 @@ it("sorts connected installations first and only shows verified configuration pa
   expect(html.indexOf('aria-label="Codex"')).toBeLessThan(html.indexOf('aria-label="Pi"'))
   expect(html.indexOf('aria-label="Pi"')).toBeLessThan(html.indexOf('aria-label="OpenClaw"'))
   expect(rows).toEqual([installed, missing, connected])
-  expect(render([connected])).toContain("bg-green-600")
+  expect(render([connected])).toContain('data-linked="true"')
   expect(render([connected])).toContain("/private/old-config.json")
-  expect(render([installed])).toContain("bg-slate-400")
+  expect(render([installed])).toContain('data-linked="false"')
   expect(render([installed])).not.toContain("/private/old-config.json")
 })
 
@@ -57,10 +57,10 @@ it("offers disconnect for detected external configuration", () => {
 
 it("shows a themed warning and one repair action for damaged connections", () => {
   const html = render([{ ...installed, managed: true, inspection: { _tag: "Disconnected", reason: "Magnitude skill is missing or has changed" } }])
-  for (const text of ["Connection needs repair", "bg-orange-500", "text-orange-600", "Repair connection"]) expect(html).toContain(text)
+  for (const text of ["Connection needs repair", 'data-warning="true"', "Repair connection"]) expect(html).toContain(text)
   expect(html.match(/<button/g)).toHaveLength(1)
   for (const text of ["Reconnect", "Disconnect", "Magnitude skill", "Remove configuration"]) expect(html).not.toContain(text)
-  expect(html).not.toContain("Not connected")
+  expect(html).not.toContain("Installed")
 })
 
 it("shows model commands only for connected installations", () => {

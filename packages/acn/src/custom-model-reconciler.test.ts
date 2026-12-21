@@ -8,7 +8,6 @@ import { AcnChanges } from "./changes"
 import { CustomModels, type CustomModelsApi } from "./custom-models"
 import { CustomModelReconciler, CustomModelReconcilerLive, disappearedCustomModels } from "./custom-model-reconciler"
 import { ModelLocations } from "./model-locations"
-import { ModelSlotController } from "./model-slot-controller"
 import {
   addedId,
   customModelsConfig,
@@ -61,13 +60,6 @@ const reconciling = (
       Layer.succeed(IcnLocalModels, {
         configure: (configuration: LocalModelsConfiguration) => Effect.sync(() => { recorded.configured.push(configuration) }),
       } as never),
-      Layer.succeed(ModelSlotController, {
-        state: Effect.succeed({ slots: {
-          primary: { _tag: "ConfiguredLocal", slotId: "primary", selection: { providerId: "local", providerModelId: foundId } },
-          secondary: { _tag: "Unassigned", slotId: "secondary" },
-        } }),
-        updateModelSlot: (slotId: string) => Effect.sync(() => { recorded.cleared.push(slotId) }),
-      } as never),
       Layer.succeed(AcnChanges, {
         publish: ({ operation }: { readonly operation: string }) => Effect.sync(() => { recorded.published.push(operation) }),
         stream: Stream.empty,
@@ -98,7 +90,6 @@ describe("custom model reconciliation", () => {
     expect(first.drafters).toEqual([{ modelId: foundId, drafter: { _tag: "Reference", reference: drafterReference } }])
     expect(first.hidden).toEqual([])
     expect(recorded.configured.at(-1)!.hidden).toEqual([foundId])
-    expect(recorded.cleared).toEqual(["primary"])
     expect(recorded.published).toContain("ListModelLocations")
   })
 

@@ -1,81 +1,66 @@
-import { submitsChatMessage } from "./chat/keyboard"
-import { useCallback, useContext, useRef, useState } from "react"
+import { useCallback, useContext, useEffect, useRef, useState, type MouseEvent } from "react"
+import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
+import { Cause, Effect, Option, Schema } from "effect"
 import {
-  Atom,
-  RegistryContext,
-  Result,
-  useAtomSet,
-  useAtomValue,
-} from "@effect-atom/atom-react"
-import { Cause, DateTime, Effect, Option, Schema } from "effect"
-import {
-  chatMessages,
-  type ChatUserMessage,
   generateSessionId,
-  type InferenceModel,
-  liveResponse,
-  runningResponse,
-  type MessageId,
-  RequestedResponseSettings,
+  RequestedTurnSettings,
   ServingModelId,
+  type PendingMessage,
+  configPatch,
+  type SessionConfig,
+  type SessionConfigChange,
+  type SessionConfigAck,
   type SessionId,
-  type WatchedChat,
+  type StoredFile,
+  type UserEntry,
+  type UserPart,
+  type WithdrawnMessage,
 } from "@magnitudedev/sdk"
 import {
-  carryoverChatTurnToNewDraft,
-  chatComposerText,
-  chatComposerUploads,
-  chatDraft,
-  chatUploadPreparations,
-  chatRequest,
-  chatRequestSettings,
-  chatRetry,
-  chatSend,
   chatStartingSettings,
-  completeChatSubmission,
+  draftSendable,
+  emptyDraft,
   hasPendingImageUpload,
+  idleLive,
   localModelResidency,
-  type PendingUpload,
-  readStoredChatAttachment,
   reasoningEffortFor,
-  selectedChat,
-  type ChatRequestSettings,
+  mergeDrafts,
+  restoreToDraft,
+  selectedSession,
+  sessionConfigSave,
+  sessionDraft,
+  sessionRequestSettings,
+  sessionSend,
+  type WatchedSession,
   useAgentClient,
 } from "@magnitudedev/client-common"
-import {
-  ArrowUpIcon,
-  PlusIcon,
-  SquareIcon,
-  CircleNotchIcon,
-} from "@phosphor-icons/react"
+import { PlusIcon, XIcon } from "@phosphor-icons/react"
 import { Button } from "./ui/button"
 import { MagnitudeMark } from "./magnitude-mark"
 import { ErrorNotice } from "./error-notice"
 import { SkeletonLine } from "./page-skeletons"
-import { CopyText, SentAt, errorText, none, number } from "./chat/shared"
-import {
-  AddAttachmentMenu,
-  ComposerUploadChips,
-  MessageAttachments,
-  revokeUploadPreviews,
-  stageChatFiles,
-} from "./chat/attachments"
-import { ComposerAlert, composerError } from "./chat/composer-alert"
-import { ChatResponse } from "./chat/response"
-import { ChatRequestStatus } from "./chat/activity"
+import { errorText, none, number, value } from "./chat/shared"
 import { ChatTitle } from "./chat/chat-title"
+import { PermissionsPicker } from "./chat/permissions-picker"
+import { acknowledged, configConflict, sendWithLatestConfig } from "./chat/send"
+import { Composer } from "./chat/composer"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { chatModelsPending, useChatModels } from "./chat/served-models"
-import { ChatSkeleton, ChatTranscriptSkeleton, ModelPickerSkeleton } from "./chat/skeletons"
-import { submitBlocked } from "./chat/submit-blocked"
-import { MESSAGE_CHARS, PASTE_TOO_LONG, noticeAfterEdit, pasteTooLong } from "./chat/paste"
+import { ChatSkeleton, ChatTranscriptSkeleton } from "./chat/skeletons"
+import { Transcript } from "./chat/transcript"
+import { closeAttachmentsOf, skillFile, useOpenInPanel, usePanel } from "./panel/state"
 import { useNavigate } from "../session"
 import type { ServiceObservation } from "../service-view"
 
+/** A new conversation's opening message, shown while its watch opens so the user's message never flashes away. */
+const openingMessage = Atom.keepAlive(Atom.make<{ readonly sessionId: SessionId; readonly entry: UserEntry } | null>(null))
+
 export function ChatPage({ observation }: { observation?: ServiceObservation }) {
-  const id = useAtomValue(selectedChat)
-  const select = useAtomSet(selectedChat)
+  const id = useAtomValue(selectedSession)
+  const select = useAtomSet(selectedSession)
+  const [, updatePanel] = usePanel()
   const modelsSettled = useRef(false)
+  useEffect(() => { updatePanel((state) => closeAttachmentsOf(state, id)) }, [id, updatePanel])
   if (observation !== undefined) {
     const service = Result.isSuccess(observation.service) ? observation.service.value : null
     if (service?._tag !== "Ready") {
@@ -88,6 +73,7 @@ export function ChatPage({ observation }: { observation?: ServiceObservation }) 
   }
   return <ChatView key={id ?? "new"} id={id} select={select} modelsSettled={modelsSettled} />
 }
+
 function ChatView({
   id,
   select,
@@ -100,515 +86,352 @@ function ChatView({
   const client = useAgentClient()
   const registry = useContext(RegistryContext)
   const navigate = useNavigate()
-  const clearStart = useAtomSet(client.Chat.StartChat)
-  const clearSend = useAtomSet(client.Chat.SendChatMessage)
-  const clearRetry = useAtomSet(client.Chat.RetryChatResponse)
-  const clearStop = useAtomSet(client.Chat.StopChatResponse)
-  const clearError = () => {
-    clearStart(Atom.Reset)
-    clearSend(Atom.Reset)
-    clearRetry(Atom.Reset)
-    clearStop(Atom.Reset)
-  }
-  const draftAtom = chatDraft(id)
-  const preparationAtom = chatUploadPreparations(id)
-  const preparingUploads = useAtomValue(preparationAtom)
+  const draftAtom = sessionDraft(id)
   const draft = useAtomValue(draftAtom)
   const setDraft = useAtomSet(draftAtom)
-  const setNewDraft = useAtomSet(chatDraft(null))
-  // A new draft has no chat yet; an inert atom stands in, so no request is made.
-  const watched = useAtomValue(
-    id ? client.Chat.WatchChat({ chatId: id }) : unwatched
-  ).result
-  const chat =
-    Result.isSuccess(watched) && watched.value._tag === "open"
-      ? watched.value
-      : null
-  // A chat found absent reads as one removed while watched.
-  const removed =
-    (Result.isSuccess(watched) && watched.value._tag === "removed") ||
-    (Result.isFailure(watched) &&
-      Option.exists(
-        Cause.failureOption(watched.cause),
-        (error) => error._tag === "ChatNotFound"
-      ))
-  const messages = chat ? chatMessages(chat) : []
-  const { result: modelResult, local, models, preferred, resolveModelId, localFor, nameOf, contextFor, contextLimitFor } = useChatModels()
-  const savedResult = useAtomValue(client.Chat.ListChatModelDefaults({})).result
+  const watch = id ? client.Session.WatchSession({ sessionId: id }) : unwatched
+  const watched = useAtomValue(watch).result
+  const state = Result.isSuccess(watched) ? watched.value : null
+  const view = state?._tag === "open" ? state.view : null
+  const removed = (state?._tag === "removed")
+    || (Result.isFailure(watched) && Option.exists(Cause.failureOption(watched.cause), (error) => error._tag === "SessionNotFound"))
+  const running = view?.session.running ?? false
+
+  const { result: modelResult, local, models, preferred, resolveModelId, localFor, nameOf, contextFor } = useChatModels()
+  const savedResult = useAtomValue(client.Session.ListModelDefaults({})).result
   const saved = Result.isSuccess(savedResult) ? savedResult.value : {}
-  const transcript = chatRequestSettings(chat?.messages ?? [])
-  const rawModelId =
-    Option.getOrUndefined(draft.settings.model ?? transcript.model) ?? preferred
-  const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
-  const model = models.find((m) => m.id === modelId)
-  // Each model's settings live in Settings → Chat; a chat chooses its model and thinking level, keeping the level
-  // its latest response used until it chooses another.
-  const continued = Option.isSome(transcript.model) && resolveModelId(transcript.model.value) === modelId
-  const settings: ChatRequestSettings = {
-    ...(model ? chatStartingSettings(model, saved) : transcript),
-    ...(continued ? { reasoningEffort: transcript.reasoningEffort } : {}),
+
+  const defaultMode = useAtomValue(client.Configuration.GetDefaultChatMode({})).result
+  const inheritsMode = id === null && draft.settings.mode === undefined
+  // Only a new, unmodified draft follows the global preference. Never infer full access
+  // from a failed settings read.
+  const config: SessionConfig = view?.config ?? {
     ...draft.settings,
+    revision: 0,
+    mode: draft.settings.mode ?? (Result.isSuccess(defaultMode) ? defaultMode.value : "read_only"),
   }
-  const effectiveSettings: ChatRequestSettings = {
-    ...settings,
-    model: modelId ? Option.some(ServingModelId.make(modelId)) : none(),
-    reasoningEffort: reasoningEffortFor(model, settings.reasoningEffort),
+  const mode = config.mode
+  // Recompute model defaults from the same watched preferences for rendering and sending.
+  const selection = (prefs: SessionConfig) => {
+    const rawModelId = value(prefs.model) ?? (view && value(view.model)) ?? preferred
+    const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
+    const model = models.find((m) => m.id === modelId)
+    const base = model ? chatStartingSettings(model, saved) : sessionRequestSettings(none())
+    const { model: _, reasoningEffort: defaultEffort, ...settings } = base
+    const selected = Option.orElse(prefs.reasoningEffort, () => defaultEffort)
+    const reasoningEffort = reasoningEffortFor(model, selected)
+    const settingsValid = Schema.is(Schema.typeSchema(RequestedTurnSettings))(settings)
+    const request = modelId && model && settingsValid
+      ? { model: ServingModelId.make(modelId), reasoningEffort, settings }
+      : null
+    return { model, modelId, selected, settingsValid, request }
   }
-  const request = chatRequest(effectiveSettings)
-  const settingsValid = Schema.is(Schema.typeSchema(RequestedResponseSettings))(
-    effectiveSettings
-  )
-  // Choosing commits the chat to the model it shows, so a model list that changes meanwhile can't move it.
-  const patch = (change: Partial<ChatRequestSettings>) =>
-    setDraft({
-      ...draft,
-      settings: { ...draft.settings, model: effectiveSettings.model, ...change },
-    })
-  const start = useAtomSet(client.Chat.StartChat, { mode: "promise" })
-  const send = useAtomSet(client.Chat.SendChatMessage, { mode: "promise" })
-  const retry = useAtomSet(client.Chat.RetryChatResponse, {
-    mode: "promise",
-  })
-  const stop = useAtomSet(client.Chat.StopChatResponse)
-  const startState = useAtomValue(client.Chat.StartChat)
-  const sendState = useAtomValue(client.Chat.SendChatMessage)
-  const retryState = useAtomValue(client.Chat.RetryChatResponse)
-  const stopState = useAtomValue(client.Chat.StopChatResponse)
-  const pending = startState.waiting || sendState.waiting || retryState.waiting
-  const active = Option.getOrUndefined(runningResponse(messages))
+  const { model, modelId, selected, settingsValid, request } = selection(config)
+  const configSave = sessionConfigSave(id)
+  const saveConfig = useAtomSet(configSave, { mode: "promiseExit" })
+  const saveState = useAtomValue(configSave)
+
+  const modelLabel = (servedId: string) => {
+    const found = models.find((m) => m.id === servedId)
+    return found ? nameOf(found) : servedId
+  }
+
+  const send = useAtomSet(client.Session.SendMessage, { mode: "promiseExit" })
+  const sendState = useAtomValue(client.Session.SendMessage)
+  const stop = useAtomSet(client.Session.StopTurn, { mode: "promise" })
+  const stopState = useAtomValue(client.Session.StopTurn)
+  const sendNow = useAtomSet(client.Session.SendNow, { mode: "promise" })
+  const withdraw = useAtomSet(client.Session.WithdrawMessage, { mode: "promise" })
   const input = useRef<HTMLTextAreaElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
-  /** Starts a new chat with this model: empty, or carrying over a turn whose chat outgrew its context. */
-  const startNewChat = (
-    carryover?: { readonly asked: ChatUserMessage; readonly responseId: MessageId },
-  ) => {
-    clearError()
-    revokeUploadPreviews(registry.get(chatDraft(null)).uploads)
-    // The new chat keeps this model and starts from its settings.
-    const nextSettings = { model: effectiveSettings.model }
-    if (carryover && id !== null) {
-      void carryoverChatTurnToNewDraft(
-        registry,
-        nextSettings,
-        { chatId: id, sourceDraft: draft, asked: carryover.asked, responseId: carryover.responseId },
-        (chatId, attachmentId) => readStoredChatAttachment(registry, client, chatId, attachmentId),
-      )
-    } else {
-      registry.set(chatUploadPreparations(null), [])
-      setNewDraft({
-        text: carryover?.asked.text ?? "",
-        uploads: [],
-        settings: nextSettings,
-        submitted: null,
-      })
-    }
-    select(null)
-    input.current?.focus()
+  const [notice, setNotice] = useState<string | { status: string } | null>(null)
+  const isStatus = notice !== null && typeof notice === "object"
+  const failed = (result: Result.Result<unknown, unknown>) => {
+    const conflict = configConflict(result)
+    if (conflict) setNotice({ status: conflict.message })
+    else setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
   }
+  // An RPC can finish before the watch delivers its patch, including a conflict
+  // reported by another client. Keep all composers on the watched revision.
+  const awaitingWatch = (state: Result.Result<SessionConfigAck, unknown>) => {
+    if (state.waiting) return true
+    const ack = acknowledged(state)
+    return ack?.sessionId === id && ack.revision > (view?.config.revision ?? 0)
+  }
+  const [submitting, setSubmitting] = useState(false)
+  const changing = submitting || (id !== null && !view) || awaitingWatch(saveState) || awaitingWatch(sendState)
+  const patch = (change: SessionConfigChange) => {
+    if (changing) return
+    if (id === null) {
+      setDraft({ ...draft, settings: { ...draft.settings, ...configPatch(change) } })
+    } else if (view) {
+      if (isStatus) setNotice(null)
+      void saveConfig({ mutation: client.Session.SetSessionConfig, expectedRevision: view.config.revision, change })
+        .then(exit => { if (exit._tag === "Failure") failed(Result.fromExit(exit)) })
+    }
+  }
+  const opening = useAtomValue(openingMessage)
+  const setOpening = useAtomSet(openingMessage)
+  useEffect(() => { if (opening && !Result.isInitial(watched)) setOpening(null) }, [opening, watched, setOpening])
+
   const follow = useRef(true)
   const lastScrollTop = useRef(0)
-  // Following the bottom ends the moment the reader scrolls up and resumes once they return to it;
-  // while following, any growth of the transcript (streamed text, an opened thinking panel) is
-  // pinned to the bottom before it paints.
   const followScroll = useCallback(() => {
     const node = scroller.current
     if (!node) return
     const distance = node.scrollHeight - node.clientHeight - node.scrollTop
-    if (node.scrollTop < lastScrollTop.current && distance > 1) follow.current = false
+    if (node.scrollTop < lastScrollTop.current && distance > 2) follow.current = false
     else if (distance < 32) follow.current = true
     lastScrollTop.current = node.scrollTop
+  }, [])
+  // Opening or closing a row means the user is reading there, so the transcript stops following its end:
+  // the row stays where it was clicked and opens below it, until the user scrolls back to the bottom.
+  const holdPlace = useCallback((event: MouseEvent) => {
+    if (event.target instanceof Element && event.target.closest(".workspace-activity button[aria-expanded]")) {
+      follow.current = false
+    }
   }, [])
   const pinTranscript = useCallback((content: HTMLDivElement) => {
     const observer = new ResizeObserver(() => {
       const node = scroller.current
-      if (node && follow.current) node.scrollTop = node.scrollHeight
+      if (node && follow.current) {
+        node.scrollTop = node.scrollHeight
+        lastScrollTop.current = node.scrollTop
+      }
     })
     observer.observe(content)
     return () => observer.disconnect()
   }, [])
-  const [notice, setNotice] = useState<string | null>(null)
-  const [dragging, setDragging] = useState(false)
-  const last = messages.at(-1)
-  const lastAssistant = last?._tag === "assistant" ? last : undefined
-  const composerText = chatComposerText(draft, lastAssistant)
-  const composerUploads = chatComposerUploads(draft, lastAssistant)
-  const modelSupportsVision = model?.architecture.input_modalities.includes("image") ?? false
-  const hasImages = hasPendingImageUpload(composerUploads)
-  const visionBlocked = hasImages && model !== undefined && !modelSupportsVision
 
-  // Files are read asynchronously one by one; capture the target draft atom up front so switching chats
-  // mid-read can never attach files onto a different conversation's composer.
-  const addFiles = async (list: FileList | ReadonlyArray<File>, pasted = false) => {
-    const targetAtom = draftAtom
-    await stageChatFiles(list, {
-      pasted,
-      preparingList: () => registry.get(preparationAtom),
-      startPreparing: (entry) => registry.set(preparationAtom, [...registry.get(preparationAtom), entry]),
-      finishPreparing: (key) =>
-        registry.set(
-          preparationAtom,
-          registry.get(preparationAtom).filter((item) => item.key !== key),
-        ),
-      uploads: () => chatComposerUploads(registry.get(targetAtom), lastAssistant),
-      add: (added) => {
-        const latest = registry.get(targetAtom)
-        registry.set(targetAtom, {
-          ...latest,
-          text: chatComposerText(latest, lastAssistant),
-          uploads: [...chatComposerUploads(latest, lastAssistant), ...added],
-          submitted: null,
-        })
-      },
-      notice: setNotice,
-    })
-  }
-  const removeUpload = (target: PendingUpload) => {
-    revokeUploadPreviews([target])
-    setDraft({
-      ...draft,
-      text: composerText,
-      uploads: composerUploads.filter((item) => item.key !== target.key),
-      submitted: null,
-    })
-  }
-
-  // The one rule for what may be submitted, which the send button and Enter share: a chosen,
-  // served model, valid settings, nothing running or being sent, a chat that still exists, vision
-  // support when images are attached, and for a new message, text or at least one upload.
-  const submittable = (replaces?: MessageId) =>
-    Option.filter(
-      request,
-      () =>
-        !active &&
-        !pending &&
-        settingsValid &&
-        model !== undefined &&
-        !(id && !chat) &&
-        (replaces !== undefined || (registry.get(preparationAtom).length === 0 && !visionBlocked && (composerText.trim() !== "" || composerUploads.length > 0)))
-    )
-  const canSend = Option.isSome(submittable())
-  const submit = async (replaces?: MessageId) => {
-    const ready = submittable(replaces)
-    if (Option.isNone(ready)) {
-      if (replaces === undefined && visionBlocked) {
-        setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
-        return
-      }
-      // Nothing is sent; say why when it is the model or its settings, which the reader can change.
-      Option.match(submitBlocked({ chosen: modelId !== undefined, available: model !== undefined, settingsValid, servable: models.length > 0 }), { onNone: () => undefined, onSome: setNotice })
+  const visionBlocked = model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(draft.uploads)
+  const canSend = draftSendable(draft) && request !== null && !visionBlocked && !submitting && !sendState.waiting && (!id || !!view)
+  const submit = async () => {
+    if (visionBlocked) {
+      setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
       return
     }
-    const asked = messages.at(-2)
-    const text = replaces
-      ? asked?._tag === "user"
-        ? asked.text
-        : ""
-      : composerText
-    const uploads = replaces ? [] : composerUploads
-    const rawUploads = uploads.map((pendingUpload) => pendingUpload.upload)
+    if (!canSend || !request) return
+    if (isStatus) setNotice(null)
+    const sessionId = id ?? Effect.runSync(generateSessionId)
+    const current = registry.get(draftAtom)
+    const payload = Effect.runSync(sessionSend(sessionId, current, { ...request, mode, expectedRevision: config.revision }))
     follow.current = true
+    if (scroller.current) {
+      scroller.current.scrollTop = scroller.current.scrollHeight
+      lastScrollTop.current = scroller.current.scrollTop
+    }
+    // The draft empties as the message leaves, so what is typed while it is sent stays; a failed send puts it back.
+    setDraft({ ...emptyDraft, settings: current.settings })
+    setSubmitting(true)
     try {
-      // A new chat starts with its first message; an existing one is sent the next.
-      let submitted: { readonly chatId: SessionId; readonly responseId: MessageId; readonly text: string }
+      const changedMode = await sendWithLatestConfig({
+        registry, watch, payload, send, lastSend: sendState,
+        resolve: prefs => {
+          const next = selection(prefs)
+          if (!next.request) throw new Error("Choose an available model to send this message.")
+          if (!next.model?.architecture.input_modalities.includes("image") && hasPendingImageUpload(current.uploads)) {
+            throw new Error("This model cannot view images. Choose a vision model or remove the attached image.")
+          }
+          return next.request
+        },
+      })
+      if (changedMode) setNotice({ status: `Permissions changed to ${changedMode === "read_only" ? "Read only" : "Full access"} in another window.` })
       if (!id) {
-        const payload = Effect.runSync(
-          chatSend(Effect.runSync(generateSessionId), text, ready.value, rawUploads)
-        )
-        await start(payload)
-        submitted = payload
-      } else if (replaces) {
-        const payload = Effect.runSync(chatRetry(id, replaces, ready.value))
-        await retry(payload)
-        submitted = { chatId: id, responseId: payload.responseId, text }
-      } else {
-        const payload = Effect.runSync(chatSend(id, text, ready.value, rawUploads))
-        await send(payload)
-        submitted = { chatId: id, responseId: payload.responseId, text }
-      }
-      const latest = registry.get(draftAtom)
-      const next = completeChatSubmission(
-        latest,
-        submitted.text,
-        submitted.responseId,
-        !!replaces,
-        uploads,
-      )
-      setDraft(next)
-      if (!id) {
-        registry.set(chatDraft(submitted.chatId), next)
-        setNewDraft({ ...latest, text: "", uploads: [], submitted: null })
-        if (registry.get(selectedChat) === id) select(submitted.chatId)
+        setDraft(latest => ({ ...latest, settings: emptyDraft.settings }))
+        // A new conversation opens only while the new-chat view is still the one shown.
+        if (registry.get(selectedSession) === null) {
+          setOpening({
+            sessionId,
+            entry: {
+              _tag: "user",
+              id: payload.messageId,
+              time: Date.now(),
+              parts: payload.text.length > 0 ? [{ _tag: "text", text: payload.text }] : [],
+            },
+          })
+          select(sessionId)
+        }
       }
       input.current?.focus()
-    } catch {
-      /* The mutation's typed failure is rendered below; the draft stays intact. */
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not send message.")
+      const typed = registry.get(draftAtom)
+      setDraft(mergeDrafts(current, typed))
+    } finally {
+      setSubmitting(false)
     }
   }
-  // Settings and models often fail for the same reason, such as the service being down; one line says it once, and
-  // not again when the chat that couldn't open already says it.
-  const error = composerError(pending, [startState, sendState, retryState, stopState, savedResult, modelResult], errorText(watched))
-  const shownAlert = notice ?? error
-  const pickerNote = (m: InferenceModel) => {
-    const limit = contextLimitFor(m)
-    return [
-      limit === undefined ? null : `${number(contextFor(m))} of ${number(limit)} context`,
-      m.id in saved ? "Your defaults" : null,
-    ].filter(Boolean).join(" · ") || null
+  const returnToComposer = (messages: ReadonlyArray<WithdrawnMessage>) => {
+    if (messages.length === 0) return
+    setDraft(restoreToDraft(registry.get(draftAtom), messages))
+    input.current?.focus()
   }
+  const onStop = async () => {
+    if (!id || !view || Option.isNone(view.activeTurnId)) return
+    try {
+      returnToComposer(await stop({ sessionId: id, turnId: view.activeTurnId.value }))
+    } catch {
+      failed(registry.get(client.Session.StopTurn))
+    }
+  }
+  const onEditPending = async (message: PendingMessage) => {
+    if (!id) return
+    try {
+      returnToComposer([await withdraw({ sessionId: id, messageId: message.id })])
+    } catch {
+      failed(registry.get(client.Session.WithdrawMessage))
+    }
+  }
+  const onSendNow = (message: PendingMessage) => {
+    if (!id) return
+    sendNow({ sessionId: id, messageId: message.id }).catch(() => failed(registry.get(client.Session.SendNow)))
+  }
+  const openInPanel = useOpenInPanel()
+  const openFile = useCallback((path: string) => openInPanel({ _tag: "path", path }), [openInPanel])
+  const openBlob = useCallback((file: StoredFile) => {
+    if (!id) return
+    openInPanel({ _tag: "blob", sessionId: id, file })
+  }, [id, openInPanel])
+  const openPart = useCallback((part: Exclude<UserPart, { _tag: "text" }>) => {
+    if (!id) return
+    switch (part._tag) {
+      case "file_mention":
+      case "directory_mention":
+        return openInPanel({ _tag: "path", path: part.path })
+      case "skill":
+        return openInPanel(skillFile(part))
+      case "file":
+        return openInPanel({ _tag: "blob", sessionId: id, file: part.file })
+    }
+  }, [id, openInPanel])
+
+  const lastEntry = view?.transcript.entries.at(-1)
+  const terminalUnfit = lastEntry?._tag === "notice" && (lastEntry.kind === "failed" || lastEntry.kind === "compaction_failed")
+  const overflows = model !== undefined
+    && view !== null
+    && !running
+    && !view.live.compacting
+    && !terminalUnfit
+    && view.transcript.entries.length > 2
+    && view.context.used > (model.context_length || Infinity) * 0.85
+  const error = errorText(savedResult) ?? errorText(modelResult) ?? (inheritsMode ? errorText(defaultMode) : null)
+
   const pickerModels: readonly PickerModel[] = models.map((m) => {
     const found = localFor(m.id)
+    const note = [
+      view && Option.isSome(view.model) && view.model.value !== m.id && view.transcript.entries.length > 0 ? `Re-reads ${number(view.context.used)} tokens` : null,
+      view !== null && m.context_length > 0 && view.context.used > m.context_length * 0.85 ? "will compact" : null,
+      m.id in saved ? "Custom settings" : null,
+    ].filter(Boolean).join(" · ") || null
     return {
       model: m,
       name: nameOf(m),
       context: contextFor(m),
       loaded: found !== undefined && Option.exists(localModelResidency(found), (r) => r._tag === "Ready"),
-      note: pickerNote(m),
+      note,
     }
   })
-  if (chatModelsPending({ servable: modelResult, local, defaults: savedResult, models, settled: modelsSettled.current })) {
+
+  if ((inheritsMode && Result.isInitial(defaultMode)) || chatModelsPending({ servable: modelResult, local, defaults: savedResult, models, settled: modelsSettled.current })) {
     return <ChatSkeleton />
   }
   modelsSettled.current = true
-  const loadingConversation = id !== null && Result.isInitial(watched)
+  const loadingConversation = id !== null && Result.isInitial(watched) && opening?.sessionId !== id
+
   return (
     <section aria-label="Chat" className="flex min-h-0 flex-1 flex-col">
       <div className="mb-4 flex shrink-0 items-center justify-between gap-3">
         {loadingConversation ? (
           <SkeletonLine className="h-7 text-[17px]" width="12rem" />
         ) : (
-          <ChatTitle chat={chat?.chat ?? null} />
+          <ChatTitle session={view?.session ?? null} />
         )}
-        <Button variant="ghost" className="shrink-0" disabled={pending} onClick={() => startNewChat()}>
+        <Button variant="ghost" className="shrink-0" disabled={sendState.waiting} onClick={() => select(null)}>
           <PlusIcon />
           New chat
         </Button>
       </div>
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          <div
-            ref={scroller}
-            onScroll={followScroll}
-            className="chat-scroll min-h-0 flex-1 overflow-y-auto"
-          >
-            {loadingConversation ? (
+          <div ref={scroller} onScroll={followScroll} onClickCapture={holdPlace} className="chat-scroll relative min-h-0 flex-1 overflow-y-auto">
+            {id && Result.isInitial(watched) && opening?.sessionId === id ? (
+              <div className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">
+                <Transcript entries={[opening.entry]} live={idleLive} running actions={{ sessionId: id, notify: setNotice, openFile, openBlob, openPart, modelName: modelLabel }} />
+              </div>
+            ) : loadingConversation ? (
               <ChatTranscriptSkeleton />
             ) : id && removed ? (
-              <p className="py-10 text-sm text-slate-500">
-                This conversation was deleted.
-              </p>
+              <p className="py-10 text-sm text-slate-500">This conversation was deleted.</p>
             ) : Result.isFailure(watched) ? (
-              <ErrorNotice
-                title="Couldn’t open this chat"
-                description={errorText(watched) ?? "Please try again."}
-              />
-            ) : !messages.length ? (
+              <ErrorNotice title="Couldn’t open this chat" description={errorText(watched) ?? "Please try again."} />
+            ) : !view || view.transcript.entries.length === 0 ? (
               <div className="flex h-full min-h-40 items-center justify-center">
-                <MagnitudeMark className="size-12 opacity-20" />
+                <MagnitudeMark className="chat-mark" />
+                <h2 className="workspace-welcome">What do you want to work on today?</h2>
               </div>
             ) : (
-              <div
-                ref={pinTranscript}
-                className="mx-auto max-w-[760px] space-y-8 pb-8 pt-7 pr-1"
-              >
-                {messages.map((message, index) =>
-                  message._tag === "user" ? (
-                    <div key={message.id} className="chat-hover-group ml-auto flex w-fit max-w-[88%] flex-col items-end gap-2">
-                      {id && message.attachments.length > 0 && (
-                        <MessageAttachments chatId={id} attachments={message.attachments} notify={setNotice} />
-                      )}
-                      {message.text.length > 0 && (
-                        <div className="max-w-full whitespace-pre-wrap break-words rounded-2xl bg-slate-150 px-4 py-3 text-sm leading-6 dark:bg-slate-800">
-                          {message.text}
-                        </div>
-                      )}
-                      <span className="chat-message-actions -mt-1">
-                        {message.text.length > 0 && <CopyText text={message.text} label="Copy message" notify={setNotice} />}
-                        <SentAt time={DateTime.toEpochMillis(message.time)} />
-                      </span>
-                    </div>
-                  ) : (
-                    <ChatResponse
-                      key={message.id}
-                      response={message}
-                      retry={
-                        index === messages.length - 1 && !active
-                          ? () => void submit(message.id)
-                          : undefined
-                      }
-                      newChat={pending ? undefined : () => {
-                        const asked = messages[index - 1]
-                        startNewChat(asked?._tag === "user" ? { asked, responseId: message.id } : undefined)
-                      }}
-                      notify={setNotice}
-                    />
-                  )
-                )}
+              <div ref={pinTranscript} className="mx-auto max-w-[760px] space-y-5 pb-8 pt-7 pr-1">
+                <Transcript
+                  entries={view.transcript.entries}
+                  live={view.live}
+                  running={running}
+                  actions={{ sessionId: view.session.id, notify: setNotice, openFile, openBlob, openPart, modelName: modelLabel }}
+                />
               </div>
             )}
           </div>
           <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
-            {active && chat && (
-              <ChatRequestStatus
-                response={active}
-                live={liveResponse(chat, active)}
-              />
-            )}
-            {shownAlert && <ComposerAlert text={shownAlert} onDismiss={() => { setNotice(null); clearError() }} />}
-            {Result.isSuccess(modelResult) && !models.length && (
-              <p className="mb-3 text-xs text-slate-500">
-                Download a model in{" "}
-                <button type="button" onClick={() => navigate("models")} className="font-medium text-slate-700 hover:underline dark:text-slate-300">
-                  Models
-                </button>{" "}
-                to start chatting.
-              </p>
-            )}
-            {!settingsValid && (
-              <p
-                role="alert"
-                className="mb-3 text-xs text-red-600 dark:text-red-400"
-              >
-                Check this model’s values in Settings → Chat before sending.
-              </p>
+            {(notice || error) && (
+              <div role={isStatus ? "status" : "alert"} className={`mb-3 flex items-start justify-between gap-3 text-xs leading-5 ${isStatus ? "text-slate-500" : "text-red-600 dark:text-red-400"}`}>
+                <span>{isStatus ? notice.status : notice ?? error}</span>
+                <button type="button" aria-label="Dismiss notice" onClick={() => setNotice(null)}><XIcon /></button>
+              </div>
             )}
             {visionBlocked && (
-              <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-300">
-                This model cannot view images. Choose a vision model or remove the attached image.
-              </p>
+              <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-400">This model cannot view images. Choose a vision model or remove the attached image.</p>
             )}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                void submit()
-              }}
-              onDragOver={(e) => {
-                if (e.dataTransfer.types.includes("Files")) {
-                  e.preventDefault()
-                  setDragging(true)
-                }
-              }}
-              onDragLeave={(e) => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                  setDragging(false)
-                }
-              }}
-              onDrop={(e) => {
-                e.preventDefault()
-                setDragging(false)
-                if (e.dataTransfer.files.length > 0) void addFiles(e.dataTransfer.files)
-              }}
-              data-dragging={dragging}
-              className="chat-composer rounded-xl border border-slate-300 bg-white p-3 transition-colors dark:border-slate-700 dark:bg-slate-850"
-            >
-              <ComposerUploadChips uploads={composerUploads} preparing={preparingUploads} onRemove={removeUpload} />
-              <textarea
-                ref={input}
-                // A chat's view mounts whenever a chat is opened or started, so its composer starts focused.
-                autoFocus
-                rows={2}
-                maxLength={MESSAGE_CHARS}
-                aria-label="Message"
-                placeholder="Message…"
-                value={composerText}
-                onChange={(e) => {
-                  setDraft({ ...draft, text: e.target.value, uploads: composerUploads, submitted: null })
-                  setNotice(noticeAfterEdit)
-                }}
-                onPaste={(e) => {
-                  // Office copies text with a picture of it beside; text that comes with a picture is pasted as text.
-                  const fileImages = [...e.clipboardData.files].filter((file) => file.type.startsWith("image/"))
-                  const images = fileImages.length > 0
-                    ? fileImages
-                    : [...e.clipboardData.items]
-                        .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
-                        .flatMap((item) => {
-                          const file = item.getAsFile()
-                          return file ? [file] : []
-                        })
-                  const pasted = e.clipboardData.getData("text/plain")
-                  // Pasting past the limit would keep only what fits, so the sent message would lose its end unnoticed.
-                  const field = e.currentTarget
-                  if (pasteTooLong(field.value, field.selectionStart, field.selectionEnd, pasted)) {
-                    e.preventDefault()
-                    setNotice(PASTE_TOO_LONG)
-                    return
-                  }
-                  if (pasted.length > 0) return
-                  if (images.length > 0) {
-                    e.preventDefault()
-                    void addFiles(images, true)
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (
-                    submitsChatMessage(
-                      e.key,
-                      e.shiftKey,
-                      e.nativeEvent.isComposing,
-                      e.keyCode
-                    )
-                  ) {
-                    e.preventDefault()
-                    void submit()
-                  }
-                }}
-                className="block max-h-[40vh] min-h-14 w-full resize-none bg-transparent [field-sizing:content] px-1 py-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
-              />
-              <div className="mt-3 flex items-end justify-between gap-2">
-                <div className="flex shrink-0 items-center">
-                  <AddAttachmentMenu onFiles={(files) => void addFiles(files)} input={input} disabled={pending} />
-                </div>
-                <div className="flex min-w-0 items-center justify-end gap-2">
-                  {loadingConversation ? (
-                    <ModelPickerSkeleton />
-                  ) : (
-                    <ModelPicker
-                      models={pickerModels}
-                      model={model}
-                      name={model ? nameOf(model) : modelId ? "Model unavailable" : "Select model"}
-                      selected={settings.reasoningEffort}
-                      onModel={(m) => patch({ model: Option.some(ServingModelId.make(m.id)), reasoningEffort: chatStartingSettings(m, saved).reasoningEffort })}
-                      onEffort={(next) => patch({ reasoningEffort: Option.some(next) })}
-                      onManage={() => navigate("models")}
-                    />
-                  )}
-                  {active ? (
-                    <Button
-                      type="button"
-                      size="icon"
-                      aria-label="Stop generation"
-                      disabled={stopState.waiting}
-                      onClick={() =>
-                        id && stop({ chatId: id, responseId: active.id })
-                      }
-                    >
-                      <SquareIcon weight="fill" />
-                    </Button>
-                  ) : (
-                    <Button
-                      type="submit"
-                      size="icon"
-                      aria-label="Send message"
-                      disabled={!canSend}
-                    >
-                      {pending ? (
-                        <CircleNotchIcon className="motion-safe:animate-spin" />
-                      ) : (
-                        <ArrowUpIcon weight="bold" />
-                      )}
-                    </Button>
-                  )}
-                </div>
-              </div>
-            </form>
+            {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">Check this model’s values in Settings → Chat before sending.</p>}
+            {overflows && <p className="mb-2 text-xs text-slate-500">The conversation will be compacted to fit this model.</p>}
+            <Composer
+              draft={draft}
+              setDraft={setDraft}
+              pending={view?.transcript.pending ?? []}
+              running={running}
+              canSend={canSend}
+              sending={submitting || sendState.waiting}
+              stopping={stopState.waiting}
+              onSubmit={() => void submit()}
+              onStop={() => void onStop()}
+              onSendNow={onSendNow}
+              onEditPending={(message) => void onEditPending(message)}
+              context={view?.context}
+              compacting={view?.live.compacting ?? false}
+              inputRef={input}
+              notify={setNotice}
+              permissions={id && !view ? null :
+                <PermissionsPicker mode={mode} disabled={changing} onChange={next => patch({ field: "mode", mode: next })} />}
+              controls={
+                <ModelPicker
+                  disabled={changing}
+                  models={pickerModels}
+                  model={model}
+                  name={model ? nameOf(model) : modelId ? "Model unavailable" : "Select model"}
+                  selected={selected}
+                  onModel={(m) => patch({ field: "model", model: ServingModelId.make(m.id), reasoningEffort: chatStartingSettings(m, saved).reasoningEffort })}
+                  onEffort={(next) => patch({ field: "reasoningEffort", reasoningEffort: next })}
+                  onManage={() => navigate("models")}
+                />
+              }
+            />
           </div>
         </div>
       </div>
     </section>
   )
 }
+
 const unwatched = Atom.make({
-  result: Result.initial<WatchedChat>(),
+  result: Result.initial<WatchedSession, never>(),
   fetchStatus: "idle" as const,
   isStale: false,
   dataUpdatedAt: Option.none<number>(),

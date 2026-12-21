@@ -74,19 +74,18 @@ export const makeElectronRpcServerLayer = (
           let window = windows.get(webContents.id)
           if (!window) {
             const retire = () => { const active = windows.get(webContents.id)?.active; if (active) forgetClient(active.id) }
-            const navigation = (details: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>) => {
-              if (details.isMainFrame && !details.isSameDocument) retire()
-            }
+            // A navigation can be blocked by will-navigate. Until a new document commits,
+            // the existing renderer still owns the bridge and must receive replies.
             const destroyed = () => { retire(); windows.get(webContents.id)?.dispose(); windows.delete(webContents.id) }
             const dispose = () => {
               webContents.removeListener("render-process-gone", retire)
-              webContents.removeListener("did-start-navigation", navigation)
+              webContents.removeListener("did-navigate", retire)
               webContents.removeListener("destroyed", destroyed)
             }
             window = { active: undefined, seen: new Set(), dispose }
             windows.set(webContents.id, window)
             webContents.on("render-process-gone", retire)
-            webContents.on("did-start-navigation", navigation)
+            webContents.on("did-navigate", retire)
             webContents.once("destroyed", destroyed)
           }
           if (window.active?.session === session) return window.active.id

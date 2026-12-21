@@ -20,11 +20,9 @@
     "effect": "^3.21.2",
     "@effect/platform": "^0.96.0",
     "@effect/rpc": "0.75.1",
-    "@magnitudedev/ai": "workspace:*",
     "@magnitudedev/acn-protocol": "workspace:*",
     "@magnitudedev/icn-protocol": "workspace:*",
     "@magnitudedev/openapi-effect": "workspace:*",
-    "@magnitudedev/roles": "workspace:*",
     "@magnitudedev/utils": "workspace:*"
   },
   "devDependencies": {

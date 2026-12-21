@@ -1,5 +1,5 @@
 import { Brand, Option, Schema } from "effect"
-import type { ProviderModelId } from "@magnitudedev/ai/provider/model"
+import type { ProviderModelId } from "./schemas/model-ids"
 import type { HarnessId } from "./schemas/harness-connections"
 
 /** Commands are pasted into a POSIX shell on macOS/Linux or PowerShell on Windows. */

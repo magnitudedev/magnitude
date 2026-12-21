@@ -1,3 +1,4 @@
+import { StarIcon } from "@phosphor-icons/react"
 import { Skeleton } from "../ui/skeleton"
 import { LoadingRegion, SkeletonLine } from "../page-skeletons"
 import { cn } from "@/lib/utils"
@@ -87,4 +88,33 @@ export function ModelsSkeleton({ startingService = false }: { startingService?: 
       <OfferedModelsSkeleton firstOpened footer />
     </Section>
   </div>
+}
+
+export function PicksLoading() {
+  return (
+      <section aria-label="Magnitude Picks" className="picks-skeleton">
+        <div>
+          <span className="font-heading">
+            <StarIcon weight="fill" aria-hidden="true" />
+            Magnitude Picks
+          </span>
+        </div>
+        <LoadingRegion label="Choosing models for your machine">
+          {[0, 1, 2].map((i) => (
+            <div key={i}>
+              <div>
+                <Skeleton />
+                <span>
+                  <Skeleton />
+                  <Skeleton />
+                </span>
+              </div>
+              <Skeleton />
+              <Skeleton />
+              <Skeleton />
+            </div>
+          ))}
+        </LoadingRegion>
+      </section>
+  )
 }

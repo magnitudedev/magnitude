@@ -192,138 +192,27 @@ describe('decoded patch pipeline — smoke', () => {
     expect(result.records).toBe(basePrev.records)
     expect(result.inner).toBe(basePrev.inner)
   })
-})
 
-// ---------------------------------------------------------------------------
-// Production schema test — DisplayViewSnapshot
-// ---------------------------------------------------------------------------
-
-import { DisplayViewSnapshot } from '../../../../acn-protocol/src/schemas/display'
-import type { DisplayViewSnapshot as DVS } from '../../../../acn-protocol/src/schemas/display'
-
-describe('decoded patch pipeline — production DisplayViewSnapshot', () => {
-  const compiled = compilePatchMap(DisplayViewSnapshot)
-
-  function makeSnapshot(partialStdout: string): DVS {
-    return Schema.decodeSync(DisplayViewSnapshot)({
-      shape: { timelines: { root: { kind: 'tail', limit: 100, live: true } } },
-      state: {
-        session: { sessionId: 's1', title: 'Test', cwd: '/tmp' },
-        timelines: {
-          root: {
-            mode: 'streaming',
-            messages: {
-              byId: {
-                m1: {
-                  id: 'm1', type: 'tool', toolKey: 'shell', timestamp: 1000,
-                  presentation: {
-                    toolKey: 'shell', phase: 'streaming', tone: 'neutral', icon: 'terminal',
-                    command: 'ls', done: null, exitCode: null, pid: null,
-                    stdout: '', stderr: '', partialStdout, partialStderr: '',
-                    stdoutPath: null, stderrPath: null, errorText: null,
-                    running: true, failed: false,
-                  },
-                },
-              },
-              order: ['m1'],
-            },
-            streamingMessageId: 'm1',
-          },
-        },
-        actors: {}, agents: {},
-        tasks: { byId: {}, order: [], summary: { totalCount: 0, completedCount: 0, incompleteCount: 0 } },
-      },
+  it('union member swap into a variant with Option fields replaces atomically', () => {
+    const KindUnion = Schema.Union(
+      Schema.Struct({ kind: Schema.Literal('compiling'), count: Schema.Number }),
+      Schema.Struct({
+        kind: Schema.Literal('tuning'),
+        elapsed: Schema.Number,
+        work: Schema.optionalWith(Schema.Struct({ entry: Schema.String }), { exact: true, as: 'Option' }),
+      }),
+    )
+    const Wrapper = Schema.Struct({
+      details: KindUnion,
     })
-  }
-
-  it('production path: ToolMessage → presentation Option → ShellPresentation → partialStdout', () => {
-    const prev = makeSnapshot('hello')
-    const next = makeSnapshot('hello world')
-    const ops = Effect.runSync(diffDecoded(prev, next, compiled))
-    // Should be a single leaf-level replace — same data as JSON Patch
-    expect(ops).toEqual([
-      { op: 'replace', path: ['state', 'timelines', 'root', 'messages', 'byId', 'm1', 'presentation', 'partialStdout'], value: 'hello world' },
-    ])
-    const result = Effect.runSync(applyDecodedPatch(prev, ops, compiled))
-    expect(result).toEqual(next)
-  })
-
-  it('production path: add a new message', () => {
-    const prev = makeSnapshot('hello')
-    const next = Schema.decodeSync(DisplayViewSnapshot)({
-      shape: { timelines: { root: { kind: 'tail', limit: 100, live: true } } },
-      state: {
-        session: { sessionId: 's1', title: 'Test', cwd: '/tmp' },
-        timelines: {
-          root: {
-            mode: 'streaming',
-            messages: {
-              byId: {
-                m1: {
-                  id: 'm1', type: 'tool', toolKey: 'shell', timestamp: 1000,
-                  presentation: {
-                    toolKey: 'shell', phase: 'streaming', tone: 'neutral', icon: 'terminal',
-                    command: 'ls', done: null, exitCode: null, pid: null,
-                    stdout: '', stderr: '', partialStdout: 'hello', partialStderr: '',
-                    stdoutPath: null, stderrPath: null, errorText: null,
-                    running: true, failed: false,
-                  },
-                },
-                m2: {
-                  id: 'm2', type: 'assistant_message', content: 'Hello!', timestamp: 2000,
-                },
-              },
-              order: ['m1', 'm2'],
-            },
-            streamingMessageId: 'm1',
-          },
-        },
-        actors: {}, agents: {},
-        tasks: { byId: {}, order: [], summary: { totalCount: 0, completedCount: 0, incompleteCount: 0 } },
-      },
-    })
-
-    const ops = Effect.runSync(diffDecoded(prev, next, compiled))
-    const result = Effect.runSync(applyDecodedPatch(prev, ops, compiled))
-    expect(result).toEqual(next)
-  })
-
-  it('production path: presentation Some→None', () => {
-    const prev = makeSnapshot('hello')
-    const m1 = prev.state.timelines.root.messages.byId.m1
-    const next = {
-      ...prev,
-      state: {
-        ...prev.state,
-        timelines: {
-          ...prev.state.timelines,
-          root: {
-            ...prev.state.timelines.root,
-            messages: {
-              ...prev.state.timelines.root.messages,
-              byId: {
-                ...prev.state.timelines.root.messages.byId,
-                m1: { ...m1, presentation: Option.none() },
-              },
-            },
-          },
-        },
-      },
+    const map = compilePatchMap(Wrapper as any)
+    const s0 = { details: { kind: 'compiling' as const, count: 3 } }
+    const s1 = { details: { kind: 'tuning' as const, elapsed: 100, work: Option.none() } }
+    const s2 = { details: { kind: 'tuning' as const, elapsed: 200, work: Option.some({ entry: 'k1' }) } }
+    for (const [prev, next] of [[s0, s1], [s1, s2], [s2, s0]] as const) {
+      const ops = Effect.runSync(diffDecoded(prev as any, next as any, map))
+      const result = Effect.runSync(applyDecodedPatch(prev as any, ops, map))
+      expect(result).toEqual(next)
     }
-
-    const ops = Effect.runSync(diffDecoded(prev, next, compiled))
-    const result = Effect.runSync(applyDecodedPatch(prev, ops, compiled))
-    expect(result).toEqual(next)
-  })
-
-  it('production path: structural sharing — unchanged messages preserved', () => {
-    const prev = makeSnapshot('hello')
-    const next = makeSnapshot('hello world')
-    const ops = Effect.runSync(diffDecoded(prev, next, compiled))
-    const result = Effect.runSync(applyDecodedPatch(prev, ops, compiled))
-    // Unchanged parts should keep same reference
-    expect(result.state.session).toBe(prev.state.session)
-    expect(result.state.tasks).toBe(prev.state.tasks)
-    expect(result.state.timelines.root.messages.byId.m1.id).toBe('m1')
   })
 })

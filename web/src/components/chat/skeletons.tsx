@@ -101,18 +101,16 @@ export function ChatTranscriptSkeleton() {
 /** Placeholder for Settings → Chat while servable models and defaults are still loading. */
 export function ChatModelSettingsSkeleton() {
   return (
-    <LoadingRegion label="Loading chat settings" innerClassName="space-y-6">
-      <div className="rounded-lg border border-slate-300 bg-white px-4 py-3.5 dark:border-slate-750 dark:bg-slate-850">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+    <LoadingRegion label="Loading chat settings" className="mt-4">
+      <div className="rounded-lg border border-slate-300 bg-white dark:border-slate-750 dark:bg-slate-850">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
           <div className="min-w-0 flex-1 space-y-1">
             <SkeletonLine className="h-5 text-sm" width="4.5rem" />
             <SkeletonLine className="h-4 text-xs" width="18rem" />
           </div>
-          <Skeleton className="h-8 w-64 shrink-0" />
+          <Skeleton className="h-8 w-72 max-w-full shrink-0" />
         </div>
-      </div>
-      <div className="rounded-lg border border-slate-300 bg-white px-4 py-4 dark:border-slate-750 dark:bg-slate-850">
-        <div className="space-y-4">
+        <div className="space-y-4 p-4">
           <div className="flex items-center justify-between gap-4">
             <SkeletonLine className="h-5 text-sm" width="8rem" />
             <Skeleton className="h-7 w-40 shrink-0" />

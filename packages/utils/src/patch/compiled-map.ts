@@ -109,25 +109,34 @@ function pstInfoForProperty(
 // Find discriminator key for a union — schema-driven
 // ---------------------------------------------------------------------------
 
+/** A union member's struct sides, decoded first: a renamed key (such as `_tag` from `type`) is found by its decoded name. */
+function memberTypeLiterals(member: AST.AST): readonly AST.TypeLiteral[] {
+  const inner = peelAll(member)
+  if (AST.isTypeLiteral(inner)) return [inner]
+  if (AST.isTransformation(inner) && AST.isTypeLiteralTransformation(inner.transformation)) {
+    return [inner.to, inner.from].filter((side): side is AST.TypeLiteral => AST.isTypeLiteral(side))
+  }
+  return []
+}
+
+function isLiteralOrLiteralUnion(ast: AST.AST): boolean {
+  const inner = peelAll(ast)
+  return AST.isLiteral(inner) || (AST.isUnion(inner) && inner.types.every((t) => AST.isLiteral(peelAll(t))))
+}
+
+export function findUnionDiscriminator(ast: AST.AST): string | null {
+  const peeled = peelAll(ast)
+  if (!AST.isUnion(peeled)) return null
+  return findDiscriminator(peeled)
+}
+
 function findDiscriminator(unionAst: AST.Union): string | null {
   for (const member of unionAst.types) {
-    const inner = peelAll(member)
-    let tl: AST.TypeLiteral | null = null
-    if (AST.isTypeLiteral(inner)) {
-      tl = inner
-    } else if (
-      AST.isTransformation(inner) &&
-      AST.isTypeLiteralTransformation(inner.transformation) &&
-      AST.isTypeLiteral(inner.from)
-    ) {
-      tl = inner.from
-    }
-    if (tl === null) continue
-
-    for (const ps of tl.propertySignatures) {
-      const innerType = AST.isRefinement(ps.type) ? ps.type.from : ps.type
-      if (AST.isLiteral(innerType) || AST.isUnion(innerType)) {
-        return String(ps.name)
+    for (const tl of memberTypeLiterals(member)) {
+      for (const ps of tl.propertySignatures) {
+        if (isLiteralOrLiteralUnion(ps.type)) {
+          return String(ps.name)
+        }
       }
     }
   }
@@ -144,30 +153,19 @@ function matchUnionMember(
   discVal: JsonValue,
 ): AST.AST | null {
   for (const member of unionAst.types) {
-    const inner = peelAll(member)
-    let tl: AST.TypeLiteral | null = null
-    if (AST.isTypeLiteral(inner)) {
-      tl = inner
-    } else if (
-      AST.isTransformation(inner) &&
-      AST.isTypeLiteralTransformation(inner.transformation) &&
-      AST.isTypeLiteral(inner.from)
-    ) {
-      tl = inner.from
-    }
-    if (tl === null) continue
+    for (const tl of memberTypeLiterals(member)) {
+      for (const ps of tl.propertySignatures) {
+        if (String(ps.name) !== discKey) continue
+        const innerType = AST.isRefinement(ps.type) ? ps.type.from : ps.type
 
-    for (const ps of tl.propertySignatures) {
-      if (String(ps.name) !== discKey) continue
-      const innerType = AST.isRefinement(ps.type) ? ps.type.from : ps.type
-
-      if (AST.isLiteral(innerType) && discVal === innerType.literal) {
-        return member
-      }
-      if (AST.isUnion(innerType)) {
-        for (const litMember of innerType.types) {
-          if (AST.isLiteral(litMember) && discVal === litMember.literal) {
-            return member
+        if (AST.isLiteral(innerType) && discVal === innerType.literal) {
+          return member
+        }
+        if (AST.isUnion(innerType)) {
+          for (const litMember of innerType.types) {
+            if (AST.isLiteral(litMember) && discVal === litMember.literal) {
+              return member
+            }
           }
         }
       }
@@ -259,8 +257,7 @@ function resolveSegment(
       if (memberAst === null) return null
 
       const childVal = getChild(decodedValue, key)
-      if (childVal === null) return null
-      return resolveSegment(memberAst, key, childVal)
+      return resolveSegment(memberAst, key, childVal ?? Option.none())
     }
 
     case 'Declaration': {

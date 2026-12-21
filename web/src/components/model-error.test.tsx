@@ -33,7 +33,7 @@ describe("desktop failure presentation", () => {
   it("marks a failed row with a labelled amber indicator instead of an alert", () => {
     const html = renderToStaticMarkup(<ModelLoadFailureIndicator failure={memory} />)
     expect(html).toContain('aria-label="Not enough memory right now"')
-    expect(html).toContain("text-amber-500")
+    expect(html).toContain("text-orange-500")
     expect(html).not.toMatch(/role="alert"|PRIVATE|bytes|32358673408/)
   })
   it("explains a load refused because the model does not fit, without retry advice", () => {

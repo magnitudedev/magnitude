@@ -57,6 +57,7 @@ describe("Tailwind styling boundary", () => {
       /(?:rgb|hsl)a?\((?!\s*0\s*,\s*0\s*,\s*0\s*,)/i
     )
 
+    expect(components).not.toMatch(/\bamber-\d+\b/)
     const palettes = { blue, green, indigo, orange, red, rose, slate, violet }
     const invalidTokens = Array.from(
       components.matchAll(

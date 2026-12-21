@@ -2,6 +2,7 @@ import { Effect, Schema } from 'effect'
 import type { CompiledMap, DecodedPatchOp, DecodedValue, DecodedSome, DecodedNone, Path, PatchApplyError } from './types'
 import type { JsonValue } from '../schema'
 import { PatchEncodeError, PatchSchemaError } from './types'
+import { findUnionDiscriminator } from './compiled-map'
 
 // ---------------------------------------------------------------------------
 // Type guards — proper narrowing, no `as`, no `unknown`
@@ -120,6 +121,16 @@ function diffRec(
 
     // Both objects
     if (isRecord(prev) && isRecord(next)) {
+      if (path.length > 0) {
+        const field = compiled.fieldAt(path, decodedRoot)
+        const disc = field !== null ? findUnionDiscriminator((field.innerSubSchema ?? field.subSchema).ast) : null
+        if (disc !== null && prev[disc] !== next[disc]) {
+          const encoded = yield* encodeInnerValue(compiled, path, next, decodedRoot)
+          ops.push({ op: 'replace', path, value: encoded })
+          return
+        }
+      }
+
       const prevKeys = Object.keys(prev)
       const nextKeys = Object.keys(next)
 
@@ -157,7 +168,7 @@ export function diffDecoded<A extends DecodedValue>(
 ): Effect.Effect<readonly DecodedPatchOp[], PatchApplyError> {
   return Effect.gen(function* () {
     const ops: DecodedPatchOp[] = []
-    yield* diffRec(prev, next, [], ops, compiled, prev)
+    yield* diffRec(prev, next, [], ops, compiled, next)
     return ops
   })
 }

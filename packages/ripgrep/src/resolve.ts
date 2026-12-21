@@ -1,6 +1,7 @@
 import { chmod, mkdir, rename } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { isWindows } from './platform'
 
@@ -13,11 +14,23 @@ const RIPGREP_DIR = join(homedir(), '.magnitude', 'bin', 'ripgrep')
 let cachedPath: string | null = null
 let resolvePromise: Promise<string> | null = null
 
+/**
+ * Where the pinned binary is: embedded in a compiled build, or the one `prepare` placed in this
+ * package's `bin/` when running from source, where a file import is not available.
+ */
+async function binarySource(): Promise<string> {
+  try {
+    // Dynamic import so this is only resolved at runtime, not during
+    // workspace builds or bundling that would try to parse the binary as JS.
+    const { rgPath } = await import('./rg-embed')
+    return rgPath
+  } catch {
+    return fileURLToPath(new URL(`../bin/${isWindows() ? 'rg.exe' : 'rg'}`, import.meta.url))
+  }
+}
+
 async function embeddedPayload(): Promise<Uint8Array> {
-  // Dynamic import so this is only resolved at runtime, not during
-  // workspace builds or bundling that would try to parse the binary as JS.
-  const { rgPath } = await import('./rg-embed')
-  const file = Bun.file(rgPath)
+  const file = Bun.file(await binarySource())
   if (!await file.exists()) {
     throw new Error(
       '[ripgrep] Packaging invariant violated: ripgrep binary not found. ' +

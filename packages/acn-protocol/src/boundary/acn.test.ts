@@ -1,4 +1,4 @@
-import { Context } from "effect"
+import { Context, Schema } from "effect"
 import { describe, expect, expectTypeOf, it } from "vitest"
 import { RpcSchema, Rpc as RpcDefinition } from "@effect/rpc"
 import { rpcGroup, type TreeRpcs } from "../rpc-tree"
@@ -7,6 +7,23 @@ import { AcnRpcRecoveryPolicyTag } from "../transport/recovery"
 import { AcnRpcGroup, MagnitudeRpcs, RemoteAcnRpcGroup } from "./acn"
 import { Connection } from "./connection"
 import { Configuration } from "./configuration"
+import { SetSessionConfigPayload } from "./session"
+
+describe("session configuration edits", () => {
+  it("requires a revision and one bounded change", () => {
+    const decode = Schema.decodeUnknownEither(SetSessionConfigPayload)
+    const sessionId = "session"
+    const change = { field: "mode", mode: "read_only" }
+    expect(decode({ sessionId, expectedRevision: 0, change })._tag).toBe("Right")
+    expect(decode({ sessionId, change })._tag).toBe("Left")
+    for (const invalid of [
+      {}, { field: "mode", mode: "unknown" },
+      { field: "model", model: "x".repeat(1025) },
+      { field: "reasoningEffort", reasoningEffort: "x".repeat(33) },
+      { field: "model", model: "test", reasoningEffort: "x".repeat(33) },
+    ]) expect(decode({ sessionId, expectedRevision: 0, change: invalid })._tag).toBe("Left")
+  })
+})
 
 describe("ACN boundary lifecycle policy", () => {
   const healthTag: Extract<TreeRpcs<typeof MagnitudeRpcs>["_tag"], "Health"> = "Health"
@@ -36,8 +53,10 @@ describe("ACN boundary lifecycle policy", () => {
       "StreamChanges",
       "StreamModelCandidateInspection",
       "WatchApplicationOwner",
-      "WatchChat",
+      "WatchFile",
       "WatchHarnessConnections",
+      "WatchSession",
+      "WatchSkills",
     ])
   })
 
@@ -69,6 +88,8 @@ describe("ACN boundary lifecycle policy", () => {
       "RefreshApplicationUpdateState",
       "SetLaunchAtLogin",
       "QuitApplication",
+      "OpenPath",
+      "RevealPath",
     ]) {
       expect(localTags.has(loopbackOnly)).toBe(true)
       expect(remoteTags.has(loopbackOnly)).toBe(false)
