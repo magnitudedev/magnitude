@@ -31,8 +31,9 @@ mod uniformity;
 pub use ash::vk;
 pub use device::{Device, DeviceHandle, HeapBudget, MemoryBudget, OpenError};
 pub use device_info::{
-    floor_probe_failure, Allocation, Description, DeviceInfo, DeviceType, FormationTarget, Limits,
-    MemoryHeap, MemoryLayout, MemoryType, Probed, Properties, SUBGROUP_WIDTH,
+    floor_probe_failure, stored_floor_probe_failure, Allocation, Description, DeviceInfo,
+    DeviceType, FormationTarget, Limits, MemoryHeap, MemoryLayout, MemoryType, Probed, Properties,
+    SUBGROUP_WIDTH,
 };
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 

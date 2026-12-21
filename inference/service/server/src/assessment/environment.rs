@@ -573,4 +573,59 @@ mod tests {
         assert_eq!(skipped[0].2, BackendName::Cuda);
         assert_eq!(skipped[0].3, reason);
     }
+
+    #[test]
+    fn vulkan_floor_probe_failure_falls_back_to_cpu_or_healthy_peer_gpu() {
+        // 1. Single-GPU host (#717, #749, #688): when the sole Vulkan GPU is marked
+        //    unavailable by a failed compute_numerics floor probe, Automatic falls back
+        //    to host-cpu, Custom rejects selecting it with the exact probe diagnostic,
+        //    and stale Custom preference falls back safely to host-cpu.
+        let mut single = seismic::fixtures::ryzen_7530u_windows();
+        let floor_reason = "compute_numerics probe failed on AMD Radeon Graphics (RADV RENOIR) (Mesa 26.2.4, 64 lanes): gemv bfly row 0: got -1.1972498e4, expected -3.6859227e1 (32 mismatches)";
+        single.vulkan[0].floor = Err(floor_reason.to_owned());
+        let single_topology = seismic::fixtures::topology(&single);
+        let bad_selector = seismic::ExecutorSelector::Vulkan {
+            uuid: single.vulkan[0].uuid,
+        };
+
+        let auto_single = ServingDevice::select_with_topology(&single_topology, None)
+            .expect("must fall back to host-cpu when sole Vulkan GPU fails floor probe");
+        assert_eq!(auto_single.mode(), DeviceSelectionMode::Automatic);
+        assert_eq!(auto_single.selector(), ExecutorSelector::HostCpu);
+        assert_eq!(auto_single.active_selectors(), &[ExecutorSelector::HostCpu]);
+
+        let custom_err = resolve_custom_device(&single_topology, &bad_selector.to_string())
+            .expect_err("floor-failed Vulkan GPU must be rejected for custom selection");
+        assert!(custom_err.contains("compute_numerics"), "{custom_err}");
+
+        let stale_custom = SetHardwareDevicesRequest {
+            mode: DeviceSelectionMode::Custom,
+            device_ids: vec![HardwareDeviceId::new(bad_selector.to_string())],
+        };
+        let recovered_single =
+            ServingDevice::select_with_topology(&single_topology, Some(&stale_custom))
+                .expect("stale custom preference for floor-failed GPU must fall back to host-cpu");
+        assert_eq!(recovered_single.mode(), DeviceSelectionMode::Automatic);
+        assert_eq!(recovered_single.selector(), ExecutorSelector::HostCpu);
+
+        let skipped = skipped_higher_priority_executors(&single_topology, BackendName::Cpu);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, bad_selector);
+        assert_eq!(skipped[0].3, floor_reason);
+
+        // 2. Multi-GPU host (#757): when one Vulkan GPU fails compute_numerics and a
+        //    healthy peer GPU exists, Automatic selects the healthy peer GPU instead of
+        //    dropping to CPU or leaving the broken GPU active.
+        let mut multi = seismic::fixtures::ryzen_igpu_and_rtx4070();
+        multi.vulkan[0].floor = Err(floor_reason.to_owned());
+        let healthy_selector = seismic::ExecutorSelector::Vulkan {
+            uuid: multi.vulkan[1].uuid,
+        };
+        let multi_topology = seismic::fixtures::topology(&multi);
+        let auto_multi = ServingDevice::select_with_topology(&multi_topology, None)
+            .expect("must select healthy peer Vulkan GPU");
+        assert_eq!(auto_multi.mode(), DeviceSelectionMode::Automatic);
+        assert_eq!(auto_multi.selector(), healthy_selector);
+        assert_eq!(auto_multi.active_selectors(), &[healthy_selector]);
+    }
 }

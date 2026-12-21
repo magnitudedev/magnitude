@@ -108,8 +108,7 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(60);
 /// whose order and types are the stored bytes' layout.
 fn key<P: Probes>(identity: &Identity, revision: u32) -> ArtifactKey {
     let identity = postcard::to_allocvec(identity).expect("an executor identity serializes");
-    let layout = P::PROBES.iter().map(|(name, kind)| format!("{name}:{kind:?}")).collect::<Vec<_>>().join(";");
-    ArtifactKey::of(&[NAMESPACE.as_bytes(), &revision.to_le_bytes(), layout.as_bytes(), &identity])
+    seismic_native_target::probe_artifact_key::<P>(&identity, revision)
 }
 
 /// What `store` holds of the probes of the executor of `identity`: each
@@ -181,12 +180,19 @@ pub fn floor_failure(
         #[cfg(not(target_os = "macos"))]
         seismic_topology::ExecutorSelector::Vulkan { .. } => {
             let identity = topology.executor_identity(info.id())?;
-            let probed = stored::<seismic_vulkan::Probed>(
+            let subgroup_lanes = match info.properties() {
+                Some(seismic_lang::device::DeviceProperties::Vulkan(props)) => {
+                    Some(props.subgroup_width.get())
+                }
+                _ => None,
+            };
+            seismic_vulkan::stored_floor_probe_failure(
                 store,
                 &identity,
-                seismic_vulkan::probe::REVISION,
-            );
-            seismic_vulkan::floor_probe_failure(&probed, info.name(), info.driver(), None)
+                info.name(),
+                info.driver(),
+                subgroup_lanes,
+            )
         }
         #[cfg(target_os = "macos")]
         seismic_topology::ExecutorSelector::Vulkan { .. } => None,

@@ -31,4 +31,4 @@ pub use program::{
     Artifact, Compile, Declined, Formed, LaunchProgram, ProgramEntry, ProgramSource, ProgramStatistic, Programs,
     StatisticValue, Toolchain, ToolchainIdentity,
 };
-pub use store::{ArtifactKey, ArtifactStore, HeldFile, MemoryStore, PROBES};
+pub use store::{probe_artifact_key, ArtifactKey, ArtifactStore, HeldFile, MemoryStore, PROBES};
