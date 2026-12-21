@@ -27,6 +27,7 @@ import {
   mergeDrafts,
   restoreToDraft,
   selectedSession,
+  sessionConfigSave,
   sessionDraft,
   sessionRequestSettings,
   sessionSend,
@@ -126,8 +127,9 @@ function ChatView({
     return { model, modelId, selected, settingsValid, request }
   }
   const { model, modelId, selected, settingsValid, request } = selection(config)
-  const saveConfig = useAtomSet(client.Session.SetSessionConfig, { mode: "promise" })
-  const saveState = useAtomValue(client.Session.SetSessionConfig)
+  const configSave = sessionConfigSave(id)
+  const saveConfig = useAtomSet(configSave, { mode: "promiseExit" })
+  const saveState = useAtomValue(configSave)
 
   const modelLabel = (servedId: string) => {
     const found = models.find((m) => m.id === servedId)
@@ -164,8 +166,8 @@ function ChatView({
       setDraft({ ...draft, settings: { ...draft.settings, ...configPatch(change) } })
     } else if (view) {
       if (isStatus) setNotice(null)
-      void saveConfig({ sessionId: id, expectedRevision: view.config.revision, change })
-        .catch(() => failed(registry.get(client.Session.SetSessionConfig)))
+      void saveConfig({ mutation: client.Session.SetSessionConfig, expectedRevision: view.config.revision, change })
+        .then(exit => { if (exit._tag === "Failure") failed(Result.fromExit(exit)) })
     }
   }
   const opening = useAtomValue(openingMessage)
@@ -223,7 +225,7 @@ function ChatView({
     setSubmitting(true)
     try {
       const changedMode = await sendWithLatestConfig({
-        registry, watch, payload, send, save: client.Session.SetSessionConfig, lastSend: sendState,
+        registry, watch, payload, send, lastSend: sendState,
         resolve: prefs => {
           const next = selection(prefs)
           if (!next.request) throw new Error("Choose an available model to send this message.")

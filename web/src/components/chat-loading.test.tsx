@@ -7,6 +7,7 @@ import {
   idleLive,
   defaultTurnSettings,
   emptyDraft,
+  sessionConfigSave,
   sessionSend,
   selectedSession,
   type AgentClient,
@@ -187,7 +188,6 @@ describe("ChatPage startup loading state", () => {
       Session: {
         WatchSession: () => Atom.make({ result: watched }),
         ListModelDefaults: () => Atom.make({ result: defaults }),
-        SetSessionConfig: Atom.make(saved),
         SendMessage: Atom.make(Result.initial()),
         SendNow: Atom.make(Result.initial()),
         WithdrawMessage: Atom.make(Result.initial()),
@@ -202,7 +202,7 @@ describe("ChatPage startup loading state", () => {
       },
     } as unknown as ApplicationSession
     return renderToStaticMarkup(
-      <RegistryProvider initialValues={[[selectedSession, chatId]]}>
+      <RegistryProvider initialValues={[[selectedSession, chatId], [sessionConfigSave(chatId), saved]]}>
         <AgentClientProvider tag={client}>
           <SessionProvider session={session}>
             <ChatPage observation={observation} />
@@ -320,6 +320,33 @@ describe("ChatPage startup loading state", () => {
     expect(renderChat({ ...props, defaultMode: Result.success("full") })).toContain('aria-label="Change permissions: Read only"')
   })
 
+  it("sends in another chat or a new chat without waiting for an unrelated preferences save", async () => {
+    const { chatId, watched } = existingChat()
+    const registry = Registry.make({ initialValues: [[sessionConfigSave(chatId), Result.initial(true)]] })
+    const watch = Atom.make({ result: watched })
+    const sent: SessionId[] = []
+    try {
+      for (const id of [SessionId.make("other"), SessionId.make("fresh")]) {
+        const payload = Effect.runSync(sessionSend(id, { ...emptyDraft, text: "Hi" }, {
+          model: ServingModelId.make("qwen-test"), mode: "read_only", expectedRevision: 0,
+          reasoningEffort: Option.none(), settings: defaultTurnSettings,
+        }))
+        await sendWithLatestConfig({
+          registry, watch, payload, lastSend: Result.initial(),
+          resolve: () => { throw new Error("Unexpected config change") },
+          send: async message => {
+            sent.push(message.sessionId)
+            return Exit.succeed({ sessionId: message.sessionId, revision: 1 })
+          },
+        })
+      }
+      expect(sent).toEqual(["other", "fresh"])
+      expect(registry.get(sessionConfigSave(chatId)).waiting).toBe(true)
+    } finally {
+      registry.dispose()
+    }
+  })
+
   it("sends once under the latest permissions after a delayed conflict, keeping the original message ID and content", async () => {
     const { chatId: sessionId, watched } = existingChat()
     const registry = Registry.make()
@@ -331,7 +358,7 @@ describe("ChatPage startup loading state", () => {
     const currentConfig = { sessionId, revision: 1 }
     const attempts: Array<typeof payload> = []
     const sent = sendWithLatestConfig({
-      registry, watch, payload, lastSend: Result.initial(), save: Atom.make(Result.initial<SessionConfigAck>()),
+      registry, watch, payload, lastSend: Result.initial(),
       resolve: () => ({ model: payload.model, reasoningEffort: payload.reasoningEffort, settings: payload.settings }),
       send: async message => {
         attempts.push(message)

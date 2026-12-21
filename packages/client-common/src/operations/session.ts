@@ -12,7 +12,9 @@ const SendMessage = mutation(Rpcs.send, (client) => client.session.send)
 const SendNow = mutation(Rpcs.sendNow, (client) => client.session.sendNow)
 const WithdrawMessage = mutation(Rpcs.withdraw, (client) => client.session.withdraw)
 const StopTurn = mutation(Rpcs.stop, (client) => client.session.stop)
-const SetSessionConfig = mutation(Rpcs.setConfig, (client) => client.session.setConfig)
+const SetSessionConfig = mutation(Rpcs.setConfig, (client) => client.session.setConfig, {
+  scope: ({ sessionId }) => Mutation.MutationScope(`session-config:${sessionId}`),
+})
 const RenameSession = mutation(Rpcs.rename, (client) => client.session.rename)
 const RemoveSession = mutation(Rpcs.remove, (client) => client.session.remove)
 const ReadToolOutput = query(Rpcs.readToolOutput, (client) => client.session.readToolOutput)

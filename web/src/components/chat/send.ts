@@ -1,7 +1,7 @@
 import { type Atom, Registry, Result } from "@effect-atom/atom-react"
 import { Cause, Effect, type Exit, Option, Stream } from "effect"
 import { InvalidSessionRequest, type SendMessagePayload, type SessionConfig, type SessionConfigAck } from "@magnitudedev/sdk"
-import type { WatchedSession } from "@magnitudedev/client-common"
+import { sessionConfigSave, type WatchedSession } from "@magnitudedev/client-common"
 import { errorText } from "./shared"
 
 type MutationResult = Result.Result<SessionConfigAck, unknown>
@@ -18,16 +18,16 @@ const waitFor = <A>(registry: Registry.Registry, atom: Atom.Atom<A>, ready: (sta
 
 /** One user action, one message ID. A stale send only retries after the watch
  * delivers newer preferences. Reuse the original content and never write permissions. */
-export async function sendWithLatestConfig({ registry, watch, save, lastSend, payload, send, resolve }: {
+export async function sendWithLatestConfig({ registry, watch, lastSend, payload, send, resolve }: {
   registry: Registry.Registry
   watch: Atom.Atom<{ readonly result: Result.Result<WatchedSession, unknown> }>
-  save: Atom.Atom<MutationResult>
   lastSend: MutationResult
   payload: SendMessagePayload
   send: (message: SendMessagePayload) => Promise<Exit.Exit<SessionConfigAck, unknown>>
   resolve: (config: SessionConfig) => Pick<SendMessagePayload, "model" | "reasoningEffort" | "settings">
 }) {
   // Accept the click while an edit is saving, but wait for its acknowledgement before dispatch.
+  const save = sessionConfigSave(payload.sessionId)
   let saved = registry.get(save)
   if (saved.waiting) {
     saved = await waitFor(registry, save, state => !state.waiting)
