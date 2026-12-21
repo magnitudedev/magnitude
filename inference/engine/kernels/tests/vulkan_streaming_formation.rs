@@ -3239,3 +3239,344 @@ fn vulkan_no_bool_in_struct_under_non_inlined_spirv() {
         failed.join("\n")
     );
 }
+
+/// Regression for Issue #716 across NVFP4 (`nvfp4g16a4f@rows16`, `nvfp4g16@rows16`),
+/// MXFP8 (`mxfp8g32a8@rows16`), and table-staged quants (`iq4xs@rows16`,
+/// `iq2xs@rows16`, which exercise `packets_stage_tables()` codebook/grid staging):
+/// verifies zero non-entry `OpControlBarrier`, zero non-entry `OpGroupNonUniform*`,
+/// at most one `Workgroup` `OpVariable` block (no `seismic_shared_f32` /
+/// `seismic_shared_u32` aliasing), zero dynamic `Function`-array `OpAccessChain`,
+/// and zero `OpTypeBool` struct members on `AMD_RDNA1_LLPC`, `W32_RDNA3_LLPC`,
+/// and `RADV_RENOIR_WAVE64`.
+#[test]
+fn vulkan_amd_llpc_nvfp4_and_staged_table_quants_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    const OP_NAME: u32 = 5;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_SPEC_CONSTANT: u32 = 50;
+    const OP_SPEC_CONSTANT_OP: u32 = 52;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_CONTROL_BARRIER: u32 = 224;
+    const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+    const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+    const STORAGE_WORKGROUP: u32 = 4;
+    const STORAGE_FUNCTION: u32 = 7;
+
+    struct QuantHazardVerifier;
+
+    impl Forming for QuantHazardVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let label = if facts.matrix {
+                "W32_RDNA3_LLPC"
+            } else if facts.subgroup_lanes == 64 {
+                "W64_RADV_RENOIR"
+            } else {
+                "W32_AMD_LLPC"
+            };
+            for entry in &formation.program.entries {
+                let words = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&words) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut names: HashMap<u32, String> = HashMap::new();
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool: Vec<u32> = Vec::new();
+                let mut struct_with_array: HashSet<u32> = HashSet::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut wg_vars: HashSet<u32> = HashSet::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+                let mut constant_ids: HashSet<u32> = HashSet::new();
+                let mut entry_fn_id: Option<u32> = None;
+
+                let mut at = 5;
+                while at < words.len() {
+                    let len = (words[at] >> 16) as usize;
+                    let op = words[at] & 0xffff;
+                    if len == 0 || at + len > words.len() {
+                        break;
+                    }
+                    match op {
+                        OP_NAME if len >= 3 => {
+                            let id = words[at + 1];
+                            let raw: Vec<u8> = words[at + 2..at + len]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            if let Ok(s) = String::from_utf8(raw) {
+                                names.insert(id, s);
+                            }
+                        }
+                        OP_ENTRY_POINT if len >= 4 => entry_fn_id = Some(words[at + 2]),
+                        OP_TYPE_BOOL if len >= 2 => {
+                            bool_types.insert(words[at + 1]);
+                        }
+                        OP_TYPE_ARRAY if len >= 4 => {
+                            array_types.insert(words[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if len >= 3 => {
+                            if words[at + 2..at + len].iter().any(|m| bool_types.contains(m)) {
+                                struct_with_bool.push(words[at + 1]);
+                            }
+                            if words[at + 2..at + len]
+                                .iter()
+                                .any(|m| array_types.contains(m) || struct_with_array.contains(m))
+                            {
+                                struct_with_array.insert(words[at + 1]);
+                            }
+                        }
+                        OP_TYPE_POINTER if len >= 4 => {
+                            if words[at + 2] == STORAGE_FUNCTION
+                                && (array_types.contains(&words[at + 3])
+                                    || struct_with_array.contains(&words[at + 3]))
+                            {
+                                fn_array_ptr_types.insert(words[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if len >= 3 => {
+                            constant_ids.insert(words[at + 2]);
+                        }
+                        OP_VARIABLE if len >= 4 => {
+                            if words[at + 3] == STORAGE_WORKGROUP {
+                                wg_vars.insert(words[at + 2]);
+                            } else if words[at + 3] == STORAGE_FUNCTION
+                                && fn_array_ptr_types.contains(&words[at + 1])
+                            {
+                                fn_array_vars.insert(words[at + 2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+
+                let mut in_entry = false;
+                let mut current_fn = String::new();
+                let mut helper_barriers: Vec<String> = Vec::new();
+                let mut helper_subgroups: Vec<String> = Vec::new();
+                let mut accessed_wg: HashSet<u32> = HashSet::new();
+                let mut dyn_fn_arrays: Vec<String> = Vec::new();
+
+                at = 5;
+                while at < words.len() {
+                    let len = (words[at] >> 16) as usize;
+                    let op = words[at] & 0xffff;
+                    match op {
+                        OP_FUNCTION if len >= 5 => {
+                            let fn_id = words[at + 2];
+                            let fn_name = names.get(&fn_id).map(String::as_str);
+                            current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                            in_entry = entry_fn_id == Some(fn_id)
+                                || fn_name
+                                    .is_some_and(|n| n.starts_with(&format!("{}(", entry.symbol)));
+                        }
+                        OP_FUNCTION_END => in_entry = false,
+                        OP_CONTROL_BARRIER if !in_entry => {
+                            if !helper_barriers.contains(&current_fn) {
+                                helper_barriers.push(current_fn.clone());
+                            }
+                        }
+                        OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST if !in_entry => {
+                            if !helper_subgroups.contains(&current_fn) {
+                                helper_subgroups.push(current_fn.clone());
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if len >= 5 => {
+                            let base = words[at + 3];
+                            if wg_vars.contains(&base) {
+                                accessed_wg.insert(base);
+                            }
+                            if fn_array_vars.contains(&base)
+                                && words[at + 4..at + len]
+                                    .iter()
+                                    .any(|idx| !constant_ids.contains(idx))
+                                && !dyn_fn_arrays.contains(&current_fn)
+                            {
+                                dyn_fn_arrays.push(current_fn.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+
+                let sym = entry.symbol.as_str();
+                if !struct_with_bool.is_empty() {
+                    return Verdict::Failed(format!("[{label}] {sym} has OpTypeBool in struct"));
+                }
+                if !helper_barriers.is_empty() {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has helper barrier(s) in {helper_barriers:?}"
+                    ));
+                }
+                if !helper_subgroups.is_empty() {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has helper subgroup op(s) in {helper_subgroups:?}"
+                    ));
+                }
+                if !facts.matrix && accessed_wg.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} accesses {} Workgroup blocks (expected <= 1)",
+                        accessed_wg.len()
+                    ));
+                }
+                if !dyn_fn_arrays.is_empty() {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has dynamic Function-array access in {dyn_fn_arrays:?}"
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let decode = [("H", 2048u64), ("K", 8), ("F", 512)];
+    let mut requests = Vec::new();
+    for repr in [
+        "nvfp4g16a4f@rows16",
+        "nvfp4g16@rows16",
+        "iq4xs@rows16",
+        "iq2xs@rows16",
+        "mxfp8g32a8@rows16",
+    ] {
+        let w = Element::named(repr).unwrap();
+        requests.push(request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("SN", 1), ("IN", 0), ("S", 512)])
+                .collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_output_project",
+            &[("A", bf16), ("EDW", w), ("SDW", w)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ));
+    }
+    // Staged-table quants (codebook IQ4_XS + grid IQ2_XS) through `packets_stage_tables()`
+    // on dense/readout/grouped-MoE entries.
+    for repr in ["iq4xs@rows16", "iq2xs@rows16"] {
+        let w = Element::named(repr).unwrap();
+        requests.push(request(
+            "project_rows",
+            &[("A", bf16), ("W", w), ("Y", bf16)],
+            &[("N", 2048), ("K", 2048), ("G", 1), ("WS", 0)],
+        ));
+        requests.push(request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", w)],
+            &[("D", 2048), ("V", 32000), ("PT", 1), ("NM", 2048), ("WS", 0)],
+        ));
+        requests.push(request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("EDW", w)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ));
+        requests.push(request(
+            "routed_combine",
+            &[("A", bf16), ("SGW", w), ("SUW", w), ("SDW", w)],
+            &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("S", 512)],
+        ));
+    }
+    let configs = [
+        Configuration::Vulkan(AMD_RDNA1_LLPC),
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+        Configuration::Vulkan(RADV_RENOIR_WAVE64),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &QuantHazardVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "NVFP4 / staged-table LLPC hazard audit failed:\n{}",
+        failed.join("\n")
+    );
+}

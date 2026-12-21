@@ -129,10 +129,12 @@ packets_packet projection_gemm_w[PROJECTION_GEMM_B_ITEMS];
 bool projection_gemm_w_valid[PROJECTION_GEMM_B_ITEMS];
 
 // uvec4 index of tile row `row`'s pad word holding its power-of-two rescale
-// (`.x` = 2^e) and inverse staging scale (`.y` = 2^-e). Storing these inside
-// `seismic_shared_uvec4` keeps non-matrix GEMM on a single `Workgroup` block
-// (eliminating `seismic_shared_u32` vs `seismic_shared_uvec4` aliasing on
-// Windows `AMD_PROPRIETARY` LLPC, Issue #716).
+// (`.x` = 2^e) and inverse staging scale (`.y` = 2^-e). Storing all GEMM tile
+// data and rescale words through `seismic_shared_u32` keeps non-matrix GEMM on
+// the exact same single `Workgroup` block as `packets_stage_tables()`
+// (eliminating `seismic_shared_u32` vs `seismic_shared_uvec4` aliasing for
+// table-staged quants like `IQ4_XS`/`IQ2_XS` on Windows `AMD_PROPRIETARY` LLPC,
+// Issue #716).
 uint projection_gemm_row_pad(uint row) {
     return row * (PROJECTION_GEMM_LDA / 8u) + (PROJECTION_GEMM_K / 8u);
 }
@@ -164,9 +166,9 @@ uint projection_gemm_row_pad(uint row) {
             const float _pgsr_rmax = seismic_subgroup_max(_pgsr_lmax); \
             if (_pgsr_row < PROJECTION_TM && SEISMIC_LANE == 0u) { \
                 const int _pgsr_e = staging_f16_exponent(_pgsr_rmax); \
-                const uint _pgsr_pad = projection_gemm_row_pad(_pgsr_row); \
-                seismic_shared_uvec4[_pgsr_pad].x = floatBitsToUint(ldexp(1.0, _pgsr_e)); \
-                seismic_shared_uvec4[_pgsr_pad].y = floatBitsToUint(ldexp(1.0, -_pgsr_e)); \
+                const uint _pgsr_pad = 4u * projection_gemm_row_pad(_pgsr_row); \
+                PROJECTION_SH_F32_STORE(_pgsr_pad, ldexp(1.0, _pgsr_e)); \
+                PROJECTION_SH_F32_STORE(_pgsr_pad + 1u, ldexp(1.0, -_pgsr_e)); \
             } \
         } \
         barrier(); \
@@ -174,11 +176,11 @@ uint projection_gemm_row_pad(uint row) {
 
 // The rescale 2^e and inverse staging scale 2^-e of tile row `row`.
 float projection_gemm_row_scale(uint row) {
-    return uintBitsToFloat(seismic_shared_uvec4[projection_gemm_row_pad(row)].x);
+    return PROJECTION_SH_F32_LOAD(4u * projection_gemm_row_pad(row));
 }
 
 float projection_gemm_row_inv_scale(uint row) {
-    return uintBitsToFloat(seismic_shared_uvec4[projection_gemm_row_pad(row)].y);
+    return PROJECTION_SH_F32_LOAD(4u * projection_gemm_row_pad(row) + 1u);
 }
 
 // Stage one step's activation registers: item j is columns 8 (item % A_STRIDE)
@@ -214,7 +216,7 @@ void projection_gemm_store_a() {
         const uint item = SEISMIC_THREAD + j * PROJECTION_GEMM_THREADS;
         const uint row = item / PROJECTION_GEMM_A_STRIDE;
         if (row < PROJECTION_TM)
-            seismic_shared_uvec4[row * (PROJECTION_GEMM_LDA / 8u) + item % PROJECTION_GEMM_A_STRIDE] = projection_gemm_a[j];
+            PROJECTION_SH_UVEC4_STORE(row * (PROJECTION_GEMM_LDA / 8u) + item % PROJECTION_GEMM_A_STRIDE, projection_gemm_a[j]);
     }
 }
 
@@ -260,11 +262,11 @@ void projection_gemm_store_b_of(const int kind, const uint item_begin, const uin
             [[unroll]] for (uint s = 0u; s < 4u; ++s) {
                 vec4 even, odd;
                 packets_values(kind, projection_gemm_w[j], s, even, odd);
-                seismic_shared_uvec4[at + s] = element_pack8(ELEMENT_F16, even, odd);
+                PROJECTION_SH_UVEC4_STORE(at + s, element_pack8(ELEMENT_F16, even, odd));
             }
         } else {
             [[unroll]] for (uint s = 0u; s < 4u; ++s)
-                seismic_shared_uvec4[at + s] = uvec4(0u);
+                PROJECTION_SH_UVEC4_STORE(at + s, uvec4(0u));
         }
     }
 }
@@ -453,10 +455,10 @@ void projection_gemm_multiply(uint live) {
     do { \
         const uint _pgh_c0 = c0 + 16u * (H); \
         const uint _pgh_c1 = c0 + 16u * (H) + 8u; \
-        const uvec4 _pgb_bw0 = seismic_shared_uvec4[b0_v4 + _pgh_c0 * lda_v4 + k4]; \
-        const uvec4 _pgb_bw1 = seismic_shared_uvec4[b0_v4 + (_pgh_c0 + 1u) * lda_v4 + k4]; \
-        const uvec4 _pgb_bw2 = seismic_shared_uvec4[b0_v4 + _pgh_c1 * lda_v4 + k4]; \
-        const uvec4 _pgb_bw3 = seismic_shared_uvec4[b0_v4 + (_pgh_c1 + 1u) * lda_v4 + k4]; \
+        const uvec4 _pgb_bw0 = PROJECTION_SH_UVEC4_LOAD(b0_v4 + _pgh_c0 * lda_v4 + k4); \
+        const uvec4 _pgb_bw1 = PROJECTION_SH_UVEC4_LOAD(b0_v4 + (_pgh_c0 + 1u) * lda_v4 + k4); \
+        const uvec4 _pgb_bw2 = PROJECTION_SH_UVEC4_LOAD(b0_v4 + _pgh_c1 * lda_v4 + k4); \
+        const uvec4 _pgb_bw3 = PROJECTION_SH_UVEC4_LOAD(b0_v4 + (_pgh_c1 + 1u) * lda_v4 + k4); \
         [[unroll]] for (uint w = 0u; w < 4u; ++w) { \
             const vec2 _pgb_a0 = seismic_unpack_f16x2(_pgb_aw0[w]); \
             const vec2 _pgb_a1 = seismic_unpack_f16x2(_pgb_aw1[w]); \
@@ -480,10 +482,10 @@ void projection_gemm_multiply(uint live) {
             const uint r0 = row0 + 32u * bi + lane_r; \
             const uint c0 = column0 + 32u * bj + lane_c; \
             for (uint k4 = 0u; k4 < PROJECTION_GEMM_K / 8u; ++k4) { \
-                const uvec4 _pgb_aw0 = seismic_shared_uvec4[(r0 + 0u) * lda_v4 + k4]; \
-                const uvec4 _pgb_aw1 = seismic_shared_uvec4[(r0 + 8u) * lda_v4 + k4]; \
-                const uvec4 _pgb_aw2 = seismic_shared_uvec4[(r0 + 16u) * lda_v4 + k4]; \
-                const uvec4 _pgb_aw3 = seismic_shared_uvec4[(r0 + 24u) * lda_v4 + k4]; \
+                const uvec4 _pgb_aw0 = PROJECTION_SH_UVEC4_LOAD((r0 + 0u) * lda_v4 + k4); \
+                const uvec4 _pgb_aw1 = PROJECTION_SH_UVEC4_LOAD((r0 + 8u) * lda_v4 + k4); \
+                const uvec4 _pgb_aw2 = PROJECTION_SH_UVEC4_LOAD((r0 + 16u) * lda_v4 + k4); \
+                const uvec4 _pgb_aw3 = PROJECTION_SH_UVEC4_LOAD((r0 + 24u) * lda_v4 + k4); \
                 PROJECTION_GEMM_PLAIN_HALF(BLOCK, 0u); \
                 PROJECTION_GEMM_PLAIN_HALF(BLOCK, 1u); \
             } \
@@ -623,11 +625,11 @@ void projection_gemm_multiply(uint live) {
                     break; \
                 const bool _pga_sg_ovf = seismic_uniform_any(_pga_tile_max_bits >= 0x47000000u); \
                 if (SEISMIC_LANE == 0u) \
-                    seismic_shared_uvec4[SEISMIC_SUBGROUP].x = _pga_sg_ovf ? 1u : 0u; \
+                    seismic_shared_u32[SEISMIC_SUBGROUP] = _pga_sg_ovf ? 1u : 0u; \
                 barrier(); \
                 uint _pga_any_ovf = 0u; \
                 for (uint _pga_sg = 0u; _pga_sg < PROJECTION_GEMM_SUBGROUPS; ++_pga_sg) \
-                    _pga_any_ovf |= seismic_shared_uvec4[_pga_sg].x; \
+                    _pga_any_ovf |= seismic_shared_u32[_pga_sg]; \
                 const bool _pga_need_rescale = _pga_any_ovf != 0u; \
                 barrier(); \
                 if (!_pga_need_rescale) \

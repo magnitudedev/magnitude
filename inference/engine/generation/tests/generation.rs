@@ -3083,6 +3083,73 @@ fn dflash_suspend_drafter_for_yield_aborts_entering_and_drafting_transactions_an
     assert!(gen.method_checkpoint().unwrap().accounts_for(7));
 }
 
+/// Regression for Issue #716: while an adaptive DFlash drafter is
+/// runtime-yielded (`suppresses_head_work() == true`), zero-cost PLD
+/// verification passes (`rows.acceptable()` non-empty) must still suppress
+/// `Demand::FEATURES` and `publishes_behind()`, avoiding tapped target block
+/// graphs and `draft_fusion` readout work whose features `observe()` discards.
+#[test]
+fn dflash_yielded_pld_round_suppresses_demand_features_and_publishes_behind() {
+    let mut configured = options();
+    configured.method = MethodChoice::DFlash { proposals: 3 };
+    let method: Arc<dyn Method> = Arc::new(
+        DFlash::new("dflash-yield-pld", 3)
+            .unwrap()
+            .with_max_verify_proposals(6)
+            .unwrap()
+            .adaptive(),
+    );
+    // Prompt containing a repeated 6-token pattern `[10, 11, 12, 13, 14, 15]`
+    // so emitting `[10, 11, 12]` matches the 3-token suffix and triggers PLD
+    // proposals `[13, 14, 15]`.
+    let prompt = tokens(&[1, 2, 10, 11, 12, 13, 14, 15, 20, 21]);
+    let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+    method.observe_drafter_yielded(true);
+    let gen = resident(
+        Generation::new_with_method(prompt, layout, configured, None, method).unwrap(),
+    );
+    let prefill = start(gen, 10);
+    assert!(
+        !prefill.round_forward().demand.contains(Demand::FEATURES),
+        "yielded DFlash prefill must suppress Demand::FEATURES"
+    );
+    let (mut gen, effects) = resolve(prefill, &[10], None);
+    assert!(effects.is_empty());
+
+    // Emit `11`, `12` so the suffix ends with `[10, 11, 12]` (3-gram PLD match).
+    gen.take(4).unwrap();
+    let r1 = start(gen, 4);
+    assert!(!r1.round_forward().demand.contains(Demand::FEATURES));
+    assert!(!r1.publishes_behind());
+    let (mut gen, _) = resolve(r1, &[11], None);
+
+    gen.take(4).unwrap();
+    let r2 = start(gen, 4);
+    assert!(!r2.round_forward().demand.contains(Demand::FEATURES));
+    assert!(!r2.publishes_behind());
+    let (mut gen, _) = resolve(r2, &[12], None);
+
+    // Next decode round has a PLD match `[13, 14, 15]` (multi-row verify pass).
+    gen.take(4).unwrap();
+    let pld_round = start(gen, 4);
+    assert!(
+        pld_round.round_forward().tokens.len() > 1,
+        "expected yielded DFlash to emit a multi-row PLD verify pass, got {} row(s)",
+        pld_round.round_forward().tokens.len()
+    );
+    assert!(
+        !pld_round.round_forward().demand.contains(Demand::FEATURES),
+        "yielded DFlash PLD verify pass must not request Demand::FEATURES"
+    );
+    assert!(
+        !pld_round.publishes_behind(),
+        "yielded DFlash PLD verify pass must not set publishes_behind"
+    );
+    let (gen, effects) = resolve(pld_round, &[13, 14, 15, 16], None);
+    assert!(effects.is_empty());
+    assert!(gen.method_checkpoint().unwrap().accounts_for(16));
+}
+
 /// Verify `suspend_drafter_for_yield()` on `Mtp::reading_target` (`TargetReading`
 /// `Drafting`).
 #[test]

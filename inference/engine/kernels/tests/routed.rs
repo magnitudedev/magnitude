@@ -21856,3 +21856,133 @@ fn metal_routed_route_streamed_inline_cpu_siting_publishes_coherent_site_rows() 
         }
     }
 }
+
+/// Regression for Issue #716: verify Vulkan `routed_output` parity between
+/// `{"GATHERED": 0, "LANES": 32, "ROWS": 1, "SIMDGROUPS": 8}` and
+/// `{"GATHERED": 1, "LANES": 32, "ROWS": 1, "SIMDGROUPS": 8}` at `M = 8`
+/// (`bf16` activations) across `nvfp4g16a4f`, `nvfp4g16`, `iq4xs`, and `q4k`.
+#[test]
+fn vulkan_routed_output_gathered0_vs_gathered1_m8_nvfp4_and_iq4xs_parity() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let bf16 = seismic::Element::bf16();
+    let (m, h, e, k, f, s) = (8u64, 512u64, 16u64, 8u64, 512u64, 512u64);
+
+    // Build Zipf-skewed routes across M=8 so GATHERED=1 exercises multi-row
+    // reuse slices alongside single-row experts and the M=8 shared expert.
+    let mut route_vals = Vec::with_capacity((m * k) as usize);
+    for row in 0..m {
+        for choice in 0..k {
+            route_vals.push(((row * 2 + choice) % e) as i32);
+        }
+    }
+    let routes = i32_tensor(&device, &[m, k], &route_vals);
+    let scores = f32_tensor(
+        &device,
+        &[m, k],
+        &(0..(m * k) as usize)
+            .map(|i| 0.05 + 0.02 * ((i % 7) as f32))
+            .collect::<Vec<_>>(),
+    );
+    let coeff = f32_tensor(
+        &device,
+        &[m],
+        &(0..m as usize).map(|i| 0.4 + 0.05 * i as f32).collect::<Vec<_>>(),
+    );
+    let residual = f32_tensor(
+        &device,
+        &[m, h],
+        &(0..(m * h) as usize)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+            .collect::<Vec<_>>(),
+    );
+    let expert_product = bf16_tensor(
+        &device,
+        &[m, k, f],
+        &(0..(m * k * f) as usize)
+            .map(|i| (((i * 29 + 11) % 97) as f32 - 48.0) * 0.03)
+            .collect::<Vec<_>>(),
+    );
+    let shared_product = bf16_tensor(
+        &device,
+        &[m, s],
+        &(0..(m * s) as usize)
+            .map(|i| (((i * 43 + 7) % 89) as f32 - 44.0) * 0.03)
+            .collect::<Vec<_>>(),
+    );
+    let no_inject = f32_tensor(&device, &[m, 0], &[]);
+    let no_norm = bf16_tensor(&device, &[0], &[]);
+    let sources = no_sources(&device, m, k);
+
+    for repr in ["nvfp4g16a4f", "nvfp4g16", "iq4xs", "q4k"] {
+        let (edw, edw_bytes, _) = packed_planes(&device, repr, &[e, h, f], 9101);
+        let (sdw, sdw_bytes, _) = packed_planes(&device, repr, &[h, s], 9102);
+        let expert_down = seismic::Tensor::from_host(&charges, edw, &[e, h, f], &edw_bytes).unwrap();
+        let shared_down = seismic::Tensor::from_host(&charges, sdw, &[h, s], &sdw_bytes).unwrap();
+        let tier_down = no_tier(&expert_down);
+
+        let run = |gathered: u64| {
+            let out = declared::prepared(
+                &device,
+                &routed_output::native_entry_with(routed_output::Elements {
+                    A: bf16,
+                    EDW: edw,
+                    SDW: sdw,
+                    NW: bf16,
+                }),
+                &decode_specialization::<routed_output::Entry>(
+                    &device,
+                    &[("H", h), ("K", k), ("F", f), ("S", s), ("SN", 1), ("IN", 0)],
+                    &[
+                        ("GATHERED", gathered),
+                        ("LANES", 32),
+                        ("ROWS", 1),
+                        ("SIMDGROUPS", 8),
+                    ],
+                ),
+            )
+            .unwrap()
+            .call(&charges, routed_output::Args {
+                residual: &residual,
+                inject: &no_inject,
+                expert_product: &expert_product,
+                shared_product: &shared_product,
+                routes: &routes,
+                sources: &sources,
+                scores: &scores,
+                coefficient: &coeff,
+                expert_down: &expert_down,
+                tier_down: &tier_down,
+                shared_down: &shared_down,
+                operand_norm: &no_norm,
+                operand_epsilon: 0.0,
+            })
+            .unwrap()
+            .value;
+            read_f32(&out)
+        };
+
+        let g0 = run(0);
+        let g1 = run(1);
+        assert!(g0.iter().all(|v| v.is_finite()), "{repr}: GATHERED=0 non-finite");
+        assert!(g1.iter().all(|v| v.is_finite()), "{repr}: GATHERED=1 non-finite");
+
+        let mut err_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&a, &b) in g0.iter().zip(&g1) {
+            let d = f64::from(a) - f64::from(b);
+            err_sq += d * d;
+            ref_sq += f64::from(b) * f64::from(b);
+        }
+        let rel_rms = (err_sq / ref_sq.max(1e-30)).sqrt();
+        assert!(
+            rel_rms <= 1e-5,
+            "{repr} M=8 routed_output GATHERED=0 vs GATHERED=1 (LANES=32, ROWS=1, SIMDGROUPS=8) rel_rms={rel_rms:.6}"
+        );
+    }
+}
