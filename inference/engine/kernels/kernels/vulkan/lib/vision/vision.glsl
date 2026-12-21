@@ -91,16 +91,16 @@ struct vision_epilogue {
     int activation;         // Linear: 0, 1 tanh GELU, 2 erf GELU, 3 quick GELU, 4 squared ReLU
     Out y;
     uint64_t y0;            // row stride of y, in elements
-    bool biased;
+    uint biased;
     uint64_t bias;
     int bias_kind;
-    bool has_residual;
+    uint has_residual;
     uint64_t residual;      // Linear: F32 rows; Stem: the F32 partial
     uint64_t residual0;     // their row stride, in elements
-    bool has_gate;          // Linear
+    uint has_gate;          // Linear
     uint64_t gate;          // Linear: A rows
     uint64_t gate0;         // their row stride, in elements
-    bool clamped;           // Linear
+    uint clamped;           // Linear
     float minimum;
     float maximum;
     uint64_t table;         // Stem: the position table [L, columns], or 0
@@ -112,15 +112,17 @@ struct vision_epilogue {
 vision_epilogue vision_linear_epilogue(const int act, int activation, Out y, uint64_t y0,
     bool biased, uint64_t bias, const int bias_kind, bool has_residual, uint64_t residual, uint64_t residual0,
     bool has_gate, uint64_t gate, uint64_t gate0, bool clamped, float minimum, float maximum) {
-    return vision_epilogue(VISION_LINEAR, act, activation, y, y0, biased, bias, bias_kind, has_residual, residual,
-        residual0, has_gate, gate, gate0, clamped, minimum, maximum, 0ul, ELEMENT_F32, 0ul, 0ul);
+    return vision_epilogue(VISION_LINEAR, act, activation, y, y0, biased ? 1u : 0u, bias, bias_kind,
+        has_residual ? 1u : 0u, residual, residual0, has_gate ? 1u : 0u, gate, gate0, clamped ? 1u : 0u, minimum,
+        maximum, 0ul, ELEMENT_F32, 0ul, 0ul);
 }
 
 vision_epilogue vision_stem(Out y, uint64_t y0, bool biased, uint64_t bias, const int bias_kind,
     uint64_t partial, uint64_t columns, uint64_t table, const int table_kind, uint64_t indices,
     uint64_t coefficients) {
-    return vision_epilogue(VISION_STEM, ELEMENT_F32, 0, y, y0, biased, bias, bias_kind, partial != 0ul, partial,
-        columns, false, 0ul, 0ul, false, 0.0, 0.0, table, table_kind, indices, coefficients);
+    return vision_epilogue(VISION_STEM, ELEMENT_F32, 0, y, y0, biased ? 1u : 0u, bias, bias_kind,
+        partial != 0ul ? 1u : 0u, partial, columns, 0u, 0ul, 0ul, 0u, 0.0, 0.0, table, table_kind, indices,
+        coefficients);
 }
 
 float vision_relu_squared(float value) {
@@ -187,24 +189,24 @@ void vision_put(vision_epilogue out_, uint m, uint n, float value) {
     const uint64_t at = uint64_t(m) * out_.y0 + n;
     if (out_.kind == VISION_LINEAR) {
         float projected = value;
-        if (out_.biased)
+        if (out_.biased != 0u)
             projected = value + element_at(out_.bias_kind, out_.bias, n);
-        if (out_.clamped)
+        if (out_.clamped != 0u)
             projected = min(max(projected, out_.minimum), out_.maximum);
         float published = projected;
         if (out_.activation != 0)
             published = vision_activate(out_.activation, projected);
-        else if (out_.has_gate)
+        else if (out_.has_gate != 0u)
             published = projected
                 * element_at(out_.act, out_.gate, uint64_t(m) * out_.gate0 + n);
-        else if (out_.has_residual)
+        else if (out_.has_residual != 0u)
             published = element_f32_at(out_.residual + (uint64_t(m) * out_.residual0 + n) * 4ul) + projected;
         out_put(out_.y, at, published);
     } else {
         float projected = value;
-        if (out_.has_residual)
+        if (out_.has_residual != 0u)
             projected = element_f32_at(out_.residual + (uint64_t(m) * out_.residual0 + n) * 4ul) + value;
-        if (out_.biased)
+        if (out_.biased != 0u)
             projected = projected + element_at(out_.bias_kind, out_.bias, n);
         float blended = 0.0;
         if (out_.table != 0ul) {
@@ -221,25 +223,25 @@ void vision_put2(vision_epilogue out_, uint m, uint n, float first, float second
     const uint64_t at = uint64_t(m) * out_.y0 + n;
     if (out_.kind == VISION_LINEAR) {
         vec2 projected = vec2(first, second);
-        if (out_.biased)
+        if (out_.biased != 0u)
             projected = projected + vision_load2(out_.bias_kind, out_.bias, uint64_t(n));
-        if (out_.clamped)
+        if (out_.clamped != 0u)
             projected = min(max(projected, vec2(out_.minimum)), vec2(out_.maximum));
         vec2 published = projected;
         if (out_.activation != 0) {
             published.x = vision_activate(out_.activation, projected.x);
             published.y = vision_activate(out_.activation, projected.y);
-        } else if (out_.has_gate) {
+        } else if (out_.has_gate != 0u) {
             published = projected * vision_load2(out_.act, out_.gate, uint64_t(m) * out_.gate0 + n);
-        } else if (out_.has_residual) {
+        } else if (out_.has_residual != 0u) {
             published = vision_load2(ELEMENT_F32, out_.residual, uint64_t(m) * out_.residual0 + n) + projected;
         }
         out_put2(out_.y, at, published.x, published.y);
     } else {
         vec2 projected = vec2(first, second);
-        if (out_.has_residual)
+        if (out_.has_residual != 0u)
             projected = vision_load2(ELEMENT_F32, out_.residual, uint64_t(m) * out_.residual0 + n) + projected;
-        if (out_.biased)
+        if (out_.biased != 0u)
             projected = projected + vision_load2(out_.bias_kind, out_.bias, uint64_t(n));
         vec2 blended = vec2(0.0);
         if (out_.table != 0ul) {

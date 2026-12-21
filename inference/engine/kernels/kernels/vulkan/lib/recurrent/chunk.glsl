@@ -85,7 +85,7 @@ uint wy_first_piece(uint64_t slot_index) {
 }
 
 uint wy_member_head(recurrent_inputs in_, uint key_head, uint member) {
-    return in_.grouped ? key_head * WY_GROUP + member : key_head + member * RECURRENT_NK;
+    return in_.grouped != 0u ? key_head * WY_GROUP + member : key_head + member * RECURRENT_NK;
 }
 
 uint64_t wy_operands_at(uint64_t pieces, uint piece, uint key_head) {

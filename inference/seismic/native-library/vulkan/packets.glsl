@@ -607,8 +607,8 @@ struct packets_packet {
 #if PACKETS_DETAIL_ANY_DENSE
     uint64_t values; // dense: the packet's first element
     uint valid;      // dense: elements of this packet inside the row
-    bool aligned;    // dense: `values` is 16-byte aligned, so every whole
-                     // 8-element step of it may load as one vec4 pair
+    uint aligned;    // dense: 1u if `values` is 16-byte aligned, so every whole
+                     // 8-element step of it may load as one vec4 pair (uint avoids OpTypeBool in OpTypeStruct)
 #endif
 #if !PACKETS_DETAIL_ANY_PACKED && !PACKETS_DETAIL_ANY_DENSE
     uint unused;     // GLSL forbids empty structs when included without packet weight slots
@@ -1248,7 +1248,7 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 #if PACKETS_DETAIL_ANY_DENSE
     packet.values = 0ul;
     packet.valid = 0u;
-    packet.aligned = false;
+    packet.aligned = 0u;
 #endif
 #if !PACKETS_DETAIL_ANY_PACKED && !PACKETS_DETAIL_ANY_DENSE
     packet.unused = 0u;
@@ -1263,7 +1263,7 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
         // 132-byte stride: row 0 at the tensor's aligned base, row 1 at
         // base + 132, 4-aligned, not 16). Computed once a packet, not per
         // decode step, and as a mask, never a 64-bit modulo.
-        packet.aligned = (packet.values & 15ul) == 0ul;
+        packet.aligned = (packet.values & 15ul) == 0ul ? 1u : 0u;
         return packet;
     }
 #endif
@@ -1379,7 +1379,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
         // one. A step past the first stays 16-byte aligned too, since it
         // moves by 8 elements of the slot's dtype (its element kind: 2 or 4 bytes),
         // i.e. a multiple of 16 bytes, from an aligned packet.
-        if (first + 8u <= packet.valid && packet.aligned) {
+        if (first + 8u <= packet.valid && packet.aligned != 0u) {
             element_load8(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_DTYPE), packet.values, first, even, odd);
         } else {
             even = vec4(packets_detail_dense_element(kind, packet, first), packets_detail_dense_element(kind, packet, first + 2u),

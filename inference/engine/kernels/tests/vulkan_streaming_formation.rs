@@ -1560,6 +1560,7 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
             };
             const OP_NAME: u32 = 5;
             const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_BOOL: u32 = 20;
             const OP_TYPE_ARRAY: u32 = 28;
             const OP_TYPE_STRUCT: u32 = 30;
             const OP_TYPE_POINTER: u32 = 32;
@@ -1617,6 +1618,8 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
 
                 let mut names: HashMap<u32, String> = HashMap::new();
                 let mut entry_fn_id = None;
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool_types: HashSet<u32> = HashSet::new();
                 let mut array_types: HashSet<u32> = HashSet::new();
                 let mut struct_with_array_types: HashSet<u32> = HashSet::new();
                 let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
@@ -1645,10 +1648,19 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                         OP_ENTRY_POINT if words >= 3 => {
                             entry_fn_id = Some(module[at + 2]);
                         }
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_types.insert(module[at + 1]);
+                        }
                         OP_TYPE_ARRAY if words >= 4 => {
                             array_types.insert(module[at + 1]);
                         }
                         OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| bool_types.contains(m) || struct_with_bool_types.contains(m))
+                            {
+                                struct_with_bool_types.insert(module[at + 1]);
+                            }
                             if module[at + 2..at + words]
                                 .iter()
                                 .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
@@ -1759,6 +1771,15 @@ fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
                 }
 
                 let sym = entry.symbol.as_str();
+                if !struct_with_bool_types.is_empty() {
+                    let bad: Vec<String> = struct_with_bool_types
+                        .iter()
+                        .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                        .collect();
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has OpTypeBool member in OpTypeStruct ({bad:?}); use uint instead"
+                    ));
+                }
                 if helper_barriers > 0 {
                     return Verdict::Failed(format!(
                         "[{label}] {sym} has {helper_barriers} helper barrier(s) in {helper_barrier_fns:?}"
@@ -2035,6 +2056,7 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
             };
             const OP_NAME: u32 = 5;
             const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_BOOL: u32 = 20;
             const OP_TYPE_ARRAY: u32 = 28;
             const OP_TYPE_STRUCT: u32 = 30;
             const OP_TYPE_POINTER: u32 = 32;
@@ -2093,6 +2115,8 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
 
                 let mut names: HashMap<u32, String> = HashMap::new();
                 let mut entry_fn_id = None;
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool_types: HashSet<u32> = HashSet::new();
                 let mut array_types: HashSet<u32> = HashSet::new();
                 let mut struct_with_array_types: HashSet<u32> = HashSet::new();
                 let mut ptr_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
@@ -2122,10 +2146,19 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                         OP_ENTRY_POINT if words >= 3 => {
                             entry_fn_id = Some(module[at + 2]);
                         }
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_types.insert(module[at + 1]);
+                        }
                         OP_TYPE_ARRAY if words >= 4 => {
                             array_types.insert(module[at + 1]);
                         }
                         OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| bool_types.contains(m) || struct_with_bool_types.contains(m))
+                            {
+                                struct_with_bool_types.insert(module[at + 1]);
+                            }
                             if module[at + 2..at + words]
                                 .iter()
                                 .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
@@ -2284,6 +2317,15 @@ fn vulkan_amd_llpc_qwen_matrix_hazards() {
                 // target profiles (`MATRIX=0` enforces single Workgroup block;
                 // `MATRIX=1` requires separate `f16`/`f32` cooperative-matrix views).
                 let sym = entry.symbol.as_str();
+                if !struct_with_bool_types.is_empty() {
+                    let bad: Vec<String> = struct_with_bool_types
+                        .iter()
+                        .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                        .collect();
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has OpTypeBool member in OpTypeStruct ({bad:?}); use uint instead"
+                    ));
+                }
                 if !facts.matrix && accessed_wg_vars.len() > 1 {
                     return Verdict::Failed(format!(
                         "[{label}] {sym} accesses {} Workgroup OpVariable blocks ({wg_names:?}); expected <= 1",
@@ -2622,6 +2664,7 @@ fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
             .map_err(|e| format!("[{label}] {sym} failed spirv-val: {e}"))?;
         const OP_NAME: u32 = 5;
         const OP_ENTRY_POINT: u32 = 15;
+        const OP_TYPE_BOOL: u32 = 20;
         const OP_TYPE_ARRAY: u32 = 28;
         const OP_TYPE_STRUCT: u32 = 30;
         const OP_TYPE_POINTER: u32 = 32;
@@ -2641,6 +2684,8 @@ fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
 
         let mut names = HashMap::<u32, String>::new();
         let mut entry_fn_id = None;
+        let mut bool_types = HashSet::<u32>::new();
+        let mut struct_with_bool_types = HashSet::<u32>::new();
         let mut array_types = HashSet::<u32>::new();
         let mut struct_with_array_types = HashSet::<u32>::new();
         let mut fn_array_ptr_types = HashSet::<u32>::new();
@@ -2661,10 +2706,19 @@ fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
                     names.insert(module[at + 1], String::from_utf8_lossy(&bytes).into_owned());
                 }
                 OP_ENTRY_POINT if words >= 3 => entry_fn_id = Some(module[at + 2]),
+                OP_TYPE_BOOL if words >= 2 => {
+                    bool_types.insert(module[at + 1]);
+                }
                 OP_TYPE_ARRAY if words >= 4 => {
                     array_types.insert(module[at + 1]);
                 }
                 OP_TYPE_STRUCT if words >= 3 => {
+                    if module[at + 2..at + words]
+                        .iter()
+                        .any(|m| bool_types.contains(m) || struct_with_bool_types.contains(m))
+                    {
+                        struct_with_bool_types.insert(module[at + 1]);
+                    }
                     if module[at + 2..at + words]
                         .iter()
                         .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
@@ -2759,6 +2813,15 @@ fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
             "[{label}] {sym:32} words={:6} dyn_arr={dyn_arr}({dyn_arr_fns:?}) h_bar={helper_barriers}({helper_barrier_fns:?}) h_sg={helper_subgroup_ops}({helper_subgroup_fns:?})",
             module.len()
         );
+        if !struct_with_bool_types.is_empty() {
+            let bad: Vec<String> = struct_with_bool_types
+                .iter()
+                .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                .collect();
+            return Err(format!(
+                "[{label}] {sym} has OpTypeBool member in OpTypeStruct ({bad:?}); use uint instead"
+            ));
+        }
         if dyn_arr > 0 {
             return Err(format!("[{label}] {sym} has {dyn_arr} dynamic Function-array accesses in {dyn_arr_fns:?}"));
         }
@@ -2884,6 +2947,285 @@ fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
         "{} of {} WY/GEMM matrix LLPC checks failed:\n{}",
         failed.len(),
         requests.len(),
+        failed.join("\n")
+    );
+}
+
+#[test]
+fn vulkan_decode_matrix_small_no_maximal_reconvergence() {
+    use seismic::coverage::{
+        Configuration, Formation, Forming, Target, Verdict, form_requests_on,
+    };
+    const FLOOR_NO_MR_MATRIX_TUNE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const NVIDIA_MATRIX_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        matrix: true,
+        matrix_hardware: true,
+        ..FLOOR_NO_MR_MATRIX_TUNE
+    };
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        ..NVIDIA_MATRIX_NO_MR
+    };
+
+    struct DecodeMatrixVerifier;
+    impl Forming for DecodeMatrixVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let label = if facts.maximal_reconvergence {
+                "W32_RDNA3_LLPC"
+            } else if facts.matrix {
+                "NVIDIA_MATRIX_NO_MR"
+            } else {
+                "FLOOR_NO_MR_TUNE_MATRIX"
+            };
+            // Mirror `attention.rs::vulkan_matrix_specialization` for SMALL:
+            // SPAN=32, PARTS=32, SIMDS=2, SLICES=1, MATRIX=1.
+            let mut text = formation.program.text.clone();
+            for (k, v) in [
+                ("SEISMIC_TUNE_MATRIX", "1"),
+                ("SEISMIC_TUNE_SPAN", "32"),
+                ("SEISMIC_TUNE_PARTS", "32"),
+                ("SEISMIC_TUNE_SIMDS", "2"),
+                ("SEISMIC_TUNE_SLICES", "1"),
+                ("SEISMIC_TUNE_GROUPS", "1"),
+            ] {
+                let prefix = format!("#define {k} ");
+                if let Some(pos) = text.find(&prefix) {
+                    let end = text[pos..].find('\n').map(|n| pos + n).unwrap_or(text.len());
+                    text.replace_range(pos..end, &format!("{prefix}{v}"));
+                } else {
+                    eprintln!("[{label}] WARNING: missing {prefix}");
+                }
+            }
+            for sym in ["attention_decode_prepare", "attention_decode_partial", "attention_decode_merge"] {
+                if let Err(e) = seismic_vulkan::formation::compile(&text, sym, facts.environment()) {
+                    return Verdict::Failed(format!("[{label}] {sym}: {e}"));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let requests = vec![request(
+        "attention_decode",
+        &[("A", bf16)],
+        &[
+            ("KV", 2), ("G", 2), ("P", 4), ("S", 24),
+            ("I", 32), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+            ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+            ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+        ],
+    )];
+    let configs = [
+        Configuration::Vulkan(FLOOR_NO_MR_MATRIX_TUNE),
+        Configuration::Vulkan(NVIDIA_MATRIX_NO_MR),
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &DecodeMatrixVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "attention_decode MATRIX=1 check failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// Regression check for NVIDIA Vulkan (`inline_calls = false`) miscompilation of
+/// `OpTypeBool` inside `OpTypeStruct` stored/copied through `Function`-class
+/// variables across non-inlined helper calls (Bug #2 on GB10 `gated_delta_step`,
+/// where `recurrent_inputs.grouped` read back as `false`). Verifies every Vulkan
+/// kernel family whose structs formerly carried `bool` fields forms cleanly and
+/// emits zero `OpTypeBool` members inside any `OpTypeStruct`.
+#[test]
+fn vulkan_no_bool_in_struct_under_non_inlined_spirv() {
+    use seismic::coverage::{
+        Configuration, Formation, Forming, Target, Verdict, form_requests_on,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    const NVIDIA_NO_INLINE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct NoBoolInStructVerifier;
+    impl Forming for NoBoolInStructVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_STRUCT: u32 = 30;
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("{}: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("{} failed spirv-val: {e}", entry.symbol));
+                }
+                let mut names = HashMap::<u32, String>::new();
+                let mut bool_types = HashSet::<u32>::new();
+                let mut struct_with_bool = HashSet::<u32>::new();
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_NAME if words >= 3 => {
+                            let bytes: Vec<u8> = module[at + 2..at + words]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            names.insert(module[at + 1], String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| bool_types.contains(m) || struct_with_bool.contains(m))
+                            {
+                                struct_with_bool.insert(module[at + 1]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+                if !struct_with_bool.is_empty() {
+                    let bad: Vec<String> = struct_with_bool
+                        .iter()
+                        .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                        .collect();
+                    return Verdict::Failed(format!(
+                        "{} has OpTypeBool member in OpTypeStruct ({bad:?})",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let requests = vec![
+        request(
+            "gated_delta_step",
+            &[("RN", f32_el), ("A", f32_el)],
+            &[("C", 3), ("NK", 2), ("NV", 4), ("W", 32)],
+        ),
+        request(
+            "gated_delta_chunk",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "delta_product_step",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 2), ("NV", 4), ("DK", 64), ("DV", 64), ("P", 2)],
+        ),
+        request(
+            "delta_product_chunk",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 2), ("NV", 4), ("DK", 64), ("DV", 64), ("P", 2)],
+        ),
+        request("sample_rows", &[], &[("V", 32000)]),
+        request(
+            "indexer_keys",
+            &[("A", bf16)],
+            &[("P", 32), ("S", 64), ("RA", 0), ("RT", 0)],
+        ),
+        request(
+            "indexer_score",
+            &[("A", bf16)],
+            &[("H", 4), ("P", 32), ("S", 64), ("NQ", 1), ("HW", 4), ("RA", 0), ("RT", 0)],
+        ),
+        request(
+            "pool_rows",
+            &[("A", bf16), ("Y", bf16)],
+            &[("P", 32), ("S", 64), ("GT", 1), ("PR", 0), ("TN", 0), ("RA", 0), ("RT", 0), ("RATE", 2)],
+        ),
+        request(
+            "vision_patch_stem",
+            &[("W0", bf16), ("W1", bf16), ("B", f32_el), ("PE", f32_el)],
+            &[("C", 3), ("S", 1), ("P", 16), ("H", 1152), ("NB", 1), ("NT", 1)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", bf16), ("W", bf16), ("B", f32_el), ("Y", f32_el)],
+            &[("N", 1152), ("K", 1152), ("NB", 1), ("NR", 1), ("NG", 0), ("NC", 0)],
+        ),
+    ];
+    let configs = [Configuration::Vulkan(NVIDIA_NO_INLINE)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &NoBoolInStructVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "no-bool-in-struct check failed:\n{}",
         failed.join("\n")
     );
 }

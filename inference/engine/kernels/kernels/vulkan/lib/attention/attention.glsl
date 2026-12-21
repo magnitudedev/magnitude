@@ -27,7 +27,7 @@
 
 // The rotated pairs: P of them over the leading columns, or the trailing ones
 // (RT = 1, from S); half-split, or adjacent (RA = 1).
-#define ATTENTION_ROTARY rotary_layout(ATTENTION_P, SEISMIC_DIM_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_DIM_RA != 0)
+#define ATTENTION_ROTARY rotary_layout(ATTENTION_P, SEISMIC_DIM_RT != 0 ? uint(SEISMIC_DIM_S) : 0u, SEISMIC_DIM_RA != 0 ? 1u : 0u)
 #define ATTENTION_KV uint(SEISMIC_DIM_KV)
 #define ATTENTION_G uint(ATTENTION_QUERY_GROUP)
 // Query heads one decode subgroup holds in registers. The decode entries split
@@ -471,7 +471,7 @@ attn_rotary_turns attn_rotary_lane_turns(uint64_t coordinates, uint64_t coordina
     uint64_t component_stride, uint64_t frequencies, uint64_t frequency_stride, uint64_t amplitudes,
     uint64_t amplitude_stride, rotary_layout pairs, uint lane) {
     const uint p = pairs.p, first = pairs.first;
-    const bool adjacent = pairs.adjacent;
+    const bool adjacent = pairs.adjacent != 0u;
     attn_rotary_turns t;
     t.cosine = attn_lv_zero();
     t.sine = attn_lv_zero();
@@ -514,7 +514,7 @@ void attn_rotary_apply_adjacent(inout attn_lv x, attn_rotary_turns t) {
 
 void attn_rotary_apply_partner(inout attn_lv x, attn_lv other, attn_rotary_turns t, rotary_layout pairs, uint lane) {
     const uint p = pairs.p, first = pairs.first;
-    const bool adjacent = pairs.adjacent;
+    const bool adjacent = pairs.adjacent != 0u;
     for (uint i = 0u; i < ATTENTION_E; ++i) {
         const float xv = attn_lv_get(x, i);
         const float ov = attn_lv_get(other, i);
@@ -608,12 +608,12 @@ void attn_rounding_apply_scale(inout attn_lv x, float amax, rounding_t rounding)
         const uint _arr_lane = (LANE);                                       \
         if (_arr_pairs.p != 0u) {                                            \
             const bool _arr_turned = rotary_rotated(_arr_lane * ATTENTION_E, _arr_pairs.p, _arr_pairs.first); \
-            if (_arr_pairs.adjacent && ATTENTION_E > 1u && (ATTENTION_E & 1u) == 0u) { \
+            if (_arr_pairs.adjacent != 0u && ATTENTION_E > 1u && (ATTENTION_E & 1u) == 0u) { \
                 if (_arr_turned)                                             \
                     attn_rotary_apply_adjacent((X_LV), (TURNS));             \
             } else {                                                         \
                 const uint _arr_partner = _arr_turned                        \
-                    ? rotary_partner(_arr_lane * ATTENTION_E, _arr_pairs.p, _arr_pairs.first, _arr_pairs.adjacent) / ATTENTION_E \
+                    ? rotary_partner(_arr_lane * ATTENTION_E, _arr_pairs.p, _arr_pairs.first, _arr_pairs.adjacent != 0u) / ATTENTION_E \
                     : _arr_lane;                                             \
                 attn_lv _arr_other = attn_lv_zero();                         \
                 ATTN_LV_SHUFFLE_INLINE((X_LV), _arr_partner, _arr_other);    \
@@ -1752,7 +1752,7 @@ void attention_rotate_output(Out result, uint64_t coordinates, uint64_t componen
     rotary_turn(coordinates + row * 16ul, 1ul, components, 1ul, frequencies, 1ul, amplitudes, 1ul, pair, cosine, sine);
     const rotary_layout pairs = ATTENTION_ROTARY;
     const uint lo = rotary_leading(pair, pairs);
-    const uint hi = rotary_partner(lo, pairs.p, pairs.first, pairs.adjacent);
+    const uint hi = rotary_partner(lo, pairs.p, pairs.first, pairs.adjacent != 0u);
     const uint64_t row_at = (row * uint64_t(ATTENTION_KV * ATTENTION_G) + head) * ATTENTION_W;
     const float low = out_at(result, row_at + lo);
     const float high = out_at(result, row_at + hi);
