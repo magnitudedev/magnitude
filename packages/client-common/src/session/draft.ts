@@ -55,6 +55,8 @@ export interface SessionDraft {
   readonly text: string
   /** An unselected mode follows the user's default until this draft becomes a chat. */
   readonly settings: Pick<SessionConfig, "model" | "reasoningEffort"> & { readonly mode?: AgentMode }
+  /** Working folder chosen for a new chat before its first message is sent. */
+  readonly cwd?: string
   readonly uploads: ReadonlyArray<PendingUpload>
   readonly saved: ReadonlyArray<StoredFile>
   readonly mentions: ReadonlyArray<RawMentionOccurrence>
@@ -81,7 +83,7 @@ export const sessionDraft = Atom.family((id: SessionId | null) => Atom.keepAlive
 export const sessionSend = (
   sessionId: SessionId,
   draft: SessionDraft,
-  request: { readonly expectedRevision: number; readonly mode: AgentMode; readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
+  request: { readonly expectedRevision: number; readonly mode: AgentMode; readonly cwd?: string; readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
 ): Effect.Effect<SendMessagePayload> =>
   Effect.map(generateMessageId, (messageId) => ({
     sessionId,
@@ -91,6 +93,7 @@ export const sessionSend = (
     savedBlobs: draft.saved.map((file) => file.id),
     mentions: draft.mentions,
     mode: request.mode,
+    cwd: Option.fromNullable(request.cwd ?? draft.cwd),
     expectedRevision: request.expectedRevision,
     model: request.model,
     reasoningEffort: request.reasoningEffort,
@@ -149,8 +152,10 @@ export const mergeDrafts = (prefix: SessionDraft, suffix: SessionDraft): Session
     mentions.push({ ...occurrence, occurrenceId, placement })
   }
 
+  const cwd = suffix.cwd ?? prefix.cwd
   return {
     settings: suffix.settings,
+    ...(cwd !== undefined ? { cwd } : {}),
     text,
     uploads: [...prefix.uploads, ...suffix.uploads],
     saved: [...prefix.saved, ...suffix.saved],

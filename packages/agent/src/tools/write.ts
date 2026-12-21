@@ -5,7 +5,7 @@ import { decodeTextFile, encodeTextFile, PLAIN_TEXT, unencodable } from "./text"
 import { defineTool, failure, success } from "./tool"
 
 const WriteInput = Schema.Struct({
-  path: Schema.String.annotations({ description: "Absolute path of the file to write. ~ is the home folder." }),
+  path: Schema.String.annotations({ description: "Path of the file to write (relative to the working folder, absolute, or ~ for the home folder)." }),
   content: Schema.String.annotations({ description: "The file's complete new content." }),
 })
 
@@ -20,7 +20,7 @@ export const writeTool = defineTool({
   input: WriteInput,
   execute: (input, context) => Effect.gen(function* () {
     const fs = yield* FileSystem
-    const target = yield* resolvePath(input.path, context.homeDirectory)
+    const target = yield* resolvePath(input.path, context.workingDirectory, context.homeDirectory)
     const existed = yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false))
     let content: string | Uint8Array = input.content
     if (existed) {

@@ -3,12 +3,19 @@ import { Path } from "@effect/platform/Path"
 import { Effect, Exit, Option } from "effect"
 import { failure, textBlock } from "./tool"
 
-/** An input path as an absolute one: `~` is the home folder, and a relative path is under it. */
-export const resolvePath = (input: string, homeDirectory: string) => Effect.map(Path, (path) => {
+/**
+ * An input path as an absolute one: `~` is the home folder, an absolute path is kept as given,
+ * and a relative path resolves under the session's working folder.
+ */
+export const resolvePath = (
+  input: string,
+  workingDirectory: string,
+  homeDirectory: string = workingDirectory,
+) => Effect.map(Path, (path) => {
   const trimmed = input.trim()
   if (trimmed === "~") return homeDirectory
   if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return path.join(homeDirectory, trimmed.slice(2))
-  return path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.join(homeDirectory, trimmed)
+  return path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(workingDirectory, trimmed)
 })
 
 const distance = (left: string, right: string) => {

@@ -5,7 +5,7 @@ import { decodeTextFile, encodeTextFile, unencodable } from "./text"
 import { defineTool, failure, success, textBlock } from "./tool"
 
 const EditInput = Schema.Struct({
-  path: Schema.String.annotations({ description: "Absolute path of the file to change. ~ is the home folder." }),
+  path: Schema.String.annotations({ description: "Path of the file to change (relative to the working folder, absolute, or ~ for the home folder)." }),
   oldString: Schema.String.annotations({ description: "The exact text to replace, with enough surrounding lines to appear only once." }),
   newString: Schema.String.annotations({ description: "The text to put in its place." }),
   replaceAll: Schema.optional(Schema.Boolean).annotations({ description: "Replace every occurrence instead of exactly one." }),
@@ -83,7 +83,7 @@ export const editTool = defineTool({
   input: EditInput,
   execute: (input, context) => Effect.gen(function* () {
     const fs = yield* FileSystem
-    const target = yield* resolvePath(input.path, context.homeDirectory)
+    const target = yield* resolvePath(input.path, context.workingDirectory, context.homeDirectory)
     yield* changeableFile(target)
     const bytes = yield* fs.readFile(target).pipe(Effect.mapError(() => failure(`${target} could not be read.`)))
     if (input.oldString === input.newString) return yield* Effect.fail(failure("oldString and newString are the same; nothing would change."))

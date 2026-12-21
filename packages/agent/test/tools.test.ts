@@ -16,8 +16,9 @@ import { machineShell } from "../src/tools/shell-select"
 import { type Tool, type ToolContext, type ToolFailure, type ToolSuccess } from "../src/tools/tool"
 import { writeTool } from "../src/tools/write"
 
-const context = (root: string): ToolContext => ({
+const context = (root: string, workingDirectory: string = root): ToolContext => ({
   callId: ToolCallId.make("call"),
+  workingDirectory,
   homeDirectory: root,
   sessionDirectory: join(root, ".session"),
   limitBytes: 50 * 1024,
@@ -273,6 +274,39 @@ describe("file tools", () => {
       expect(Option.getOrUndefined(none.details)).toMatchObject({ _tag: "search", matches: 0 })
       expect(bodyText(none)).toBe(`${join(root, "locked")} (permission denied)`)
     }
+  })
+
+  it("grounds relative paths, glob, grep, and shell in workingDirectory while allowing explicit ~ and absolute paths outside it", async () => {
+    const home = await mkdtemp(join(tmpdir(), "magnitude-home-"))
+    const project = join(home, "project")
+    const outside = join(home, "outside")
+    await mkdir(project, { recursive: true })
+    await mkdir(outside, { recursive: true })
+    await writeFile(join(project, "inside.txt"), "alpha-inside\n")
+    await writeFile(join(outside, "external.txt"), "beta-outside\n")
+
+    const runInProject = <I>(tool: Tool<I>, input: I) =>
+      Effect.runPromise(Effect.either(tool.execute(input, context(home, project))).pipe(Effect.provide(BunContext.layer)))
+    const okInProject = async <I>(tool: Tool<I>, input: I) => {
+      const result = await runInProject(tool, input)
+      if (Either.isLeft(result)) throw new Error(failText(result.left))
+      return result.right
+    }
+
+    // Relative read & default glob/grep stay inside project.
+    expect(bodyText(await okInProject(readTool, { path: "inside.txt" }))).toContain("1: alpha-inside")
+    expect(bodyText(await okInProject(globTool, { pattern: "**/*.txt" }))).toBe(join(project, "inside.txt"))
+    expect(bodyText(await okInProject(grepTool, { pattern: "alpha|beta" }))).toContain(join(project, "inside.txt"))
+    expect(bodyText(await okInProject(grepTool, { pattern: "alpha|beta" }))).not.toContain("external.txt")
+
+    // Explicit ~/ and absolute paths reach outside the working folder cleanly.
+    expect(bodyText(await okInProject(readTool, { path: "~/outside/external.txt" }))).toContain("1: beta-outside")
+    expect(bodyText(await okInProject(globTool, { pattern: "*.txt", path: "~/outside" }))).toBe(join(outside, "external.txt"))
+    expect(bodyText(await okInProject(grepTool, { pattern: "beta", path: outside }))).toContain("beta-outside")
+
+    // Default shell workdir is the working folder.
+    const pwd = await okInProject(shellTool, { command: process.platform === "win32" ? "(Get-Location).Path" : "pwd -P" })
+    expect(Option.getOrUndefined(pwd.details)).toMatchObject({ _tag: "command", workdir: Option.some(project), exitCode: Option.some(0) })
   })
 
   it("prunes top-level home media and system folders on home-wide searches, while allowing explicit searches inside them", async () => {

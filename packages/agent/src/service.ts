@@ -26,6 +26,7 @@ import type { Closure, EngineClosed, EventSettlementError } from "@magnitudedev/
 import { configPatch, ServableModelsUnavailable, type RequestedTurnSettings, type SendMessagePayload, type SessionConfigAck, type SetSessionConfigPayload } from "@magnitudedev/acn-protocol"
 import type { GenerationParams } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { BlobId, MessageId, SessionId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { DirectoryPathSchema, type DirectoryPath } from "@magnitudedev/acn-protocol/schemas/paths"
 import type { ServingModelId } from "@magnitudedev/acn-protocol/schemas/serving-usage"
 import {
   type BlobBytes,
@@ -58,6 +59,7 @@ import { Transcript } from "./projections/transcript"
 import { estimatedPromptTokens, Window } from "./projections/window"
 import { AgentSkills, type BackoffWake, CurrentSession, InferenceObserver, type StepConfig } from "./services"
 import { machineShell, renderToolDefinitions } from "./tools"
+import { resolvePath } from "./tools/paths"
 import { TurnWorker } from "./worker"
 
 export type SendRequest = SendMessagePayload
@@ -170,6 +172,7 @@ const toGenerationParams = (
 const summaryOf = (record: SessionRecord, running: boolean): SessionSummary => ({
   id: record.id,
   title: record.title,
+  cwd: record.cwd,
   time: { created: ms(record.time.created), updated: ms(record.time.updated) },
   messageCount: record.messageCount,
   running,
@@ -334,6 +337,20 @@ export const SessionsLive = Layer.scoped(
     const path = yield* Path
     const platform = yield* Effect.context<FileSystem | Path | CommandExecutor>()
     const listChanged = listObserver.changed
+    const defaultCwd = DirectoryPathSchema.make(path.resolve(homedir()))
+
+    const resolveCreationCwd = (requested: Option.Option<string>): Effect.Effect<DirectoryPath, InvalidSessionRequest> =>
+      Option.match(requested, {
+        onNone: () => Effect.succeed(defaultCwd),
+        onSome: (raw) => Effect.gen(function* () {
+          const trimmed = raw.trim()
+          if (trimmed.length === 0) return yield* Effect.fail(invalid("invalid_working_directory"))
+          const expanded = yield* resolvePath(trimmed, defaultCwd, defaultCwd).pipe(Effect.provideService(Path, path))
+          const info = yield* fs.stat(expanded).pipe(Effect.mapError(() => invalid("invalid_working_directory")))
+          if (info.type !== "Directory") return yield* Effect.fail(invalid("invalid_working_directory"))
+          return DirectoryPathSchema.make(path.resolve(expanded))
+        }),
+      })
 
     const instances = yield* makeInstances({
       open: (sessionId: SessionId, removed: Effect.Effect<void, SessionStoreError>) => Effect.gen(function* () {
@@ -383,7 +400,8 @@ export const SessionsLive = Layer.scoped(
                   }
                 }
               }
-              yield* SubscriptionRef.update(record, current => committedSessionRecord(sessionId, current, events))
+              const currentCwd = Option.getOrElse((yield* SubscriptionRef.get(preferences)).cwd, () => defaultCwd)
+              yield* SubscriptionRef.update(record, current => committedSessionRecord(sessionId, current, events, currentCwd))
             }),
           },
           recover: (context) =>
@@ -528,6 +546,11 @@ export const SessionsLive = Layer.scoped(
         if (Commands.sent(current, request.messageId)) return ack(yield* SubscriptionRef.get(instance.preferences))
         const capabilities = yield* capabilitiesOf(request.model, request.reasoningEffort)
         const directory = store.directory(request.sessionId)
+        const creatingNow = !exists(current.session)
+        const existingPrefs = yield* SubscriptionRef.get(instance.preferences)
+        const workingDirectory = creatingNow
+          ? yield* resolveCreationCwd(request.cwd)
+          : Option.getOrElse(existingPrefs.cwd, () => defaultCwd)
         const reusedFiles = yield* Effect.forEach(request.savedBlobs, (id) =>
           Option.match(HashMap.get(current.session.blobs, id), {
             onNone: () => Effect.fail(new AttachmentRejected({ detail: "An attachment is no longer saved in this conversation." })),
@@ -536,7 +559,8 @@ export const SessionsLive = Layer.scoped(
         )
         const materialized = yield* materializeMessage({
           sessionDirectory: directory,
-          homeDirectory: homedir(),
+          workingDirectory,
+          homeDirectory: defaultCwd,
           text: request.text,
           uploads: request.uploads,
           mentions: request.mentions,
@@ -559,6 +583,7 @@ export const SessionsLive = Layer.scoped(
           const config: SessionConfig = {
             model: Option.some(request.model), reasoningEffort: request.reasoningEffort,
             mode: creating ? request.mode : prefs.mode,
+            cwd: creating ? Option.some(workingDirectory) : prefs.cwd,
             revision: prefs.revision + (creating || changed ? 1 : 0),
           }
           const accepted = yield* decide(instance, request.sessionId, instance.facade.mutations.run(Commands.send({

@@ -44,6 +44,7 @@ export interface MaterializedMessage {
 
 const materializeSingleMention = (
   sessionDirectory: string,
+  workingDirectory: string,
   homeDirectory: string,
   mention: RawMentionOccurrence["attachment"],
   seen: Set<string>,
@@ -51,7 +52,7 @@ const materializeSingleMention = (
 ): Effect.Effect<UserPart, never, FileSystem | Path> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem
-    const target = yield* resolvePath(mention.path, homeDirectory)
+    const target = yield* resolvePath(mention.path, workingDirectory, homeDirectory)
 
     if (mention.type === "mention_skill") {
       const key = `skill:${target}`
@@ -151,6 +152,7 @@ const materializeSingleMention = (
 
 export const materializeMessage = (input: {
   readonly sessionDirectory: string
+  readonly workingDirectory?: string
   readonly homeDirectory: string
   readonly text: string
   readonly uploads: ReadonlyArray<RawMessageUpload>
@@ -158,6 +160,7 @@ export const materializeMessage = (input: {
   readonly reusedFiles?: ReadonlyArray<StoredFile>
 }): Effect.Effect<MaterializedMessage, AttachmentRejected, FileSystem | Path> =>
   Effect.gen(function* () {
+    const workingDirectory = input.workingDirectory ?? input.homeDirectory
     const createdBlobIds: BlobId[] = []
     const work = Effect.gen(function* () {
       const total = input.uploads.reduce((sum, upload) => sum + Math.ceil((upload.data.length * 3) / 4), 0)
@@ -184,6 +187,7 @@ export const materializeMessage = (input: {
         if (before.length > 0) parts.push({ _tag: "text", text: before })
         const mentionPart = yield* materializeSingleMention(
           input.sessionDirectory,
+          workingDirectory,
           input.homeDirectory,
           occurrence.attachment,
           seenMentions,
@@ -199,6 +203,7 @@ export const materializeMessage = (input: {
       for (const occurrence of trailing) {
         const mentionPart = yield* materializeSingleMention(
           input.sessionDirectory,
+          workingDirectory,
           input.homeDirectory,
           occurrence.attachment,
           seenMentions,

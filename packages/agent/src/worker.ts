@@ -74,9 +74,10 @@ type Restore = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, 
 
 const now = Effect.map(Clock.currentTimeMillis, (millis) => DateTime.unsafeMake(millis))
 
-const liveHostContext = () => {
+const liveHostContext = (workingDirectory: string) => {
   const shell = machineShell()
   const host: HostContext = {
+    workingDirectory,
     homeDirectory: homedir(),
     os: `${process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux"} (${release()})`,
     shell: shell.name,
@@ -341,6 +342,7 @@ const boundOutcome = (
 const executeTool = (
   call: StepCall,
   stepMode: AgentMode,
+  workingDirectory: string,
   homeDirectory: string,
   skills: ReadonlyArray<OfferedSkill>,
   limitBytes: number,
@@ -406,6 +408,7 @@ const executeTool = (
     }
     const ran = yield* restore(tool.execute(input.right, {
       callId: call.callId,
+      workingDirectory,
       homeDirectory,
       sessionDirectory: current.directory,
       limitBytes,
@@ -709,7 +712,8 @@ export const TurnWorker = AgentEngine.Worker.define({
           const stillTurn = runningTurn(yield* read.get(Turn))
           if (Option.isNone(stillTurn) || stillTurn.value.turnId !== turnId || Option.isSome(stillTurn.value.step)) return
 
-          const { host, toolsJson, prefixTokens } = liveHostContext()
+          const workingDirectory = Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).cwd, () => homedir())
+          const { host, toolsJson, prefixTokens } = liveHostContext(workingDirectory)
 
           // 3. Check soft or forced compaction before starting the step.
           const windowBefore = yield* read.get(Window)
@@ -947,7 +951,8 @@ export const TurnWorker = AgentEngine.Worker.define({
       }
       if (turnId === undefined) return
 
-      const { host, prefixTokens } = liveHostContext()
+      const workingDirectory = Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).cwd, () => homedir())
+      const { host, prefixTokens } = liveHostContext(workingDirectory)
       const skills = yield* Effect.flatMap(AgentSkills, (s) => s.offered)
       const limit = Option.getOrUndefined(yield* Ref.get(current.stepLimit))
 
@@ -958,7 +963,7 @@ export const TurnWorker = AgentEngine.Worker.define({
           Math.min(outputLimitBytes(limit), stepResultBudgetBytes(limit, estimatedPromptTokens(yield* read.get(Window), prefixTokens))),
         )
         const reportOutput = (tail: string) => update(ActivityAmbient, Option.some({ _tag: "tool_output", callId, tail })).pipe(Effect.ignore)
-        const executed = yield* executeTool(call.value, (yield* read.get(Window)).mode, host.homeDirectory, skills, limitBytes, reportOutput, restore)
+        const executed = yield* executeTool(call.value, (yield* read.get(Window)).mode, workingDirectory, host.homeDirectory, skills, limitBytes, reportOutput, restore)
 
         const report = yield* Ref.get(current.stepReport)
         const stepReport = Option.flatMap(report, (value) =>

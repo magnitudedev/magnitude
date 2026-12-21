@@ -65,6 +65,7 @@ export const InvalidSessionReason = Schema.Literal(
   "config_changed",
   "blob_rejected",
   "no_such_output",
+  "invalid_working_directory",
 )
 export type InvalidSessionReason = typeof InvalidSessionReason.Type
 
@@ -79,6 +80,7 @@ const invalidRequests: { readonly [Reason in InvalidSessionReason]: string } = {
   title_changed: "This conversation was renamed meanwhile. Rename it again from its current title.",
   blob_rejected: "A file could not be added to this message.",
   no_such_output: "This saved output is unavailable.",
+  invalid_working_directory: "Choose an existing folder that Magnitude can access.",
 }
 
 export const SessionConfigAck = Schema.Struct({ sessionId: SessionId, revision: Schema.NonNegativeInt })

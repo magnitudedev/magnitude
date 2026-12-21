@@ -279,7 +279,10 @@ export const makeFileMentionSearcherLayer = (
     const executor = yield* CommandExecutor.CommandExecutor
     const paths = yield* Path.Path
     const resolvedHome = paths.resolve(homeDirectory)
-    const isHome = (directory: DirectoryPath) => paths.resolve(directory) === resolvedHome
+    const isHome = (directory: DirectoryPath) =>
+      process.platform === "win32" || process.platform === "darwin"
+        ? paths.resolve(directory).toLowerCase() === resolvedHome.toLowerCase()
+        : paths.resolve(directory) === resolvedHome
     // Relative directory-picker queries resolve against the agent host cwd,
     // matching the existing product behavior of that host-wide surface.
     const hostBase = yield* fileSystem.normalizeDirectory(process.cwd()).pipe(Effect.orDie)
@@ -425,18 +428,22 @@ export const makeFileMentionSearcherLayer = (
         const queryLower = effectivePath.toLowerCase()
         const fileLimit = Math.max(request.limit * 25, 1000)
 
-        // Recently mentioned paths that still exist and match the query come first, newest first.
+        // Recently mentioned paths that lie under `cwd`, still exist, and match the query come first, newest first.
         const recentCandidates: MentionCandidate[] = []
-        for (const path of request.includeRecent ? request.recent : []) {
+        for (const rawRecent of request.includeRecent ? request.recent : []) {
           if (recentCandidates.length >= request.visibleLimit) break
-          if (recentCandidates.some((item) => item.path === path)) continue
-          if (queryLower && rankMentionPath(path, queryLower) >= 999) continue
-          const inspection = yield* fileSystem.resolveHostPath(cwd, path, { expandHome: true }).pipe(
-            Effect.flatMap((absolute) => fileSystem.inspectPath(absolute)),
+          const resolved = yield* fileSystem.resolveHostPath(cwd, rawRecent, { expandHome: true }).pipe(Effect.option)
+          if (Option.isNone(resolved)) continue
+          const relativeRaw = paths.relative(cwd, resolved.value).replace(/\\/g, "/")
+          if (relativeRaw.length === 0 || relativeRaw.startsWith("..") || paths.isAbsolute(relativeRaw)) continue
+          const candidatePath = rawRecent.endsWith("/") && !relativeRaw.endsWith("/") ? `${relativeRaw}/` : relativeRaw
+          if (recentCandidates.some((item) => item.path === candidatePath || item.path === `${relativeRaw}/`)) continue
+          if (queryLower && rankMentionPath(candidatePath, queryLower) >= 999) continue
+          const inspection = yield* fileSystem.inspectPath(resolved.value).pipe(
             Effect.orElseSucceed(() => ({ _tag: "missing" as const })),
           )
-          if (inspection._tag === "file") recentCandidates.push(toMentionFileCandidate(path, parsed.lineRange))
-          else if (inspection._tag === "directory") recentCandidates.push(toMentionDirectoryCandidate(path))
+          if (inspection._tag === "file") recentCandidates.push(toMentionFileCandidate(relativeRaw, parsed.lineRange))
+          else if (inspection._tag === "directory") recentCandidates.push(toMentionDirectoryCandidate(candidatePath))
         }
         const recentSet = new Set(recentCandidates.map((item) => item.path))
 

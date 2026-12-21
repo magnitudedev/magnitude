@@ -88,6 +88,7 @@ export const SendMessagePayload = Schema.Struct({
   uploads: RawMessageUploads,
   savedBlobs: Schema.Array(blobId).pipe(Schema.maxItems(20)),
   mode: AgentMode,
+  cwd: optional(Schema.String.pipe(Schema.maxLength(4096))),
   expectedRevision: Schema.NonNegativeInt,
   mentions: Schema.Array(RawMentionOccurrence).pipe(Schema.maxItems(50)),
   model,

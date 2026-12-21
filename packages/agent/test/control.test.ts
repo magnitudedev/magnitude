@@ -102,7 +102,7 @@ const until = (predicate: (view: SessionView) => boolean, within: Duration.Durat
 
 const send = (messageId: string, text: string, on = model, expectedRevision = messageId === "m1" ? 0 : 1, mode: "full" | "read_only" = "full") => Effect.flatMap(Sessions, (sessions) => sessions.send({
   sessionId, messageId: MessageId.make(messageId), text, uploads: [], savedBlobs: [], mentions: [],
-  model: on, mode, expectedRevision, reasoningEffort: Option.none(), settings,
+  model: on, mode, cwd: Option.none(), expectedRevision, reasoningEffort: Option.none(), settings,
 }))
 
 const streaming = (view: SessionView) => view.live.text.join("").length > 0 || view.transcript.entries.some((entry) => entry._tag === "step" && entry.parts.length > 0)
@@ -111,7 +111,7 @@ const partText = (parts: ReadonlyArray<{ readonly _tag: string; readonly text?: 
   parts.filter((p) => p._tag === "text").map((p) => p.text ?? "").join("")
 
 describe("session permissions", () => {
-  const config = (mode: "full" | "read_only", revision = 1) => ({ model: Option.some(model), mode, revision, reasoningEffort: Option.none<string>() })
+  const config = (mode: "full" | "read_only", revision = 1) => ({ model: Option.some(model), mode, cwd: Option.some(expect.any(String)), revision, reasoningEffort: Option.none<string>() })
   const database = (root: string) => new Database(join(makeGlobalStorage({ root }).paths.sessionsRoot, sessionId, "events.sqlite"), { readonly: true })
   const idle = (messages: number) => until(view => !view.session.running && view.session.messageCount === messages)
 
@@ -373,7 +373,7 @@ describe("session permissions", () => {
       const sessions = yield* Sessions
       if (n === 3) yield* sessions.setConfig({ sessionId, expectedRevision: 1, change: { field: "mode", mode } })
       yield* sessions.send({ sessionId, expectedRevision: n === 1 ? 0 : n === 2 ? 1 : 2, messageId: MessageId.make(`m${n}`), text: `Message ${n}`, uploads: [], savedBlobs: [], mentions: [],
-        model, mode, reasoningEffort: Option.none(), settings })
+        model, mode, cwd: Option.none(), reasoningEffort: Option.none(), settings })
       expect((yield* idle(n)).config).toEqual(config(mode, n === 3 ? 2 : 1))
     }).pipe(Effect.provide(layer)))
     await turn(1, "read_only")
@@ -810,7 +810,7 @@ describe("turn control", () => {
           savedBlobs: [],
           mentions: [],
           model,
-          mode: "full", expectedRevision: 0, reasoningEffort: Option.none(),
+          mode: "full", cwd: Option.none(), expectedRevision: 0, reasoningEffort: Option.none(),
           settings,
         }),
         sessions.send({
@@ -821,7 +821,7 @@ describe("turn control", () => {
           savedBlobs: [],
           mentions: [],
           model: bigModel,
-          mode: "full", expectedRevision: 0, reasoningEffort: Option.none(),
+          mode: "full", cwd: Option.none(), expectedRevision: 0, reasoningEffort: Option.none(),
           settings,
         }),
       ], { concurrency: "unbounded" })

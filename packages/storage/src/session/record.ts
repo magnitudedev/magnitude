@@ -1,6 +1,8 @@
+import { homedir } from "node:os"
 import { Array, DateTime, Option } from "effect"
 import type { AgentEvent, MessageSent, UserPart } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import type { SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { DirectoryPathSchema, type DirectoryPath } from "@magnitudedev/acn-protocol/schemas/paths"
 import type { SessionRecord } from "./store"
 
 // The rules of a session's record: its creation and default title, the two fields it caches of its
@@ -56,7 +58,8 @@ const isMessage = (event: AgentEvent): event is MessageSent => event._tag === "m
 export const committedRecord = (
   id: SessionId,
   current: Option.Option<SessionRecord>,
-  events: ReadonlyArray<AgentEvent>
+  events: ReadonlyArray<AgentEvent>,
+  cwd: DirectoryPath = DirectoryPathSchema.make(homedir()),
 ): Option.Option<SessionRecord> => {
   const base = Option.orElse(current, () => Option.map(Array.head(events), (first): SessionRecord => ({
     id,
@@ -64,6 +67,7 @@ export const committedRecord = (
       onNone: () => "New conversation",
       onSome: (message) => titleFromParts(message.parts) || "New conversation",
     }),
+    cwd,
     time: { created: first.time, updated: first.time },
     messageCount: 0,
   })))

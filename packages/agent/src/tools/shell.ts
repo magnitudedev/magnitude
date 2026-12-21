@@ -30,7 +30,7 @@ const KEPT_CHARS = 2 * 1024 * 1024
 
 const ShellInput = Schema.Struct({
   command: Schema.String.annotations({ description: "The command to run." }),
-  workdir: Schema.optional(Schema.String).annotations({ description: "The folder to run it in. Defaults to the home folder." }),
+  workdir: Schema.optional(Schema.String).annotations({ description: "The folder to run it in. Defaults to the session's working folder." }),
   timeout: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())).annotations({ description: "Milliseconds before it is stopped. Defaults to 120000; at most 600000." }),
 })
 
@@ -235,7 +235,7 @@ export const shellTool = defineTool({
   execute: (input, context) => Effect.gen(function* () {
     const fs = yield* FileSystem
     const path = yield* Path
-    const cwd = yield* resolvePath(input.workdir ?? "~", context.homeDirectory)
+    const cwd = yield* resolvePath(input.workdir ?? context.workingDirectory, context.workingDirectory, context.homeDirectory)
     const folder = yield* fs.stat(cwd).pipe(Effect.mapError(() => failure(`The folder ${cwd} does not exist.`)))
     if (folder.type !== "Directory") return yield* Effect.fail(failure(`${cwd} is a file, not a folder.`))
 

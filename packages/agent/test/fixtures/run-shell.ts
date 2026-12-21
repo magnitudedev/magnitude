@@ -8,6 +8,7 @@ import { machineShell } from "../../src/tools/shell-select"
 const [root, command] = process.argv.slice(2)
 await Effect.runPromise(shellTool.execute({ command: command! }, {
   callId: ToolCallId.make("fixture"),
+  workingDirectory: root!,
   homeDirectory: root!,
   sessionDirectory: root!,
   limitBytes: 50 * 1024,

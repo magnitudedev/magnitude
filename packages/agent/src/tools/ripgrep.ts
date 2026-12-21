@@ -28,6 +28,11 @@ const STDERR_KEPT = 2000
  * Runs ripgrep and returns at most `limit + 1` lines of its output, stopping it once it has them, and the paths it
  * could not open. When it finds nothing because it failed (a bad pattern, say), the search fails with ripgrep's own message.
  */
+const sameDirectory = (left: string, right: string) =>
+  process.platform === "win32" || process.platform === "darwin"
+    ? resolve(left).toLowerCase() === resolve(right).toLowerCase()
+    : resolve(left) === resolve(right)
+
 export const ripgrep = (
   args: ReadonlyArray<string>,
   cwd: string,
@@ -36,7 +41,7 @@ export const ripgrep = (
 ) => Effect.gen(function* () {
   const executor = yield* CommandExecutor
   const rg = yield* Effect.tryPromise(() => resolveRgPath()).pipe(Effect.mapError(() => failure("Search is unavailable: ripgrep could not be started.")))
-  const homeExclusions = homeDirectory !== undefined && resolve(cwd) === resolve(homeDirectory) ? HOME_SKIPPED : []
+  const homeExclusions = homeDirectory !== undefined && sameDirectory(cwd, homeDirectory) ? HOME_SKIPPED : []
   // The skipped folders come last and as --iglob, as the search's own globs are: ripgrep applies every -g glob before
   // any --iglob one, and a later glob overrides an earlier one.
   const command = Command.make(

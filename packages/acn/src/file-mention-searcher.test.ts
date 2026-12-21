@@ -70,6 +70,20 @@ describe("searchMentions", () => {
     expect(await search(cwd, "[budget")).toEqual([])
   })
 
+  test("scopes recent mentions to cwd and relativizes absolute recent paths under cwd", async () => {
+    const parent = await makeCwd()
+    const projA = join(parent, "proj-a")
+    const projB = join(parent, "proj-b")
+    await mkdir(join(projA, "src"), { recursive: true })
+    await mkdir(join(projB, "src"), { recursive: true })
+    await writeFile(join(projA, "src", "app.ts"), "")
+    await writeFile(join(projB, "src", "other.ts"), "")
+    const recents = [join(projB, "src", "other.ts"), join(projA, "src", "app.ts")]
+    const results = await search(projA, "", recents)
+    expect(results[0]).toBe("src/app.ts")
+    expect(results).not.toContain("src/other.ts")
+  })
+
   test("leaves out generated folders at any depth even when a name matches", async () => {
     const cwd = await makeCwd()
     await mkdir(join(cwd, "app", "node_modules", "budget-lib"), { recursive: true })

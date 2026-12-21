@@ -8,9 +8,9 @@ import { defineTool, failure, success, textBlock } from "./tool"
 
 const RESULT_LIMIT = 100
 
-const folder = (input: string | undefined, homeDirectory: string) => Effect.gen(function* () {
+const folder = (input: string | undefined, workingDirectory: string, homeDirectory: string) => Effect.gen(function* () {
   const fs = yield* FileSystem
-  const target = yield* resolvePath(input ?? "~", homeDirectory)
+  const target = yield* resolvePath(input ?? workingDirectory, workingDirectory, homeDirectory)
   const info = yield* fs.stat(target).pipe(Effect.mapError(() => failure(`${target} does not exist.`)))
   if (info.type !== "Directory") return yield* Effect.fail(failure(`${target} is not a folder.`))
   return target
@@ -29,11 +29,11 @@ const GLOB_CHARACTER = /[*?[\]{}]/
  * A glob given as a full path (`/Users/sam/Documents/*.pdf` or `~/Documents/*.pdf`), which ripgrep would match
  * against nothing, as the folder before its first wildcard and the pattern under it.
  */
-const splitPattern = (pattern: string, folder: string | undefined, homeDirectory: string) => Effect.gen(function* () {
+const splitPattern = (pattern: string, folder: string | undefined, workingDirectory: string, homeDirectory: string) => Effect.gen(function* () {
   const path = yield* Path
   const trimmed = pattern.trim()
   if (!path.isAbsolute(trimmed) && !trimmed.startsWith("~")) return { folder, pattern: trimmed }
-  const absolute = yield* resolvePath(trimmed, homeDirectory)
+  const absolute = yield* resolvePath(trimmed, workingDirectory, homeDirectory)
   const parts = absolute.split(/[\\/]/)
   const wild = parts.findIndex((part) => GLOB_CHARACTER.test(part))
   const at = wild === -1 ? parts.length - 1 : wild
@@ -44,7 +44,7 @@ const splitPattern = (pattern: string, folder: string | undefined, homeDirectory
 
 const GlobInput = Schema.Struct({
   pattern: Schema.String.annotations({ description: "A glob such as `**/*.pdf` or `**/*budget*`." }),
-  path: Schema.optional(Schema.String).annotations({ description: "The folder to search. Defaults to the home folder." }),
+  path: Schema.optional(Schema.String).annotations({ description: "The folder to search. Defaults to the session's working folder." }),
 })
 
 export const globTool = defineTool({
@@ -53,14 +53,14 @@ export const globTool = defineTool({
   description: () => [
     "Find files by name under a folder, newest first; letter case does not matter. Hidden folders and ignored files are skipped.",
     "Use it to locate the user's files before reading them; never ask the user for a path you can find.",
-    "Search a likely folder (Documents, Desktop, Downloads, a project folder) before the whole home folder.",
+    "Defaults to the session's working folder; pass an explicit path (such as ~/Downloads or ~/Documents) to search elsewhere.",
   ].join(" "),
   input: GlobInput,
   execute: (input, context) => Effect.gen(function* () {
     const fs = yield* FileSystem
     const path = yield* Path
-    const { folder: asked, pattern } = yield* splitPattern(input.pattern, input.path, context.homeDirectory)
-    const root = yield* folder(asked, context.homeDirectory)
+    const { folder: asked, pattern } = yield* splitPattern(input.pattern, input.path, context.workingDirectory, context.homeDirectory)
+    const root = yield* folder(asked, context.workingDirectory, context.homeDirectory)
     const { lines: found, unreadable } = yield* ripgrep(["--files", ...hiddenFor(pattern), "--iglob", pattern], root, RESULT_LIMIT * 5, context.homeDirectory)
     const withTimes = yield* Effect.forEach(found, (relative) => {
       const absolute = path.join(root, relative)
@@ -87,7 +87,7 @@ export const globTool = defineTool({
 
 const GrepInput = Schema.Struct({
   pattern: Schema.String.annotations({ description: "A regular expression to search file contents for." }),
-  path: Schema.optional(Schema.String).annotations({ description: "The folder or file to search. Defaults to the home folder." }),
+  path: Schema.optional(Schema.String).annotations({ description: "The folder or file to search. Defaults to the session's working folder." }),
   include: Schema.optional(Schema.String).annotations({ description: "Only search files matching this glob, such as `*.md`." }),
 })
 
@@ -97,12 +97,12 @@ export const grepTool = defineTool({
   description: () => [
     "Search the contents of text files for a regular expression.",
     "Results come back as `path:line: text`. Hidden folders and ignored files are skipped.",
-    "Narrow it with `path` and `include`; a home-wide search is slow.",
+    "Defaults to the session's working folder; narrow with `path` and `include` when searching broad folders.",
   ].join(" "),
   input: GrepInput,
   execute: (input, context) => Effect.gen(function* () {
     const fs = yield* FileSystem
-    const target = yield* resolvePath(input.path ?? "~", context.homeDirectory)
+    const target = yield* resolvePath(input.path ?? context.workingDirectory, context.workingDirectory, context.homeDirectory)
     const info = yield* fs.stat(target).pipe(Effect.mapError(() => failure(`${target} does not exist.`)))
     const path = yield* Path
     const args = ["-n", "--with-filename", "--no-heading", "--color", "never", ...(input.include === undefined ? [] : [...hiddenFor(input.include), "--iglob", input.include]), "-e", input.pattern, info.type === "Directory" ? "." : target]

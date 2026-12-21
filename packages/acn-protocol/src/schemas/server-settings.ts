@@ -1,4 +1,5 @@
 import { Schema } from "effect"
+import { DirectoryPathSchema } from "./paths"
 
 const optional = <A, I, R>(schema: Schema.Schema<A, I, R>) => Schema.optionalWith(schema, { as: "Option", exact: true })
 
@@ -70,9 +71,10 @@ export const NetworkAccessChange = Schema.Struct({
 })
 export type NetworkAccessChange = typeof NetworkAccessChange.Type
 
-/** The machine running Magnitude: its OS, for commands run there. */
+/** The machine running Magnitude: its OS and home folder, for commands and folder paths. */
 export const ServerMachine = Schema.Struct({
   platform: Schema.String,
+  homeDirectory: DirectoryPathSchema,
 })
 export type ServerMachine = typeof ServerMachine.Type
 

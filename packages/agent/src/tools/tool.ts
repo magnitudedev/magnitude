@@ -11,6 +11,7 @@ import type { OfferedSkill } from "../services"
 /** What a tool call may use beyond its input: where it runs, where its blobs go, its result's limit, and the skills on offer. */
 export interface ToolContext {
   readonly callId: ToolCallId
+  readonly workingDirectory: string
   readonly homeDirectory: string
   readonly sessionDirectory: string
   readonly limitBytes: number

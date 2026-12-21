@@ -3,6 +3,7 @@ import { ResponseReasoningEffort, LivePhase, ResponseTimings, ResponseUsage } fr
 import { optional, tagged } from "./codec"
 import { AgentMode, CompactionOutcome, StepOutcome, ToolCallOutcome, UserPart } from "./agent-event"
 import { CompactionId, MessageId, SessionId, StepId, ToolCallId, TurnId } from "./identifier"
+import { DirectoryPathSchema } from "./paths"
 import { ServingModelId } from "./serving-usage"
 
 // What a session's watchers see: the transcript, its pending messages, and what is happening now.
@@ -122,17 +123,19 @@ export type ContextUsage = typeof ContextUsage.Type
 export const SessionSummary = Schema.Struct({
   id: SessionId,
   title: Schema.String,
+  cwd: DirectoryPathSchema,
   time: Schema.Struct({ created: Millis, updated: Millis }),
   messageCount: Schema.NonNegativeInt,
   running: Schema.Boolean,
 })
 export type SessionSummary = typeof SessionSummary.Type
 
-/** Mutable preferences live beside the log. The transcript describes what actually ran. */
+/** Session metadata beside the log: mutable preferences plus the immutable working folder (`cwd`). */
 export const SessionConfig = Schema.Struct({
   model: optional(ServingModelId),
   reasoningEffort: optional(ResponseReasoningEffort),
   mode: AgentMode,
+  cwd: optional(DirectoryPathSchema),
   revision: Schema.NonNegativeInt,
 })
 export type SessionConfig = typeof SessionConfig.Type

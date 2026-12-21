@@ -12,7 +12,7 @@ const LISTING_LIMIT = 100
 const MAX_FILE_BYTES = 256 * 1024 * 1024
 
 const ReadInput = Schema.Struct({
-  path: Schema.String.annotations({ description: "Absolute path of the file or folder to read. ~ is the home folder." }),
+  path: Schema.String.annotations({ description: "Path of the file or folder to read (relative to the working folder, absolute, or ~ for the home folder)." }),
   offset: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())).annotations({ description: "The 1-based line to start from. Defaults to 1." }),
   limit: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())).annotations({ description: "How many lines to read. Defaults to 2000." }),
 })
@@ -48,7 +48,7 @@ export const readTool = defineTool({
   input: ReadInput,
   execute: (input, context) => Effect.gen(function* () {
     const fs = yield* FileSystem
-    const asked = yield* resolvePath(input.path, context.homeDirectory)
+    const asked = yield* resolvePath(input.path, context.workingDirectory, context.homeDirectory)
     const found = yield* fs.stat(asked).pipe(
       Effect.map((info) => ({ target: asked, info })),
       Effect.catchAll(() => Effect.flatMap(accentTwin(asked), Option.match({

@@ -26,6 +26,7 @@ const makeSkill = async (root: string, name: string, description: string, body: 
 
 const context = (root: string, skills: ReadonlyArray<OfferedSkill>): ToolContext => ({
   callId: ToolCallId.make("call"),
+  workingDirectory: root,
   homeDirectory: root,
   sessionDirectory: join(root, ".session"),
   limitBytes: 50 * 1024,

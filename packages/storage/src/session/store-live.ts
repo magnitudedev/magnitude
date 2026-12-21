@@ -1,9 +1,11 @@
+import { homedir } from "node:os"
 import { FileSystem, Path } from "@effect/platform"
 import type { PlatformError } from "@effect/platform/Error"
 import { Array, Cause, Chunk, Duration, Effect, Layer, Option, Order, type ParseResult, Schema, ScopedCache, Stream } from "effect"
 import { SessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
 import type { AgentEvent } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { DirectoryPathSchema } from "@magnitudedev/acn-protocol/schemas/paths"
 import { GlobalStorage } from "../services/global-storage"
 import { enableWal, type SqliteCheckpointIncomplete, type SqliteWalRefused, transaction, userVersion } from "../sqlite/database"
 import { type SqliteBinding, type SqliteConnection, SqliteDriver, type SqliteDriverError } from "../sqlite/driver"
@@ -98,7 +100,7 @@ const pragmas = ["PRAGMA busy_timeout=5000", "PRAGMA synchronous=FULL", "PRAGMA 
 const append = "INSERT INTO events (type, version, created_at, data) VALUES (?, ?, ?, ?)"
 const createMeta = "INSERT INTO meta (id, title, message_count, created_at, updated_at, config) VALUES (1, ?, ?, ?, ?, ?)"
 const writeMeta = "UPDATE meta SET title=?, message_count=?, updated_at=? WHERE id=1"
-const readMeta = "SELECT title, message_count, created_at, updated_at, reply_id FROM meta WHERE id = 1"
+const readMeta = "SELECT title, message_count, created_at, updated_at, reply_id, config FROM meta WHERE id = 1"
 
 const configJson = Schema.parseJson(SessionConfig)
 const configRow = Schema.Struct({ config: Schema.parseJson(Schema.Record({ key: Schema.String, value: Schema.Unknown })) })
@@ -135,6 +137,7 @@ const MetaRow = Schema.Struct({
   reply_id: Schema.NullOr(Schema.String),
   created_at: Schema.Number,
   updated_at: Schema.Number,
+  config: Schema.String,
 })
 
 type Statement = readonly [sql: string, bindings: readonly SqliteBinding[]]
@@ -218,21 +221,27 @@ export const SessionStoreLive = Layer.scoped(
       use(id, (db) => Effect.catchAll(transaction(db, f(db)), (error): Effect.Effect<never, SessionStoreError> =>
         isSessionStoreError(error) ? Effect.fail(error) : failed(error)))
 
+    const defaultCwd = DirectoryPathSchema.make(path.resolve(homedir()))
     const recordOf = (id: SessionId, db: SqliteConnection) => db.query(readMeta).pipe(
       Effect.flatMap(decodeMeta),
-      Effect.flatMap((rows) => Effect.transposeMapOption(Array.head(rows), (row) => decodeRecord({
-        id,
-        title: row.title,
-        messageCount: row.message_count,
-        ...(row.reply_id === null ? {} : { replyId: row.reply_id }),
-        time: { created: row.created_at, updated: row.updated_at },
+      Effect.flatMap((rows) => Effect.transposeMapOption(Array.head(rows), (row) => Effect.gen(function* () {
+        const config = yield* decodeConfig(row)
+        return yield* decodeRecord({
+          id,
+          title: row.title,
+          cwd: Option.getOrElse(config.cwd, () => defaultCwd),
+          messageCount: row.message_count,
+          ...(row.reply_id === null ? {} : { replyId: row.reply_id }),
+          time: { created: row.created_at, updated: row.updated_at },
+        })
       }))),
     )
 
     const exists = (id: SessionId) => fs.exists(file(id)).pipe(Effect.catchAll(unavailable))
 
     const record = (id: SessionId) => Effect.flatMap(exists(id), (present) => present
-      ? use(id, (db) => Effect.catchAll(recordOf(id, db), failed))
+      ? use(id, (db) => Effect.catchAll(recordOf(id, db), (error): Effect.Effect<never, SessionStoreError> =>
+          isSessionStoreError(error) ? Effect.fail(error) : failed(error)))
       : Effect.succeed(Option.none<SessionRecord>()))
 
     return SessionStore.of({
@@ -246,7 +255,7 @@ export const SessionStoreLive = Layer.scoped(
           const rows = yield* Effect.forEach(events, encodeEvent)
           yield* atomically(id, (db) => Effect.gen(function* () {
             const previous = yield* recordOf(id, db)
-            const next = committedRecord(id, previous, events)
+            const next = committedRecord(id, previous, events, Option.getOrElse(send?.config.cwd ?? Option.none(), () => defaultCwd))
             const statements: Statement[] = rows.map((row) => [append, [row.type, row.version, row.created_at, row.data]])
             if (Option.isSome(next)) {
               const encoded = yield* Schema.encode(SessionRecord)(next.value)
@@ -261,7 +270,7 @@ export const SessionStoreLive = Layer.scoped(
                     return yield* new SessionConfigConflict({ current })
                   }
                   if (current.revision !== send.config.revision) {
-                    yield* writeConfig(db, { ...send.config, mode: current.mode })
+                    yield* writeConfig(db, { ...send.config, mode: current.mode, cwd: current.cwd })
                   }
                 }
                 statements.push([writeMeta, [encoded.title, encoded.messageCount, encoded.time.updated]])

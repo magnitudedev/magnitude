@@ -4,6 +4,7 @@ import type { EventStore } from "@magnitudedev/event-engine"
 import type { SessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
 import type { AgentEvent } from "@magnitudedev/acn-protocol/schemas/agent-event"
 import { SessionId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { DirectoryPathSchema } from "@magnitudedev/acn-protocol/schemas/paths"
 import type { SqliteCheckpointIncomplete, SqliteWalRefused } from "../sqlite/database"
 import type { SqliteDriverError } from "../sqlite/driver"
 
@@ -80,10 +81,11 @@ export type SessionStoreError = InstanceType<(typeof sessionStoreErrors)[number]
 export const isSessionStoreError = (value: unknown): value is SessionStoreError =>
   sessionStoreErrors.some((error) => value instanceof error)
 
-/** A session's record: its identity, title, creation, and cached log metadata. */
+/** A session's record: its identity, title, working folder, creation, and cached log metadata. */
 export const SessionRecord = Schema.Struct({
   id: SessionId,
   title: Schema.String,
+  cwd: DirectoryPathSchema,
   time: Schema.Struct({ created: Schema.DateTimeUtcFromNumber, updated: Schema.DateTimeUtcFromNumber }),
   messageCount: Schema.NonNegativeInt,
   replyId: Schema.optional(TurnId),

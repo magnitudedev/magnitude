@@ -3,9 +3,10 @@ import { Context, Effect, Layer, Option, Ref } from "effect"
 import { IcnClient } from "@magnitudedev/icn"
 import { isIP } from "node:net"
 import { homedir, networkInterfaces } from "node:os"
-import { dirname, isAbsolute, join, normalize, parse } from "node:path"
+import { dirname, isAbsolute, join, normalize, parse, resolve } from "node:path"
 import {
   Configuration,
+  DirectoryPathSchema,
   emptySessionConfig,
   type AgentMode,
   Files,
@@ -152,7 +153,10 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     Effect.mapError(() => new ServerSettingsFailed({ message: "The onboarding state could not be read. Check access to the Magnitude configuration and try again." })),
   )
 
-  const machine = Effect.succeed<ServerMachine>({ platform: process.platform })
+  const machine = Effect.succeed<ServerMachine>({
+    platform: process.platform,
+    homeDirectory: DirectoryPathSchema.make(resolve(homedir())),
+  })
 
   const icnErrorMessage = (error: unknown, fallback: string): string => {
     if (error && typeof error === "object" && "_tag" in error && (error as { _tag?: unknown })._tag === "GeneratedClientRemoteError") {
@@ -517,7 +521,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     ),
     recordMentions: (paths: ReadonlyArray<string>) => paths.length === 0 ? Effect.void : writes.withPermits(1)(config.update((saved) => {
       const previous = Option.getOrElse(saved.recentMentions, () => [] as ReadonlyArray<string>)
-      return { ...saved, recentMentions: Option.some([...new Set([...[...paths].reverse(), ...previous])].slice(0, 12)) }
+      return { ...saved, recentMentions: Option.some([...new Set([...[...paths].reverse(), ...previous])].slice(0, 64)) }
     })).pipe(
       Effect.mapError(() => new ServerSettingsFailed({ message: "Recent mentions could not be saved. Check access to the Magnitude configuration and try again." })),
       Effect.zipRight(poke(Files.searchMentions._tag)),
