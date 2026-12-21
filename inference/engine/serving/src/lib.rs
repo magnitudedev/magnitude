@@ -150,7 +150,11 @@ pub const MAX_CONCURRENT_INFERENCE_REQUESTS: usize = 16;
 /// spawned, while the request it prepared stays live for the whole stream.
 /// A WebSocket upgrade claims the permit into its socket task instead, so the
 /// connection keeps counting against the bound until the socket closes.
-async fn admission_gate(
+///
+/// Shared with the service API's management router (`magnitude-service-api`),
+/// which mounts it under its own semaphore so management requests are shed
+/// the same way instead of buffering unbounded bodies.
+pub async fn admission_gate(
     State(admission): State<Arc<Semaphore>>,
     mut request: Request,
     next: Next,

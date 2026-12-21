@@ -54,6 +54,12 @@ use utoipa::{OpenApi, PartialSchema, ToSchema};
 
 const CONNECTOR_MAX_OUTPUT_TOKENS: u32 = 32_768;
 
+/// Concurrent management requests admitted before shedding with the same
+/// retryable `503 overloaded` refusal the inference routes use: each admitted
+/// request may buffer up to `MAX_HTTP_BODY_BYTES`, so the bound caps
+/// worst-case buffered bodies at 16 × 32 MiB before any handler runs.
+const MAX_MANAGEMENT_CONCURRENT_REQUESTS: usize = 16;
+
 /// The output a listed model offers harnesses: a quarter of its served context, at most
 /// [`CONNECTOR_MAX_OUTPUT_TOKENS`]. Harnesses keep this much of the window free for the reply, so
 /// a model served at 32K leaves 24K for the conversation rather than none.
@@ -408,6 +414,16 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         )
         .route("/v1/models", get(standard_models))
         .route("/openapi.json", get(serve_openapi))
+        // The inference routes carry their own admission semaphore inside
+        // `magnitude_serving::router`; gate the management routes under a
+        // separate one here so they shed overload instead of buffering
+        // unboundedly, without double-gating protocol routes.
+        .route_layer(middleware::from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(
+                MAX_MANAGEMENT_CONCURRENT_REQUESTS,
+            )),
+            magnitude_serving::admission_gate,
+        ))
         .with_state(state.clone())
         .merge(magnitude_serving::router(serving));
     if let Some(capability) = state.authorization.clone() {
@@ -3097,6 +3113,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn management_routes_shed_beyond_the_concurrency_bound() {
+        let service = test_app(AppState::new());
+        // Each admitted response body holds its admission permit until
+        // dropped, so holding the bodies keeps every slot occupied.
+        let mut held = Vec::new();
+        for _ in 0..MAX_MANAGEMENT_CONCURRENT_REQUESTS {
+            let admitted = service
+                .clone()
+                .oneshot(Request::get("/openapi.json").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(admitted.status(), StatusCode::OK);
+            held.push(admitted.into_body());
+        }
+        let shed = service
+            .oneshot(Request::get("/openapi.json").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&shed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "overloaded");
+        drop(held);
     }
 
     /// The body limit is the router's, not a handler's: a payload one byte past
