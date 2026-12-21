@@ -45,9 +45,8 @@ uint dp_wy_first_piece(uint64_t slot_index) {
     return total;
 }
 
-uint dp_wy_member_head(uint key_head, uint member) {
-    return SEISMIC_PARAM_GROUPED != 0ul ? key_head * DP_WY_GROUP + member : key_head + member * DP_NK;
-}
+#define dp_wy_member_head(KEY_HEAD, MEMBER) \
+    mix(uint(KEY_HEAD) + uint(MEMBER) * DP_NK, uint(KEY_HEAD) * DP_WY_GROUP + uint(MEMBER), SEISMIC_PARAM_GROUPED != 0ul)
 
 uint64_t dp_wy_operands_at(uint64_t pieces, uint piece, uint key_head) {
     return pieces + uint64_t(piece) * DP_WY_PIECE_BYTES

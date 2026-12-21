@@ -58,15 +58,13 @@ Out dp_tape_row(int bank, int entry) {
         uint64_t(entry) * SEISMIC_TAPE_STRIDE_1);
 }
 
-// The key head of value head `head`.
-uint dp_key_head(uint head) {
-    return SEISMIC_PARAM_GROUPED != 0ul ? head * DP_NK / DP_NV : head % DP_NK;
-}
+// The key head of value head `head` (macro-inlined branchless `OpSelect`).
+#define dp_key_head(HEAD) \
+    mix(uint(HEAD) % DP_NK, uint(HEAD) * DP_NK / DP_NV, SEISMIC_PARAM_GROUPED != 0ul)
 
 // The one value head of each key head that records its keys in a tape row.
-bool dp_records_key(uint head) {
-    return SEISMIC_PARAM_GROUPED != 0ul ? (head == 0u || dp_key_head(head - 1u) != dp_key_head(head)) : head < DP_NK;
-}
+#define dp_records_key(HEAD) \
+    (SEISMIC_PARAM_GROUPED != 0ul ? (uint(HEAD) == 0u || dp_key_head(uint(HEAD) - 1u) != dp_key_head(HEAD)) : uint(HEAD) < DP_NK)
 
 // Element (row, value head, state row) of the raw outputs, an [M, NV, DV]
 // scratch in A.

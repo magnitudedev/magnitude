@@ -80,9 +80,11 @@ Out recurrent_tape_row(int bank, int entry) {
 }
 
 // The one value head of each key head that records the key in a tape row.
-bool recurrent_records_key(uint head) {
-    return SEISMIC_PARAM_GROUPED != 0ul ? head % (RECURRENT_NV / RECURRENT_NK) == 0u : head < RECURRENT_NK;
-}
+// Macro-inlined with branchless `mix` (`OpSelect`) so large entry functions
+// under `inline_calls = false` on NVIDIA GB10 never emit a non-inlined call
+// to a tiny ternary helper.
+#define recurrent_records_key(HEAD) \
+    mix(uint(HEAD) < RECURRENT_NK, uint(HEAD) % (RECURRENT_NV / RECURRENT_NK) == 0u, SEISMIC_PARAM_GROUPED != 0ul)
 
 // Element (row, value head, state row) of the raw outputs, an [M, NV, W]
 // scratch in A.
@@ -105,10 +107,9 @@ Out recurrent_state_row(int bank, uint head, uint state_row) {
         uint64_t(head) * SEISMIC_DELTA_STRIDE_1 + uint64_t(state_row) * SEISMIC_DELTA_STRIDE_2);
 }
 
-// The key head of value head `head`.
-uint recurrent_key_head(uint head) {
-    return SEISMIC_PARAM_GROUPED != 0ul ? head * RECURRENT_NK / RECURRENT_NV : head % RECURRENT_NK;
-}
+// The key head of value head `head` (macro-inlined branchless `OpSelect`).
+#define recurrent_key_head(HEAD) \
+    mix(uint(HEAD) % RECURRENT_NK, uint(HEAD) * RECURRENT_NK / RECURRENT_NV, SEISMIC_PARAM_GROUPED != 0ul)
 
 // beta = sigmoid(b) and the decay exp(log_decay), log_decay =
 // rate * softplus(alpha + time_bias).
