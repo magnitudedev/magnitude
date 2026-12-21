@@ -274,10 +274,17 @@ impl ModelInstances {
         }
     }
 
-    /// Stop the residency actor task (called only once verified idle).
-    pub fn shutdown(&self) {
-        if let Some(task) = self.actor_task.lock().expect("residency actor lock poisoned").take() {
+    /// Gracefully stop any resident or loading worker and then stop the residency actor task.
+    pub async fn shutdown(&self) {
+        let _ = self.residency.shutdown().await;
+        let task = self
+            .actor_task
+            .lock()
+            .expect("residency actor lock poisoned")
+            .take();
+        if let Some(task) = task {
             task.abort();
+            task.ended().await;
         }
     }
 

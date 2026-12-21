@@ -476,7 +476,7 @@ impl StoreRuntime {
         self.model_downloads.pause_optimizations().await;
         self.assessments.shutdown();
         self.candidates.shutdown();
-        self.instances.shutdown();
+        self.instances.shutdown().await;
         self.measurement_shutdown_tx.send_replace(true);
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
