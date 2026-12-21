@@ -1,6 +1,8 @@
 //! A model vocabulary prepared for matching: the llguidance parser factory
 //! over the token trie, and a cache of bound grammars.
-use crate::{constraint::GrammarConstraint, Grammar, GrammarError, TokenId};
+use crate::{
+    constraint::GrammarConstraint, markers::Markers, Grammar, GrammarError, TokenId,
+};
 use llguidance::{
     api::TopLevelGrammar,
     earley::SlicedBiasComputer,
@@ -18,6 +20,7 @@ pub trait TokenTable: Send + Sync {
     /// The bytes a token spells; `None` for tokens that are never generated.
     fn bytes(&self, token: TokenId) -> Option<&[u8]>;
     fn stop_tokens(&self) -> &BTreeSet<TokenId>;
+    fn is_special(&self, token: TokenId) -> bool;
     fn encode(&self, text: &str) -> Result<Vec<TokenId>, String>;
 }
 
@@ -87,6 +90,7 @@ struct Cached {
     grammar: Grammar,
     prefix: Vec<TokenId>,
     matcher: Matcher,
+    markers: Arc<Markers>,
     mask: Masked,
     bytes: usize,
 }
@@ -111,6 +115,10 @@ pub(crate) fn allowed(mask: &[u32], token: TokenId) -> bool {
         .is_some_and(|word| word & (1 << (token.0 % 32)) != 0)
 }
 
+pub(crate) fn binding(error: impl std::fmt::Display) -> GrammarError {
+    GrammarError::Binding(error.to_string())
+}
+
 pub(crate) fn check(matcher: &Matcher) -> Result<(), GrammarError> {
     match matcher.get_error() {
         Some(error) => Err(GrammarError::Binding(error)),
@@ -129,17 +137,17 @@ pub(crate) fn is_unconstrained(mask: &[u32], projection: usize) -> bool {
         })
 }
 
-/// The matcher's mask restricted to tokens the model may generate.
+/// The matcher's mask restricted to tokens the model may generate, without
+/// those that would spell out a marker the grammar requires.
 /// Reuses `hint`'s `Arc<[u32]>` without allocating when the masked words match.
 pub(crate) fn mask(
     matcher: &mut Matcher,
+    markers: &Markers,
     usable: &[u32],
     projection: usize,
     hint: Option<&Masked>,
 ) -> Result<Masked, GrammarError> {
-    let raw = matcher
-        .compute_mask_or_eos()
-        .map_err(|error| GrammarError::Binding(error.to_string()))?;
+    let raw = matcher.compute_mask_or_eos().map_err(binding)?;
     check(matcher)?;
     let raw_words = raw.as_slice();
     if raw_words.len() < usable.len() {
@@ -147,7 +155,10 @@ pub(crate) fn mask(
             "the matcher's mask does not cover the projection".into(),
         ));
     }
-    if let Some(previous) = hint {
+    let spelled = markers.spelled(matcher, |token| {
+        allowed(raw_words, token) && allowed(usable, token)
+    })?;
+    if let Some(previous) = hint.filter(|_| spelled.is_empty()) {
         if previous.bits.len() == usable.len()
             && raw_words
                 .iter()
@@ -158,11 +169,14 @@ pub(crate) fn mask(
             return Ok(previous.clone());
         }
     }
-    let bits: Vec<u32> = raw_words
+    let mut bits: Vec<u32> = raw_words
         .iter()
         .zip(usable)
         .map(|(&actual, &usable)| actual & usable)
         .collect();
+    for token in spelled {
+        bits[token.0 as usize / 32] &= !(1 << (token.0 % 32));
+    }
     let unconstrained = is_unconstrained(&bits, projection);
     Ok(Masked {
         bits: bits.into(),
@@ -322,7 +336,12 @@ impl Vocabulary {
             self.cache_hits += 1;
             // A private lexer per request: lexer state accumulates, and must
             // not grow across requests sharing a cached grammar.
-            let state = self.constraint(entry.matcher.deep_clone(), entry.mask.clone(), usable);
+            let state = self.constraint(
+                entry.matcher.deep_clone(),
+                entry.markers.clone(),
+                entry.mask.clone(),
+                usable,
+            );
             self.cache.push_back(entry);
             return Ok(state);
         }
@@ -360,8 +379,17 @@ impl Vocabulary {
                 ));
             }
         }
-        let mask = mask(&mut matcher, &usable, self.projection, None)?;
-        let charged = grammar.lark().len() + prefix.len() * 4 + mask.bits.len() * 4;
+        let markers = Arc::new(Markers::new(
+            grammar.lark(),
+            self.table.as_ref(),
+            &matcher,
+            &usable,
+        )?);
+        let mask = mask(&mut matcher, &markers, &usable, self.projection, None)?;
+        let charged = grammar.lark().len()
+            + prefix.len() * 4
+            + mask.bits.len() * 4
+            + markers.heap_bytes();
         if self.limits.entries > 0 && charged <= self.limits.bytes {
             while self.cache.len() >= self.limits.entries
                 || self.cache_bytes + charged > self.limits.bytes
@@ -372,20 +400,29 @@ impl Vocabulary {
                 grammar: grammar.clone(),
                 prefix: prefix.to_vec(),
                 matcher: matcher.deep_clone(),
+                markers: markers.clone(),
                 mask: mask.clone(),
                 bytes: charged,
             });
             self.cache_bytes += charged;
         }
-        Ok(self.constraint(matcher, mask, usable))
+        Ok(self.constraint(matcher, markers, mask, usable))
     }
 
     fn constraint(
         &self,
         matcher: Matcher,
+        markers: Arc<Markers>,
         mask: Masked,
         usable: Arc<[u32]>,
     ) -> GrammarConstraint {
-        GrammarConstraint::new(matcher, mask, self.table.clone(), usable, self.projection)
+        GrammarConstraint::new(
+            matcher,
+            markers,
+            mask,
+            self.table.clone(),
+            usable,
+            self.projection,
+        )
     }
 }

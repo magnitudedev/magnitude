@@ -1,6 +1,7 @@
 //! Per-request grammar state for generation.
 use crate::{
-    vocabulary::{allowed, check, mask, Masked, TokenTable},
+    markers::Markers,
+    vocabulary::{allowed, binding, check, mask, Masked, TokenTable},
     GrammarError, TokenId,
 };
 use llguidance::Matcher;
@@ -18,6 +19,7 @@ pub struct MatchStats {
 /// parser state and share the request's lexer, which only caches DFA states.
 pub struct GrammarConstraint {
     matcher: RefCell<Matcher>,
+    markers: Arc<Markers>,
     cached_mask: RefCell<Option<Masked>>,
     last_mask: RefCell<Option<Masked>>,
     cached_forced: RefCell<Option<Arc<[TokenId]>>>,
@@ -31,6 +33,7 @@ pub struct GrammarConstraint {
 impl GrammarConstraint {
     pub(crate) fn new(
         matcher: Matcher,
+        markers: Arc<Markers>,
         mask: Masked,
         table: Arc<dyn TokenTable>,
         usable: Arc<[u32]>,
@@ -38,6 +41,7 @@ impl GrammarConstraint {
     ) -> Self {
         Self {
             matcher: RefCell::new(matcher),
+            markers,
             cached_mask: RefCell::new(Some(mask.clone())),
             last_mask: RefCell::new(Some(mask)),
             cached_forced: RefCell::new(None),
@@ -51,6 +55,7 @@ impl GrammarConstraint {
     pub fn fork(&self) -> Self {
         Self {
             matcher: RefCell::new(self.matcher.borrow().clone()),
+            markers: self.markers.clone(),
             cached_mask: RefCell::new(self.cached_mask.borrow().clone()),
             last_mask: RefCell::new(self.last_mask.borrow().clone()),
             cached_forced: RefCell::new(self.cached_forced.borrow().clone()),
@@ -88,6 +93,7 @@ impl GrammarConstraint {
         let hint = self.last_mask.borrow().clone();
         let masked = mask(
             &mut self.matcher.borrow_mut(),
+            &self.markers,
             &self.usable,
             self.projection,
             hint.as_ref(),
@@ -151,6 +157,7 @@ impl GrammarConstraint {
             .or_else(|| self.last_mask.borrow().clone());
         Ok(Self {
             matcher: RefCell::new(matcher),
+            markers: self.markers.clone(),
             cached_mask: RefCell::new(None),
             last_mask: RefCell::new(last_mask),
             cached_forced: RefCell::new(None),
@@ -163,9 +170,24 @@ impl GrammarConstraint {
     }
 }
 
-struct RollbackGuard<'a> {
-    matcher: &'a mut Matcher,
+pub(crate) struct RollbackGuard<'a> {
+    pub(crate) matcher: &'a mut Matcher,
     consumed: usize,
+}
+
+impl<'a> RollbackGuard<'a> {
+    pub(crate) fn new(matcher: &'a mut Matcher) -> Self {
+        Self {
+            matcher,
+            consumed: 0,
+        }
+    }
+    pub(crate) fn consume(&mut self, tokens: &[u32]) -> Result<bool, GrammarError> {
+        let accepted = self.matcher.try_consume_tokens(tokens).map_err(binding)?;
+        self.consumed += accepted;
+        check(self.matcher)?;
+        Ok(accepted == tokens.len())
+    }
 }
 
 impl Drop for RollbackGuard<'_> {
@@ -230,10 +252,7 @@ impl Constraint for GrammarConstraint {
             return Ok(out);
         }
         let mut matcher_ref = self.matcher.borrow_mut();
-        let mut guard = RollbackGuard {
-            matcher: &mut matcher_ref,
-            consumed: 0,
-        };
+        let mut guard = RollbackGuard::new(&mut matcher_ref);
         let stops = self.table.stop_tokens();
         let mut terminal = false;
         for &token in proposal {
@@ -260,19 +279,14 @@ impl Constraint for GrammarConstraint {
                 check(guard.matcher).map_err(|e| e.to_string())?;
                 terminal = true;
             } else {
-                let accepted = guard
-                    .matcher
-                    .try_consume_tokens(&[token.0])
-                    .map_err(|error| GrammarError::Binding(error.to_string()).to_string())?;
-                if accepted != 1 {
+                if !guard.consume(&[token.0]).map_err(|e| e.to_string())? {
                     out.resize(proposal.len() + 1, current.as_option());
                     break;
                 }
-                check(guard.matcher).map_err(|e| e.to_string())?;
-                guard.consumed += 1;
             }
             current = mask(
                 guard.matcher,
+                &self.markers,
                 &self.usable,
                 self.projection,
                 Some(&current),
