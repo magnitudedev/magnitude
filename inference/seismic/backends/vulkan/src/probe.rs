@@ -1376,7 +1376,7 @@ fn execute_compute_numerics_check(
         let err_clst = (f64::from(got_clst) - expected).abs();
         if !got_bfly.is_finite() || err_bfly > 1e-3 {
             report(format!(
-                "gemv bfly row {row}: got {got_bfly:e}, expected {expected:e} (err {err_bfly:e})"
+                "gemv bfly row {row}: got {got_bfly:e} (clst {got_clst:e}), expected {expected:e} (err {err_bfly:e})"
             ));
         }
         if !got_clst.is_finite() || err_clst > 1e-3 {

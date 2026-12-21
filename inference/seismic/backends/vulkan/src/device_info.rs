@@ -802,6 +802,33 @@ pub fn floor_probe_failure(
     None
 }
 
+/// Read stored Vulkan device-property probe results for `identity` from `store`
+/// at [`crate::probe::REVISION`] and return the floor-refusal diagnostic when
+/// any floor-gating probe (`logical_subgroup_ops`, `compute_numerics`) failed
+/// or returned unanswerable, or `None` when probes have not run, passed, or
+/// stored bytes do not decode. Opens no device and runs no probes.
+///
+/// Single owner shared by discovery (`seismic_discovery::gather`), assessment
+/// (`seismic_runtime::probes::floor_failure`), and live floor-disqualification
+/// recovery so a floor-failed Vulkan GPU is consistently marked unavailable and
+/// skipped in favor of healthy peers or CPU (#717, #749, #757).
+pub fn stored_floor_probe_failure(
+    store: &dyn seismic_native_target::ArtifactStore,
+    identity: &seismic_topology::Identity,
+    device_name: &str,
+    driver_info: &str,
+    subgroup_lanes: Option<u64>,
+) -> Option<String> {
+    let identity_bytes = postcard::to_allocvec(identity).expect("an executor identity serializes");
+    let key = seismic_native_target::probe_artifact_key::<Probed>(
+        &identity_bytes,
+        crate::probe::REVISION,
+    );
+    let bytes = store.get(seismic_native_target::PROBES, &key)?;
+    let probed: Probed = postcard::from_bytes(&bytes).ok()?;
+    floor_probe_failure(&probed, device_name, driver_info, subgroup_lanes)
+}
+
 impl Description {
     /// The device's properties, its probes as `probed` holds them (each
     /// probe not run at its safe value); `Err` where it does not meet the
@@ -1997,5 +2024,56 @@ mod tests {
         assert_eq!(layout.device_local_bytes(), 0);
         assert!(Allocation::of(&layout, false).device_heaps.is_empty());
         assert_eq!(Allocation::of(&layout, true).device_heaps, vec![1]);
+    }
+
+    #[test]
+    fn stored_floor_probe_failure_reads_current_revision_and_ignores_missing_passing_or_corrupt() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        use seismic_native_target::{ArtifactStore, MemoryStore, PROBES};
+        use seismic_topology::{BackendName, Identity, PhysicalIdentity};
+
+        let store = MemoryStore::default();
+        let identity = Identity {
+            physical: PhysicalIdentity::Uuid([0x42; 16]),
+            backend: BackendName::Vulkan,
+            driver: "vulkan driver 3 version 109060100".into(),
+        };
+        let identity_bytes = postcard::to_allocvec(&identity).unwrap();
+        let key = seismic_native_target::probe_artifact_key::<Probed>(
+            &identity_bytes,
+            crate::probe::REVISION,
+        );
+
+        // Missing -> None.
+        assert!(stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64)).is_none());
+
+        // Corrupt bytes -> None (measurement job re-probes).
+        store.put(PROBES, &key, b"not-valid-postcard");
+        assert!(stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64)).is_none());
+
+        // All passing -> None.
+        let mut passing = Probed::default();
+        for (name, _) in <Probed as Probes>::PROBES {
+            passing.record(name, ProbeResult::Answer(1)).unwrap();
+        }
+        store.put(PROBES, &key, &postcard::to_allocvec(&passing).unwrap());
+        assert!(stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64)).is_none());
+
+        // Failed compute_numerics with diagnostic detail -> Some(reason).
+        let mut failed = passing.clone();
+        failed
+            .record(
+                "compute_numerics",
+                ProbeResult::Unanswerable(
+                    "gemv bfly row 0: got -1.1972498e4 (clst -1.1972498e4), expected -3.6859227e1 (32 mismatches)".into(),
+                ),
+            )
+            .unwrap();
+        store.put(PROBES, &key, &postcard::to_allocvec(&failed).unwrap());
+        let reason = stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64))
+            .expect("failed compute_numerics must disqualify device");
+        assert!(reason.contains("compute_numerics"), "{reason}");
+        assert!(reason.contains("64 lanes"), "{reason}");
+        assert!(reason.contains("gemv bfly row 0"), "{reason}");
     }
 }

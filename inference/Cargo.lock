@@ -4389,6 +4389,7 @@ name = "seismic-discovery"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "postcard",
  "seismic-cpu",
  "seismic-cuda",
  "seismic-io",
@@ -4624,6 +4625,7 @@ dependencies = [
  "ash",
  "glslang",
  "magnitude-source-identity",
+ "postcard",
  "seismic-compiler",
  "seismic-lang",
  "seismic-memory",
