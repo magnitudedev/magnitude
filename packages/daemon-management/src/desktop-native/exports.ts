@@ -34,6 +34,7 @@ export {
   startWindowsUpdateHandoff,
   completeWindowsUpdateHandoff,
   appendWindowsUpdateLog,
+  readLastWindowsInstallerDetail,
   WINDOWS_INSTALLER_EXIT_ACCESS_DENIED,
   WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION,
   WINDOWS_INSTALLER_EXIT_FILES_IN_USE,

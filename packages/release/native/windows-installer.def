@@ -26,3 +26,6 @@ EXPORTS
   CommitStage=_CommitStage@4
   CheckDiskSpace=_CheckDiskSpace@8
   LogInstallEvent=_LogInstallEvent@16
+  GetLastInstallDetail=_GetLastInstallDetail@8
+  ResolveRegisteredInstallLocation=_ResolveRegisteredInstallLocation@12
+  RetireStaleRegistration=_RetireStaleRegistration@8

@@ -2,7 +2,8 @@ import { UpdateContinuation } from "../application-update/update-continuation"
 import { Command, CommandExecutor } from "@effect/platform"
 import { Effect, Option, Schema } from "effect"
 import { spawn } from "node:child_process"
-import { appendFile, mkdir, stat, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join, win32 } from "node:path"
 import { recordPreparedUpdateFailure } from "./prepared-update"
 import { UpdateRelease } from "@magnitudedev/release/hosted-update"
@@ -33,22 +34,49 @@ export const appendWindowsUpdateLog = (dataDirectory: string, message: string): 
     }
   }).pipe(Effect.ignore)
 
-export const windowsInstallerFailureMessage = (code: number, fallback: string): string => {
+/**
+ * Best-effort extraction of the most recent `[installer]` diagnostic `detail="..."` written
+ * by `MagnitudeInstallGuard.dll` for `version` after the latest handoff invocation marker.
+ */
+export const readLastWindowsInstallerDetail = (dataDirectory: string, version: string): Effect.Effect<Option.Option<string>> =>
+  Effect.tryPromise(async () => {
+    const content = await readFile(join(dataDirectory, "logs", "update.log"), "utf8")
+    const lines = content.split(/\r?\n/)
+    const versionToken = `version=${version} `
+    for (let i = lines.length - 1; i >= 0; --i) {
+      const line = lines[i]!
+      if (line.includes("[handoff] invoking ") && line.includes(versionToken)) break
+      if (!line.includes("[installer]") || !line.includes(versionToken) || line.includes("code=0")) continue
+      const match = / detail="([^"]+)"/.exec(line)
+      if (match?.[1] && match[1].trim().length > 0) return Option.some(match[1].trim())
+    }
+    return Option.none<string>()
+  }).pipe(Effect.orElseSucceed(() => Option.none<string>()))
+
+const withDetail = (message: string, detail?: string): string => {
+  const trimmed = detail?.trim()
+  if (!trimmed) return message
+  const dot = message.indexOf(". ")
+  if (dot > 0) return `${message.slice(0, dot)} (${trimmed})${message.slice(dot)}`
+  return `${message} (${trimmed})`
+}
+
+export const windowsInstallerFailureMessage = (code: number, fallback: string, detail?: string): string => {
   switch (code) {
     case WINDOWS_INSTALLER_EXIT_DISK_FULL:
-      return "Not enough free disk space to install the application update. Free up disk space and try again."
+      return withDetail("Not enough free disk space to install the application update. Free up disk space and try again.", detail)
     case WINDOWS_INSTALLER_EXIT_FILES_IN_USE:
-      return "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again."
+      return withDetail("Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again.", detail)
     case WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION:
-      return "Could not update Magnitude because the installation folder contains unexpected or modified files. Move any personal files or models out of the installation folder, or reinstall Magnitude."
+      return withDetail("Could not update Magnitude because the installation folder contains unexpected or modified files. Move any personal files or models out of the installation folder, or reinstall Magnitude.", detail)
     case WINDOWS_INSTALLER_EXIT_ACCESS_DENIED:
-      return "Could not update Magnitude because access to the installation folder or registration was denied. Check folder permissions or reinstall Magnitude."
+      return withDetail("Could not update Magnitude because access to the installation folder or registration was denied. Check folder permissions or reinstall Magnitude.", detail)
     case WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH:
-      return "This update installer does not match your Windows device architecture. Download the matching installer from magnitude.dev/download."
+      return withDetail("This update installer does not match your Windows device architecture. Download the matching installer from magnitude.dev/download.", detail)
     case WINDOWS_INSTALLER_EXIT_PATH_CONFLICT:
-      return "Could not install Magnitude because the destination folder or shortcut conflicts with an existing installation. Uninstall the previous copy or reinstall Magnitude."
+      return withDetail("Could not install Magnitude because the destination folder or shortcut conflicts with an existing installation. Uninstall the previous copy or reinstall Magnitude.", detail)
     default:
-      return fallback
+      return withDetail(fallback, detail)
   }
 }
 
@@ -111,9 +139,12 @@ export const completeWindowsUpdateHandoff = (request: WindowsUpdateHandoffReques
   const executor = yield* CommandExecutor.CommandExecutor
   const result = yield* executor.exitCode(Command.make(installerPath, "/S")
     .pipe(Command.workingDirectory(request.helperDirectory))).pipe(Effect.either)
+  const installerDetail = result._tag === "Right" && result.right !== 0
+    ? Option.getOrUndefined(yield* readLastWindowsInstallerDetail(request.dataDirectory, request.release.version))
+    : undefined
   const error = result._tag === "Left" ? Option.some("The application update installer could not be started.")
     : result.right === 0 ? Option.none<string>()
-    : Option.some(windowsInstallerFailureMessage(result.right, "The application update installer could not finish. Check for updates to retry."))
+    : Option.some(windowsInstallerFailureMessage(result.right, "The application update installer could not finish. Check for updates to retry.", installerDetail))
   if (result._tag === "Left") {
     yield* appendWindowsUpdateLog(request.dataDirectory, `installer spawn failed version=${request.release.version} error="${String(result.left)}"`)
   } else {
@@ -131,8 +162,9 @@ export const relaunchWindowsAfterUpdate = (request: WindowsUpdateHandoffRequest)
   if (continuation._tag === "Caller") return Effect.void
   return Effect.async<void, WindowsUpdateHandoffFailed>(resume => {
     // Not windowsHide: Windows applies a hidden start to the app's first shown window, leaving it tray-only.
+    // Never use the installation directory as cwd, or detached children inherit a non-deletable handle to it.
     const application = spawn(request.applicationPath, continuation.showWindow ? [] : ["--background"], {
-      cwd: win32.dirname(request.applicationPath), detached: true, stdio: "ignore",
+      cwd: tmpdir(), detached: true, stdio: "ignore",
     })
     application.once("error", () => resume(Effect.fail(failed())))
     application.once("spawn", () => { application.unref(); resume(Effect.void) })

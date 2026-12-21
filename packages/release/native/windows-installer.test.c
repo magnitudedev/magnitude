@@ -1,5 +1,7 @@
 #include <windows.h>
 #include <aclapi.h>
+#include <shlobj.h>
+#include <objbase.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,6 +98,12 @@ static void check_inventory(HMODULE library) {
   require(strstr(logBuf, "step=ValidateOwnedInstallation") != NULL, "log contains failing step");
   require(strstr(logBuf, "code=13") != NULL, "log contains Win32 error code");
   require(strstr(logBuf, "unexpected file: user notes.txt") != NULL, "log contains exact offending filename");
+  typedef DWORD (WINAPI *GetDetail)(LPWSTR, DWORD);
+  GetDetail get_detail;
+  RESOLVE_FUNCTION(library, get_detail, "GetLastInstallDetail");
+  WCHAR detailBuf[512];
+  require(get_detail(detailBuf, 512) > 0 && wcsstr(detailBuf, L"unexpected file: user notes.txt") != NULL,
+    "GetLastInstallDetail returns exact offending filename");
   require(DeleteFileW(logFilePath), "remove diagnostic log file");
   WCHAR logSubDir[32768];
   swprintf(logSubDir, 32768, L"%ls\\logs", logDirRoot);
@@ -532,6 +540,105 @@ static void check_cli_launcher(HMODULE library) {
   puts("PASS actual installer DLL: missing CLI parents, reparse rejection, repeated launcher publication, and image retirement");
 }
 
+static void write_shortcut_fixture(LPCWSTR shortcutPath, LPCWSTR targetPath) {
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  BOOL comInit = SUCCEEDED(hr);
+  require(comInit || hr == RPC_E_CHANGED_MODE, "initialize COM for shortcut fixture");
+  IShellLinkW *link = NULL;
+  require(SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link)) && link != NULL, "create ShellLink fixture");
+  require(SUCCEEDED(link->lpVtbl->SetPath(link, targetPath)), "set ShellLink target");
+  IPersistFile *persist = NULL;
+  require(SUCCEEDED(link->lpVtbl->QueryInterface(link, &IID_IPersistFile, (void **)&persist)) && persist != NULL, "query IPersistFile fixture");
+  require(SUCCEEDED(persist->lpVtbl->Save(persist, shortcutPath, TRUE)), "save shortcut fixture");
+  persist->lpVtbl->Release(persist);
+  link->lpVtbl->Release(link);
+  if (comInit) CoUninitialize();
+}
+
+static void check_stale_registration_and_shortcuts(HMODULE library, HKEY isolated) {
+  DWORD (WINAPI *resolve_location)(LPCWSTR, LPWSTR, DWORD);
+  DWORD (WINAPI *retire_stale)(LPCWSTR, LPCWSTR);
+  DWORD (WINAPI *require_unused)(LPCWSTR, LPCWSTR);
+  DWORD (WINAPI *get_detail)(LPWSTR, DWORD);
+  RESOLVE_FUNCTION(library, resolve_location, "ResolveRegisteredInstallLocation");
+  RESOLVE_FUNCTION(library, retire_stale, "RetireStaleRegistration");
+  RESOLVE_FUNCTION(library, require_unused, "RequireUnusedRegistration");
+  RESOLVE_FUNCTION(library, get_detail, "GetLastInstallDetail");
+
+  WCHAR cwd[4096], missingDir[4096], emptyDir[4096], liveDir[4096], liveExe[4096], shortcut[4096], resolved[4096], detail[512];
+  require(GetCurrentDirectoryW(4096, cwd) > 0 && wcslen(cwd) < 3500, "stale registration cwd");
+  swprintf(missingDir, 4096, L"%ls\\missing-stale-install", cwd);
+  swprintf(emptyDir, 4096, L"%ls\\empty-stale-install", cwd);
+  swprintf(liveDir, 4096, L"%ls\\live-install", cwd);
+  swprintf(liveExe, 4096, L"%ls\\Magnitude.exe", liveDir);
+  swprintf(shortcut, 4096, L"%ls\\Magnitude.lnk", cwd);
+  LPCWSTR regKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MagnitudeDesktop";
+
+  /* 1. Missing install directory + stale registry key + dangling Magnitude shortcut -> cleanly retired. */
+  set_value(isolated, regKey, L"InstallLocation", missingDir);
+  set_value(isolated, regKey, L"DisplayVersion", L"0.3.46");
+  WCHAR danglingExe[4096];
+  swprintf(danglingExe, 4096, L"%ls\\Magnitude.exe", missingDir);
+  write_shortcut_fixture(shortcut, danglingExe);
+  require(resolve_location(regKey, resolved, 4096) == ERROR_FILE_NOT_FOUND, "missing directory registration is treated as stale");
+  require_success(retire_stale(regKey, shortcut), "retire stale missing-directory registration and dangling shortcut");
+  require(GetFileAttributesW(shortcut) == INVALID_FILE_ATTRIBUTES, "dangling Magnitude shortcut was removed");
+  require_success(require_unused(shortcut, regKey), "fresh install registration check passes after retirement");
+
+  /* 2. Empty install directory (e.g. AV wiped all files) -> treated as stale and retired. */
+  require(CreateDirectoryW(emptyDir, NULL), "create empty stale install fixture");
+  set_value(isolated, regKey, L"InstallLocation", emptyDir);
+  set_value(isolated, regKey, L"DisplayVersion", L"0.3.46");
+  require(resolve_location(regKey, resolved, 4096) == ERROR_FILE_NOT_FOUND, "empty directory registration is treated as stale");
+  require_success(retire_stale(regKey, shortcut), "retire stale empty-directory registration");
+  require(RemoveDirectoryW(emptyDir), "remove empty stale install fixture");
+
+  /* 3. Live non-empty installation -> preserved by ResolveRegisteredInstallLocation and RetireStaleRegistration. */
+  require(CreateDirectoryW(liveDir, NULL), "create live install fixture");
+  write_fixture(liveExe, L"live binary");
+  set_value(isolated, regKey, L"InstallLocation", liveDir);
+  set_value(isolated, regKey, L"DisplayVersion", L"0.3.46");
+  require_success(resolve_location(regKey, resolved, 4096), "live installation location resolves");
+  require(_wcsicmp(resolved, liveDir) == 0, "resolved live installation matches registered path");
+  require(retire_stale(regKey, shortcut) == ERROR_ALREADY_EXISTS, "live installation registration is preserved");
+  require(RegDeleteTreeW(isolated, regKey) == ERROR_SUCCESS, "cleanup live registration fixture");
+
+  /* 4. RequireUnusedRegistration removes a dangling Magnitude.lnk, but refuses a live shortcut with detail. */
+  write_shortcut_fixture(shortcut, danglingExe);
+  require_success(require_unused(shortcut, regKey), "dangling Magnitude shortcut is safely cleaned on fresh install");
+  require(GetFileAttributesW(shortcut) == INVALID_FILE_ATTRIBUTES, "dangling shortcut removed");
+
+  write_shortcut_fixture(shortcut, liveExe);
+  require(require_unused(shortcut, regKey) == ERROR_ALREADY_EXISTS, "live Magnitude shortcut is preserved");
+  require(get_detail(detail, 512) > 0 && wcsstr(detail, L"existing shortcut") != NULL, "live shortcut conflict sets diagnostic detail");
+  require(DeleteFileW(shortcut) && DeleteFileW(liveExe) && RemoveDirectoryW(liveDir), "cleanup live shortcut fixture");
+  puts("PASS actual installer DLL: stale registration fallback, empty-dir recovery, and dangling vs live shortcut handling");
+}
+
+static void check_uninstall_tolerates_directory_cwd_lock(HMODULE library) {
+  DWORD (WINAPI *acquire_removal)(LPCWSTR);
+  DWORD (WINAPI *remove_removal)(void);
+  RESOLVE_FUNCTION(library, acquire_removal, "AcquireRemovalExecutable");
+  RESOLVE_FUNCTION(library, remove_removal, "RemoveRemovalExecutable");
+  WCHAR cwd[4096], selfPath[4096], dir[4096], uninst[4096];
+  require(GetCurrentDirectoryW(4096, cwd) > 0 && wcslen(cwd) < 3500, "uninstall lock fixture cwd");
+  require(GetModuleFileNameW(NULL, selfPath, 4096) > 0, "uninstall lock fixture self path");
+  swprintf(dir, 4096, L"%ls\\uninstall-cwd-lock", cwd);
+  swprintf(uninst, 4096, L"%ls\\Uninstall Magnitude.exe", dir);
+  require(CreateDirectoryW(dir, NULL), "create uninstall lock fixture dir");
+  require(CopyFileW(selfPath, uninst, FALSE), "copy self as uninstaller fixture");
+  /* Simulate Explorer / terminal CWD handle (FILE_SHARE_READ | FILE_SHARE_WRITE, NO FILE_SHARE_DELETE). */
+  HANDLE cwdHandle = CreateFileW(dir, FILE_TRAVERSE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  require(cwdHandle != INVALID_HANDLE_VALUE, "open simulated CWD handle without FILE_SHARE_DELETE");
+  require_success(acquire_removal(uninst), "AcquireRemovalExecutable succeeds even while another process holds directory CWD");
+  require_success(remove_removal(), "RemoveRemovalExecutable deletes uninstaller and leaves locked directory gracefully");
+  require(GetFileAttributesW(uninst) == INVALID_FILE_ATTRIBUTES, "installed uninstaller was removed");
+  CloseHandle(cwdHandle);
+  require(RemoveDirectoryW(dir), "remove uninstall lock fixture dir");
+  puts("PASS actual installer DLL: uninstall tolerates external directory CWD handle without code 32");
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc == 3 && !wcscmp(argv[1], L"--launcher-image-probe")) {
     HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[2]);
@@ -546,6 +653,7 @@ int wmain(int argc, wchar_t **argv) {
   check_inventory(library);
   check_replacement(library);
   check_cli_launcher(library);
+  check_uninstall_tolerates_directory_cwd_lock(library);
   typedef DWORD (WINAPI *RemoveStartup)(LPCWSTR);
   RemoveStartup remove_startup;
   FARPROC symbol = GetProcAddress(library, "RemoveOwnedStartup");
@@ -563,6 +671,7 @@ int wmain(int argc, wchar_t **argv) {
   require(RegOverridePredefKey(HKEY_CURRENT_USER, isolated) == ERROR_SUCCESS, "isolate registry operations");
 
   check_cli_path(library, isolated);
+  check_stale_registration_and_shortcuts(library, isolated);
 
   LPCWSTR executable = L"C:\\Users\\Fixture User\\Magnitude\\Magnitude.exe";
   LPCWSTR command = L"\"C:\\Users\\Fixture User\\Magnitude\\Magnitude.exe\" --background";

@@ -28,7 +28,8 @@ import { developmentRelaunchExitCode, rendererServedByDevServer } from "./develo
 import { relaunchLinuxPackage } from "./linux-relaunch"
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, session, shell, Tray } from "electron"
 import { join, resolve, dirname } from "node:path"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
+import { isPathInsideDirectory } from "@magnitudedev/storage"
 import { fileURLToPath } from "node:url"
 import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream } from "effect"
 import { RpcServer } from "@effect/rpc"
@@ -59,6 +60,16 @@ import { configureElectronProxy, electronNetFetch } from "./proxy"
 
 app.setName("Magnitude")
 if (process.platform === "win32") app.setAppUserModelId(WINDOWS_APPLICATION_ID)
+// Never keep a working-directory handle inside the Windows installation tree: Start Menu
+// shortcuts and Explorer launches set cwd=$INSTDIR, which any detached child (browser,
+// editor, crashpad) would inherit without FILE_SHARE_DELETE and block upgrades/uninstall.
+if (process.platform === "win32" && app.isPackaged) {
+  try {
+    if (isPathInsideDirectory(process.cwd(), dirname(process.execPath), "win32")) {
+      process.chdir(tmpdir())
+    }
+  } catch { /* best-effort */ }
+}
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../../..")
 const background = process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)

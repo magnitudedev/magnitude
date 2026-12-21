@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
+import { tmpdir } from "node:os"
 import type { PlatformError } from "@effect/platform/Error"
 import * as FileSystem from "@effect/platform/FileSystem"
 import * as Path from "@effect/platform/Path"
@@ -570,7 +571,7 @@ export const FileSystemManagerLive: Layer.Layer<
           : process.platform === "win32" ? ["explorer.exe", [reveal ? `/select,${target}` : target]]
           : ["xdg-open", [reveal ? paths.dirname(target) : target]]
         yield* Effect.try({
-          try: () => spawn(command, args, { detached: true, stdio: "ignore" }).unref(),
+          try: () => spawn(command, args, { cwd: tmpdir(), detached: true, stdio: "ignore" }).unref(),
           catch: () => new FileSystemUnavailable({ path: target }),
         })
       }),

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { UpdateRelease } from "@magnitudedev/release/hosted-update"
 import {
   completeWindowsUpdateHandoff,
+  readLastWindowsInstallerDetail,
   startWindowsUpdateHandoff,
   WindowsUpdateHandoffRequest,
   relaunchWindowsAfterUpdate,
@@ -128,5 +129,32 @@ describe("Windows update handoff", () => {
     await rm(directory, { recursive: true, force: true })
     await Effect.runPromise(relaunchWindowsAfterUpdate(request))
     expect(vi.mocked(spawn).mock.calls[0]?.slice(0, 2)).toEqual([request.applicationPath, ["--background"]])
+    expect(vi.mocked(spawn).mock.calls[0]?.[2]?.cwd).toBe(tmpdir())
+  })
+
+  it("enriches silent installer failure reason with the latest installer detail from update.log", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "windows-update-detail-"))
+    const attempt = { ...request, dataDirectory: directory }
+    await mkdir(join(directory, "updates"))
+    await writeFile(join(directory, "updates", "update.json"), Schema.encodeSync(Schema.parseJson(PreparedUpdate))({ release: request.release, from: Option.none(), installation: { _tag: "Attempted" } }))
+    vi.stubGlobal("process", { ...process, platform: "win32", execPath: `${request.helperDirectory}\\magnitude.exe` })
+    const executor = CommandExecutor.makeExecutor(() => Effect.die("Unexpected process"))
+    await Effect.runPromise(completeWindowsUpdateHandoff(attempt).pipe(
+      Effect.provideService(CommandExecutor.CommandExecutor, { ...executor, exitCode: () => Effect.promise(async () => {
+        const logPath = join(directory, "logs", "update.log")
+        const prior = await readFile(logPath, "utf8")
+        await writeFile(logPath, `${prior}2026-12-21T11:28:37.387Z [installer] version=${request.release.version} instdir="D:\\Magnitude" step=ValidateOwnedInstallation code=13 detail="unexpected directory: models"\r\n`, "utf8")
+        return CommandExecutor.ExitCode(WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION)
+      }) }),
+      Effect.provide(unixPrivateFilePermissions.pipe(Layer.provideMerge(BunContext.layer))),
+    ))
+    const detail = await Effect.runPromise(readLastWindowsInstallerDetail(directory, request.release.version))
+    expect(detail).toEqual(Option.some("unexpected directory: models"))
+    const saved = Schema.decodeUnknownSync(Schema.parseJson(PreparedUpdate))(await readFile(join(directory, "updates", "update.json"), "utf8"))
+    expect(saved.installation._tag).toBe("Failed")
+    if (saved.installation._tag === "Failed") {
+      expect(saved.installation.reason).toContain("unexpected directory: models")
+    }
+    await rm(directory, { recursive: true, force: true })
   })
 })

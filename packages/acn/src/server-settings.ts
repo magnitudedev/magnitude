@@ -40,6 +40,9 @@ import {
   normalizeMemoryLimitsConfig,
   readStructuredFile,
   canWriteModelStore,
+  isPathInsideDirectory,
+  modelStoreInsideInstallationMessage,
+  resolveInstallationDirectory,
   resolveModelStoreLocation,
   resolveNetworkAccess,
   resolveUsableModelStoreLocation,
@@ -56,6 +59,7 @@ export interface AcnHostApi {
   readonly port: number
   readonly activeNetwork: NetworkAccess
   readonly container: Option.Option<ContainerInstallation>
+  readonly installationDir?: Option.Option<string>
 }
 export class AcnHost extends Context.Tag("AcnHost")<AcnHost, AcnHostApi>() {}
 
@@ -122,10 +126,11 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error) : Effect.succeed(result._tag === "Missing" ? Option.none<string>() : result.value.modelsDirectory)),
   )
+  const installationDir = host.installationDir ?? resolveInstallationDirectory()
   // The engine receives its initial store at spawn, and swaps live when setModelStorage is called.
   const initialActive = yield* readModelsDirectory.pipe(
     Effect.orElseSucceed(() => Option.none<string>()),
-    Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured)),
+    Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured, installationDir)),
     Effect.provideService(FileSystem.FileSystem, fs),
   )
   const active = yield* Ref.make(initialActive.path)
@@ -170,7 +175,7 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     modelStorage: Effect.all([
       Ref.get(active),
       readModelsDirectory.pipe(
-        Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
+        Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured, installationDir).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
       ),
     ]).pipe(
       Effect.map(([activePath, current]): ModelStorageSettings => ({ active: activePath, path: current.path, source: current.source, defaultPath, warning: current.warning })),
@@ -181,10 +186,16 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       if (Option.isSome(trimmed) && (trimmed.value.length === 0 || !isAbsolute(trimmed.value))) {
         return yield* new ServerSettingsFailed({ message: "Choose a full folder path for model storage." })
       }
+      if (Option.isSome(trimmed) && Option.isSome(installationDir) && isPathInsideDirectory(normalize(trimmed.value), installationDir.value)) {
+        return yield* new ServerSettingsFailed({ message: modelStoreInsideInstallationMessage(installationDir.value) })
+      }
+      const target = yield* resolveModelStoreLocation(host.dataDir, trimmed).pipe(Effect.provideService(FileSystem.FileSystem, fs))
+      if (Option.isSome(trimmed) && Option.isSome(installationDir) && isPathInsideDirectory(target.root, installationDir.value)) {
+        return yield* new ServerSettingsFailed({ message: modelStoreInsideInstallationMessage(installationDir.value) })
+      }
       if (Option.isSome(trimmed) && !(yield* canWriteModelStore(normalize(trimmed.value)).pipe(Effect.provideService(FileSystem.FileSystem, fs)))) {
         return yield* new ServerSettingsFailed({ message: `Magnitude can't create or write files in ${trimmed.value}. Choose a folder the Magnitude service can write to.` })
       }
-      const target = yield* resolveModelStoreLocation(host.dataDir, trimmed).pipe(Effect.provideService(FileSystem.FileSystem, fs))
       yield* writes.withPermits(1)(Effect.gen(function* () {
         if (Option.isSome(icnClient)) {
           yield* icnClient.value.system.setModelStore({ payload: { root: target.root } }).pipe(

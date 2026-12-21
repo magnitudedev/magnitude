@@ -51,6 +51,36 @@ describe("model storage", () => {
     expect(Option.isSome(settings.warning)).toBe(true)
   })
 
+  it("rejects a folder inside the Magnitude installation directory and warns if config.json already points inside it", async () => {
+    const dataDir = fresh()
+    const installDir = join(dataDir, "MagnitudeApp")
+    const nested = join(installDir, "models")
+    mkdirSync(installDir, { recursive: true })
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none(), installationDir: Option.some(installDir) })),
+      Layer.provide(BunContext.layer),
+    )
+    const [sameResult, nestedResult] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      return [
+        yield* service.setModelStorage(Option.some(installDir)).pipe(Effect.either),
+        yield* service.setModelStorage(Option.some(nested)).pipe(Effect.either),
+      ] as const
+    }).pipe(Effect.provide(layer))))
+    expect(sameResult._tag).toBe("Left")
+    expect(nestedResult._tag).toBe("Left")
+    if (sameResult._tag === "Left") expect(sameResult.left.message).toContain("installation folder")
+    if (nestedResult._tag === "Left") expect(nestedResult.left.message).toContain("installation folder")
+
+    mkdirSync(nested, { recursive: true })
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelsDirectory: nested }))
+    const existing = await Effect.runPromise(Effect.scoped(Effect.flatMap(ServerSettings, s => s.modelStorage).pipe(Effect.provide(layer))))
+    expect(existing.source).toBe("Configured")
+    expect(existing.path).toBe(nested)
+    expect(Option.getOrThrow(existing.warning)).toContain("blocks application updates")
+  })
+
   it("saves a folder for the next start while the running engine keeps its folder", async () => {
     const dataDir = fresh()
     const next = join(dataDir, "elsewhere")

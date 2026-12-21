@@ -35,18 +35,28 @@ Var ExitCode
 !macro LogStep STEP CODE
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::LogInstallEvent(w "$INSTDIR", w "${MAGNITUDE_VERSION}", w "${STEP}", i ${CODE}) i .r7'
 !macroend
+!macro FormatDetail OUT
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::GetLastInstallDetail(w .r7, i 512) i .r6'
+  ${If} $7 != ""
+    StrCpy ${OUT} "$\r$\n$\r$\nDetails: $7"
+  ${Else}
+    StrCpy ${OUT} ""
+  ${EndIf}
+!macroend
 !macro FailStep STEP WIN32_CODE EXIT_CODE MESSAGE
   !insertmacro LogStep "${STEP}" ${WIN32_CODE}
+  !insertmacro FormatDetail $6
   StrCpy $ExitCode ${EXIT_CODE}
-  MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}" /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}$6" /SD IDOK
   SetErrorLevel ${EXIT_CODE}
   Abort
 !macroend
 !macro FailStepAbort STEP WIN32_CODE EXIT_CODE MESSAGE
   !insertmacro LogStep "${STEP}" ${WIN32_CODE}
+  !insertmacro FormatDetail $6
   StrCpy $ExitCode ${EXIT_CODE}
   SetErrorLevel ${EXIT_CODE}
-  Abort "${MESSAGE}"
+  Abort "${MESSAGE}$6"
 !macroend
 !macro Lease
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::HoldOwnership() i .r0'
@@ -81,14 +91,16 @@ Function .onInit
     Abort
   ${EndIf}
   !insertmacro Lease
-  ReadRegStr $8 HKCU "${REGKEY}" "InstallLocation"
-  ${If} $8 != ""
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ResolveRegisteredInstallLocation(w "${REGKEY}", w .r8, i 1024) i .r0'
+  ${If} $0 == 0
+  ${AndIf} $8 != ""
     StrCpy $INSTDIR $8
   ${EndIf}
 FunctionEnd
 Function SkipDirectoryForUpgrade
-  ReadRegStr $8 HKCU "${REGKEY}" "InstallLocation"
-  ${If} $8 != ""
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ResolveRegisteredInstallLocation(w "${REGKEY}", w .r8, i 1024) i .r0'
+  ${If} $0 == 0
+  ${AndIf} $8 != ""
     Abort
   ${EndIf}
 FunctionEnd
@@ -112,14 +124,19 @@ Function ValidateDestination
       !insertmacro FailStepAbort "FlushInstallationRegistration" $0 1 "The application registration could not be saved. Existing files were preserved. Run setup again."
     ${EndIf}
   ${ElseIf} $0 != 2
-    ${If} $0 == 13
-      StrCpy $ExitCode 13
-    ${ElseIf} $0 == 5
-      StrCpy $ExitCode 5
+    System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RetireStaleRegistration(w "${REGKEY}", w "$SMPROGRAMS\Magnitude.lnk") i .r1'
+    ${If} $1 == 0
+      !insertmacro LogStep "RetireStaleRegistration" 0
     ${Else}
-      StrCpy $ExitCode 1
+      ${If} $0 == 13
+        StrCpy $ExitCode 13
+      ${ElseIf} $0 == 5
+        StrCpy $ExitCode 5
+      ${Else}
+        StrCpy $ExitCode 1
+      ${EndIf}
+      !insertmacro FailStep "ReadInstallationVersion" $0 $ExitCode "The existing application registration could not be verified (code $0). It was preserved."
     ${EndIf}
-    !insertmacro FailStep "ReadInstallationVersion" $0 $ExitCode "The existing application registration could not be verified (code $0). It was preserved."
   ${EndIf}
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RecoverReplacement(w "$INSTDIR", w "$PreviousVersion") i .r0'
   ${If} $0 != 0
@@ -135,6 +152,11 @@ Function ValidateDestination
       StrCpy $ExitCode 1
     ${EndIf}
     !insertmacro FailStep "RecoverReplacement" $0 $ExitCode "An interrupted installation could not be recovered (code $0). Its files were preserved. Close applications using those files and run setup again."
+  ${EndIf}
+  System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::RetireStaleRegistration(w "${REGKEY}", w "$SMPROGRAMS\Magnitude.lnk") i .r0'
+  ${If} $0 == 0
+    !insertmacro LogStep "RetireStaleRegistration" 0
+    StrCpy $PreviousVersion ""
   ${EndIf}
   ${If} $PreviousVersion != ""
     System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::ValidateOwnedInstallation(w "$INSTDIR", w "$PreviousVersion") i .r0'
@@ -342,13 +364,14 @@ stageFailed:
     ${EndIf}
     !insertmacro LogStep "StageExtraction" $ExitCode
   ${EndIf}
+  !insertmacro FormatDetail $6
   Call CleanupStage
   ${If} $ExitCode == 112
     SetErrorLevel 112
     Abort "Not enough free disk space on the installation drive. Free up space and run setup again."
   ${Else}
     SetErrorLevel $ExitCode
-    Abort "Setup could not complete. Installation files were retained for recovery. Close applications using them and run setup again."
+    Abort "Setup could not complete (code $ExitCode). Installation files were retained for recovery. Close applications using them and run setup again.$6"
   ${EndIf}
 installed:
   ; Earlier versions registered magnitude:// links; remove that registration while it still names this installation.
@@ -415,7 +438,9 @@ Function un.onInit
   ${EndIf}
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::AcquireRemovalExecutable(w "$INSTDIR\Uninstall Magnitude.exe") i .r0'
   ${If} $0 != 0
-    MessageBox MB_OK|MB_ICONSTOP "The installed uninstaller does not match this copy or is in use (code $0). Close applications using these files and retry. Application files were preserved." /SD IDOK
+    !insertmacro LogStep "AcquireRemovalExecutable" $0
+    !insertmacro FormatDetail $6
+    MessageBox MB_OK|MB_ICONSTOP "The installed uninstaller does not match this copy or is in use (code $0). Close applications using these files and retry. Application files were preserved.$6" /SD IDOK
     SetErrorLevel 1
     Abort
   ${EndIf}
