@@ -3,7 +3,7 @@ import { Context, Data, type Effect, Option, type ParseResult, Schema } from "ef
 import type { EventStore } from "@magnitudedev/event-engine"
 import type { SessionConfig } from "@magnitudedev/acn-protocol/schemas/transcript"
 import type { AgentEvent } from "@magnitudedev/acn-protocol/schemas/agent-event"
-import { SessionId } from "@magnitudedev/acn-protocol/schemas/identifier"
+import { SessionId, TurnId } from "@magnitudedev/acn-protocol/schemas/identifier"
 import type { SqliteCheckpointIncomplete, SqliteWalRefused } from "../sqlite/database"
 import type { SqliteDriverError } from "../sqlite/driver"
 
@@ -13,7 +13,7 @@ export class SessionStoreUnavailable extends Data.TaggedError("SessionStoreUnava
 }> {}
 
 /** The schema version of a session file's format, the file's `user_version` (see `store-live.ts`). */
-export const sessionStoreVersion = 1
+export const sessionStoreVersion = 2
 
 export interface SessionFileFormat {
   readonly version: number
@@ -22,6 +22,7 @@ export interface SessionFileFormat {
 
 export type SessionIncompatibility =
   | { readonly _tag: "NotADatabase" }
+  | { readonly _tag: "NewerConfig" }
   | { readonly _tag: "Format"; readonly format: SessionFileFormat }
   | { readonly _tag: "NewerEvent"; readonly eventType: string; readonly version: number }
 
@@ -37,6 +38,8 @@ export class SessionStoreIncompatible extends Data.TaggedError("SessionStoreInco
         const { version, tables } = this.reason.format
         return `Not a session file of this format or an earlier one: version ${version}, tables ${tables.length === 0 ? "none" : tables.join(", ")}`
       }
+      case "NewerConfig":
+        return "Session contains settings from a newer Magnitude version"
       case "NewerEvent":
         return `Session contains an event from a newer Magnitude version: ${this.reason.eventType} v${this.reason.version}`
     }
@@ -48,6 +51,7 @@ export class SessionStoreIncompatible extends Data.TaggedError("SessionStoreInco
         return false
       case "Format":
         return this.reason.format.version > sessionStoreVersion
+      case "NewerConfig":
       case "NewerEvent":
         return true
     }
@@ -64,19 +68,25 @@ export class SessionStoreRejected extends Data.TaggedError("SessionStoreRejected
   readonly cause: ParseResult.ParseError
 }> {}
 
-const sessionStoreErrors = [SessionStoreUnavailable, SessionStoreIncompatible, SessionStoreCorrupt, SessionStoreRejected] as const
+/** Another writer changed the selections before this transaction could commit. */
+export class SessionConfigConflict extends Data.TaggedError("SessionConfigConflict")<{
+  readonly current: SessionConfig
+}> {}
+
+const sessionStoreErrors = [SessionConfigConflict, SessionStoreUnavailable, SessionStoreIncompatible, SessionStoreCorrupt, SessionStoreRejected] as const
 
 export type SessionStoreError = InstanceType<(typeof sessionStoreErrors)[number]>
 
 export const isSessionStoreError = (value: unknown): value is SessionStoreError =>
   sessionStoreErrors.some((error) => value instanceof error)
 
-/** A session's record: its identity, title, creation, and the two fields it caches of its log. */
+/** A session's record: its identity, title, creation, and cached log metadata. */
 export const SessionRecord = Schema.Struct({
   id: SessionId,
   title: Schema.String,
   time: Schema.Struct({ created: Schema.DateTimeUtcFromNumber, updated: Schema.DateTimeUtcFromNumber }),
   messageCount: Schema.NonNegativeInt,
+  replyId: Schema.optional(TurnId),
 })
 export type SessionRecord = typeof SessionRecord.Type
 
@@ -88,7 +98,7 @@ export type SessionRecord = typeof SessionRecord.Type
  */
 export interface SessionStore {
   readonly session: (id: SessionId) => Pick<EventStore<AgentEvent, SessionStoreError>, "read"> & {
-    readonly commit: (events: readonly AgentEvent[], config?: SessionConfig) => Effect.Effect<void, SessionStoreError>
+    readonly commit: (events: readonly AgentEvent[], send?: { readonly expectedRevision: number; readonly config: SessionConfig }) => Effect.Effect<void, SessionStoreError>
   }
   readonly getConfig: (id: SessionId) => Effect.Effect<SessionConfig, SessionStoreError>
   readonly setConfig: (id: SessionId, config: SessionConfig) => Effect.Effect<void, SessionStoreError>

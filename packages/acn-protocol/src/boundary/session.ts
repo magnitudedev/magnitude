@@ -1,5 +1,5 @@
 import { Rpc } from "@effect/rpc"
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import { replaySafe } from "../transport/recovery"
 import { ServableModelsUnavailable } from "../errors"
 import { optional } from "../schemas/codec"
@@ -8,11 +8,12 @@ import { RawMentionOccurrence, RawMessageUploads } from "../schemas/attachments"
 import { ResponseReasoningEffort } from "../schemas/model-call"
 import { ServingModelId } from "../schemas/serving-usage"
 import { AgentMode } from "../schemas/agent-event"
-import { SessionConfig, SessionPage } from "../schemas/transcript"
+import { SessionPage } from "../schemas/transcript"
 import {
   BlobBytes,
   InvalidSessionRequest,
   ModelDefaultsFailed,
+  SessionConfigAck,
   SessionNotFound,
   SessionStorageFailed,
   SessionWatchEvent,
@@ -47,7 +48,25 @@ const messageId = MessageId.pipe(Schema.maxLength(128))
 const turnId = TurnId.pipe(Schema.maxLength(128))
 const blobId = BlobId.pipe(Schema.maxLength(128))
 const model = ServingModelId.pipe(Schema.maxLength(1024))
-const reasoningEffort = optional(ResponseReasoningEffort.pipe(Schema.maxLength(32)))
+const effort = ResponseReasoningEffort.pipe(Schema.maxLength(32))
+const reasoningEffort = optional(effort)
+
+// Only the permissions action can change mode. Choosing a model also selects its default effort.
+export const SessionConfigChange = Schema.Union(
+  Schema.Struct({ field: Schema.Literal("mode"), mode: AgentMode }),
+  Schema.Struct({ field: Schema.Literal("model"), model, reasoningEffort }),
+  Schema.Struct({ field: Schema.Literal("reasoningEffort"), reasoningEffort: effort }),
+)
+export type SessionConfigChange = typeof SessionConfigChange.Type
+export const configPatch = (change: SessionConfigChange) => {
+  switch (change.field) {
+    case "mode": return { mode: change.mode }
+    case "model": return { model: Option.some(change.model), reasoningEffort: change.reasoningEffort }
+    case "reasoningEffort": return { reasoningEffort: Option.some(change.reasoningEffort) }
+  }
+}
+export const SetSessionConfigPayload = Schema.Struct({ sessionId, expectedRevision: Schema.NonNegativeInt, change: SessionConfigChange })
+export type SetSessionConfigPayload = typeof SetSessionConfigPayload.Type
 
 export const ModelDefaults = Schema.Struct({ reasoningEffort, settings: RequestedTurnSettings })
 export type ModelDefaults = typeof ModelDefaults.Type
@@ -59,7 +78,8 @@ const text = Schema.String.pipe(Schema.maxLength(1_048_576))
 
 /**
  * A message to the session: it starts a turn when the session is idle, and joins the running turn
- * at its next step otherwise. The model and settings apply to the next step / turn.
+ * at its next step otherwise. Mode seeds a new session. On existing sessions it is only
+ * an assertion of the permissions the sender saw, never a request to change them.
  */
 export const SendMessagePayload = Schema.Struct({
   sessionId,
@@ -68,6 +88,7 @@ export const SendMessagePayload = Schema.Struct({
   uploads: RawMessageUploads,
   savedBlobs: Schema.Array(blobId).pipe(Schema.maxItems(20)),
   mode: AgentMode,
+  expectedRevision: Schema.NonNegativeInt,
   mentions: Schema.Array(RawMentionOccurrence).pipe(Schema.maxItems(50)),
   model,
   reasoningEffort,
@@ -120,7 +141,7 @@ export const Session = {
   /** Sends a message, creating the session with it when the session does not exist yet. */
   send: Rpc.make("SendMessage", {
     payload: SendMessagePayload,
-    success: Schema.Void,
+    success: SessionConfigAck,
     error: Schema.Union(InvalidSessionRequest, ServableModelsUnavailable, SessionStorageFailed),
   }).pipe(replaySafe),
   /** Ends the running step at once and delivers this pending message in the next one. */
@@ -142,8 +163,8 @@ export const Session = {
     error: failures,
   }).pipe(replaySafe),
   setConfig: Rpc.make("SetSessionConfig", {
-    payload: Schema.Struct({ sessionId, config: SessionConfig }),
-    success: Schema.Void,
+    payload: SetSessionConfigPayload,
+    success: SessionConfigAck,
     error: failures,
   }).pipe(replaySafe),
   rename: Rpc.make("RenameSession", {

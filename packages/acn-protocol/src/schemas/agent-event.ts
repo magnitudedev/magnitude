@@ -171,6 +171,10 @@ export type TurnEnded = typeof TurnEnded.Type
 
 // --- Step (4) ---
 
+/**
+ * Read only blocks new writes and shell commands immediately. A command already running
+ * can finish. A grant of full access takes effect for steps generated after the grant.
+ */
 export const AgentMode = Schema.Literal("full", "read_only")
 export type AgentMode = typeof AgentMode.Type
 
@@ -180,7 +184,7 @@ export const StepStarted = tagged("step_started", {
   turnId: TurnId,
   model: ServingModelId,
   params: GenerationParams,
-  mode: Schema.optionalWith(AgentMode, { default: () => "full" as const }),
+  mode: AgentMode,
 })
 export type StepStarted = typeof StepStarted.Type
 

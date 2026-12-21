@@ -5,6 +5,7 @@ import { Cause, Clock, DateTime, Duration, Effect, Either, Option, ParseResult, 
 import type { EventSettlementError, ProjectionReader, WorkerInterruption, WorkerTransact } from "@magnitudedev/event-engine"
 import type {
   AgentEvent,
+  AgentMode,
   ContentBlock,
   GenerationParams,
   StepOutcome,
@@ -163,19 +164,16 @@ const resolveStepConfig = (
     const stored = yield* Ref.get(current.config)
     const session = yield* read.get(Session)
     const model = Option.orElse(Option.map(stored, (c) => c.model), () => session.model)
-    if (Option.isNone(model)) return Option.none<StepConfig>()
+    if (Option.isNone(model)) return Option.none<{ snapshot: Option.Option<StepConfig>; config: StepConfig }>()
     const params = Option.getOrElse(
       Option.orElse(Option.map(stored, (c) => c.params), () => session.params),
       () => emptyParams,
     )
     const knownCapabilities = Option.getOrElse(Option.map(stored, (c) => c.capabilities), () => defaultCapabilities)
-    const observed = yield* restore(observedCapabilities(model.value)).pipe(Effect.exit)
-    if (observed._tag === "Failure") return yield* Effect.failCause(observed.cause)
-    const capabilities = Option.getOrElse(observed.value, () => knownCapabilities)
+    const observed = yield* restore(observedCapabilities(model.value))
+    const capabilities = Option.getOrElse(observed, () => knownCapabilities)
     const config: StepConfig = { model: model.value, params, capabilities }
-    yield* Ref.set(current.config, Option.some(config))
-    yield* SubscriptionRef.set(current.contextLimit, capabilities.contextLength)
-    return Option.some(config)
+    return Option.some({ snapshot: stored, config })
   })
 
 /** Formats a decode failure of a tool's input for the model: which parameter, and what was expected. */
@@ -342,6 +340,7 @@ const boundOutcome = (
 /** Runs a tool call to its bounded `ToolCallOutcome`: invalid input, unknown tool, and defects become structured `failed` outcomes. */
 const executeTool = (
   call: StepCall,
+  stepMode: AgentMode,
   homeDirectory: string,
   skills: ReadonlyArray<OfferedSkill>,
   limitBytes: number,
@@ -352,15 +351,6 @@ const executeTool = (
     const current = yield* CurrentSession
     const fileSystem = yield* FileSystem
     const paths = yield* Path
-    // A step can contain several calls. Check live permissions for each one, even
-    // when the model generated the whole batch before permissions changed.
-    const { mode } = yield* SubscriptionRef.get(current.preferences)
-    if (Option.contains(mode, "read_only") && !["read", "glob", "grep", "skill"].includes(call.name)) {
-      return {
-        _tag: "failed", message: `Read-only mode is enabled: ${call.name} is not allowed.`,
-        content: Option.none(), details: Option.none(),
-      } satisfies ToolCallOutcome
-    }
     const tool = toolNamed(call.name)
     if (tool === undefined) {
       return yield* boundOutcome(
@@ -405,6 +395,14 @@ const executeTool = (
         limitBytes,
         "head",
       )
+    }
+    // A later grant cannot authorize a call the model generated under read-only.
+    // Revocation applies up to dispatch; it cannot cancel an already-running command.
+    if (!tool.readOnly && (stepMode !== "full" || (yield* SubscriptionRef.get(current.preferences)).mode !== "full")) {
+      return {
+        _tag: "failed", message: `Read-only mode was enabled: ${call.name} was not allowed.`,
+        content: Option.none(), details: Option.none(),
+      } satisfies ToolCallOutcome
     }
     const ran = yield* restore(tool.execute(input.right, {
       callId: call.callId,
@@ -686,80 +684,77 @@ export const TurnWorker = AgentEngine.Worker.define({
         }
       }
 
-      // 2. Freeze live ambients (`HostContext`, `StepConfig` + live `capabilities`) before compaction/step.
-      const resolvedConfig = yield* resolveStepConfig(current, read, restore).pipe(Effect.exit)
-      if (resolvedConfig._tag === "Failure") {
-        const kind = yield* classifyInterruption(read, interruption)
-        if (Option.contains(kind, "shutdown")) {
-          yield* endTurnIfRunning(transact, turnId, { _tag: "interrupted", by: "shutdown" })
-        }
-        if (Option.contains(kind, "steer")) {
-          // Retry fetching config uninterruptibly or let Turn continue if still running.
-          const afterTurn = runningTurn(yield* read.get(Turn))
-          if (Option.isSome(afterTurn) && afterTurn.value.turnId === turnId && Option.isNone(afterTurn.value.step)) {
-            // Re-try once without falling through to a dead turn.
-            const retryConfig = yield* resolveStepConfig(current, read, (e) => e).pipe(Effect.option)
-            if (Option.isNone(retryConfig) || Option.isNone(retryConfig.value)) return
-          } else {
+      // Do not consume pending messages with a model resolved before their acceptance.
+      const prepared = yield* Effect.gen(function* () {
+        while (true) {
+          const resolved = yield* resolveStepConfig(current, read, restore).pipe(Effect.exit)
+          if (resolved._tag === "Failure") {
+            const kind = yield* classifyInterruption(read, interruption)
+            if (Option.contains(kind, "shutdown")) {
+              yield* endTurnIfRunning(transact, turnId, { _tag: "interrupted", by: "shutdown" })
+            }
+            if (Option.contains(kind, "steer")) continue
             return
           }
-        } else {
-          return
+          if (Option.isNone(resolved.value)) return
+          const { snapshot, config } = resolved.value.value
+          if ((yield* Ref.get(current.config)) !== snapshot) continue
+          // Verify turn is still running after the async capabilities fetch.
+          const stillTurn = runningTurn(yield* read.get(Turn))
+          if (Option.isNone(stillTurn) || stillTurn.value.turnId !== turnId || Option.isSome(stillTurn.value.step)) return
+
+          const { host, toolsJson, prefixTokens } = liveHostContext()
+
+          // 3. Check soft or forced compaction before starting the step.
+          const windowBefore = yield* read.get(Window)
+          const softDue = Option.exists(
+            config.capabilities.contextLength,
+            (limit) => estimatedPromptTokens(windowBefore, prefixTokens) > limit * COMPACTION_RATIO,
+          )
+          if (windowBefore.forcedCompaction || softDue) {
+            const decision = yield* runCompaction({
+              current,
+              config,
+              host,
+              toolsJson,
+              prefixTokens,
+              forced: windowBefore.forcedCompaction,
+              turnId,
+              read,
+              emit,
+              transact,
+              update,
+              interruption,
+              restore,
+            })
+            if (decision === "stop_turn") return
+          }
+
+          // Verify turn is still running right before emitting `step_started` (atomic under acceptance lock).
+          const stepId: StepId = yield* generateStepId
+          yield* Ref.set(current.stepReport, Option.none())
+          const started = yield* transact(({ read: txRead }) =>
+            Effect.gen(function* () {
+              const preStepTurn = runningTurn(yield* txRead.get(Turn))
+              if (Option.isNone(preStepTurn) || preStepTurn.value.turnId !== turnId || Option.isSome(preStepTurn.value.step)) {
+                return { events: [], result: "stop" as const }
+              }
+              if ((yield* Ref.get(current.config)) !== snapshot) return { events: [], result: "retry" as const }
+              yield* Ref.set(current.stepLimit, config.capabilities.contextLength)
+              return {
+                events: [{ _tag: "step_started", time: yield* now, stepId, turnId, model: config.model, params: config.params,
+                  mode: (yield* SubscriptionRef.get(current.preferences)).mode }],
+                result: "started" as const,
+              }
+            }),
+          )
+          if (started === "stop") return
+          if (started === "retry") continue
+          return { config, stepId, host, toolsJson, prefixTokens }
         }
-      }
-
-      const configOpt = resolvedConfig._tag === "Success" ? resolvedConfig.value : yield* Ref.get(current.config)
-      if (Option.isNone(configOpt)) return
-      const config = configOpt.value
-
-      // Verify turn is still running after the async capabilities fetch.
-      const stillTurn = runningTurn(yield* read.get(Turn))
-      if (Option.isNone(stillTurn) || stillTurn.value.turnId !== turnId || Option.isSome(stillTurn.value.step)) return
-
-      const { host, toolsJson, prefixTokens } = liveHostContext()
-
-      // 3. Check soft or forced compaction before starting the step.
-      const windowBefore = yield* read.get(Window)
-      const softDue = Option.exists(
-        config.capabilities.contextLength,
-        (limit) => estimatedPromptTokens(windowBefore, prefixTokens) > limit * COMPACTION_RATIO,
-      )
-      if (windowBefore.forcedCompaction || softDue) {
-        const decision = yield* runCompaction({
-          current,
-          config,
-          host,
-          toolsJson,
-          prefixTokens,
-          forced: windowBefore.forcedCompaction,
-          turnId,
-          read,
-          emit,
-          transact,
-          update,
-          interruption,
-          restore,
-        })
-        if (decision === "stop_turn") return
-      }
-
-      // Verify turn is still running right before emitting `step_started` (atomic under acceptance lock).
-      const stepId: StepId = yield* generateStepId
-      yield* Ref.set(current.stepReport, Option.none())
-      const started = yield* transact(({ read: txRead }) =>
-        Effect.gen(function* () {
-          const preStepTurn = runningTurn(yield* txRead.get(Turn))
-          if (Option.isNone(preStepTurn) || preStepTurn.value.turnId !== turnId || Option.isSome(preStepTurn.value.step)) {
-            return { events: [], result: false }
-          }
-          return {
-            events: [{ _tag: "step_started", time: yield* now, stepId, turnId, model: config.model, params: config.params,
-              mode: Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).mode, () => "full" as const) }],
-            result: true,
-          }
-        }),
-      )
-      if (!started) return
+      })
+      if (!prepared) return
+      const { config, stepId, host, toolsJson, prefixTokens } = prepared
 
       const recordCalls = (calls: ReadonlyArray<AssembledCall>) =>
         Effect.forEach(
@@ -948,7 +943,7 @@ export const TurnWorker = AgentEngine.Worker.define({
 
       const { host, prefixTokens } = liveHostContext()
       const skills = yield* Effect.flatMap(AgentSkills, (s) => s.offered)
-      const limit = Option.getOrUndefined(yield* SubscriptionRef.get(current.contextLimit))
+      const limit = Option.getOrUndefined(yield* Ref.get(current.stepLimit))
 
       const run = Effect.gen(function* () {
         yield* emit({ _tag: "tool_call_started", time: yield* now, callId })
@@ -957,7 +952,7 @@ export const TurnWorker = AgentEngine.Worker.define({
           Math.min(outputLimitBytes(limit), stepResultBudgetBytes(limit, estimatedPromptTokens(yield* read.get(Window), prefixTokens))),
         )
         const reportOutput = (tail: string) => update(ActivityAmbient, Option.some({ _tag: "tool_output", callId, tail })).pipe(Effect.ignore)
-        const executed = yield* executeTool(call.value, host.homeDirectory, skills, limitBytes, reportOutput, restore)
+        const executed = yield* executeTool(call.value, (yield* read.get(Window)).mode, host.homeDirectory, skills, limitBytes, reportOutput, restore)
 
         const report = yield* Ref.get(current.stepReport)
         const stepReport = Option.flatMap(report, (value) =>

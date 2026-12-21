@@ -52,7 +52,7 @@ export interface CurrentSession {
   readonly config: Ref.Ref<Option.Option<StepConfig>>
   readonly skills: Ref.Ref<Option.Option<EphemeralSkillsState>>
   readonly stepReport: Ref.Ref<Option.Option<StepReportRef>>
-  readonly contextLimit: SubscriptionRef.SubscriptionRef<Option.Option<number>>
+  readonly stepLimit: Ref.Ref<Option.Option<number>>
   readonly backoff: BackoffWake
 }
 export const CurrentSession = Context.GenericTag<CurrentSession>("@magnitudedev/agent/CurrentSession")

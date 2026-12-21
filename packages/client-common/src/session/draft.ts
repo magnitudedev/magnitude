@@ -12,6 +12,7 @@ import {
   type ResponseReasoningEffort,
   type SendMessagePayload,
   type AgentMode,
+  emptySessionConfig,
   type SessionConfig,
   type ServingModelId,
   type SessionId,
@@ -53,13 +54,13 @@ export const uploadProblem = (
 
 export interface SessionDraft {
   readonly text: string
-  readonly settings: Partial<SessionConfig>
+  readonly settings: SessionConfig
   readonly uploads: ReadonlyArray<PendingUpload>
   readonly saved: ReadonlyArray<StoredFile>
   readonly mentions: ReadonlyArray<RawMentionOccurrence>
 }
 
-export const emptyDraft: SessionDraft = { text: "", settings: {}, uploads: [], saved: [], mentions: [] }
+export const emptyDraft: SessionDraft = { text: "", settings: emptySessionConfig, uploads: [], saved: [], mentions: [] }
 
 export const defaultTurnSettings = Schema.decodeUnknownSync(RequestedTurnSettings)({ stop: [] })
 
@@ -80,7 +81,7 @@ export const sessionDraft = Atom.family((id: SessionId | null) => Atom.keepAlive
 export const sessionSend = (
   sessionId: SessionId,
   draft: SessionDraft,
-  request: { readonly mode: AgentMode; readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
+  request: { readonly expectedRevision: number; readonly mode: AgentMode; readonly model: ServingModelId; readonly reasoningEffort: Option.Option<ResponseReasoningEffort>; readonly settings: RequestedTurnSettings },
 ): Effect.Effect<SendMessagePayload> =>
   Effect.map(generateMessageId, (messageId) => ({
     sessionId,
@@ -90,6 +91,7 @@ export const sessionSend = (
     savedBlobs: draft.saved.map((file) => file.id),
     mentions: draft.mentions,
     mode: request.mode,
+    expectedRevision: request.expectedRevision,
     model: request.model,
     reasoningEffort: request.reasoningEffort,
     settings: request.settings,
@@ -148,7 +150,7 @@ export const mergeDrafts = (prefix: SessionDraft, suffix: SessionDraft): Session
   }
 
   return {
-    settings: { ...prefix.settings, ...suffix.settings },
+    settings: suffix.settings,
     text,
     uploads: [...prefix.uploads, ...suffix.uploads],
     saved: [...prefix.saved, ...suffix.saved],
@@ -215,5 +217,5 @@ export const restoreToDraft = (draft: SessionDraft, returned: ReadonlyArray<With
     }
   })
 
-  return mergeDrafts({ text, settings: {}, uploads: [], saved, mentions }, draft)
+  return mergeDrafts({ ...emptyDraft, text, saved, mentions }, draft)
 }

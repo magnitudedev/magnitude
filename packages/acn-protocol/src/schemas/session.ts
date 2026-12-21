@@ -62,6 +62,7 @@ export const InvalidSessionReason = Schema.Literal(
   "no_such_message",
   "not_pending",
   "title_changed",
+  "config_changed",
   "blob_rejected",
   "no_such_output",
 )
@@ -74,13 +75,18 @@ const invalidRequests: { readonly [Reason in InvalidSessionReason]: string } = {
   ids_in_use: "These IDs were already used for other messages.",
   no_such_message: "This conversation has no such message.",
   not_pending: "This message was already delivered.",
+  config_changed: "Chat settings changed elsewhere.",
   title_changed: "This conversation was renamed meanwhile. Rename it again from its current title.",
   blob_rejected: "A file could not be added to this message.",
   no_such_output: "This saved output is unavailable.",
 }
 
+export const SessionConfigAck = Schema.Struct({ sessionId: SessionId, revision: Schema.NonNegativeInt })
+export type SessionConfigAck = typeof SessionConfigAck.Type
+
 export class InvalidSessionRequest extends Schema.TaggedError<InvalidSessionRequest>()("InvalidSessionRequest", {
   reason: InvalidSessionReason,
+  currentConfig: Schema.optional(SessionConfigAck),
   detail: optional(Schema.String),
 }) {
   get message() {

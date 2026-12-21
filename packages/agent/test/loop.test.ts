@@ -74,7 +74,7 @@ describe("agent loop", () => {
       const sessions = yield* Sessions
       yield* sessions.send({
         sessionId, messageId: MessageId.make("m1"), text: "What is in notes.txt?", uploads: [], savedBlobs: [], mentions: [],
-        model, mode: "full", reasoningEffort: Option.none(), settings,
+        model, expectedRevision: 0, mode: "full", reasoningEffort: Option.none(), settings,
       })
       const compiled = compilePatchMap(SessionViewSchema)
       const events = sessions.watch(sessionId)

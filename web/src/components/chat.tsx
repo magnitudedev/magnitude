@@ -6,7 +6,10 @@ import {
   RequestedTurnSettings,
   ServingModelId,
   type PendingMessage,
+  configPatch,
   type SessionConfig,
+  type SessionConfigChange,
+  type SessionConfigAck,
   type SessionId,
   type StoredFile,
   type UserEntry,
@@ -27,7 +30,6 @@ import {
   sessionDraft,
   sessionRequestSettings,
   sessionSend,
-  type SessionRequestSettings,
   type WatchedSession,
   useAgentClient,
 } from "@magnitudedev/client-common"
@@ -39,6 +41,7 @@ import { SkeletonLine } from "./page-skeletons"
 import { errorText, none, number, value } from "./chat/shared"
 import { ChatTitle } from "./chat/chat-title"
 import { PermissionsPicker } from "./chat/permissions-picker"
+import { acknowledged, configConflict, sendWithLatestConfig } from "./chat/send"
 import { Composer } from "./chat/composer"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { chatModelsPending, useChatModels } from "./chat/served-models"
@@ -85,7 +88,8 @@ function ChatView({
   const draftAtom = sessionDraft(id)
   const draft = useAtomValue(draftAtom)
   const setDraft = useAtomSet(draftAtom)
-  const watched = useAtomValue(id ? client.Session.WatchSession({ sessionId: id }) : unwatched).result
+  const watch = id ? client.Session.WatchSession({ sessionId: id }) : unwatched
+  const watched = useAtomValue(watch).result
   const state = Result.isSuccess(watched) ? watched.value : null
   const view = state?._tag === "open" ? state.view : null
   const removed = (state?._tag === "removed")
@@ -97,26 +101,32 @@ function ChatView({
   const saved = Result.isSuccess(savedResult) ? savedResult.value : {}
 
   const config = view?.config ?? draft.settings
-  const mode = value(config.mode ?? none()) ?? "full"
-  const rawModelId = value(config.model ?? none()) ?? (view && value(view.model)) ?? preferred
-  const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
-  const model = models.find((m) => m.id === modelId)
-
-  // A chat chooses its model and thinking level; every other setting is its model's, set in Settings → Chat.
-  const base: SessionRequestSettings = model ? chatStartingSettings(model, saved) : sessionRequestSettings(none())
-  const settings: SessionRequestSettings = { ...base, reasoningEffort: Option.orElse(config.reasoningEffort ?? none(), () => base.reasoningEffort) }
-  const effort = reasoningEffortFor(model, settings.reasoningEffort)
-  const effective: SessionRequestSettings = { ...settings, model: modelId ? Option.some(ServingModelId.make(modelId)) : none(), reasoningEffort: effort }
-  const settingsValid = Schema.is(Schema.typeSchema(RequestedTurnSettings))(effective)
+  const mode = config.mode
+  // Recompute model defaults from the same watched preferences for rendering and sending.
+  const selection = (prefs: SessionConfig) => {
+    const rawModelId = value(prefs.model) ?? (view && value(view.model)) ?? preferred
+    const modelId = rawModelId ? resolveModelId(rawModelId) : undefined
+    const model = models.find((m) => m.id === modelId)
+    const base = model ? chatStartingSettings(model, saved) : sessionRequestSettings(none())
+    const { model: _, reasoningEffort: defaultEffort, ...settings } = base
+    const selected = Option.orElse(prefs.reasoningEffort, () => defaultEffort)
+    const reasoningEffort = reasoningEffortFor(model, selected)
+    const settingsValid = Schema.is(Schema.typeSchema(RequestedTurnSettings))(settings)
+    const request = modelId && model && settingsValid
+      ? { model: ServingModelId.make(modelId), reasoningEffort, settings }
+      : null
+    return { model, modelId, selected, settingsValid, request }
+  }
+  const { model, modelId, selected, settingsValid, request } = selection(config)
   const saveConfig = useAtomSet(client.Session.SetSessionConfig, { mode: "promise" })
-  const savingConfig = useAtomValue(client.Session.SetSessionConfig).waiting
+  const saveState = useAtomValue(client.Session.SetSessionConfig)
 
   const modelLabel = (servedId: string) => {
     const found = models.find((m) => m.id === servedId)
     return found ? nameOf(found) : servedId
   }
 
-  const send = useAtomSet(client.Session.SendMessage, { mode: "promise" })
+  const send = useAtomSet(client.Session.SendMessage, { mode: "promiseExit" })
   const sendState = useAtomValue(client.Session.SendMessage)
   const stop = useAtomSet(client.Session.StopTurn, { mode: "promise" })
   const stopState = useAtomValue(client.Session.StopTurn)
@@ -124,15 +134,29 @@ function ChatView({
   const withdraw = useAtomSet(client.Session.WithdrawMessage, { mode: "promise" })
   const input = useRef<HTMLTextAreaElement>(null)
   const scroller = useRef<HTMLDivElement>(null)
-  const [notice, setNotice] = useState<string | null>(null)
-  const failed = (result: Result.Result<unknown, unknown>) => setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
-  const changing = savingConfig || sendState.waiting || (id !== null && !view)
-  const patch = (change: Partial<SessionConfig>) => {
+  const [notice, setNotice] = useState<string | { status: string } | null>(null)
+  const isStatus = notice !== null && typeof notice === "object"
+  const failed = (result: Result.Result<unknown, unknown>) => {
+    const conflict = configConflict(result)
+    if (conflict) setNotice({ status: conflict.message })
+    else setNotice(errorText(result) ?? "This action could not be completed. Please try again.")
+  }
+  // An RPC can finish before the watch delivers its patch, including a conflict
+  // reported by another client. Keep all composers on the watched revision.
+  const awaitingWatch = (state: Result.Result<SessionConfigAck, unknown>) => {
+    if (state.waiting) return true
+    const ack = acknowledged(state)
+    return ack?.sessionId === id && ack.revision > (view?.config.revision ?? 0)
+  }
+  const [submitting, setSubmitting] = useState(false)
+  const changing = submitting || (id !== null && !view) || awaitingWatch(saveState) || awaitingWatch(sendState)
+  const patch = (change: SessionConfigChange) => {
     if (changing) return
     if (id === null) {
-      setDraft({ ...draft, settings: { ...draft.settings, ...change } })
+      setDraft({ ...draft, settings: { ...draft.settings, ...configPatch(change) } })
     } else if (view) {
-      void saveConfig({ sessionId: id, config: { ...view.config, ...change } })
+      if (isStatus) setNotice(null)
+      void saveConfig({ sessionId: id, expectedRevision: view.config.revision, change })
         .catch(() => failed(registry.get(client.Session.SetSessionConfig)))
     }
   }
@@ -170,21 +194,17 @@ function ChatView({
   }, [])
 
   const visionBlocked = model !== undefined && !model.architecture.input_modalities.includes("image") && hasPendingImageUpload(draft.uploads)
-  const canSend = draftSendable(draft) && model !== undefined && !visionBlocked && settingsValid && !changing
+  const canSend = draftSendable(draft) && request !== null && !visionBlocked && !submitting && !sendState.waiting && (!id || !!view)
   const submit = async () => {
     if (visionBlocked) {
       setNotice("This model cannot view images. Choose a vision model or remove the attached image.")
       return
     }
-    if (!canSend || !modelId) return
+    if (!canSend || !request) return
+    if (isStatus) setNotice(null)
     const sessionId = id ?? Effect.runSync(generateSessionId)
     const current = registry.get(draftAtom)
-    const payload = Effect.runSync(sessionSend(sessionId, current, {
-      model: ServingModelId.make(modelId),
-      mode,
-      reasoningEffort: effort,
-      settings: Object.fromEntries(Object.entries(effective).filter(([key]) => key !== "model" && key !== "reasoningEffort")) as never,
-    }))
+    const payload = Effect.runSync(sessionSend(sessionId, current, { ...request, mode, expectedRevision: config.revision }))
     follow.current = true
     if (scroller.current) {
       scroller.current.scrollTop = scroller.current.scrollHeight
@@ -192,10 +212,22 @@ function ChatView({
     }
     // The draft empties as the message leaves, so what is typed while it is sent stays; a failed send puts it back.
     setDraft({ ...emptyDraft, settings: current.settings })
+    setSubmitting(true)
     try {
-      await send(payload)
+      const changedMode = await sendWithLatestConfig({
+        registry, watch, payload, send, save: client.Session.SetSessionConfig, lastSend: sendState,
+        resolve: prefs => {
+          const next = selection(prefs)
+          if (!next.request) throw new Error("Choose an available model to send this message.")
+          if (!next.model?.architecture.input_modalities.includes("image") && hasPendingImageUpload(current.uploads)) {
+            throw new Error("This model cannot view images. Choose a vision model or remove the attached image.")
+          }
+          return next.request
+        },
+      })
+      if (changedMode) setNotice({ status: `Permissions changed to ${changedMode === "read_only" ? "Read only" : "Full access"} in another window.` })
       if (!id) {
-        setDraft(latest => ({ ...latest, settings: {} }))
+        setDraft(latest => ({ ...latest, settings: emptyDraft.settings }))
         // A new conversation opens only while the new-chat view is still the one shown.
         if (registry.get(selectedSession) === null) {
           setOpening({
@@ -211,10 +243,12 @@ function ChatView({
         }
       }
       input.current?.focus()
-    } catch {
-      failed(registry.get(client.Session.SendMessage))
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Could not send message.")
       const typed = registry.get(draftAtom)
       setDraft(mergeDrafts(current, typed))
+    } finally {
+      setSubmitting(false)
     }
   }
   const returnToComposer = (messages: ReadonlyArray<WithdrawnMessage>) => {
@@ -261,7 +295,6 @@ function ChatView({
     }
   }, [id, openInPanel])
 
-  const switchingLater = running && view !== null && Option.isSome(view.model) && modelId !== undefined && view.model.value !== modelId
   const lastEntry = view?.transcript.entries.at(-1)
   const terminalUnfit = lastEntry?._tag === "notice" && (lastEntry.kind === "failed" || lastEntry.kind === "compaction_failed")
   const overflows = model !== undefined
@@ -339,8 +372,8 @@ function ChatView({
           </div>
           <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
             {(notice || error) && (
-              <div role="alert" className="mb-3 flex items-start justify-between gap-3 text-xs leading-5 text-red-600 dark:text-red-400">
-                <span>{notice ?? error}</span>
+              <div role={isStatus ? "status" : "alert"} className={`mb-3 flex items-start justify-between gap-3 text-xs leading-5 ${isStatus ? "text-slate-500" : "text-red-600 dark:text-red-400"}`}>
+                <span>{isStatus ? notice.status : notice ?? error}</span>
                 <button type="button" aria-label="Dismiss notice" onClick={() => setNotice(null)}><XIcon /></button>
               </div>
             )}
@@ -348,15 +381,14 @@ function ChatView({
               <p role="alert" className="mb-3 text-xs text-orange-700 dark:text-orange-400">This model cannot view images. Choose a vision model or remove the attached image.</p>
             )}
             {!settingsValid && <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">Check this model’s values in Settings → Chat before sending.</p>}
-            {switchingLater && <p className="mb-2 text-xs text-slate-500">The new model takes over when this turn ends.</p>}
-            {!switchingLater && overflows && <p className="mb-2 text-xs text-slate-500">The conversation will be compacted to fit this model.</p>}
+            {overflows && <p className="mb-2 text-xs text-slate-500">The conversation will be compacted to fit this model.</p>}
             <Composer
               draft={draft}
               setDraft={setDraft}
               pending={view?.transcript.pending ?? []}
               running={running}
               canSend={canSend}
-              sending={sendState.waiting}
+              sending={submitting || sendState.waiting}
               stopping={stopState.waiting}
               onSubmit={() => void submit()}
               onStop={() => void onStop()}
@@ -367,16 +399,16 @@ function ChatView({
               inputRef={input}
               notify={setNotice}
               permissions={id && !view ? null :
-                <PermissionsPicker mode={mode} disabled={changing} onChange={next => patch({ mode: Option.some(next) })} />}
+                <PermissionsPicker mode={mode} disabled={changing} onChange={next => patch({ field: "mode", mode: next })} />}
               controls={
                 <ModelPicker
                   disabled={changing}
                   models={pickerModels}
                   model={model}
                   name={model ? nameOf(model) : modelId ? "Model unavailable" : "Select model"}
-                  selected={settings.reasoningEffort}
-                  onModel={(m) => patch({ model: Option.some(ServingModelId.make(m.id)), reasoningEffort: chatStartingSettings(m, saved).reasoningEffort })}
-                  onEffort={(next) => patch({ reasoningEffort: Option.some(next) })}
+                  selected={selected}
+                  onModel={(m) => patch({ field: "model", model: ServingModelId.make(m.id), reasoningEffort: chatStartingSettings(m, saved).reasoningEffort })}
+                  onEffort={(next) => patch({ field: "reasoningEffort", reasoningEffort: next })}
                   onManage={() => navigate("models")}
                 />
               }

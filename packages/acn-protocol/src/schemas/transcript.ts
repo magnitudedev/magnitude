@@ -132,10 +132,11 @@ export type SessionSummary = typeof SessionSummary.Type
 export const SessionConfig = Schema.Struct({
   model: optional(ServingModelId),
   reasoningEffort: optional(ResponseReasoningEffort),
-  mode: optional(AgentMode),
+  mode: AgentMode,
+  revision: Schema.NonNegativeInt,
 })
 export type SessionConfig = typeof SessionConfig.Type
-export const emptySessionConfig = Schema.decodeSync(SessionConfig)({})
+export const emptySessionConfig = Schema.decodeSync(SessionConfig)({ mode: "full", revision: 0 })
 
 export const SessionView = Schema.Struct({
   config: SessionConfig,
@@ -149,7 +150,7 @@ export const SessionView = Schema.Struct({
 export type SessionView = typeof SessionView.Type
 
 export const SessionPage = Schema.Struct({
-  // A live session can report a finished reply without streaming its transcript to the sidebar.
+  // Cached on disk so the sidebar can show unread replies without opening transcripts.
   sessions: Schema.Array(Schema.Struct({ ...SessionSummary.fields, replyId: Schema.optional(TurnId) })),
   hasMore: Schema.Boolean,
 })

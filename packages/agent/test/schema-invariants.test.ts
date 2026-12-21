@@ -37,7 +37,7 @@ const stubRuntimeLayer = (dir: string) => Layer.mergeAll(
       config: yield* Ref.make<Option.Option<StepConfig>>(Option.none()),
       skills: yield* Ref.make<Option.Option<EphemeralSkillsState>>(Option.none()),
       stepReport: yield* Ref.make<Option.Option<StepReportRef>>(Option.none()),
-      contextLimit: yield* SubscriptionRef.make<Option.Option<number>>(Option.none()),
+      stepLimit: yield* Ref.make<Option.Option<number>>(Option.none()),
       backoff: { wake: Effect.void, wait: () => Effect.void },
     }
   })),

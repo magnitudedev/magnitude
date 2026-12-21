@@ -9,6 +9,7 @@ import { enableWal, type SqliteCheckpointIncomplete, type SqliteWalRefused, tran
 import { type SqliteBinding, type SqliteConnection, SqliteDriver, type SqliteDriverError } from "../sqlite/driver"
 import { committedRecord } from "./record"
 import {
+  SessionConfigConflict,
   SessionRecord,
   SessionStore,
   SessionStoreCorrupt,
@@ -16,6 +17,7 @@ import {
   SessionStoreIncompatible,
   SessionStoreRejected,
   SessionStoreUnavailable,
+  isSessionStoreError,
   sessionStoreVersion,
 } from "./store"
 import { decodeStoredEventRow, StoredAgentEvent } from "./stored-event"
@@ -29,6 +31,15 @@ const tables = ["events", "meta"]
 // `events` is a rowid table whose `position` is commit order. `version` is the event type's schema
 // version and `created_at` the event's time in epoch ms; `data` is the event's other fields as JSON.
 // `meta` holds the session's one record row, written in the transaction of every commit.
+const metaV2 = `CREATE TABLE meta (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    title         TEXT    NOT NULL,
+    message_count INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    reply_id      TEXT,
+    config        TEXT    NOT NULL
+  )`
 const schema = [
   `CREATE TABLE events (
     position   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -37,23 +48,47 @@ const schema = [
     created_at INTEGER NOT NULL,
     data       TEXT    NOT NULL
   )`,
-  `CREATE TABLE meta (
-    id            INTEGER PRIMARY KEY CHECK (id = 1),
-    title         TEXT    NOT NULL,
-    message_count INTEGER NOT NULL,
-    created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL,
-    config        TEXT    NOT NULL DEFAULT '{}'
-  )`,
+  metaV2,
 ]
 
 interface Upgrade {
   readonly tables: ReadonlyArray<string>
-  readonly statements: ReadonlyArray<string>
+  readonly apply: (db: SqliteConnection) => Effect.Effect<void, DatabaseError | ParseResult.ParseError>
 }
 type Upgrades<Version extends number, Earlier extends ReadonlyArray<Upgrade> = []> =
   [...Earlier, Upgrade]["length"] extends Version ? Earlier : Upgrades<Version, [...Earlier, Upgrade]>
-const upgrades: Upgrades<typeof sessionStoreVersion> = []
+// The current reply is the final step's nonempty text of a successfully completed turn.
+// Only run this reverse scan on turn completion and v1 upgrade, never when listing chats.
+const cacheReply = `UPDATE meta SET reply_id = (
+  SELECT json_extract(t.data, '$.turnId') FROM events t
+  WHERE t.position = (SELECT max(position) FROM events WHERE type IN ('turn_started','turn_ended'))
+    AND t.type = 'turn_ended' AND json_extract(t.data, '$.outcome.type') = 'completed'
+    AND json_extract(t.data, '$.outcome.limit') IS NULL
+    AND EXISTS (SELECT 1 FROM events o WHERE o.position > (SELECT max(position) FROM events WHERE type IN ('step_started','turn_started'))
+      AND o.type='step_output' AND json_extract(o.data,'$.part')='text'
+      AND length(trim(json_extract(o.data,'$.text'),char(9,10,13,32)))>0)
+) WHERE id=1`
+
+const upgrades: Upgrades<typeof sessionStoreVersion> = [{
+  tables,
+  apply: db => Effect.gen(function* () {
+    // Both development variants used v1. Preserve existing selections, including read-only.
+    const [legacy] = yield* db.query("SELECT * FROM meta WHERE id=1")
+    const { config } = yield* Schema.decodeUnknown(Schema.Struct({ config: Schema.optional(Schema.String) }))(legacy ?? {})
+    yield* db.execute("ALTER TABLE meta RENAME TO legacy_meta")
+    yield* db.execute(metaV2)
+    yield* db.execute(`INSERT INTO meta(id,title,message_count,created_at,updated_at,config)
+      SELECT id,title,message_count,created_at,updated_at,json_insert(?, '$.mode','full','$.revision',0) FROM legacy_meta`, [config ?? "{}"])
+    yield* db.execute("DROP TABLE legacy_meta")
+    // Pre-selection chats used the last step's thinking level until a model was chosen.
+    yield* db.execute(`UPDATE meta SET config=json_insert(config, '$.reasoningEffort', last.effort)
+      FROM (SELECT json_extract(data, '$.params.reasoningEffort') AS effort
+            FROM events WHERE type='step_started' ORDER BY position DESC LIMIT 1) AS last
+      WHERE json_type(config, '$.model') IS NULL AND last.effort IS NOT NULL`)
+    yield* db.execute("UPDATE events SET data=json_insert(data,'$.mode','full') WHERE type='step_started'")
+    yield* db.execute(cacheReply)
+  }),
+}]
 const earlier: ReadonlyArray<Upgrade> = upgrades
 const formats = [...earlier.map((upgrade) => upgrade.tables), tables]
 const stamp = `PRAGMA user_version=${sessionStoreVersion}`
@@ -61,12 +96,30 @@ const stamp = `PRAGMA user_version=${sessionStoreVersion}`
 const pragmas = ["PRAGMA busy_timeout=5000", "PRAGMA synchronous=FULL", "PRAGMA secure_delete=ON"]
 
 const append = "INSERT INTO events (type, version, created_at, data) VALUES (?, ?, ?, ?)"
-const writeMeta = `INSERT INTO meta (id, title, message_count, created_at, updated_at) VALUES (1, ?, ?, ?, ?)
-  ON CONFLICT (id) DO UPDATE SET title = excluded.title, message_count = excluded.message_count, updated_at = excluded.updated_at`
-const readMeta = "SELECT title, message_count, created_at, updated_at FROM meta WHERE id = 1"
+const createMeta = "INSERT INTO meta (id, title, message_count, created_at, updated_at, config) VALUES (1, ?, ?, ?, ?, ?)"
+const writeMeta = "UPDATE meta SET title=?, message_count=?, updated_at=? WHERE id=1"
+const readMeta = "SELECT title, message_count, created_at, updated_at, reply_id FROM meta WHERE id = 1"
 
 const configJson = Schema.parseJson(SessionConfig)
-const decodeConfig = Schema.decodeUnknown(Schema.Struct({ config: configJson }))
+const configRow = Schema.Struct({ config: Schema.parseJson(Schema.Record({ key: Schema.String, value: Schema.Unknown })) })
+const decodeConfig = (row: unknown) => Effect.gen(function* () {
+  const { config } = yield* Schema.decodeUnknown(configRow)(row).pipe(Effect.catchAll(corrupt))
+  if (Object.keys(config).some(key => !Object.hasOwn(SessionConfig.fields, key)) ||
+      (typeof config.mode === "string" && !Schema.is(SessionConfig.fields.mode)(config.mode))) {
+    return yield* new SessionStoreIncompatible({ reason: { _tag: "NewerConfig" } })
+  }
+  return yield* Schema.decodeUnknown(SessionConfig)(config).pipe(Effect.catchAll(corrupt))
+})
+const readConfig = (db: SqliteConnection) => db.query("SELECT config FROM meta WHERE id = 1").pipe(
+  Effect.catchAll(error => unavailable(error)), Effect.flatMap(rows => decodeConfig(rows[0])),
+)
+
+// Always called within BEGIN IMMEDIATE. No other writer can change this row until commit.
+const compareConfig = (db: SqliteConnection, revision: number) => Effect.gen(function* () {
+  const current = yield* readConfig(db)
+  if (current.revision !== revision) return yield* new SessionConfigConflict({ current })
+  return current
+})
 const writeConfig = (db: SqliteConnection, config: SessionConfig) =>
   Effect.flatMap(Schema.encode(configJson)(config), json =>
     db.execute("UPDATE meta SET config = ? WHERE id = 1", [json])).pipe(Effect.asVoid)
@@ -79,6 +132,7 @@ const Positioned = Schema.Struct({ position: Schema.Number })
 const MetaRow = Schema.Struct({
   title: Schema.String,
   message_count: Schema.Number,
+  reply_id: Schema.NullOr(Schema.String),
   created_at: Schema.Number,
   updated_at: Schema.Number,
 })
@@ -112,11 +166,10 @@ const checkFormat = (db: SqliteConnection) => transaction(db, Effect.gen(functio
   const recognised = Option.exists(Array.get(formats, found - 1), (expected) =>
     expected.length === present.length && expected.every((table) => present.includes(table)))
   if (!recognised) return yield* new SessionStoreIncompatible({ reason: { _tag: "Format", format: { version: found, tables: present } } })
-  // Development builds wrote v1 before meta.config existed. Keep those conversations readable.
-  if ((yield* db.query("SELECT name FROM pragma_table_info('meta') WHERE name = 'config'")).length === 0) {
-    yield* db.execute("ALTER TABLE meta ADD COLUMN config TEXT NOT NULL DEFAULT '{}'")
+  if (found < sessionStoreVersion) {
+    for (const upgrade of earlier.slice(found - 1)) yield* upgrade.apply(db)
+    yield* db.execute(stamp)
   }
-  if (found < sessionStoreVersion) yield* apply(earlier.slice(found - 1).flatMap((upgrade) => upgrade.statements))
 })).pipe(Effect.catchAll((error): Effect.Effect<never, SessionStoreError> => {
   switch (error._tag) {
     case "SessionStoreIncompatible":
@@ -161,8 +214,9 @@ export const SessionStoreLive = Layer.scoped(
     const opened = (id: SessionId) => connections.get(id).pipe(Effect.tapError(() => connections.invalidate(id)))
     const use = <A, E>(id: SessionId, f: (db: SqliteConnection) => Effect.Effect<A, E>) =>
       Effect.scoped(Effect.flatMap(opened(id), ({ db, lock }) => lock.withPermits(1)(f(db))))
-    const atomically = <A>(id: SessionId, f: (db: SqliteConnection) => Effect.Effect<A, DatabaseError | ParseResult.ParseError>) =>
-      use(id, (db) => Effect.catchAll(transaction(db, f(db)), failed))
+    const atomically = <A>(id: SessionId, f: (db: SqliteConnection) => Effect.Effect<A, DatabaseError | ParseResult.ParseError | SessionStoreError>) =>
+      use(id, (db) => Effect.catchAll(transaction(db, f(db)), (error): Effect.Effect<never, SessionStoreError> =>
+        isSessionStoreError(error) ? Effect.fail(error) : failed(error)))
 
     const recordOf = (id: SessionId, db: SqliteConnection) => db.query(readMeta).pipe(
       Effect.flatMap(decodeMeta),
@@ -170,6 +224,7 @@ export const SessionStoreLive = Layer.scoped(
         id,
         title: row.title,
         messageCount: row.message_count,
+        ...(row.reply_id === null ? {} : { replyId: row.reply_id }),
         time: { created: row.created_at, updated: row.updated_at },
       }))),
     )
@@ -182,22 +237,38 @@ export const SessionStoreLive = Layer.scoped(
 
     return SessionStore.of({
       directory,
-      getConfig: (id) => use(id, db => db.query("SELECT config FROM meta WHERE id = 1").pipe(
-        Effect.flatMap(rows => decodeConfig(rows[0])), Effect.map(row => row.config), Effect.catchAll(failed),
+      getConfig: (id) => use(id, readConfig),
+      setConfig: (id, config) => atomically(id, db => Effect.zipRight(
+        compareConfig(db, config.revision - 1), writeConfig(db, config),
       )),
-      setConfig: (id, config) => atomically(id, db => writeConfig(db, config)),
       session: (id) => ({
-        commit: (events, config) => Effect.gen(function* () {
+        commit: (events, send) => Effect.gen(function* () {
           const rows = yield* Effect.forEach(events, encodeEvent)
           yield* atomically(id, (db) => Effect.gen(function* () {
-            const next = committedRecord(id, yield* recordOf(id, db), events)
+            const previous = yield* recordOf(id, db)
+            const next = committedRecord(id, previous, events)
             const statements: Statement[] = rows.map((row) => [append, [row.type, row.version, row.created_at, row.data]])
             if (Option.isSome(next)) {
               const encoded = yield* Schema.encode(SessionRecord)(next.value)
-              statements.push([writeMeta, [encoded.title, encoded.messageCount, encoded.time.created, encoded.time.updated]])
+              if (Option.isNone(previous)) {
+                if (!send) return yield* Effect.dieMessage("A session must start with an explicit configuration")
+                const json = yield* Schema.encode(configJson)(send.config)
+                statements.push([createMeta, [encoded.title, encoded.messageCount, encoded.time.created, encoded.time.updated, json]])
+              } else {
+                if (send) {
+                  const current = yield* compareConfig(db, send.expectedRevision)
+                  if (current.mode !== send.config.mode || events.some(event => event._tag === "session_started")) {
+                    return yield* new SessionConfigConflict({ current })
+                  }
+                  if (current.revision !== send.config.revision) {
+                    yield* writeConfig(db, { ...send.config, mode: current.mode })
+                  }
+                }
+                statements.push([writeMeta, [encoded.title, encoded.messageCount, encoded.time.updated]])
+              }
             }
             yield* Effect.forEach(statements, ([sql, bindings]) => db.execute(sql, bindings), { discard: true })
-            if (config) yield* writeConfig(db, config)
+            if (events.some(event => event._tag === "turn_ended")) yield* db.execute(cacheReply)
           }))
         }),
         read: Stream.unwrap(Effect.map(exists(id), (present) => present

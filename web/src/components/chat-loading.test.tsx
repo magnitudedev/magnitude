@@ -1,20 +1,24 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import { Atom, RegistryProvider, Result } from "@effect-atom/atom-react"
-import { Option, Schema } from "effect"
+import { Atom, Registry, RegistryProvider, Result } from "@effect-atom/atom-react"
+import { Effect, Exit, Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
   AgentClientProvider,
   idleLive,
+  defaultTurnSettings,
+  emptyDraft,
+  sessionSend,
   selectedSession,
   type AgentClient,
   type ApplicationSession,
   type WatchedSession,
 } from "@magnitudedev/client-common"
 import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
-import { InferenceModelsResponseSchema, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
+import { InvalidSessionRequest, type SessionConfigAck, InferenceModelsResponseSchema, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
+import { sendWithLatestConfig } from "./chat/send"
 import { chatModelsPending } from "./chat/served-models"
 
 const inferenceModel = Schema.decodeUnknownSync(InferenceModelsResponseSchema)({
@@ -155,6 +159,7 @@ describe("ChatPage startup loading state", () => {
     local = Result.initial(),
     chatId = null,
     watched = Result.initial(),
+    saved = Result.initial(),
   }: {
     observation: ServiceObservation
     servable?: Result.Result<{ readonly data: readonly (typeof inferenceModel)[] }, unknown>
@@ -162,6 +167,7 @@ describe("ChatPage startup loading state", () => {
     local?: Result.Result<LocalModelsState, unknown>
     chatId?: SessionId | null
     watched?: Result.Result<WatchedSession, unknown>
+    saved?: Result.Result<SessionConfigAck, unknown>
   }) => {
     const localModelsService = { state: Atom.make(local) }
     const client = {
@@ -178,7 +184,7 @@ describe("ChatPage startup loading state", () => {
       Session: {
         WatchSession: () => Atom.make({ result: watched }),
         ListModelDefaults: () => Atom.make({ result: defaults }),
-        SetSessionConfig: Atom.make(Result.initial()),
+        SetSessionConfig: Atom.make(saved),
         SendMessage: Atom.make(Result.initial()),
         SendNow: Atom.make(Result.initial()),
         WithdrawMessage: Atom.make(Result.initial()),
@@ -257,7 +263,7 @@ describe("ChatPage startup loading state", () => {
     expect(html).not.toContain('data-slot="skeleton"')
   })
 
-  it("resolves a legacy catalog alias stored in an older chat transcript to the canonical served hf model", () => {
+  const existingChat = () => {
     const legacyAlias = "setup-model:gguf:q4"
     const base = makeSetupModel(true)
     const aliasedLocal: LocalModelsState = {
@@ -270,7 +276,7 @@ describe("ChatPage startup loading state", () => {
       _tag: "open",
       view: {
         session: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, messageCount: 1, running: false },
-        config: { model: Option.none(), reasoningEffort: Option.none(), mode: Option.some("read_only") },
+        config: { model: Option.none(), reasoningEffort: Option.none(), mode: "read_only", revision: 1 },
         activeTurnId: Option.none(),
         model: Option.some(ServingModelId.make(legacyAlias)),
         context: { used: 100, limit: Option.some(32768) },
@@ -292,14 +298,64 @@ describe("ChatPage startup loading state", () => {
         live: idleLive,
       },
     }
-    const html = renderChat({
-      observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
+    return {
+      observation: { service: Result.success({ _tag: "Ready" } as const), tray: Option.none(), canRetry: true },
       servable: Result.success({ data: [servedHf] }),
       defaults: Result.success({}),
       local: Result.success(aliasedLocal),
       chatId,
       watched: Result.success(watched),
+    }
+  }
+
+  it("sends once under the latest permissions after a delayed conflict, keeping the original message ID and content", async () => {
+    const { chatId: sessionId, watched } = existingChat()
+    const registry = Registry.make()
+    const watch = Atom.keepAlive(Atom.make<{ result: Result.Result<WatchedSession, never> }>({ result: Result.initial() }))
+    const payload = Effect.runSync(sessionSend(sessionId, { ...emptyDraft, text: "Read the notes" }, {
+      model: ServingModelId.make("qwen-test"), mode: "full", expectedRevision: 0,
+      reasoningEffort: Option.none(), settings: defaultTurnSettings,
+    }))
+    const currentConfig = { sessionId, revision: 1 }
+    const attempts: Array<typeof payload> = []
+    const sent = sendWithLatestConfig({
+      registry, watch, payload, lastSend: Result.initial(), save: Atom.make(Result.initial<SessionConfigAck>()),
+      resolve: () => ({ model: payload.model, reasoningEffort: payload.reasoningEffort, settings: payload.settings }),
+      send: async message => {
+        attempts.push(message)
+        return message.expectedRevision === 0
+          ? Exit.fail(new InvalidSessionRequest({ reason: "config_changed", detail: Option.none(), currentConfig }))
+          : Exit.succeed(currentConfig)
+      },
     })
+    await Promise.resolve()
+    expect(attempts).toEqual([payload])
+    registry.set(watch, { result: watched })
+    expect(await sent).toBe("read_only")
+    expect(attempts).toEqual([payload, { ...payload, expectedRevision: 1, mode: "read_only" }])
+    registry.dispose()
+  })
+
+  it("gates the pickers until the watched revision catches up after a save or conflict", () => {
+    const props = existingChat()
+    const { chatId } = props
+    const html = renderChat({ ...props, saved: Result.success({ sessionId: chatId, revision: 1 }) })
+    const currentConfig = { sessionId: chatId, revision: 2 }
+    for (const saved of [
+      Result.success(currentConfig),
+      Result.fail(new InvalidSessionRequest({ reason: "config_changed", detail: Option.none(), currentConfig })),
+    ]) {
+      const delayed = renderChat({ ...props, saved })
+      for (const label of ["Change permissions", "Model and thinking"]) {
+        const trigger = new RegExp('<button[^>]*aria-label="' + label + ':[^>]*>')
+        expect(html.match(trigger)?.[0]).not.toContain("disabled")
+        expect(delayed.match(trigger)?.[0]).toContain("disabled")
+      }
+    }
+  })
+
+  it("resolves a legacy catalog alias stored in an older chat transcript to the canonical served hf model", () => {
+    const html = renderChat(existingChat())
     expect(html).toContain("Setup Model")
     expect(html).toContain("Hello from the past")
     expect(html).toContain('aria-label="Change permissions: Read only"')
