@@ -151,26 +151,32 @@ describe("host actions", () => {
       yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
       expect(registry.get(session.page)).toBe("models")
       expect(loads).toEqual([])
-      expect(registry.get(session.addModelRequest)).toEqual(Option.some({ _tag: "Search", query: "" }))
+      expect(registry.get(session.addModelRequest)).toEqual(Option.none())
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.some(modelId))
       registry.set(models, Result.success(ready))
       yield* Effect.sleep("20 millis")
       expect(loads).toEqual([modelId])
       expect(registry.get(session.page)).toBe("chat")
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.none())
     }), { current: "Pending" }, models, loads)
   })
 
-  it("waits for a new download to appear and respects navigation away from Explore", () => {
+  it("waits for a new download to appear and respects navigation away from Your models", () => {
     const models = Atom.make<Result.Result<LocalModelsState>>(Result.success({ ...none, models: [] }))
     const loads: string[] = []
     return withSession([], (session, registry) => Effect.gen(function* () {
       registry.set(session.completeOnboarding, Option.some(ready.models[0]!.modelId))
       yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.addModelRequest)).toEqual(Option.none())
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.some(ready.models[0]!.modelId))
       registry.set(models, Result.success(downloading))
       yield* session.navigate("connections")
       registry.set(models, Result.success(ready))
       yield* Effect.sleep("20 millis")
       expect(registry.get(session.page)).toBe("connections")
       expect(loads).toEqual([])
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.none())
     }), { current: "Pending" }, models, loads)
   })
 
@@ -182,6 +188,7 @@ describe("host actions", () => {
       yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
       registry.set(models, Result.success({ ...downloading, models: [] }))
       yield* Effect.sleep("20 millis")
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.none())
       registry.set(models, Result.success(ready))
       yield* Effect.sleep("20 millis")
       expect(loads).toEqual([])

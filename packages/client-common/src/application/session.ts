@@ -120,11 +120,18 @@ const makeApplicationSession = Effect.gen(function* () {
   // Finishing onboarding and opening the app use the same definition of a usable model.
   // A download may not appear in the catalog until after the dialog unmounts.
   const scope = yield* Effect.scope
+  const onboardingDownload = Atom.keepAlive(Atom.make(Option.none<ModelId>()))
   const completeOnboarding = Atom.keepAlive(Atom.fn((choice: Option.Option<ModelId> | "explore") => Effect.gen(function* () {
     const inventory = registry.get(models.state)
     const hasModel = Result.isSuccess(inventory) && inventory.value.models.some(readyToChat)
     const chat = choice !== "explore" && hasModel
-    yield* chat ? navigate("chat") : requestAddModel({ _tag: "Search", query: "" })
+    const downloading = choice !== "explore" && Option.isSome(choice) && !hasModel
+    registry.set(onboardingDownload, downloading ? choice : Option.none())
+    yield* chat
+      ? navigate("chat")
+      : downloading
+        ? navigate("models").pipe(Effect.zipRight(clearAddModelRequest))
+        : requestAddModel({ _tag: "Search", query: "" })
     registry.set(onboardingDismissed, true)
     const visit = registry.get(router.visit)
     const stillHere = () => registry.get(router.visit) === visit && registry.get(router.page) === (chat ? "chat" : "models")
@@ -139,6 +146,9 @@ const makeApplicationSession = Effect.gen(function* () {
           if (!model || !readyToChat(model) || !stillHere()) return
           yield* models.load(modelId).pipe(Effect.catchAll(Effect.logError))
           if (!chat && stillHere()) yield* navigate("chat")
+        })),
+        Effect.ensuring(Effect.sync(() => {
+          if (downloading) registry.set(onboardingDownload, Option.none())
         })),
         Effect.forkIn(scope),
       )
@@ -188,6 +198,7 @@ const makeApplicationSession = Effect.gen(function* () {
     mainPage: router.mainPage,
     visit: router.visit,
     onboardingPending: onboardingPending as Atom.Atom<Option.Option<boolean>>,
+    onboardingDownload: onboardingDownload as Atom.Atom<Option.Option<ModelId>>,
     navigate,
     completeOnboarding,
     notices: notices as Atom.Atom<ReadonlyArray<HostNotice>>,
