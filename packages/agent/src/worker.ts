@@ -686,14 +686,20 @@ export const TurnWorker = AgentEngine.Worker.define({
 
       // Do not consume pending messages with a model resolved before their acceptance.
       const prepared = yield* Effect.gen(function* () {
+        let steered = false
         while (true) {
-          const resolved = yield* resolveStepConfig(current, read, restore).pipe(Effect.exit)
+          // After a steer the fiber stays interrupted. Keep subsequent lookups masked,
+          // including retries when another send replaces the snapshot.
+          const resolved = yield* resolveStepConfig(current, read, steered ? effect => effect : restore).pipe(Effect.exit)
           if (resolved._tag === "Failure") {
             const kind = yield* classifyInterruption(read, interruption)
             if (Option.contains(kind, "shutdown")) {
               yield* endTurnIfRunning(transact, turnId, { _tag: "interrupted", by: "shutdown" })
             }
-            if (Option.contains(kind, "steer")) continue
+            if (!steered && Option.contains(kind, "steer")) {
+              steered = true
+              continue
+            }
             return
           }
           if (Option.isNone(resolved.value)) return

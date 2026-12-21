@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BunContext } from "@effect/platform-bun"
-import { Deferred, Duration, Effect, Fiber, Layer, Option, Ref, Schema, Stream } from "effect"
+import { Deferred, Duration, Effect, Either, Fiber, Layer, Option, Ref, Schema, Stream } from "effect"
 import { Database } from "bun:sqlite"
 import { describe, expect, it, vi } from "vitest"
 import * as Native from "@magnitudedev/icn-protocol/schemas"
@@ -13,6 +13,8 @@ import { GlobalStorage, makeGlobalStorage, SessionStoreLive } from "@magnitudede
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
 import { applyDecodedPatch, compilePatchMap } from "@magnitudedev/utils/patch"
 import type { OfferedSkill } from "../src/services"
+import * as Commands from "../src/commands"
+import { TurnWorker } from "../src/worker"
 import { readTool } from "../src/tools/read"
 import { AgentInference, AgentSkills, InferenceFailed, InferenceObserver, SessionListObserver, Sessions, SessionsLive } from "../src"
 
@@ -301,6 +303,31 @@ describe("session permissions", () => {
       expect(yield* Fiber.join(delayed)).toMatchObject({ reason: "config_changed" })
       expect((yield* idle(1)).config).toEqual(config("read_only", 2))
     }).pipe(Effect.provide(layer)))
+  })
+
+  it("recovers when a steer interrupts the step config lookup", async () => {
+    const { layer, served, requests } = await harness([answers("Done")])
+    // Normally Send now wakes backoff here. Force the lane interruption at this boundary.
+    const steer = vi.spyOn(Commands, "sendNow").mockReturnValueOnce(() => Effect.succeed({
+      events: [], interrupts: [TurnWorker], result: Either.right("interrupted" as const),
+    }))
+    try {
+      await Effect.runPromise(Effect.gen(function* () {
+        const sessions = yield* Sessions
+        const pause = yield* pauseLookup(served, 2)
+        yield* send("m1", "First")
+        yield* pause.entered
+        yield* send("m2", "Second", bigModel)
+        yield* sessions.sendNow(sessionId, MessageId.make("m2"))
+        const view = yield* idle(2)
+        expect(view.transcript.pending).toHaveLength(0)
+        const calls = yield* Ref.get(requests)
+        expect(calls).toHaveLength(1)
+        expect(calls[0]!.model).toEqual(Option.some(bigModel))
+      }).pipe(Effect.provide(layer)))
+    } finally {
+      steer.mockRestore()
+    }
   })
 
   it.each([false, true])("uses the latest pending send across a deferred step lookup (withdrawn: %s)", async withdrawn => {
