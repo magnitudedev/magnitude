@@ -288,6 +288,7 @@ export function ToolLineRow({
   openFile,
   openBlob,
   tail,
+  active = false,
   open: controlledOpen,
   onToggle,
 }: {
@@ -296,12 +297,13 @@ export function ToolLineRow({
   openFile: (path: string) => void
   openBlob: (file: StoredFile) => void
   tail?: string
+  active?: boolean
   open?: boolean
   onToggle?: () => void
 }) {
   const [localOpen, setLocalOpen] = useState(false)
   const line = toolLine(call)
-  const running = line.tone === "running" || line.tone === "pending"
+  const running = active || line.tone === "running" || line.tone === "pending"
   const outcome = Option.getOrUndefined(call.end)?.outcome
   const details = outcome?._tag === "completed" ? Option.getOrUndefined(outcome.details) : undefined
   // Listings and patches need their recorded results, not a single file.

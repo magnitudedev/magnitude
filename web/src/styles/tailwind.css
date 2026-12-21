@@ -1384,9 +1384,13 @@
 .workspace-steps {padding:0 0 0 12px;border-left:1px solid var(--line);margin:6px 0 18px 4px}
 
 .workspace-activity-row button {min-width:0;max-width:100%}
-.workspace-activity-row .chat-tool-label {font-weight:490;font-size:13px}
-.workspace-activity-row .chat-status-shimmer {font-weight:530;animation-duration:1.7s}
-.workspace-steps,.workspace-steps .chat-tool-details {animation:workspace-detail 170ms ease-out}
+.workspace-activity-row .chat-tool-label,.workspace-activity-single .chat-tool-label {font-weight:490;font-size:13px}
+.workspace-activity-row .chat-status-shimmer,.workspace-activity-single .chat-status-shimmer {font-weight:530;animation-duration:1.7s}
+.workspace-activity-single .chat-tool-line {margin-left:-8px}
+.workspace-activity-single .chat-tool-line[aria-expanded] .chat-tool-indicator {opacity:1}
+.workspace-activity-single .chat-tool-details {padding:0 0 0 12px;border-left:1px solid var(--line);margin:6px 0 18px 4px}
+.workspace-activity-single .chat-tool-tail {margin-left:0}
+.workspace-steps,.workspace-activity .chat-tool-details {animation:workspace-detail 170ms ease-out}
 
 .workspace-inspector {border-left:1px solid var(--line)}
 .workspace-inspector {font-size:13px;z-index:4;min-width:0}

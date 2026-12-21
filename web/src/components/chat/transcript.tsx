@@ -142,9 +142,38 @@ function workedFor(items: readonly BlockItem[]) {
 }
 
 /** Keep one disclosure mounted as the latest step changes. Commands and output live inside it. */
-function ActivityRow({ item, live, actions, running }: { running: boolean; item: Extract<TimelineItem, { _tag: "activity" }>; live: LiveState; actions: TranscriptActions }) {
-  const [open, setOpen] = useState(false)
+export function ActivityRow({
+  item,
+  live,
+  actions,
+  running,
+  initialOpen = false,
+}: {
+  running: boolean
+  item: Extract<TimelineItem, { _tag: "activity" }>
+  live: LiveState
+  actions: TranscriptActions
+  initialOpen?: boolean
+}) {
+  const [open, setOpen] = useState(initialOpen)
   const tailFor = (callId: string) => Option.match(live.toolOutput, { onNone: () => undefined, onSome: (output) => output.callId === callId ? output.tail : undefined })
+  const single = item.items.length === 1 ? item.items[0] : undefined
+  if (single?._tag === "call") {
+    return (
+      <div className="workspace-activity workspace-activity-single">
+        <ToolLineRow
+          call={single.call}
+          sessionId={actions.sessionId}
+          openFile={actions.openFile}
+          openBlob={actions.openBlob}
+          tail={tailFor(single.call.id)}
+          active={running}
+          open={open}
+          onToggle={() => setOpen(!open)}
+        />
+      </div>
+    )
+  }
   const latest = item.items.at(-1)!
   const latestLine = latest._tag === "call" ? toolLine(latest.call) : undefined
   const stopped = item.calls.some((call) => Option.isSome(call.started) && Option.exists(call.end, ({ outcome }) => outcome._tag === "interrupted"))
@@ -165,13 +194,15 @@ function ActivityRow({ item, live, actions, running }: { running: boolean; item:
           <CaretRightIcon size={13} className="shrink-0" />
         </button>
       </div>
-      {open && (
+      {open && (single?._tag === "thought" ? (
+        <div className="workspace-steps chat-thought">{single.text}</div>
+      ) : (
         <div className="workspace-steps">
           {item.items.map((entry) => entry._tag === "call"
             ? <ToolLineRow key={entry.call.id} call={entry.call} sessionId={actions.sessionId} openFile={actions.openFile} openBlob={actions.openBlob} tail={tailFor(entry.call.id)} />
             : <ThoughtRow key={entry.key} thought={entry} active={entry.active} />)}
         </div>
-      )}
+      ))}
     </div>
   )
 }

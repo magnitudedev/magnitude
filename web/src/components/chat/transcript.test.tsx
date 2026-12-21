@@ -2,8 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { Option } from "effect"
 import type { BlobId, LiveState, SessionId, StepEntry, StoredFile, ToolCallEntry, TranscriptEntry } from "@magnitudedev/sdk"
-import { idleLive } from "@magnitudedev/client-common"
-import { Transcript, type TranscriptActions } from "./transcript"
+import { idleLive, timeline } from "@magnitudedev/client-common"
+import { ActivityRow, Transcript, type TranscriptActions } from "./transcript"
 import { ToolLineRow } from "./tool-line"
 
 const actions: TranscriptActions = {
@@ -122,9 +122,45 @@ describe("the transcript's activity rows and footer", () => {
       { ...idleLive, stepId: Option.some("s2" as never) },
       true,
     )
-    expect(rows(html)).toEqual(["Worked for &lt;1s", "~Running command"])
+    expect(rows(html)).toEqual(["Ran", "~Running"])
+    expect(html).toContain(">ls</span>")
+    expect(html).toContain(">bun test</span>")
     expect(html).not.toContain("chat-turn-end")
     expect(html).not.toContain("chat-status-line")
+  })
+
+  it("collapses a single-action activity group into one level instead of nested disclosures", () => {
+    const singleThought = timeline(
+      [user("u1", 0), step("s1", [{ _tag: "reasoning", text: "quick check", time: { started: 1_000, ended: 2_000 } }, said("Done.")], [], 3_000)],
+      idleLive,
+      false,
+    ).find((item) => item._tag === "activity")!
+    const thoughtHtml = renderToStaticMarkup(<ActivityRow item={singleThought} live={idleLive} actions={actions} running={false} initialOpen />)
+    expect(thoughtHtml.match(/<button /g)).toHaveLength(1)
+    expect(thoughtHtml).toContain("Thought for 1s")
+    expect(thoughtHtml).toContain("quick check")
+    expect(thoughtHtml).not.toContain("chat-tool-line")
+
+    const singleCall = timeline(
+      [user("u1", 0), step("s1", [], [ran("c1", "git status")], 1), step("s2", [said("Clean.")], [], 2)],
+      idleLive,
+      false,
+    ).find((item) => item._tag === "activity")!
+    const callHtml = renderToStaticMarkup(<ActivityRow item={singleCall} live={idleLive} actions={actions} running={false} initialOpen />)
+    expect(callHtml.match(/<button /g)).toHaveLength(1)
+    expect(callHtml).toContain("workspace-activity-single")
+    expect(callHtml).toContain("git status")
+    expect(callHtml).toContain("chat-tool-details")
+    expect(callHtml).not.toContain("Worked for")
+
+    const multi = timeline(
+      [user("u1", 0), step("s1", [thought("check status")], [ran("c1", "git status")], 1), step("s2", [said("Clean.")], [], 2)],
+      idleLive,
+      false,
+    ).find((item) => item._tag === "activity")!
+    const multiHtml = renderToStaticMarkup(<ActivityRow item={multi} live={idleLive} actions={actions} running={false} initialOpen />)
+    expect(multiHtml).toContain("Worked for")
+    expect(multiHtml.match(/<button /g)).toHaveLength(3)
   })
 
   it("shows thinking in progress as a shimmering row counting from its first token", () => {
