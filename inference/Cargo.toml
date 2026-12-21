@@ -164,9 +164,9 @@ seismic-compiler = { path = "seismic/compiler" }
 seismic-memory = { path = "seismic/memory" }
 seismic-threads = { path = "seismic/threads" }
 seismic-threads-tokio = { path = "seismic/threads-tokio" }
-seismic-runtime = { path = "seismic/runtime" }
+seismic-runtime = { path = "seismic/runtime", default-features = false }
 seismic-collectives = { path = "seismic/collectives" }
-seismic = { path = "seismic/api" }
+seismic = { path = "seismic/api", default-features = false }
 seismic-build = { path = "seismic/build" }
 magnitude-service-contracts = { path = "service/contracts" }
 magnitude-service-utils = { path = "service/utils" }

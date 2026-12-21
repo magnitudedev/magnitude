@@ -12,8 +12,7 @@ use crate::api::CallError;
 use crate::memory::DeviceStores;
 use crate::native::NativeQueue;
 use crate::resources::{AdmissionDomain, AdmittedResources, PersistentTable};
-use crate::telemetry::{self, hex, key_bool, key_str, key_u64, Timed};
-use opentelemetry::KeyValue;
+use crate::telemetry::{self, hex, key_bool, key_str, key_u64, KeyValue, Timed};
 use seismic_compiler::errors::{ExecutionError, InvocationError};
 use seismic_compiler::evaluation::AnalyticalEvaluationContext;
 use seismic_compiler::executable::{

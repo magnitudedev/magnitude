@@ -91,4 +91,5 @@ pub mod native;
 pub mod pool;
 pub mod probes;
 mod resources;
+#[cfg_attr(not(feature = "telemetry"), path = "telemetry_noop.rs")]
 mod telemetry;
