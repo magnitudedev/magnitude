@@ -75,10 +75,12 @@ export function SidePanel({ platform, sidebarHidden }: { platform: string | unde
           {state.tabs.map(tab => {
             const active = tab.id === current?.id
             const dirty = unsaved.includes(tab.id)
-            const name = Option.match(tab.target, { onNone: () => "Open a file", onSome: targetName })
-            const Icon = Option.isNone(tab.target) ? FolderSimpleIcon : name.endsWith(".csv") ? TableIcon : FileTextIcon
+            const fileName = Option.match(tab.target, { onNone: () => "Open a file", onSome: targetName })
+            const pathTarget = Option.isSome(tab.target) && tab.target.value._tag === "path" ? tab.target.value : undefined
+            const name = pathTarget?.tabLabel ?? fileName
+            const Icon = Option.isNone(tab.target) ? FolderSimpleIcon : fileName.endsWith(".csv") ? TableIcon : FileTextIcon
             return <div key={tab.id} data-active={active} data-dirty={dirty}>
-              <button role="tab" aria-selected={active} aria-label={name} title={Option.isSome(tab.target) && tab.target.value._tag === "path" ? tab.target.value.path : name}
+              <button role="tab" aria-selected={active} aria-label={name} title={pathTarget?.path ?? name}
                 onClick={() => update(s => activate(s, tab.id))}>
                 <Icon size={15} /><span>{name}</span>
               </button>

@@ -715,7 +715,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
           >
             {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
-            {tab === "skills" && <SkillsSettings onClose={onClose} />}
+            {tab === "skills" && <SkillsSettings onOpenChat={() => navigate("chat")} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}

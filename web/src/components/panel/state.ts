@@ -8,8 +8,12 @@ export const TabId = Brand.nominal<TabId>()
 
 /** What a Files tab shows: a file on this machine, or a session-owned blob attached to a chat. */
 export type FileTarget =
-  | { readonly _tag: "path"; readonly path: string }
+  | { readonly _tag: "path"; readonly path: string; readonly tabLabel?: string }
   | { readonly _tag: "blob"; readonly sessionId: SessionId; readonly file: StoredFile }
+
+/** A skill opens as an ordinary Markdown file, with its declared name in the tab. */
+export const skillFile = (skill: { readonly path: string; readonly name: string }): FileTarget =>
+  ({ _tag: "path", path: `${skill.path}/SKILL.md`, tabLabel: /\.md$/i.test(skill.name) ? skill.name : `${skill.name}.md` })
 
 /** A file viewer with a tree beside it; the files it showed before are its history. */
 export type FilesTab = {
@@ -85,7 +89,13 @@ export const activate = (state: PanelState, id: TabId): PanelState => ({ ...stat
  */
 export const openFile = (state: PanelState, target: FileTarget, id: TabId): PanelState => {
   const existing = state.tabs.find((tab) => Option.exists(tab.target, (shown) => sameTarget(shown, target)))
-  if (existing) return { ...state, open: true, active: Option.some(existing.id) }
+  if (existing) {
+    const opened = { ...state, open: true, active: Option.some(existing.id) }
+    // A file opened from the tree may not yet have its skill label.
+    return target._tag === "path" && target.tabLabel !== undefined
+      ? replaceTab(opened, existing.id, tab => ({ ...tab, target: Option.some(target) }))
+      : opened
+  }
   const tab: FilesTab = { _tag: "files", id, root: HOME, target: Option.some(target), back: [], forward: [], tree: false }
   return { ...state, open: true, tabs: [...state.tabs, tab], active: Option.some(id) }
 }

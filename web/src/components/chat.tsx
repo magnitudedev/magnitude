@@ -47,7 +47,7 @@ import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { chatModelsPending, useChatModels } from "./chat/served-models"
 import { ChatSkeleton, ChatTranscriptSkeleton } from "./chat/skeletons"
 import { Transcript } from "./chat/transcript"
-import { closeAttachmentsOf, useOpenInPanel, usePanel } from "./panel/state"
+import { closeAttachmentsOf, skillFile, useOpenInPanel, usePanel } from "./panel/state"
 import { useNavigate } from "../session"
 import type { ServiceObservation } from "../service-view"
 
@@ -297,7 +297,7 @@ function ChatView({
       case "directory_mention":
         return openInPanel({ _tag: "path", path: part.path })
       case "skill":
-        return openInPanel({ _tag: "path", path: `${part.path}/SKILL.md` })
+        return openInPanel(skillFile(part))
       case "file":
         return openInPanel({ _tag: "blob", sessionId: id, file: part.file })
     }

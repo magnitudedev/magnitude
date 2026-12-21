@@ -7,8 +7,8 @@ import { DotsThreeIcon, FolderIcon, FolderPlusIcon, LightningIcon, MagnifyingGla
 import { Popover } from "@base-ui/react/popover"
 import { ErrorNotice } from "./error-notice"
 import { FolderPicker, choosePath, useNativeOpenPath } from "./folder-picker"
-import { useOpenInPanel } from "./panel/state"
-import { SettingsGroup } from "./settings-row"
+import { skillFile, useOpenInPanel } from "./panel/state"
+import { SettingsGroup, SettingsHeading } from "./settings-row"
 import { Button } from "./ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select"
 import { Switch } from "./ui/switch"
@@ -28,11 +28,16 @@ const failureMessage = (result: Result.Result<unknown, unknown>) => Result.isFai
   : undefined
 
 /** Settings › Skills: the folders Magnitude reads skills from, then every skill in them and how each is used. */
-export function SkillsSettings({ onClose }: { onClose: () => void }) {
+export function SkillsSettings({ onOpenChat }: { onOpenChat: () => void }) {
   const client = useAgentClient()
   const snapshot = useAtomValue(client.Skills.WatchSkills({})).result
   const addFolder = useAtomSet(client.Skills.AddSkillFolder)
   const added = useAtomValue(client.Skills.AddSkillFolder)
+  const openInPanel = useOpenInPanel()
+  const openSkill = (skill: Skill) => {
+    openInPanel(skillFile(skill))
+    onOpenChat()
+  }
   const native = useNativeOpenPath()
   const [browsing, setBrowsing] = useState(false)
   const [query, setQuery] = useState("")
@@ -45,24 +50,21 @@ export function SkillsSettings({ onClose }: { onClose: () => void }) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   const shown = skills.filter((skill) => words.every((word) => `${skill.name} ${skill.description}`.toLowerCase().includes(word)))
   return <>
-    <div className="flex items-start justify-between gap-4">
-      <p className="max-w-md text-sm text-slate-600 dark:text-slate-400">Skills are instructions Magnitude follows for particular kinds of work. Use one yourself by typing $ in a message or choosing it from +, or let Magnitude start it when a task fits.</p>
+    <SettingsGroup label="Skill folders" action={
       <Button size="sm" variant="outline" onClick={choose}><FolderPlusIcon />Add folder…</Button>
-    </div>
-    {addError !== undefined && <ErrorNotice className="mt-3" title="Couldn’t add that folder" description={addError} />}
-    <SettingsGroup label="Skill folders">
+    }>
       {folders.map((folder) => <FolderRow key={folder.id} folder={folder} home={home} />)}
     </SettingsGroup>
+    {addError !== undefined && <ErrorNotice className="mt-3" title="Couldn’t add that folder" description={addError} />}
     <section aria-label="Skills" className="mt-7">
-      <div className="mb-2 flex items-center justify-between gap-3 px-1">
-        <h2 className="text-xs font-medium uppercase tracking-wide text-slate-500">Skills</h2>
+      <SettingsHeading label="Skills">
         {skills.length > 0 && (
           <label className="skills-search">
             <MagnifyingGlassIcon aria-hidden="true" />
             <input type="search" placeholder="Search skills" aria-label="Search skills" value={query} onChange={(event) => setQuery(event.target.value)} />
           </label>
         )}
-      </div>
+      </SettingsHeading>
       {skills.length === 0 ? (
         <div className="rounded-lg border border-dashed border-slate-300 px-4 py-8 text-center dark:border-slate-700">
           <LightningIcon aria-hidden="true" className="mx-auto mb-2 size-6 text-slate-400" />
@@ -72,7 +74,7 @@ export function SkillsSettings({ onClose }: { onClose: () => void }) {
         </div>
       ) : (
         <div className="divide-y divide-slate-200 rounded-lg border border-slate-300 bg-white dark:divide-slate-800 dark:border-slate-750 dark:bg-slate-850">
-          {shown.map((skill) => <SkillRow key={skill.id} skill={skill} skills={skills} folders={folders} home={home} onClose={onClose} />)}
+          {shown.map((skill) => <SkillRow key={skill.id} skill={skill} skills={skills} folders={folders} home={home} onOpen={openSkill} />)}
           {shown.length === 0 && <p className="px-4 py-3 text-sm text-slate-500">No skills match.</p>}
         </div>
       )}
@@ -111,11 +113,10 @@ function FolderRow({ folder, home }: { folder: SkillFolder; home: string }) {
   </div>
 }
 
-function SkillRow({ skill, skills, folders, home, onClose }: { skill: Skill; skills: ReadonlyArray<Skill>; folders: ReadonlyArray<SkillFolder>; home: string; onClose: () => void }) {
+function SkillRow({ skill, skills, folders, home, onOpen }: { skill: Skill; skills: ReadonlyArray<Skill>; folders: ReadonlyArray<SkillFolder>; home: string; onOpen: (skill: Skill) => void }) {
   const client = useAgentClient()
   const setUse = useAtomSet(client.Skills.SetSkillUse)
   const reveal = useAtomSet(client.Files.RevealPath)
-  const openInPanel = useOpenInPanel()
   const folder = folders.find((candidate) => candidate.id === skill.folder)
   const winner = Option.flatMap(skill.shadowedBy, (id) => Option.fromNullable(skills.find((candidate) => candidate.id === id)))
   const uses: ReadonlyArray<SkillUse> = skill.invocation === "AgentOnly" ? ["Automatic", "Off"] : ["Automatic", "Manual", "Off"]
@@ -142,7 +143,7 @@ function SkillRow({ skill, skills, folders, home, onClose }: { skill: Skill; ski
       </Select>
     )}
     <RowMenu label={`More for ${skill.name}`} items={[
-      ...(Option.isNone(skill.problem) ? [{ label: "Open", run: () => { onClose(); openInPanel({ _tag: "path", path: `${skill.path}/SKILL.md` }) } }] : []),
+      ...(Option.isNone(skill.problem) ? [{ label: "Open in right panel", run: () => onOpen(skill) }] : []),
       { label: "Show in folder", run: () => reveal({ path: skill.path }) },
     ]} />
   </div>

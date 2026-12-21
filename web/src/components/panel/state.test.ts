@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { Option } from "effect"
 import { SessionId } from "@magnitudedev/sdk"
-import { activate, activeTab, addTab, closeAttachmentsOf, closePanel, closeTab, emptyPanel, goBack, goForward, navigate, openFile, openPanel, setExpanded, TabId } from "./state"
+import { activate, activeTab, addTab, closeAttachmentsOf, closePanel, closeTab, emptyPanel, goBack, goForward, navigate, openFile, openPanel, setExpanded, skillFile, TabId } from "./state"
 
 const id = (value: string) => TabId(value)
 
@@ -44,6 +44,20 @@ describe("side panel state", () => {
     state = setExpanded(state, true)
     expect(state.expanded).toBe(true)
     expect(closePanel(state).expanded).toBe(false)
+  })
+
+  it("labels a skill by name while reusing the same file tab and its history", () => {
+    const file = { _tag: "path" as const, path: "/skills/poems/SKILL.md" }
+    const skill = skillFile({ path: "/skills/poems", name: "haiku" })
+    let state = openFile(emptyPanel, file, id("t1"))
+    state = openFile(state, skill, id("t2"))
+    state = openFile(state, file, id("t3"))
+    expect(state.tabs).toHaveLength(1)
+    expect(state.tabs[0]?.id).toBe(id("t1"))
+    expect(state.tabs[0]?.target).toEqual(Option.some({ ...file, tabLabel: "haiku.md" }))
+    expect(skillFile({ path: "/skills/poems", name: "haiku.md" })).toEqual(skill)
+    state = navigate(state, id("t1"), { _tag: "path", path: "/notes.md" })
+    expect(goBack(state, id("t1")).tabs[0]?.target).toEqual(Option.some(skill))
   })
 
   it("closes attachment tabs belonging to another session while keeping disk files", () => {

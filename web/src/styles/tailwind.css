@@ -1128,7 +1128,7 @@
  [aria-label="Settings sections"]+div section>.divide-y {background:var(--raised);border:1px solid var(--line);border-radius:12px;overflow:hidden;padding:0}
  [aria-label="Settings sections"]+div section>.divide-y>div {padding:16px 0}
  [aria-label="Settings sections"]+div section.mt-4 {padding-inline:0}
- [aria-label="Settings sections"]+div section h2.uppercase {font-size:15px;margin-bottom:9px}
+ [aria-label="Settings sections"]+div section h2.uppercase {font-size:15px}
  @media (max-width:1000px) {
   --gutter:20px;--sidebar:196px;
   [aria-label="Settings sections"] {width:160px}
