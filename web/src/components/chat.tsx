@@ -3,6 +3,7 @@ import { Atom, RegistryContext, Result, useAtomSet, useAtomValue } from "@effect
 import { Cause, Effect, Option, Schema } from "effect"
 import {
   generateSessionId,
+  InvalidSessionRequest,
   RequestedTurnSettings,
   ServingModelId,
   type PendingMessage,
@@ -41,14 +42,14 @@ import { errorText, none, number, value } from "./chat/shared"
 import { ChatTitle } from "./chat/chat-title"
 import { PermissionsPicker } from "./chat/permissions-picker"
 import { Composer } from "./chat/composer"
-import { readLastFolder, saveLastFolder } from "./chat/folder"
+import { clearLastFolder, readLastFolder, saveLastFolder } from "./chat/folder"
 import { ModelPicker, type PickerModel } from "./chat/model-picker"
 import { SessionFolderPicker } from "./chat/session-folder-picker"
 import { chatModelsPending, useChatModels } from "./chat/served-models"
 import { ChatSkeleton, ChatTranscriptSkeleton } from "./chat/skeletons"
 import { Transcript } from "./chat/transcript"
 import { activeSessionCwd, closeAttachmentsOf, HOME, skillFile, syncBlankTabsRoot, useOpenInPanel, usePanel } from "./panel/state"
-import { useNavigate, useServerHomeDirectory } from "../session"
+import { useNavigate, useServerHomeDirectory, useServerPlatform } from "../session"
 import type { ServiceObservation } from "../service-view"
 
 /** A new conversation's opening message, shown while its watch opens so the user's message never flashes away. */
@@ -86,6 +87,7 @@ function ChatView({
   const registry = useContext(RegistryContext)
   const navigate = useNavigate()
   const homeDirectory = useServerHomeDirectory()
+  const platform = useServerPlatform()
   const setActiveCwd = useAtomSet(activeSessionCwd)
   const [, updatePanel] = usePanel()
   const draftAtom = sessionDraft(id)
@@ -101,11 +103,25 @@ function ChatView({
       : noSessions,
   ).result
   const recentSessions = Result.isSuccess(recentListed) ? recentListed.value.sessions : []
-  const cwd = view?.session.cwd ?? draft.cwd ?? readLastFolder() ?? homeDirectory ?? HOME
+  const savedLastFolder = id === null && draft.cwd === undefined ? readLastFolder() : undefined
+  const lastFolderCheck = useAtomValue(
+    savedLastFolder !== undefined && client.Files?.ResolvePath
+      ? client.Files.ResolvePath({ cwd: "~", path: savedLastFolder, checkExists: true })
+      : noPathCheck,
+  ).result
+  const lastFolderInvalid = savedLastFolder !== undefined
+    && Result.isSuccess(lastFolderCheck)
+    && (!lastFolderCheck.value.exists || !lastFolderCheck.value.isDirectory)
   useEffect(() => {
+    if (lastFolderInvalid) clearLastFolder()
+  }, [lastFolderInvalid])
+  const validLastFolder = lastFolderInvalid ? undefined : savedLastFolder
+  const cwd = view?.session.cwd ?? draft.cwd ?? validLastFolder ?? homeDirectory ?? HOME
+  useEffect(() => {
+    if (id !== null && !view) return
     setActiveCwd(cwd)
     updatePanel((panel) => syncBlankTabsRoot(panel, cwd))
-  }, [cwd, setActiveCwd, updatePanel])
+  }, [id, view, cwd, setActiveCwd, updatePanel])
   const chooseFolder = (folder: string) => {
     saveLastFolder(folder)
     setDraft({ ...draft, cwd: folder })
@@ -228,9 +244,17 @@ function ChatView({
     // The draft empties as the message leaves, so what is typed while it is sent stays; a failed send puts it back.
     setDraft({ ...emptyDraft, settings: current.settings, ...(current.cwd !== undefined ? { cwd: current.cwd } : {}) })
     setSubmitting(true)
+    let invalidFolder = false
     try {
       const exit = await send(payload)
-      if (exit._tag === "Failure") throw new Error(errorText(Result.fromExit(exit)) ?? "Could not send message.")
+      if (exit._tag === "Failure") {
+        const failure = Option.getOrUndefined(Cause.failureOption(exit.cause))
+        if (id === null && failure instanceof InvalidSessionRequest && failure.reason === "invalid_working_directory") {
+          clearLastFolder()
+          invalidFolder = true
+        }
+        throw new Error(errorText(Result.fromExit(exit)) ?? "Could not send message.")
+      }
       if (!id) {
         setDraft(latest => ({ ...latest, settings: emptyDraft.settings }))
         // A new conversation opens only while the new-chat view is still the one shown.
@@ -251,7 +275,8 @@ function ChatView({
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not send message.")
       const typed = registry.get(draftAtom)
-      setDraft(mergeDrafts(current, typed))
+      const restored = mergeDrafts(current, typed)
+      setDraft(invalidFolder ? { ...restored, cwd: undefined } : restored)
     } finally {
       setSubmitting(false)
     }
@@ -339,7 +364,7 @@ function ChatView({
         {loadingConversation ? (
           <SkeletonLine className="h-7 text-[17px]" width="12rem" />
         ) : (
-          <ChatTitle session={view?.session ?? null} homeDirectory={homeDirectory} />
+          <ChatTitle session={view?.session ?? null} homeDirectory={homeDirectory} platform={platform} />
         )}
         <Button variant="ghost" className="shrink-0" disabled={sendState.waiting} onClick={() => select(null)}>
           <PlusIcon />
@@ -367,6 +392,7 @@ function ChatView({
                   <SessionFolderPicker
                     cwd={cwd}
                     homeDirectory={homeDirectory}
+                    platform={platform}
                     recentSessions={recentSessions}
                     onChoose={chooseFolder}
                   />
@@ -445,4 +471,8 @@ const unwatched = Atom.make({
 
 const noSessions: Atom.Atom<{ readonly result: Result.Result<{ readonly sessions: ReadonlyArray<{ readonly cwd: string }> }, unknown> }> = Atom.make({
   result: Result.initial<{ readonly sessions: ReadonlyArray<{ readonly cwd: string }> }, unknown>(),
+})
+
+const noPathCheck: Atom.Atom<{ readonly result: Result.Result<{ readonly exists: boolean; readonly isDirectory: boolean }, unknown> }> = Atom.make({
+  result: Result.initial<{ readonly exists: boolean; readonly isDirectory: boolean }, unknown>(),
 })

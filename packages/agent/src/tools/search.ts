@@ -44,16 +44,16 @@ const splitPattern = (pattern: string, folder: string | undefined, workingDirect
 
 const GlobInput = Schema.Struct({
   pattern: Schema.String.annotations({ description: "A glob such as `**/*.pdf` or `**/*budget*`." }),
-  path: Schema.optional(Schema.String).annotations({ description: "The folder to search. Defaults to the session's working folder." }),
+  path: Schema.optional(Schema.String).annotations({ description: "The directory to search. Defaults to the working directory (CWD)." }),
 })
 
 export const globTool = defineTool({
   name: "glob",
   readOnly: true,
   description: () => [
-    "Find files by name under a folder, newest first; letter case does not matter. Hidden folders and ignored files are skipped.",
+    "Find files by name under a directory, newest first; letter case does not matter. Hidden folders and ignored files are skipped.",
     "Use it to locate the user's files before reading them; never ask the user for a path you can find.",
-    "Defaults to the session's working folder; pass an explicit path (such as ~/Downloads or ~/Documents) to search elsewhere.",
+    "Defaults to the working directory (CWD); pass an explicit path (such as ~/Downloads or ~/Documents) to search elsewhere.",
   ].join(" "),
   input: GlobInput,
   execute: (input, context) => Effect.gen(function* () {
@@ -87,7 +87,7 @@ export const globTool = defineTool({
 
 const GrepInput = Schema.Struct({
   pattern: Schema.String.annotations({ description: "A regular expression to search file contents for." }),
-  path: Schema.optional(Schema.String).annotations({ description: "The folder or file to search. Defaults to the session's working folder." }),
+  path: Schema.optional(Schema.String).annotations({ description: "The directory or file to search. Defaults to the working directory (CWD)." }),
   include: Schema.optional(Schema.String).annotations({ description: "Only search files matching this glob, such as `*.md`." }),
 })
 
@@ -97,7 +97,7 @@ export const grepTool = defineTool({
   description: () => [
     "Search the contents of text files for a regular expression.",
     "Results come back as `path:line: text`. Hidden folders and ignored files are skipped.",
-    "Defaults to the session's working folder; narrow with `path` and `include` when searching broad folders.",
+    "Defaults to the working directory (CWD); narrow with `path` and `include` when searching broad directories.",
   ].join(" "),
   input: GrepInput,
   execute: (input, context) => Effect.gen(function* () {

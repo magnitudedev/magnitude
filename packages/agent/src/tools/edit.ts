@@ -5,7 +5,7 @@ import { decodeTextFile, encodeTextFile, unencodable } from "./text"
 import { defineTool, failure, success, textBlock } from "./tool"
 
 const EditInput = Schema.Struct({
-  path: Schema.String.annotations({ description: "Path of the file to change (relative to the working folder, absolute, or ~ for the home folder)." }),
+  path: Schema.String.annotations({ description: "Path of the file to change (relative to CWD, absolute, or ~ for the home directory)." }),
   oldString: Schema.String.annotations({ description: "The exact text to replace, with enough surrounding lines to appear only once." }),
   newString: Schema.String.annotations({ description: "The text to put in its place." }),
   replaceAll: Schema.optional(Schema.Boolean).annotations({ description: "Replace every occurrence instead of exactly one." }),

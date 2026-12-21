@@ -23,7 +23,8 @@ export const useNavigate = () => {
 /** The OS of the machine running Magnitude, for commands the user runs there; `linux` until it is known. */
 export const useServerPlatform = (): string => {
   const client = useAgentClient()
-  const machine = useAtomValue(client.Configuration.GetServerMachine({})).result
+  const query = client.Configuration?.GetServerMachine
+  const machine = useAtomValue(query ? query({}) : unknownMachine).result
   return Result.isSuccess(machine) ? machine.value.platform : "linux"
 }
 

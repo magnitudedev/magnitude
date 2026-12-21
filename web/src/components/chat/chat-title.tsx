@@ -12,9 +12,11 @@ const TITLE_CLASS = "min-w-0 font-heading text-[13.5px] font-medium leading-6 tr
 export function ChatTitle({
   session,
   homeDirectory,
+  platform,
 }: {
   session: { readonly id: SessionId; readonly title: string; readonly cwd: string } | null
   homeDirectory?: string
+  platform?: string
 }) {
   const client = useAgentClient()
   const rename = useAtomSet(client.Session.RenameSession)
@@ -28,8 +30,8 @@ export function ChatTitle({
     <div className="chat-title-bar">
       {session && (
         <>
-          <span className="chat-title-folder" title={displayFolderPath(session.cwd, homeDirectory)}>
-            {folderLabel(session.cwd, homeDirectory)}
+          <span className="chat-title-folder" title={displayFolderPath(session.cwd, homeDirectory, platform)}>
+            {folderLabel(session.cwd, homeDirectory, platform)}
           </span>
           <span className="chat-title-sep" aria-hidden="true">/</span>
         </>

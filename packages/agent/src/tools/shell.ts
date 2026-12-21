@@ -30,7 +30,7 @@ const KEPT_CHARS = 2 * 1024 * 1024
 
 const ShellInput = Schema.Struct({
   command: Schema.String.annotations({ description: "The command to run." }),
-  workdir: Schema.optional(Schema.String).annotations({ description: "The folder to run it in. Defaults to the session's working folder." }),
+  workdir: Schema.optional(Schema.String).annotations({ description: "The directory to run it in. Defaults to the working directory (CWD)." }),
   timeout: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())).annotations({ description: "Milliseconds before it is stopped. Defaults to 120000; at most 600000." }),
 })
 

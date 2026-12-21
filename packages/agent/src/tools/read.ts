@@ -12,7 +12,7 @@ const LISTING_LIMIT = 100
 const MAX_FILE_BYTES = 256 * 1024 * 1024
 
 const ReadInput = Schema.Struct({
-  path: Schema.String.annotations({ description: "Path of the file or folder to read (relative to the working folder, absolute, or ~ for the home folder)." }),
+  path: Schema.String.annotations({ description: "Path of the file or directory to read (relative to CWD, absolute, or ~ for the home directory)." }),
   offset: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())).annotations({ description: "The 1-based line to start from. Defaults to 1." }),
   limit: Schema.optional(Schema.Number.pipe(Schema.int(), Schema.positive())).annotations({ description: "How many lines to read. Defaults to 2000." }),
 })

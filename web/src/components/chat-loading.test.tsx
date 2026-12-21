@@ -228,7 +228,7 @@ describe("ChatPage startup loading state", () => {
       chatId: null,
     })
     expect(newChat).toContain('data-skeleton="new-chat"')
-    expect(newChat).toContain("justify-center pb-[12vh]")
+    expect(newChat).toContain("chat-skeleton-welcome")
     expect(newChat).not.toContain("New chat")
 
     const existing = renderChat({
@@ -236,7 +236,7 @@ describe("ChatPage startup loading state", () => {
       chatId: SessionId.make("existing-chat"),
     })
     expect(existing).toContain('data-skeleton="existing-chat"')
-    expect(existing).not.toContain("pb-[12vh]")
+    expect(existing).not.toContain("chat-skeleton-welcome")
     expect(existing).toContain("rounded-2xl")
   })
 

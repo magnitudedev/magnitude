@@ -58,13 +58,13 @@ export function ChatSkeleton({ startingService = false, existing = false }: { st
         </div>
         <LoadingRegion
           label={label}
-          className="flex min-h-0 flex-1 flex-col"
-          innerClassName="flex min-h-0 flex-1 flex-col justify-center pb-[12vh]"
+          className="relative flex min-h-0 flex-1"
+          innerClassName="flex min-w-0 flex-1 flex-col"
         >
-          <div className="chat-scroll min-h-0 flex-[0_1_150px] overflow-y-auto">
-            <div className="flex h-full flex-col items-center justify-end gap-[21px] pb-[26px]">
+          <div className="chat-scroll relative min-h-0 flex-1 overflow-y-auto">
+            <div className="flex h-full min-h-40 items-center justify-center">
               <MagnitudeMark className="chat-mark opacity-25" />
-              <div className="flex items-center gap-2 whitespace-nowrap text-xs text-slate-500">
+              <div className="chat-skeleton-welcome">
                 <CircleNotchIcon className="size-3.5 shrink-0 motion-safe:animate-spin" />
                 <span>{label}</span>
               </div>

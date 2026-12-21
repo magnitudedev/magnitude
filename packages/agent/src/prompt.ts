@@ -2,11 +2,10 @@ import type { OfferedSkill } from "./services"
 import { CHARS_PER_TOKEN } from "./policy"
 
 // The system prompt: one short, static text, the same for every session, so the prefix stays cached.
-// Live host facts (homeDirectory, os, shell, date) come from HostContext ambients at request-build time.
+// Live host facts (workingDirectory, os, shell, date) come from HostContext ambients at request-build time.
 
 export interface HostContext {
   readonly workingDirectory: string
-  readonly homeDirectory: string
   readonly os: string
   readonly shell: string
   readonly date: string
@@ -18,7 +17,7 @@ Use your tools carefully on the user's behalf. When read-only mode is active, yo
 
 How to work with the user:
 - Understand what they want. Work out whether the task is new (and where new files should go) or about something that already exists (and what to look for).
-- Never ask the user for a file path. Find existing files yourself by searching the working folder with glob and grep first; if the user refers to files elsewhere on their computer, pass an explicit path (such as ~/Downloads or ~/Documents). Pick a sensible location inside the working folder for new work unless they ask for somewhere else, and say where you put it. Only when a search finds several plausible matches, ask which one they mean.
+- Never ask the user for a file path. Find existing files yourself by searching the working directory (CWD) with glob and grep first; if the user refers to files elsewhere on their computer, pass an explicit path (such as ~/Downloads or ~/Documents). Pick a sensible location inside the working directory for new work unless they ask for somewhere else, and say where you put it. Only when a search finds several plausible matches, ask which one they mean.
 - Ask about intent when a request is ambiguous, not about details you can find out yourself.
 - Before something that cannot be undone and that the user did not plainly ask for (deleting, overwriting, running downloaded code), say what you are about to do.
 - Read a file before you change it. Prefer edit for small changes and write for new files.
@@ -32,11 +31,10 @@ export const PLAIN_SYSTEM_PROMPT = `You are Magnitude, a helpful assistant runni
 
 /** The opening environment reminder built from live host ambients. */
 export const environmentMessage = (context: HostContext) => `<system-reminder>
-Working folder: ${context.workingDirectory}
-Home folder: ${context.homeDirectory}
-Operating system: ${context.os}
+CWD: ${context.workingDirectory}
+OS: ${context.os}
 Shell: ${context.shell}
-Today's date: ${context.date}
+Date: ${context.date}
 </system-reminder>`
 
 export const COMPACTION_INSTRUCTION = `<system-reminder>

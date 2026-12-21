@@ -78,7 +78,6 @@ const liveHostContext = (workingDirectory: string) => {
   const shell = machineShell()
   const host: HostContext = {
     workingDirectory,
-    homeDirectory: homedir(),
     os: `${process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : "Linux"} (${release()})`,
     shell: shell.name,
     date: new Date().toISOString().slice(0, 10),
@@ -952,7 +951,7 @@ export const TurnWorker = AgentEngine.Worker.define({
       if (turnId === undefined) return
 
       const workingDirectory = Option.getOrElse((yield* SubscriptionRef.get(current.preferences)).cwd, () => homedir())
-      const { host, prefixTokens } = liveHostContext(workingDirectory)
+      const { prefixTokens } = liveHostContext(workingDirectory)
       const skills = yield* Effect.flatMap(AgentSkills, (s) => s.offered)
       const limit = Option.getOrUndefined(yield* Ref.get(current.stepLimit))
 
@@ -963,7 +962,7 @@ export const TurnWorker = AgentEngine.Worker.define({
           Math.min(outputLimitBytes(limit), stepResultBudgetBytes(limit, estimatedPromptTokens(yield* read.get(Window), prefixTokens))),
         )
         const reportOutput = (tail: string) => update(ActivityAmbient, Option.some({ _tag: "tool_output", callId, tail })).pipe(Effect.ignore)
-        const executed = yield* executeTool(call.value, (yield* read.get(Window)).mode, workingDirectory, host.homeDirectory, skills, limitBytes, reportOutput, restore)
+        const executed = yield* executeTool(call.value, (yield* read.get(Window)).mode, workingDirectory, homedir(), skills, limitBytes, reportOutput, restore)
 
         const report = yield* Ref.get(current.stepReport)
         const stepReport = Option.flatMap(report, (value) =>

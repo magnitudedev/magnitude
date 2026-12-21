@@ -12,20 +12,22 @@ import { displayFolderPath, folderLabel, recentFoldersOf, sameFolder } from "./f
 export function SessionFolderPicker({
   cwd,
   homeDirectory,
+  platform,
   recentSessions,
   onChoose,
 }: {
   cwd: string
   homeDirectory: string | undefined
+  platform: string
   recentSessions: ReadonlyArray<{ readonly cwd: string }>
   onChoose: (folder: string) => void
 }) {
   const native = useNativeOpenPath()
   const [open, setOpen] = useState(false)
   const [browsing, setBrowsing] = useState(false)
-  const label = folderLabel(cwd, homeDirectory)
-  const fullPath = displayFolderPath(cwd, homeDirectory)
-  const folders = recentFoldersOf(recentSessions, cwd, homeDirectory)
+  const label = folderLabel(cwd, homeDirectory, platform)
+  const fullPath = displayFolderPath(cwd, homeDirectory, platform)
+  const folders = recentFoldersOf(recentSessions, cwd, homeDirectory, platform)
   const browse = choosePath(
     native,
     { title: "Choose working folder", defaultPath: Option.some(cwd) },
@@ -49,9 +51,9 @@ export function SessionFolderPicker({
             <Popover.Popup className="chat-popover w-64">
               <div className="chat-popover-list" role="listbox" aria-label="Working folders">
                 {folders.map((folder) => {
-                  const active = sameFolder(folder, cwd, homeDirectory)
-                  const name = folderLabel(folder, homeDirectory)
-                  const subtitle = displayFolderPath(folder, homeDirectory)
+                  const active = sameFolder(folder, cwd, homeDirectory, platform)
+                  const name = folderLabel(folder, homeDirectory, platform)
+                  const subtitle = displayFolderPath(folder, homeDirectory, platform)
                   return (
                     <button
                       key={folder}

@@ -68,7 +68,7 @@ type Failures = SessionNotFound | InvalidSessionRequest | SessionStorageFailed
 
 export interface Sessions {
   readonly list: (offset: number, limit: number) => Effect.Effect<SessionPage, SessionStorageFailed>
-  readonly send: (request: SendRequest) => Effect.Effect<void, InvalidSessionRequest | ServableModelsUnavailable | SessionStorageFailed>
+  readonly send: (request: SendRequest) => Effect.Effect<DirectoryPath, InvalidSessionRequest | ServableModelsUnavailable | SessionStorageFailed>
   readonly sendNow: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<void, Failures>
   readonly withdraw: (sessionId: SessionId, messageId: MessageId) => Effect.Effect<WithdrawnMessage, Failures>
   readonly stop: (sessionId: SessionId, turnId: TurnId) => Effect.Effect<ReadonlyArray<WithdrawnMessage>, Failures>
@@ -530,11 +530,11 @@ export const SessionsLive = Layer.scoped(
 
       send: (request) => withSession(request.sessionId, (instance) => Effect.gen(function* () {
         const current = yield* instance.facade.queries.states.get()
-        if (Commands.sent(current, request.messageId)) return
+        const existingPrefs = yield* SubscriptionRef.get(instance.preferences)
+        if (Commands.sent(current, request.messageId)) return Option.getOrElse(existingPrefs.cwd, () => defaultCwd)
         const capabilities = yield* capabilitiesOf(request.model, request.reasoningEffort)
         const directory = store.directory(request.sessionId)
         const creatingNow = !exists(current.session)
-        const existingPrefs = yield* SubscriptionRef.get(instance.preferences)
         const workingDirectory = creatingNow
           ? yield* resolveCreationCwd(request.cwd)
           : Option.getOrElse(existingPrefs.cwd, () => defaultCwd)
@@ -557,11 +557,14 @@ export const SessionsLive = Layer.scoped(
         const params = toGenerationParams(request.reasoningEffort, request.settings)
         // Serialize only acceptance with preference edits so a slow send never overwrites
         // permissions (`mode`) or `cwd` on an existing session.
-        yield* instance.acceptance.withPermits(1)(Effect.gen(function* () {
+        return yield* instance.acceptance.withPermits(1)(Effect.gen(function* () {
           const latest = yield* instance.facade.queries.states.get()
           const prefs = yield* SubscriptionRef.get(instance.preferences)
-          if (Commands.sent(latest, request.messageId)) return false
+          if (Commands.sent(latest, request.messageId)) {
+            return { accepted: false, cwd: Option.getOrElse(prefs.cwd, () => defaultCwd) }
+          }
           const creating = !exists(latest.session)
+          const effectiveCwd = creating ? workingDirectory : Option.getOrElse(prefs.cwd, () => defaultCwd)
           const config: SessionConfig = {
             model: Option.some(request.model),
             reasoningEffort: request.reasoningEffort,
@@ -575,11 +578,12 @@ export const SessionsLive = Layer.scoped(
             })),
           })))
           if (creating && accepted) yield* listChanged
-          return accepted
+          return { accepted, cwd: effectiveCwd }
         })).pipe(
-          Effect.onExit(exit => Exit.isFailure(exit) || !exit.value
+          Effect.onExit(exit => Exit.isFailure(exit) || !exit.value.accepted
             ? removeBlobs(directory, materialized.createdBlobIds).pipe(Effect.provide(platform))
             : Effect.void),
+          Effect.map((outcome) => outcome.cwd),
           // Once committed, the message owns its blobs even if the RPC disconnects.
           Effect.uninterruptible,
           Effect.catchTag("SessionNotFound", () => Effect.fail(new SessionStorageFailed({ reason: "unavailable" }))),

@@ -4,7 +4,7 @@ import { ServingUsage } from "../serving-usage";
 import { AcnRpcGroup } from "@magnitudedev/acn-protocol";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Cause, Chunk, Effect, Option, Stream } from "effect";
+import { Cause, Chunk, Effect, Stream } from "effect";
 import { InferenceActivity } from "../inference-activity";
 import { ACN_VERSION } from "../version";
 import { makeHealthResponse } from "../identity";
@@ -82,20 +82,19 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       // Sessions
       ListSessions: ({ offset, limit }) => observeRpcDefects("ListSessions", sessions.list(offset, limit)),
       SendMessage: (payload) => observeRpcDefects("SendMessage", sessions.send(payload).pipe(
-        Effect.tap(() => {
+        Effect.tap((cwd) => {
           const fileMentions = payload.mentions.filter((mention) => mention.attachment.type !== "mention_skill");
           if (fileMentions.length === 0) return Effect.void;
-          const base = homeRelative(Option.getOrElse(payload.cwd, () => "~"));
-          return fileSystemManager.normalizeDirectory(base).pipe(
-            Effect.flatMap((cwd) => Effect.forEach(fileMentions, (mention) =>
-              fileSystemManager.resolveHostPath(cwd, mention.attachment.path, { expandHome: true }).pipe(
-                Effect.orElseSucceed(() => mention.attachment.path),
-              ),
-            )),
+          return Effect.forEach(fileMentions, (mention) =>
+            fileSystemManager.resolveHostPath(cwd, mention.attachment.path, { expandHome: true }).pipe(
+              Effect.orElseSucceed(() => mention.attachment.path),
+            ),
+          ).pipe(
             Effect.flatMap((resolved) => serverSettings.recordMentions(resolved)),
             Effect.catchAll((error) => Effect.logWarning("Recent mentions were not recorded").pipe(Effect.annotateLogs({ error: error.message }))),
           );
         }),
+        Effect.asVoid,
       )),
       SendNow: ({ sessionId, messageId }) => observeRpcDefects("SendNow", sessions.sendNow(sessionId, messageId)),
       WithdrawMessage: ({ sessionId, messageId }) => observeRpcDefects("WithdrawMessage", sessions.withdraw(sessionId, messageId)),

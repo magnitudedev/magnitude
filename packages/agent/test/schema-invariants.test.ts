@@ -87,7 +87,7 @@ describe("request.ts deterministic rendering invariants", () => {
         }),
       }
       return Effect.runPromise(buildRequest({
-        host: { workingDirectory: "/home", homeDirectory: "/home", os: "macOS", shell: "zsh", date: "2026-12-16" },
+        host: { workingDirectory: "/home", os: "macOS", shell: "zsh", date: "2026-12-16" },
         toolsJson: "[]", model: ServingModelId.make("m"),
         capabilities: { vision: true, tools, reasoning: false, contextLength: Option.some(32768) },
         params: emptyParams, window, sessionDirectory: "/home", extra: [], tools,
@@ -151,7 +151,7 @@ describe("request.ts deterministic rendering invariants", () => {
     }
     const req = await Effect.runPromise(
       buildRequest({
-        host: { workingDirectory: root, homeDirectory: root, os: "macOS", shell: "zsh", date: "2026-12-16" },
+        host: { workingDirectory: root, os: "macOS", shell: "zsh", date: "2026-12-16" },
         toolsJson: "[]",
         model: ServingModelId.make("m"),
         capabilities: { vision: true, tools: true, reasoning: false, contextLength: Option.some(32768) },
@@ -182,7 +182,7 @@ describe("request.ts deterministic rendering invariants", () => {
     }
     const req = await Effect.runPromise(
       buildRequest({
-        host: { workingDirectory: root, homeDirectory: root, os: "macOS", shell: "zsh", date: "2026-12-16" },
+        host: { workingDirectory: root, os: "macOS", shell: "zsh", date: "2026-12-16" },
         toolsJson: "[]",
         model: ServingModelId.make("m"),
         capabilities: { vision: false, tools: true, reasoning: false, contextLength: Option.some(32768) },

@@ -6,7 +6,7 @@ import type { ApplicationPage, MainPage } from "@magnitudedev/client-common"
 import { selectedSession, sessionDraft, useAgentClient } from "@magnitudedev/client-common"
 import { SESSION_TITLE_MAX_LENGTH, type SessionPage } from "@magnitudedev/sdk"
 import { CircleNotchIcon, DotsThreeIcon, FolderIcon, FolderOpenIcon, MagnifyingGlassIcon, PencilSimpleIcon, PlusIcon, TrashIcon, XIcon } from "@phosphor-icons/react"
-import { useServerHomeDirectory } from "../../session"
+import { useServerHomeDirectory, useServerPlatform } from "../../session"
 import { ActionTooltip } from "../ui/tooltip"
 import { ConfirmDialog } from "../confirm-dialog"
 import {
@@ -282,6 +282,7 @@ function GroupedChatList({ header, sessions, query, active, focused, hasMore, lo
   onNavigate: (() => void) | undefined
 }) {
   const homeDirectory = useServerHomeDirectory()
+  const platform = useServerPlatform()
   const selected = useAtomValue(selectedSession)
   const select = useAtomSet(selectedSession)
   const setNewDraft = useAtomSet(sessionDraft(null))
@@ -313,7 +314,7 @@ function GroupedChatList({ header, sessions, query, active, focused, hasMore, lo
     onNavigate?.()
   }
 
-  const groups = groupSessionsByFolder(sessions, homeDirectory)
+  const groups = groupSessionsByFolder(sessions, homeDirectory, platform)
 
   return <>
     {header}
@@ -328,7 +329,7 @@ function GroupedChatList({ header, sessions, query, active, focused, hasMore, lo
       const hideGroup = query.length > 0 && matchingSessions.length === 0
       const isCollapsed = query.length === 0 && collapsed.has(group.key)
       const anyWorking = group.sessions.some((session) => session.running)
-      const tooltipPath = displayFolderPath(group.cwd, homeDirectory)
+      const tooltipPath = displayFolderPath(group.cwd, homeDirectory, platform)
 
       return (
         <div key={group.key} className="chat-folder-group" hidden={hideGroup}>
