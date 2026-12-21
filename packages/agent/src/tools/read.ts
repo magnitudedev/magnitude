@@ -36,6 +36,7 @@ const decodeText = (bytes: Uint8Array) => {
 
 export const readTool = defineTool({
   name: "read",
+  readOnly: true,
   description: () => [
     "Read a file or list a folder on the user's computer.",
     "Files come back with numbered lines (`N: text`), at most 2000 lines at a time; continue a long file with `offset`.",

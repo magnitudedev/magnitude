@@ -79,6 +79,7 @@ export const renderSkillSnapshot = (name: string, folder: string, snapshot: Skil
 
 export const skillTool = defineTool({
   name: "skill",
+  readOnly: true,
   description: () => [
     "Start a skill: written instructions for a particular kind of work, from the list of available skills.",
     "Call it with the skill's name as soon as the user's request matches a skill's description, before doing the work, then follow the instructions it returns until the work is done.",

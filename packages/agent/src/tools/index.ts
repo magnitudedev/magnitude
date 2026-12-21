@@ -16,7 +16,7 @@ export const toolkit: ReadonlyArray<Tool> = [readTool, writeTool, editTool, glob
 export const toolNamed = (name: string) => toolkit.find((tool) => tool.name === name)
 
 /** The tools' names as a sentence, for telling the model which exist. */
-export const toolNames = () => toolkit.map((tool) => tool.name).join(", ").replace(/, ([^,]*)$/, " and $1")
+export const toolNames = (tools = toolkit) => tools.map((tool) => tool.name).join(", ").replace(/, ([^,]*)$/, " and $1")
 
 /** The tool definitions as the engine's `tools`, rendered once when a session starts. */
 export const renderToolDefinitions = (shell: ShellInfo) =>

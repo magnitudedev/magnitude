@@ -222,6 +222,7 @@ const run = (shell: ShellInfo, command: string, cwd: string, timeoutMs: number, 
 
 export const shellTool = defineTool({
   name: "shell",
+  readOnly: false,
   description: (shell) => [
     `Run a command in ${shell.name} on the user's computer (${process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux"}).`,
     ...(shell.name === "Windows PowerShell" ? ["This is Windows PowerShell 5.1, which has no && or ||: separate commands with ; and test $? or $LASTEXITCODE between them."] : []),

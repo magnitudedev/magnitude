@@ -25,6 +25,7 @@ import {
 } from "./prompt"
 import { modeAtCompactionCut, visibleEntries, type WindowEntry, type WindowState } from "./projections/window"
 import type { EphemeralSkillsState } from "./services"
+import { toolkit, toolNames } from "./tools"
 import { renderSkillSnapshot } from "./tools/skill"
 
 // Deterministic request renderer: renders `WindowState` + frozen live ambients (`HostContext`,
@@ -83,10 +84,11 @@ export const droppedImageIds = (images: ReadonlyArray<StoredFile>): ReadonlySet<
 const field = <K extends string, A>(key: K, value: Option.Option<A>) =>
   Option.match(value, { onNone: () => ({}), onSome: (present) => ({ [key]: present }) as { readonly [P in K]: A } })
 
-const readOnlyReminder = (transition: boolean): Message => ({
-  role: "user",
-  content: reminder(`Read-only mode is ${transition ? "now " : ""}enabled. Do not call write, edit, or shell; only read, glob, grep, and skill are allowed.`),
-})
+const allowed = toolNames(toolkit.filter(tool => tool.readOnly))
+const blocked = toolNames(toolkit.filter(tool => !tool.readOnly))
+const modeReminder = (mode: "full" | "read_only", transition = true) => reminder(mode === "full"
+  ? `Read-only mode is now disabled. You may use ${blocked} again.`
+  : `Read-only mode is ${transition ? "now " : ""}enabled. Do not call ${blocked}; only ${allowed} are allowed.`)
 
 const reminder = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`
 
@@ -404,7 +406,7 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
       }
     })
 
-  const renderEntry = (entry: WindowEntry): Effect.Effect<Message> => {
+  const renderEntry = (entry: WindowEntry, index: number): Effect.Effect<Message | undefined> => {
     switch (entry._tag) {
       case "user":
         return Effect.map(Effect.forEach(entry.parts, renderUserPart), (chunks): Message => ({
@@ -420,16 +422,20 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
             ? { tool_calls: entry.toolCalls.map((call) => ({ id: call.callId, type: "function" as const, function: { name: call.name, arguments: call.input } })) }
             : {}),
         })
-      case "tool":
+      case "tool": {
+        // A synthetic user turn would make some templates drop earlier reasoning.
+        // Attach the transition only to the newly appended final tool result.
+        const next = entries[index + 1]
+        const note = input.capabilities.tools && next?._tag === "mode" ? modeReminder(next.mode) : undefined
         return Effect.map(renderToolOutcome(entry), (parts): Message => ({
           role: "tool",
           tool_call_id: entry.callId,
-          content: collapseParts(parts),
+          content: collapseParts(note ? [...parts, { type: "text", text: note }] : parts),
         }))
+      }
       case "mode":
-        return Effect.succeed<Message>(entry.mode === "read_only" ? readOnlyReminder(true) : {
-          role: "user", content: reminder("Read-only mode is now disabled. You may use write, edit, and shell again."),
-        })
+        if (!input.capabilities.tools || entries[index - 1]?._tag === "tool") return Effect.succeed(undefined)
+        return Effect.succeed<Message>({ role: "user", content: modeReminder(entry.mode) })
       case "note":
         return Effect.succeed<Message>({ role: "user", content: reminder(entry.text) })
     }
@@ -452,7 +458,8 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
     if (atPos !== undefined) {
       for (const text of atPos) history.push({ role: "user", content: reminder(text) })
     }
-    if (i < rawHistory.length) history.push(rawHistory[i]!)
+    const message = rawHistory[i]
+    if (message) history.push(message)
   }
 
   const summaryMessages: Message[] = yield* Option.match(input.window.summary, {
@@ -482,7 +489,8 @@ export const buildRequest = (input: RequestInput): Effect.Effect<Native.ChatComp
       { role: "system", content: input.capabilities.tools ? SYSTEM_PROMPT : PLAIN_SYSTEM_PROMPT },
       { role: "user", content: environmentMessage(input.host) },
       ...summaryMessages,
-      ...(Option.isSome(input.window.summary) && modeAtCompactionCut(input.window) === "read_only" ? [readOnlyReminder(false)] : []),
+      ...(input.capabilities.tools && Option.isSome(input.window.summary) && modeAtCompactionCut(input.window) === "read_only"
+        ? [{ role: "user" as const, content: modeReminder("read_only", false) }] : []),
       ...openingSkills,
       ...history,
       ...input.extra,

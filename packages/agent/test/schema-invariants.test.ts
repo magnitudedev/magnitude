@@ -78,7 +78,7 @@ describe("request.ts deterministic rendering invariants", () => {
       _tag: "assistant", stepId: StepId.make(id), model: ServingModelId.make("m"), reasoning: "", text: id, toolCalls: [],
     })
     const entries: WindowEntry[] = [assistant("first"), { _tag: "mode", mode: "read_only" }, assistant("second"), assistant("third")]
-    const render = (id: string, tail: WindowEntry[] = []) => {
+    const render = (id: string, tail: WindowEntry[] = [], tools = true) => {
       const window: WindowState = {
         ...baseWindow([...entries, ...tail]), mode: tail.length ? "full" : "read_only",
         summary: Option.some({
@@ -89,11 +89,14 @@ describe("request.ts deterministic rendering invariants", () => {
       return Effect.runPromise(buildRequest({
         host: { homeDirectory: "/home", os: "macOS", shell: "zsh", date: "2026-12-16" },
         toolsJson: "[]", model: ServingModelId.make("m"),
-        capabilities: { vision: true, tools: true, reasoning: false, contextLength: Option.some(32768) },
-        params: emptyParams, window, sessionDirectory: "/home", extra: [], tools: true,
+        capabilities: { vision: true, tools, reasoning: false, contextLength: Option.some(32768) },
+        params: emptyParams, window, sessionDirectory: "/home", extra: [], tools,
       }).pipe(Effect.provide(BunContext.layer)))
     }
     expect(visibleLogicalUnits(baseWindow(entries))[1]!.entries).toEqual(entries.slice(1, 3))
+    for (const id of ["first", "second"]) {
+      expect(JSON.stringify((await render(id, [], false)).messages)).not.toContain("Read-only mode")
+    }
     const retained = await render("first")
     expect(JSON.stringify(retained.messages).match(/Read-only mode is/g)).toHaveLength(1)
     expect(JSON.stringify(retained.messages[3])).toContain("Read-only mode is now enabled")

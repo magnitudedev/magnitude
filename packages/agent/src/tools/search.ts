@@ -49,6 +49,7 @@ const GlobInput = Schema.Struct({
 
 export const globTool = defineTool({
   name: "glob",
+  readOnly: true,
   description: () => [
     "Find files by name under a folder, newest first; letter case does not matter. Hidden folders and ignored files are skipped.",
     "Use it to locate the user's files before reading them; never ask the user for a path you can find.",
@@ -92,6 +93,7 @@ const GrepInput = Schema.Struct({
 
 export const grepTool = defineTool({
   name: "grep",
+  readOnly: true,
   description: () => [
     "Search the contents of text files for a regular expression.",
     "Results come back as `path:line: text`. Hidden folders and ignored files are skipped.",

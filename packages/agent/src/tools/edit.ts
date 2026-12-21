@@ -74,6 +74,7 @@ const nearestLines = (content: string, oldString: string) => {
 
 export const editTool = defineTool({
   name: "edit",
+  readOnly: false,
   description: () => [
     "Replace text in an existing file.",
     "`oldString` must match the file exactly and appear once; include surrounding lines to make it unique, or set `replaceAll`.",

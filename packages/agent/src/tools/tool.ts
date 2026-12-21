@@ -69,6 +69,7 @@ export const failure = (
 export type ToolRequirements = FileSystem | Path | CommandExecutor
 
 export interface Tool<Input = any> {
+  readonly readOnly: boolean
   readonly name: string
   readonly description: (shell: ShellInfo) => string
   readonly input: Schema.Schema<Input, any>

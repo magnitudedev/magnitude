@@ -11,6 +11,7 @@ const WriteInput = Schema.Struct({
 
 export const writeTool = defineTool({
   name: "write",
+  readOnly: false,
   description: () => [
     "Create a file, or replace a file's whole content. Missing folders are created.",
     "To change part of an existing file, use edit instead.",
