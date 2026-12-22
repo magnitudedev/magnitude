@@ -16,15 +16,14 @@ use magnitude_chat::{
     artifacts::{gguf_byte_bpe, gguf_templates},
     request::ImageInput,
 };
+#[cfg(feature = "executor")]
+use magnitude_executor::{image_cell_limit, MAX_IMAGE_CELLS};
 use magnitude_family_contracts::{
-    FamilyError, MarkerTokens, MediaRowAttention, ModelDefinition, ModelFamily, ModelInputAdapter,
-    Operator, PreparedModelInput, TokenPlan,
+    FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
+    PreparedModelInput, TokenPlan,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
-
-/// Upper bound on merged vision cells per image across any device.
-const MAX_IMAGE_CELLS: usize = 4096;
 
 /// How a host package selects a vision projector alongside its target GGUF.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,35 +97,6 @@ impl InputModalities {
             image: definition.vision.is_some() && family.media_placeholder(definition).is_some(),
         }
     }
-}
-
-fn host_image_cell_limit(
-    definition: &ModelDefinition,
-    launch_rows: usize,
-    device_cells: usize,
-) -> Result<usize, String> {
-    let Some(vision) = &definition.vision else {
-        return Ok(0);
-    };
-    let declared = vision.max_cells().map_err(|error| error.to_string())?;
-    let declared = usize::try_from(declared).unwrap_or(usize::MAX);
-    let bidirectional = definition.decoder.sublayers().any(|(_, sublayer)| {
-        matches!(
-            &sublayer.op,
-            Operator::Attention(attention)
-                if attention.media_rows == MediaRowAttention::Bidirectional
-        )
-    });
-    let limit = declared.min(device_cells);
-    let limit = if bidirectional {
-        limit.min(launch_rows)
-    } else {
-        limit
-    };
-    if limit == 0 {
-        return Err("the model's images encode no cells".into());
-    }
-    Ok(limit)
 }
 
 /// The package's chat and input semantics: tokenizer, templates, media
@@ -410,11 +380,14 @@ impl HostArtifacts {
             resolve_served_context(served_context, declared.decoder.context_limit)?;
         let unsupported =
             |detail: String| ResolveError::Unsupported(UnsupportedModel::unreadable(detail));
+        #[cfg(feature = "executor")]
         if let Some(launch_rows) = launch_rows {
-            let cells = host_image_cell_limit(&definition, launch_rows, MAX_IMAGE_CELLS)
-                .map_err(unsupported)?;
+            let cells = image_cell_limit(&definition, launch_rows, MAX_IMAGE_CELLS)
+                .map_err(|error| unsupported(error.to_string()))?;
             bound_images(&mut definition, cells).map_err(unsupported)?;
         }
+        #[cfg(not(feature = "executor"))]
+        let _ = launch_rows;
         let tokenizer = Arc::new(
             gguf_byte_bpe(
                 package.tokenizer(),
@@ -873,7 +846,7 @@ mod tests {
     #[cfg(feature = "executor")]
     fn a_large_image_is_resized_to_the_cells_its_device_encodes() {
         use magnitude_artifacts::{ArtifactIdentity, PackageIdentity};
-        use magnitude_executor::{image_cell_limit, max_image_cells, CPU_IMAGE_CELLS};
+        use magnitude_executor::{max_image_cells, CPU_IMAGE_CELLS};
         use magnitude_family_common::headers;
         use seismic::BackendName;
         let mut resolved = magnitude_family_qwen35::Qwen35Family

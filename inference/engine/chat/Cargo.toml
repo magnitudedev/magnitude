@@ -19,7 +19,6 @@ tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"
 
 [features]
 default = ["executor"]
-# Numerical generation option builders (`chat::generation`) for the Seismic executor.
 executor = ["magnitude-generation/executor"]
 
 [[test]]

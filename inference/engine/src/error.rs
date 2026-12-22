@@ -4,20 +4,19 @@
 //! classified into the distinctions a host must act on. Every value here is
 //! serializable, so a cause and its retry meaning survive the worker boundary.
 
-#[cfg(feature = "executor")]
-use magnitude_executor::platform::{
-    DeviceRequest, MemoryPolicyError, PlatformError, SelectionError,
-};
-#[cfg(feature = "executor")]
-use magnitude_executor::{CatalogError, CatalogFailure, GraphError, PlanError};
 pub use magnitude_artifacts::{UnsupportedReason, WeightTypeCount};
 use magnitude_family_contracts::FamilyError;
-#[cfg(feature = "executor")]
-use seismic::ResolveError as SeismicResolveError;
-#[cfg(feature = "executor")]
-use seismic::StoreIdentity;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+#[cfg(feature = "executor")]
+use {
+    magnitude_executor::platform::{
+        DeviceRequest, MemoryPolicyError, PlatformError, SelectionError,
+    },
+    magnitude_executor::{CatalogError, CatalogFailure, GraphError, PlanError},
+    seismic::{ResolveError as SeismicResolveError, StoreIdentity},
+};
 
 /// Why a loaded model stopped serving.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

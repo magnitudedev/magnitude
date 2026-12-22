@@ -1,83 +1,68 @@
 //! Family-neutral request-local progress. The executor prepares numerical rows;
 //! generation accepts them independently after shared physical completion.
-#[cfg(feature = "executor")]
-mod acceptance;
+macro_rules! cfg_executor {
+    ($($item:item)*) => {
+        $(#[cfg(feature = "executor")] $item)*
+    };
+}
+
 mod controls;
-#[cfg(feature = "executor")]
-mod decode_pass_plan;
-#[cfg(feature = "executor")]
-mod dflash;
-#[cfg(feature = "executor")]
-mod draft_budget;
-#[cfg(feature = "executor")]
-mod draft_control;
-#[cfg(feature = "executor")]
-mod draft_transition;
-#[cfg(feature = "executor")]
-mod front;
-#[cfg(feature = "executor")]
-mod method;
-#[cfg(feature = "executor")]
-mod mtp;
-#[cfg(feature = "executor")]
-mod plain;
-#[cfg(feature = "executor")]
-mod round;
-#[cfg(feature = "executor")]
-mod shaping;
-#[cfg(feature = "executor")]
-mod suffix;
-#[cfg(feature = "executor")]
-pub use acceptance::accept_prefix;
 pub use controls::{EndOfGeneration, ReasoningBudget};
-#[cfg(feature = "executor")]
-pub use decode_pass_plan::{
-    AcceptanceProfile, BatchPlanCandidate, BranchPrediction, ComputePricing, DecodePassPlan,
-    DecodePassScorer, DraftBudgetPlan, DrafterSpec, FrontCreditModel, HorizonLimits,
-    PassCommitment, PassCostModel, PassId, PassOutcome, PassOutcomeTracker, PassPricing,
-    PassShape, PredictionJudgment, PredictionRole, RowMissPricing, SealedBatch, TargetTimingKey,
-    seal_batch_plans,
-};
-#[cfg(feature = "executor")]
-pub use dflash::DFlash;
-#[cfg(feature = "executor")]
-pub use draft_budget::{DraftBudget, DraftPolicy};
-#[cfg(feature = "executor")]
-pub use draft_control::{
-    DraftController, DraftDecision, DraftLoad, DraftOutlook, DraftRegimeId, DraftRuntimeStats,
-    DraftSummary, RoundChoice, TargetRegimeId, TimedLaunch, share_rows,
-};
-#[cfg(feature = "executor")]
-pub use draft_transition::{
-    CATCH_UP_ROWS, DraftHeadCall, DraftHistory, DraftRoundState, DraftTargetTransition,
-};
 pub use magnitude_artifacts::{BoundaryRule, InputLayout, InputSpan, PromptCoordinates, TokenId};
-#[cfg(feature = "executor")]
-pub use magnitude_executor::{
-    Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming, RequestId, Sampling,
-    SelectSpec, Shaping, WorkKind,
-};
-#[cfg(feature = "executor")]
-use magnitude_executor::{AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior, TwoRowDecode};
-#[cfg(feature = "executor")]
-pub use method::{
-    CheckpointCompatibility, DevicePriming, DraftCheckpoint, FrontEntry, Method, MethodCheckpoint,
-    MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements, MethodState, Propose,
-    Verification,
-};
-#[cfg(feature = "executor")]
-pub use mtp::{drafted_chain, Mtp};
-#[cfg(feature = "executor")]
-pub use plain::Plain;
-#[cfg(feature = "executor")]
-pub use round::{MethodUpdate, RoundAcceptance, RoundForward, RoundState};
-#[cfg(feature = "executor")]
-pub use shaping::{selection_history, verification_selects, HISTORY_WIDTH};
-#[cfg(feature = "executor")]
-use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
-#[cfg(feature = "executor")]
-use std::sync::Mutex;
+
+cfg_executor! {
+    mod acceptance;
+    mod decode_pass_plan;
+    mod dflash;
+    mod draft_budget;
+    mod draft_control;
+    mod draft_transition;
+    mod front;
+    mod method;
+    mod mtp;
+    mod plain;
+    mod round;
+    mod shaping;
+    mod suffix;
+
+    pub use acceptance::accept_prefix;
+    pub use decode_pass_plan::{
+        AcceptanceProfile, BatchPlanCandidate, BranchPrediction, ComputePricing, DecodePassPlan,
+        DecodePassScorer, DraftBudgetPlan, DrafterSpec, FrontCreditModel, HorizonLimits,
+        PassCommitment, PassCostModel, PassId, PassOutcome, PassOutcomeTracker, PassPricing,
+        PassShape, PredictionJudgment, PredictionRole, RowMissPricing, SealedBatch,
+        TargetTimingKey, seal_batch_plans,
+    };
+    pub use dflash::DFlash;
+    pub use draft_budget::{DraftBudget, DraftPolicy};
+    pub use draft_control::{
+        DraftController, DraftDecision, DraftLoad, DraftOutlook, DraftRegimeId, DraftRuntimeStats,
+        DraftSummary, RoundChoice, TargetRegimeId, TimedLaunch, share_rows,
+    };
+    pub use draft_transition::{
+        CATCH_UP_ROWS, DraftHeadCall, DraftHistory, DraftRoundState, DraftTargetTransition,
+    };
+    pub use magnitude_executor::{
+        Demand, FeatureReader, FeatureRef, FrontGrant, LaunchDuration, Operation, Priming,
+        RequestId, Sampling, SelectSpec, Shaping, WorkKind,
+    };
+    use magnitude_executor::{
+        AheadVerdict, ChainEntry, Guess, GuessKind, PhysicalDecision, Rows, StreamedVerifyPrior,
+        TwoRowDecode,
+    };
+    pub use method::{
+        CheckpointCompatibility, DevicePriming, DraftCheckpoint, FrontEntry, Method,
+        MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects, MethodRequirements,
+        MethodState, Propose, Verification,
+    };
+    pub use mtp::{drafted_chain, Mtp};
+    pub use plain::Plain;
+    pub use round::{MethodUpdate, RoundAcceptance, RoundForward, RoundState};
+    pub use shaping::{selection_history, verification_selects, HISTORY_WIDTH};
+    use std::collections::{BTreeSet, VecDeque};
+    use std::sync::Mutex;
+}
 
 /// Whether another request may reuse a generation's intermediate prefixes,
 /// and with whom.

@@ -13,9 +13,6 @@ tracing.workspace = true
 
 [features]
 default = ["executor"]
-# Executor-coupled decoding, speculative drafting, and round transitions.
-# Disable with `default-features = false` for host-only generation contracts
-# (`Constraint`, `EndOfGeneration`, `FinishReason`, `OutputToken`, `DetailedUsage`).
 executor = ["dep:magnitude-cost-model", "dep:magnitude-executor"]
 
 [dev-dependencies]
