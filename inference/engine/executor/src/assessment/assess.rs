@@ -4816,4 +4816,106 @@ pub(crate) mod tests {
             assert!(state.caches.is_empty());
         });
     }
+
+    /// Issue #808 regression test: `ContextBoundsCacheScope` reuses
+    /// `FamilyLayouts` across `context_limit` probes during `served_tier`
+    /// bisection. On windowed + pooled-indexer models (DeepSeek-V4.1-Flash),
+    /// probing `32K` (`tile_tag = 0`) and then `262K` (`tile_tag >= 2`) inside
+    /// one `ContextBoundsCacheScope` must not hit stale `32K` layouts or fail
+    /// with `has no certified layout`.
+    #[test]
+    fn issue_808_context_bounds_cache_scope_windowed_pooled_indexer_across_tile_boundary() {
+        use crate::operators::attention::tests::selected::{CompressedForm, compressed};
+        use crate::platform::GraphPricing;
+        use crate::ResourceLimits;
+
+        let reports = seismic::fixtures::strix_halo_windows();
+        let topology = seismic::fixtures::topology(&reports);
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Vulkan)
+            .unwrap()
+            .clone();
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 120 << 30),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device = crate::platform::selected(
+            &topology,
+            &status,
+            &release,
+            info,
+            GraphPricing::Measured(seismic::GraphCost::None),
+        );
+
+        let (mut definition, manifest) = compressed(CompressedForm::FullAndReuse);
+        definition.decoder.context_limit = 524_288;
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            ..LIMITS
+        };
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        let structure = StructuralCharge::of(&definition, &draft).unwrap();
+        assert!(
+            structure.context_sensitive_graphs,
+            "windowed + pooled-indexer model must be context-sensitive"
+        );
+
+        let cold_262k = {
+            let cold_structure = StructuralCharge::of(&definition, &draft).unwrap();
+            let bounds = cold_structure
+                .context_bounds(&definition, &draft, 262_144)
+                .unwrap();
+            (
+                bounds.graph().target.charge.workspace_bytes,
+                bounds.graph().target.prefill_arena.clone(),
+            )
+        };
+
+        let _scope = ContextBoundsCacheScope::enter();
+        // First probe 32K (tile_tag = 0), populating the transient cache scope.
+        let bounds_32k = structure
+            .context_bounds(&definition, &draft, 32_768)
+            .expect("32K probe must succeed");
+        // Next probe 262K (tile_tag = 2), reusing the 32K transient cache.
+        let bounds_262k = structure
+            .context_bounds(&definition, &draft, 262_144)
+            .expect("262K probe reusing 32K ContextBoundsCacheScope must not fail with missing layout");
+
+        assert_eq!(bounds_262k.graph().target.charge.workspace_bytes, cold_262k.0);
+        assert_eq!(bounds_262k.graph().target.prefill_arena, cold_262k.1);
+        assert!(
+            *bounds_262k
+                .graph()
+                .target
+                .prefill_arena
+                .at(crate::planning::PassLaunches::FLOOR)
+                > *bounds_32k
+                    .graph()
+                    .target
+                    .prefill_arena
+                    .at(crate::planning::PassLaunches::FLOOR),
+            "262K prefill arena must reflect larger pooled-indexer workspace than 32K"
+        );
+    }
 }

@@ -114,7 +114,7 @@ pub(super) enum BlockIndexerTiling {
 }
 
 impl BlockIndexerTiling {
-    fn derive(geometry: &Decoder, state: &StateResourcePlan, block_index: usize) -> Result<Option<Self>, String> {
+    pub(super) fn derive(geometry: &Decoder, state: &StateResourcePlan, block_index: usize) -> Result<Option<Self>, String> {
         use crate::operators::attention::{self as attn, selection::IndexerRowTiling};
         use crate::operators::{Mixer, paired_block};
         use magnitude_family_contracts::SublayerIndex;
@@ -1253,9 +1253,6 @@ pub(super) struct FamilyOutline {
     /// (`Self::untapped`), which a decode launch's pins hold beside its
     /// tapped ones.
     pub(super) untapped_rows: u64,
-    /// Per-block sparse-indexer row-tiling geometry (`None` when the block has
-    /// no own sparse indexer).
-    pub(super) tiling: Vec<Option<BlockIndexerTiling>>,
 }
 
 impl FamilyOutline {
@@ -1306,9 +1303,6 @@ impl FamilyOutline {
             limits.chain_capacity.get() > 1,
         )?;
         let shapes = block_graph_shapes(load, geometry, state, &tapped, &carries, residual, &served)?;
-        let tiling = (0..geometry.blocks.len())
-            .map(|index| BlockIndexerTiling::derive(geometry, state, index))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             backend,
             row_classes,
@@ -1335,14 +1329,15 @@ impl FamilyOutline {
             tap_width,
             residual,
             untapped_rows: limits.decode_rows(),
-            tiling,
         })
     }
 
     /// Structural tile tag (`0` when untiled, `chunks > 1` when row-tiled) for
     /// `block` at `(rows, scored, stage)`.
     pub(super) fn tile_tag(&self, block: usize, rows: u64, scored: bool, stage: Stage) -> u64 {
-        self.tiling[block].map_or(0, |tiling| tiling.tile_tag(rows, scored, stage))
+        self.shapes[block]
+            .tiling()
+            .map_or(0, |tiling| tiling.tile_tag(rows, scored, stage))
     }
 
     /// Block-aware topology key (matching `class_topology` for untiled and

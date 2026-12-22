@@ -7,9 +7,10 @@ use super::{
     },
     certify::{TargetFamilyCertificate, certify_target_family},
     classes::{
-        BlockGraphEnumeration, BlockListings, BlockOutputScales, BlockServed, Holder, LaunchControlLayout,
-        Passes, ServedForm, StagedClass, binding_key, block_sealed_stages, block_stages, carried_forms, chained_once_runs, decode_launch, enumerate_block_graphs, LaunchRuns, once_class,
-        slot_selection,
+        BlockGraphEnumeration, BlockIndexerTiling, BlockListings, BlockOutputScales, BlockServed,
+        Holder, LaunchControlLayout, Passes, ServedForm, StagedClass, binding_key,
+        block_sealed_stages, block_stages, carried_forms, chained_once_runs, decode_launch,
+        enumerate_block_graphs, LaunchRuns, once_class, slot_selection,
     },
     entry::{
         EntryTokens, PerLayerEntryGraphSource, PreparedPerLayerEntryGraph,
@@ -170,6 +171,7 @@ impl SealReport {
 struct BlockStateShape {
     bank: Option<Option<Vec<ComponentSpec>>>,
     history: Option<(usize, u32, u32, usize, CodecSpec)>,
+    pooled: Option<((usize, u32), Option<(usize, u32)>)>,
 }
 
 /// Typed equivalent of `PairedBlock::shape_key` (`block_graph_shapes`):
@@ -396,6 +398,10 @@ pub(super) struct BlockGraphShape {
     /// How the block is served (`ServedForm::of_blocks`), which decides the
     /// stages it is sealed in and what its streamed layer's graphs build.
     served: ServedForm,
+    /// Sparse-indexer row-tiling geometry (`None` when the block has no own
+    /// sparse indexer), owned here so `FamilyOutline::tile_tag` and
+    /// `FamilyLayouts` share one authoritative tiling key.
+    tiling: Option<BlockIndexerTiling>,
     /// (sublayer, branch) of each role, its resident element, shape and
     /// accumulator-scale port extent.
     weights: Vec<((u32, Option<u32>), WeightKind, Element, WeightDims, u64)>,
@@ -419,6 +425,11 @@ impl BlockGraphShape {
     /// How the block is served (`ServedForm::of_blocks`).
     pub(super) fn served(&self) -> ServedForm {
         self.served
+    }
+
+    /// Sparse-indexer row-tiling geometry, if this block owns a sparse indexer.
+    pub(super) fn tiling(&self) -> Option<BlockIndexerTiling> {
+        self.tiling
     }
 
     /// The feed-forward-only key that governs `OnceStage::Pass` and
@@ -451,8 +462,10 @@ impl BlockGraphShape {
         (self.carries.carry_in.is_some(), self.carries.carry_out.is_some()).hash(&mut h);
         self.banked.is_some().hash(&mut h);
         self.served.hash(&mut h);
+        self.tiling.hash(&mut h);
         self.weights.hash(&mut h);
         self.state.history.hash(&mut h);
+        self.state.pooled.hash(&mut h);
         self.state.bank.as_ref().map(|b| b.as_ref().map(Vec::len)).hash(&mut h);
         std::mem::discriminant(&self.geometry.mixer).hash(&mut h);
         self.geometry.mixer_output_epsilon.hash(&mut h);
@@ -1157,7 +1170,31 @@ pub(super) fn block_graph_shapes(
                 ))
             }
         };
-        let state = BlockStateShape { bank: bank_state, history };
+        let pooled = match paired.mixer {
+            Mixer::Attention(operator) => match operators::attention::picked_source(operator)
+                .map_err(|error| error.to_string())?
+            {
+                None => None,
+                Some(picked) => {
+                    let source = picked.pooled(block_u32);
+                    let (window, plane) = state
+                        .target_state()
+                        .pooled_history(source.block, source.part)
+                        .ok_or("an index-list source has no pooled history")?;
+                    Some((
+                        (plane.rows, plane.slab_rows),
+                        window.map(|window| (window.rows, window.slab_rows)),
+                    ))
+                }
+            },
+            _ => None,
+        };
+        let state_shape = BlockStateShape {
+            bank: bank_state,
+            history,
+            pooled,
+        };
+        let tiling = BlockIndexerTiling::derive(geometry, state, index)?;
         let geometry_shape = block_geometry_shape(
             &paired,
             load.vision().is_some(),
@@ -1174,7 +1211,7 @@ pub(super) fn block_graph_shapes(
         shapes.push(BlockGraphShape {
             geometry: geometry_shape,
             weights,
-            state,
+            state: state_shape,
             widens_streams: index == 0
                 && StreamsGeometry::of(geometry)
                     .map_err(|error| error.to_string())?
@@ -1186,6 +1223,7 @@ pub(super) fn block_graph_shapes(
             sets_step: bank.zip(bank_layer).is_some_and(|(bank, layer)| bank.sets_step(layer)),
             banked: banked_layer_for(bank, bank_layer)?,
             served: served[index],
+            tiling,
             carries: carries[index],
         });
     }
@@ -2553,23 +2591,42 @@ mod state_shape_tests {
         let base = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 256, 18, bf16)),
+            pooled: None,
         };
         let different_page_rows = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 512, 18, bf16)),
+            pooled: None,
         };
         let different_span_limit = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 256, 32, bf16)),
+            pooled: None,
         };
         let different_codec = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 256, 18, f16)),
+            pooled: None,
+        };
+        let pooled_small = BlockStateShape {
+            pooled: Some(((16_384, 1024), Some((128, 128)))),
+            ..base.clone()
+        };
+        let pooled_large = BlockStateShape {
+            pooled: Some(((131_072, 1024), Some((128, 128)))),
+            ..base.clone()
+        };
+        let pooled_no_window = BlockStateShape {
+            pooled: Some(((16_384, 1024), None)),
+            ..base.clone()
         };
         assert_eq!(base, base.clone());
         assert_ne!(base, different_page_rows);
         assert_ne!(base, different_span_limit);
         assert_ne!(base, different_codec);
+        assert_ne!(base, pooled_small);
+        assert_ne!(pooled_small, pooled_large);
+        assert_ne!(pooled_small, pooled_no_window);
     }
 }
 

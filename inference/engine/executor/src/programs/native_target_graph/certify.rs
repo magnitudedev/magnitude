@@ -3475,4 +3475,150 @@ mod cache_scope_tests {
         .expect("certifying >65,535 distinct graphed layouts must not overflow u16");
         assert_eq!(checked.group_demand.most(), pass);
     }
+
+    /// Regression for issue #808: on windowed + pooled-indexer models (like
+    /// DeepSeek-V4.1-Flash), `LayerRef::Target(block)` is a context-invariant
+    /// 128-row sliding window while the pooled history and sparse-indexer row
+    /// tiling grow with `context_limit`. Reusing `FamilyLayouts` via
+    /// `certify_with_cache` across `32K` (`tile_tag = 0`) and `262K`
+    /// (`tile_tag >= 2`, crossing `INDEXER_SCORE_TILE_BUDGET_BYTES`) must
+    /// distinguish both `BlockStateShape::pooled` and `BlockGraphShape::tiling`
+    /// instead of hitting a stale `32K` layout and failing with
+    /// `has no certified layout`.
+    #[test]
+    fn certify_with_cache_handles_windowed_pooled_indexer_across_tile_boundary() {
+        use super::super::classes::FamilyOutline;
+        use super::{CheckedTargetFamily, checked_target_family};
+        use crate::operators::attention::tests::selected::{CompressedForm, SMALL_POOL, compressed};
+        use crate::operators::routed::split::{RunStage, Stage};
+        use crate::{
+            ComponentSelection, ExecutionPath, ModelLoadPlan, PassLaunches, PlannedMethod,
+            ResourceCapacity, ResourceLimits, ResourcePlanner, resident_layout,
+        };
+        use magnitude_state::KvCodec;
+        use std::num::NonZeroUsize;
+
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            ..crate::planning::fixtures::LIMITS
+        };
+        let capacity = ResourceCapacity {
+            domain_bytes: 32u64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let backend = BackendName::Metal;
+        let pass = PassLaunches::new(NonZeroUsize::MIN);
+
+        for form in [CompressedForm::FullAndReuse, SMALL_POOL] {
+            let (mut def_small, manifest) = compressed(form);
+            def_small.decoder.context_limit = 32_768;
+            let mut def_large = def_small.clone();
+            def_large.decoder.context_limit = 262_144;
+
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &def_small,
+                ComponentSelection { head: false, vision: false },
+                resident_layout(ExecutionPath::Native, backend),
+                PlannedMethod::Plain,
+                limits,
+            )
+            .unwrap();
+            let state_small = ResourcePlanner::state_plan(
+                &def_small,
+                &load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+                capacity,
+            )
+            .unwrap();
+            let state_large = ResourcePlanner::state_plan(
+                &def_large,
+                &load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+                capacity,
+            )
+            .unwrap();
+            let plan_small = load.program_plan(&def_small, KvCodec::Dense).unwrap();
+            let plan_large = load.program_plan(&def_large, KvCodec::Dense).unwrap();
+
+            let outline_small = FamilyOutline::of(
+                backend,
+                &load,
+                &def_small.decoder,
+                &state_small,
+                plan_small.target(),
+                limits,
+            )
+            .unwrap();
+            let outline_large = FamilyOutline::of(
+                backend,
+                &load,
+                &def_large.decoder,
+                &state_large,
+                plan_large.target(),
+                limits,
+            )
+            .unwrap();
+            assert_eq!(
+                outline_small.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)),
+                0,
+                "{form:?}: 32K must be untiled (tile_tag = 0)"
+            );
+            assert!(
+                outline_large.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)) >= 2,
+                "{form:?}: 262K must cross INDEXER_SCORE_TILE_BUDGET_BYTES (tile_tag >= 2)"
+            );
+            assert_ne!(
+                outline_small.shapes[0], outline_large.shapes[0],
+                "{form:?}: block 0 shape must distinguish 32K vs 262K pooled state and tiling"
+            );
+            assert_ne!(
+                outline_small.shapes[1], outline_large.shapes[1],
+                "{form:?}: block 1 shape must distinguish 32K vs 262K pooled state"
+            );
+
+            let small_checked = checked_target_family(
+                backend,
+                &load,
+                &def_small.decoder,
+                &state_small,
+                plan_small.target(),
+                limits,
+                pass,
+            )
+            .unwrap();
+            let reused_large = CheckedTargetFamily::certify_with_cache(
+                &small_checked.cache_handle(),
+                backend,
+                &load,
+                &def_large.decoder,
+                &state_large,
+                plan_large.target(),
+                limits,
+                pass,
+            )
+            .unwrap_or_else(|err| {
+                panic!("{form:?}: certify_with_cache failed across 32K -> 262K tile transition: {err}")
+            });
+            let cold_large = checked_target_family(
+                backend,
+                &load,
+                &def_large.decoder,
+                &state_large,
+                plan_large.target(),
+                limits,
+                pass,
+            )
+            .unwrap();
+            assert_eq!(reused_large.resources.storage, cold_large.resources.storage);
+            assert_eq!(reused_large.prefill_arena, cold_large.prefill_arena);
+            assert_eq!(reused_large.group_demand, cold_large.group_demand);
+        }
+    }
 }
