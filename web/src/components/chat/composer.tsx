@@ -15,12 +15,11 @@ import { SavedFileChip, userPartsText } from "./transcript"
 import { useOpenInPanel } from "../panel/state"
 import { matchingSkills, usePickableSkills } from "./skills"
 import { appendPosition, insertMention, mentionAtCaret, mentionSegments, mentionsAfterInsert, shiftMentions, skillQueryAt } from "./mentions"
+import { MESSAGE_CHARS, clipboardImageFiles, shouldInterceptDrop } from "./paste"
 
 const TEXT_TYPES = /^(text\/|application\/(json|xml|javascript|x-yaml|toml|x-sh))/
 const TEXT_EXTENSIONS = /\.(txt|md|markdown|csv|tsv|json|ya?ml|toml|xml|html?|css|js|jsx|ts|tsx|py|rb|go|rs|java|c|h|cpp|hpp|sh|zsh|ini|cfg|log|sql)$/i
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"] as const
-
-const MESSAGE_CHARS = 1_048_576
 
 const unsearched: Atom.Atom<{ readonly result: Result.Result<{ readonly candidates: ReadonlyArray<MentionCandidate> }, unknown> }> = Atom.make({
   result: Result.initial<{ readonly candidates: ReadonlyArray<MentionCandidate> }, unknown>(),
@@ -354,9 +353,11 @@ export function Composer({
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={(event) => {
-          event.preventDefault()
           setDragging(false)
-          if (event.dataTransfer.files.length > 0) void addFiles(event.dataTransfer.files)
+          if (shouldInterceptDrop(event.dataTransfer)) {
+            event.preventDefault()
+            void addFiles(event.dataTransfer.files)
+          }
         }}
         data-dragging={dragging}
         data-attached={pending.length > 0}
@@ -449,7 +450,7 @@ export function Composer({
             onScroll={(event) => { if (backdrop.current) backdrop.current.scrollTop = event.currentTarget.scrollTop }}
             onPaste={(event) => {
               // Office copies text with a picture of it beside; text that comes with a picture is pasted as text.
-              const images = [...event.clipboardData.files].filter((file) => file.type.startsWith("image/"))
+              const images = clipboardImageFiles(event.clipboardData)
               const pasted = event.clipboardData.getData("text/plain")
               // The message box holds at most MESSAGE_CHARS, and would silently drop the rest of a long log.
               const replaced = event.currentTarget.selectionEnd - event.currentTarget.selectionStart
