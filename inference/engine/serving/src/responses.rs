@@ -33,6 +33,7 @@ use magnitude_chat::{ChatInput, EndOfGeneration, GenerationRequest, ReasoningInt
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use utoipa::openapi::Ref;
 use utoipa::openapi::schema::AnyOfBuilder;
 use utoipa::{PartialSchema, ToSchema};
@@ -718,12 +719,19 @@ enum ProjectedItem {
     ToolCall(ProjectedToolCall),
 }
 
+/// The longest a started response stream goes without an event. Codex abandons
+/// a stream, over SSE and WebSocket alike, after five minutes without one, and
+/// counts neither SSE comments nor WebSocket pings. A long prefill, and all of
+/// a compaction, have nothing of their own to send for longer than that.
+const LONGEST_SILENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) struct StreamProjector {
     id: String,
     message_id: String,
     created_at: u64,
     model: String,
     sender: mpsc::Sender<Map<String, Value>>,
+    last_sent: Instant,
     next_output_index: usize,
     reasoning: Option<ProjectedText>,
     message: Option<ProjectedText>,
@@ -751,6 +759,7 @@ impl StreamProjector {
             created_at,
             model,
             sender,
+            last_sent: Instant::now(),
             next_output_index: 0,
             reasoning: None,
             message: None,
@@ -789,15 +798,22 @@ impl StreamProjector {
     }
 
     async fn send(
-        &self,
+        &mut self,
         event_type: &'static str,
         mut data: Map<String, Value>,
     ) -> Result<(), Disconnected> {
         data.insert("type".into(), Value::String(event_type.into()));
-        self.sender.send(data).await.map_err(|_| Disconnected)
+        self.sender.send(data).await.map_err(|_| Disconnected)?;
+        self.last_sent = Instant::now();
+        Ok(())
     }
 
-    async fn created(&self) -> Result<(), Disconnected> {
+    /// Resolves once nothing was sent for [`LONGEST_SILENCE`].
+    async fn silent(&self) {
+        tokio::time::sleep_until(self.last_sent + LONGEST_SILENCE).await;
+    }
+
+    async fn created(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.created",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -805,7 +821,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn in_progress(&self) -> Result<(), Disconnected> {
+    async fn in_progress(&mut self) -> Result<(), Disconnected> {
         self.send(
             "response.in_progress",
             json_object! { "response": self.base("in_progress", Value::Array(Vec::new())) },
@@ -813,7 +829,7 @@ impl StreamProjector {
         .await
     }
 
-    async fn progress(&self, progress: Progress) -> Result<(), Disconnected> {
+    async fn progress(&mut self, progress: Progress) -> Result<(), Disconnected> {
         self.send(
             "response.magnitude_progress",
             json_object! { "response_id": self.id, "progress": progress_value(progress) },
@@ -1156,7 +1172,7 @@ impl StreamProjector {
         Ok(())
     }
 
-    async fn fail(&self, error: &ApiErrorBody) {
+    async fn fail(&mut self, error: &ApiErrorBody) {
         let mut response = self.base("failed", Value::Array(Vec::new()));
         response["error"] = serde_json::to_value(error).expect("error body serializes");
         let _ = self
@@ -2025,7 +2041,7 @@ pub(crate) async fn start_response_stream(
     )
     .await?
     .map_err(|error| ApiError::from(error).with_param("model"))?;
-    let projector = StreamProjector::new(
+    let mut projector = StreamProjector::new(
         id.clone(),
         created_at,
         bound.model,
@@ -2063,6 +2079,12 @@ async fn project(
             None => tokio::select! {
                 biased;
                 () = shutdown_triggered(&mut shutdown) => return,
+                () = projector.silent() => {
+                    if projector.in_progress().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 event = stream.next() => event,
                 () = projector.sender.closed() => return,
             },
