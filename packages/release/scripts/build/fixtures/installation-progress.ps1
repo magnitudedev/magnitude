@@ -4,6 +4,13 @@ $parseErrors = $null
 $tokens = $null
 $tree = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
+# Match `irm ... | iex` / `[scriptblock]::Create((irm ...))`: UTF8.GetString preserves a leading BOM,
+# which must NOT be present or PowerShell throws `Unexpected attribute 'CmdletBinding'`.
+$rawBytes = [IO.File]::ReadAllBytes($Installer)
+if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
+  throw 'install.ps1 must not start with a UTF-8 BOM.'
+}
+[void][scriptblock]::Create([Text.Encoding]::UTF8.GetString($rawBytes))
 $source = [IO.File]::ReadAllText($Installer)
 $start = $source.IndexOf('# Keep status off the success stream.')
 $end = $source.IndexOf('function Assert-Publisher', $start)

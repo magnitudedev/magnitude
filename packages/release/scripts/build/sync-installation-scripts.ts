@@ -46,12 +46,23 @@ export const hasPowershellSignature = (content: string): boolean =>
 export const hasWindowsCrlf = (content: string): boolean =>
   content.includes("\r\n") && !/(?<!\r)\n/.test(content)
 
+export const hasUtf8Bom = (content: string): boolean => content.startsWith("\uFEFF")
+
+export const isAsciiOnly = (content: string): boolean => !/[^\x00-\x7f]/.test(content)
+
+const isValidSignedPs1 = (content: string): boolean =>
+  hasPowershellSignature(content) && hasWindowsCrlf(content) && !hasUtf8Bom(content) && isAsciiOnly(content)
+
 export type SyncInstallationScriptsResult =
   | { readonly status: "skipped-prerelease"; readonly changed: readonly [] }
   | { readonly status: "up-to-date"; readonly changed: readonly [] }
   | { readonly status: "synced"; readonly changed: readonly ("install.sh" | "install.ps1")[]; readonly commit: string }
 
 const fail = (message: string) => Effect.fail(new SyncInstallationScriptsError({ message }))
+
+/** Decode UTF-8 without stripping a leading BOM (unlike `@effect/platform`'s TextDecoder-backed `readFileString`). */
+const readUtf8Raw = (fs: FileSystem.FileSystem, path: string) =>
+  fs.readFile(path).pipe(Effect.map((bytes) => Buffer.from(bytes).toString("utf8")))
 
 const runCommandRaw = (command: string, args: readonly string[], cwd?: string) =>
   Effect.try({
@@ -85,6 +96,59 @@ const resolvePosixShell = (): string => {
   }
   return "sh"
 }
+
+const assertPowershellInvariants = (content: string, label: string, signed: boolean) => {
+  if (/@MAGNITUDE_[A-Z_]+@/.test(content)) {
+    return fail(`${label} still contains an unreplaced @MAGNITUDE_ placeholder`)
+  }
+  if (hasUtf8Bom(content)) {
+    return fail(`${label} contains a UTF-8 BOM, which breaks irm | iex and [scriptblock]::Create((irm ...))`)
+  }
+  if (!isAsciiOnly(content)) {
+    return fail(`${label} contains non-ASCII characters`)
+  }
+  if (signed) {
+    if (!hasPowershellSignature(content)) {
+      return fail(`${label} is missing its Authenticode signature block`)
+    }
+    if (!hasWindowsCrlf(content)) {
+      return fail(`${label} does not have CRLF line endings`)
+    }
+  }
+  return Effect.void
+}
+
+const validatePowershellScriptblockSyntax = (scriptPath: string) =>
+  Effect.try({
+    try: () => {
+      if (process.platform !== "win32") return
+      // Decode raw bytes with UTF8.GetString (which preserves any leading U+FEFF BOM,
+      // matching `Invoke-RestMethod` / `irm`) and parse via `[scriptblock]::Create(...)`.
+      const command =
+        "$ErrorActionPreference = 'Stop'; " +
+        "$raw = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($env:MAGNITUDE_PS1_CHECK_PATH)); " +
+        "[void][scriptblock]::Create($raw)"
+      execFileSync(
+        "powershell.exe",
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+        {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, MAGNITUDE_PS1_CHECK_PATH: scriptPath },
+        },
+      )
+    },
+    catch: (error) => {
+      const detail = error instanceof Error && "stderr" in error && typeof error.stderr === "string" && error.stderr.trim()
+        ? error.stderr.trim()
+        : error instanceof Error
+          ? error.message
+          : String(error)
+      return new SyncInstallationScriptsError({
+        message: `install.ps1 failed PowerShell [scriptblock]::Create parse check: ${detail}`,
+      })
+    },
+  })
 
 const validateUnixShellSyntax = (shell: string) =>
   Effect.try({
@@ -147,6 +211,7 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
       return yield* fail("Rendered install.sh contains CR line endings")
     }
     yield* validateUnixShellSyntax(shell)
+    yield* assertPowershellInvariants(powershell, "Rendered install.ps1", false)
 
     const publicDir = join(options.landingRepo, "public")
     if (!(yield* fs.exists(publicDir))) {
@@ -155,8 +220,8 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
 
     const shellPath = join(publicDir, "install.sh")
     const powershellPath = join(publicDir, "install.ps1")
-    const currentShell = (yield* fs.exists(shellPath)) ? yield* fs.readFileString(shellPath) : undefined
-    const currentPowershell = (yield* fs.exists(powershellPath)) ? yield* fs.readFileString(powershellPath) : undefined
+    const currentShell = (yield* fs.exists(shellPath)) ? yield* readUtf8Raw(fs, shellPath) : undefined
+    const currentPowershell = (yield* fs.exists(powershellPath)) ? yield* readUtf8Raw(fs, powershellPath) : undefined
 
     const changed: ("install.sh" | "install.ps1")[] = []
     const headShellBlob = yield* readOptionalGitBlob(options.landingRepo, "HEAD:public/install.sh")
@@ -165,38 +230,33 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
       yield* Effect.sync(() => chmodSync(shellPath, 0o755))
       changed.push("install.sh")
     }
+    const signedPs1 = options.signWindowsScript !== undefined
     const desiredPs1Body = stripPowershellSignature(powershell)
     const currentPs1Body = currentPowershell === undefined ? undefined : stripPowershellSignature(currentPowershell)
-    const headPs1Blob = options.signWindowsScript !== undefined
-      ? yield* readOptionalGitBlob(options.landingRepo, "HEAD:public/install.ps1")
-      : undefined
-    const needsPs1SignUpgrade = options.signWindowsScript !== undefined && (
+    const headPs1Blob = yield* readOptionalGitBlob(options.landingRepo, "HEAD:public/install.ps1")
+    const needsPs1SignUpgrade = signedPs1 && (
       currentPowershell === undefined ||
-      !hasPowershellSignature(currentPowershell) ||
-      !hasWindowsCrlf(currentPowershell) ||
-      (headPs1Blob !== undefined && (!hasPowershellSignature(headPs1Blob) || !hasWindowsCrlf(headPs1Blob)))
+      !isValidSignedPs1(currentPowershell) ||
+      (headPs1Blob !== undefined && !isValidSignedPs1(headPs1Blob))
     )
-    const ps1Changed = options.signWindowsScript !== undefined
+    const ps1Changed = signedPs1
       ? currentPs1Body !== desiredPs1Body || needsPs1SignUpgrade
-      : currentPowershell !== powershell
+      : currentPowershell !== powershell || headPs1Blob !== powershell
 
     if (ps1Changed) {
       if (options.signWindowsScript !== undefined) {
-        // UTF-8 with BOM + CRLF ensures Windows PowerShell 5.1's Authenticode SIP hashes
-        // the exact bytes consistently and preserves signature validity across checkouts.
-        const signable = `\uFEFF${powershell.replace(/\r?\n/g, "\r\n")}`
+        // Pure ASCII + CRLF with NO UTF-8 BOM: Windows PowerShell 5.1 and PowerShell 7
+        // hash and verify ASCII Authenticode signatures identically without a BOM, while
+        // a leading UTF-8 BOM breaks `irm ... | iex` and `[scriptblock]::Create((irm ...))`.
+        const signable = powershell.replace(/\r?\n/g, "\r\n")
         yield* fs.writeFileString(powershellPath, signable, { mode: 0o644 })
         yield* options.signWindowsScript(powershellPath)
-        const signedContent = yield* fs.readFileString(powershellPath)
-        if (!hasPowershellSignature(signedContent)) {
-          return yield* fail("Signed install.ps1 is missing its Authenticode signature block")
-        }
-        if (!hasWindowsCrlf(signedContent)) {
-          return yield* fail("Signed install.ps1 does not have CRLF line endings")
-        }
+        const signedContent = yield* readUtf8Raw(fs, powershellPath)
+        yield* assertPowershellInvariants(signedContent, "Signed install.ps1", true)
       } else {
         yield* fs.writeFileString(powershellPath, powershell, { mode: 0o644 })
       }
+      yield* validatePowershellScriptblockSyntax(powershellPath)
       changed.push("install.ps1")
     }
 
@@ -215,15 +275,8 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
     if (stagedSh.includes("\r")) {
       return yield* fail("Staged public/install.sh contains CR line endings")
     }
-    if (options.signWindowsScript !== undefined) {
-      const stagedPs1 = yield* runCommandRaw("git", ["show", ":public/install.ps1"], options.landingRepo)
-      if (!hasPowershellSignature(stagedPs1)) {
-        return yield* fail("Staged public/install.ps1 is missing its Authenticode signature block")
-      }
-      if (!hasWindowsCrlf(stagedPs1)) {
-        return yield* fail("Staged public/install.ps1 lost CRLF line endings during git staging")
-      }
-    }
+    const stagedPs1 = yield* runCommandRaw("git", ["show", ":public/install.ps1"], options.landingRepo)
+    yield* assertPowershellInvariants(stagedPs1, "Staged public/install.ps1", signedPs1)
     const stagedDiff = yield* runCommand(
       "git",
       ["diff", "--cached", "--name-only", "--", "public/install.sh", "public/install.ps1"],
@@ -253,15 +306,8 @@ export const syncInstallationScripts = (options: SyncInstallationScriptsOptions)
     if (committedSh.includes("\r")) {
       return yield* fail("Committed public/install.sh contains CR line endings")
     }
-    if (options.signWindowsScript !== undefined) {
-      const committedPs1 = yield* runCommandRaw("git", ["show", "HEAD:public/install.ps1"], options.landingRepo)
-      if (!hasPowershellSignature(committedPs1)) {
-        return yield* fail("Committed public/install.ps1 is missing its Authenticode signature block")
-      }
-      if (!hasWindowsCrlf(committedPs1)) {
-        return yield* fail("Committed public/install.ps1 lost CRLF line endings during git commit")
-      }
-    }
+    const committedPs1 = yield* runCommandRaw("git", ["show", "HEAD:public/install.ps1"], options.landingRepo)
+    yield* assertPowershellInvariants(committedPs1, "Committed public/install.ps1", signedPs1)
     const commit = yield* runCommand("git", ["rev-parse", "HEAD"], options.landingRepo)
     if (push) {
       yield* runCommand("git", ["push", "origin", `HEAD:refs/heads/${branch}`], options.landingRepo)

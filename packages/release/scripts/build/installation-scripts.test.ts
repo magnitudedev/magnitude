@@ -5,6 +5,7 @@ import { generateKeyPairSync } from "node:crypto"
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, symlinkSync, rmSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 import { renderUnixInstallationScript, renderWindowsInstallationScript } from "./installation-scripts"
 
@@ -63,6 +64,22 @@ describe("installation script generation", () => {
     const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Publisher's Name" }).pipe(Effect.provide(NodeContext.layer)))
     expect(script).toContain("$publisher = 'Publisher''s Name'")
     expect(script).not.toMatch(/@MAGNITUDE_[A-Z_]+@/)
+  })
+  it("renders install.ps1 as pure ASCII without a UTF-8 BOM and rejects non-ASCII publishers", async () => {
+    const rawTemplate = readFileSync(fileURLToPath(new URL("../../resources/install.ps1", import.meta.url)))
+    expect(rawTemplate.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false)
+    for (const byte of rawTemplate) {
+      expect(byte).toBeLessThanOrEqual(0x7f)
+    }
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude AI Inc." }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script.startsWith("\uFEFF")).toBe(false)
+    expect(/^[\x00-\x7f]*$/.test(script)).toBe(true)
+    for (const badPublisher of ["\uFEFFMagnitude", "Magnitudé", "Magnitude\nInc"]) {
+      expect(await Effect.runPromise(
+        renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: badPublisher })
+          .pipe(Effect.provide(NodeContext.layer), Effect.isFailure),
+      )).toBe(true)
+    }
   })
   it("supports opt-in -Channel alpha and uses System32\\tar.exe in install.ps1", async () => {
     const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))

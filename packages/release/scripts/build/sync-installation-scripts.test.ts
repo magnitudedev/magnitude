@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { hasPowershellSignature, hasWindowsCrlf, stripPowershellSignature, syncInstallationScripts } from "./sync-installation-scripts"
+import { hasPowershellSignature, hasUtf8Bom, hasWindowsCrlf, isAsciiOnly, stripPowershellSignature, syncInstallationScripts } from "./sync-installation-scripts"
 
 const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
 const sourceCommit = "a".repeat(40)
@@ -125,7 +125,15 @@ describe("syncInstallationScripts", () => {
     expect(signCalls).toBe(1)
     const signedPs1 = git(remote, "show", "refs/heads/main:public/install.ps1")
     expect(hasPowershellSignature(signedPs1)).toBe(true)
+    expect(hasWindowsCrlf(signedPs1)).toBe(true)
+    expect(hasUtf8Bom(signedPs1)).toBe(false)
+    expect(isAsciiOnly(signedPs1)).toBe(true)
     expect(stripPowershellSignature(signedPs1)).toContain("$publisher = 'Magnitude AI Inc.'")
+    const signedRawBytes = execFileSync("git", ["show", "refs/heads/main:public/install.ps1"], {
+      cwd: remote,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    expect(signedRawBytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false)
 
     // Re-running with identical unsigned script body must NOT re-sign or create a spurious commit.
     const second = await runSync(baseOptions(clone, { signWindowsScript }))
@@ -196,10 +204,80 @@ describe("syncInstallationScripts", () => {
     })
     expect(hasPowershellSignature(repairedBlob)).toBe(true)
     expect(hasWindowsCrlf(repairedBlob)).toBe(true)
+    expect(hasUtf8Bom(repairedBlob)).toBe(false)
+    expect(isAsciiOnly(repairedBlob)).toBe(true)
 
     // Once repaired with CRLF, re-running is a clean no-op.
     const noop = await runSync(baseOptions(clone, { signWindowsScript }))
     expect(noop).toEqual({ status: "up-to-date", changed: [] })
     expect(signCalls).toBe(2)
+  })
+
+  it("upgrades a legacy UTF-8 BOM signed install.ps1 to pure-ASCII no-BOM and rejects BOM-adding signers", async () => {
+    const { remote, clone } = createLandingFixture()
+    let signCalls = 0
+    const signWindowsScript = (scriptPath: string) => Effect.sync(() => {
+      signCalls += 1
+      const current = readFileSync(scriptPath, "utf8")
+      // Input passed to signer must already be pure-ASCII CRLF without a UTF-8 BOM.
+      expect(hasUtf8Bom(current)).toBe(false)
+      expect(isAsciiOnly(current)).toBe(true)
+      expect(hasWindowsCrlf(current)).toBe(true)
+      writeFileSync(
+        scriptPath,
+        `${current}\r\n# SIG # Begin signature block\r\n# MIItest${signCalls}\r\n# SIG # End signature block\r\n`,
+      )
+    })
+
+    const first = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(first.status).toBe("synced")
+    expect(signCalls).toBe(1)
+
+    const cleanBlob = execFileSync("git", ["show", "refs/heads/main:public/install.ps1"], {
+      cwd: remote,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    expect(hasUtf8Bom(cleanBlob)).toBe(false)
+
+    // Simulate the legacy landing-repo state: identical body + valid signature + CRLF, but prefixed with UTF-8 BOM.
+    writeFileSync(join(clone, "public", "install.ps1"), `\uFEFF${cleanBlob}`)
+    git(clone, "-c", "core.autocrlf=false", "add", "public/install.ps1")
+    git(clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Legacy BOM signed script")
+    git(clone, "push", "origin", "main")
+
+    const upgraded = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(upgraded.status).toBe("synced")
+    expect(upgraded.changed).toEqual(["install.ps1"])
+    expect(signCalls).toBe(2)
+
+    const repairedRaw = execFileSync("git", ["show", "refs/heads/main:public/install.ps1"], {
+      cwd: remote,
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    expect(repairedRaw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false)
+    const repairedText = repairedRaw.toString("utf8")
+    expect(hasUtf8Bom(repairedText)).toBe(false)
+    expect(isAsciiOnly(repairedText)).toBe(true)
+    expect(hasPowershellSignature(repairedText)).toBe(true)
+    expect(hasWindowsCrlf(repairedText)).toBe(true)
+
+    // Re-running after repair is a clean no-op.
+    const noop = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(noop).toEqual({ status: "up-to-date", changed: [] })
+    expect(signCalls).toBe(2)
+
+    // If a signer re-introduces a UTF-8 BOM, sync must fail before committing.
+    const headBefore = git(remote, "rev-parse", "refs/heads/main")
+    writeFileSync(join(clone, "public", "install.ps1"), `\uFEFF${cleanBlob}`)
+    const bomAddingSigner = (scriptPath: string) => Effect.sync(() => {
+      const current = readFileSync(scriptPath, "utf8")
+      writeFileSync(
+        scriptPath,
+        `\uFEFF${current}\r\n# SIG # Begin signature block\r\n# MIIbom\r\n# SIG # End signature block\r\n`,
+      )
+    })
+    await expect(runSync(baseOptions(clone, { signWindowsScript: bomAddingSigner }))).rejects.toThrow("UTF-8 BOM")
+    expect(git(remote, "rev-parse", "refs/heads/main")).toBe(headBefore)
   })
 })
