@@ -91,6 +91,7 @@ impl Ledger {
             bytes,
             recurrent_bytes,
             exact_alloc: None,
+            prefix_transfer: (0, 0),
             of: |_| true,
             budget: AdmitBudget::Store,
             within_boundary: false,
@@ -126,6 +127,7 @@ impl Ledger {
             bytes,
             recurrent_bytes: 0,
             exact_alloc: None,
+            prefix_transfer: (0, 0),
             of: |ck| ck != CacheKind::Bank,
             budget: AdmitBudget::Reserve,
             within_boundary: false,
@@ -326,6 +328,7 @@ impl Ledger {
                 bytes,
                 recurrent_bytes: 0,
                 exact_alloc: None,
+                prefix_transfer: (0, 0),
                 of: |_| true,
                 budget: AdmitBudget::Store,
                 within_boundary: false,
@@ -366,6 +369,7 @@ impl Ledger {
                 bytes,
                 recurrent_bytes: 0,
                 exact_alloc: None,
+                prefix_transfer: (0, 0),
                 of: |ck: CacheKind| {
                     ck == CacheKind::Spare
                         || (reclaim_overflow && ck == CacheKind::Table)
@@ -529,6 +533,7 @@ impl Claim {
                 bytes: lack,
                 recurrent_bytes: 0,
                 exact_alloc: None,
+                prefix_transfer: (0, 0),
                 of: |_| true,
                 budget: AdmitBudget::Store,
                 within_boundary: false,

@@ -3853,8 +3853,17 @@ impl<F: ProgramFamily> Service<F> {
         // the open changes no bindings: it waits for the chain's end, a
         // flight boundary.
         let prefix = record.prefix.is_some();
+        // Scope `OpeningPrefixGuard` across the entire open + relief loop so
+        // `relieve_excluding` (including synchronous `make_prefix_reclaimer`,
+        // logical yield drain, and row/bank eviction) NEVER self-evicts the
+        // opening request's own matched prefix entry while relieving capacity
+        // from other caches (`Bank`, `GraphSlots`, `Spare`, or other prefixes).
+        let _opening_guard = OpeningPrefixGuard {
+            pinned: std::rc::Rc::clone(&self.pinned_prefixes),
+        };
         let open = |this: &mut Self, bindings: &mut StateBindings| {
                 let Some(unchained) = this.domain.unchained(bindings) else {
+                    this.pinned_prefixes.borrow_mut().opening = None;
                     return Ok(Ok(None));
                 };
                 let matched = match prefix {
@@ -3876,14 +3885,13 @@ impl<F: ProgramFamily> Service<F> {
                     false => None,
                 };
                 this.sync_pinned_prefixes(None);
-                let _opening_guard = matched.as_ref().map(|(opened, _)| {
+                {
                     let mut pinned = this.pinned_prefixes.borrow_mut();
-                    pinned.held.insert(opened.id);
-                    pinned.opening = Some(opened.id);
-                    OpeningPrefixGuard {
-                        pinned: std::rc::Rc::clone(&this.pinned_prefixes),
+                    pinned.opening = matched.as_ref().map(|(opened, _)| opened.id);
+                    if let Some((opened, _)) = matched.as_ref() {
+                        pinned.held.insert(opened.id);
                     }
-                });
+                }
                 let from = matched
                     .as_ref()
                     .map(|(opened, state)| (state.as_ref(), opened.position));
@@ -5796,8 +5804,11 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
 
     fn evict_owed_prefixes(&mut self) -> bool {
         let held = self.held_entries(None);
+        let opening = self.pinned_prefixes.borrow().opening;
         let mut evicted = false;
-        while self.domain.prefix_owed() > 0 && self.prefix_cache.borrow_mut().evict_one(&held) {
+        while self.domain.prefix_owed() > 0
+            && self.prefix_cache.borrow_mut().evict_one_excluding(&held, opening)
+        {
             self.domain.settle_state();
             evicted = true;
         }
@@ -5806,7 +5817,8 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
 
     fn evict_one_prefix(&mut self) -> bool {
         let held = self.held_entries(None);
-        if self.prefix_cache.borrow_mut().evict_one(&held) {
+        let opening = self.pinned_prefixes.borrow().opening;
+        if self.prefix_cache.borrow_mut().evict_one_excluding(&held, opening) {
             self.domain.settle_state();
             true
         } else {
@@ -9498,6 +9510,371 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             }
             Residency::Waiting(_, wait) => {
                 panic!("make_resident unexpectedly waited: {wait:?}");
+            }
+        }
+
+        let _ = service.domain.release_state(&[turn_id]);
+        drop(filler);
+    }
+
+    /// Regression for GitHub Issue #704 (comment #7944158604, Part 2a):
+    /// When `open_state_at` returns `Err(DomainError::Capacity)` on the first
+    /// `make_resident` attempt and enters `relieve_excluding`, `OpeningPrefixGuard`
+    /// MUST stay live across the entire open + relief loop so `relieve_excluding`
+    /// NEVER self-evicts the opening request's own matched prefix (even when
+    /// `Prefix` is valued below `Bank` so `plan_relief_excluding` visits `Prefix`
+    /// first) and instead relieves capacity from `Bank` so the retry resumes
+    /// from the intact matched prefix.
+    #[test]
+    fn make_resident_does_not_self_evict_matched_prefix_during_relieve_excluding() {
+        use magnitude_executor::memory::ledger::{CacheKind, Value};
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 4096;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let base = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let (domain, bindings) = fixtures::banked_of(base, backend, 8, 8);
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        let make_gen_with = |tokens: Vec<TokenId>| {
+            let len = tokens.len();
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 4,
+                context_limit: 4096,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(tokens, InputLayout::new(len, vec![]).unwrap(), options, None).unwrap()
+        };
+
+        // 1. Retain one 512-token prefix entry as the sole entry in `prefix_cache`.
+        let seed_req = RequestId::admitted();
+        service
+            .domain
+            .install_input(seed_req, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, seed_req, None, 512).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, seed_req, 512);
+        let seed_resume = service.domain.resume_state(seed_req).expect("seed resume");
+        service.domain.close(seed_req).unwrap();
+        let seed_tokens: Vec<TokenId> = (0..512)
+            .map(|i| TokenId(((i * 7 + 3) % vocabulary) as u32))
+            .collect();
+        let seed_gen = make_gen_with(seed_tokens.clone());
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&seed_gen),
+                512,
+                CachePoint::Terminal,
+                std::rc::Rc::new(seed_resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain prefix");
+        service.domain.settle_state();
+
+        let ledger = fixtures::device_ledger(&service.domain);
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+
+        // 2. Price `Bank` ABOVE `Prefix` (`Prefix` stays at `Value::NONE`) so
+        //    `plan_relief_excluding` visits `Prefix` FIRST before `Bank`, AND
+        //    tighten the device budget right down to `held_now` (`free == 0`)
+        //    without crossing `bank_hold_ceiling` during filler claim, so the
+        //    first `open_state_at` for a 3072-token follow-up (needing fresh
+        //    delta KV beyond the 512-token matched prefix) returns
+        //    `Err(DomainError::Capacity)` and enters `relieve_excluding`.
+        fixtures::price_growth(
+            &mut service.domain,
+            &mut bindings,
+            fixtures::misses_at(2, 100),
+        );
+        service.domain.served_round(true);
+        service.domain.value_cache(None).unwrap();
+        assert!(
+            ledger.estimate().bank_value() > Value::NONE,
+            "precondition: Bank must outrank unvalued Prefix so relief visits Prefix first"
+        );
+        let est_before = ledger.estimate();
+        let filler_bytes = est_before
+            .bank_hold_ceiling()
+            .saturating_sub(est_before.allocated())
+            .saturating_sub(64 * (1u64 << 20));
+        assert!(filler_bytes > 0);
+        let filler = fixtures::take_committed_pageable(&service.domain, filler_bytes);
+        let est_now = ledger.estimate();
+        let tighter_total = est_now.budget().saturating_sub(est_now.free());
+        fixtures::read_device_with_pressure_reserve(&service.domain, tighter_total, start + Duration::from_millis(300));
+        assert_eq!(ledger.estimate().free(), 0, "precondition: zero free room forces first open_state_at into relieve_excluding");
+        assert!(ledger.estimate().cache_of(CacheKind::Prefix) > 0);
+        let bank_before = ledger.estimate().cache_of(CacheKind::Bank);
+        assert!(bank_before > 0);
+
+        // 3. Admit a 3072-token follow-up sharing the 512-token prefix.
+        let mut turn_tokens = seed_tokens;
+        turn_tokens.extend((0..2560).map(|i| TokenId(((i * 5 + 1) % vocabulary) as u32)));
+        let turn_gen = make_gen_with(turn_tokens);
+        let (turn_id, _rx) = service
+            .admit(
+                turn_gen,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                1,
+                0,
+                None,
+            )
+            .expect("admit follow-up");
+        let request = service.requests.remove(&turn_id).expect("request admitted");
+        let mut record = request.record;
+        let State::Between(generation, Stage::NonResident(_)) = request.state else {
+            panic!("expected NonResident turn");
+        };
+
+        let residency = match service.make_resident(turn_id, &mut record, generation, &mut bindings) {
+            Ok(residency) => residency,
+            Err((_, err)) => panic!("make_resident failed fatally: {err:?}"),
+        };
+        match residency {
+            Residency::Resident(generation, _) => {
+                assert_eq!(
+                    generation.resident_position(),
+                    512,
+                    "Issue #704: relieve_excluding must NOT self-evict the opening request's own matched prefix"
+                );
+                assert_eq!(
+                    service.prefix_cache.borrow().len(),
+                    1,
+                    "matched prefix must survive relieve_excluding intact"
+                );
+                assert!(
+                    ledger.estimate().cache_of(CacheKind::Bank) < bank_before,
+                    "relieve_excluding must fall through to Bank once protected opening prefix reports AtFloor"
+                );
+            }
+            Residency::Failed(_) => {
+                panic!("make_resident failed instead of resuming at 512: {:?}", record.error);
+            }
+            Residency::Waiting(_, wait) => {
+                panic!("make_resident unexpectedly waited instead of resuming at 512: {wait:?}");
+            }
+        }
+
+        let _ = service.domain.release_state(&[turn_id]);
+        drop(filler);
+    }
+
+    /// Regression for GitHub Issue #704 (comment #7944158604, Part 2b):
+    /// Resuming a large cached prefix (`position` close to `rows`) MUST NOT
+    /// double-count the already-resident `0..position` KV slabs in
+    /// `open_state_at`'s admission reserve: when remaining free room is smaller
+    /// than the cached prefix's own KV bytes (yet large enough for the small
+    /// net delta past `position`), `make_resident` must succeed directly
+    /// without triggering `DomainError::Capacity`, evicting `Bank`, or
+    /// disturbing `PrefixCache`.
+    #[test]
+    fn make_resident_resuming_large_prefix_does_not_double_count_resident_prefix_slabs() {
+        use magnitude_executor::memory::ledger::CacheKind;
+        use std::time::{Duration, Instant};
+
+        let mut definition = fixtures::tiny_definition();
+        definition.decoder.context_limit = 4096;
+        let vocabulary = definition.decoder.vocabulary as usize;
+        let backend = fixtures::bank_backends()
+            .into_iter()
+            .find(|backend| format!("{backend:?}") == "Cpu")
+            .expect("CPU backend available");
+        let (domain, bindings) = fixtures::fixture_with_state_block_granules(
+            definition,
+            fixtures::limits(512, 1, false),
+            magnitude_executor::platform::DeviceRequest::Backend(backend),
+            1,
+        );
+        let limits = ServiceLimits {
+            prefill: PrefillAllowance::Explicit(512),
+            decode_tokens: 16,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let capacity = PrefixCacheCapacity {
+            max_entries: 4,
+            workload_state_bytes: u64::MAX,
+        };
+        let owner = Owner::with_prefix_cache_capacity(domain, bindings, limits, capacity, Arc::new(NoWakes)).unwrap();
+        let Owner { mut service, pipeline: Pipeline::Idle(mut bindings) } = owner else {
+            panic!("idle owner");
+        };
+
+        let make_gen_with = |tokens: Vec<TokenId>| {
+            let len = tokens.len();
+            let options = Options {
+                max_tokens: 16,
+                output_capacity: 4,
+                context_limit: 4096,
+                vocabulary,
+                stop_tokens: BTreeSet::new(),
+                suppressed_tokens: BTreeSet::new(),
+                sampling: Sampling::Greedy,
+                shaping: Shaping { temperature: 0.0, ..Default::default() },
+                seed: 0,
+                forced_quantum: 0,
+                method: MethodChoice::Plain,
+                end_of_generation: EndOfGeneration::Stop,
+                reasoning_budget: None,
+            };
+            Generation::new(tokens, InputLayout::new(len, vec![]).unwrap(), options, None).unwrap()
+        };
+
+        // 1. Retain a large 2560-token prefix spanning multiple state slabs.
+        let seed_req = RequestId::admitted();
+        service
+            .domain
+            .install_input(seed_req, PreparedModelInput::continuation_only())
+            .unwrap();
+        let unchained = service.domain.unchained(&mut bindings).expect("unchained");
+        service.domain.open_state(unchained, seed_req, None, 2560).unwrap();
+        bindings = advance_to_reservation(&mut service.domain, bindings, seed_req, 2560);
+        let seed_resume = service.domain.resume_state(seed_req).expect("seed resume");
+        service.domain.close(seed_req).unwrap();
+        let seed_tokens: Vec<TokenId> = (0..2560)
+            .map(|i| TokenId(((i * 7 + 3) % vocabulary) as u32))
+            .collect();
+        let seed_gen = make_gen_with(seed_tokens.clone());
+        service
+            .prefix_cache
+            .borrow_mut()
+            .retain(
+                PrefixPath::of(&seed_gen),
+                2560,
+                CachePoint::Terminal,
+                std::rc::Rc::new(seed_resume),
+                MethodCheckpoint::Plain,
+            )
+            .expect("retain large prefix");
+        service.domain.settle_state();
+
+        let ledger = fixtures::device_ledger(&service.domain);
+        let total = 8 * (1u64 << 30);
+        let start = Instant::now();
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(100));
+        fixtures::read_device_with_pressure_reserve(&service.domain, total, start + Duration::from_millis(200));
+
+        let prefix_bytes = ledger.estimate().cache_of(CacheKind::Prefix);
+        assert!(prefix_bytes > 0, "precondition: large prefix held as CacheKind::Prefix");
+        // Size committed filler inside `bank_hold_ceiling` (without disturbing
+        // `Prefix`), then tighten `total` so remaining `free` covers the small
+        // delta + lookahead past 2560 (`prefix_bytes / 2`) while staying
+        // STRICTLY LESS than `prefix_bytes`. With no Bank cache to shrink and
+        // `OpeningPrefixGuard` protecting the matched prefix, double-counting
+        // `0..2560` would fail `make_resident` with `DomainError::Capacity`!
+        let est_before = ledger.estimate();
+        let filler_bytes = est_before
+            .bank_hold_ceiling()
+            .saturating_sub(est_before.allocated())
+            .saturating_sub(64 * (1u64 << 20));
+        assert!(filler_bytes > 0);
+        let filler = fixtures::take_committed_pageable(&service.domain, filler_bytes);
+        let leave_free = (prefix_bytes / 2).max(1);
+        let est_now = ledger.estimate();
+        let tighter_total = est_now
+            .budget()
+            .saturating_sub(est_now.free())
+            .saturating_add(leave_free);
+        fixtures::read_device_with_pressure_reserve(&service.domain, tighter_total, start + Duration::from_millis(300));
+        let free_before = ledger.estimate().free();
+        assert!(
+            free_before < prefix_bytes,
+            "precondition: free ({free_before}) must be strictly smaller than resident prefix_bytes ({prefix_bytes})"
+        );
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Bank), 0);
+
+        // 2. Open a 2600-token follow-up sharing the full 2560-token prefix.
+        let mut turn_tokens = seed_tokens;
+        turn_tokens.extend((0..40).map(|i| TokenId(((i * 5 + 1) % vocabulary) as u32)));
+        let turn_gen = make_gen_with(turn_tokens);
+        let (turn_id, _rx) = service
+            .admit(
+                turn_gen,
+                PreparedModelInput::continuation_only(),
+                PrefixRetention::Retain {
+                    cache_points: Vec::new(),
+                    user_branch: None,
+                    partition: None,
+                },
+                1,
+                0,
+                None,
+            )
+            .expect("admit follow-up");
+        let request = service.requests.remove(&turn_id).expect("request admitted");
+        let mut record = request.record;
+        let State::Between(generation, Stage::NonResident(_)) = request.state else {
+            panic!("expected NonResident turn");
+        };
+
+        let residency = match service.make_resident(turn_id, &mut record, generation, &mut bindings) {
+            Ok(residency) => residency,
+            Err((_, err)) => panic!("make_resident failed fatally: {err:?}"),
+        };
+        match residency {
+            Residency::Resident(generation, _) => {
+                assert_eq!(
+                    generation.resident_position(),
+                    2560,
+                    "follow-up must resume from matched 2560-token prefix"
+                );
+                assert_eq!(
+                    service.prefix_cache.borrow().len(),
+                    1,
+                    "matched prefix must stay cached"
+                );
+            }
+            Residency::Failed(_) => {
+                panic!("make_resident failed instead of resuming at 2560: {:?}", record.error);
+            }
+            Residency::Waiting(_, wait) => {
+                panic!("make_resident unexpectedly waited instead of resuming at 2560: {wait:?}");
             }
         }
 

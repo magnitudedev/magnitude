@@ -136,86 +136,171 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(rows);
         let changes = self.resources.ledgers().changes().clone();
-        let mut reservation = changes
-            .change(|keeping| {
+        let encodes = if let Some((state, resume_pos)) = from {
+            // Resuming from a cached prefix: `0..resume_pos` KV slabs are
+            // already resident on the ledger as `CacheKind::Prefix` and
+            // transfer in place upon `fork_resume_state_at` +
+            // `settle_state_slabs`. Perform reservation (crediting the exact
+            // transferring prefix bytes), fork, residency installation, and
+            // `StateSlabs` settle atomically inside one ledger change before
+            // restoring kept optional-component reserves so admission never
+            // double-counts resident prefix KV slabs as brand-new free room.
+            changes.change(|keeping| -> Result<Vec<Operation>, DomainError> {
                 self.keep_components(&keeping, needs_vision);
                 let claiming = keeping.claims();
-                match self.resources.ledgers().device().reserve(&claiming, &self.request_slot, request, reserved) {
-                    Ok(reservation) => {
-                        self.restore_kept_reserves(&claiming);
-                        Ok(reservation)
-                    }
+                let prefix_transfer = {
+                    let ledger = self.resources.ledgers().device();
+                    (
+                        ledger
+                            .history_pool_state_bytes(resumes)
+                            .min(self.state_slabs.history_prefix_held()),
+                        ledger
+                            .recurrent_pool_state_bytes(resumes)
+                            .min(self.state_slabs.recurrent_prefix_held()),
+                    )
+                };
+                let mut reservation = match self.resources.ledgers().device().reserve_resuming(
+                    &claiming,
+                    &self.request_slot,
+                    request,
+                    reserved,
+                    prefix_transfer,
+                ) {
+                    Ok(reservation) => reservation,
                     Err(short) => {
                         self.idle_kept();
-                        Err(short)
+                        return Err(DomainError::request_short(short));
                     }
-                }
-            })
-            .map_err(DomainError::request_short)?;
-        let opened = match from {
-            Some((state, position)) => self.fork_resume_state_at(state, position),
-            None => self.fresh_state(&mut unchained),
-        };
-        let (target, head) = match opened {
-            Ok(state) => state,
-            Err(error) => {
-                changes.change(|_| {
-                    drop(reservation);
-                    self.idle_kept();
+                };
+                let (target, head) = match self.fork_resume_state_at(state, resume_pos) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        drop(reservation);
+                        self.idle_kept();
+                        return Err(error);
+                    }
+                };
+                let position = target.position();
+                reservation.grow(position as u64);
+                let boundary = (resume_pos == state.position())
+                    .then(|| state.boundary.clone())
+                    .flatten();
+                let tokens = input::TokenHistory::starting(&state.tokens[..resume_pos]);
+                let (image_features, encodes) = {
+                    let entry = self.requests.get(&request).expect("request checked above");
+                    let mut image_features = BTreeMap::new();
+                    let mut encodes = Vec::new();
+                    for (identity, image) in &entry.images {
+                        match classify_image_resume(entry, identity, position, from) {
+                            ImageResume::AlreadyConsumed => {}
+                            ImageResume::ReuseFeatures(features) => {
+                                image_features.insert(identity.clone(), features);
+                            }
+                            ImageResume::NeedsEncode => {
+                                encodes.push(Operation::Encode {
+                                    request,
+                                    image: image.clone(),
+                                });
+                            }
+                        }
+                    }
+                    (image_features, encodes)
+                };
+                let graph_replays_at_open = self.graph_replays();
+                let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
+                let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
+                self.requests
+                    .get_mut(&request)
+                    .expect("request checked above")
+                    .residency = RequestResidency::Resident(ResidentRequest {
+                    claim: reservation,
+                    target: Some(target),
+                    head,
+                    tokens,
+                    boundary,
+                    graph_replays_at_open,
+                    graph_record_seconds_at_open,
+                    idle_class_rebuilds_at_open,
+                    image_features,
+                    verifying: false,
+                    publishing: false,
                 });
-                return Err(error);
-            }
-        };
-        let position = target.position();
-        reservation.grow(position as u64);
-        let boundary = from.and_then(|(state, pos)| {
-            (pos == state.position()).then(|| state.boundary.clone()).flatten()
-        });
-        // A resumed sequence holds the tokens of the state it resumes.
-        let tokens = from.map_or_else(Default::default, |(state, pos)| {
-            input::TokenHistory::starting(&state.tokens[..pos])
-        });
-        let (image_features, encodes) = {
-            let entry = self.requests.get(&request).expect("request checked above");
-            let mut image_features = BTreeMap::new();
-            let mut encodes = Vec::new();
-            for (identity, image) in &entry.images {
-                match classify_image_resume(entry, identity, position, from) {
-                    ImageResume::AlreadyConsumed => {}
-                    ImageResume::ReuseFeatures(features) => {
-                        image_features.insert(identity.clone(), features);
+                self.settle_state_slabs();
+                self.restore_kept_reserves(&claiming);
+                Ok(encodes)
+            })?
+        } else {
+            let mut reservation = changes
+                .change(|keeping| {
+                    self.keep_components(&keeping, needs_vision);
+                    let claiming = keeping.claims();
+                    match self.resources.ledgers().device().reserve(&claiming, &self.request_slot, request, reserved) {
+                        Ok(reservation) => {
+                            self.restore_kept_reserves(&claiming);
+                            Ok(reservation)
+                        }
+                        Err(short) => {
+                            self.idle_kept();
+                            Err(short)
+                        }
                     }
-                    ImageResume::NeedsEncode => {
-                        encodes.push(Operation::Encode {
-                            request,
-                            image: image.clone(),
-                        });
+                })
+                .map_err(DomainError::request_short)?;
+            let (target, head) = match self.fresh_state(&mut unchained) {
+                Ok(state) => state,
+                Err(error) => {
+                    changes.change(|_| {
+                        drop(reservation);
+                        self.idle_kept();
+                    });
+                    return Err(error);
+                }
+            };
+            let position = target.position();
+            reservation.grow(position as u64);
+            let (image_features, encodes) = {
+                let entry = self.requests.get(&request).expect("request checked above");
+                let mut image_features = BTreeMap::new();
+                let mut encodes = Vec::new();
+                for (identity, image) in &entry.images {
+                    match classify_image_resume(entry, identity, position, None) {
+                        ImageResume::AlreadyConsumed => {}
+                        ImageResume::ReuseFeatures(features) => {
+                            image_features.insert(identity.clone(), features);
+                        }
+                        ImageResume::NeedsEncode => {
+                            encodes.push(Operation::Encode {
+                                request,
+                                image: image.clone(),
+                            });
+                        }
                     }
                 }
-            }
-            (image_features, encodes)
-        };
-        let graph_replays_at_open = self.graph_replays();
-        let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
-        let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
-        self.change_state(|this, _| {
-            this.requests
-                .get_mut(&request)
-                .expect("request checked above")
-                .residency = RequestResidency::Resident(ResidentRequest {
-                claim: reservation,
-                target: Some(target),
-                head,
-                tokens,
-                boundary,
-                graph_replays_at_open,
-                graph_record_seconds_at_open,
-                idle_class_rebuilds_at_open,
-                image_features,
-                verifying: false,
-                publishing: false,
+                (image_features, encodes)
+            };
+            let graph_replays_at_open = self.graph_replays();
+            let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
+            let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
+            self.change_state(|this, _| {
+                this.requests
+                    .get_mut(&request)
+                    .expect("request checked above")
+                    .residency = RequestResidency::Resident(ResidentRequest {
+                    claim: reservation,
+                    target: Some(target),
+                    head,
+                    tokens: Default::default(),
+                    boundary: None,
+                    graph_replays_at_open,
+                    graph_record_seconds_at_open,
+                    idle_class_rebuilds_at_open,
+                    image_features,
+                    verifying: false,
+                    publishing: false,
+                });
             });
-        });
+            encodes
+        };
         if let Err(error) = self.back_reservation(unchained.bindings(), request) {
             self.change_state(|this, _| {
                 this.requests

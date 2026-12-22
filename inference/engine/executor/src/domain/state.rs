@@ -3431,50 +3431,82 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let changes = self.resources.ledgers().changes().clone();
         changes.change(|keeping| {
             let changed = change(self, keeping);
-            // The slabs alone: the stores' address tables are committed by
-            // their own claim, never room the reservations' rows fill.
-            // Both `backed` and `referenced` are counted in pool slab granules
-            // per pool (`HistoryState` vs `RecurrentState`) so `written`,
-            // `prefix`, and `spare` share one unit inside each pool.
-            let (target_hist_backed, target_rec_backed) = self.target_store.backed_slab_bytes_by_pool();
-            let (head_hist_backed, head_rec_backed) = self
-                .head_store
-                .as_ref()
-                .map_or((0, 0), |store| store.backed_slab_bytes_by_pool());
-            let (target_hist_ref, target_rec_ref) = self.target_store.referenced_slab_bytes_by_pool();
-            let (head_hist_ref, head_rec_ref) = self
-                .head_store
-                .as_ref()
-                .map_or((0, 0), |store| store.referenced_slab_bytes_by_pool());
-            let ledger = self.resources.ledgers().device();
-            let (mut history_written, mut recurrent_written) = (0u64, 0u64);
-            let (mut history_committed, mut recurrent_committed) =
-                (self.request_slot.history_bytes(), self.request_slot.recurrent_bytes());
-            for (_, resident) in self.resident_requests() {
-                let rows = resident.claim.through();
-                history_written += ledger.history_pool_state_bytes(rows);
-                recurrent_written += ledger.recurrent_pool_state_bytes(rows);
-                history_committed += resident.claim.history_bytes();
-                recurrent_committed += resident.claim.recurrent_bytes();
-            }
-            self.sync_protected_steps();
-            self.state_slabs.settle(
-                ledger,
-                (
-                    target_hist_backed + head_hist_backed,
-                    target_hist_ref + head_hist_ref,
-                    history_written,
-                    history_committed,
-                ),
-                (
-                    target_rec_backed + head_rec_backed,
-                    target_rec_ref + head_rec_ref,
-                    recurrent_written,
-                    recurrent_committed,
-                ),
-            );
+            self.settle_state_slabs();
             changed
         })
+    }
+
+    /// Reconcile `StateSlabs` against live state stores and resident requests
+    /// inside an active ledger change. When `CacheKind::Prefix` grows (e.g. on
+    /// `close` or `open_state_at` rollback), immediately stamps live prefix
+    /// valuation so newly created `Cached` entries never sit at `Value::NONE`.
+    pub(super) fn settle_state_slabs(&mut self) {
+        // The slabs alone: the stores' address tables are committed by
+        // their own claim, never room the reservations' rows fill.
+        // Both `backed` and `referenced` are counted in pool slab granules
+        // per pool (`HistoryState` vs `RecurrentState`) so `written`,
+        // `prefix`, and `spare` share one unit inside each pool.
+        let (target_hist_backed, target_rec_backed) = self.target_store.backed_slab_bytes_by_pool();
+        let (head_hist_backed, head_rec_backed) = self
+            .head_store
+            .as_ref()
+            .map_or((0, 0), |store| store.backed_slab_bytes_by_pool());
+        let (target_hist_ref, target_rec_ref) = self.target_store.referenced_slab_bytes_by_pool();
+        let (head_hist_ref, head_rec_ref) = self
+            .head_store
+            .as_ref()
+            .map_or((0, 0), |store| store.referenced_slab_bytes_by_pool());
+        let ledger = self.resources.ledgers().device();
+        let (mut history_written, mut recurrent_written) = (0u64, 0u64);
+        let (mut history_committed, mut recurrent_committed) =
+            (self.request_slot.history_bytes(), self.request_slot.recurrent_bytes());
+        for (_, resident) in self.resident_requests() {
+            let rows = resident.claim.through();
+            history_written += ledger.history_pool_state_bytes(rows);
+            recurrent_written += ledger.recurrent_pool_state_bytes(rows);
+            history_committed += resident.claim.history_bytes();
+            recurrent_committed += resident.claim.recurrent_bytes();
+        }
+        let prefix_before = self
+            .state_slabs
+            .history_prefix_held()
+            .saturating_add(self.state_slabs.recurrent_prefix_held());
+        self.sync_protected_steps();
+        self.state_slabs.settle(
+            ledger,
+            (
+                target_hist_backed + head_hist_backed,
+                target_hist_ref + head_hist_ref,
+                history_written,
+                history_committed,
+            ),
+            (
+                target_rec_backed + head_rec_backed,
+                target_rec_ref + head_rec_ref,
+                recurrent_written,
+                recurrent_committed,
+            ),
+        );
+        let prefix_after = self
+            .state_slabs
+            .history_prefix_held()
+            .saturating_add(self.state_slabs.recurrent_prefix_held());
+        if prefix_after > prefix_before {
+            if let Some(valuer_fn) = self.prefix_valuer.borrow().clone() {
+                let seconds_per_token = self.served.borrow().effective_prefill_seconds_per_token();
+                let history_row_bytes = serving_heap::history_bytes_per_token(self.execution.resources());
+                let retained_entry_bytes = self.retained_entry_bytes();
+                if let Some(slabs_rc) = self.state_slabs.weak().upgrade() {
+                    serving_heap::apply_prefix_valuation(
+                        &slabs_rc.borrow(),
+                        (valuer_fn)(),
+                        seconds_per_token,
+                        history_row_bytes,
+                        retained_entry_bytes,
+                    );
+                }
+            }
+        }
     }
 }
 

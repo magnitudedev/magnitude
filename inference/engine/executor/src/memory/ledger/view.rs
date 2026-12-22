@@ -227,6 +227,12 @@ impl Ledger {
         self.state().pool_prefix_yields_to_bank(PoolKey::of(class, self.rank))
     }
 
+    /// Last published marginal `CacheKind::Bank` per-byte [`Value`] against
+    /// `CacheKind::Prefix`, if any.
+    pub(crate) fn bank_marginal_prefix_value(&self) -> Option<Value> {
+        self.state().bank_marginal_prefix
+    }
+
     /// Reconcile any unreleasable residual `releasing` bytes on `class`'s
     /// granule pool entry back into `allocated` (and spare pool granules) once
     /// its holder has finished shrinking and no asynchronous pool block drop is

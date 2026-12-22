@@ -131,15 +131,14 @@ impl State {
             Relief::CacheExcluding(kinds) | Relief::CacheAndRequestsExcluding { excluded: kinds, .. } => kinds,
             Relief::CacheOnly | Relief::CacheAndRequests(_) => &[],
         };
-        let bank_evict_floor = self.bank_marginal_prefix;
         let mut order: Vec<(Value, CacheKind, EntryId, u64)> = self
             .held
             .iter()
             .filter(|(id, _)| !exhausted.contains(id))
             .filter_map(|(id, entry)| match entry.holding {
                 Holding::Cache(kind) if entry.bytes > 0 && !excluded.contains(&kind) => {
-                    let value = match (kind, bank_evict_floor) {
-                        (CacheKind::Bank, Some(floor)) => entry.value.max(floor),
+                    let value = match kind {
+                        CacheKind::Bank => self.bank_eviction_value(entry.value),
                         _ => entry.value,
                     };
                     Some((value, kind, *id, entry.bytes))

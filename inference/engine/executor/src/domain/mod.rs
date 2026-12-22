@@ -4982,6 +4982,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let bank_gated = boundary == crate::memory::ledger::ReliefBoundary::BankIdle;
                 let mut total_returned = 0u64;
                 let mut any_releasing = false;
+                let mut evicted = 0u64;
+                let mut remaining_entries: Option<usize> = None;
                 while total_returned < need {
                     if bank_gated && !res.ledgers().device().pool_prefix_yields_to_bank(class) {
                         break;
@@ -4989,6 +4991,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if !(evict_one)() {
                         break;
                     }
+                    evicted += 1;
                     let (returned, releasing) = shrink_and_return_state_pools(
                         &res,
                         &target,
@@ -5001,17 +5004,37 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     total_returned = total_returned.saturating_add(returned);
                     any_releasing |= releasing;
                     if let Some(ref valuer_fn) = valuer_fn {
+                        let valuation = (valuer_fn)();
+                        remaining_entries = Some(valuation.map_or(0, |v| v.entries));
                         let seconds_per_token = srv_rc
                             .as_ref()
                             .and_then(|s| s.borrow().effective_prefill_seconds_per_token());
                         serving_heap::apply_prefix_valuation(
                             &slabs.borrow(),
-                            (valuer_fn)(),
+                            valuation,
                             seconds_per_token,
                             history_row_bytes_per_token,
                             retained_entry_bytes,
                         );
                     }
+                }
+                if evicted > 0 {
+                    let device = res.ledgers().device();
+                    let bank_spb = device.estimate().bank_value().seconds_per_byte();
+                    let bank_marginal_prefix_spb = device
+                        .bank_marginal_prefix_value()
+                        .map(|v| v.seconds_per_byte());
+                    tracing::info!(
+                        ?boundary,
+                        pool_class = ?class,
+                        need,
+                        evicted,
+                        returned = total_returned,
+                        ?remaining_entries,
+                        bank_spb,
+                        ?bank_marginal_prefix_spb,
+                        "prefix cache evicted during synchronous reclaim"
+                    );
                 }
                 if total_returned > 0 {
                     Ok(crate::memory::ledger::ReclaimOutcome::Reclaimed(total_returned))

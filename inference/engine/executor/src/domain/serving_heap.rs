@@ -665,6 +665,8 @@ pub struct PrefixValuation {
     /// path, used as the minimum `HistoryState` release unit in
     /// `ExecutorDomain::value_cache`'s marginal bank counterfactual.
     pub min_history_path_tokens: u64,
+    /// Number of unsubmitted retained entries represented by this valuation.
+    pub entries: usize,
 }
 
 impl PrefixValuation {
@@ -676,6 +678,7 @@ impl PrefixValuation {
             min_history_chance: uses,
             total_history_tokens: tokens,
             min_history_path_tokens: tokens,
+            entries: 1,
         }
     }
 }
@@ -766,6 +769,10 @@ pub(super) struct Served {
     decode_rows: u64,
     /// Multi-place prompt groups opened: warm `GraphSlots` save their rebuild.
     pub(super) prompt_groups: u64,
+    /// Total requests served by this load (including short prefix-hit turns
+    /// that do not open a `GroupClass`): used alongside `prompt_groups` to
+    /// derive the per-turn decode horizon (`prefix_bank_uses`).
+    pub(super) requests: u64,
     /// Token-weighted EWMA of observed prefill seconds per token across
     /// completed multi-row target forwards (`None` until measured).
     prefill_seconds_per_token: Option<f64>,
@@ -1934,6 +1941,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// `vision`: a use of the drafter, and of the projector with images.
     pub fn served_request(&mut self, vision: bool) {
         let mut served = self.served.borrow_mut();
+        served.requests = served.requests.saturating_add(1);
         served.drafter += u64::from(self.head_component.imported());
         served.vision += u64::from(vision && self.vision_component.imported());
     }
@@ -2000,14 +2008,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 0
             };
             // `CacheKind::Prefix` is valued per retained entry (`hits.max(1)`),
-            // not cumulatively across all prompt groups, so its marginal bank
-            // counterfactual must be priced over a commensurate per-request
-            // decode horizon (`bank_uses / prompt_groups`) rather than lifetime
-            // cumulative `bank_uses`.
-            let prefix_bank_uses = if served_snapshot.prompt_groups == 0 {
+            // not cumulatively across all turns, so its marginal bank
+            // counterfactual and partial-bank eviction value must be priced
+            // over a commensurate per-request decode horizon
+            // (`bank_uses / max(prompt_groups, requests)`) rather than
+            // unbounded lifetime cumulative `bank_uses`.
+            let prefix_turns = served_snapshot.prompt_groups.max(served_snapshot.requests);
+            let prefix_bank_uses = if prefix_turns == 0 {
                 bank_uses
             } else {
-                bank_uses.div_ceil(served_snapshot.prompt_groups).max(1)
+                bank_uses.div_ceil(prefix_turns).max(1)
             };
             let read_line = self
                 .expert_measures()
@@ -2159,26 +2169,42 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             whole_resident_defense = Some(whole_val);
                             bank.value(whole_val);
                         } else {
-                            let mut val = Value::recompute(saved.max(0.0), bank_uses, bytes);
-                            if let Some((_, _, evict_saved, evict_bytes)) = marginal_evict {
-                                if evict_saved > 0.0 {
-                                    val = val.max(Value::recompute(evict_saved, bank_uses, evict_bytes));
-                                }
-                            }
-                            bank.value(val);
-                            if let Some(plan) = self.expert_bank_plan() {
+                            // Partial streamed bank (`!whole_resident`): shrinking
+                            // drops only the marginal tail block, and relief /
+                            // admission competes directly against per-entry
+                            // `CacheKind::Prefix`. Price `bank.value(...)` on the
+                            // commensurate per-turn horizon (`prefix_bank_uses`)
+                            // instead of unbounded lifetime `bank_uses` so
+                            // sustained multi-turn decoding cannot permanently
+                            // make partial streamed `Bank` dominate active
+                            // `Prefix` in `plan_relief_excluding` or
+                            // `reclaim_candidates`, while keeping
+                            // `marginal_evict_defense_gs` on `bank_uses`
+                            // commensurate with `GraphSlots`'s `prompt_groups`.
+                            let partial_val = if let Some(plan) = self.expert_bank_plan() {
                                 if let Some((below, host_slots, evict_saved, evict_bytes)) = marginal_evict {
                                     let block_ssd = eviction_ssd_seconds(plan, below, bank.slots(), host_slots);
                                     marginal_evict_defense_gs = Some(Value::per_byte(
                                         (evict_saved * bank_uses.max(1) as f64 + block_ssd).max(0.0),
                                         evict_bytes,
                                     ));
-                                    marginal_evict_defense_prefix = Some(Value::per_byte(
+                                    let prefix_defense = Value::per_byte(
                                         (evict_saved * prefix_bank_uses.max(1) as f64 + block_ssd).max(0.0),
                                         evict_bytes,
-                                    ));
+                                    );
+                                    marginal_evict_defense_prefix = Some(prefix_defense);
+                                    if prefix_bank_uses > 0 {
+                                        prefix_defense
+                                    } else {
+                                        Value::per_byte(block_ssd.max(0.0), evict_bytes)
+                                    }
+                                } else {
+                                    Value::recompute(saved.max(0.0), prefix_bank_uses, bytes)
                                 }
-                            }
+                            } else {
+                                Value::recompute(saved.max(0.0), prefix_bank_uses, bytes)
+                            };
+                            bank.value(partial_val);
                         }
                     }
                 }

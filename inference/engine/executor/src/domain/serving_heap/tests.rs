@@ -4832,6 +4832,7 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
             min_history_chance: 0.5,
             total_history_tokens: 4096,
             min_history_path_tokens: 4096,
+            entries: 1,
         };
         domain.value_cache(Some(unhit_turn1)).unwrap();
 
@@ -5262,6 +5263,200 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         );
 
         drop(prefix);
+        drop(filler);
+    }
+
+    /// Regression for GitHub Issue #704 (comment #7944158604):
+    /// After sustained multi-turn decoding (15K+ lifetime cumulative
+    /// `decode_steps` / `decode_rows` on a partial streamed MoE bank),
+    /// `bank.value(...)` MUST stay on the commensurate per-turn horizon
+    /// (`prefix_bank_uses = bank_uses / max(prompt_groups, requests)`), never
+    /// unbounded lifetime `bank_uses`. Otherwise `plan_relief_excluding` and
+    /// `reclaim_candidates` compare lifetime-inflated `Bank.entry.value`
+    /// against per-entry `CacheKind::Prefix` and silently wipe active prefixes
+    /// ahead of partial `Bank` even when per-turn `bank_marginal_prefix < prefix_val`.
+    #[test]
+    fn partial_bank_high_cumulative_decode_steps_yields_ahead_of_active_prefix_in_relief_and_reclaim() {
+        use crate::domain::ProgramFamily;
+        use crate::domain::fixtures::{banked_routed_fixture, misses_uniform_layers};
+        use crate::memory::ledger::{CacheKind, CommittedKind, Frees, Reclaim, Relief, ReliefBoundary, Value};
+
+        let (mut domain, mut bindings) = banked_routed_fixture(196_608, 4, 16, 4);
+        let plan = domain
+            .expert_bank_plan()
+            .expect("banked_routed_fixture carries a real ExpertBankPlan");
+        let slots = domain.family.expert_bank().unwrap().slots();
+        assert!(slots > plan.floor() && !plan.whole_at(slots));
+
+        let plan_floor_charge = plan.resident_charge(plan.floor()).unwrap();
+        let plan_cur_charge = plan.resident_charge(slots).unwrap();
+        let plan_above_floor = plan_cur_charge.saturating_sub(plan_floor_charge);
+        let plan_slot_bytes = plan_cur_charge
+            .saturating_sub(plan.resident_charge(slots - 1).unwrap())
+            .max(1);
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        crate::domain::fixtures::count_decode(&mut domain, misses_uniform_layers(4, 16, 10));
+        let costs = crate::domain::fixtures::load_costs(domain.expert_bank_plan());
+        let experts = Some(crate::ExpertMeasures {
+            lines: crate::assessment::Priced::Measured(std::sync::Arc::from([])),
+            read: crate::assessment::Priced::Measured(crate::domain::fixtures::READ),
+            pass: crate::assessment::Priced::Pending(crate::assessment::PendingPrices::standing(
+                crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required),
+            )),
+            tier_copy: crate::assessment::Priced::Measured(Some(crate::assessment::TierCopyCosts {
+                blocks: 8,
+                whole_seconds: 0.001,
+                stall_share: 0.1,
+                transfer: magnitude_cost_model::ReadLine::new(1e-5, 1e-10).unwrap(),
+                back: magnitude_cost_model::ReadLine::new(1e-5, 1e-10).unwrap(),
+                concurrent_host_byte_seconds: None,
+                concurrent_dma_byte_seconds: None,
+                routed_zerocopy_byte_seconds: None,
+            })),
+            convert: crate::assessment::Priced::Measured(None),
+        });
+        domain
+            .measure_load(crate::LoadMeasures { costs: Ok(costs), experts }, &mut bindings)
+            .unwrap();
+
+        let total = 8 * (1u64 << 30);
+        let read_wddm = |at: Instant| {
+            let alloc = ledger.estimate().allocated();
+            ledger.read(
+                ledger.sampled(at),
+                Reading::device(total, total.saturating_sub(alloc), NO_LAG)
+                    .with_reserve_policy(crate::memory::supply::DiscreteCacheReservePolicy::WddmLocal),
+            );
+        };
+        read_wddm(start + Duration::from_millis(100));
+        read_wddm(start + Duration::from_millis(200));
+
+        // 1. Measure single-turn partial bank per-byte value at 500 steps/turn.
+        {
+            let mut s = domain.served.borrow_mut();
+            s.prompt_groups = 1;
+            s.requests = 1;
+            s.decode_steps = 500;
+            s.decode_rows = 500;
+        }
+        domain.value_cache(None).unwrap();
+        let per_turn_bank_spb = ledger.estimate().bank_value().seconds_per_byte();
+        assert!(per_turn_bank_spb > 0.0, "partial bank must have positive per-turn value");
+
+        // 2. Simulate sustained multi-turn decoding: 30 turns (only 1 multi-place
+        //    prompt_group opened; 29 short prefix-hit follow-ups counted via
+        //    `requests`) totaling 15,000 lifetime decode steps (`prefix_bank_uses = 500`).
+        {
+            let mut s = domain.served.borrow_mut();
+            s.prompt_groups = 1;
+            s.requests = 30;
+            s.decode_steps = 15_000;
+            s.decode_rows = 15_000;
+        }
+
+        // Fill free room without crossing `bank_free` (so all partial `Bank`
+        // slots stay intact) while placing an active `Prefix` inside the
+        // reserve band (`lo_slots < current` in `marginal_for`) worth 5x
+        // per-turn bank value (clearly ABOVE per-turn 500 steps, yet 6x BELOW
+        // inflated lifetime 15,000 steps!).
+        let filler_bytes = ledger.estimate().bank_free().saturating_sub(plan_slot_bytes);
+        let filler = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, filler_bytes))
+            .expect("filler fits bank_free without touching Bank");
+        ledger
+            .change(|_| filler.entry().take(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable))
+            .expect("filler allocates");
+        read_wddm(start + Duration::from_millis(300));
+        let pre_prefix_est = ledger.estimate();
+        let prefix_bytes = pre_prefix_est
+            .hold_room_with(0)
+            .saturating_sub(plan_above_floor.saturating_sub(plan_slot_bytes))
+            .max(plan_slot_bytes.saturating_mul(2));
+        let prefix = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix fits");
+        let prefix_val = Value::per_byte(
+            per_turn_bank_spb * 5.0 * prefix_bytes as f64,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        );
+        prefix.value(prefix_val);
+
+        domain.value_cache(None).unwrap();
+        let est = ledger.estimate();
+        let bank_before = est.cache_of(CacheKind::Bank);
+        assert!(
+            bank_before >= plan_slot_bytes,
+            "precondition: partial Bank must stay intact (bank_before={bank_before}, slot={plan_slot_bytes})"
+        );
+        assert!(
+            !est.prefix_yields_to_bank(),
+            "active Prefix worth 5x per-turn bank must not yield after 15K lifetime decode steps (bank_val={:?}, prefix_val={:?})",
+            est.bank_value(),
+            prefix_val,
+        );
+        assert!(
+            est.bank_value().seconds_per_byte() <= per_turn_bank_spb * 1.01,
+            "partial bank entry.value must stay on per-turn prefix_bank_uses (500), not lifetime bank_uses (15,000): got {:?} vs per-turn {:?}",
+            est.bank_value(),
+            per_turn_bank_spb,
+        );
+
+        // 3. `plan_relief_excluding` MUST yield partial `Bank` ahead of `Prefix`.
+        let need = plan_slot_bytes.min(bank_before / 2).max(1);
+        let relief_plan = ledger
+            .plan_relief(
+                need,
+                Relief::CacheExcluding(&[
+                    CacheKind::Spare,
+                    CacheKind::GraphSlots,
+                    CacheKind::Table,
+                    CacheKind::Drafter,
+                    CacheKind::Vision,
+                ]),
+                Frees::Room,
+            )
+            .expect("Bank + Prefix covers relief");
+        assert!(
+            !relief_plan.yields_graph_slots_or_prefix(),
+            "plan_relief_excluding must yield partial Bank before active Prefix after 15K lifetime decode steps"
+        );
+        let owed = ledger.change(|keeping| ledger.execute(&keeping.claims(), relief_plan, ReliefBoundary::InFlight));
+        assert_eq!(owed.yielded, need);
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            prefix_bytes,
+            "active Prefix must remain 100% untouched by plan_relief_excluding"
+        );
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Bank) < bank_before,
+            "partial Bank must absorb the relief ahead of active Prefix"
+        );
+
+        // 4. `reclaim_candidates` (via `claim_at` exceeding remaining free room)
+        //    MUST also yield partial `Bank` ahead of `Prefix`.
+        let est_before_claim = ledger.estimate();
+        let prefix_before_claim = est_before_claim.cache_of(CacheKind::Prefix);
+        let bank_before_claim = est_before_claim.cache_of(CacheKind::Bank);
+        let claim_need = est_before_claim
+            .free()
+            .saturating_add((plan_slot_bytes / 2).min(bank_before_claim / 2).max(1));
+        let claim = ledger
+            .change(|keeping| ledger.claim_at(&keeping.claims(), None, CommittedKind::GroupClass, claim_need))
+            .expect("claim_at reclaims partial Bank");
+        assert_eq!(
+            ledger.estimate().cache_of(CacheKind::Prefix),
+            prefix_before_claim,
+            "reclaim_candidates must spare active Prefix and take partial Bank first"
+        );
+        assert!(
+            ledger.estimate().cache_of(CacheKind::Bank) < bank_before_claim,
+            "partial Bank must yield to claim_at ahead of active Prefix"
+        );
+
+        drop(claim);
+        drop(prefix);
+        ledger.change(|_| filler.entry().freed(&filler.entry().change(), filler_bytes, seismic::memory::Wiring::Pageable));
         drop(filler);
     }
 

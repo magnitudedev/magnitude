@@ -1349,13 +1349,21 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
             let prefill_rows: u64 = pending
                 .iter()
-                .filter(|item| matches!(item.outcome, Outcome::Forward { .. }) && item.committed_rows > 1)
+                .filter(|item| {
+                    item.kind == WorkKind::Prefill
+                        && matches!(item.outcome, Outcome::Forward { .. })
+                        && item.committed_rows > 1
+                })
                 .map(|item| item.committed_rows as u64)
                 .sum();
             if prefill_rows > 1 {
                 if let Some(duration) = pending
                     .iter()
-                    .find(|item| matches!(item.outcome, Outcome::Forward { .. }) && item.committed_rows > 1)
+                    .find(|item| {
+                        item.kind == WorkKind::Prefill
+                            && matches!(item.outcome, Outcome::Forward { .. })
+                            && item.committed_rows > 1
+                    })
                     .map(|item| item.physical_duration.as_secs_f64())
                 {
                     self.served.borrow_mut().record_prefill(prefill_rows, duration);

@@ -491,6 +491,13 @@ pub(super) struct AdmitPolicy<F> {
     /// block granule rather than `self.pool(class).block`). When `None`,
     /// `Backing` defaults to rounding `external` up to `self.pool(class).block`.
     pub(super) exact_alloc: Option<u64>,
+    /// Already-resident `(history, recurrent)` `CacheKind::Prefix` bytes in
+    /// the request's state pool(s) that transfer in place to this reservation
+    /// inside the same open change (`open_state_at` resuming from a cached
+    /// prefix). Clamped to live pooled `CacheKind::Prefix` holdings per pool
+    /// and subtracted from `external` alongside `own_spare` so admission never
+    /// double-counts resident prefix KV slabs as brand-new free room.
+    pub(super) prefix_transfer: (u64, u64),
     /// Which cache kinds may yield to this claim.
     pub(super) of: F,
     /// Which store budget ceiling bounds this admission.
@@ -515,9 +522,6 @@ impl State {
         boundary: ReliefBoundary,
         prefix_bank_gated: bool,
     ) -> Vec<Candidate> {
-        let bank_prefix_floor = prefix_bank_gated
-            .then(|| self.bank_value_for(CacheKind::Prefix))
-            .flatten();
         let mut candidates: Vec<Candidate> = self
             .held
             .iter()
@@ -564,12 +568,10 @@ impl State {
                     }
                     None => return None,
                 };
-                // When bank-gating `CacheKind::Prefix` (e.g. `GroupClass` unit
-                // admission), honor the bank's eviction-defense valuation on
-                // `CacheKind::Bank` so yielding `Prefix` entries always sort
-                // ahead of live `Bank` slots.
-                let value = match (kind, bank_prefix_floor) {
-                    (CacheKind::Bank, Some(floor)) => entry.value.max(floor),
+                // Single eviction-ranking owner for `CacheKind::Bank` across
+                // relief and admission.
+                let value = match kind {
+                    CacheKind::Bank => self.bank_eviction_value(entry.value),
                     _ => entry.value,
                 };
                 Some(Candidate { value, kind, id: *id, bytes, releasing, reclaim })
@@ -592,9 +594,6 @@ impl State {
         prefix_bank_gated: bool,
     ) -> u64 {
         let to_key = to.pooled().then(|| to.pool_class_for_rank(rank).map(|c| PoolKey::of(c, rank))).flatten();
-        let bank_prefix_floor = prefix_bank_gated
-            .then(|| self.bank_value_for(CacheKind::Prefix))
-            .flatten();
         let mut order: Vec<(Value, CacheKind, EntryId)> = self
             .held
             .iter()
@@ -609,8 +608,8 @@ impl State {
                     {
                         return None;
                     }
-                    let value = match (kind, bank_prefix_floor) {
-                        (CacheKind::Bank, Some(floor)) => entry.value.max(floor),
+                    let value = match kind {
+                        CacheKind::Bank => self.bank_eviction_value(entry.value),
                         _ => entry.value,
                     };
                     Some((value, kind, *id))
@@ -679,16 +678,27 @@ impl State {
         // shortfall beyond existing pooled holdings for an exact new physical
         // block allocation (`reserve_pool_alloc`), so existing spare does not
         // reduce `external`.
-        let own_spare = if policy.exact_alloc.is_some() {
-            0
-        } else if policy.recurrent_bytes > 0 {
+        let (own_spare, prefix_credit) = if policy.exact_alloc.is_some() {
+            (0, 0)
+        } else if policy.recurrent_bytes > 0 || policy.prefix_transfer != (0, 0) {
             let history_part = policy.bytes.saturating_sub(policy.recurrent_bytes);
-            self.spare_of(PoolKey::HistoryState(rank)).min(history_part)
-                + self.spare_of(PoolKey::RecurrentState(rank)).min(policy.recurrent_bytes)
+            let h_spare = self.spare_of(PoolKey::HistoryState(rank)).min(history_part);
+            let h_prefix = policy
+                .prefix_transfer
+                .0
+                .min(self.prefix_in_pool(PoolKey::HistoryState(rank)))
+                .min(history_part.saturating_sub(h_spare));
+            let r_spare = self.spare_of(PoolKey::RecurrentState(rank)).min(policy.recurrent_bytes);
+            let r_prefix = policy
+                .prefix_transfer
+                .1
+                .min(self.prefix_in_pool(PoolKey::RecurrentState(rank)))
+                .min(policy.recurrent_bytes.saturating_sub(r_spare));
+            (h_spare + r_spare, h_prefix + r_prefix)
         } else {
-            own_pool.map_or(0, |key| self.spare_of(key))
+            (own_pool.map_or(0, |key| self.spare_of(key)), 0)
         };
-        let external = policy.bytes.saturating_sub(own_spare);
+        let external = policy.bytes.saturating_sub(own_spare.saturating_add(prefix_credit));
         if external == 0 {
             let within_bank_ceiling = match policy.budget {
                 AdmitBudget::Store => true,
@@ -963,6 +973,7 @@ impl Ledger {
                     bytes: shortfall,
                     recurrent_bytes: 0,
                     exact_alloc: Some(alloc_bytes),
+                    prefix_transfer: (0, 0),
                     of: |_| true,
                     budget: AdmitBudget::Store,
                     within_boundary: false,
@@ -1393,6 +1404,7 @@ impl Ledger {
         kind: CommittedKind,
         bytes: u64,
         recurrent_bytes: u64,
+        prefix_transfer: (u64, u64),
     ) -> Result<EntryId, Short> {
         let history_bytes = bytes
             .checked_sub(recurrent_bytes)
@@ -1429,6 +1441,7 @@ impl Ledger {
                     bytes: rem,
                     recurrent_bytes: rem_rec,
                     exact_alloc: None,
+                    prefix_transfer: (prefix_transfer.0.min(rem_hist), prefix_transfer.1.min(rem_rec)),
                     of: |ck: CacheKind| !ck.valued(),
                     budget: AdmitBudget::Store,
                     within_boundary: false,

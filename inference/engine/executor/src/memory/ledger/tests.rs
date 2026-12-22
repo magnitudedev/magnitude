@@ -8070,3 +8070,106 @@ fn pressure_probes_detect_graph_slots_or_prefix_eviction_in_exact_value_order() 
     );
     drop((prefix, gs, table));
 }
+
+/// Regression for Issue #704 (comment #7944158604):
+/// `Ledger::reserve_resuming` credits already-resident `CacheKind::Prefix`
+/// slabs transferring in place within the request's state pool so opening a
+/// resumed request does not double-count `0..position` KV slabs against free
+/// room, while clamping any transfer credit strictly to live pooled
+/// `CacheKind::Prefix` bytes.
+#[test]
+fn reserve_resuming_credits_in_place_prefix_transfer_without_double_counting() {
+    let component = magnitude_state::ComponentDescriptor::new(
+        magnitude_state::LayerRef::Target(0),
+        magnitude_state::CodecSpec::dense(seismic::DType::F32, 1024, 1024),
+        1,
+    )
+    .expect("a component");
+    let domains = vec![magnitude_state::HistoryDomainLayout::Token { components: vec![component] }];
+    let store_shape = StoreShape::paged(domains, 8192, 16);
+    let rows_per_page = store_shape.domains[0]
+        .pages(&store_shape.domains, store_shape.context, store_shape.max_advance)
+        .expect("its pages")
+        .page_rows as u64;
+    let load_shape = Arc::new(LoadShape { stores: vec![store_shape] });
+    let scope = Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, load_shape.clone());
+    let mut clock = Clock::new();
+    let page = load_shape.state_bytes(rows_per_page);
+    let open_pages = (8192 / rows_per_page).min(16);
+    assert!(open_pages >= 6, "shape must fit at least 6 pages in 8192 context (got {open_pages})");
+    let prefix_pages = open_pages - 2;
+    let total = (open_pages + 3) * page;
+    let state_pool = ledger
+        .pool_block(PoolClass::HistoryState, NonZeroU64::new(page).unwrap())
+        .blocks;
+    read(&ledger, &mut clock, total, total, None);
+
+    // Back `prefix_pages` of retained `Prefix` plus a 1-page `RequestSlot`,
+    // leaving 4 pages of free room (strictly less than the `open_pages - 1`
+    // pages an opening request would double-count without `prefix_transfer`
+    // credit, yet comfortably covering the 1 page of net new demand).
+    let slot = ledger
+        .change(|keeping| ledger.claim(&keeping.claims(), Need::RequestSlot { bytes: page }))
+        .expect("request slot fits");
+    let prefix_bytes = prefix_pages * page;
+    let prefix = ledger
+        .cache_in_pool(CacheKind::Prefix, PoolClass::HistoryState, prefix_bytes, Reclaim::Unbacked)
+        .expect("prefix pages fit");
+    ledger.change(|_| {
+        state_pool
+            .take(&state_pool.change(), prefix_bytes, seismic::memory::Wiring::Pageable)
+            .expect("pool backs prefix pages");
+    });
+    read(&ledger, &mut clock, total, total - prefix_bytes, None);
+
+    let est = ledger.estimate();
+    assert_eq!(est.cache_of(CacheKind::Prefix), prefix_bytes);
+    assert_eq!(est.free(), 4 * page);
+
+    // 1. Plain `reserve` for `open_pages` (`open_pages - 1` pages past the
+    //    1-page RequestSlot) double-counts the `prefix_pages` already-resident
+    //    prefix pages and fails with Short.
+    let open_rows = open_pages * rows_per_page;
+    let plain_res = ledger.change(|keeping| ledger.reserve(&keeping.claims(), &slot, RequestId(1), open_rows));
+    assert!(
+        plain_res.is_err(),
+        "plain reserve without prefix_transfer double-counts resident prefix slabs and refuses"
+    );
+
+    // 2. `reserve_resuming` crediting the `prefix_pages` transferring prefix
+    //    pages sees only 1 page of net new external demand (<= 4 pages free)
+    //    and succeeds.
+    let resumed = ledger
+        .change(|keeping| {
+            ledger.reserve_resuming(&keeping.claims(), &slot, RequestId(1), open_rows, (prefix_bytes, 0))
+        })
+        .expect("reserve_resuming credits already-resident prefix slabs without double-counting");
+    assert_eq!(resumed.rows(), open_rows);
+    assert_eq!(resumed.bytes(), open_pages * page);
+    // Simulate `StateSlabs::settle` dropping the transferred prefix slabs.
+    drop(prefix);
+    assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), 0);
+    assert_eq!(ledger.estimate().free(), 3 * page);
+    drop(resumed);
+
+    // 3. Clamping safety: after freeing the pool slabs so 0 live
+    //    `CacheKind::Prefix` bytes remain in the pool, passing a non-zero
+    //    `prefix_transfer` cannot fabricate phantom room.
+    ledger.change(|_| {
+        state_pool.freed(&state_pool.change(), prefix_bytes, seismic::memory::Wiring::Pageable);
+    });
+    read(&ledger, &mut clock, total, total, None);
+    let _filler = commit(&ledger, prefix_bytes);
+    let over_res = ledger.change(|keeping| {
+        ledger.reserve_resuming(&keeping.claims(), &slot, RequestId(2), open_rows, (prefix_bytes, 0))
+    });
+    assert!(
+        over_res.is_err(),
+        "prefix_transfer must clamp to live pooled CacheKind::Prefix bytes (0) and refuse"
+    );
+
+    drop(_filler);
+    drop(slot);
+    drop(state_pool);
+}
