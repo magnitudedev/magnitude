@@ -244,7 +244,13 @@ function Details({ model, onDrafter, onContext, onQuickContext }: {
     {model.quant.fits ? <PlacementBar quant={model.quant} />
       : model.unsupported !== null ? <p className="text-xs text-slate-500">{model.unsupported}</p>
       : model.assessmentFailure !== null ? <p className="text-xs text-red-600 dark:text-red-400">{model.assessmentFailure}</p>
-      : <p className="text-xs text-slate-500">{model.quant.measuring ? "Measuring how it runs on your machine…" : tightFit ? "Doesn’t fit at 32K context." : "Doesn’t fit on this computer"}</p>}
+      : <p className="text-xs text-slate-500">{model.quant.measuring
+          ? "Measuring how it runs on your machine…"
+          : model.quant.assessmentStatus === "Unassessed"
+            ? "Not assessed yet."
+            : model.quant.assessmentStatus === "Unsupported"
+              ? "Unsupported on this computer."
+              : tightFit ? "Doesn’t fit at 32K context." : "Doesn’t fit on this computer"}</p>}
     <dl className="grid grid-cols-[80px_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-xs">
       {rows.map(([label, value]) => <Fragment key={label}><dt className="text-slate-500">{label}</dt><dd className="flex min-w-0 items-center">{value}</dd></Fragment>)}
     </dl>

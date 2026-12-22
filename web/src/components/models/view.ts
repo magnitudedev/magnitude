@@ -20,6 +20,9 @@ export interface GpuSplitSlice {
   readonly percent: number
 }
 
+/** Whether this machine's assessment ran and what it found for a quant. */
+export type QuantAssessmentStatus = "Fits" | "DoesNotFit" | "Unsupported" | "Unassessed"
+
 /** One quant of a model as this machine would run it. */
 export interface QuantView {
   readonly key: string
@@ -32,6 +35,7 @@ export interface QuantView {
   readonly drafterBytes: number
   readonly drafterWithheld?: boolean
   readonly drafterTarget: DrafterTarget | null
+  readonly assessmentStatus: QuantAssessmentStatus
   readonly fits: boolean
   readonly measuring: boolean
   readonly speed: number | null

@@ -54,6 +54,48 @@ describe("models show with a named version that doesn't run here", () => {
     expect(acquisitionHint(makeInspection({ selectedVersion: Option.some("Q6_K_P") })))
       .toBe(`Download: magnitude models pull ${TEST_REPOSITORY}:Q6_K_P`)
   })
+
+  it("reports that assessment couldn't complete instead of claiming nothing runs when versions are unassessed", () => {
+    const unassessedQ4 = { ...recommended!, recommended: false, assessment: Option.none() }
+    const unassessedQ8 = { ...tooLarge!, assessment: Option.none() }
+
+    const allUnassessed = makeInspection({
+      selectedVersion: Option.none(),
+      versions: [unassessedQ4, unassessedQ8],
+    })
+    const allHint = acquisitionHint(allUnassessed)
+    expect(allHint).toBe(
+      `Magnitude couldn't assess any version of this model on this computer. Download a version anyway with: magnitude models pull ${TEST_REPOSITORY}:<VERSION> --force`,
+    )
+    expect(allHint).not.toContain("No version of this model runs")
+    expect(renderInspection({ inspection: allUnassessed, drafters: [], models: [], memory: "Device" }))
+      .not.toContain("No version of this model runs")
+
+    const partialUnassessed = makeInspection({
+      selectedVersion: Option.none(),
+      versions: [unassessedQ4, tooLarge!],
+    })
+    expect(acquisitionHint(partialUnassessed)).toBe(
+      `Magnitude couldn't assess some versions of this model on this computer. Download a version anyway with: magnitude models pull ${TEST_REPOSITORY}:<VERSION> --force`,
+    )
+
+    const selectedUnassessed = makeInspection({
+      selectedVersion: Option.some("Q4_K_P"),
+      versions: [unassessedQ4, unassessedQ8],
+    })
+    expect(acquisitionHint(selectedUnassessed)).toBe(
+      `Magnitude couldn't assess Q4_K_P on this computer. Download it anyway with: magnitude models pull ${TEST_REPOSITORY}:Q4_K_P --force`,
+    )
+
+    const selectedTooLargeWithUnassessedPeer = makeInspection({
+      selectedVersion: Option.some("Q8_K_P"),
+      versions: [unassessedQ4, tooLarge!],
+    })
+    expect(acquisitionHint(selectedTooLargeWithUnassessedPeer).split("\n")).toEqual([
+      `Q8_K_P needs 8.6 GB more memory than this computer can provide. Download it anyway with: magnitude models pull ${TEST_REPOSITORY}:Q8_K_P --force`,
+      "Magnitude couldn't assess other versions of this model on this computer.",
+    ])
+  })
 })
 
 describe("adding a Hugging Face version through pull", () => {

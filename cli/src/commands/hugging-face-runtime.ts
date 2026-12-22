@@ -313,6 +313,8 @@ const shortUnsupportedReason = (group: UnsupportedReasonGroup): string => {
 const isRunnable = (version: CandidateVersion) =>
   Option.exists(version.assessment, (assessment) => assessment._tag === "Fits")
 
+const isUnassessed = (version: CandidateVersion) => Option.isNone(version.assessment)
+
 /** A version's verdict and marks; a named version is marked selected only when it can run here, as pull would refuse it. */
 export const versionVerdict = (version: CandidateVersion, selected: boolean): string => {
   const verdict = Option.match(version.assessment, {
@@ -381,7 +383,7 @@ const acquireLine = (inspection: CandidateInspection, version: CandidateVersion)
 /** Why the version a reference named doesn't run here: its own verdict, never a statement about the whole repository. */
 const selectedVersionVerdict = (inspection: CandidateInspection, version: CandidateVersion): string =>
   Option.match(version.assessment, {
-    onNone: () => `Magnitude hasn't checked ${version.label} yet.`,
+    onNone: () => `Magnitude couldn't assess ${version.label} on this computer. Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`,
     onSome: (assessment) => {
       switch (assessment._tag) {
         case "Fits": return ""
@@ -409,19 +411,29 @@ export const acquisitionHint = (inspection: CandidateInspection): string => {
   const chosen = chosenVersion(inspection)
   if (Option.isSome(chosen) && isRunnable(chosen.value)) return acquireLine(inspection, chosen.value)
   const recommended = Option.filter(Option.fromNullable(inspection.versions.find(({ recommended }) => recommended)), isRunnable)
+  const anyUnassessed = inspection.versions.some(isUnassessed)
+  const allUnassessed = inspection.versions.length > 0 && inspection.versions.every(isUnassessed)
+  const repository = inspectedRepository(inspection)
   if (Option.isSome(chosen) && Option.isSome(inspection.selectedVersion)) {
     return [
       selectedVersionVerdict(inspection, chosen.value),
       ...Option.match(recommended, {
-        onNone: () => [inspection.versions.some(isRunnable)
-          ? "Other versions run here; see the table above."
-          : "No version of this model runs on this computer."],
+        onNone: () => inspection.versions.some(isRunnable)
+          ? ["Other versions run here; see the table above."]
+          : anyUnassessed
+            ? isUnassessed(chosen.value)
+              ? []
+              : ["Magnitude couldn't assess other versions of this model on this computer."]
+            : ["No version of this model runs on this computer."],
         onSome: (version) => [`The recommended version is ${version.label}. ${acquireLine(inspection, version)}`],
       }),
     ].join("\n")
   }
   if (inspection.versions.some(isRunnable)) {
-    return `Choose a version from the table: magnitude models pull ${inspectedRepository(inspection)}:<VERSION>`
+    return `Choose a version from the table: magnitude models pull ${repository}:<VERSION>`
+  }
+  if (anyUnassessed) {
+    return `Magnitude couldn't assess ${allUnassessed ? "any version of this model" : "some versions of this model"} on this computer. Download a version anyway with: magnitude models pull ${repository}:<VERSION> --force`
   }
   return ["No version of this model runs on this computer.", ...Option.toArray(noRunnableVersionReason(inspection.versions))].join(" ")
 }
@@ -699,7 +711,9 @@ const addHuggingFaceModel = (
   }
   const version = yield* Option.match(chosenVersion(inspection), {
     onNone: () => Effect.fail(new ModelCommandError({
-      message: `No version of ${reference.repository} runs on this computer. See: magnitude models show ${reference.repository}`,
+      message: inspection.versions.some(isUnassessed)
+        ? `Magnitude couldn't assess ${reference.repository} on this computer. Name a version to download it anyway: magnitude models pull ${reference.repository}:<VERSION> --force`
+        : `No version of ${reference.repository} runs on this computer. See: magnitude models show ${reference.repository}`,
     })),
     onSome: Effect.succeed,
   })

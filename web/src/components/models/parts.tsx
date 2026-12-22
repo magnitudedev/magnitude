@@ -47,8 +47,16 @@ export function LabMark({ lab, className = "size-8" }: { lab: ModelLab | undefin
 
 export const labByName = (name: string | null) => name === null ? undefined : modelLabs.find(lab => lab.name === name)
 
-/** What to say for a quant with no speed yet: it is still being measured, or it does not fit. */
-export const fitLabel = (quant: QuantView) => quant.measuring ? "Measuring…" : quant.fits ? "Speed unavailable" : "Doesn’t fit"
+/** What to say for a quant with no speed yet: measuring, or its assessment outcome. */
+export const fitLabel = (quant: QuantView) => {
+  if (quant.measuring) return "Measuring…"
+  switch (quant.assessmentStatus) {
+    case "Fits": return "Speed unavailable"
+    case "DoesNotFit": return "Doesn’t fit"
+    case "Unsupported": return "Unsupported"
+    case "Unassessed": return "Not assessed"
+  }
+}
 
 /** An estimate, so it stays small and muted. */
 export function Speed({ quant }: { quant: QuantView }) {

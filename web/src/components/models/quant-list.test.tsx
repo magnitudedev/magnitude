@@ -1,18 +1,18 @@
 import { renderToStaticMarkup } from "react-dom/server"
 import { describe, expect, it } from "vitest"
 import { ExpandingModel, type OfferedModel } from "./expanding-model"
-import { PlacementBar, QuantLadder, QuantList, visibleLadderRungs } from "./parts"
+import { fitLabel, PlacementBar, QuantLadder, QuantList, visibleLadderRungs } from "./parts"
 import type { QuantView } from "./view"
 
 const quant = {
   key: "hf:bartowski/LFM3-1.7B-GGUF/LFM3-1.7B-BF16.gguf", name: "BF16", publisher: "bartowski", repository: "bartowski/LFM3-1.7B-GGUF",
-  bits: 16, fits: true, measuring: false, speed: 98, sizeBytes: 3.47e9,
+  bits: 16, assessmentStatus: "Fits", fits: true, measuring: false, speed: 98, sizeBytes: 3.47e9,
 } as unknown as QuantView
 
 const makeLadder = (...bits: number[]): readonly QuantView[] =>
   bits.map((b, index) => ({
     key: `m:gguf:r${index}`, name: `Q${b}`, publisher: "pub", repository: null,
-    bits: b, fits: true, measuring: false, speed: 90 - index * 15, sizeBytes: (index + 1) * 20e9,
+    bits: b, assessmentStatus: "Fits", fits: true, measuring: false, speed: 90 - index * 15, sizeBytes: (index + 1) * 20e9,
     missingDiskBytes: 0, servedContext: null, quality: null,
   }) as unknown as QuantView)
 
@@ -64,6 +64,7 @@ describe("visibleLadderRungs", () => {
       publisher: "org",
       repository: "org/repo",
       bits: 0,
+      assessmentStatus: "Fits",
       fits: true,
       measuring: false,
       speed: 42,
@@ -116,6 +117,7 @@ describe("visibleLadderRungs", () => {
       drafterBytes: 0,
       drafterWithheld: true,
       drafterTarget: null,
+      assessmentStatus: "Fits",
       fits: true,
       measuring: false,
       speed: 11,
@@ -155,6 +157,7 @@ describe("visibleLadderRungs", () => {
       downloadBytes: 17.4e9,
       drafterBytes: 0,
       drafterTarget: null,
+      assessmentStatus: "Fits",
       fits: true,
       measuring: false,
       speed: 62,
@@ -204,6 +207,7 @@ describe("visibleLadderRungs", () => {
       downloadBytes: 16.2e9,
       drafterBytes: 1.1e9,
       drafterTarget: null,
+      assessmentStatus: "Fits",
       fits: true,
       measuring: false,
       speed: 42,
@@ -236,5 +240,45 @@ describe("visibleLadderRungs", () => {
     expect(html).toContain("2 quants")
     expect(html).toContain("DFlash 2 drafter")
     expect(html).toContain("Best: 4-bit")
+  })
+
+  it("distinguishes Unassessed, Unsupported, DoesNotFit, and Fits quants in fitLabel and QuantList", () => {
+    const base: QuantView = {
+      key: "hf:unsloth/DeepSeek-V4.1-Flash-GGUF/DeepSeek-V4.1-Flash-UD-Q4_K_XL.gguf",
+      bits: 4,
+      publisher: "unsloth",
+      name: "UD-Q4_K_XL",
+      repository: "unsloth/DeepSeek-V4.1-Flash-GGUF",
+      sizeBytes: 32e9,
+      downloadBytes: 32e9,
+      drafterBytes: 0,
+      drafterTarget: null,
+      assessmentStatus: "Unassessed",
+      fits: false,
+      measuring: false,
+      speed: null,
+      phrase: null,
+      placement: [],
+      servedContext: null,
+      quality: null,
+      missingDiskBytes: 0,
+    }
+    const unassessed: QuantView = { ...base, assessmentStatus: "Unassessed", fits: false }
+    const unsupported: QuantView = { ...base, key: "unsupported", assessmentStatus: "Unsupported", fits: false }
+    const doesNotFit: QuantView = { ...base, key: "does-not-fit", assessmentStatus: "DoesNotFit", fits: false }
+    const fitsNoSpeed: QuantView = { ...base, key: "fits-no-speed", assessmentStatus: "Fits", fits: true }
+    const measuring: QuantView = { ...base, key: "measuring", assessmentStatus: "Unassessed", fits: false, measuring: true }
+
+    expect(fitLabel(unassessed)).toBe("Not assessed")
+    expect(fitLabel(unsupported)).toBe("Unsupported")
+    expect(fitLabel(doesNotFit)).toBe("Doesn’t fit")
+    expect(fitLabel(fitsNoSpeed)).toBe("Speed unavailable")
+    expect(fitLabel(measuring)).toBe("Measuring…")
+
+    const unassessedHtml = renderToStaticMarkup(
+      <QuantList quants={[unassessed]} selected={null} recommended={null} owned={new Set()} onSelect={() => {}} />,
+    )
+    expect(unassessedHtml).toContain("Not assessed")
+    expect(unassessedHtml).not.toContain("Doesn’t fit")
   })
 })

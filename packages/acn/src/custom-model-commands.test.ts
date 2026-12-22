@@ -77,6 +77,22 @@ const nativeCandidate = (overrides: Record<string, unknown> = {}) => Schema.deco
   ...overrides,
 })
 
+const fitsQ4KM = {
+  _tag: "Fits",
+  assessmentId: "assessment",
+  profile: { contextLength: 32_768 },
+  served: { contextLength: 32_768 },
+  memory: [{ memoryDomainId: "system", capacityBytes: 200, requiredBytes: 100, remainingBytes: 100 }],
+  memoryBreakdown: { weightsBytes: 100, contextBytes: 0, overheadBytes: 0 },
+  placement: { deviceBytes: 100, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+  residency: {
+    _tag: "Resident",
+    performance: { _tag: "Estimated", samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: 40 }] },
+  },
+  projector: { _tag: "None" },
+  drafter: { _tag: "None" },
+}
+
 const inspection = (onThisComputer?: string) => Schema.decodeUnknownSync(CandidateInspection)({
   source: { _tag: "HuggingFace", repository: "owner/model-GGUF", commit: "c0ffee" },
   displayName: "",
@@ -88,6 +104,7 @@ const inspection = (onThisComputer?: string) => Schema.decodeUnknownSync(Candida
       sizeBytes: 100,
       downloadBytes: 100,
       recommended: true,
+      assessment: fitsQ4KM,
       ...(onThisComputer === undefined ? {} : { onThisComputer }),
     },
     {
@@ -537,6 +554,28 @@ describe("finding models", () => {
     const transport = harness({ inspectFailure: { _tag: "GeneratedClientTransportError", cause: new Error("refused") } })
     const unreachable = await transport.run((commands) => inspected(commands, "owner/model-GGUF").pipe(Effect.either))
     expect(unreachable._tag === "Left" && unreachable.left).toMatchObject({ _tag: "ModelSourceUnavailable", reason: "ServiceUnreachable", retryable: true })
+
+    const assessmentFailed = harness({
+      inspectFailure: {
+        _tag: "GeneratedClientRemoteError",
+        status: 500,
+        body: {
+          error: {
+            code: "assessment_failed",
+            message: "graph error: block 0 (whole) has no certified layout for topology (Prefill, false, false, Run(Whole), 2)",
+            retryable: true,
+          },
+        },
+      },
+    })
+    const sanitized = await assessmentFailed.run((commands) => inspected(commands, "owner/model-GGUF").pipe(Effect.either))
+    expect(sanitized._tag === "Left" && sanitized.left).toMatchObject({
+      _tag: "ModelSourceUnavailable",
+      reason: "Unavailable",
+      message: "Magnitude couldn't assess this model on this computer.",
+      retryable: true,
+    })
+    expect(sanitized._tag === "Left" && sanitized.left.message).not.toMatch(/certified layout|topology/i)
   })
 
   it("asks to sign in to Hugging Face, or to accept the terms, for a gated repository", async () => {
@@ -885,6 +924,74 @@ describe("adding models", () => {
     expect(config.added[foundId]).toBeUndefined()
     expect(config.hidden).toEqual([foundId])
     expect(recorded.removedFiles).toEqual([])
+  })
+
+  it("refuses an unassessed version unless forced, and falls back to no drafter on operational Auto drafter failures when forced", async () => {
+    const unassessed = Schema.decodeUnknownSync(CandidateInspection)({
+      source: { _tag: "HuggingFace", repository: "owner/model-GGUF", commit: "c0ffee" },
+      displayName: "",
+      versions: [{
+        label: "Q4_K_M",
+        modelId: "hf:owner/model-GGUF/model-Q4_K_M.gguf",
+        files: [{ path: "model-Q4_K_M.gguf", sizeBytes: 100 }],
+        sizeBytes: 100,
+        downloadBytes: 100,
+        recommended: false,
+      }],
+    })
+    const drafterAssessmentFailure = {
+      _tag: "GeneratedClientRemoteError",
+      status: 500,
+      body: {
+        error: {
+          code: "assessment_failed",
+          message: "graph error: block 0 (whole) has no certified layout for topology (Prefill, false, false, Run(Whole), 2)",
+          retryable: true,
+        },
+      },
+    }
+
+    // Without --force, an unassessed version is refused even with --drafter none.
+    const refused = harness({ config: notYetAdded(), inspect: unassessed })
+    const rejected = await refused.run((commands) => commands.addHuggingFaceModel({
+      repository, revision: Option.none(), version: Option.some("Q4_K_M"), drafter: { _tag: "None" }, force: false,
+    }).pipe(Effect.either))
+    expect(rejected._tag === "Left" && rejected.left).toMatchObject({
+      _tag: "LocalModelMutationFailed",
+      code: "assessment_failed",
+      message: "Magnitude couldn't assess Q4_K_M on this computer. Download it anyway with --force.",
+      retryable: true,
+    })
+    expect(refused.recorded.started).toEqual([])
+
+    // With --force and --drafter auto, an operational drafter assessment failure falls back to no drafter.
+    const forcedAuto = harness({
+      config: notYetAdded(),
+      inspect: unassessed,
+      draftersFor: () => Effect.fail(drafterAssessmentFailure),
+    })
+    const added = await forcedAuto.run((commands) => commands.addHuggingFaceModel({
+      repository, revision: Option.none(), version: Option.some("Q4_K_M"), drafter: { _tag: "Auto" }, force: true,
+    }))
+    expect(added).toMatchObject({ modelId: addedId, version: "Q4_K_M", drafter: Option.none(), outcome: "Started" })
+    expect(forcedAuto.recorded.started).toEqual([startedTarget(addedId)])
+
+    // With --force and an explicit --drafter <ref>, operational drafter failure stays strict (and sanitized).
+    const forcedExplicit = harness({
+      config: notYetAdded(),
+      inspect: unassessed,
+      draftersFor: () => Effect.fail(drafterAssessmentFailure),
+    })
+    const explicitResult = await forcedExplicit.run((commands) => commands.addHuggingFaceModel({
+      repository, revision: Option.none(), version: Option.some("Q4_K_M"),
+      drafter: { _tag: "Reference", reference: drafterReference }, force: true,
+    }).pipe(Effect.either))
+    expect(explicitResult._tag === "Left" && explicitResult.left).toMatchObject({
+      _tag: "ModelSourceUnavailable",
+      reason: "Unavailable",
+      message: "Magnitude couldn't assess this model on this computer.",
+    })
+    expect(forcedExplicit.recorded.started).toEqual([])
   })
 
 })

@@ -203,6 +203,7 @@ export const referencedRepository = (reference: string): string =>
 export const noGgufFilesMessage = "This repository has no GGUF files Magnitude can use."
 export const unreadableFileMessage = "Magnitude couldn't read this file. It may be incomplete, damaged, "
   + "or use a format Magnitude doesn't support yet."
+export const assessmentFailedMessage = "Magnitude couldn't assess this model on this computer."
 export const huggingFaceSearchFailedMessage = "Hugging Face search failed. Check your connection and try again."
 
 const remoteType = (cause: GeneratedClientError<unknown>): string | undefined => {
@@ -234,6 +235,12 @@ export const candidateFailure = (reference: string, signedIn: boolean) => (cause
           return new ModelSourceUnavailable({ reason: "Unavailable", message: noGgufFilesMessage, retryable: false })
         case "integrity_failed":
           return new ModelSourceUnavailable({ reason: "Unreadable", message: unreadableFileMessage, retryable: false })
+        case "assessment_failed":
+          return new ModelSourceUnavailable({
+            reason: "Unavailable",
+            message: assessmentFailedMessage,
+            retryable: remoteRetryable(cause),
+          })
         default: {
           const retryable = cause.status === 409 || cause.status >= 500 || remoteType(cause) === "server_error"
           return new ModelSourceUnavailable({
@@ -352,9 +359,14 @@ export const makeCustomModelCommandsLive = (
 
   const assessmentsSnapshot = assessments.get.pipe(Effect.map(({ state }) => state))
 
-  const candidateFailed = (reference: string) => (cause: GeneratedClientError<unknown>) => huggingFace.account.pipe(
-    Effect.flatMap((account) => Effect.fail(candidateFailure(reference, account._tag === "SignedIn")(cause))),
-  )
+  const candidateFailed = (reference: string) => (cause: GeneratedClientError<unknown>) =>
+    (remoteCode(cause) === "assessment_failed"
+      ? Effect.logWarning(`Assessment failed for ${reference}: ${remoteMessage(cause)}`)
+      : Effect.void
+    ).pipe(
+      Effect.zipRight(huggingFace.account),
+      Effect.flatMap((account) => Effect.fail(candidateFailure(reference, account._tag === "SignedIn")(cause))),
+    )
 
   const parse = (reference: string) => Either.match(parseModelReference(reference, locations.environment), {
     onLeft: (message) => Effect.fail(new InvalidModelReference({ reference, message })),
@@ -986,6 +998,12 @@ export const makeCustomModelCommandsLive = (
             },
           })
         }
+      } else if (assessment === undefined && !force) {
+        return yield* new LocalModelMutationFailed({
+          code: "assessment_failed",
+          message: `Magnitude couldn't assess ${selected.label} on this computer. Download it anyway with --force.`,
+          retryable: true,
+        })
       } else if (assessment?._tag === "DoesNotFit" && !force) {
         return yield* new ModelVersionNotRunnable({
           reference,
@@ -1009,7 +1027,16 @@ export const makeCustomModelCommandsLive = (
       const target: DrafterTarget = Option.isSome(existing)
         ? { _tag: "Model", modelId }
         : { _tag: "Candidate", source, files: selected.files }
-      const chosen = yield* chooseDrafter(target, drafter)
+      const chosen = yield* (drafter._tag === "Auto" && force
+        ? chooseDrafter(target, drafter).pipe(
+            Effect.catchIf(
+              (error) => error._tag === "ModelSourceUnavailable" && error.reason !== "ServiceUnreachable",
+              (error) => Effect.logWarning(
+                `Skipping automatic drafter selection for ${reference} (--force): ${error.message}`,
+              ).pipe(Effect.as(Option.none<DrafterCandidate>())),
+            ),
+          )
+        : chooseDrafter(target, drafter))
       const added = Option.isSome(existing)
         ? Option.none()
         : Option.some([hfId.value, {

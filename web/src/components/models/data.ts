@@ -7,7 +7,7 @@ import type { DiscoveredModel } from "./onboarding"
 import type { OfferedModel } from "./expanding-model"
 import type { RunnableFamily } from "./explore-view"
 import type { OwnedModel, UnrunnableFile } from "./your-models"
-import type { GpuSplitSlice, PlacementPhrase, PlacementTier, QuantView } from "./view"
+import type { GpuSplitSlice, PlacementPhrase, PlacementTier, QuantAssessmentStatus, QuantView } from "./view"
 import { interconnectLabel } from "./parts"
 
 export const methodName: Record<SpeculativeMethod["_tag"], string> = { Mtp: "MTP", DFlash: "DFlash", DFlash2: "DFlash 2", DSpark: "DSpark", LiLiCorr: "LiLiCorr" }
@@ -88,6 +88,7 @@ export const quantView = (
   memory: ServingMemory,
   measuring = false,
 ): QuantView => {
+  const assessmentStatus: QuantAssessmentStatus = assessment?._tag ?? "Unassessed"
   const fits = assessment?._tag === "Fits" ? assessment : null
   const mesh = fits?.placement.mesh
   const gpuSplits = fits ? meshSplitsOf(fits) : []
@@ -110,6 +111,7 @@ export const quantView = (
     downloadBytes: quant.downloadBytes,
     drafterBytes: quant.drafterBytes ?? 0,
     drafterTarget: quant.drafterTarget ?? null,
+    assessmentStatus,
     fits: fits !== null,
     measuring: measuring || (fits !== null && fits.residency.performance._tag === "Pending"),
     speed: fits ? speedOf(fits) : null,

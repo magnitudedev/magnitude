@@ -50,6 +50,7 @@ const makePick = (key: string, name: string, note?: string, overrides?: Partial<
     downloadBytes: 16e9,
     drafterBytes: 1e9,
     drafterTarget: null,
+    assessmentStatus: overrides?.fits === false ? "DoesNotFit" : "Fits",
     fits: true,
     measuring: false,
     speed: 48,
