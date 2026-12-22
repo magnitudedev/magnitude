@@ -3339,6 +3339,73 @@ fn bank_growth_room_partial_prefix_boundary_and_unwired_uma_zero_growth() {
     );
 }
 
+/// Regression for #793: `Estimate::bank_growth_room_after_release` and
+/// `Estimate::hold_room_after_release` account for bound committed component
+/// releases (such as a bound optional drafter) honestly under budget, cap, and
+/// `!admits_growth()` laws without ever hallucinating growth room when the
+/// store is over ceiling or growth is gated.
+#[test]
+fn bank_growth_room_after_release_accounts_for_committed_and_respects_growth_gate() {
+    let (_scope, ledger, _pool) = host();
+    let mut clock = Clock::new();
+    let t0 = clock.next();
+    ledger.read(ledger.sampled(t0), device(16 * GB, 16 * GB));
+    let _base = commit(&ledger, 8 * GB);
+    let _drafter = commit(&ledger, GB);
+    let _bank = ledger.cached(CacheKind::Bank, 7 * GB).expect("bank fits");
+
+    // Store is at 16/16 GB, `grows == true`.
+    let t1 = clock.next();
+    ledger.read(ledger.sampled(t1), device(16 * GB, 0));
+    let est = ledger.estimate();
+    assert!(est.admits_growth());
+    // Cache-only `bank_growth_room(GB, ..)` cannot see the bound committed
+    // drafter (0 non-bank cache), whereas `bank_growth_room_after_release(GB, 0, ..)`
+    // accurately sees 1 GB of freed committed headroom.
+    assert_eq!(est.bank_growth_room(GB, false, 0), 0);
+    assert_eq!(est.bank_growth_room_after_release(GB, 0, false, 0), GB);
+
+    // Over-ceiling deficit (2 GB above budget): releasing a 1 GB committed
+    // drafter improves `hold_room_after_release` by 1 GB (relieving part of
+    // the hold deficit) but still leaves `bank_growth_room_after_release == 0`.
+    let t2 = clock.next();
+    ledger.read(ledger.sampled(t2), device(14 * GB, 0));
+    let over = ledger.estimate();
+    assert_eq!(over.hold_room_with(0), 5 * GB);
+    assert_eq!(over.hold_room_after_release(GB, 0), 6 * GB);
+    assert_eq!(over.bank_growth_room_after_release(GB, 0, false, 0), 0);
+
+    // Paging harm gates growth (`!admits_growth()`): even with ample budget,
+    // `bank_growth_room_after_release` MUST return 0.
+    let (_hs, host_ledger, _hp) = host();
+    let mut hclock = Clock::new();
+    let s0 = hclock.next();
+    let base_sample = seismic::HostSample {
+        at: s0,
+        counted: seismic::Counted { at: s0, lag: Duration::ZERO },
+        ..host_sample(32 * GB, 32 * GB)
+    };
+    host_ledger.read(host_ledger.sampled(s0), Reading::host(&base_sample));
+    let _hbase = commit(&host_ledger, 8 * GB);
+    let _hdrafter = commit(&host_ledger, GB);
+    let _hbank = host_ledger.cached(CacheKind::Bank, 7 * GB).expect("bank fits");
+    let s1 = hclock.next();
+    let harm_sample = seismic::HostSample {
+        at: s1,
+        counted: seismic::Counted { at: s1, lag: Duration::ZERO },
+        harm: Some(seismic::Harm { machine: 1, own: 1 }),
+        ..host_sample(32 * GB, 16 * GB)
+    };
+    host_ledger.read(host_ledger.sampled(s1), Reading::host(&harm_sample));
+    let gated = host_ledger.estimate();
+    assert!(!gated.admits_growth(), "paging harm must gate growth");
+    assert_eq!(
+        gated.bank_growth_room_after_release(GB, 0, false, 0),
+        0,
+        "gated growth must return 0 even with committed drafter release"
+    );
+}
+
 #[test]
 fn prefix_yields_to_bank_only_when_bank_value_exceeds_prefix_value() {
     let (_scope, ledger, _pool) = host();

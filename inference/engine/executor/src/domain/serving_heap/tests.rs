@@ -6965,3 +6965,296 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         drop(head_fixture);
         let _ = std::fs::remove_dir_all(directory);
     }
+
+    /// Regression for GitHub Issue #793 (Part 1 — structural Trigger A &
+    /// `bank_slots_after_drafter_yield` bugs on partial-bank `MTP-front` loads):
+    /// 1. `bank_slots_after_drafter_yield` MUST NOT hallucinate slots via
+    ///    `freed_bytes.max(room_with_yield)` when the store is at/over ceiling
+    ///    or `!admits_growth()`.
+    /// 2. Mid-request, `bank_slots_after_drafter_yield` MUST NOT credit
+    ///    non-yielding `GraphSlots`/`Prefix` caches toward `Whole` (or when
+    ///    those caches alone would already reach `Whole` without the drafter).
+    /// 3. Mid-request on `TwoRowPricing` (`external_signal == None`), Trigger A
+    ///    MUST NOT irreversibly kill drafting at `plain_streak == 32` before
+    ///    `TwoRowPricing` gets a live `plain_reprobe` at `PLAIN_REPROBE_INTERVAL`
+    ///    (64) that confirms `Verify` is still losing
+    ///    (`plain_reprobe_interval > PLAIN_REPROBE_INTERVAL`); once confirmed
+    ///    AND freeing the drafter genuinely gains `>= freed_bytes / 2` slots
+    ///    (or unlocks `Whole`), mid-request Trigger A yields cleanly.
+    #[test]
+    fn issue_793_mtp_front_mid_request_trigger_a_honest_slots_and_reprobe_confirmation() {
+        use super::RUNTIME_YIELD_PLAIN_STREAK;
+        use crate::domain::{ProgramFamily, ReservationLane};
+        use crate::domain::fixtures::{banked_routed_fixture, fake_bank, loaded, misses_uniform_layers, price_growth};
+        use crate::memory::ledger::{CacheKind, Value};
+        use magnitude_cost_model::{Form, Needed, PathTerm, Terms, Waste};
+
+        let (directory, _, mut head_fixture, _) = loaded::drafted("issue-793-trigger-a");
+        // Partial expert bank with a real `ExpertBankPlan` whose ceiling is `Whole`.
+        let (mut domain, mut bindings) = banked_routed_fixture(16_384, 4, 8, 4);
+        let plan = domain
+            .expert_bank_plan()
+            .expect("banked_routed_fixture carries a real ExpertBankPlan")
+            .clone();
+        let current_slots = domain.family.expert_bank().unwrap().slots();
+        let max_slots = plan.max_slots();
+        assert!(plan.whole_at(plan.ceiling), "precondition: bank ceiling is Whole ({max_slots} slots)");
+        assert!(
+            current_slots > plan.floor() && !plan.whole_at(current_slots),
+            "precondition: bank starts strictly partial ({current_slots}/{max_slots})"
+        );
+
+        let ledger = domain.resources.ledgers().device().clone();
+        let start = Instant::now();
+        read(&ledger, start + Duration::from_millis(100));
+        read(&ledger, start + Duration::from_millis(200));
+        price_growth(&mut domain, &mut bindings, misses_uniform_layers(4, 8, 10));
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.head_component.is_bound_or_idle());
+
+        let drafter_bytes = domain.head_component.own_bytes().unwrap();
+        assert!(drafter_bytes > 0);
+        let cur_charge = plan.resident_charge(current_slots).unwrap();
+        let whole_charge = plan.resident_charge(plan.ceiling).unwrap();
+        let slot_gap_to_whole = whole_charge.saturating_sub(cur_charge);
+        let one_slot = plan.resident_charge(current_slots + 1).unwrap().saturating_sub(cur_charge);
+        assert!(slot_gap_to_whole > 0 && one_slot > 0);
+
+        // Open an active request so we are strictly mid-request (`!requests.is_empty()`).
+        let req = crate::RequestId(793);
+        domain
+            .install_input(req, magnitude_family_contracts::PreparedModelInput::continuation_only())
+            .unwrap();
+        assert!(domain.open_served(&mut bindings, req, None).unwrap().is_empty());
+
+        let compute = |s: f64| Terms { compute: s, drive: 0.0, link: 0.0, cpu: 0.0, memory: 0.0 };
+        let path = PathTerm {
+            seconds: 0.0002,
+            wasted: Waste {
+                front: vec![Some(0.0); crate::experts::DEPTHS],
+                verify: vec![Some(0.0); crate::experts::DEPTHS],
+            },
+        };
+        let make_measured = |plain_streak: u64, plain_reprobe_interval: u64| {
+            let mut terms = [None; crate::experts::DEPTHS];
+            terms[0] = Some(compute(0.015));
+            let mut verify_terms = [None; crate::experts::DEPTHS];
+            let mut verify_samples = [0u64; crate::experts::DEPTHS];
+            verify_terms[1] = Some(compute(0.200));
+            verify_samples[1] = crate::experts::MIN_VERIFY_SAMPLES;
+            let mut needed = [[None; crate::experts::DEPTHS]; 2];
+            needed[0][0] = Some(Needed::Shadow(40.0));
+            needed[1][0] = Some(Needed::Shadow(40.0));
+            crate::experts::Measured {
+                layers: 4,
+                depth: 0,
+                verifying: false,
+                terms,
+                verify_terms,
+                verify_samples,
+                plain_streak,
+                plain_reprobe_interval,
+                verify_streak: 0,
+                verify_reprobe_interval: crate::experts::VERIFY_REPROBE_INTERVAL,
+                verify_reprobe_active: false,
+                paths: Some(vec![path.clone()]),
+                stall: Some(0.0),
+                front_stall: [Some(0.0); crate::experts::DEPTHS - 1],
+                verify_stall: [Some(0.0); crate::experts::DEPTHS - 1],
+                needed,
+                stand: Some(0.80),
+                accepts: [Some(0.80); crate::experts::DEPTHS - 1],
+                fresh: [Some(3.0); crate::experts::DEPTHS - 1],
+                held: Some(0.5),
+            }
+        };
+
+        // Helper: set device budget cleanly to `target_budget` with `others == 0`
+        // (so `rise == peak_rise == 0` regardless of unallocated reservations).
+        let set_budget = |at: Instant, target_budget: u64| {
+            let alloc = ledger.estimate().allocated();
+            let avail = target_budget.saturating_sub(alloc);
+            let total = target_budget.max(alloc);
+            ledger.read(ledger.sampled(at), Reading::device(total, avail, NO_LAG));
+        };
+
+        // 1. Store at/over ceiling (`bank_growth_room_after_release == 0`) with
+        //    a large non-yielding Prefix cache held mid-request:
+        //    `bank_slots_after_drafter_yield` MUST NOT hallucinate slots past
+        //    `current_slots` and MUST NOT credit non-yielding Prefix toward Whole.
+        let prefix_bytes = slot_gap_to_whole.saturating_mul(2);
+        let prefix = ledger
+            .cached(CacheKind::Prefix, prefix_bytes)
+            .expect("prefix fits");
+        prefix.value(Value::per_byte(
+            1e9,
+            std::num::NonZeroU64::new(prefix_bytes).unwrap(),
+        )); // valued above Bank -> does NOT yield!
+        let held_now = ledger.estimate().held_now();
+        // Tighten budget below `held_now - drafter_bytes` so freeing the drafter
+        // still leaves zero growth room (store over ceiling by 2x drafter_bytes).
+        let tight_budget = held_now.saturating_sub(drafter_bytes.saturating_mul(2));
+        set_budget(start + Duration::from_millis(300), tight_budget);
+        assert!(
+            !ledger.estimate().prefix_yields_to_bank(),
+            "precondition: high-value Prefix does not yield to Bank"
+        );
+        let slots_over_ceiling = domain.bank_slots_after_drafter_yield(&plan, current_slots, drafter_bytes);
+        assert!(
+            slots_over_ceiling <= current_slots,
+            "over-ceiling store with non-yielding Prefix must NEVER hallucinate growth slots (got {slots_over_ceiling}, cur={current_slots})"
+        );
+        assert!(
+            !plan.whole_at(slots_over_ceiling),
+            "non-yielding Prefix mid-request must NEVER falsely claim Whole"
+        );
+
+        // Even after confirmed slow reprobe (`plain_reprobe_interval == 128`),
+        // when releasing the drafter is strictly over ceiling and yields no
+        // net slot gain, Trigger A must NOT kill the drafter mid-request.
+        domain.served.borrow_mut().decode_steps = RUNTIME_YIELD_PLAIN_STREAK * 2;
+        fake_bank(&domain).set_measured(Some(make_measured(
+            RUNTIME_YIELD_PLAIN_STREAK,
+            crate::experts::PLAIN_REPROBE_INTERVAL * 2,
+        )));
+        assert_eq!(
+            domain.two_row_pricing().unwrap().unwrap().regime(1, 1).unwrap().unwrap().pass,
+            Form::Front(0)
+        );
+        assert!(
+            !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+            "mid-request Trigger A must NOT yield when drafter frees 0 net slots (over ceiling / non-yielding Prefix)"
+        );
+        assert!(!domain.drafter_is_runtime_yielded());
+
+        // 2. Yielding Prefix coalition guard:
+        //    (a) If yielding Prefix ALONE already reaches Whole (without the
+        //        drafter), a small drafter MUST NOT be credited with unlocking Whole.
+        let held_with_prefix = ledger.estimate().held_now();
+        set_budget(start + Duration::from_millis(350), held_with_prefix);
+        // Mark Prefix as yielding (Value::NONE < Bank value).
+        prefix.value(Value::NONE);
+        ledger.set_bank_marginal_values(
+            None,
+            Some(Value::per_byte(
+                1.0,
+                std::num::NonZeroU64::new(1).unwrap(),
+            )),
+        );
+        assert!(ledger.estimate().prefix_yields_to_bank());
+        // Tiny 1-byte hypothetical drafter: Prefix alone (2x gap) already reaches Whole!
+        let tiny_slots = domain.bank_slots_after_drafter_yield(&plan, current_slots, 1);
+        assert!(
+            !plan.whole_at(tiny_slots),
+            "when yielding Prefix alone already unlocks Whole, a tiny drafter must NOT claim Whole (got {tiny_slots})"
+        );
+        drop(prefix);
+
+        //    (b) Genuine Whole-cliff coalition: Prefix is half the gap and drafter
+        //        is the remaining half -> neither alone reaches Whole, together they do!
+        let half_gap = slot_gap_to_whole / 2;
+        let other_half = slot_gap_to_whole.saturating_sub(half_gap);
+        if half_gap > 0 && other_half > 0 {
+            read(&ledger, start + Duration::from_millis(360));
+            let half_prefix = ledger
+                .cached(CacheKind::Prefix, half_gap)
+                .expect("half prefix fits");
+            half_prefix.value(Value::NONE);
+            let _extra_committed = ledger
+                .change(|keeping| {
+                    ledger.claim_at(
+                        &keeping.claims(),
+                        None,
+                        crate::memory::ledger::CommittedKind::Load,
+                        other_half,
+                    )
+                })
+                .expect("committed fits");
+            let exact = ledger.estimate().held_now();
+            set_budget(start + Duration::from_millis(375), exact);
+            let coalition_slots = domain.bank_slots_after_drafter_yield(&plan, current_slots, other_half);
+            assert!(
+                plan.whole_at(coalition_slots),
+                "genuine Whole-cliff coalition where drafter is strictly required must reach Whole (got {coalition_slots}/{max_slots})"
+            );
+            drop(half_prefix);
+            drop(_extra_committed);
+        }
+
+        // 3. Give the store exact room so freeing the bound drafter genuinely
+        //    grows the bank (zero free room before yield, full `drafter_bytes`
+        //    of real growth room after yield).
+        let held_after_drop = ledger.estimate().held_now();
+        set_budget(start + Duration::from_millis(400), held_after_drop);
+        let growth_probe = drafter_bytes.max(one_slot);
+        let slots_with_real_room = domain.bank_slots_after_drafter_yield(&plan, current_slots, growth_probe);
+        assert!(
+            slots_with_real_room > current_slots,
+            "bound committed drafter release with exact budget must honestly convert into bank slots (got {slots_with_real_room}, cur={current_slots})"
+        );
+
+        // 4. Mid-request BEFORE any `plain_reprobe` has run (`plain_reprobe_interval == 64`):
+        //    even if freeing the drafter WOULD gain bank slots, mid-request
+        //    `TwoRowPricing` Trigger A MUST NOT yield at plain_streak == 32
+        //    before `TwoRowPricing` gets a live `Verify(1)` re-probe at step 64.
+        fake_bank(&domain).set_measured(Some(make_measured(
+            RUNTIME_YIELD_PLAIN_STREAK,
+            crate::experts::PLAIN_REPROBE_INTERVAL,
+        )));
+        assert!(
+            !domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+            "mid-request Trigger A must wait for at least one confirmed plain_reprobe before killing drafting"
+        );
+        assert!(!domain.drafter_is_runtime_yielded());
+
+        // 5. Once a live `plain_reprobe` confirms `Verify` is still losing
+        //    (`plain_reprobe_interval == 128 > PLAIN_REPROBE_INTERVAL`) AND
+        //    freeing the drafter genuinely converts >= 50% of `freed_bytes`
+        //    into bank slots (or unlocks `Whole`), Trigger A yields cleanly!
+        let slots_for_actual_drafter = domain.bank_slots_after_drafter_yield(&plan, current_slots, drafter_bytes);
+        let baseline_slots = super::ExecutorDomain::<crate::domain::fixtures::TestFamily>::bank_slots_in_release(
+            &ledger.estimate(),
+            &plan,
+            current_slots,
+            0,
+            0,
+            false,
+        );
+        let expected_mid_yield = (plan.whole_at(slots_for_actual_drafter) && !plan.whole_at(baseline_slots))
+            || (slots_for_actual_drafter > baseline_slots
+                && (plan.resident_charge(slots_for_actual_drafter).unwrap()
+                    - plan.resident_charge(baseline_slots).unwrap())
+                    .saturating_mul(2)
+                    >= drafter_bytes);
+        fake_bank(&domain).set_measured(Some(make_measured(
+            RUNTIME_YIELD_PLAIN_STREAK,
+            crate::experts::PLAIN_REPROBE_INTERVAL * 2,
+        )));
+        assert_eq!(
+            domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+            expected_mid_yield,
+            "confirmed-slow mid-request Trigger A must match honest slot-gain admission"
+        );
+
+        // If `drafter_bytes` in the tiny test fixture was smaller than 1 bank
+        // slot, closing the request (idle boundary) still yields cleanly (#649).
+        if !expected_mid_yield {
+            domain.close(req).unwrap();
+            assert!(
+                domain.evaluate_drafter_yield(&mut bindings, None, None).unwrap(),
+                "idle boundary still yields cleanly even when drafter_bytes < 1 bank slot (#649)"
+            );
+        } else {
+            domain.close(req).unwrap();
+        }
+        assert!(domain.drafter_is_runtime_yielded());
+
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }

@@ -217,9 +217,10 @@ pub(crate) const MIN_VERIFY_SAMPLES: u64 = 2;
 /// Initial number of consecutive plain decode passes (`depth == 0, !verifies`)
 /// before `TwoRowPricing` re-probes `Verify(1)` once verify has been proven
 /// (`verify_samples.sum() >= MIN_VERIFY_SAMPLES`). Strictly exceeds Trigger A's
-/// `RUNTIME_YIELD_PLAIN_STREAK` (32) so genuinely slow drafting yields cleanly
-/// before re-probing, backing off exponentially (`64 -> 128 -> 256`) up to
-/// [`MAX_REPROBE_INTERVAL`].
+/// `RUNTIME_YIELD_PLAIN_STREAK` (32) so idle boundaries yield cleanly at 32
+/// while mid-request `TwoRowPricing` Trigger A waits for at least one confirmed
+/// slow re-probe (`plain_reprobe_backoff >= 1`, backing off `64 -> 128 -> 256`
+/// up to [`MAX_REPROBE_INTERVAL`]) before irreversibly unloading mid-request.
 pub(crate) const PLAIN_REPROBE_INTERVAL: u64 = 64;
 
 /// Prompt plain-streak re-probe cadence (without backoff) while total verify

@@ -3467,12 +3467,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 // regime decision, empirically proven verify passes
                 // (`>= MIN_VERIFY_SAMPLES`), and no verify re-probe or
                 // `FrontEntry::Verify` -> `Operation::Head` re-anchor in flight.
+                // Mid-request (where unloading is irreversible until idle
+                // because `maybe_open_drafter_reprobe_at_idle()` requires
+                // `self.requests.is_empty()`), also require at least one
+                // confirmed slow `plain_reprobe` (`plain_reprobe_interval >
+                // PLAIN_REPROBE_INTERVAL`, i.e. `plain_reprobe_backoff >= 1`)
+                // so a transient 32-step dip after active drafting never kills
+                // MTP before `TwoRowPricing` gets a live `Verify(1)` re-probe
+                // at `PLAIN_REPROBE_INTERVAL` (64).
                 let plain_regime = matches!(front_regime.pass, magnitude_cost_model::Form::Front(0));
                 let verify_proven =
                     measured.verify_samples.iter().sum::<u64>() >= crate::experts::MIN_VERIFY_SAMPLES;
                 let mid_verify_transition = measured.plain_reprobe_due()
                     || self.verify_turns.is_open_for(|id| self.requests.contains_key(id));
-                let plain_streak = if plain_regime && verify_proven && !mid_verify_transition {
+                let reprobe_confirmed_if_serving = self.requests.is_empty()
+                    || measured.plain_reprobe_interval > crate::experts::PLAIN_REPROBE_INTERVAL;
+                let plain_streak = if plain_regime
+                    && verify_proven
+                    && !mid_verify_transition
+                    && reprobe_confirmed_if_serving
+                {
                     measured.plain_streak
                 } else {
                     0
@@ -3521,16 +3535,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             .expect("invariant violated: a bank plan charges every size within its ceiling")
                     };
                     let est = self.resources.ledgers().device().estimate();
-                    let hold_without = crate::experts::derived::slots_within(
-                        est.hold_room_with(0),
-                        (plan.floor(), current_slots),
-                        &|s| Ok::<_, std::convert::Infallible>(charge(s)),
-                    )
-                    .unwrap_or_else(|never| match never {});
+                    let baseline_slots = Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
                     let slots_with_yield = self.bank_slots_after_drafter_yield(plan, current_slots, freed_bytes);
-                    let net_gained_bytes = charge(slots_with_yield).saturating_sub(charge(hold_without));
-                    plan.whole_at(slots_with_yield)
-                        || (slots_with_yield > hold_without && net_gained_bytes.saturating_mul(2) >= freed_bytes)
+                    let net_gained_bytes = charge(slots_with_yield).saturating_sub(charge(baseline_slots));
+                    freed_bytes > 0
+                        && ((plan.whole_at(slots_with_yield) && !plan.whole_at(baseline_slots))
+                            || (slots_with_yield > baseline_slots
+                                && net_gained_bytes.saturating_mul(2) >= freed_bytes))
                 }
             } else {
                 // On a resident (`Whole`) MoE or dense model there is no
@@ -3588,8 +3599,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             if let Some(draft_tps) = signal.draft_tps.filter(|&r| r.is_finite() && r > 0.0) {
                 let draft_bytes = self.head_component.own_bytes().unwrap_or(0);
                 if draft_bytes > 0 {
+                    let est = self.resources.ledgers().device().estimate();
+                    let baseline_slots = Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
                     let s_without = self.bank_slots_after_drafter_yield(plan, current_slots, draft_bytes);
-                    if s_without > current_slots {
+                    if s_without > baseline_slots.max(current_slots) {
                         let host_slots = if plan.tiered() { bank.host_slots() } else { 0 };
                         let held_with = plan.held_slots_runtime(current_slots, host_slots);
                         let held_without = plan.held_slots_runtime(s_without, host_slots);
@@ -3649,42 +3662,117 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         Ok(false)
     }
 
-    /// Reachable expert-bank slot count if the drafter yields `freed_bytes`.
-    /// When the bank ceiling is `Whole` (`plan.whole_at(plan.ceiling)`), also
-    /// credits releasable `GraphSlots` and `Prefix` coalition room that yields
-    /// to cross the `Streamed -> Resident` cliff once the drafter steps aside.
+    /// Reachable expert-bank slot count under counterfactual release of
+    /// `released_committed` committed bytes and `reclaimed_cache` non-bank
+    /// cache bytes, spanning both hold-deficit relief (`[floor, current]`) and
+    /// gated growth (`[current, ceiling]`).
+    fn bank_slots_in_release(
+        est: &crate::memory::ledger::Estimate,
+        plan: &crate::planning::ExpertBankPlan,
+        current_slots: u64,
+        released_committed: u64,
+        reclaimed_cache: u64,
+        evicts_graph_slots: bool,
+    ) -> u64 {
+        let charge = |slots| {
+            plan.resident_charge(slots)
+                .expect("invariant violated: a bank plan charges every size within its ceiling")
+        };
+        let floor = plan.floor();
+        let current = current_slots.max(floor);
+        let hold_slots = crate::experts::derived::slots_within(
+            est.hold_room_after_release(released_committed, reclaimed_cache),
+            (floor, current),
+            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+        )
+        .unwrap_or_else(|never| match never {});
+        let grow_room = est.bank_growth_room_after_release(
+            released_committed,
+            reclaimed_cache,
+            evicts_graph_slots,
+            plan.prefill_idle_class_bytes,
+        );
+        if hold_slots >= current && grow_room > 0 {
+            crate::experts::derived::slots_within(
+                grow_room,
+                (current, plan.ceiling),
+                &|s| Ok::<_, std::convert::Infallible>(charge(s)),
+            )
+            .unwrap_or_else(|never| match never {})
+        } else {
+            hold_slots
+        }
+    }
+
+    /// Reachable expert-bank slot count if the drafter yields `freed_bytes`
+    /// (splitting `freed_bytes` across `CacheKind::Drafter` when idle and
+    /// `committed` when bound).
+    ///
+    /// Never hallucinates slot growth past [`Estimate::bank_growth_room_after_release`]
+    /// when the store is over ceiling or `!admits_growth()`. When the bank
+    /// ceiling is `Whole` (`plan.whole_at(plan.ceiling)`) and the drafter alone
+    /// does not reach `Whole`, credits releasable `GraphSlots`/`Prefix`
+    /// coalition room ONLY when those caches actually yield (`requests.is_empty()`
+    /// or `*_yields_to_bank()`), the coalition crosses `Whole`, and the same
+    /// caches without the drafter do NOT already cross `Whole`.
     fn bank_slots_after_drafter_yield(
         &self,
         plan: &crate::planning::ExpertBankPlan,
         current_slots: u64,
         freed_bytes: u64,
     ) -> u64 {
-        let charge = |slots| {
-            plan.resident_charge(slots)
-                .expect("invariant violated: a bank plan charges every size within its ceiling")
-        };
         let est = self.resources.ledgers().device().estimate();
-        let room_with_yield = if plan.whole_at(plan.ceiling) {
-            let releasable_gs = self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots));
-            let releasable_prefix = est
-                .releasable_prefix()
-                .saturating_add(est.prefix_unlocked_spare());
-            est.bank_growth_room(
-                freed_bytes
-                    .saturating_add(releasable_gs)
-                    .saturating_add(releasable_prefix),
-                releasable_gs > 0,
-                plan.prefill_idle_class_bytes,
-            )
-        } else {
-            est.bank_growth_room(freed_bytes, false, plan.prefill_idle_class_bytes)
-        };
-        crate::experts::derived::slots_within(
-            freed_bytes.max(room_with_yield),
-            (current_slots, plan.ceiling),
-            &|s| Ok::<_, std::convert::Infallible>(charge(s)),
-        )
-        .unwrap_or_else(|never| match never {})
+        if freed_bytes == 0 {
+            return Self::bank_slots_in_release(&est, plan, current_slots, 0, 0, false);
+        }
+        let drafter_cache = freed_bytes.min(est.cache_of(CacheKind::Drafter));
+        let drafter_committed = freed_bytes.saturating_sub(drafter_cache);
+        let direct = Self::bank_slots_in_release(
+            &est,
+            plan,
+            current_slots,
+            drafter_committed,
+            drafter_cache,
+            false,
+        );
+        if plan.whole_at(plan.ceiling) && !plan.whole_at(direct) {
+            let releasable_gs = if self.requests.is_empty() || est.graph_slots_yield_to_bank() {
+                self.idle_class.bytes().min(est.cache_of(CacheKind::GraphSlots))
+            } else {
+                0
+            };
+            let releasable_prefix = if self.requests.is_empty() || est.prefix_yields_to_bank() {
+                est.releasable_prefix()
+                    .saturating_add(est.prefix_unlocked_spare())
+            } else {
+                0
+            };
+            let coalition_cache = releasable_gs.saturating_add(releasable_prefix);
+            if coalition_cache > 0 {
+                let coalition_without = Self::bank_slots_in_release(
+                    &est,
+                    plan,
+                    current_slots,
+                    0,
+                    coalition_cache,
+                    releasable_gs > 0,
+                );
+                if !plan.whole_at(coalition_without) {
+                    let coalition_with = Self::bank_slots_in_release(
+                        &est,
+                        plan,
+                        current_slots,
+                        drafter_committed,
+                        drafter_cache.saturating_add(coalition_cache),
+                        releasable_gs > 0,
+                    );
+                    if plan.whole_at(coalition_with) {
+                        return coalition_with;
+                    }
+                }
+            }
+        }
+        direct
     }
 
     /// Device VRAM footprint required to restore the runtime-yielded drafter.

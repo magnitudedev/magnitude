@@ -1375,15 +1375,33 @@ impl Estimate {
     /// `reclaimed_cache` bytes of non-bank cache treated as available to bank
     /// growth.
     fn room_for_growth_with(&self, rise: u64, wired_rise: u64, reclaimed_cache: u64) -> u64 {
+        self.room_for_growth_after_release(rise, wired_rise, 0, reclaimed_cache)
+    }
+
+    /// Single-owner growth-room calculation if `released_committed` bytes of
+    /// committed holdings (e.g. a bound optional component) and
+    /// `reclaimed_cache` bytes of non-bank cache yield to the bank.
+    fn room_for_growth_after_release(
+        &self,
+        rise: u64,
+        wired_rise: u64,
+        released_committed: u64,
+        reclaimed_cache: u64,
+    ) -> u64 {
         match (self.read.ceiling, self.read.grant) {
             (Some(_), Some(grant)) => {
                 let supply_budget = self.elastic_supply_budget().saturating_sub(rise);
                 let wired_budget = grant
                     .saturating_sub(self.read.unit)
                     .saturating_sub(wired_rise);
-                self.room_in_with(supply_budget.min(wired_budget), 0, reclaimed_cache)
+                self.room_in_after_release(
+                    supply_budget.min(wired_budget),
+                    0,
+                    released_committed,
+                    reclaimed_cache,
+                )
             }
-            _ => self.room_in_with(self.bank_budget(), rise, reclaimed_cache),
+            _ => self.room_in_after_release(self.bank_budget(), rise, released_committed, reclaimed_cache),
         }
     }
 
@@ -1457,7 +1475,14 @@ impl Estimate {
     /// Counterfactual [`Self::hold_room`] if exactly `reclaimed_cache` bytes of
     /// non-bank cache (`GraphSlots` or `Prefix`) yield to the bank.
     pub fn hold_room_with(&self, reclaimed_cache: u64) -> u64 {
-        self.room_in_with(self.bank_budget(), 0, reclaimed_cache)
+        self.hold_room_after_release(0, reclaimed_cache)
+    }
+
+    /// Counterfactual [`Self::hold_room`] if `released_committed` bytes of
+    /// committed holdings (e.g. a bound optional component) and
+    /// `reclaimed_cache` bytes of non-bank cache yield to the bank.
+    pub fn hold_room_after_release(&self, released_committed: u64, reclaimed_cache: u64) -> u64 {
+        self.room_in_after_release(self.bank_budget(), 0, released_committed, reclaimed_cache)
     }
 
     /// OS/container reserve preserved in immediate supply for unreclaimable
@@ -2067,14 +2092,30 @@ impl Estimate {
     }
 
     fn room_in_with(&self, budget: u64, reserve: u64, reclaimed_cache: u64) -> u64 {
+        self.room_in_after_release(budget, reserve, 0, reclaimed_cache)
+    }
+
+    fn room_in_after_release(
+        &self,
+        budget: u64,
+        reserve: u64,
+        released_committed: u64,
+        reclaimed_cache: u64,
+    ) -> u64 {
         let bank = self.cache_of(CacheKind::Bank)
             + self.cache_of(CacheKind::Table)
             + self.bank_spare
             + self.releasable_spare
             + reclaimed_cache;
-        let beside = self.committed.saturating_add(self.cache.saturating_sub(bank)).saturating_add(self.shed);
+        let committed_after = self.committed.saturating_sub(released_committed);
+        let beside = committed_after
+            .saturating_add(self.cache.saturating_sub(bank))
+            .saturating_add(self.shed);
         let room = budget.saturating_sub(beside.saturating_add(reserve));
-        self.cap().map_or(room, |cap| room.min(cap.saturating_sub(beside)))
+        self.read
+            .cap
+            .map(|cap| cap.max(committed_after))
+            .map_or(room, |cap| room.min(cap.saturating_sub(beside)))
     }
 
     /// Additional admissible bytes available to elastic bank growth above
@@ -2089,14 +2130,32 @@ impl Estimate {
     /// discrete and wired stores, reuses [`Self::room_for_growth_with`] gated
     /// by `read.grows`.
     pub fn bank_growth_room(&self, reclaimed_cache: u64, evicts_graph_slots: bool, prefill_reserve: u64) -> u64 {
+        self.bank_growth_room_after_release(0, reclaimed_cache, evicts_graph_slots, prefill_reserve)
+    }
+
+    /// Single-owner counterfactual [`Self::bank_growth_room`] when both
+    /// `released_committed` bytes of committed holdings (e.g. a bound optional
+    /// component such as a drafter) and `reclaimed_cache` bytes of non-bank
+    /// cache are released together.
+    pub fn bank_growth_room_after_release(
+        &self,
+        released_committed: u64,
+        reclaimed_cache: u64,
+        evicts_graph_slots: bool,
+        prefill_reserve: u64,
+    ) -> u64 {
         let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         let total = if self.is_unwired_unified_host() {
             let mut counterfactual = self.clone();
-            let clamped = reclaimed_cache
+            let clamped_committed = released_committed.min(counterfactual.committed);
+            let clamped_cache = reclaimed_cache
                 .saturating_add(self.releasable_spare)
                 .min(counterfactual.cache.saturating_sub(held));
-            let physical = clamped.min(counterfactual.allocated);
-            counterfactual.cache = counterfactual.cache.saturating_sub(clamped);
+            let physical = clamped_committed
+                .saturating_add(clamped_cache)
+                .min(counterfactual.allocated);
+            counterfactual.committed = counterfactual.committed.saturating_sub(clamped_committed);
+            counterfactual.cache = counterfactual.cache.saturating_sub(clamped_cache);
             counterfactual.allocated = counterfactual.allocated.saturating_sub(physical);
             counterfactual.read.immediate_supply = counterfactual
                 .read
@@ -2111,7 +2170,7 @@ impl Estimate {
             counterfactual.graph_slots_yield_to_bank = false;
             if evicts_graph_slots {
                 let gs = counterfactual.cache_of[CacheKind::GraphSlots.index()];
-                counterfactual.cache_of[CacheKind::GraphSlots.index()] = gs.saturating_sub(clamped);
+                counterfactual.cache_of[CacheKind::GraphSlots.index()] = gs.saturating_sub(clamped_cache);
             }
             counterfactual.unwired_uma_grow_room(prefill_reserve, 0)
         } else {
@@ -2120,7 +2179,7 @@ impl Estimate {
             }
             let rise = self.read.rise.max(self.read.peak_rise);
             let wired_rise = self.read.wired_rise.max(self.read.peak_wired_rise);
-            self.room_for_growth_with(rise, wired_rise, reclaimed_cache)
+            self.room_for_growth_after_release(rise, wired_rise, released_committed, reclaimed_cache)
         };
         total.saturating_sub(held)
     }
