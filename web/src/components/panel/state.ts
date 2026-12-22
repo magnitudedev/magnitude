@@ -1,6 +1,7 @@
 import { useCallback } from "react"
 import { Atom, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Brand, Option } from "effect"
+import { createId } from "@magnitudedev/generate-id"
 import type { SessionId, StoredFile } from "@magnitudedev/sdk"
 
 export type TabId = string & Brand.Brand<"PanelTabId">
@@ -146,7 +147,7 @@ export const activeSessionCwd = Atom.keepAlive(Atom.make<string>(HOME))
 /** The panel for the window, kept while the user moves between chats. */
 export const panelState = Atom.keepAlive(Atom.make<PanelState>(emptyPanel))
 
-const newTabId = () => TabId(crypto.randomUUID())
+const newTabId = () => TabId(createId())
 
 /** The panel's state and a way to change it; each change gets a fresh id for any tab it creates. */
 export const usePanel = () => {

@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { Atom, Result, useAtom, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Effect, Exit, Option } from "effect"
 import { useAgentClient, useFileRead } from "@magnitudedev/client-common"
+import { createId } from "@magnitudedev/generate-id"
 import { Menu } from "@base-ui/react/menu"
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "../ui/dialog"
 import { ActionTooltip } from "../ui/tooltip"
 import { ArrowsInSimpleIcon, ArrowsOutSimpleIcon, ArrowCounterClockwiseIcon, CheckIcon, CodeIcon, EyeIcon, PlusIcon, CopyIcon, ArrowSquareOutIcon, FolderOpenIcon, CaretLeftIcon, CaretRightIcon, DotsThreeIcon, PencilSimpleIcon, TreeViewIcon } from "@phosphor-icons/react"
 import { writeClipboardText } from "../../lib/clipboard"
+import { sha256 } from "../../lib/sha256"
 import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { FileBody, MARKDOWN, MAX_TEXT_BYTES, extension, isTextFile, type TextView } from "./file-body"
 import { FileTree } from "./file-tree"
@@ -24,11 +26,6 @@ export const fileEdits = Atom.keepAlive(Atom.make<Readonly<Record<string, Editin
 /** The tabs with edits not yet saved, for the tab strip's mark and to ask before closing one. */
 export const unsavedOf = (edits: Readonly<Record<string, Editing>>): ReadonlyArray<string> =>
   Object.entries(edits).filter(([, edit]) => edit.draft !== edit.base).map(([id]) => id)
-
-const sha256 = async (text: string) => {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
-}
 
 const revealLabel = (platform: string | undefined) => platform === "darwin" ? "Show in Finder" : platform === "win32" ? "Show in Explorer" : "Show in folder"
 
@@ -104,7 +101,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
     if (saving) return
     if (!dirty) return finish()
     setSaving(true)
-    const exit = await write({ cwd: sessionCwd, path: path.value, content: editing.draft, baseSha256: await sha256(base) })
+    const exit = await write({ cwd: sessionCwd, path: path.value, content: editing.draft, baseSha256: sha256(base) })
     setSaving(false)
     if (Exit.isSuccess(exit)) {
       finish()
@@ -132,7 +129,7 @@ export function FilesTab({ tab, width, platform, tabs, canDock, closing, cancelC
   const initialText = restored && restored.session === editing?.session ? restored.draft : editing?.base
   const start = () => {
     if (editing) return void save(editing.base)
-    if (file && Option.isSome(loaded)) setEditing({ path: file, session: crypto.randomUUID(), base: loaded.value, draft: loaded.value })
+    if (file && Option.isSome(loaded)) setEditing({ path: file, session: createId(), base: loaded.value, draft: loaded.value })
   }
 
   const chooseFallbackRoot = choosePath(
