@@ -1,13 +1,14 @@
 import { CommandExecutor } from "@effect/platform"
 import { BunContext } from "@effect/platform-bun"
-import { Effect, Schema } from "effect"
+import { Chunk, Effect, Fiber, Schema, TestClock, TestContext } from "effect"
 import { createHash, generateKeyPairSync } from "node:crypto"
+import { existsSync } from "node:fs"
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { PublisherKeyId, signUpdateManifest, UpdateManifest } from "../../../release/src/hosted-update/manifest"
-import { makeLinuxPackageInstaller } from "./linux-update-package"
+import { makeLinuxPackageInstaller, waitForPacmanLock } from "./linux-update-package"
 import { GuardedCommand } from "@magnitudedev/utils/guarded-command"
 
 const uid = process.getuid!()
@@ -35,6 +36,7 @@ describe.each(formats)("privileged Linux $package package verification", format 
     } })
     const envelope = await Effect.runPromise(signUpdateManifest(manifest, key.privateKey))
     if (scenario === "hash") await writeFile(archive, Buffer.alloc(bytes.length))
+    const lock = join(directory, "db.lck")
     let queried = false
     let installed = false
     const executor = CommandExecutor.makeExecutor(command => Effect.gen(function* () {
@@ -48,6 +50,10 @@ describe.each(formats)("privileged Linux $package package verification", format 
       }).pipe(Effect.provideService(CommandExecutor.CommandExecutor, {
         ...executor,
         string: command => Effect.promise(async () => {
+          if (command._tag === "StandardCommand" && command.command === "/usr/bin/pacman-conf") {
+            expect(command.args).toEqual(["DBPath"])
+            return `${directory}/\n`
+          }
           queried = true
           expect(command._tag).toBe("StandardCommand")
           if (command._tag !== "StandardCommand") throw new Error("Expected native package query")
@@ -55,11 +61,17 @@ describe.each(formats)("privileged Linux $package package verification", format 
           const queriedPath = format.package === "pacman" ? command.args.at(-2)! : command.args.at(-1)!
           expect(queriedPath).not.toBe(archive)
           expect(await readFile(queriedPath)).toEqual(bytes)
+          if (format.package === "pacman" && scenario !== "identity") {
+            // Another transaction holds the lock when installation starts, and finishes during the wait.
+            await writeFile(lock, "")
+            setTimeout(() => void rm(lock, { force: true }), 100)
+          }
           return format.identity(scenario === "identity" ? "another-package" : "magnitude-desktop")
         }),
       }), Effect.provideService(GuardedCommand, {
         run: (command, args, environment) => Effect.sync(() => {
           installed = true
+          expect(existsSync(lock)).toBe(false)
           expect(command).toBe(format.install)
           expect(args.slice(0, format.installArgs.length)).toEqual(format.installArgs)
           if (format.package === "deb") expect(environment.DEBIAN_FRONTEND).toBe("noninteractive")
@@ -71,5 +83,48 @@ describe.each(formats)("privileged Linux $package package verification", format 
       expect(installed).toBe(["valid", "package-manager"].includes(scenario))
       expect(await readdir(directory)).toEqual([`update.${format.package}`])
     } finally { await rm(directory, { recursive: true, force: true }) }
+  })
+})
+
+describe("pacman lock wait", () => {
+  /** Runs the wait against a real DBPath under a test clock; `step` advances it and reports whether pacman may start. */
+  const waiting = <A>(locked: boolean, body: (lock: string, step: (seconds: number) => Effect.Effect<boolean>) => Effect.Effect<A>) => Effect.runPromise(Effect.acquireUseRelease(
+    Effect.promise(() => mkdtemp(join(tmpdir(), "pacman-database-"))),
+    database => Effect.gen(function* () {
+      const lock = join(database, "db.lck")
+      if (locked) yield* Effect.promise(() => writeFile(lock, "", { mode: 0o000 }))
+      const worker = yield* Effect.fork(waitForPacmanLock)
+      const settled = Effect.gen(function* () {
+        while ((yield* Fiber.poll(worker))._tag === "None" && Chunk.isEmpty(yield* TestClock.sleeps())) yield* Effect.yieldNow()
+        return (yield* Fiber.poll(worker))._tag === "Some"
+      })
+      return yield* body(lock, seconds => settled.pipe(Effect.zipRight(TestClock.adjust(`${seconds} seconds`)), Effect.zipRight(settled)))
+    }).pipe(Effect.provideService(CommandExecutor.CommandExecutor, {
+      ...CommandExecutor.makeExecutor(() => Effect.die("Unexpected process start")),
+      string: () => Effect.succeed(`${database}/\n`),
+    }), Effect.provide(TestContext.TestContext)),
+    database => Effect.promise(() => rm(database, { recursive: true, force: true })),
+  ))
+  afterEach(() => vi.restoreAllMocks())
+
+  it("does not wait or print when no transaction holds the lock", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true)
+    expect(await waiting(false, (_, step) => step(0))).toBe(true)
+    expect(stderr).not.toHaveBeenCalled()
+  })
+  it("says why it waits and continues once the lock is released", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true)
+    expect(await waiting(true, (lock, step) => Effect.gen(function* () {
+      const held = yield* step(100)
+      yield* Effect.promise(() => rm(lock, { force: true }))
+      return [held, yield* step(1)]
+    }))).toEqual([false, true])
+    expect(stderr.mock.calls.join("")).toMatch(/another pacman transaction.*db\.lck/)
+  })
+  it("leaves a lock that is never released for pacman to report after 300 seconds", async () => {
+    vi.spyOn(process.stderr, "write").mockReturnValue(true)
+    expect(await waiting(true, (lock, step) => Effect.gen(function* () {
+      return [yield* step(299), yield* step(1), existsSync(lock)]
+    }))).toEqual([false, true, true])
   })
 })
