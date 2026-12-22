@@ -369,6 +369,7 @@ fn stalled_probe_trips_watchdog_and_advancing_token_resets_bound() {
             (t > 0).then(|| Progress {
                 token: t,
                 summary: format!("resize ask (place) seq={t}"),
+                min_limit: None,
             })
         }
     });
@@ -398,6 +399,43 @@ fn stalled_probe_trips_watchdog_and_advancing_token_resets_bound() {
         .find_map(|i| watch.look(freeze_at + period * i, &bounds));
     let report = tripped.expect("frozen probe did not trip watchdog");
     assert!(report.contains("resize ask (place) seq=20"), "{report}");
+}
+
+#[test]
+fn probe_min_limit_extends_bound_without_suppressing_stall_detection() {
+    let limit = Duration::from_millis(50);
+    let floor = Duration::from_millis(150);
+    let bounds = bounds(limit, volumes(1e-3));
+    let began = Instant::now();
+    let probe: Probe = Box::new(move || {
+        Some(Progress {
+            token: 42,
+            summary: "prefill step progress (group=1..5)".into(),
+            min_limit: Some(floor),
+        })
+    });
+    let witnesses = vec![Witness { name: "owner", report: Arc::new(|| "ok".into()) }];
+    let mut watch = Watch::new(
+        Vec::new(),
+        Box::new(|| Park::Clear),
+        Box::new(|_| false),
+        vec![probe],
+        Arc::default(),
+        Box::new(idle),
+        witnesses,
+        began,
+    );
+    // Past `limit` (50 ms) but below `floor` (150 ms): must not false-positive.
+    assert!(
+        looks(&mut watch, began, &bounds, Duration::from_millis(140)).is_none(),
+        "probe with min_limit tripped before its floor"
+    );
+    // Once `floor` elapses without token advance, the watchdog trips.
+    let (after, report) = looks(&mut watch, began + Duration::from_millis(140), &bounds, Duration::from_millis(50))
+        .expect("probe with min_limit did not trip past its floor");
+    assert!(Duration::from_millis(140) + after >= floor);
+    assert!(report.contains("prefill step progress (group=1..5)"), "{report}");
+    assert!(report.contains(&format!("{floor:?}")), "{report}");
 }
 
 /// While a test starves a table's pulse (`Pulse::starve`), the watchdog does

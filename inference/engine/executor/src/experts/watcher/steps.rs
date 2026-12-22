@@ -1665,6 +1665,18 @@ impl Steps {
         self.lock().groups.values().any(|group| group.is_scratch() && group.ended < group.steps)
     }
 
+    /// Snapshot of the earliest running scratch-served prompt group
+    /// `(first_step, steps, ended, frontier)` for lock-free prefill liveness
+    /// monitoring, or `None` when no scratch-served group is running.
+    pub(super) fn active_scratch_group(&self) -> Option<(Step, u64, u64, Step)> {
+        let state = self.lock();
+        let (&first, group) = state
+            .groups
+            .iter()
+            .find(|(_, group)| group.is_scratch() && group.ended < group.steps)?;
+        Some((first, group.steps, group.ended, state.frontier))
+    }
+
     /// The steps' state, for the exchange's watchdog: the frontier, the
     /// last begun, those running and ended above the frontier, each group
     /// begun, and the failures recorded.

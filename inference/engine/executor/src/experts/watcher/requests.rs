@@ -64,6 +64,36 @@ impl Rested {
     }
 }
 
+/// First backoff step during non-decode spans (`Poll::Backoff`): reached after
+/// `BACKOFF_AFTER_EMPTY_POLLS` empty polls (~320 µs) and held through normal
+/// inter-layer prefill gaps (~100 ms) so active prefill bursts pay at most
+/// 200 µs notice latency.
+const MAX_IDLE_POLL: Duration = Duration::from_micros(200);
+/// Sustained-stall poll ceiling: reached smoothly only after >100 ms of
+/// continuous empty polls with zero events, reducing `pthread_cond_timedwait`
+/// hammering from 5,000 Hz to 200 Hz during long stalls while resetting
+/// immediately to [`IDLE`] on any event or progress.
+const MAX_STALL_POLL: Duration = Duration::from_millis(5);
+const BACKOFF_AFTER_EMPTY_POLLS: u32 = 16;
+/// Empty polls spent at [`MAX_IDLE_POLL`] (~100 ms) before ramping smoothly
+/// toward [`MAX_STALL_POLL`].
+const STALL_RAMP_START_POLLS: u32 = BACKOFF_AFTER_EMPTY_POLLS + 500;
+/// Empty polls per doubling step during the sustained-stall ramp.
+const STALL_RAMP_STEP_POLLS: u32 = 64;
+
+/// Bounded poll rest for `empty_polls` consecutive idle turns in `Poll::Backoff`.
+fn backoff_rest(empty_polls: u32) -> Duration {
+    if empty_polls <= BACKOFF_AFTER_EMPTY_POLLS {
+        return IDLE;
+    }
+    if empty_polls <= STALL_RAMP_START_POLLS {
+        return MAX_IDLE_POLL;
+    }
+    let steps = (empty_polls - STALL_RAMP_START_POLLS - 1) / STALL_RAMP_STEP_POLLS + 1;
+    let shift = steps.min(6);
+    let micros = (MAX_IDLE_POLL.as_micros() as u64).saturating_mul(1u64 << shift);
+    Duration::from_micros(micros).min(MAX_STALL_POLL)
+}
 /// Polling cadence for [`Requests::serve`]: during active decode we stay at
 /// [`IDLE`] (20 µs) so inter-layer compute gaps (~1–2 ms) never trigger the
 /// 200 µs backoff; during long prefill/clearing spans we allow backoff.
@@ -160,10 +190,9 @@ impl Requests {
     /// residency's lock is released, and the state it left is never served
     /// from again.
     pub(super) fn serve(self) {
-        const BACKOFF_AFTER_EMPTY_POLLS: u32 = 16;
-        const MAX_IDLE_POLL: Duration = Duration::from_micros(200);
         let events = self.shared.events().clone();
         let residency = self.residency.clone();
+        let rested = self.service.lock().expect("the request service is never left by a panic").rested();
         let mut ended = Instant::now();
         let mut empty_polls: u32 = 0;
         loop {
@@ -231,12 +260,14 @@ impl Requests {
             ended = Instant::now();
             if progressed {
                 empty_polls = 0;
+                rested.set(IDLE);
                 events.notify();
                 continue;
             }
             match polls {
                 Poll::Decode => {
                     empty_polls = 0;
+                    rested.set(IDLE);
                     events.wait_at_most(seen, IDLE);
                 }
                 Poll::Backoff => {
@@ -245,15 +276,13 @@ impl Requests {
                     } else {
                         empty_polls = empty_polls.saturating_add(1);
                     }
-                    let rest = if empty_polls <= BACKOFF_AFTER_EMPTY_POLLS {
-                        IDLE
-                    } else {
-                        MAX_IDLE_POLL
-                    };
+                    let rest = backoff_rest(empty_polls);
+                    rested.set(rest);
                     events.wait_at_most(seen, rest);
                 }
                 Poll::Off => {
                     empty_polls = 0;
+                    rested.set(IDLE);
                     events.wait(seen);
                 }
             }
@@ -638,5 +667,24 @@ mod tests {
             ended_reason.borrow().as_deref(),
             Some("a prefill pass failed: cuEventSynchronize failed")
         );
+    }
+
+    #[test]
+    fn backoff_rest_preserves_burst_latency_and_ramps_smoothly_during_long_stalls() {
+        assert_eq!(backoff_rest(0), IDLE);
+        assert_eq!(backoff_rest(BACKOFF_AFTER_EMPTY_POLLS), IDLE);
+        assert_eq!(backoff_rest(BACKOFF_AFTER_EMPTY_POLLS + 1), MAX_IDLE_POLL);
+        assert_eq!(backoff_rest(STALL_RAMP_START_POLLS), MAX_IDLE_POLL);
+        assert_eq!(backoff_rest(STALL_RAMP_START_POLLS + 1), Duration::from_micros(400));
+        assert_eq!(backoff_rest(STALL_RAMP_START_POLLS + STALL_RAMP_STEP_POLLS + 1), Duration::from_micros(800));
+        assert_eq!(backoff_rest(u32::MAX), MAX_STALL_POLL);
+        // Monotonic non-decreasing across the full range.
+        let mut prev = Duration::ZERO;
+        for polls in [0, 1, 16, 17, 516, 517, 581, 645, 709, 773, 10_000, u32::MAX] {
+            let cur = backoff_rest(polls);
+            assert!(cur >= prev, "non-monotonic backoff at {polls}: {cur:?} < {prev:?}");
+            assert!(cur <= MAX_STALL_POLL);
+            prev = cur;
+        }
     }
 }

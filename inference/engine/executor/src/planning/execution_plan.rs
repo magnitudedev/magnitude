@@ -3511,9 +3511,11 @@ impl ExecutionPlan {
 ///   streamed layer `2` cuts (`1` host-gate `wait_event` cut + `1` AGX
 ///   indirect-dispatch cut) + `1` site-gate cut per CPU-sited layer.
 /// - Pipelined target decode: `decode_step_cbs * limits.flights().groups()`.
-/// - Streamed/chained prefill: `SubmissionChunks::count(places * (blocks + 2))`
+/// - Streamed/chained prefill: `SubmissionChunks::count_prefill(places * (blocks + 2))`
 ///   base submissions + `places * host_tables` gate cuts + per streamed layer
-///   `windows * (1 + 2 * window_rounds + 1 + has_host_tier) + 1` fill/cut CBs +
+///   `fill_places * (windows * (1 + 2 * window_rounds + 1 + has_host_tier) + 1)`
+///   fill/cut CBs (where `fill_places = 1` under `tier_copy_dma` and `places`
+///   when fills run per-place on the compute queue, e.g. Metal) +
 ///   `(groups - 1) * decode_step_cbs` for any concurrent pipelined step.
 /// - Concurrent non-target submissions from `limits.class_slots(places,
 ///   fronts)`: readout + drafter (if enabled) + vision (if enabled) + state +
@@ -3557,7 +3559,11 @@ fn command_buffer_capacity(
             .saturating_add(1)
             .saturating_add(tier_indirect);
         let per_layer = windows.saturating_mul(per_window).saturating_add(1);
-        layers.saturating_mul(per_layer)
+        // On backends where `OnceStage::Fill` shares the compute queue
+        // (`!tier_copy_dma`, e.g. Metal), `run_sets` submits one fill (with
+        // pre-fill flush + round cuts) per chain place per window per layer.
+        let fill_places = if bank.tier_copy_dma() { 1 } else { places };
+        layers.saturating_mul(fill_places).saturating_mul(per_layer)
     });
     let chain_in_flight = chain_chunks
         .saturating_add(places.saturating_mul(host_tables))
@@ -6698,6 +6704,67 @@ mod tests {
                 "layers={layers}, groups={groups}: derived {derived} < decode minimum {decode_minimum}"
             );
         }
+
+        // Multi-place Metal chains (`!tier_copy_dma`) run fills per place on
+        // the compute queue: `command_buffer_capacity` must scale
+        // `streamed_chain_cuts` by `places` so `newCommandQueueWithMaxCommandBufferCount:`
+        // never deadlocks mid-prefill behind an unopened host gate.
+        let multi_place_draft = |context_limit: u64, chain_places: usize| {
+            let mut definition = routed_fixture_definition(RoutedShape {
+                layers: 16,
+                experts: 16,
+                selected: 2,
+                hidden: 256,
+                intermediate: 256,
+            });
+            definition.decoder.context_limit = context_limit;
+            let manifest = gemma_moe_fixture_manifest(&definition);
+            let limits = ResourceLimits {
+                chain_capacity: std::num::NonZeroUsize::new(chain_places).unwrap(),
+                ..LIMITS
+            };
+            ExecutionPlanner::prepare(
+                &device,
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+            )
+            .unwrap()
+            .streaming::<AssessmentMemoryCharge>(&definition, None, &budget)
+            .unwrap()
+            .streamed(&definition, &synthetic(), &budget)
+            .unwrap()
+            .into_draft()
+        };
+        let streamed_p1 = multi_place_draft(512, 1);
+        let streamed_p4 = multi_place_draft(2048, 4);
+        let bank_p1 = streamed_p1.load().expert_bank().expect("streamed bank (1 place)");
+        let bank_p4 = streamed_p4.load().expert_bank().expect("streamed bank (multi-place)");
+        assert!(!bank_p4.tier_copy_dma(), "Metal fixture must not use tier_copy_dma");
+        let places_1 = usize::try_from(bank_p1.places).unwrap();
+        let places_4 = usize::try_from(bank_p4.places).unwrap();
+        assert_eq!(places_1, 1, "expected 1-place bank plan at context_limit=512");
+        assert!(places_4 > 1, "expected multi-place bank plan at context_limit=2048, got places={places_4}");
+        let per_window = 1
+            + usize::try_from(bank_p4.window_rounds()).unwrap() * 2
+            + 1
+            + usize::from(bank_p4.host_slots > 0);
+        let per_layer = usize::try_from(bank_p4.windows()).unwrap() * per_window + 1;
+        let expected_chain_cuts = bank_p4.layers().len() * places_4 * per_layer;
+        let cap_p1 = cap(&streamed_p1);
+        let cap_p4 = cap(&streamed_p4);
+        assert!(
+            cap_p4 >= expected_chain_cuts,
+            "multi-place capacity {cap_p4} must cover per-place chain fill cuts {expected_chain_cuts}"
+        );
+        assert!(
+            cap_p4 > cap_p1,
+            "multi-place capacity ({cap_p4}, places={places_4}) must strictly exceed single-place ({cap_p1}, places={places_1})"
+        );
     }
 
     #[test]

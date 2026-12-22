@@ -118,6 +118,7 @@ pub(crate) fn run_worker_with_tokenizer(
 /// worker on a `Load`'s manifest, only prepare a `Prepare`'s, or only
 /// measure the machine for a `Measure`.
 pub fn serve_worker(transport: impl WorkerTransport) -> Served {
+    register_abort_quiescence();
     let (mut receiver, mut sender) = transport.split();
     let worker = EngineBuild::current();
     let host = match receiver.receive() {
@@ -190,6 +191,21 @@ impl Served {
             None => std::process::exit(code),
         }
     }
+}
+
+/// Abort any in-flight streamed-MoE host waits and quiesce active GPU command
+/// queues so neither `libc::_exit` nor a fatal panic/watchdog abort leaves a
+/// committed Metal command buffer running on Apple Silicon (AGX).
+fn quiesce_for_process_exit() {
+    magnitude_executor::abort_for_process_exit();
+    seismic::quiesce_for_process_exit();
+}
+
+/// Register [`quiesce_for_process_exit`] as the process's single bounded
+/// before-abort hook so fatal host-thread panics and watchdog trips drain AGX
+/// cleanly before `std::process::abort()`.
+fn register_abort_quiescence() {
+    seismic::threads::set_before_abort(quiesce_for_process_exit);
 }
 
 /// End this process with `code` at once, without dropping the device it
@@ -282,6 +298,7 @@ fn serve(
     sender: Box<dyn MessageSender<WorkerMessage>>,
     shared_tokenizer: Option<Arc<ByteBpeTokenizer>>,
 ) -> Served {
+    register_abort_quiescence();
     let outbound: Outbound = Arc::new(Mutex::new(sender));
     let hello = WorkerMessage::Hello {
         build: EngineBuild::current(),
