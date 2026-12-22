@@ -1,43 +1,5 @@
 # @magnitudedev/cli
 
-## 0.3.49
-
-### Patch Changes
-
-- [`bc259e9`](https://github.com/magnitudedev/magnitude/commit/bc259e92a97d7997091d87afd8c0361e2a31bc8a) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add resizable workspace layout, Appearance settings, and expandable prompt editor ([#798](https://github.com/magnitudedev/magnitude/issues/798)):
-
-  - Make the left conversation sidebar draggable (`200px`–`480px`) with keyboard arrow resizing, double-click to reset, and automatic persistence across restarts.
-  - Add a dedicated **Settings → Appearance** tab (moving **Theme** out of General) with **Chat width** (`Standard`, `Wide`, `Full`) and a **Reset layout** action.
-  - Auto-grow the chat composer as you type or paste up to `38vh` (`192px`–`380px`) and show a contextual expand button (`Cmd/Ctrl+Shift+E`, `Esc` to collapse) for a full-pane prompt editor that preserves transcript scroll position and works alongside the Files panel.
-
-- [`65c107f`](https://github.com/magnitudedev/magnitude/commit/65c107f9e6cb654609a33ac0c66f9c7900084870) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix remaining Qualcomm Adreno X2-90 Vulkan miscompilation and 1,024-thread workgroup hang bugs (Issue [#688](https://github.com/magnitudedev/magnitude/issues/688)):
-
-  - Replace `vec4(unpack8(int(word)))` (`OpConvertSToF` on `i8vec4`) in `packets_detail_signed_bytes` (`inference/seismic/native-library/vulkan/packets.glsl`) unconditionally with pure 32-bit IEEE-754 mantissa unpacking (`uintBitsToFloat(...) - 8388736.0`), eliminating the last 8-bit signed-to-float conversion site in Vulkan shaders (used by `Q8_0` and `Q6_K` embeddings, readouts, and GEMM/GEMV projections), forbid 8-bit `OpConvertSToF` in `seal::contract` alongside 8-bit `OpConvertUToF`, and bump `SEAL_VERSION` to 18.
-  - Cap effective `max_group_threads` to 512 on `QUALCOMM_PROPRIETARY` devices with fixed Wave64 or `maxComputeWorkgroupSubgroups <= 16` while keeping the Vulkan floor check against raw `maxComputeWorkGroupInvocations`, and parameterize/bound all remaining 1,024-thread Vulkan launches (`shape_rows_select` via `SELECT_WIDTH in [1024, 512]` with strided bitonic sort and `SEISMIC_SUBGROUPS`-bounded scans, `rows_topk`, `routed_scratch_request`, `per_layer_inputs`, and the `register_file` probe) so no default or tuned Vulkan kernel launches > 512 threads on Adreno X2-90.
-
-- [`afde8ed`](https://github.com/magnitudedev/magnitude/commit/afde8ed81b14e0be182dd07c48b138a832632bf5) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix pressure-yielded adaptive drafters never restoring on partial expert banks ([#789](https://github.com/magnitudedev/magnitude/issues/789)):
-
-  - Track `yielded_bank_slots` and `restore_bank_reclaim_bytes` in `RuntimeDrafterYield` and credit elastic partial-bank growth above `yielded_bank_slots` (capped to live `CacheKind::Bank` and drafter footprint, and `0` when the bank unlocked `Whole` residency) inside `drafter_fits_without_pressure()` so idle re-probe windows reopen cleanly once non-bank pressure clears.
-  - Reclaim up to `restore_bank_reclaim_bytes` from `Spare` / `Table` / `Bank` before `claim_growth` inside `try_bind_component(ReservationLane::Head)` (across both parked and unloaded runtime-yield restores) so restoring the drafter shrinks back elastic bank growth without evicting warm `IdleClass` (`GraphSlots`) or `Prefix` caches and without immediately re-tripping `reclaim_over_bank_ceiling`.
-
-- [`7a333a7`](https://github.com/magnitudedev/magnitude/commit/7a333a76bb3d90fb321cd151772ba8976137e1c2) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix remaining macOS Metal `?E` GPU wedge and shutdown race on Quit:
-
-  - Ignore process-group `SIGTERM`/`SIGINT` in serving inference workers (`Duty::Serving`) so ACN's group `SIGTERM` reaches the parent service and triggers graceful IPC `Shutdown` instead of killing active Metal/GPU workers mid-execution.
-  - Quiesce active Metal command queues before `libc::_exit` (`magnitude_executor::abort_for_process_exit` + `seismic::quiesce_for_process_exit` in `end_at_once`): stop live expert-streaming watchers and mark active/requested in-kernel exchange lanes `SLOT_FAILED` so already-committed streamed-MoE prefill command buffers skip remaining layers immediately, close every live `HoldQueue` (discarding uncommitted future command buffers behind host gates), and drain every live `MTLCommandQueue` under an exclusive queue lock so no Metal command buffer is still executing on AGX when the process terminates.
-  - Align the graceful drain and shutdown timeout cascade (`DRAIN_TIMEOUT` 2s < `GRACEFUL_EXIT` 8s < `RUNTIME_SHUTDOWN_TIMEOUT` 12s < ACN `gracefulShutdownTimeout` 15s < ACN shutdown step 18s) so normal decode drains in <50 ms and heavy multi-second Metal prefill cuts cleanly at ~2.2 s without premature `SIGKILL` or AGX wedges.
-  - Signal `measurement_shutdown_tx` before retiring resident workers in `StoreRuntime::shutdown_compute()` and bias `measurement::run()` selects toward shutdown so worker retirement never wakes a blocking `read_stored()` scan or spawns a new measurement worker during shutdown.
-  - Abort in-flight management HTTP handlers (including `POST /api/v1/instances` during model load) with HTTP `503` (`server_shutting_down`) as soon as graceful shutdown fires so `axum::serve` exits immediately instead of deadlocking `runtime.shutdown()` mid-load.
-
-- [`b4c024c`](https://github.com/magnitudedev/magnitude/commit/b4c024cb3229df92e99ad7d572a56161d0d86303) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix shutdown hang and GPU teardown on Quit, and polish chat UX:
-
-  - Cancel active in-app agent turns before ACN shutdown drain so quitting during a model load or generation no longer hangs for 30 seconds.
-  - Gracefully unload and reap inference workers on service shutdown instead of force-killing active Metal/GPU workers mid-execution.
-  - Show "Stopping Magnitude…" instead of "Starting Magnitude…" while the desktop app is shutting down.
-  - Collapse single-action activity groups (a lone thought or tool call) to one disclosure level in chat.
-  - Add a native right-click context menu (Cut, Copy, Paste including images, Select All, spelling suggestions, Copy Link) in the desktop app.
-
-- [`8e9475f`](https://github.com/magnitudedev/magnitude/commit/8e9475f847ef4e1b390cb704eb0df03f096a7953) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Allow Windows update-directory recovery (`magnitude_recover_update_directory`) to retire legacy inherited `updates/` directories containing `outcome.json` or `unattended-hold.json` (and legacy elevated `BUILTIN\Administrators`-owned inherited caches with trusted `{user, SYSTEM, Administrators}` ACLs) while keeping strict user-owned protected-ACL validation intact for active private directories.
-
 ## 0.3.48
 
 ### Patch Changes
