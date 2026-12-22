@@ -808,7 +808,7 @@ struct prefill_interval {
 // accumulators' budget.
 template <uint THREADS, class T, uint KEYS = PREFILL_KEYS>
 inline void prefill_stage(threadgroup T *staged, device const T *rows,
-    int first, int end, uint kv_head, uint thread_index) {
+    int first, int end, uint kv_head, uint thread_index, uint seen_mask = 0xffffffffu) {
     constexpr uint W = ATTENTION_W;
     constexpr uint PIECES = W / 8;
     ATTENTION_ROLLED
@@ -817,7 +817,7 @@ inline void prefill_stage(threadgroup T *staged, device const T *rows,
         const uint c = (item % PIECES) * 8;
         const int t = first + int(k);
         uint4 bits = uint4(0);
-        if (t < end)
+        if (t < end && ((seen_mask >> k) & 1u) != 0u)
             bits = *reinterpret_cast<device const uint4 *>(
                 rows + (ulong(t) * SEISMIC_DIM_KV + kv_head) * W + c);
         *reinterpret_cast<threadgroup uint4 *>(staged + k * PREFILL_PITCH + c) = bits;
@@ -826,7 +826,7 @@ inline void prefill_stage(threadgroup T *staged, device const T *rows,
 
 template <uint THREADS, class T, uint KEYS = PREFILL_KEYS>
 inline void prefill_stage_slab(threadgroup T *staged, device const ulong *table,
-    ulong rows_per_slab, int first, int end, uint kv_head, uint thread_index) {
+    ulong rows_per_slab, int first, int end, uint kv_head, uint thread_index, uint seen_mask = 0xffffffffu) {
     constexpr uint W = ATTENTION_W;
     constexpr uint PIECES = W / 8;
     ATTENTION_ROLLED
@@ -835,7 +835,7 @@ inline void prefill_stage_slab(threadgroup T *staged, device const ulong *table,
         const uint c = (item % PIECES) * 8;
         const int t = first + int(k);
         uint4 bits = uint4(0);
-        if (t < end) {
+        if (t < end && ((seen_mask >> k) & 1u) != 0u) {
             device const T *row = slab::row<T>(table, ulong(t), rows_per_slab,
                 SEISMIC_DIM_KV * W);
             bits = *reinterpret_cast<device const uint4 *>(row + kv_head * W + c);
@@ -966,15 +966,16 @@ struct dense_history {
 
     template <uint THREADS, uint KEYS = PREFILL_KEYS>
     inline void stage_key(threadgroup Scalar *staged, int first, int end, uint kv_head,
-        uint thread_index) const {
-        prefill_stage_slab<THREADS, Scalar, KEYS>(staged, key, rows_per_slab, first, end, kv_head, thread_index);
+        uint thread_index, uint seen_mask = 0xffffffffu) const {
+        prefill_stage_slab<THREADS, Scalar, KEYS>(staged, key, rows_per_slab, first, end, kv_head, thread_index,
+            seen_mask);
     }
 
     template <uint THREADS, uint KEYS = PREFILL_KEYS>
     inline void stage_value(threadgroup Scalar *staged, int first, int end, uint kv_head,
-        uint thread_index) const {
+        uint thread_index, uint seen_mask = 0xffffffffu) const {
         prefill_stage_slab<THREADS, Scalar, KEYS>(staged, value, rows_per_slab, first, end, kv_head,
-            thread_index);
+            thread_index, seen_mask);
     }
 
     // The direct form's operand rows for a span that holds row `at`: its slab
@@ -1136,7 +1137,7 @@ struct affine_history {
     template <uint B, uint THREADS, uint KEYS = PREFILL_KEYS>
     static inline void stage(threadgroup half *staged, device const ulong *code_table,
         device const ulong *coefficient_table, ulong rows_per_slab, int first, int end,
-        uint kv_head, uint thread_index) {
+        uint kv_head, uint thread_index, uint seen_mask = 0xffffffffu) {
         constexpr uint W = ATTENTION_W;
         constexpr uint PER = 128 / B;
         constexpr uint PIECES = W / PER;
@@ -1148,7 +1149,7 @@ struct affine_history {
             const uint c = item % PIECES;
             const int t = first + int(k);
             threadgroup half *to = staged + k * PREFILL_PITCH + c * PER;
-            if (t < end) {
+            if (t < end && ((seen_mask >> k) & 1u) != 0u) {
                 device const uint *codes = slab::row<uint>(code_table, ulong(t), rows_per_slab,
                     SEISMIC_DIM_KV * ROW_WORDS);
                 device const half *coefficients = slab::row<half>(coefficient_table, ulong(t), rows_per_slab,
@@ -1208,16 +1209,16 @@ struct affine_history {
 
     template <uint THREADS, uint KEYS = PREFILL_KEYS>
     inline void stage_key(threadgroup half *staged, int first, int end, uint kv_head,
-        uint thread_index) const {
+        uint thread_index, uint seen_mask = 0xffffffffu) const {
         stage<ATTENTION_KEY_BITS, THREADS, KEYS>(staged, key_codes, key_coefficients, rows_per_slab, first, end,
-            kv_head, thread_index);
+            kv_head, thread_index, seen_mask);
     }
 
     template <uint THREADS, uint KEYS = PREFILL_KEYS>
     inline void stage_value(threadgroup half *staged, int first, int end, uint kv_head,
-        uint thread_index) const {
+        uint thread_index, uint seen_mask = 0xffffffffu) const {
         stage<ATTENTION_VALUE_BITS, THREADS, KEYS>(staged, value_codes, value_coefficients, rows_per_slab, first,
-            end, kv_head, thread_index);
+            end, kv_head, thread_index, seen_mask);
     }
 
     // One simdgroup's code pieces of KEYS history rows (`tile_rows`) of
@@ -1513,7 +1514,7 @@ struct decoded_history {
     // rest: each part is contiguous in the scratch.
     template <uint THREADS, uint KEYS>
     inline void stage(threadgroup half *staged, device const half *plane, int first, int end, uint kv_head,
-        uint thread_index) const {
+        uint thread_index, uint seen_mask = 0xffffffffu) const {
         constexpr uint W = ATTENTION_W;
         constexpr uint PIECES = W / 8;
         constexpr int TILE = PREFILL_HISTORY_TILE;
@@ -1527,7 +1528,7 @@ struct decoded_history {
             const uint c = (item % PIECES) * 8;
             const int t = first + int(k);
             uint4 bits = uint4(0);
-            if (t < end)
+            if (t < end && ((seen_mask >> k) & 1u) != 0u)
                 bits = *reinterpret_cast<device const uint4 *>(
                     plane + ((t < boundary ? head + k : tail + ulong(t - boundary)) * SEISMIC_DIM_KV + kv_head) * W + c);
             *reinterpret_cast<threadgroup uint4 *>(staged + k * PREFILL_PITCH + c) = bits;
@@ -1535,13 +1536,15 @@ struct decoded_history {
     }
 
     template <uint THREADS, uint KEYS = PREFILL_KEYS>
-    inline void stage_key(threadgroup half *staged, int first, int end, uint kv_head, uint thread_index) const {
-        stage<THREADS, KEYS>(staged, key, first, end, kv_head, thread_index);
+    inline void stage_key(threadgroup half *staged, int first, int end, uint kv_head, uint thread_index,
+        uint seen_mask = 0xffffffffu) const {
+        stage<THREADS, KEYS>(staged, key, first, end, kv_head, thread_index, seen_mask);
     }
 
     template <uint THREADS, uint KEYS = PREFILL_KEYS>
-    inline void stage_value(threadgroup half *staged, int first, int end, uint kv_head, uint thread_index) const {
-        stage<THREADS, KEYS>(staged, value, first, end, kv_head, thread_index);
+    inline void stage_value(threadgroup half *staged, int first, int end, uint kv_head, uint thread_index,
+        uint seen_mask = 0xffffffffu) const {
+        stage<THREADS, KEYS>(staged, value, first, end, kv_head, thread_index, seen_mask);
     }
 
     // The operand rows that hold history row `at` of the round: from its
@@ -1736,6 +1739,35 @@ struct prefill_rows {
     }
 };
 
+// Bit k is set iff at least one row of the QT-row query tile starting at
+// `first_row` attends to key `first + k` within `[first, min(first + KEYS, end))`.
+// Used on non-common staged tiles so unseen tail or gap rows in KV slabs
+// (which may hold stale NaN/Inf bytes) are zeroed when staged instead of
+// injecting `0.0 * NaN/Inf = NaN` into P * V.
+template <uint KEYS>
+inline uint prefill_tile_seen(prefill_rows rows, ulong first_row, ulong M, uint QT, int first, int end, uint lane) {
+    const int tile_end = metal::min(first + int(KEYS), end);
+    uint bits = 0u;
+    const ulong token = first_row + lane;
+    if (lane < QT && token < M) {
+        const int2 bounds = rows.at(token);
+        const int lo = metal::max(bounds.x, first);
+        const int hi = metal::min(bounds.y, tile_end);
+        if (lo < hi) {
+            if (rows.selection.words == 0) {
+                const uint count = uint(hi - lo);
+                bits = (count >= 32u ? 0xffffffffu : ((1u << count) - 1u)) << uint(lo - first);
+            } else {
+                for (int t = lo; t < hi; ++t) {
+                    if (rows.reads(token, t))
+                        bits |= 1u << uint(t - first);
+                }
+            }
+        }
+    }
+    return simd_or(bits);
+}
+
 // The fragment form: lane (fm, fn) holds row fm, columns fn, fn + 1 of every
 // 8x8 fragment; each row's statistics are replicated over its lanes. The
 // state is one `prefill_fragments` value.
@@ -1831,7 +1863,8 @@ struct prefill_fragments {
         for (uint j = 0; j < KB; ++j) {
             ATTENTION_UNROLL
             for (uint e = 0; e < 2; ++e) {
-                const float p = seen ? metal::fast::exp2(scores[j].thread_elements()[e] - next) : 0.0f;
+                const float s = scores[j].thread_elements()[e];
+                const float p = s > -INFINITY ? metal::fast::exp2(s - next) : 0.0f;
                 self.probabilities[j].thread_elements()[e] = Operand(p);
                 tile_sum += p;
             }
@@ -1857,6 +1890,54 @@ struct prefill_fragments {
                 simdgroup_load(v, staged + j * 8 * pitch + window_first + d * 8, pitch);
                 simdgroup_multiply_accumulate(self.output[d], self.probabilities[j], v, self.output[d]);
             }
+        }
+    }
+
+    // Masked device-memory accumulate (used by `prefill_coissue::recompute`):
+    // skips blocks with no active keys and stages partial/gapped 8-key blocks
+    // with zeroed inactive rows so unwritten/recycled KV slab rows outside
+    // `[valid_lo, valid_hi)` (or unseen gaps) never enter `0.0 * NaN/Inf = NaN`.
+    static inline void accumulate_masked(device const Operand *value_rows, ulong pitch, uint window_first,
+        int valid_lo, int valid_hi, threadgroup Operand *v_stage, uint lane, thread prefill_fragments &self) {
+        constexpr uint PIECES = WINDOW / 8;
+        ATTENTION_UNROLL
+        for (uint j = 0; j < KB; ++j) {
+            uint lane_mask = 0u;
+            const int k0 = int(j * 8 + self.fn);
+            if (k0 >= valid_lo && k0 < valid_hi && self.probabilities[j].thread_elements()[0] != Operand(0.0f))
+                lane_mask |= 1u << self.fn;
+            if (k0 + 1 >= valid_lo && k0 + 1 < valid_hi
+                && self.probabilities[j].thread_elements()[1] != Operand(0.0f))
+                lane_mask |= 1u << (self.fn + 1);
+            const uint active_mask = simd_or(lane_mask);
+            if (active_mask == 0u)
+                continue;
+            if (active_mask == 0xffu) {
+                ATTENTION_UNROLL
+                for (uint d = 0; d < WB; ++d) {
+                    simdgroup_matrix<Operand, 8, 8> v;
+                    simdgroup_load(v, value_rows + j * 8 * pitch + window_first + d * 8, pitch);
+                    simdgroup_multiply_accumulate(self.output[d], self.probabilities[j], v, self.output[d]);
+                }
+                continue;
+            }
+            for (uint item = lane; item < 8 * PIECES; item += 32) {
+                const uint k = item / PIECES;
+                const uint c = (item % PIECES) * 8;
+                uint4 bits = uint4(0);
+                if (((active_mask >> k) & 1u) != 0u)
+                    bits = *reinterpret_cast<device const uint4 *>(
+                        value_rows + (j * 8 + k) * pitch + window_first + c);
+                *reinterpret_cast<threadgroup uint4 *>(v_stage + k * WINDOW + c) = bits;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            ATTENTION_UNROLL
+            for (uint d = 0; d < WB; ++d) {
+                simdgroup_matrix<Operand, 8, 8> v;
+                simdgroup_load(v, v_stage + d * 8, WINDOW);
+                simdgroup_multiply_accumulate(self.output[d], self.probabilities[j], v, self.output[d]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
@@ -2076,11 +2157,14 @@ struct prefill_tensors {
         float denominator = 0.0f;
 
         const auto step = [&](int first, prefill_interval interval, bool historical, bool common, prefill_rows rows) {
+            const uint seen_mask = common
+                ? 0xffffffffu
+                : prefill_tile_seen<KEYS>(rows, ulong(tile) * QT, M, QT, first, interval.hi, lane);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index, seen_mask);
             else
-                prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index, seen_mask);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 score.run(q, k, scores);
@@ -2125,7 +2209,7 @@ struct prefill_tensors {
                 float tile_sum = 0.0f;
                 ATTENTION_UNROLL
                 for (uint j = 0; j < COLUMNS; ++j) {
-                    const float probability = seen ? metal::fast::exp2(x[j] - next) : 0.0f;
+                    const float probability = x[j] > -INFINITY ? metal::fast::exp2(x[j] - next) : 0.0f;
                     probabilities[row * KEYS + column0 + j] = Operand(probability);
                     tile_sum += probability;
                 }
@@ -2154,9 +2238,10 @@ struct prefill_tensors {
             if constexpr (!KEEP_STAGED) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (historical)
-                    history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                    history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index,
+                        seen_mask);
                 else
-                    prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index);
+                    prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index, seen_mask);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             if (computes) {
@@ -2439,7 +2524,7 @@ struct prefill_direct {
             // valid_hi)` so unwritten or recycled KV slab tails past `hi`
             // (or before `lo`) can never inject `0.0 * NaN/Inf = NaN`.
             const auto absorb = [&](thread float (&x)[ELEMENTS], device const Operand *value_rows,
-                int valid_lo, int valid_hi) {
+                int valid_lo, int valid_hi, uint seen_mask) {
                 float tile_maximum[SLOTS];
                 ATTENTION_UNROLL
                 for (uint h = 0; h < SLOTS; ++h)
@@ -2472,7 +2557,7 @@ struct prefill_direct {
                 ATTENTION_UNROLL
                 for (uint16_t i = 0; i < ELEMENTS; ++i) {
                     const float next = maximum[slot(i)];
-                    const float probability = next > -INFINITY ? metal::fast::exp2(x[i] - next) : 0.0f;
+                    const float probability = x[i] > -INFINITY ? metal::fast::exp2(x[i] - next) : 0.0f;
                     p[i] = Operand(probability);
                     tile_sum[slot(i)] += probability;
                 }
@@ -2484,11 +2569,11 @@ struct prefill_direct {
                     for (uint16_t i = 0; i < OUTPUTS; ++i)
                         output[i] *= carry[slot(i)];
                 }
-                if (valid_lo == 0 && valid_hi == int(KEYS)) {
+                if (valid_lo == 0 && valid_hi == int(KEYS) && seen_mask == 0xffffu) {
                     v_tensor v(const_cast<device Operand *>(value_rows) + window_first, v_extents(),
                         metal::array<int32_t, 2>{1, int32_t(KV * W)});
                     product.run(p, v, output);
-                } else {
+                } else if (seen_mask != 0u) {
                     const ushort masks[4] = {0, 1, 8, 9};
                     ATTENTION_UNROLL
                     for (uint g = 0; g < 4; ++g) {
@@ -2501,8 +2586,8 @@ struct prefill_direct {
                             const int k1 = int(simd_shuffle_xor(
                                 uint(scores.get_multidimensional_index(uint16_t(4 + c))[0]), mask));
                             const float p1 = simd_shuffle_xor(float(p[uint16_t(4 + c)]), mask);
-                            const bool v0 = k0 >= valid_lo && k0 < valid_hi;
-                            const bool v1 = k1 >= valid_lo && k1 < valid_hi;
+                            const bool v0 = k0 >= valid_lo && k0 < valid_hi && ((seen_mask >> uint(k0)) & 1u) != 0u;
+                            const bool v1 = k1 >= valid_lo && k1 < valid_hi && ((seen_mask >> uint(k1)) & 1u) != 0u;
                             if (v0 || v1) {
                                 device const Operand *v_row0 =
                                     value_rows + ulong(v0 ? k0 : valid_lo) * KV * W + window_first;
@@ -2551,6 +2636,7 @@ struct prefill_direct {
                         metal::array<int32_t, 2>{1, int32_t(KV * W)});
                     score.run(q, k, scores);
                     float x[ELEMENTS];
+                    uint seen_local = 0u;
                     ATTENTION_UNROLL
                     for (uint16_t i = 0; i < ELEMENTS; ++i) {
                         const auto at = scores.get_multidimensional_index(i);
@@ -2559,9 +2645,13 @@ struct prefill_direct {
                         const int rlo = metal::max(first, bounds.x);
                         const int rhi = metal::min(next, bounds.y);
                         const int t = start + int(at[0]);
-                        x[i] = t >= rlo && t < rhi && rows.reads(token, t) ? scores[i] * scale : -INFINITY;
+                        const bool active_key = t >= rlo && t < rhi && rows.reads(token, t);
+                        x[i] = active_key ? scores[i] * scale : -INFINITY;
+                        if (active_key)
+                            seen_local |= 1u << uint(at[0]);
                     }
-                    absorb(x, operands.values + operands.offset(start), first - start, next - start);
+                    absorb(x, operands.values + operands.offset(start), first - start, next - start,
+                        simd_or(seen_local));
                     first = next;
                 }
             }
@@ -2593,6 +2683,7 @@ struct prefill_direct {
                         score.run(q, k, scores);
                         const bool common = first >= interval.common_lo && next <= interval.common_hi;
                         float x[ELEMENTS];
+                        uint seen_local = 0u;
                         ATTENTION_UNROLL
                         for (uint16_t i = 0; i < ELEMENTS; ++i) {
                             const auto at = scores.get_multidimensional_index(i);
@@ -2604,9 +2695,13 @@ struct prefill_direct {
                                 hi = metal::min(hi, bounds.y);
                             }
                             const int t = start + int(at[0]);
-                            x[i] = t >= lo && t < hi ? scores[i] * scale : -INFINITY;
+                            const bool active_key = t >= lo && t < hi;
+                            x[i] = active_key ? scores[i] * scale : -INFINITY;
+                            if (active_key)
+                                seen_local |= 1u << uint(at[0]);
                         }
-                        absorb(x, operands.values + operands.offset(start), first - start, next - start);
+                        absorb(x, operands.values + operands.offset(start), first - start, next - start,
+                            simd_or(seen_local));
                         first = next;
                     }
                     continue;
@@ -2622,7 +2717,7 @@ struct prefill_direct {
                     ATTENTION_UNROLL
                     for (uint16_t i = 0; i < ELEMENTS; ++i)
                         x[i] = scores[i] * scale;
-                    absorb(x, value_rows, 0, int(KEYS));
+                    absorb(x, value_rows, 0, int(KEYS), 0xffffu);
                     key_rows += KEYS * KV * W;
                     value_rows += KEYS * KV * W;
                 }
@@ -2707,6 +2802,7 @@ inline void prefill_windows(History history, device const Scalar *query, device 
 
         // A WorkList walks its query tile's listed key tiles, every key
         // masked per row.
+        const uint lane_in_simd = thread_index & 31;
         for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
             const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
             const ulong index = ulong(entry.x);
@@ -2717,19 +2813,20 @@ inline void prefill_windows(History history, device const Scalar *query, device 
                 continue;
             const bool historical = index < R;
             const prefill_rows rows{visible, fresh, R, index, historical, 0, 0, selection};
+            const uint seen_mask = prefill_tile_seen<KEYS>(rows, ulong(tile) * QT, M, QT, first, hi, lane_in_simd);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_key<THREADS>(staged, first, hi, kv_head, thread_index);
+                history.template stage_key<THREADS>(staged, first, hi, kv_head, thread_index, seen_mask);
             else
-                prefill_stage<THREADS>(staged, keys, first, hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, keys, first, hi, kv_head, thread_index, seen_mask);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::scores(query_rows, staged, Form::PITCH, first, false, rows, first_token, M, scale, state);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_value<THREADS>(staged, first, hi, kv_head, thread_index);
+                history.template stage_value<THREADS>(staged, first, hi, kv_head, thread_index, seen_mask);
             else
-                prefill_stage<THREADS>(staged, values, first, hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, values, first, hi, kv_head, thread_index, seen_mask);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::accumulate(staged, Form::PITCH, window_first, state);
@@ -2751,22 +2848,25 @@ inline void prefill_windows(History history, device const Scalar *query, device 
             const prefill_rows rows{visible, fresh, R, index, historical};
             for (uint own = own_lo; own < own_hi; ++own) {
                 const int first = interval.lo + int(own * KEYS);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (historical)
-                    history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index);
-                else
-                    prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 const bool common = first >= interval.common_lo
                     && first + int(KEYS) <= interval.common_hi;
+                const uint seen_mask = common
+                    ? 0xffffffffu
+                    : prefill_tile_seen<KEYS>(rows, ulong(tile) * QT, M, QT, first, interval.hi, lane_in_simd);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (historical)
+                    history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index, seen_mask);
+                else
+                    prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index, seen_mask);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (computes)
                     Form::scores(query_rows, staged, Form::PITCH, first, common, rows, first_token, M, scale, state);
 
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (historical)
-                    history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                    history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index, seen_mask);
                 else
-                    prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index);
+                    prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index, seen_mask);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (computes)
                     Form::accumulate(staged, Form::PITCH, window_first, state);
@@ -3037,6 +3137,8 @@ struct prefill_coissue {
 
     static inline void publish(threadgroup atomic_uint *counter, uint value, uint lane) {
         simdgroup_barrier(mem_flags::mem_threadgroup);
+        metal::atomic_thread_fence(metal::mem_flags::mem_threadgroup, metal::memory_order_seq_cst,
+            metal::thread_scope_threadgroup);
         if (lane == 0)
             atomic_store_explicit(counter, value, memory_order_relaxed);
     }
@@ -3059,8 +3161,12 @@ struct prefill_coissue {
         simdgroup_barrier(mem_flags::mem_threadgroup);
         const bool reached = simd_all(atomic_load_explicit(counter, memory_order_relaxed) >= value
             && atomic_load_explicit(&mine->failed, memory_order_relaxed) == 0u);
-        if (!reached && lane == 0)
+        if (reached) {
+            metal::atomic_thread_fence(metal::mem_flags::mem_threadgroup, metal::memory_order_seq_cst,
+                metal::thread_scope_threadgroup);
+        } else if (lane == 0) {
             atomic_store_explicit(&mine->failed, 1u, memory_order_relaxed);
+        }
         return reached;
     }
 
@@ -3252,8 +3358,10 @@ struct prefill_coissue {
             for (uint j = 0; j < KB; ++j) {
                 half2 p;
                 ATTENTION_UNROLL
-                for (uint e = 0; e < 2; ++e)
-                    p[e] = half(metal::fast::exp2(s[j].thread_elements()[e] - reference[e]));
+                for (uint e = 0; e < 2; ++e) {
+                    const float x = s[j].thread_elements()[e];
+                    p[e] = x > -INFINITY ? half(metal::fast::exp2(x - reference[e])) : 0.0h;
+                }
                 sum += p;
                 const uint row = KG == 2 ? fn ^ ((fm & 1u) << 2) : fn;
                 *reinterpret_cast<threadgroup half2 *>(&to->probabilities[(j * 8 + fm) * ROWS + row]) = p;
@@ -3315,7 +3423,7 @@ struct prefill_coissue {
         uint consumed = 0;
         bool alive = true;
         steps(history, keys, values, runs, M, R, kv_head, [&](device const half *, device const half *value_rows,
-            uint, bool, int, int, int) {
+            uint, bool masked, int start, int first, int next) {
             if (!alive)
                 return;
             if (!await(mine, &mine->filled, consumed + 1, spin, lane)) {
@@ -3332,53 +3440,88 @@ struct prefill_coissue {
                     owned[i * 32] *= (KG == 2 ? kg != 0 : r >= 4) ? carry_hi[r & 3u] : carry_lo[r & 3u];
                 }
             }
-            // The lane's keys in 2-key groups, each group's operands loaded
-            // before the previous group's products (so both loads are in
-            // flight under 128 products); the step's first key overwrites
-            // the accumulators.
             threadgroup const uint4 *p = reinterpret_cast<threadgroup const uint4 *>(from->probabilities) + kg;
             device const uint4 *v =
                 reinterpret_cast<device const uint4 *>(value_rows + kg * STRIDE + window * C + cg * 8);
-            const auto load = [&](thread operands &o) {
-                o.p = *p;
-                o.v = *v;
-                p += KG;
-                v += KG * STRIDE / 8;
-            };
-            const auto multiply = [&](thread const operands &o, bool first) {
-                const half2 columns[4] = {as_type<half2>(o.v.x), as_type<half2>(o.v.y), as_type<half2>(o.v.z),
-                    as_type<half2>(o.v.w)};
+            if (masked) {
+                // Masked steps may include out-of-range KV slab tail/head rows
+                // outside `[first, next)` or unseen multi-request gaps holding
+                // stale NaN/Inf bytes: zero `h` and skip loading/multiplying
+                // any key outside `[valid_lo, valid_hi)` or with all-zero
+                // probabilities so `0.0h * NaN/Inf = NaN` can never happen.
+                const int valid_lo = first - start;
+                const int valid_hi = next - start;
                 ATTENTION_UNROLL
                 for (uint r = 0; r < ROWS; ++r) {
-                    const half probability = as_type<half2>(o.p[r / 2])[r % 2];
                     ATTENTION_UNROLL
                     for (uint c = 0; c < 4; ++c)
-                        h[r][c] = first ? half2(probability) * columns[c]
-                                        : metal::fma(half2(probability), columns[c], h[r][c]);
+                        h[r][c] = half2(0.0h);
                 }
-            };
-            operands a[2], b[2];
-            load(a[0]);
-            load(a[1]);
-            load(b[0]);
-            load(b[1]);
-            multiply(a[0], true);
-            multiply(a[1], false);
-            ATTENTION_ROLLED
-            for (uint key = 4; key < LANE_KEYS; key += 4) {
+                ATTENTION_ROLLED
+                for (uint key = 0; key < LANE_KEYS; ++key) {
+                    const int k = int(key * KG + kg);
+                    if (k >= valid_lo && k < valid_hi) {
+                        const uint4 probs = p[key * KG];
+                        if ((probs.x | probs.y | probs.z | probs.w) != 0u) {
+                            const uint4 vals = v[ulong(key) * (KG * STRIDE / 8)];
+                            const half2 columns[4] = {as_type<half2>(vals.x), as_type<half2>(vals.y),
+                                as_type<half2>(vals.z), as_type<half2>(vals.w)};
+                            ATTENTION_UNROLL
+                            for (uint r = 0; r < ROWS; ++r) {
+                                const half probability = as_type<half2>(probs[r / 2])[r % 2];
+                                ATTENTION_UNROLL
+                                for (uint c = 0; c < 4; ++c)
+                                    h[r][c] = metal::fma(half2(probability), columns[c], h[r][c]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // The lane's keys in 2-key groups, each group's operands loaded
+                // before the previous group's products (so both loads are in
+                // flight under 128 products); the step's first key overwrites
+                // the accumulators.
+                const auto load = [&](thread operands &o) {
+                    o.p = *p;
+                    o.v = *v;
+                    p += KG;
+                    v += KG * STRIDE / 8;
+                };
+                const auto multiply = [&](thread const operands &o, bool first) {
+                    const half2 columns[4] = {as_type<half2>(o.v.x), as_type<half2>(o.v.y), as_type<half2>(o.v.z),
+                        as_type<half2>(o.v.w)};
+                    ATTENTION_UNROLL
+                    for (uint r = 0; r < ROWS; ++r) {
+                        const half probability = as_type<half2>(o.p[r / 2])[r % 2];
+                        ATTENTION_UNROLL
+                        for (uint c = 0; c < 4; ++c)
+                            h[r][c] = first ? half2(probability) * columns[c]
+                                            : metal::fma(half2(probability), columns[c], h[r][c]);
+                    }
+                };
+                operands a[2], b[2];
                 load(a[0]);
                 load(a[1]);
-                simdgroup_barrier(mem_flags::mem_none);
-                multiply(b[0], false);
-                multiply(b[1], false);
                 load(b[0]);
                 load(b[1]);
-                simdgroup_barrier(mem_flags::mem_none);
-                multiply(a[0], false);
+                multiply(a[0], true);
                 multiply(a[1], false);
+                ATTENTION_ROLLED
+                for (uint key = 4; key < LANE_KEYS; key += 4) {
+                    load(a[0]);
+                    load(a[1]);
+                    simdgroup_barrier(mem_flags::mem_none);
+                    multiply(b[0], false);
+                    multiply(b[1], false);
+                    load(b[0]);
+                    load(b[1]);
+                    simdgroup_barrier(mem_flags::mem_none);
+                    multiply(a[0], false);
+                    multiply(a[1], false);
+                }
+                multiply(b[0], false);
+                multiply(b[1], false);
             }
-            multiply(b[0], false);
-            multiply(b[1], false);
             // The fold: the partials are loaded before the lanes exchange,
             // so the loads' latency hides under the exchange.
             float4 before[OWNED * 2];
@@ -3493,6 +3636,8 @@ struct prefill_coissue {
         static_assert(Form::WINDOW == C && Form::KEYS <= PREFILL_PAD, "one output window over padded operand rows");
         static_assert(sizeof(pair::partials) >= Form::WB * 64 * sizeof(float),
             "pair::partials stages one full output window");
+        static_assert(sizeof(pair::partials) >= 8 * Form::WINDOW * sizeof(half),
+            "pair::partials stages one 8-key value block");
         Form state;
         Form::place(state, lane);
         Form::reset(state);
@@ -3511,7 +3656,11 @@ struct prefill_coissue {
                 const prefill_rows rows{visible, fresh, R, run.span, historical, first, next};
                 Form::scores(query_rows, operands.keys + operands.offset(start), STRIDE, start, common, rows,
                     first_token, M, scale, state);
-                Form::accumulate(operands.values + operands.offset(start), STRIDE, window * C, state);
+                if (common)
+                    Form::accumulate(operands.values + operands.offset(start), STRIDE, window * C, state);
+                else
+                    Form::accumulate_masked(operands.values + operands.offset(start), STRIDE, window * C,
+                        first - start, next - start, reinterpret_cast<threadgroup half *>(stage), lane, state);
                 first = next;
             }
         }

@@ -6201,11 +6201,18 @@ fn metal_prefill_and_sibling_kernels_stage_simdgroup_outputs() {
     );
 }
 
-/// Static regression guard for Issue #606 on Metal 4 (`PREFILL_DIRECT == 1`):
-/// `prefill_direct::windows` must bound partial boundary tiles so unwritten or
-/// recycled historical KV slab tail rows `[hi, start + KEYS)` never enter
-/// `product.run(p, v, output)` (`0.0 * NaN/Inf = NaN`), and must guard
-/// `statistics[slot_index * 2]` writes to a single lane per row on window 0.
+/// Static regression guard for Issue #606 on Metal 3 & Metal 4 (`PREFILL_DIRECT == 1`
+/// and `PREFILL_COISSUE == 1`):
+/// - `prefill_direct::windows` must bound partial/gapped boundary tiles so
+///   unwritten or recycled historical KV slab rows never enter
+///   `product.run(p, v, output)` (`0.0 * NaN/Inf = NaN`), and must guard
+///   `statistics[slot_index * 2]` writes to a single lane per row on window 0.
+/// - `prefill_coissue::products` must respect `(masked, start, first, next)`
+///   and skip zero-probability/out-of-range value rows on masked steps.
+/// - `prefill_coissue::recompute` must use `accumulate_masked` on non-common
+///   steps.
+/// - `prefill_coissue::publish` / `await` must fence cross-simdgroup
+///   threadgroup memory visibility with `atomic_thread_fence`.
 #[test]
 fn metal_prefill_direct_guards_slab_tail_and_statistics_race() {
     let strip_line_comments = |src: &str| -> String {
@@ -6223,13 +6230,332 @@ fn metal_prefill_direct_guards_slab_tail_and_statistics_race() {
         .expect("PREFILL_EXCHANGE follows prefill_direct");
     let direct = &attention[start..start + end];
     assert!(
-        direct.contains("int valid_lo, int valid_hi")
-            && direct.contains("if (valid_lo == 0 && valid_hi == int(KEYS))")
+        direct.contains("int valid_lo, int valid_hi, uint seen_mask")
+            && direct.contains("if (valid_lo == 0 && valid_hi == int(KEYS) && seen_mask == 0xffffu)")
             && direct.matches("first - start, next - start").count() >= 2,
-        "prefill_direct::windows must pass valid_lo/valid_hi to absorb and skip v_tensor matmul on partial KV slab boundary tiles"
+        "prefill_direct::windows must pass valid_lo/valid_hi/seen_mask to absorb and skip v_tensor matmul on partial or gapped KV slab tiles"
     );
     assert!(
         direct.contains("if ((lane & 9u) == 0u && window == 0u)"),
         "prefill_direct::windows must guard statistics stores to one lane per row on window 0"
     );
+
+    let coissue_start = attention
+        .find("struct prefill_coissue {")
+        .expect("prefill_coissue must exist in attention.h");
+    let coissue_end = attention[coissue_start..]
+        .find("#ifndef PREFILL_SELECTED")
+        .expect("PREFILL_SELECTED follows prefill_coissue");
+    let coissue = &attention[coissue_start..coissue_start + coissue_end];
+    assert!(
+        coissue.contains("const int valid_lo = first - start;")
+            && coissue.contains("const int valid_hi = next - start;")
+            && coissue.contains("(probs.x | probs.y | probs.z | probs.w) != 0u"),
+        "prefill_coissue::products must guard masked steps against out-of-range and zero-probability value rows"
+    );
+    assert!(
+        coissue.contains("Form::accumulate_masked("),
+        "prefill_coissue::recompute must use accumulate_masked on non-common steps"
+    );
+    assert!(
+        coissue
+            .matches("metal::atomic_thread_fence(metal::mem_flags::mem_threadgroup, metal::memory_order_seq_cst,")
+            .count()
+            >= 2,
+        "prefill_coissue::publish and await must fence threadgroup memory across simdgroups"
+    );
+}
+
+/// Regression test for Issue #606: Metal `attention_prefill_k8v4` under
+/// `DIRECT = 1, COISSUE = 1` and `DIRECT = 1, COISSUE = 0` (as well as staged
+/// `DIRECT = 0`) on Gemma 4 26B A4B geometries (`W = 256` SWA `KV=8, G=2` and
+/// `W = 512` full `KV=2, G=8`) must never produce NaN/Inf when unwritten or
+/// recycled KV slab tail/head/gap rows hold NaN/Inf F16 coefficients.
+#[test]
+fn metal_coissue_and_direct_prefill_isolate_poisoned_kv_slab_tails_and_gaps() {
+    let Some(device) = metal_device() else {
+        return;
+    };
+    let poison_unseen_history = |encoded: &mut Encoded| {
+        let geometry = encoded.case.geometry;
+        let t = encoded.case.history_rows;
+        let mut live = vec![false; t];
+        for pair in encoded.case.visible.chunks_exact(2) {
+            let lo = pair[0].max(0) as usize;
+            let hi = (pair[1].max(0) as usize).min(t);
+            if lo < hi {
+                live[lo..hi].fill(true);
+            }
+        }
+        for &dst in &encoded.case.destinations {
+            if dst >= 0 && (dst as usize) < t {
+                live[dst as usize] = true;
+            }
+        }
+        let w = geometry.w();
+        let kw = w * KEY_BITS as usize / 32;
+        let vw = w * VALUE_BITS as usize / 32;
+        let coeff = coefficient_elements(w);
+        let poisons = [0x7e00u16, 0x7c00u16, 0xfc00u16]; // f16 NaN, +Inf, -Inf
+        for row in 0..t {
+            if live[row] {
+                continue;
+            }
+            for head in 0..geometry.kv {
+                let vector = row * geometry.kv + head;
+                for i in 0..kw {
+                    encoded.planes.key_codes[vector * kw + i] = 0xa5a5_5a5a;
+                }
+                for i in 0..vw {
+                    encoded.planes.value_codes[vector * vw + i] = 0x5a5a_a5a5;
+                }
+                for i in 0..coeff {
+                    let bits = poisons[(row + head + i) % poisons.len()];
+                    encoded.planes.key_coefficients[vector * coeff + i] = bits;
+                    encoded.planes.value_coefficients[vector * coeff + i] = bits;
+                }
+            }
+        }
+    };
+
+    for geometry in [GEMMA26_SLIDING, GEMMA26_FULL] {
+        let mut cases: Vec<(&'static str, Case)> = Vec::new();
+        // 1. Non-multiple-of-32 M and unaligned history tails (single-round, HT <= 3).
+        for &(m, hist_lo, hist_hi, seed) in &[
+            (17usize, 0i32, 53i32, 6061u64),
+            (19, 13, 275, 6062),
+            (25, 0, 307, 6063),
+            (35, 19, 531, 6064),
+            (67, 0, 509, 6065),
+        ] {
+            let rows = (0..m)
+                .map(|r| Row {
+                    spans: vec![(hist_lo, hist_hi)],
+                    fresh: (0, r as i32 + 1),
+                    destination: -1,
+                    position: hist_hi + r as i32,
+                })
+                .collect::<Vec<_>>();
+            cases.push((
+                "unaligned-tail",
+                Case::new(geometry, 768, 1, &rows, seed),
+            ));
+        }
+
+        // 2. Wrapped sliding window across 2 spans (HT = 5 tiles, unaligned bounds).
+        {
+            let m = 25usize;
+            let rows = (0..m)
+                .map(|r| Row {
+                    spans: vec![(533 + r as i32, 1024), (0, 147 + r as i32)],
+                    fresh: (0, r as i32 + 1),
+                    destination: -1,
+                    position: 1171 + r as i32,
+                })
+                .collect::<Vec<_>>();
+            cases.push((
+                "wrapped-swa-2span",
+                Case::new(geometry, 1280, 2, &rows, 6066),
+            ));
+        }
+
+        // 3. Multi-request gap inside a single query tile (poisoned gap [41, 83) + tail [129, 256)).
+        {
+            let m = 19usize;
+            let rows = (0..m)
+                .map(|r| {
+                    if r < 8 {
+                        Row {
+                            spans: vec![(0, 41)],
+                            fresh: (0, r as i32 + 1),
+                            destination: -1,
+                            position: 41 + r as i32,
+                        }
+                    } else {
+                        Row {
+                            spans: vec![(83, 129)],
+                            fresh: (8, r as i32 + 1),
+                            destination: -1,
+                            position: 46 + (r - 8) as i32,
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            cases.push((
+                "intra-tile-gap",
+                Case::new(geometry, 512, 1, &rows, 6067),
+            ));
+        }
+
+        // 4. Multi-round DIRECT (HT = 5 tiles > WINDOW at M = 7 for W=256 or HT = 12 for W=512).
+        {
+            let (m, store, hi) = if geometry.w() == 256 {
+                (7usize, 1536usize, 1261i32)
+            } else {
+                (17usize, 4096usize, 3053i32)
+            };
+            let rows = (0..m)
+                .map(|r| Row {
+                    spans: vec![(19, hi)],
+                    fresh: (0, r as i32 + 1),
+                    destination: -1,
+                    position: hi + r as i32,
+                })
+                .collect::<Vec<_>>();
+            cases.push((
+                "multi-round-poisoned",
+                Case::new(geometry, store, 1, &rows, 6068),
+            ));
+        }
+
+        let heads = single_head_group(geometry.g);
+        let coissue_qt = if geometry.w() == 512 { 8 } else { 16 };
+        let configs = [
+            vec![
+                ("QT", coissue_qt),
+                ("HEADS", 1),
+                ("SPLIT_GROUPS", 256),
+                ("DIRECT", 1),
+                ("COISSUE", 1),
+            ],
+            vec![
+                ("QT", coissue_qt),
+                ("HEADS", 1),
+                ("SPLIT_GROUPS", 1),
+                ("DIRECT", 1),
+                ("COISSUE", 1),
+            ],
+            vec![
+                ("QT", 16),
+                ("HEADS", heads),
+                ("SPLIT_GROUPS", 256),
+                ("DIRECT", 1),
+                ("COISSUE", 0),
+            ],
+            vec![
+                ("QT", 16),
+                ("HEADS", heads),
+                ("SPLIT_GROUPS", 256),
+                ("DIRECT", 0),
+                ("COISSUE", 0),
+            ],
+        ];
+
+        for (tag, case) in cases {
+            let mut encoded = Encoded::new(case);
+            let (expected_gated, _) = encoded.expected();
+            poison_unseen_history(&mut encoded);
+            for config in &configs {
+                let mut bound = Bound::new(&device, &encoded);
+                let gated = prefill_kernel(&device, geometry, config)
+                    .call(&bound.charges, prefill_args!(bound, encoded.case))
+                    .unwrap()
+                    .value;
+                let actual = bf16_values(&gated);
+                let label = format!(
+                    "issue606 {tag} kv={} g={} w={} M={} {config:?}",
+                    geometry.kv,
+                    geometry.g,
+                    geometry.w(),
+                    encoded.case.rows
+                );
+                assert!(
+                    actual.iter().all(|v| v.is_finite()),
+                    "{label}: poisoned KV slab produced non-finite output!"
+                );
+                for (idx, (&a, &e)) in actual.iter().zip(&expected_gated).enumerate() {
+                    let tol = 1.0e-2 + 1.0e-2 * e.abs();
+                    assert!(
+                        (a - e).abs() <= tol,
+                        "{label}: idx {idx} got {a} expected {e} (tol {tol})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Regression test for small-M DIRECT underflow / division-by-zero in
+/// `attention.seismic` (`SPARE`/`WINDOW`/`ROUND`) and `history_window::in`:
+/// verifies `M = 1..=5` executes cleanly with both `COISSUE = 1` and
+/// `COISSUE = 0` on Gemma 4 26B A4B geometries across single-round and
+/// multi-round histories.
+#[test]
+fn metal_direct_prefill_small_m_never_underflows_window_or_round() {
+    let Some(device) = metal_device() else {
+        return;
+    };
+    for geometry in [GEMMA26_SLIDING, GEMMA26_FULL] {
+        let heads = single_head_group(geometry.g);
+        let coissue_qt = if geometry.w() == 512 { 8 } else { 16 };
+        let configs = [
+            vec![
+                ("QT", coissue_qt),
+                ("HEADS", 1),
+                ("SPLIT_GROUPS", 256),
+                ("DIRECT", 1),
+                ("COISSUE", 1),
+            ],
+            vec![
+                ("QT", coissue_qt),
+                ("HEADS", 1),
+                ("SPLIT_GROUPS", 512),
+                ("DIRECT", 1),
+                ("COISSUE", 1),
+            ],
+            vec![
+                ("QT", 16),
+                ("HEADS", heads),
+                ("SPLIT_GROUPS", 256),
+                ("DIRECT", 1),
+                ("COISSUE", 0),
+            ],
+            vec![
+                ("QT", 16),
+                ("HEADS", heads),
+                ("SPLIT_GROUPS", 512),
+                ("DIRECT", 1),
+                ("COISSUE", 0),
+            ],
+        ];
+        for m in 1..=5usize {
+            for &(store, hi, seed) in &[(512usize, 307i32, 6100u64 + m as u64), (1280, 1083, 6200 + m as u64)] {
+                let rows = (0..m)
+                    .map(|r| Row {
+                        spans: vec![(0, hi)],
+                        fresh: (0, r as i32 + 1),
+                        destination: -1,
+                        position: hi + r as i32,
+                    })
+                    .collect::<Vec<_>>();
+                let encoded = Encoded::new(Case::new(geometry, store, 1, &rows, seed));
+                let (expected_gated, _) = encoded.expected();
+                for config in &configs {
+                    let mut bound = Bound::new(&device, &encoded);
+                    let gated = prefill_kernel(&device, geometry, config)
+                        .call(&bound.charges, prefill_args!(bound, encoded.case))
+                        .unwrap()
+                        .value;
+                    let actual = bf16_values(&gated);
+                    let label = format!(
+                        "small-M direct kv={} g={} w={} M={m} hi={hi} {config:?}",
+                        geometry.kv,
+                        geometry.g,
+                        geometry.w()
+                    );
+                    assert!(
+                        actual.iter().all(|v| v.is_finite()),
+                        "{label}: non-finite output!"
+                    );
+                    for (idx, (&a, &e)) in actual.iter().zip(&expected_gated).enumerate() {
+                        let tol = 1.0e-2 + 1.0e-2 * e.abs();
+                        assert!(
+                            (a - e).abs() <= tol,
+                            "{label}: idx {idx} got {a} expected {e} (tol {tol})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

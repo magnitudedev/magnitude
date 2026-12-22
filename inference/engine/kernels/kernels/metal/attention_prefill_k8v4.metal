@@ -59,10 +59,15 @@
 static inline attention::history_window prefill_window(device float *partials, uint M, uint listed) {
     const uint tiles = (M + SEISMIC_TUNE_QT - 1) / SEISMIC_TUNE_QT * SEISMIC_DIM_KV * PREFILL_HEAD_GROUPS;
     const uint split = metal::max(1u, (SEISMIC_TUNE_SPLIT_GROUPS + tiles - 1) / tiles);
-    // Preserve the per-row history/state reserve beyond the 512-row grid.
-    // Shrinking it further can leave less space than the fold state needs.
+    // Preserve the per-row history/state reserve beyond the 512-row grid, and
+    // floor `charged` for small M so `spare >= 256 + state` (`capacity >= 256`,
+    // no underflow or division by zero) holds by construction for every M >= 1.
     const uint most = ((metal::min(M, 512u) + 31) / 32) * SEISMIC_DIM_KV * ((SEISMIC_DIM_G + 15) / 16);
-    const uint charged = (512 + most - 1) / most;
+    const uint base = (512 + most - 1) / most;
+    const uint mg = M * SEISMIC_DIM_G;
+    const uint state = mg + (mg * 4 + ATTENTION_W - 1) / ATTENTION_W;
+    const uint floor_charged = 2u * ((353u + state + mg - 1u) / mg);
+    const uint charged = metal::max(base, floor_charged);
     const uint taken = metal::min(split, metal::max(1u, charged / 2));
     return attention::history_window::in(partials, M, taken, charged, listed);
 }

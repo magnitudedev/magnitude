@@ -1811,9 +1811,10 @@ native attention_decode_k8v4 for cpu from "cpu/attention_decode_k8v4.rs":
 # state, in round order by the merge rule; the last stores the gated output.
 # No scratch or launch of the entry is sized by T. DIRECT is declared for at
 # most 8 kv head groups, which leaves it partitions in launches of up to 512
-# rows (a class whose rows do not hold a tile fails to evaluate), and a call
-# that lists no tiles (L = 0) takes the staged form alone. The kernels place
-# the window by the same terms (`prefill_window` in the source).
+# rows, and floors CHARGED for small M so SPARE >= 256 + STATE (WINDOW >= 256
+# and ROUND >= 256) holds by construction for every M >= 1. A call that lists
+# no tiles (L = 0) takes the staged form alone. The kernels place the window by
+# the same terms (`prefill_window` in the source).
 #
 # COISSUE (128- and 256-column heads, on simdgroup matrices; with tensor
 # operations the direct form) pairs the attend launch's simdgroups over that
@@ -1848,12 +1849,15 @@ native attention_prefill_k8v4 for metal from "metal/attention_prefill_k8v4.metal
     params (arithmetic QT in [16, 8, 32] default 16, arithmetic HEADS in [16, 8, 4, 2, 1] default greatest where (HEADS <= G or HEADS / 2 < G) and (HEADS >= G or G % HEADS == 0) and (QT * min(HEADS, G) * 4 <= device.max_group_threads / 2 or HEADS == 1), arithmetic SPLIT_GROUPS in [256, 128, 512, 1] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512,
         arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and L == 1 and KV * ceil_div(G, 16) <= 8 and QT >= 16) reference 0, arithmetic form COISSUE in [0, 1] default 0)
     let SPLIT = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, QT) * KV * ceil_div(G, HEADS)))
-    # Larger row grids keep the per-row reserve of the 512-row grid;
-    # the fold state and one decoded history round must still fit.
-    let CHARGED = ceil_div(512, ceil_div(min(M, 512), 32) * KV * ceil_div(G, 16))
+    # Larger row grids keep the per-row reserve of the 512-row grid; small M
+    # floors CHARGED (for DIRECT-eligible KV * ceil_div(G, 16) <= 8 shapes) so
+    # SPARE >= 256 + STATE (WINDOW >= 256 and ROUND >= 256) holds for every M >= 1.
+    let STATE_ROWS = M * G + ceil_div(M * G * 4, 2 * P + S)
+    let DIRECT_ELIGIBLE = 1 - min(1, KV * ceil_div(G, 16) / 9)
+    let CHARGED = max(ceil_div(512, ceil_div(min(M, 512), 32) * KV * ceil_div(G, 16)), DIRECT_ELIGIBLE * 2 * ceil_div(353 + STATE_ROWS, M * G))
     let TAKEN = min(SPLIT, max(1, CHARGED / 2) + (1 - DIRECT) * 512)
     let SPARE = max((CHARGED - DIRECT * TAKEN) * M * G, 33 * (1 - DIRECT)) - 33 - 64 * COISSUE
-    let STATE = DIRECT * (M * G + ceil_div(M * G * 4, 2 * P + S))
+    let STATE = DIRECT * STATE_ROWS
     let WINDOW = SPARE / 256 * 256
     let ROUND = max((SPARE - STATE) / 256 * 256, 256 * (1 - DIRECT))
     let ROUNDS = max(1, DIRECT * min(1, HT * 256 / (WINDOW + 1)) * ceil_div(HT * 256, ROUND))
