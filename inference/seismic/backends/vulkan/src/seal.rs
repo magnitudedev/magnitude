@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 17;
+pub const SEAL_VERSION: u32 = 18;
 
 /// The execution modes a sealed module declares beyond the fixed ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,6 +434,9 @@ const INTEGER_DIVISION: [(u32, &str); 5] = [
 
 /// `OpConvertFToU`, `OpConvertFToS`.
 const FLOAT_TO_INTEGER: [(u32, &str); 2] = [(109, "OpConvertFToU"), (110, "OpConvertFToS")];
+/// `OpConvertSToF`: Qualcomm Adreno QGLC miscompiles 8-bit signed-to-float
+/// conversions (`i8` / `i8vec*`, e.g. `vec4(unpack8(int(word)))`; Issue #688).
+const OP_CONVERT_S_TO_F: u32 = 111;
 /// `OpConvertUToF`: NVIDIA R570 miscompiles 8-bit unsigned-to-float conversions
 /// (`u8` / `u8vec*`) as signed when `RoundingModeRTE 32` is declared.
 const OP_CONVERT_U_TO_F: u32 = 112;
@@ -778,7 +781,11 @@ fn matrix_operands(words: &[u32]) -> Vec<u32> {
 ///   real Seismic kernels load/store unsigned `uint8_t` and sign-extend in
 ///   32-bit; signed 8-bit BDA accesses are unexercised by model kernels and
 ///   expose driver frontend bugs (RADV Wave64 / Qualcomm Adreno QGLC,
-///   Issues #688/#757).
+///   Issues #688/#757);
+/// - 8-bit `OpConvertSToF` or `OpConvertUToF`: Qualcomm Adreno QGLC
+///   miscompiles 8-bit signed-to-float conversions (Issue #688) and NVIDIA
+///   R570 miscompiles 8-bit unsigned-to-float conversions under
+///   `RoundingModeRTE 32`.
 ///
 /// The contract is syntactic: it does not infer a table a program computes
 /// element by element. What it forbids of a module's values, rather than of
@@ -850,6 +857,11 @@ pub fn contract(module: &[u32]) -> Result<Vec<Violation>, MalformedModule> {
             }
             OP_STORE if declarations.per_invocation(words[1]) && declarations.table(words[2]) => {
                 Some("constant table stored to per-invocation storage".to_owned())
+            }
+            OP_CONVERT_S_TO_F
+                if words.len() > 3 && declarations.int_value_width(words[3]) == Some(8) =>
+            {
+                Some("8-bit signed OpConvertSToF (Qualcomm Adreno QGLC miscompiles i8->f32; decode in 32-bit; #688)".to_owned())
             }
             OP_CONVERT_U_TO_F
                 if words.len() > 3 && declarations.int_value_width(words[3]) == Some(8) =>

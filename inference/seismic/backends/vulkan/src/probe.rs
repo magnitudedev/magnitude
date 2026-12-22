@@ -76,9 +76,16 @@ pub fn run(device: &Device, name: &str) -> Result<ProbeResult<u64>, String> {
         "wide_accumulators" => wide_accumulators(device),
         "thread_registers" => Ok(registers(device, 32)),
         // The registers of each of 1024 threads, which share the file.
-        "register_file" => Ok(match registers(device, 1024) {
-            ProbeResult::Answer(registers) => ProbeResult::Answer(registers * 1024),
-            unanswerable => unanswerable,
+        "register_file" => Ok(if device.properties().max_group_threads.get() < 1024 {
+            ProbeResult::Unanswerable(format!(
+                "device caps workgroups at {} threads (below 1024)",
+                device.properties().max_group_threads.get()
+            ))
+        } else {
+            match registers(device, 1024) {
+                ProbeResult::Answer(registers) => ProbeResult::Answer(registers * 1024),
+                unanswerable => unanswerable,
+            }
         }),
         other => Err(format!("`{other}` is not a Vulkan probe")),
     }

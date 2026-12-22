@@ -767,6 +767,32 @@ const MAPPINGS: [Mapping; 4] = [
     },
 ];
 
+/// Whether `mapping`'s workgroup sizes fit within `device.max_group_threads`
+/// (e.g. skipping `SIMDGROUPS = 32` / 1,024-thread GEMV mappings on
+/// 512-thread-capped Vulkan devices like Qualcomm Adreno X2-90, Issue #688).
+fn mapping_fits(device: &Device, mapping: Mapping) -> bool {
+    use seismic::device::DeviceValues;
+    if is_cpu(device) {
+        return true;
+    }
+    let max_threads = device.properties().value("max_group_threads");
+    let gemv_ok = mapping.simdgroups * 32 <= max_threads;
+    let secondary_ok = if device.backend() == BackendName::Vulkan {
+        mapping.tile_m * mapping.tile_n * 32 / (mapping.sub_m * mapping.sub_n) <= max_threads
+    } else {
+        mapping.batch_simdgroups * 32 <= max_threads
+    };
+    gemv_ok && secondary_ok
+}
+
+fn mappings_for(device: &Device, mappings: &[Mapping]) -> Vec<Mapping> {
+    mappings
+        .iter()
+        .copied()
+        .filter(|&mapping| mapping_fits(device, mapping))
+        .collect()
+}
+
 /// The static dimensions of an entry on `device`: CPU implementations have
 /// none.
 fn statics_on(device: &Device, statics: &[(&str, usize)]) -> NativeSpecialization {
@@ -1725,7 +1751,7 @@ fn dense_expand_matches_its_portable_body_on(device: &Device, pairs: &[(Repr, Re
                 ],
             );
             let oracle = result(&outcome, 0);
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(&device, &MAPPINGS) {
                 let (_, bound) = dense_expand_reference(
                     device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
                 );
@@ -1770,7 +1796,7 @@ fn dense_expand_matches_the_host_reference_across_row_classes_on(device: &Device
             let out_rows = (0..rows)
                 .map(|i| ((i * 7 + 3) % rows) as i32)
                 .collect::<Vec<_>>();
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(device, &MAPPINGS) {
                 let (expected, bound) = dense_expand_reference(
                     device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
                 );
@@ -4122,7 +4148,7 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
         );
         let oracle = result(&outcome, 0);
         let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
-        for mapping in MAPPINGS {
+        for mapping in mappings_for(&device, &MAPPINGS) {
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
             );
@@ -4149,7 +4175,7 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
             let (expected, bound) = dense_output_reference(
                 device.backend(), act, &down, &residual, &product, &out_rows,
             );
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(&device, &MAPPINGS) {
                 let native = dense_output_native(
                     &device, act, &down, &residual, rows, &product, &out_rows, mapping,
                 );
@@ -5066,7 +5092,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
             ],
         );
         let oracle = result(&outcome, 0);
-        for mapping in MAPPINGS {
+        for mapping in mappings_for(device, &MAPPINGS) {
             let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
@@ -5091,7 +5117,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
         let product = (0..rows * f)
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
-        for mapping in MAPPINGS {
+        for mapping in mappings_for(device, &MAPPINGS) {
             let (expected, bound) = dense_output_reference(
                 device.backend(), act, &down, &residual, &product, &out_rows,
             );
@@ -5482,7 +5508,7 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             let oracle = result(&outcome, 0);
             assert_eq!(oracle.len(), rows * total);
             let (_, bound) = reference(&hidden, rows);
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(device, &MAPPINGS) {
                 assert_within(
                     &format!("recurrent_project portable rows {rows} {mapping:?}"),
                     &native(&hidden, rows, mapping),
@@ -5497,7 +5523,7 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
                 .map(|_| rng.symmetric() * 2.0)
                 .collect::<Vec<_>>();
             let (expected, bound) = reference(&hidden, rows);
-            for &mapping in &mappings {
+            for mapping in mappings_for(device, &mappings) {
                 assert_within(
                     &format!("recurrent_project H {h} M {rows} {mapping:?}"),
                     &native(&hidden, rows, mapping),
@@ -5627,7 +5653,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                     ],
                 );
                 let oracle = result(&outcome, 0);
-                for mapping in MAPPINGS {
+                for mapping in mappings_for(device, &MAPPINGS) {
                     let (_, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("recurrent_output portable {repr:?} rows {rows} {mapping:?}"),
@@ -5639,7 +5665,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
             }
             for &rows in &row_classes {
                 let (hidden, gated) = case(rows);
-                for &mapping in &mappings {
+                for mapping in mappings_for(device, &mappings) {
                     let (expected, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("recurrent_output {repr:?} H {h} M {rows} {mapping:?}"),
@@ -5897,7 +5923,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     floats(&[0], &[]),
                 ],
             );
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(device, &MAPPINGS) {
                 let expected = reference(&hidden, rows);
                 let native = project(&hidden, rows, mapping, 0);
                 for i in 0..3 {
@@ -5916,7 +5942,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             let hidden = (0..rows * d)
                 .map(|_| rng.symmetric() * 2.0)
                 .collect::<Vec<_>>();
-            for &mapping in &mappings {
+            for mapping in mappings_for(device, &mappings) {
                 let expected = reference(&hidden, rows);
                 let native = project(&hidden, rows, mapping, 0);
                 for i in 0..3 {
@@ -6037,7 +6063,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                         &bound,
                     );
                 }
-                for &mapping in &mappings {
+                for mapping in mappings_for(device, &mappings) {
                     let (expected, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("attention_output {repr:?} D {d_out} M {rows} {mapping:?}"),
@@ -6337,7 +6363,7 @@ fn scaled_projections_on(device: &Device) {
             let project_expected = project_reference(&hidden, rows);
             let (output_expected, output_bound) =
                 output_reference(&hidden, &gated, rows);
-            for mapping in mappings {
+            for mapping in mappings_for(device, &mappings) {
                 let projected = project(&hidden, rows, mapping, None);
                 for (segment, (expected, bound)) in project_expected.iter().enumerate() {
                     assert_within(
@@ -6562,7 +6588,7 @@ fn head_logits_match_the_host(
         } else {
             mappings
         };
-        for &mapping in mappings {
+        for mapping in mappings_for(device, mappings) {
             let entry = readout_project_rows::native_entry_with(readout_project_rows::Elements {
                 A: act.element(),
                 OW: repr.resident(device),
@@ -6700,7 +6726,7 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
                     })
                     .collect::<Vec<_>>()
             };
-            for &mapping in check.mappings {
+            for mapping in mappings_for(device, check.mappings) {
                 let specialization = readout_head_specialization_on(
                     device,
                     &[("V", v), ("D", d), ("WS", scale_extent)],

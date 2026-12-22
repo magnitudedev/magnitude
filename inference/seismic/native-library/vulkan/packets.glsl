@@ -760,8 +760,10 @@ vec4 packets_detail_unsigned_bytes(uint word, const bool arithmetic) {
 }
 
 vec4 packets_detail_signed_bytes(uint word, const bool arithmetic) {
-    if (!arithmetic)
-        return vec4(unpack8(int(word)));
+    // Avoid `vec4(unpack8(int(word)))` (`OpConvertSToF` on `i8vec4`): Qualcomm
+    // Adreno QGLC miscompiles 8-bit signed-to-float conversions (#688). Decode
+    // unconditionally in pure 32-bit integer/fp32 arithmetic (sign-bit flip
+    // maps [-128, 127] to [0, 255] in the mantissa of 2^23, less 2^23 + 128).
     return uintBitsToFloat(((uvec4(word ^ 0x80808080u) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u)
         - 8388736.0;
 }

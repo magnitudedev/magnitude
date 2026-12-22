@@ -3421,6 +3421,65 @@ void main() {{ SEISMIC_KERNEL(); }}
         validate(&module).expect("unsigned uint8_t BDA module passes spirv-val");
     }
 
+    /// Regression for Issue #688: `seal::contract` refuses 8-bit `OpConvertSToF`
+    /// (`vec4(unpack8(int(word)))`, miscompiled by Qualcomm Adreno QGLC) and
+    /// 8-bit `OpConvertUToF` (`vec4(unpack8(word))`, miscompiled by NVIDIA
+    /// R570), while accepting pure 32-bit IEEE-754 mantissa byte unpacking.
+    #[test]
+    fn eight_bit_int_to_float_conversions_are_rejected_and_32bit_mantissa_unpack_forms() {
+        let shader = |body: &str| {
+            format!(
+                "#version 460\n\
+                 #extension GL_EXT_buffer_reference : require\n\
+                 #extension GL_EXT_buffer_reference2 : require\n\
+                 #extension GL_EXT_scalar_block_layout : require\n\
+                 #extension GL_EXT_shader_explicit_arithmetic_types : require\n\
+                 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n\
+                 layout(push_constant, scalar) uniform push_t {{ uint64_t seismic_arguments; uint64_t seismic_tables; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer seismic_argument_block_t {{ uint64_t w[]; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ro_u32 {{ uint v; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer wo_vec4 {{ vec4 v; }};\n\
+                 void probe() {{\n\
+                     const uint word = ro_u32(seismic_argument_block_t(seismic_arguments).w[0]).v;\n\
+                     const uint64_t dst = seismic_argument_block_t(seismic_arguments).w[1];\n\
+                     {body}\n\
+                 }}\n\
+                 void main() {{ SEISMIC_KERNEL(); }}\n"
+            )
+        };
+
+        let signed_err = compile(
+            &shader("wo_vec4(dst).v = vec4(unpack8(int(word)));"),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect_err("8-bit signed OpConvertSToF must violate the Vulkan contract")
+        .to_string();
+        assert!(
+            signed_err.contains("8-bit signed OpConvertSToF"),
+            "unexpected error for 8-bit OpConvertSToF: {signed_err}"
+        );
+
+        let unsigned_err = compile(
+            &shader("wo_vec4(dst).v = vec4(unpack8(word));"),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect_err("8-bit unsigned OpConvertUToF must violate the Vulkan contract")
+        .to_string();
+        assert!(
+            unsigned_err.contains("8-bit unsigned OpConvertUToF"),
+            "unexpected error for 8-bit OpConvertUToF: {unsigned_err}"
+        );
+
+        let safe_32bit = shader(
+            "wo_vec4(dst).v = uintBitsToFloat(((uvec4(word ^ 0x80808080u) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - 8388736.0;",
+        );
+        let module = compile(&safe_32bit, "probe", ENVIRONMENT)
+            .expect("32-bit IEEE-754 mantissa signed byte unpack must form");
+        validate(&module).expect("32-bit mantissa unpack module passes spirv-val");
+    }
+
     /// Regression for Issue #688: `shipped` prunes unused `Workgroup` views and
     /// lowers shaders with 0 or 1 surviving 32-bit explicit-layout shared block
     /// to plain `Workgroup` arrays with zero `WorkgroupMemoryExplicitLayoutKHR`

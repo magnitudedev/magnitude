@@ -1327,17 +1327,41 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
 }
 
 /// Regression for Issue #688: Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`,
-/// fixed Wave64 `subgroup_lanes = 64`, `float16 = false`, `matrix = false`,
-/// `maximal_reconvergence = true`, `inline_calls = true`,
-/// `merge_maximal_reconvergence_returns = true`) — plus Wave64 without
-/// `maximal_reconvergence` and Wave32 with `maximal_reconvergence` — forms
-/// `dense_expand` (including `dense_expand_gemv4`) and `gated_delta_step`
-/// cleanly to `spirv-val`-valid SPIR-V with zero `OpFunctionCall`
-/// instructions, zero `OpCapability Float16`, and at most one return per
-/// function when `maximal_reconvergence` is enabled.
+/// fixed Wave64 `subgroup_lanes = 64`, `max_group_threads = 512`,
+/// `float16 = false`, `matrix = false`, `maximal_reconvergence = true`,
+/// `inline_calls = true`, `merge_maximal_reconvergence_returns = true`) — plus
+/// Wave64 without `maximal_reconvergence` and Wave32 with
+/// `maximal_reconvergence` — forms Adreno's critical kernels (`dense_expand`
+/// with `Q4`/`Q6_K`/`Q8_0`, `embedding_rows`, `readout_head_rows`,
+/// `attention_prefill`, `attention_decode`, `gated_delta_step`, `shape_rows`,
+/// `rows_topk`, `routed_scratch_request`, `per_layer_inputs`) cleanly to
+/// `spirv-val`-valid SPIR-V with:
+/// - every default launch at `threads <= 512` under the Adreno X2-90 device
+///   profile (`max_group_threads = 512`), and 1024-thread overrides rejected,
+/// - zero 8-bit `OpConvertSToF` / `OpConvertUToF`,
+/// - zero `OpFunctionCall` instructions,
+/// - zero `OpCapability Float16`,
+/// - zero `WorkgroupMemoryExplicitLayoutKHR` on single-view/shared-free kernels,
+/// - at most one return per function when `maximal_reconvergence` is enabled.
 #[test]
 fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
     use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use seismic::device::DeviceValues;
+
+    struct AdrenoX290Device;
+    impl DeviceValues for AdrenoX290Device {
+        fn value(&self, name: &str) -> u64 {
+            match name {
+                "subgroup_width" => 64,
+                "max_group_threads" => 512,
+                "float16" | "matrix" | "wide_accumulators" | "mixed_dot" => 0,
+                _ => seismic::device::BackendFloor(BackendName::Vulkan).value(name),
+            }
+        }
+        fn measured(&self, name: &str) -> Option<u64> {
+            seismic::device::BackendFloor(BackendName::Vulkan).measured(name)
+        }
+    }
 
     const ADRENO_X2_90_WAVE64_BASE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
         subgroup_lanes: 64,
@@ -1373,12 +1397,16 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 return Verdict::Failed("expected Vulkan target".into());
             };
             const OP_CAPABILITY: u32 = 17;
+            const OP_TYPE_INT: u32 = 21;
+            const OP_TYPE_VECTOR: u32 = 23;
             const OP_TYPE_FUNCTION: u32 = 33;
             const OP_FUNCTION: u32 = 54;
             const OP_FUNCTION_END: u32 = 56;
             const OP_FUNCTION_CALL: u32 = 57;
             const OP_VARIABLE: u32 = 59;
             const OP_DECORATE: u32 = 71;
+            const OP_CONVERT_S_TO_F: u32 = 111;
+            const OP_CONVERT_U_TO_F: u32 = 112;
             const OP_RETURN: u32 = 253;
             const OP_RETURN_VALUE: u32 = 254;
             const DEC_ALIASED: u32 = 20;
@@ -1392,9 +1420,19 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 if facts.maximal_reconvergence { "+MR" } else { "" }
             );
             for entry in &formation.program.entries {
+                // Clamp group size to Adreno's 512-thread cap when forming
+                // entries whose floor default is 1024 (e.g. shape_rows_select,
+                // rows_topk, routed_scratch_request) so spirv-val validates
+                // the exact 512-thread specialization Adreno runs.
+                let mut entry = entry.clone();
+                if let Some([x, y, z]) = entry.group_size {
+                    if x * y * z > 512 {
+                        entry.group_size = Some([512, 1, 1]);
+                    }
+                }
                 let module = match seismic_vulkan::formation::form(
                     &formation.program.text,
-                    entry,
+                    &entry,
                     facts.environment(),
                 ) {
                     Ok(module) => module,
@@ -1417,6 +1455,8 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                 let mut max_returns = 0usize;
                 let mut workgroup_var_ids = Vec::new();
                 let mut aliased_ids = std::collections::HashSet::new();
+                let mut int8_types = std::collections::HashSet::new();
+                let mut int8_values = std::collections::HashSet::new();
                 let mut has_wmel = false;
                 while at < module.len() {
                     let words = (module[at] >> 16) as usize;
@@ -1433,6 +1473,12 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                             CAP_WMEL => has_wmel = true,
                             _ => {}
                         },
+                        OP_TYPE_INT if words >= 4 && module[at + 2] == 8 => {
+                            int8_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_VECTOR if words >= 4 && int8_types.contains(&module[at + 2]) => {
+                            int8_types.insert(module[at + 1]);
+                        }
                         OP_TYPE_FUNCTION => function_types += 1,
                         OP_FUNCTION => {
                             functions += 1;
@@ -1447,7 +1493,19 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
                         OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
                             workgroup_var_ids.push(module[at + 2]);
                         }
-                        _ => {}
+                        OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
+                            if words >= 4 && int8_values.contains(&module[at + 3]) =>
+                        {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} emitted 8-bit OpConvert{{S,U}}ToF (opcode {opcode})",
+                                entry.symbol
+                            ));
+                        }
+                        _ => {
+                            if words >= 3 && int8_types.contains(&module[at + 1]) {
+                                int8_values.insert(module[at + 2]);
+                            }
+                        }
                     }
                     at += words;
                 }
@@ -1508,6 +1566,150 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
     let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
     let bf16 = Element::bf16();
     let q4 = Element::named("q4g32s@rows16").unwrap();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let q6k = Element::named("q6k@rows16").unwrap();
+    let q8 = Element::named("q8g32s@rows16").unwrap();
+
+    // 1. Verify Adreno X2-90's `max_group_threads = 512` profile resolves
+    //    every default launch to `<= 512` threads and refuses 1024-thread
+    //    overrides across sampling, indexer, streaming, projections, and PLE.
+    {
+        use magnitude_kernels::{dense_expand, shape_rows};
+        use seismic::EntryContract;
+
+        let shape_dims = [("Sx", 1u64), ("V", 262_144), ("Hn", 64)];
+        let shape_params = shape_rows::Entry::contract_default_params(
+            BackendName::Vulkan,
+            Some(&AdrenoX290Device),
+            &[],
+            &shape_dims,
+        )
+        .expect("shape_rows defaults on Adreno 512-thread profile");
+        let select_width = shape_params
+            .iter()
+            .find(|(k, _)| *k == "SELECT_WIDTH")
+            .map(|(_, v)| *v)
+            .expect("SELECT_WIDTH param");
+        assert_eq!(select_width, 512, "shape_rows must default SELECT_WIDTH=512 on Adreno");
+        assert!(
+            shape_rows::Entry::contract_admit(
+                BackendName::Vulkan,
+                Some(&AdrenoX290Device),
+                &[],
+                &shape_dims,
+                &[("PARTS", 64), ("WIDTH", 256), ("SELECT_WIDTH", 1024)],
+            )
+            .is_err(),
+            "shape_rows must reject SELECT_WIDTH=1024 on 512-thread Adreno"
+        );
+
+        let dense_elems = [("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)];
+        let dense_dims = [
+            ("M", 1u64),
+            ("F", 15_360),
+            ("GS", 0),
+            ("H", 3840),
+            ("LB", 0),
+            ("NM", 3840),
+            ("PT", 1),
+            ("US", 0),
+            ("GB", 0),
+            ("UB", 0),
+        ];
+        let dense_params = dense_expand::Entry::contract_default_params(
+            BackendName::Vulkan,
+            Some(&AdrenoX290Device),
+            &dense_elems,
+            &dense_dims,
+        )
+        .expect("dense_expand defaults on Adreno 512-thread profile");
+        let simdgroups = dense_params
+            .iter()
+            .find(|(k, _)| *k == "SIMDGROUPS")
+            .map(|(_, v)| *v)
+            .expect("SIMDGROUPS param");
+        assert!(simdgroups * 32 <= 512, "dense_expand default SIMDGROUPS={simdgroups} exceeds 512 threads");
+        let mut illegal_dense = dense_params.clone();
+        illegal_dense
+            .iter_mut()
+            .find(|(k, _)| *k == "SIMDGROUPS")
+            .unwrap()
+            .1 = 32;
+        assert!(
+            dense_expand::Entry::contract_admit(
+                BackendName::Vulkan,
+                Some(&AdrenoX290Device),
+                &dense_elems,
+                &dense_dims,
+                &illegal_dense,
+            )
+            .is_err(),
+            "dense_expand must reject SIMDGROUPS=32 (1024 threads) on 512-thread Adreno"
+        );
+
+        // Verify evaluated launch threadgroup sizes are all <= 512 on Adreno
+        // for rows_topk, routed_scratch_request, shape_rows, embedding_rows,
+        // readout_head_rows, dense_expand, and per_layer_inputs.
+        let checked = module.checked();
+        let check_max_threads = |entry_name: &str,
+                                 elems: &[(&str, Element)],
+                                 statics: &[(&str, u64)]| {
+            let info = checked
+                .entries()
+                .iter()
+                .find(|e| e.name == entry_name)
+                .unwrap_or_else(|| panic!("missing entry {entry_name}"));
+            let native = checked
+                .native_implementation(info.id, BackendName::Vulkan)
+                .unwrap_or_else(|| panic!("missing Vulkan native for {entry_name}"));
+            let bindings = elems.iter().fold(
+                seismic_lang::entry::ElementBindings::new(),
+                |bindings, (name, element)| bindings.bind(name, element.id()),
+            );
+            let bound = native
+                .at_elements(&bindings)
+                .unwrap_or_else(|| panic!("{entry_name} at_elements failed"));
+            let on_adreno = bound.at_device(&AdrenoX290Device);
+            let static_spec = statics.iter().fold(
+                seismic::NativeSpecialization::new(),
+                |spec, (k, v)| spec.with_static(*k, *v),
+            );
+            let spec = on_adreno
+                .default_specialization(&static_spec)
+                .unwrap_or_else(|e| panic!("{entry_name} default_specialization on Adreno failed: {e}"));
+            for (launch_idx, launch) in bound.launches.iter().enumerate() {
+                if let Some(size) = on_adreno.static_group_size(&spec, launch_idx) {
+                    let threads = size[0] * size[1] * size[2];
+                    assert!(
+                        threads <= 512,
+                        "{entry_name} launch `{}` requests {threads} threads ({size:?}) on 512-thread Adreno",
+                        launch.kernel
+                    );
+                }
+            }
+        };
+        check_max_threads("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]);
+        check_max_threads("rows_topk", &[], &[]);
+        check_max_threads("routed_scratch_request", &[], &[("K", 8), ("E", 256)]);
+        check_max_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]);
+        check_max_threads("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]);
+        check_max_threads(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q6k)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0)],
+        );
+        check_max_threads(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
+            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        );
+        check_max_threads(
+            "per_layer_inputs",
+            &[("TW", q4k), ("NW", bf16)],
+            &[("L", 30), ("P", 256)],
+        );
+    }
+
     let requests = vec![
         request(
             "dense_expand",
@@ -1515,9 +1717,44 @@ fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
             &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
         ),
         request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
+            &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]),
+        request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q6k)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0)],
+        ),
+        request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q8)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0)],
+        ),
+        request(
+            "attention_prefill",
+            &[("A", bf16)],
+            &[
+                ("KV", 4), ("G", 4), ("P", 128), ("S", 0),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]),
+        request("rows_topk", &[], &[]),
+        request("routed_scratch_request", &[], &[("K", 8), ("E", 256)]),
+        request(
             "gated_delta_step",
             &[("RN", bf16), ("A", bf16)],
             &[("C", 4), ("NK", 16), ("NV", 48), ("W", 128)],
+        ),
+        request(
+            "per_layer_inputs",
+            &[("TW", q4k), ("NW", bf16)],
+            &[("L", 30), ("P", 256)],
         ),
     ];
     let configs = [
