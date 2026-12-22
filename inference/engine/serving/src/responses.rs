@@ -1562,9 +1562,34 @@ fn response_projection(request: &ResponseCreateRequest) -> ResponseProjection {
     }
 }
 
-fn joined(parts: &mut Vec<String>) -> Option<String> {
-    let text = std::mem::take(parts).join("\n");
-    (!text.is_empty()).then_some(text)
+/// One model response is one assistant turn, but the protocol replays it as
+/// separate items: reasoning, then a message, then its function calls. The
+/// turn collects those items until its calls, or an item that is not its next
+/// part, end it, so history renders as it was generated.
+#[derive(Default)]
+struct PendingTurn {
+    reasoning: Vec<String>,
+    text: Option<String>,
+}
+
+impl PendingTurn {
+    fn is_empty(&self) -> bool {
+        self.reasoning.is_empty() && self.text.is_none()
+    }
+
+    /// End the turn with `tool_calls`. A turn with nothing in it contributes
+    /// nothing.
+    fn end(&mut self, tool_calls: Vec<ToolExchange>, entries: &mut Vec<Entry>) {
+        if self.is_empty() && tool_calls.is_empty() {
+            return;
+        }
+        let Self { reasoning, text } = std::mem::take(self);
+        entries.push(Entry::Assistant(AssistantTurn {
+            reasoning: (!reasoning.is_empty()).then(|| reasoning.join("\n")),
+            text,
+            tool_calls,
+        }));
+    }
 }
 
 fn context(
@@ -1588,7 +1613,7 @@ fn context(
     };
     let mut compaction = false;
     let mut entries = Vec::new();
-    let mut pending_reasoning = Vec::new();
+    let mut turn = PendingTurn::default();
     let mut index = 0;
     while index < items.len() {
         match &items[index] {
@@ -1596,56 +1621,42 @@ fn context(
                 ResponseRole::System | ResponseRole::Developer => {
                     let text = text_content(content)?;
                     if !text.is_empty() {
-                        if entries.is_empty() && pending_reasoning.is_empty() {
+                        if entries.is_empty() && turn.is_empty() {
                             system.push(text);
                         } else {
-                            if !pending_reasoning.is_empty() {
-                                entries.push(Entry::Assistant(AssistantTurn {
-                                    reasoning: joined(&mut pending_reasoning),
-                                    text: None,
-                                    tool_calls: Vec::new(),
-                                }));
-                            }
+                            turn.end(Vec::new(), &mut entries);
                             entries.push(Entry::User(vec![UserPart::Text(text)]));
                         }
                     }
                 }
                 ResponseRole::User => {
-                    if !pending_reasoning.is_empty() {
-                        entries.push(Entry::Assistant(AssistantTurn {
-                            reasoning: joined(&mut pending_reasoning),
-                            text: None,
-                            tool_calls: Vec::new(),
-                        }));
-                    }
+                    turn.end(Vec::new(), &mut entries);
                     entries.push(Entry::User(user_content(content)?));
                 }
                 ResponseRole::Assistant => {
                     let text = text_content(content)?;
-                    entries.push(Entry::Assistant(AssistantTurn {
-                        reasoning: joined(&mut pending_reasoning),
-                        text: (!text.is_empty()).then_some(text),
-                        tool_calls: Vec::new(),
-                    }));
+                    if !text.is_empty() {
+                        if turn.text.is_some() {
+                            turn.end(Vec::new(), &mut entries);
+                        }
+                        turn.text = Some(text);
+                    }
                 }
             },
             ResponseInputItem::Reasoning(reasoning) => {
                 let text = reasoning_input_text(reasoning);
                 if !text.is_empty() {
-                    pending_reasoning.push(text);
+                    if turn.text.is_some() {
+                        turn.end(Vec::new(), &mut entries);
+                    }
+                    turn.reasoning.push(text);
                 }
             }
             ResponseInputItem::Compaction(item) => {
                 if let Some(summary) = decode_compaction_summary(&item.encrypted_content)
                     && !summary.trim().is_empty()
                 {
-                    if !pending_reasoning.is_empty() {
-                        entries.push(Entry::Assistant(AssistantTurn {
-                            reasoning: joined(&mut pending_reasoning),
-                            text: None,
-                            tool_calls: Vec::new(),
-                        }));
-                    }
+                    turn.end(Vec::new(), &mut entries);
                     entries.push(Entry::User(vec![UserPart::Text(format!(
                         "<conversation_summary>\n{summary}\n</conversation_summary>"
                     ))]));
@@ -1719,11 +1730,7 @@ fn context(
                         "function_call_output {id} has no matching call",
                     )));
                 }
-                entries.push(Entry::Assistant(AssistantTurn {
-                    reasoning: joined(&mut pending_reasoning),
-                    text: None,
-                    tool_calls: exchanges,
-                }));
+                turn.end(exchanges, &mut entries);
                 continue;
             }
             ResponseInputItem::FunctionCallOutput(ResponseFunctionCallOutput {
@@ -1736,13 +1743,7 @@ fn context(
         }
         index += 1;
     }
-    if !pending_reasoning.is_empty() {
-        entries.push(Entry::Assistant(AssistantTurn {
-            reasoning: joined(&mut pending_reasoning),
-            text: None,
-            tool_calls: Vec::new(),
-        }));
-    }
+    turn.end(Vec::new(), &mut entries);
     if compaction {
         entries.push(Entry::User(vec![UserPart::Text(
             COMPACTION_SUMMARIZATION_PROMPT.to_owned(),
