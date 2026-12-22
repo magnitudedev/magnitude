@@ -1025,6 +1025,7 @@ impl<S> PrefixCache<S> {
             min_history_chance,
             total_history_tokens,
             min_history_path_tokens,
+            entries: nodes.len(),
         })
     }
 
