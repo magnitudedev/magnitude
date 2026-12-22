@@ -80,6 +80,21 @@ impl<'a, G: GraphDraft + 'a> Clone for AttentionGraphEntries<'a, G> {
     }
 }
 
+impl<'a, G: GraphDraft + 'a> AttentionGraphEntries<'a, G> {
+    /// Whether these entries fuse the selected-read indexer query (`IQ`) into
+    /// segment 4 of the main `attention_project`.
+    pub(crate) fn fuses_indexer_query(&self) -> bool {
+        self.selection
+            .is_some_and(|sel| sel.indexer.query_project.is_none())
+    }
+
+    /// Whether these entries fuse the selected-read indexer key (`IK`) into
+    /// segment 5 of the main `attention_project`.
+    pub(crate) fn fuses_indexer_key(&self) -> bool {
+        self.selection.is_some_and(|sel| sel.project.is_none())
+    }
+}
+
 /// A low-rank query's entries after the attention projection: its `qr`
 /// rows widened to F32, then normalized and projected to the query heads.
 pub(crate) struct LowRankQueryEntries<'a, G: GraphDraft + 'a> {
@@ -809,7 +824,7 @@ pub(crate) struct AttentionWeights {
 /// A query segment's scale and bound dimensions alone, in
 /// `attention_project`'s order, from its weight's `operands`: a low-rank
 /// query's up projection, or an indexer's projection.
-pub(crate) fn query_operand_dimensions(operands: &WeightOperands) -> [(&'static str, Dim); 8] {
+pub(crate) fn query_operand_dimensions(operands: &WeightOperands) -> [(&'static str, Dim); 10] {
     [
         ("QS", operands.scale.extent.clone()),
         ("GS", Dim::from(0)),
@@ -819,6 +834,8 @@ pub(crate) fn query_operand_dimensions(operands: &WeightOperands) -> [(&'static 
         ("GB", Dim::from(0)),
         ("KB", Dim::from(0)),
         ("VB", Dim::from(0)),
+        ("IQB", Dim::from(0)),
+        ("IKB", Dim::from(0)),
     ]
 }
 
@@ -1012,6 +1029,8 @@ fn select<'a, G: GraphDraft + 'a>(
                         ("GB", operand(gate_operands.map(|operands| &operands.bound.extent))),
                         ("KB", Dim::from(0)),
                         ("VB", Dim::from(0)),
+                        ("IQB", Dim::from(0)),
+                        ("IKB", Dim::from(0)),
                     ]
                     .as_slice(),
                     &x.form.dimensions(x.width),
@@ -1045,6 +1064,8 @@ fn select<'a, G: GraphDraft + 'a>(
                     },
                     key_bound: (&absent).into(),
                     value_bound: (&absent).into(),
+                    indexer_query_bound: (&absent).into(),
+                    indexer_key_bound: (&absent).into(),
                 },
             )?;
             // Grouped pool projections are published directly in F32
@@ -1719,14 +1740,15 @@ pub(crate) fn history_tile_bytes(visible: &[u8], tiles: usize) -> Option<Vec<u8>
 impl AttentionWeights {
     /// The weights and projection operands at `scope` of the block `topology`
     /// at `numbers` that its graph over `form` reads, its output's only where
-    /// it attends (`attends`), with `input_norm` replacing the input norm port
-    /// where given.
+    /// it attends (`attends`), its selected-read indexer query also loaded when
+    /// fused into `attention_project` (`fuse_iq`), with `input_norm` replacing
+    /// the input norm port where given.
     pub(crate) fn planned<G: GraphDraft>(
         graph: &mut G,
         planned: &(impl PlannedWeights + ?Sized),
         scope: WeightScope,
         (topology, numbers): (&AttentionTopology, &AttentionBlock),
-        (form, attends): (InputForm, bool),
+        (form, attends, fuse_iq): (InputForm, bool, bool),
         input_norm: Option<&WorkflowTensor>,
         (ports, constants): (&mut Vec<(WeightPort, NativePort)>, &mut Vec<GraphConstant>),
     ) -> Result<Self, GraphError> {
@@ -1915,13 +1937,7 @@ impl AttentionWeights {
                                 )
                             })
                             .transpose()?,
-                        indexer: (attends
-                            && (read.scored
-                                || crate::AttentionBinding::indexer_query_fusible_shape(
-                                    attends,
-                                    selection.indexer.query_pre_norm.is_some(),
-                                    !read.query_rank,
-                                )))
+                        indexer: (attends && (read.scored || fuse_iq))
                             .then(|| {
                                 indexer_weights(
                                     graph,
@@ -2013,11 +2029,11 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
     let active_gate = (!inject_only).then(|| weights.gate.separate()).flatten();
     let active_key = weights.key_value.key();
     let active_value = weights.key_value.value();
-    let fuse_ik = kernels.selection.is_some_and(|sel| sel.project.is_none());
-    let fuse_iq = !inject_only
-        && kernels
-            .selection
-            .is_some_and(|sel| sel.indexer.query_project.is_none());
+    let fuse_ik = kernels.fuses_indexer_key();
+    let fuse_iq = !inject_only && kernels.fuses_indexer_query();
+    let opt_bound_extent = |w: Option<&PackedWeight>| {
+        w.map_or(Dim::from(0), |w| w.operands.bound.extent)
+    };
     let (active_indexer_query, active_indexer_key, empty_indexer_weight, indexer_dims) =
         if fuse_iq || fuse_ik {
             let (Some(sel_weights), Some(sel_part)) = (weights.selection.as_deref(), block.selection)
@@ -2060,19 +2076,36 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             } else {
                 Dim::from(0)
             };
-            (active_iq, active_ik, empty_weight.clone(), [("IQ", iq_rows), ("IK", ik_rows)])
+            (
+                active_iq,
+                active_ik,
+                empty_weight.clone(),
+                [
+                    ("IQ", iq_rows),
+                    ("IK", ik_rows),
+                    ("IQB", opt_bound_extent(active_iq)),
+                    ("IKB", opt_bound_extent(active_ik)),
+                ],
+            )
         } else {
             (
                 None,
                 None,
                 empty_weight.clone(),
-                [("IQ", Dim::from(0)), ("IK", Dim::from(0))],
+                [
+                    ("IQ", Dim::from(0)),
+                    ("IK", Dim::from(0)),
+                    ("IQB", Dim::from(0)),
+                    ("IKB", Dim::from(0)),
+                ],
             )
         };
     let absent = (active_query.is_none()
         || active_gate.is_none()
         || active_key.is_none()
-        || active_value.is_none())
+        || active_value.is_none()
+        || active_indexer_query.is_none()
+        || active_indexer_key.is_none())
     .then(|| GraphConstant::absent(graph, constants).map(|port| port.tensor().clone()))
     .transpose()?;
     fn opt_weight<'a>(
@@ -2141,6 +2174,8 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
             gate_bound: opt_bound(active_gate, absent.as_ref()).into(),
             key_bound: opt_bound(active_key, absent.as_ref()).into(),
             value_bound: opt_bound(active_value, absent.as_ref()).into(),
+            indexer_query_bound: opt_bound(active_indexer_query, absent.as_ref()).into(),
+            indexer_key_bound: opt_bound(active_indexer_key, absent.as_ref()).into(),
         },
     )?;
     let preprojected_indexer_query = active_indexer_query.map(|_| projected.r4.clone());
@@ -2198,6 +2233,8 @@ pub(crate) fn attention<'a, G: GraphDraft + 'a>(
                         gate_bound: (&absent).into(),
                         key_bound: (&absent).into(),
                         value_bound: (&absent).into(),
+                        indexer_query_bound: (&absent).into(),
+                        indexer_key_bound: (&absent).into(),
                     },
                 )?
                 .r0;

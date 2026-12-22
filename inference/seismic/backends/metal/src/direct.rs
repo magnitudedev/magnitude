@@ -1233,7 +1233,8 @@ impl DirectBatch {
             },
             max_param_bytes: Some(DIRECT_WORD_BYTES_LIMIT as u64),
         };
-        let buffer_slots = launch.buffers.len().checked_add(2).ok_or_else(|| {
+        let extra = 1 + usize::from(launch.scalar_results.is_some());
+        let buffer_slots = launch.buffers.len().checked_add(extra).ok_or_else(|| {
             ExecutionError::SubmissionFailed("native buffer slot count overflowed".into())
         })?;
         let request = DirectLaunchRequest {
@@ -1383,11 +1384,13 @@ fn encode_launch(
             words.len(),
             launch.buffers.len(),
         );
-        encoder.setBuffer_offset_atIndex(
-            launch.scalar_results.map(|(buffer, _)| buffer.raw()),
-            launch.scalar_results.map_or(0, |(_, offset)| offset as usize),
-            launch.buffers.len() + 1,
-        );
+        if let Some((buffer, offset)) = launch.scalar_results {
+            encoder.setBuffer_offset_atIndex(
+                Some(buffer.raw()),
+                offset as usize,
+                launch.buffers.len() + 1,
+            );
+        }
     }
     unsafe { crate::set_threadgroup_memory_length(encoder, launch.threadgroup_bytes, 0) };
     let threads = MTLSize {

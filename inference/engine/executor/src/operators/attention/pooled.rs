@@ -471,6 +471,8 @@ fn own_rows<'a, G: GraphDraft + 'a>(
                 ("GB", operand(gate_operands.map(|operands| &operands.bound.extent))),
                 ("KB", Dim::from(0)),
                 ("VB", Dim::from(0)),
+                ("IQB", Dim::from(0)),
+                ("IKB", Dim::from(0)),
             ]
             .as_slice(),
             &inputs.x.form.dimensions(inputs.x.width.clone()),
@@ -504,6 +506,8 @@ fn own_rows<'a, G: GraphDraft + 'a>(
             },
             key_bound: (&absent).into(),
             value_bound: (&absent).into(),
+            indexer_query_bound: (&absent).into(),
+            indexer_key_bound: (&absent).into(),
         },
     )?;
     // A grouped pool's projections are published directly in F32

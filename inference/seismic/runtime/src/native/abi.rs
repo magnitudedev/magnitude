@@ -265,7 +265,9 @@ fn emits(scratch: &seismic_lang::checked::NativeScratch) -> bool {
 /// Argument slots an implementation binds: its bound buffers ([`bound`]),
 /// the argument words and the scalar-result slots.
 pub(crate) fn buffer_slots(schema: &CallSchema, implementation: &NativeImplementation) -> usize {
-    bound(schema, implementation).iter().filter(|bound| **bound).count() + 2
+    bound(schema, implementation).iter().filter(|bound| **bound).count()
+        + 1
+        + usize::from(scalar_word_count(schema) > 0)
 }
 
 /// Whether each of the entry's buffers, in ABI order ([`buffer_writes`]),
@@ -2216,7 +2218,7 @@ mod tests {
             [false, true, false, false]
         );
         assert_eq!(bound(logical.schema(), implementation), [false, false, true, true]);
-        assert_eq!(buffer_slots(logical.schema(), implementation), 4);
+        assert_eq!(buffer_slots(logical.schema(), implementation), 3);
         let source = render_source(
             METAL,
             &logical,

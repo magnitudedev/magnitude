@@ -942,7 +942,7 @@ pub(crate) struct KimiProjectCase {
     weights: [Tensor; 4],
     empty: Tensor,
     scales: [Tensor; 4],
-    bounds: [Tensor; 4],
+    bounds: [Tensor; 6],
     epsilon: f32,
 }
 
@@ -1016,7 +1016,14 @@ impl EntryTuning for KimiProjectTuning {
         statics.extend(packing_statics(
             inputs,
             scopes,
-            &[("QB", query), ("GB", gate), ("KB", key), ("VB", value)],
+            &[
+                ("QB", query),
+                ("GB", gate),
+                ("KB", key),
+                ("VB", value),
+                ("IQB", None),
+                ("IKB", None),
+            ],
         )?);
         Ok(statics)
     }
@@ -1070,7 +1077,18 @@ impl EntryTuning for KimiProjectTuning {
                     weights,
                     empty,
                     scales: segment_scales(inputs, scope, KIMI_SEGMENTS.map(Some))?,
-                    bounds: segment_bounds(inputs, scope, KIMI_SEGMENTS.map(Some))?,
+                    bounds: segment_bounds(
+                        inputs,
+                        scope,
+                        [
+                            Some(KIMI_SEGMENTS[0]),
+                            Some(KIMI_SEGMENTS[1]),
+                            Some(KIMI_SEGMENTS[2]),
+                            Some(KIMI_SEGMENTS[3]),
+                            None,
+                            None,
+                        ],
+                    )?,
                     epsilon: self.epsilon,
                 })
             })
@@ -1097,6 +1115,8 @@ impl EntryTuning for KimiProjectTuning {
             gate_bound: &case.bounds[1],
             key_bound: &case.bounds[2],
             value_bound: &case.bounds[3],
+            indexer_query_bound: &case.bounds[4],
+            indexer_key_bound: &case.bounds[5],
         }
     }
 

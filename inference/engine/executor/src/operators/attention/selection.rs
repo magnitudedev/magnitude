@@ -901,6 +901,8 @@ fn project<'a, G: GraphDraft + 'a>(
                 gate_bound: (&absent).into(),
                 key_bound: (&absent).into(),
                 value_bound: (&absent).into(),
+                indexer_query_bound: (&absent).into(),
+                indexer_key_bound: (&absent).into(),
             },
         )?
         .r0)

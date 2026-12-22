@@ -21377,6 +21377,8 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                         ("GB", 0),
                         ("KB", 0),
                         ("VB", 0),
+                        ("IQB", 0),
+                        ("IKB", 0),
                     ];
                     let kernel = declared::prepared(device, &entry, &specialize(&statics, &[])).unwrap();
                     let out = kernel
@@ -21401,6 +21403,8 @@ fn dense_projections_operand_recipes_a4f_and_a8_parity() {
                                 gate_bound: &empty_f32,
                                 key_bound: &empty_f32,
                                 value_bound: &empty_f32,
+                                indexer_query_bound: &empty_f32,
+                                indexer_key_bound: &empty_f32,
                             },
                         )
                         .unwrap();

@@ -60,6 +60,8 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
     device const float *gate_bound [[buffer(SEISMIC_BUFFER_GATE_BOUND)]],               \
     device const float *key_bound [[buffer(SEISMIC_BUFFER_KEY_BOUND)]],                 \
     device const float *value_bound [[buffer(SEISMIC_BUFFER_VALUE_BOUND)]],             \
+    device const float *indexer_query_bound [[buffer(SEISMIC_BUFFER_INDEXER_QUERY_BOUND)]], \
+    device const float *indexer_key_bound [[buffer(SEISMIC_BUFFER_INDEXER_KEY_BOUND)]], \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 // A segment's result after its weight's second-level scale, where the
@@ -114,8 +116,9 @@ typedef projection::operands<OPERAND_RECIPE> Operands;
 #define PROJECTION_ZEROED(s) (SEISMIC_PARAM_PROJECT_MODE != 0 && s < 2)
 #define PROJECTION_BOUNDED                                                              \
     ((SEISMIC_DIM_QB != 0 ? 1u : 0u) | (SEISMIC_DIM_GB != 0 ? 2u : 0u) | (SEISMIC_DIM_KB != 0 ? 4u : 0u) \
-        | (SEISMIC_DIM_VB != 0 ? 8u : 0u))
-#define PROJECTION_BOUND_TABLES {query_bound, gate_bound, key_bound, value_bound, nullptr, nullptr}
+        | (SEISMIC_DIM_VB != 0 ? 8u : 0u) | (SEISMIC_DIM_IQB != 0 ? 16u : 0u)           \
+        | (SEISMIC_DIM_IKB != 0 ? 32u : 0u))
+#define PROJECTION_BOUND_TABLES {query_bound, gate_bound, key_bound, value_bound, indexer_query_bound, indexer_key_bound}
 #define PROJECTION_COLUMNS(s) false
 #define PROJECTION_GEMV_PROLOGUE(s)
 #define PROJECTION_BATCH_PROLOGUE(s)

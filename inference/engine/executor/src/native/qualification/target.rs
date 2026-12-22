@@ -1164,6 +1164,8 @@ fn recurrent_kimi(
             gate_bound: &bound("GB")?,
             key_bound: &bound("KB")?,
             value_bound: &bound("VB")?,
+            indexer_query_bound: &bound("IQB")?,
+            indexer_key_bound: &bound("IKB")?,
         })
         .map_err(|error| qualification_dynamic("attention_project", label, error))?;
     // The gate and decay inputs: the down products through
@@ -2394,6 +2396,8 @@ fn qualify_state_space(
             gate_bound: &any_row_bound(charges, kernels.project.first(), "GB", "attention_project", &label)?,
             key_bound: &any_row_bound(charges, kernels.project.first(), "KB", "attention_project", &label)?,
             value_bound: &any_row_bound(charges, kernels.project.first(), "VB", "attention_project", &label)?,
+            indexer_query_bound: &any_row_bound(charges, kernels.project.first(), "IQB", "attention_project", &label)?,
+            indexer_key_bound: &any_row_bound(charges, kernels.project.first(), "IKB", "attention_project", &label)?,
         })
         .map_err(|error| qualification_dynamic("attention_project", &label, error))?
         .r0;

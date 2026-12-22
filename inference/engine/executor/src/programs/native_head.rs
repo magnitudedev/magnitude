@@ -1148,7 +1148,7 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
         planned,
         head_sublayer(0),
         (&topology.attention, &numbers.attention),
-        (form, !inject_only),
+        (form, !inject_only, !inject_only && entries.attention.fuses_indexer_query()),
         None,
         (&mut weights, &mut constants),
     )?;

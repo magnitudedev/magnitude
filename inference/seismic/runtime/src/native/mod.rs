@@ -5278,7 +5278,7 @@ mod tests {
     #[test]
     #[ignore = "requires Metal device"]
     fn metal_preparation_rejects_implementations_beyond_the_buffer_table() {
-        let parameters = (0..29)
+        let parameters = (0..30)
             .map(|index| format!("x{index}: &tensor[N] f32"))
             .collect::<Vec<_>>()
             .join(", ");

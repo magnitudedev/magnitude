@@ -269,7 +269,7 @@ native attention_output for cpu from "cpu/attention_output.rs":
 # where a pooled source pools them, `pooled.seismic`), and segment 5
 # (`indexer_key`) is published in IY (F32 for grouped pooled keys, A
 # otherwise).
-fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB](hidden: &tensor[M, PT * D] f32,
+fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB](hidden: &tensor[M, PT * D] f32,
     input_norm: &tensor[NM] NW,
     query_weight: &tensor[Q, D] QW, gate_weight: &tensor[GR, D] GW,
     key_weight: &tensor[K, D] KW, value_weight: &tensor[V, D] VW,
@@ -277,9 +277,10 @@ fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, 
     epsilon: f32, project_mode: i32, query_scale: &tensor[QS] f32, gate_scale: &tensor[GS] f32,
     key_scale: &tensor[KS] f32, value_scale: &tensor[VS] f32,
     query_bound: &tensor[QB] f32, gate_bound: &tensor[GB] f32,
-    key_bound: &tensor[KB] f32, value_bound: &tensor[VB] f32)
+    key_bound: &tensor[KB] f32, value_bound: &tensor[VB] f32,
+    indexer_query_bound: &tensor[IQB] f32, indexer_key_bound: &tensor[IKB] f32)
     -> (tensor[M, Q] Y, tensor[M, GR] Y, tensor[M, K] Y, tensor[M, V] Y, tensor[M, IQ] Y, tensor[M, IK] IY)
-    where Q >= 0 and GR >= 0 and K >= 0 and V >= 0 and IQ >= 0 and IK >= 0 and QS >= 0 and QS <= 1 and GS >= 0 and GS <= 1 and KS >= 0 and KS <= 1 and VS >= 0 and VS <= 1 and QB >= 0 and GB >= 0 and KB >= 0 and VB >= 0 and (QB == 0 or D % QB == 0) and (GB == 0 or D % GB == 0) and (KB == 0 or D % KB == 0) and (VB == 0 or D % VB == 0) and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(KW) and operands(QW) == operands(VW) and operands(QW) == operands(IQW) and operands(QW) == operands(IKW):
+    where Q >= 0 and GR >= 0 and K >= 0 and V >= 0 and IQ >= 0 and IK >= 0 and QS >= 0 and QS <= 1 and GS >= 0 and GS <= 1 and KS >= 0 and KS <= 1 and VS >= 0 and VS <= 1 and QB >= 0 and GB >= 0 and KB >= 0 and VB >= 0 and IQB >= 0 and IKB >= 0 and (QB == 0 or D % QB == 0) and (GB == 0 or D % GB == 0) and (KB == 0 or D % KB == 0) and (VB == 0 or D % VB == 0) and (IQB == 0 or D % IQB == 0) and (IKB == 0 or D % IKB == 0) and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(KW) and operands(QW) == operands(VW) and operands(QW) == operands(IQW) and operands(QW) == operands(IKW):
     let mut normalized = tensor[M, D] A
     let mut query = tensor[M, Q] Y
     let mut gate = tensor[M, GR] Y
@@ -332,7 +333,7 @@ fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, 
 # `stage_tall` in the tall GEMM's order. Mode 1's query and gate segments
 # are zeros in every form.
 native attention_project for metal from "metal/attention_project.metal":
-    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB)
+    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB)
     where D > 0
     project dense segmented (query_weight, gate_weight, key_weight, value_weight, indexer_query_weight, indexer_key_weight)
     scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * D * 2) when M > 16 or M >= MATRIX_FROM

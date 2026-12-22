@@ -9631,7 +9631,7 @@ impl ShardedRank {
                         planned,
                         mixer_scope,
                         (&m_topo, &m_nums),
-                        (m_input_form, true),
+                        (m_input_form, true, attn_entries.fuses_indexer_query()),
                         None,
                         (&mut m_weights, &mut m_consts),
                     )

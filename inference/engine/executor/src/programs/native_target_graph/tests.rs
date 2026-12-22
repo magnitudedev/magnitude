@@ -3460,3 +3460,644 @@ fn gated_selected_read_unscored_class_emits_fused_indexer_query_rows() {
         );
     }
 }
+
+/// Regression for Issue #811:
+/// Metal `Q8_0` (`q8g32s` `Rows32`, packing bound extent > 0) NemoChonk-style
+/// Sparse MQA + rate-1 Lightning Indexer (`fuses_indexer_key() == true`,
+/// `pre_norm = Some`, `fuses_indexer_query() == false`) must certify both
+/// `RunStage::Whole` and `RunStage::Front` (scored & unscored) with zero
+/// `NativePortUnbound`, wiring `IKB` and `indexer_key_bound` into
+/// `attention_project`.
+#[test]
+fn metal_q8_fused_indexer_key_pre_norm_certifies_whole_and_front_without_unbound_ports() {
+    use super::block::checked_block_graph_launches;
+    use crate::planning::fixtures::{
+        RoutedShape, relaid_manifest, routed_fixture_definition, streamed_experts_manifest,
+    };
+    use crate::{
+        ComponentSelection, ExecutionPath, MixerProgramSlot, PlannedMethod, ResourceCapacity,
+        ResourceLimits, ResourcePlanner, resident_layout,
+    };
+    use magnitude_artifacts::gguf::Encoding;
+    use magnitude_family_contracts::{
+        CenteredNorm, HeadNorm, HeadWeights, HistoryReads, Indexer, IndexerInput, IndexerKeys,
+        IndexerQuery, LayerNorm, Operator, Pool, PoolNorm, PooledRows, QueryProjection, RmsNorm,
+        RowProducer, RowRounding, Selection, ValueSource, WeightDescriptor, WeightKind, WeightRole,
+        WeightScope,
+    };
+    use magnitude_state::KvCodec;
+
+    let mut definition = routed_fixture_definition(RoutedShape {
+        layers: 3,
+        experts: 64,
+        selected: 4,
+        hidden: 512,
+        intermediate: 512,
+    });
+    definition.decoder.context_limit = 64;
+    let hidden = definition.decoder.hidden;
+    let Operator::Attention(attention) = &mut definition.decoder.blocks[0].sublayers[0].op else {
+        panic!("routed fixture block 0 sublayer 0 must be attention");
+    };
+    let q_name = match &attention.query {
+        QueryProjection::Full(w) => w.name.clone(),
+        QueryProjection::LowRank { down, .. } => down.name.clone(),
+    };
+    let (k_name, v_name) = match &attention.history[0].rows {
+        magnitude_family_contracts::HistoryRows::Own(RowProducer::Projected(rows)) => (
+            rows.key.name.clone(),
+            match &rows.value {
+                ValueSource::Projected(v) => Some(v.name.clone()),
+                _ => None,
+            },
+        ),
+        _ => panic!("expected own projected key/value producer"),
+    };
+    let rms = |name: &str, width: u64| RmsNorm {
+        weight: WeightDescriptor::stored(name, vec![width]),
+        epsilon: 1e-6,
+    };
+    attention.history[0].reads = HistoryReads::Selected(Selection::Own(Box::new(Indexer {
+        heads: 2,
+        width: 64,
+        query: IndexerQuery {
+            input: IndexerInput::Hidden,
+            pre_norm: Some(CenteredNorm {
+                weight: WeightDescriptor::stored("indexer_q_pre_norm", vec![hidden]),
+                bias: WeightDescriptor::stored("indexer_q_pre_norm_bias", vec![hidden]),
+                epsilon: 1e-6,
+            }),
+            projection: WeightDescriptor::stored("indexer_q", vec![128, hidden]),
+            norm: HeadNorm::Rms(rms("indexer_q_norm", 64)),
+            rounding: RowRounding::None,
+        },
+        keys: IndexerKeys::Pooled(PooledRows {
+            rate: 1,
+            projection: WeightDescriptor::stored("indexer_k", vec![64, hidden]),
+            pool: Pool::Identity,
+            norm: PoolNorm::Token {
+                norm: LayerNorm {
+                    weight: WeightDescriptor::stored("indexer_k_norm", vec![64]),
+                    epsilon: 1e-6,
+                },
+                bias: WeightDescriptor::stored("indexer_k_bias", vec![64]),
+            },
+            rounding: RowRounding::None,
+        }),
+        head_weights: HeadWeights::Uniform,
+        scale: 0.125,
+        top: 1,
+        candidates: magnitude_family_contracts::Candidates::All,
+    })));
+
+    let mut q8_names = vec![q_name, k_name, "indexer_q".into(), "indexer_k".into()];
+    if let Some(v) = v_name {
+        q8_names.push(v);
+    }
+    let manifest = relaid_manifest(
+        streamed_experts_manifest(&definition),
+        &q8_names,
+        Encoding::Q8_0,
+        34,
+    );
+    let limits = ResourceLimits {
+        max_launch_rows: 64,
+        max_prefill_rows: 64,
+        max_launch_slots: 16,
+        max_selected_rows: 16,
+        max_drafting_slots: 16,
+        exported_logits_rows: 0,
+        max_images_per_request: 1,
+        max_image_cells: 0,
+        lookahead: false,
+        chain_capacity: std::num::NonZeroUsize::MIN,
+        conversations: std::num::NonZeroUsize::MIN,
+    };
+
+    let backend = BackendName::Metal;
+    let resident = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection { head: false, vision: false },
+        resident_layout(ExecutionPath::Native, backend),
+        PlannedMethod::Plain,
+        limits,
+    )
+    .expect("derive load plan");
+    let host = crate::planning::HostTier::Unified(crate::planning::Parking::InKernels);
+    let substrate = crate::planning::bank_substrate(
+        backend,
+        seismic::NativeAllocations::EXACT,
+        Some(host),
+        backend.fills_beside_compute(),
+        false,
+        &definition,
+    )
+    .expect("bank_substrate");
+    let load = resident
+        .with_expert_bank_at_floor(&definition, substrate)
+        .expect("with_expert_bank_at_floor");
+    assert!(
+        !load.expert_bank().expect("bank").whole(),
+        "partial bank required so RunStage::Front is sealed alongside RunStage::Whole"
+    );
+
+    let plan = load.program_plan(&definition, KvCodec::Dense).expect("program plan");
+    let state = ResourcePlanner::state_plan(
+        &definition,
+        &load,
+        PlannedMethod::Plain,
+        KvCodec::Dense,
+        limits,
+        ResourceCapacity {
+            domain_bytes: 64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        },
+    )
+    .expect("state plan");
+    let slot = plan.target().blocks()[0];
+    let MixerProgramSlot::Attention(binding) = slot.mixer() else {
+        panic!("expected Attention mixer slot");
+    };
+    assert!(
+        binding.fuses_indexer_key(),
+        "rate-1 ungated Q8_0 Lightning Indexer must fuse IK"
+    );
+    assert!(
+        !binding.fuses_indexer_query(),
+        "pre_norm = Some must not fuse IQ"
+    );
+    let ik_role = WeightRole {
+        scope: WeightScope::TargetSublayer(magnitude_family_contracts::SublayerIndex {
+            block: 0,
+            sublayer: 0,
+        }),
+        kind: WeightKind::IndexerKey,
+    };
+    let ik_bound = load
+        .weight(ik_role)
+        .expect("IndexerKey weight plan")
+        .bound
+        .expect("Metal Q8_0 IndexerKey must carry a packing bound");
+    assert!(ik_bound.greater_than(0), "Metal Q8_0 IndexerKey bound must be > 0");
+
+    let certified = certify_target_family::<seismic::NativeGraphLayout>(
+        backend,
+        &load,
+        &definition.decoder,
+        &state,
+        plan.target(),
+        limits,
+        crate::PassLaunches::whole_chain(limits),
+    )
+    .expect("Metal Q8_0 fused IK + pre_norm must certify with zero NativePortUnbound");
+
+    let block0 = &certified.blocks[0];
+    assert!(
+        block0.keys().any(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole)),
+        "expected RunStage::Whole to be certified"
+    );
+    assert!(
+        block0.keys().any(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Front)),
+        "expected RunStage::Front to be certified"
+    );
+
+    let outline =
+        FamilyOutline::of(backend, &load, &definition.decoder, &state, plan.target(), limits)
+            .expect("FamilyOutline");
+    for (stage, rows) in [(RunStage::Whole, 16u64), (RunStage::Front, 64u64)] {
+        let listings = block_listings(&state, backend, slot, 0, rows).expect("block_listings");
+        let classes = block_classes(BlockKeeps::History, rows, 16, 1, &listings, true);
+        let unscored = classes.iter().copied().find(|c| c.4 == 0).expect("unscored class");
+        let scored = classes.iter().copied().find(|c| c.4 > 0).expect("scored class");
+        for (label, class) in [("unscored", unscored), ("scored", scored)] {
+            let launches = checked_block_graph_launches(
+                backend,
+                slot,
+                None,
+                BlockGraphInputs::of_class(
+                    &load,
+                    &definition.decoder,
+                    &state,
+                    0,
+                    (class, Stage::Run(stage)),
+                    class.0,
+                    BlockCarries::default(),
+                    outline.served(0),
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{label} {stage:?} draft failed: {e}"));
+            let dims = launches
+                .iter()
+                .find(|(name, _)| *name == "attention_project")
+                .map(|(_, dims)| dims)
+                .expect("attention_project launch");
+            let dim = |k: &str| {
+                dims.iter()
+                    .find(|(name, _)| name == k)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| panic!("missing dim {k}"))
+            };
+            assert_eq!(dim("IQ"), seismic::Dim::from(0), "{label} {stage:?}: IQ");
+            assert_eq!(dim("IQB"), seismic::Dim::from(0), "{label} {stage:?}: IQB");
+            assert_eq!(dim("IK"), seismic::Dim::from(64), "{label} {stage:?}: IK");
+            assert_eq!(dim("IKB"), ik_bound, "{label} {stage:?}: IKB");
+        }
+    }
+}
+
+/// Regression for Issue #811 (fused IQ + Metal packing bounds):
+/// Metal `Q8_0` `Hidden` + `pre_norm = None` (`fuses_indexer_query() == true`)
+/// must bind `indexer_query_bound` (`IQB > 0`) and certify both scored and
+/// unscored classes with zero `NativePortUnbound`, both when `IK` is fused
+/// (ungated pool) and when `IK` is separate (gated pool).
+#[test]
+fn metal_q8_fused_indexer_query_hidden_no_pre_norm_certifies_scored_and_unscored() {
+    use super::block::checked_block_graph_launches;
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest, relaid_manifest};
+    use crate::{
+        ComponentSelection, ExecutionPath, MixerProgramSlot, PlannedMethod, ResourceCapacity,
+        ResourceLimits, ResourcePlanner, resident_layout,
+    };
+    use magnitude_artifacts::gguf::Encoding;
+    use magnitude_family_contracts::{
+        HeadNorm, HeadWeights, HistoryReads, Indexer, IndexerInput, IndexerKeys, IndexerQuery,
+        LayerNorm, Operator, Pool, PoolNorm, PooledRows, QueryProjection, RmsNorm, RowProducer,
+        RowRounding, Selection, ValueSource, WeightDescriptor, WeightKind, WeightRole, WeightScope,
+    };
+    use magnitude_state::KvCodec;
+
+    let limits = ResourceLimits {
+        max_launch_rows: 16,
+        max_prefill_rows: 16,
+        max_launch_slots: 16,
+        max_selected_rows: 16,
+        max_drafting_slots: 16,
+        exported_logits_rows: 0,
+        max_images_per_request: 1,
+        max_image_cells: 0,
+        lookahead: false,
+        chain_capacity: std::num::NonZeroUsize::MIN,
+        conversations: std::num::NonZeroUsize::MIN,
+    };
+
+    for gated in [false, true] {
+        let mut definition = fixture_definition();
+        definition.decoder.context_limit = 64;
+        let hidden = definition.decoder.hidden;
+        let Operator::Attention(attention) = &mut definition.decoder.blocks[0].sublayers[0].op else {
+            panic!("fixture block 0 must be attention");
+        };
+        let q_name = match &attention.query {
+            QueryProjection::Full(w) => w.name.clone(),
+            QueryProjection::LowRank { down, .. } => down.name.clone(),
+        };
+        let (k_name, v_name) = match &attention.history[0].rows {
+            magnitude_family_contracts::HistoryRows::Own(RowProducer::Projected(rows)) => (
+                rows.key.name.clone(),
+                match &rows.value {
+                    ValueSource::Projected(v) => Some(v.name.clone()),
+                    _ => None,
+                },
+            ),
+            _ => panic!("expected own projected key/value producer"),
+        };
+        let norm = |name: &str| RmsNorm {
+            weight: WeightDescriptor::stored(name, vec![64]),
+            epsilon: 1e-6,
+        };
+        let pool = if gated {
+            Pool::SoftmaxGated {
+                gate: WeightDescriptor::stored("indexer_k_gate", vec![64, hidden]),
+                position: Some(WeightDescriptor::stored("indexer_k_place", vec![4, 64])),
+            }
+        } else {
+            Pool::Mean
+        };
+        attention.history[0].reads = HistoryReads::Selected(Selection::Own(Box::new(Indexer {
+            heads: 2,
+            width: 64,
+            query: IndexerQuery {
+                input: IndexerInput::Hidden,
+                pre_norm: None,
+                projection: WeightDescriptor::stored("indexer_q", vec![128, hidden]),
+                norm: HeadNorm::Rms(norm("indexer_q_norm")),
+                rounding: RowRounding::None,
+            },
+            keys: IndexerKeys::Pooled(PooledRows {
+                rate: 4,
+                projection: WeightDescriptor::stored("indexer_k", vec![64, hidden]),
+                pool,
+                norm: PoolNorm::Token {
+                    norm: LayerNorm {
+                        weight: WeightDescriptor::stored("indexer_k_norm", vec![64]),
+                        epsilon: 1e-6,
+                    },
+                    bias: WeightDescriptor::stored("indexer_k_bias", vec![64]),
+                },
+                rounding: RowRounding::None,
+            }),
+            head_weights: HeadWeights::Uniform,
+            scale: 0.125,
+            top: 1,
+            candidates: magnitude_family_contracts::Candidates::All,
+        })));
+        let mut q8_names = vec![q_name, k_name, "indexer_q".into(), "indexer_k".into()];
+        if let Some(v) = v_name {
+            q8_names.push(v);
+        }
+        let manifest = relaid_manifest(fixture_manifest(&definition), &q8_names, Encoding::Q8_0, 34);
+
+        let backend = BackendName::Metal;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .expect("derive load plan");
+        let plan = load.program_plan(&definition, KvCodec::Dense).expect("program plan");
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            ResourceCapacity {
+                domain_bytes: 64 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .expect("state plan");
+        let slot = plan.target().blocks()[0];
+        let MixerProgramSlot::Attention(binding) = slot.mixer() else {
+            panic!("expected Attention mixer slot");
+        };
+        assert!(binding.fuses_indexer_query(), "gated={gated}: must fuse IQ");
+        assert_eq!(binding.fuses_indexer_key(), !gated, "gated={gated}: IK fusion");
+        let scope = WeightScope::TargetSublayer(magnitude_family_contracts::SublayerIndex {
+            block: 0,
+            sublayer: 0,
+        });
+        let iq_bound = load
+            .weight(WeightRole { scope, kind: WeightKind::IndexerQuery })
+            .expect("IndexerQuery weight plan")
+            .bound
+            .expect("Metal Q8_0 IndexerQuery must carry a packing bound");
+        let ik_bound = load
+            .weight(WeightRole { scope, kind: WeightKind::IndexerKey })
+            .expect("IndexerKey weight plan")
+            .bound
+            .expect("Metal Q8_0 IndexerKey must carry a packing bound");
+        assert!(iq_bound.greater_than(0) && ik_bound.greater_than(0));
+
+        certify_target_family::<seismic::NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap_or_else(|e| panic!("gated={gated}: Metal Q8_0 fused IQ certification failed: {e}"));
+
+        let outline =
+            FamilyOutline::of(backend, &load, &definition.decoder, &state, plan.target(), limits)
+                .expect("FamilyOutline");
+        let listings = block_listings(&state, backend, slot, 0, 16).expect("block_listings");
+        let classes = block_classes(BlockKeeps::History, 16, 16, 1, &listings, true);
+        let unscored = classes.iter().copied().find(|c| c.4 == 0).expect("unscored class");
+        let scored = classes.iter().copied().find(|c| c.4 > 0).expect("scored class");
+        for (label, class) in [("unscored", unscored), ("scored", scored)] {
+            let launches = checked_block_graph_launches(
+                backend,
+                slot,
+                None,
+                BlockGraphInputs::of_class(
+                    &load,
+                    &definition.decoder,
+                    &state,
+                    0,
+                    (class, Stage::Run(RunStage::Whole)),
+                    class.0,
+                    BlockCarries::default(),
+                    outline.served(0),
+                ),
+            )
+            .unwrap_or_else(|e| panic!("gated={gated} {label} draft failed: {e}"));
+            let dims = launches
+                .iter()
+                .find(|(name, _)| *name == "attention_project")
+                .map(|(_, dims)| dims)
+                .expect("attention_project launch");
+            let dim = |k: &str| {
+                dims.iter()
+                    .find(|(name, _)| name == k)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| panic!("missing dim {k}"))
+            };
+            assert_eq!(dim("IQ"), seismic::Dim::from(128), "gated={gated} {label}: IQ");
+            assert_eq!(dim("IQB"), iq_bound, "gated={gated} {label}: IQB");
+            assert_eq!(
+                dim("IK"),
+                seismic::Dim::from(if gated { 0 } else { 64 }),
+                "gated={gated} {label}: IK"
+            );
+            assert_eq!(
+                dim("IKB"),
+                if gated { seismic::Dim::from(0) } else { ik_bound },
+                "gated={gated} {label}: IKB"
+            );
+        }
+    }
+}
+
+/// Regression for Issue #811 (single-owner `fuse_iq` authority):
+/// When `IndexerInput::Hidden` + `pre_norm = None` has a non-`Rounded` / mixed
+/// operand recipe (`fuses_indexer_query() == false`), `AttentionWeights::planned`
+/// must NOT load `WeightKind::IndexerQuery` on unscored classes (which would
+/// leave the weight port unbound). Both scored and unscored classes must certify
+/// with zero `NativePortUnbound`.
+#[test]
+fn non_rounded_mixed_recipe_hidden_no_pre_norm_certifies_unscored_without_unbound_ports() {
+    use super::block::checked_block_graph_launches;
+    use crate::planning::fixtures::{fixture_definition, fixture_manifest};
+    use crate::{
+        ComponentSelection, ExecutionPath, MixerProgramSlot, PlannedMethod, ResourceCapacity,
+        ResourceLimits, ResourcePlanner, resident_layout,
+    };
+    use magnitude_family_contracts::{
+        HeadNorm, HeadWeights, HistoryReads, ImportTransform, Indexer, IndexerInput, IndexerKeys,
+        IndexerQuery, LayerNorm, Operator, Pool, PoolNorm, PooledRows, RmsNorm, RowRounding,
+        ScaledActivations, Selection, WeightDescriptor,
+    };
+    use magnitude_artifacts::gguf::{Encoding, TensorDescriptor};
+    use magnitude_state::KvCodec;
+
+    let mut definition = fixture_definition();
+    definition.decoder.context_limit = 64;
+    let hidden = definition.decoder.hidden;
+    let Operator::Attention(attention) = &mut definition.decoder.blocks[0].sublayers[0].op else {
+        panic!("fixture block 0 must be attention");
+    };
+    let norm = |name: &str| RmsNorm {
+        weight: WeightDescriptor::stored(name, vec![64]),
+        epsilon: 1e-6,
+    };
+    let mut indexer_q = WeightDescriptor::stored("indexer_q", vec![128, hidden]);
+    indexer_q.transforms.push(ImportTransform::ScaleByTensor {
+        tensor: "indexer_q.scale".into(),
+        activations: ScaledActivations::Nvfp4,
+    });
+    attention.history[0].reads = HistoryReads::Selected(Selection::Own(Box::new(Indexer {
+        heads: 2,
+        width: 64,
+        query: IndexerQuery {
+            input: IndexerInput::Hidden,
+            pre_norm: None,
+            projection: indexer_q,
+            norm: HeadNorm::Rms(norm("indexer_q_norm")),
+            rounding: RowRounding::None,
+        },
+        keys: IndexerKeys::Pooled(PooledRows {
+            rate: 4,
+            projection: WeightDescriptor::stored("indexer_k", vec![64, hidden]),
+            pool: Pool::Mean,
+            norm: PoolNorm::Token {
+                norm: LayerNorm {
+                    weight: WeightDescriptor::stored("indexer_k_norm", vec![64]),
+                    epsilon: 1e-6,
+                },
+                bias: WeightDescriptor::stored("indexer_k_bias", vec![64]),
+            },
+            rounding: RowRounding::None,
+        }),
+        head_weights: HeadWeights::Uniform,
+        scale: 0.125,
+        top: 1,
+        candidates: magnitude_family_contracts::Candidates::All,
+    })));
+    let mut manifest = fixture_manifest(&definition);
+    let mut offset = 0u64;
+    for tensor in &mut manifest.target.tensors {
+        if tensor.name == "indexer_q" {
+            tensor.encoding = Encoding::Nvfp4;
+            // NVFP4: 16 elements = 8 bytes codes + 1 byte scale = 9 bytes per 16 elements.
+            tensor.nbytes = tensor.shape.iter().product::<u64>() / 16 * 9;
+        }
+        tensor.offset = offset;
+        offset += tensor.nbytes;
+    }
+    manifest.target.tensors.push(TensorDescriptor {
+        name: "indexer_q.scale".into(),
+        shape: vec![1],
+        encoding: Encoding::F32,
+        offset,
+        nbytes: 4,
+    });
+    offset += 4;
+    manifest.target.files[0].size = offset;
+
+    let limits = ResourceLimits {
+        max_launch_rows: 16,
+        max_prefill_rows: 16,
+        max_launch_slots: 16,
+        max_selected_rows: 16,
+        max_drafting_slots: 16,
+        exported_logits_rows: 0,
+        max_images_per_request: 1,
+        max_image_cells: 0,
+        lookahead: false,
+        chain_capacity: std::num::NonZeroUsize::MIN,
+        conversations: std::num::NonZeroUsize::MIN,
+    };
+
+    for backend in [BackendName::Metal, BackendName::Cuda] {
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap_or_else(|e| panic!("{backend:?}: derive load plan failed: {e}"));
+        let plan = load.program_plan(&definition, KvCodec::Dense).expect("program plan");
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            ResourceCapacity {
+                domain_bytes: 64 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .expect("state plan");
+        let slot = plan.target().blocks()[0];
+        let MixerProgramSlot::Attention(binding) = slot.mixer() else {
+            panic!("expected Attention mixer slot");
+        };
+        assert!(
+            !binding.fuses_indexer_query(),
+            "{backend:?}: mixed Rounded Q/K/V + Nvfp4Rows indexer_q must not fuse IQ"
+        );
+        assert_eq!(binding.indexer_query_rows(), 0, "{backend:?}");
+
+        certify_target_family::<seismic::NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap_or_else(|e| panic!("{backend:?}: mixed-recipe certification failed: {e}"));
+
+        let outline =
+            FamilyOutline::of(backend, &load, &definition.decoder, &state, plan.target(), limits)
+                .expect("FamilyOutline");
+        let listings = block_listings(&state, backend, slot, 0, 16).expect("block_listings");
+        let unscored = block_classes(BlockKeeps::History, 16, 16, 1, &listings, false)
+            .into_iter()
+            .find(|c| c.4 == 0)
+            .expect("unscored class");
+        let launches = checked_block_graph_launches(
+            backend,
+            slot,
+            None,
+            BlockGraphInputs::of_class(
+                &load,
+                &definition.decoder,
+                &state,
+                0,
+                (unscored, Stage::Run(RunStage::Whole)),
+                unscored.0,
+                BlockCarries::default(),
+                outline.served(0),
+            ),
+        )
+        .expect("unscored draft");
+        let dims = launches
+            .iter()
+            .find(|(name, _)| *name == "attention_project")
+            .map(|(_, dims)| dims)
+            .expect("attention_project launch");
+        let dim = |k: &str| {
+            dims.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("missing dim {k}"))
+        };
+        assert_eq!(dim("IQ"), seismic::Dim::from(0), "{backend:?}: IQ");
+        assert_eq!(dim("IQB"), seismic::Dim::from(0), "{backend:?}: IQB");
+    }
+}

@@ -1123,7 +1123,7 @@ fn attention_project_specialization_on(
 
 /// The segments' packing bounds of `attention_project` and
 /// `gated_delta_project`.
-const ATTENTION_PROJECT_BOUNDS: &[&str] = &["QB", "GB", "KB", "VB"];
+const ATTENTION_PROJECT_BOUNDS: &[&str] = &["QB", "GB", "KB", "VB", "IQB", "IKB"];
 const RECURRENT_PROJECT_BOUNDS: &[&str] = &["QB", "ZB"];
 
 /// The value `statics` gives the scale port static `name`, else 0 (absent).
@@ -2252,6 +2252,8 @@ fn metal_attention_project_matrix_gemv_matches_the_batched_rows() {
                         gate_bound: &absent_bound(&device),
                         key_bound: &absent_bound(&device),
                         value_bound: &absent_bound(&device),
+                        indexer_query_bound: &absent_bound(&device),
+                        indexer_key_bound: &absent_bound(&device),
                     })
                     .unwrap();
                     [read_act(act, &out.r0), read_act(act, &out.r2), read_act(act, &out.r3)]
@@ -2361,6 +2363,8 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                 gate_bound: &absent_bound(&device),
                 key_bound: &absent_bound(&device),
                 value_bound: &absent_bound(&device),
+                indexer_query_bound: &absent_bound(&device),
+                indexer_key_bound: &absent_bound(&device),
             })
             .unwrap();
             [
@@ -3496,6 +3500,8 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
                     gate_bound: &absent_bound(&device),
                     key_bound: &absent_bound(&device),
                     value_bound: &absent_bound(&device),
+                    indexer_query_bound: &absent_bound(&device),
+                    indexer_key_bound: &absent_bound(&device),
                 })
                 .unwrap();
                 [
@@ -3756,6 +3762,8 @@ fn metal_packed_attention_project_agrees_with_the_staged_tiles_over_low_bit_weig
                     gate_bound: &absent_bound(&device),
                     key_bound: &absent_bound(&device),
                     value_bound: &absent_bound(&device),
+                    indexer_query_bound: &absent_bound(&device),
+                    indexer_key_bound: &absent_bound(&device),
                 })
                 .unwrap();
                 [read_act(act, &out.r0), read_act(act, &out.r2), read_act(act, &out.r3)]
@@ -5849,6 +5857,8 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     gate_bound: &absent_bound(&device),
                     key_bound: &absent_bound(&device),
                     value_bound: &absent_bound(&device),
+                    indexer_query_bound: &absent_bound(device),
+                    indexer_key_bound: &absent_bound(device),
                 })
                 .unwrap();
             [
@@ -5913,6 +5923,8 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     Input::F32(1e-6),
                     Input::I32(0),
                     // No scales, no packing bounds.
+                    floats(&[0], &[]),
+                    floats(&[0], &[]),
                     floats(&[0], &[]),
                     floats(&[0], &[]),
                     floats(&[0], &[]),
@@ -6201,6 +6213,8 @@ fn scaled_projections_on(device: &Device) {
                 gate_bound: &absent_bound(device),
                 key_bound: &absent_bound(device),
                 value_bound: &absent_bound(device),
+                indexer_query_bound: &absent_bound(device),
+                indexer_key_bound: &absent_bound(device),
             })
             .unwrap();
             [&out.r0, &out.r1, &out.r2, &out.r3].map(|segment| read_act(act, segment))
@@ -6321,7 +6335,7 @@ fn scaled_projections_on(device: &Device) {
             .chain([Input::F32(1e-6), Input::I32(0)])
             // Every segment's scale; no bound.
             .chain(SCALES.map(|scale| floats(&[1], &[scale])))
-            .chain((0..4).map(|_| floats(&[0], &[])))
+            .chain((0..6).map(|_| floats(&[0], &[])))
             .collect(),
         );
         let outputted = interpret(
@@ -7421,6 +7435,8 @@ fn query_key_project(
             gate_bound: &absent_bound(device),
             key_bound: &absent_bound(device),
             value_bound: &absent_bound(device),
+            indexer_query_bound: &absent_bound(device),
+            indexer_key_bound: &absent_bound(device),
         })
         .unwrap();
     (out.r0, read_act(act, &out.r2))
@@ -8096,6 +8112,8 @@ fn metal_absent_query_projection_preserves_key_value() {
                     gate_bound: &absent_bound(&device),
                     key_bound: &absent_bound(&device),
                     value_bound: &absent_bound(&device),
+                    indexer_query_bound: &absent_bound(&device),
+                    indexer_key_bound: &absent_bound(&device),
                 })
                 .unwrap();
             (
@@ -8804,6 +8822,8 @@ fn attention_project_six_segments_matches_portable_body() {
                 floats(&[0], &[]),
                 floats(&[0], &[]),
                 floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
             ],
         );
         check("portable Q", BackendName::Cpu, *rows, &result(&portable, 0), &refs[0], 2e-2);
@@ -8834,6 +8854,8 @@ fn attention_project_six_segments_matches_portable_body() {
                 ("GB", 0),
                 ("KB", 0),
                 ("VB", 0),
+                ("IQB", 0),
+                ("IKB", 0),
             ] {
                 s = s.with_static(name, value);
             }
@@ -8887,6 +8909,8 @@ fn attention_project_six_segments_matches_portable_body() {
                     gate_bound: &absent_bound(&device),
                     key_bound: &absent_bound(&device),
                     value_bound: &absent_bound(&device),
+                    indexer_query_bound: &absent_bound(&device),
+                    indexer_key_bound: &absent_bound(&device),
                 })
                 .unwrap();
             let b = device.backend();
@@ -8896,6 +8920,132 @@ fn attention_project_six_segments_matches_portable_body() {
             check("IQ", b, rows, &read_act(act, &out.r4), &refs[3], 2e-2);
             check("IK(f32)", b, rows, &read_f32(&out.r5), &refs[4], 1e-3);
         }
+    }
+}
+
+/// 6-segment Metal `attention_project` over `Q8` weights with real per-segment
+/// packing bounds (`QB`, `KB`, `VB`, `IQB`, `IKB > 0`) compiles and agrees
+/// between `PACK = 1` and staged tiles on all active segments including
+/// `indexer_query` (segment 4) and `indexer_key` (segment 5, F32).
+#[test]
+fn metal_packed_attention_project_six_segments_with_indexer_bounds() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let act = Act::Bf16;
+    let (d, q, k, v, iq, ik) = (256usize, 128usize, 64usize, 64usize, 128usize, 64usize);
+    let q_wt = weight(Repr::Q8, q, d, 941, 1.0);
+    let k_wt = weight(Repr::Q8, k, d, 942, 1.0);
+    let v_wt = weight(Repr::Q8, v, d, 943, 1.0);
+    let iq_wt = weight(Repr::Q8, iq, d, 944, 1.0);
+    let ik_wt = weight(Repr::Q8, ik, d, 945, 1.0);
+    let norm = norm_values(d, 946);
+    let (qb_t, qb) = q_wt.bound(&device);
+    let (kb_t, kb) = k_wt.bound(&device);
+    let (vb_t, vb) = v_wt.bound(&device);
+    let (iqb_t, iqb) = iq_wt.bound(&device);
+    let (ikb_t, ikb) = ik_wt.bound(&device);
+    assert!(qb > 0 && kb > 0 && vb > 0 && iqb > 0 && ikb > 0, "Metal Q8 weights must produce packing bounds");
+    let statics = [
+        ("D", d),
+        ("Q", q),
+        ("GR", 0),
+        ("K", k),
+        ("V", v),
+        ("IQ", iq),
+        ("IK", ik),
+    ];
+    let q_t = q_wt.tensor(&device);
+    let empty_q = q_t.slice_leading(0, 0).unwrap();
+    let k_t = k_wt.tensor(&device);
+    let v_t = v_wt.tensor(&device);
+    let iq_t = iq_wt.tensor(&device);
+    let ik_t = ik_wt.tensor(&device);
+    let norm_t = bf16_norm(&device, &norm);
+    let rows = 96usize;
+    let mut rng = Rng::new(950);
+    let hidden: Vec<f32> = (0..rows * d).map(|_| rng.symmetric() * 2.0).collect();
+    let hidden_t = f32_tensor(&device, &[rows, d], &hidden);
+    let q8_el = Repr::Q8.resident(&device);
+    let entry = attention_project::native_entry_with(attention_project::Elements {
+        NW: Element::bf16(),
+        QW: q8_el,
+        GW: q8_el,
+        KW: q8_el,
+        VW: q8_el,
+        IQW: q8_el,
+        IKW: q8_el,
+        A: act.element(),
+        Y: act.element(),
+        IY: Element::f32(),
+    });
+    let run = |pack: Option<Pack>| {
+        let spec = attention_project_specialization_on(
+            &device,
+            &statics,
+            if pack.is_some() { pack_mapping() } else { gemm_mapping(64, 64, 1) },
+        )
+        .with_static("QB", qb as u64)
+        .with_static("GB", 0)
+        .with_static("KB", kb as u64)
+        .with_static("VB", vb as u64)
+        .with_static("IQB", iqb as u64)
+        .with_static("IKB", ikb as u64);
+        let spec = match pack {
+            Some(pack) => with_pack::<attention_project::Entry>(spec, pack),
+            None => spec,
+        };
+        let out = declared::prepared(&device, &entry, &spec)
+            .unwrap()
+            .call(&charges, attention_project::Args {
+                hidden: &hidden_t,
+                input_norm: &norm_t,
+                query_weight: &q_t,
+                gate_weight: &empty_q,
+                key_weight: &k_t,
+                value_weight: &v_t,
+                indexer_query_weight: &iq_t,
+                indexer_key_weight: &ik_t,
+                epsilon: 1e-6,
+                project_mode: 0,
+                query_scale: &no_scale(&device),
+                gate_scale: &no_scale(&device),
+                key_scale: &no_scale(&device),
+                value_scale: &no_scale(&device),
+                query_bound: &qb_t,
+                gate_bound: &absent_bound(&device),
+                key_bound: &kb_t,
+                value_bound: &vb_t,
+                indexer_query_bound: &iqb_t,
+                indexer_key_bound: &ikb_t,
+            })
+            .unwrap();
+        [
+            read_act(act, &out.r0),
+            read_act(act, &out.r2),
+            read_act(act, &out.r3),
+            read_act(act, &out.r4),
+            read_f32(&out.r5),
+        ]
+    };
+    let staged = run(None);
+    let packed = run(Some(PACK_DEFAULT));
+    for (name, (want, got)) in ["Q", "K", "V", "IQ", "IK(f32)"]
+        .into_iter()
+        .zip(staged.iter().zip(packed.iter()))
+    {
+        let (rel, worst) = relative_difference(
+            &want.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+            &got.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+        );
+        assert!(
+            rel <= 2e-2,
+            "packed 6-segment attention_project {name} differs from staged: rel={rel:.2e}, worst={worst:.2e}"
+        );
     }
 }
 
@@ -9733,7 +9883,9 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
         .with_static("QB", 0)
         .with_static("GB", 0)
         .with_static("KB", 0)
-        .with_static("VB", 0);
+        .with_static("VB", 0)
+        .with_static("IQB", 0)
+        .with_static("IKB", 0);
     let ap_default = declared::prepared(&device, &ap_entry, &ap_base).unwrap();
     assert_eq!(ap_default.specialization().param("INT8"), Some(expected_int8), "attention_project INT8 default");
     let ap_ref = declared::prepared(&device, &ap_entry, &ap_base.clone().with_param("INT8", 0)).unwrap();
@@ -9759,6 +9911,8 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
                     gate_bound: &absent_bound(&device),
                     key_bound: &absent_bound(&device),
                     value_bound: &absent_bound(&device),
+                    indexer_query_bound: &absent_bound(&device),
+                    indexer_key_bound: &absent_bound(&device),
                 })
                 .unwrap();
             [read_act(Act::Bf16, &out.r0), read_act(Act::Bf16, &out.r1), read_act(Act::Bf16, &out.r2), read_act(Act::Bf16, &out.r3)]

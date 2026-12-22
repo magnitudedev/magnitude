@@ -220,6 +220,8 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                     ("GB", none()),
                     ("KB", none()),
                     ("VB", none()),
+                    ("IQB", none()),
+                    ("IKB", none()),
                 ],
                 &InputForm::SINGLE.dimensions(shape.hidden.clone()),
             ]
@@ -243,6 +245,8 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                 gate_bound: (&absent.tensor).into(),
                 key_bound: (&absent.tensor).into(),
                 value_bound: (&absent.tensor).into(),
+                indexer_query_bound: (&absent.tensor).into(),
+                indexer_key_bound: (&absent.tensor).into(),
             },
         )?
         .r0;

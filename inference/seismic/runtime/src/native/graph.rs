@@ -176,7 +176,10 @@ pub struct SealedNodeShape {
 
 impl SealedNodeShape {
     pub fn of(schema: &CallSchema, implementation: &NativeImplementation) -> Self {
-        let arguments = super::abi::buffer_slots(schema, implementation) - 2;
+        let arguments = super::abi::bound(schema, implementation)
+            .into_iter()
+            .filter(|&bound| bound)
+            .count();
         let words = super::abi::native_word_count(schema, implementation);
         let conditions = implementation.launches.iter().map(|l| l.conditions.len()).sum();
         Self {

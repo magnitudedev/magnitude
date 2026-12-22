@@ -61,8 +61,9 @@ pub(crate) struct AttentionProjectCase {
     epsilon: f32,
     /// The first four segments' scales: query, gate, key, value.
     scales: [Tensor; 4],
-    /// The first four segments' packing bounds: query, gate, key, value.
-    bounds: [Tensor; 4],
+    /// The six segments' packing bounds: query, gate, key, value,
+    /// indexer_query, indexer_key.
+    bounds: [Tensor; 6],
 }
 
 /// The unit scales of `attention_project`'s segments at `scope` (absent for
@@ -89,8 +90,8 @@ pub(super) fn segment_scales(
 pub(super) fn segment_bounds(
     inputs: &mut TuningInputs<'_, '_>,
     scope: WeightScope,
-    kinds: [Option<WeightKind>; 4],
-) -> Result<[Tensor; 4], BuildError> {
+    kinds: [Option<WeightKind>; 6],
+) -> Result<[Tensor; 6], BuildError> {
     let mut bound = |kind: Option<WeightKind>| match kind {
         Some(kind) => inputs.bound(scope, kind),
         None => inputs.unit_scale(0),
@@ -100,6 +101,8 @@ pub(super) fn segment_bounds(
         bound(kinds[1])?,
         bound(kinds[2])?,
         bound(kinds[3])?,
+        bound(kinds[4])?,
+        bound(kinds[5])?,
     ])
 }
 
@@ -189,6 +192,8 @@ impl EntryTuning for AttentionProjectTuning {
             ("IK", self.binding.indexer_key_rows()),
         ]);
         let [query, gate, key, value] = self.operand_kinds(query);
+        let iq = self.binding.fuses_indexer_query().then_some(WeightKind::IndexerQuery);
+        let ik = self.binding.fuses_indexer_key().then_some(WeightKind::IndexerKey);
         statics.extend(scale_statics(
             inputs,
             &self.scopes,
@@ -197,7 +202,14 @@ impl EntryTuning for AttentionProjectTuning {
         statics.extend(packing_statics(
             inputs,
             &self.scopes,
-            &[("QB", query), ("GB", gate), ("KB", key), ("VB", value)],
+            &[
+                ("QB", query),
+                ("GB", gate),
+                ("KB", key),
+                ("VB", value),
+                ("IQB", iq),
+                ("IKB", ik),
+            ],
         )?);
         let (parts, norm) = inputs.input_form(&self.scopes, shape.widths.hidden)?;
         statics.extend([("PT", parts), ("NM", norm)]);
@@ -246,6 +258,14 @@ impl EntryTuning for AttentionProjectTuning {
         let iq_rows = self.binding.indexer_query_rows();
         let ik_rows = self.binding.indexer_key_rows();
         let kinds = self.operand_kinds(query_kind);
+        let bound_kinds = [
+            kinds[0],
+            kinds[1],
+            kinds[2],
+            kinds[3],
+            self.binding.fuses_indexer_query().then_some(WeightKind::IndexerQuery),
+            self.binding.fuses_indexer_key().then_some(WeightKind::IndexerKey),
+        ];
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
@@ -293,7 +313,7 @@ impl EntryTuning for AttentionProjectTuning {
                     },
                     epsilon: self.epsilon,
                     scales: segment_scales(inputs, scope, kinds)?,
-                    bounds: segment_bounds(inputs, scope, kinds)?,
+                    bounds: segment_bounds(inputs, scope, bound_kinds)?,
                 })
             })
             .collect()
@@ -319,6 +339,8 @@ impl EntryTuning for AttentionProjectTuning {
             gate_bound: &case.bounds[1],
             key_bound: &case.bounds[2],
             value_bound: &case.bounds[3],
+            indexer_query_bound: &case.bounds[4],
+            indexer_key_bound: &case.bounds[5],
         }
     }
 
@@ -393,7 +415,14 @@ impl EntryTuning for LowRankQueryProjectTuning {
         statics.extend(packing_statics(
             inputs,
             &self.scopes,
-            &[("QB", query), ("GB", gate), ("KB", key), ("VB", value)],
+            &[
+                ("QB", query),
+                ("GB", gate),
+                ("KB", key),
+                ("VB", value),
+                ("IQB", None),
+                ("IKB", None),
+            ],
         )?);
         Ok(statics)
     }
@@ -445,7 +474,7 @@ impl EntryTuning for LowRankQueryProjectTuning {
                     query,
                     epsilon: epsilon as f32,
                     scales: segment_scales(inputs, scope, kinds)?,
-                    bounds: segment_bounds(inputs, scope, kinds)?,
+                    bounds: segment_bounds(inputs, scope, [kinds[0], kinds[1], kinds[2], kinds[3], None, None])?,
                 })
             })
             .collect()
@@ -612,7 +641,14 @@ impl EntryTuning for PooledProjectTuning {
         statics.extend(packing_statics(
             inputs,
             &self.scopes,
-            &[("QB", query), ("GB", gate), ("KB", key), ("VB", value)],
+            &[
+                ("QB", query),
+                ("GB", gate),
+                ("KB", key),
+                ("VB", value),
+                ("IQB", None),
+                ("IKB", None),
+            ],
         )?);
         Ok(statics)
     }
@@ -671,7 +707,7 @@ impl EntryTuning for PooledProjectTuning {
                     query,
                     epsilon,
                     scales: segment_scales(inputs, scope, kinds)?,
-                    bounds: segment_bounds(inputs, scope, kinds)?,
+                    bounds: segment_bounds(inputs, scope, [kinds[0], kinds[1], kinds[2], kinds[3], None, None])?,
                 })
             })
             .collect()

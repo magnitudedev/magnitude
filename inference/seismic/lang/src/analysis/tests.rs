@@ -186,8 +186,11 @@ fn attention_project_classifies_each_weight_by_its_own_representation() {
             ("GW", "q8g32s"),
             ("KW", "iq4g32s"),
             ("VW", "bf16"),
+            ("IQW", "bf16"),
+            ("IKW", "bf16"),
             ("A", "bf16"),
             ("Y", "bf16"),
+            ("IY", "bf16"),
         ],
     );
     let analysis = analyze(&entry);
@@ -200,6 +203,8 @@ fn attention_project_classifies_each_weight_by_its_own_representation() {
             ("gate_weight", "packed"),
             ("key_weight", "packed"),
             ("value_weight", "bf16"),
+            ("indexer_query_weight", "bf16"),
+            ("indexer_key_weight", "bf16"),
             ("query_scale", "f32"),
             ("gate_scale", "f32"),
             ("key_scale", "f32"),
@@ -208,6 +213,8 @@ fn attention_project_classifies_each_weight_by_its_own_representation() {
             ("gate_bound", "f32"),
             ("key_bound", "f32"),
             ("value_bound", "f32"),
+            ("indexer_query_bound", "f32"),
+            ("indexer_key_bound", "f32"),
         ]
     );
     assert_eq!(coded(&analysis, "query_weight"), Q4K_CODES);

@@ -1300,7 +1300,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                     planned,
                     scope,
                     (topology, numbers),
-                    (form, true),
+                    (form, true, entries.fuses_indexer_query()),
                     None,
                     (&mut *weights, &mut *constants),
                 )?;

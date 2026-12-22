@@ -333,6 +333,8 @@ fn attention_project_cases(sets: &[[Format; 3]], seed: u64) {
                             gate_bound: &f32_tensor(&device, &[0], &[]),
                             key_bound: &f32_tensor(&device, &[0], &[]),
                             value_bound: &f32_tensor(&device, &[0], &[]),
+                            indexer_query_bound: &f32_tensor(&device, &[0], &[]),
+                            indexer_key_bound: &f32_tensor(&device, &[0], &[]),
                         })
                         .unwrap()
                 };
@@ -536,6 +538,8 @@ fn cuda_scaled_projections_match_host_model() {
                         gate_bound: &none,
                         key_bound: &none,
                         value_bound: &none,
+                        indexer_query_bound: &none,
+                        indexer_key_bound: &none,
                     })
                     .unwrap();
                 let outputs = [&projected.r0, &projected.r1, &projected.r2, &projected.r3];

@@ -2404,7 +2404,12 @@ fn draft_graph<'a, G: GraphDraft + 'a>(
                         planned,
                         draft_sublayer(index, 0)?,
                         (&pass.topology, &pass.numbers),
-                        (InputForm::SINGLE, class.block_form.is_some()),
+                        (
+                            InputForm::SINGLE,
+                            class.block_form.is_some(),
+                            !pass.topology.inject_only
+                                && entries.layers[index].injection.fuses_indexer_query(),
+                        ),
                         Some(&fusion_norm),
                         (&mut weights, &mut constants),
                     )?;
@@ -2508,7 +2513,12 @@ fn draft_conditioning<'a, G: GraphDraft + 'a>(
                 .key_value_dimensions(&first_pass.topology.form, first_pass.numbers.rows.clone())
                 .as_slice(),
             first_weights.project_dimensions(true).as_slice(),
-            &[("IQ", Dim::from(0)), ("IK", Dim::from(0))],
+            &[
+                ("IQ", Dim::from(0)),
+                ("IK", Dim::from(0)),
+                ("IQB", Dim::from(0)),
+                ("IKB", Dim::from(0)),
+            ],
             &InputForm::SINGLE.dimensions(first_pass.numbers.widths.hidden.clone()),
         ]
         .concat(),

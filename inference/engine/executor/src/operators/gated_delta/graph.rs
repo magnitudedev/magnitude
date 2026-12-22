@@ -1131,6 +1131,7 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
             };
             // q | k | v, the gate's and decay's down products and beta, in A.
             let empty = qkv.weight.slice_leading(0, 0);
+            let absent = GraphConstant::absent(graph, constants)?.tensor().clone();
             let projection = graph.enqueue(
                 G::pick(project, &block.rows),
                 &[
@@ -1150,6 +1151,8 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                     ("GB", gate.operands.bound.extent.clone()),
                     ("KB", alpha.operands.bound.extent.clone()),
                     ("VB", beta.operands.bound.extent.clone()),
+                    ("IQB", Dim::from(0)),
+                    ("IKB", Dim::from(0)),
                     parts,
                     normalized,
                 ],
@@ -1172,6 +1175,8 @@ pub(crate) fn recurrent<'a, G: GraphDraft + 'a>(
                     gate_bound: (&gate.operands.bound.tensor).into(),
                     key_bound: (&alpha.operands.bound.tensor).into(),
                     value_bound: (&beta.operands.bound.tensor).into(),
+                    indexer_query_bound: (&absent).into(),
+                    indexer_key_bound: (&absent).into(),
                 },
             )?;
             // The gate and decay inputs: their down products through the up
