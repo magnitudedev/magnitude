@@ -39,9 +39,15 @@
 use super::Words;
 use magnitude_kernels::{SlotTable, constants};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Process-global registry of live [`Pulse`] instances, aborted by
+/// [`abort_all_for_process_exit`] before GPU exit quiescence so in-kernel
+/// streaming waits (`streaming_await_slot`, `streaming_land_poll`) terminate
+/// immediately with `SLOT_FAILED` instead of continuing SSD streaming.
+static ACTIVE_PULSES: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 
 /// The shortest spin of a device's wait measured (an idle M4 Pro's, 70 ns,
 /// 2026-11-02), at which PULSE_SPINS spins are the device's least patience.
@@ -100,6 +106,42 @@ impl Beaten {
             for lane in 0..lanes {
                 let idx = (self.table.lane(slot, lane) + constants::SLOT_PULSE) as usize;
                 words[idx].store(beat as u32, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Answer every lane of `step`'s slot with `step | FAILED` (monotonically,
+    /// leaving any lane already answered for `step` untouched) so in-kernel
+    /// waits (`streaming_await_slot`, `streaming_land_poll`,
+    /// `streaming_scratch_grids`) terminate immediately on spin 0 and skip
+    /// remaining rounds/layers.
+    fn fail_step(&self, step: u64) {
+        if step == 0 {
+            return;
+        }
+        let slot = step % self.table.slots();
+        let failed = step | super::FAILED;
+        for lane in 0..self.table.lanes() {
+            let idx = (self.table.lane(slot, lane) + constants::SLOT_ANSWER) as usize;
+            self.words
+                .update_u64(idx, |held| (held & !super::FAILED < step).then_some(failed));
+        }
+    }
+
+    /// Answer any `(slot, lane)` carrying a non-zero `SLOT_REQUEST` with
+    /// `request | FAILED` (monotonically), catching requests that may not be
+    /// listed in `PulseScope::Steps`.
+    fn fail_requested(&self) {
+        for slot in 0..self.table.slots() {
+            for lane in 0..self.table.lanes() {
+                let req_idx = (self.table.lane(slot, lane) + constants::SLOT_REQUEST) as usize;
+                let step = self.words.load_u64(req_idx);
+                if step != 0 {
+                    let ans_idx = (self.table.lane(slot, lane) + constants::SLOT_ANSWER) as usize;
+                    let failed = step | super::FAILED;
+                    self.words
+                        .update_u64(ans_idx, |held| (held & !super::FAILED < step).then_some(failed));
+                }
             }
         }
     }
@@ -340,14 +382,25 @@ impl Pulse {
             #[cfg(test)]
             starved: None,
         };
-        Self {
-            inner: Arc::new(Inner {
-                beating: Mutex::new(beating),
-                changed: Condvar::new(),
-                late: AtomicU64::new(0),
-                boundary_parked,
-            }),
+        let inner = Arc::new(Inner {
+            beating: Mutex::new(beating),
+            changed: Condvar::new(),
+            late: AtomicU64::new(0),
+            boundary_parked,
+        });
+        {
+            let mut active = ACTIVE_PULSES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.retain(|entry| entry.strong_count() > 0);
+            active.push(Arc::downgrade(&inner));
         }
+        Self { inner }
+    }
+
+    #[cfg(test)]
+    fn abort_for_exit(&self) {
+        self.inner.abort_for_exit();
     }
 
     /// Whether any step may currently wait on a table of this pulse.
@@ -480,6 +533,56 @@ impl Pulse {
         let mut beating = self.inner.beating.lock().expect("a pulse never panics");
         assert!(matches!(beating.beater, Beater::Driven), "only a driven pulse is beaten by its test");
         beating.beat_tables(gap, &self.inner.late);
+    }
+}
+
+impl Inner {
+    /// Stop beating and mark every active step and open request lane across all
+    /// live exchange tables as `SLOT_FAILED`, unblocking any spinning Metal/CUDA
+    /// streaming kernels immediately before GPU command-queue quiescence.
+    fn abort_for_exit(&self) {
+        let mut beating = self
+            .beating
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(beating.beater, Beater::Running) {
+            beating.beater = Beater::Stopped;
+            beating.generation += 1;
+        }
+        let sequences: Vec<u64> = match &beating.scope {
+            PulseScope::Steps { sequences, .. } => sequences.clone(),
+            PulseScope::Idle | PulseScope::All => Vec::new(),
+        };
+        for table in &beating.tables {
+            for &seq in &sequences {
+                table.fail_step(seq);
+            }
+            table.fail_requested();
+        }
+        drop(beating);
+        self.changed.notify_all();
+    }
+}
+
+/// Abort every live [`Pulse`] and fail all active/requested exchange lanes
+/// across all joined tables prior to GPU exit quiescence.
+pub(crate) fn abort_all_for_process_exit() {
+    let live: Vec<Arc<Inner>> = {
+        let mut active = ACTIVE_PULSES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut upgraded = Vec::new();
+        active.retain(|entry| match entry.upgrade() {
+            Some(inner) => {
+                upgraded.push(inner);
+                true
+            }
+            None => false,
+        });
+        upgraded
+    };
+    for inner in live {
+        inner.abort_for_exit();
     }
 }
 
@@ -650,5 +753,46 @@ mod tests {
         let after_stop = read_beat(&decode_words, decode_table, 3, 0);
         std::thread::sleep(Duration::from_millis(5 * constants::PULSE_MS));
         assert_eq!(read_beat(&decode_words, decode_table, 3, 0), after_stop);
+    }
+
+    #[test]
+    fn abort_for_exit_fails_active_step_and_requested_lanes() {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let scratch_table = SlotTable::scratch(8, 3);
+        let words = Words::new(
+            Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[scratch_table.words()]).unwrap(),
+            scratch_table.words(),
+            0,
+        )
+        .unwrap();
+        let pulse = Pulse::new();
+        let _pulsed = pulse.join(words.clone(), scratch_table).unwrap();
+
+        // Active step 11 (slot 3): lane 0 already answered cleanly, lanes 1..2 unanswered.
+        let slot3 = 11u64 % scratch_table.slots();
+        words.store_u64((scratch_table.lane(slot3, 0) + constants::SLOT_ANSWER) as usize, 11);
+        // Another slot (slot 5) has an explicit SLOT_REQUEST = 13 not listed in sequences.
+        let slot5 = 13u64 % scratch_table.slots();
+        words.store_u64((scratch_table.lane(slot5, 1) + constants::SLOT_REQUEST) as usize, 13);
+
+        pulse.set_steps(&[11], true);
+        pulse.abort_for_exit();
+
+        let read_ans = |slot: u64, lane: u64| {
+            words.load_u64((scratch_table.lane(slot, lane) + constants::SLOT_ANSWER) as usize)
+        };
+        assert_eq!(read_ans(slot3, 0), 11, "already-answered lane stays cleanly answered");
+        for lane in 1..scratch_table.lanes() {
+            assert_eq!(
+                read_ans(slot3, lane),
+                11 | super::super::FAILED,
+                "unanswered active-step lane {lane} must be marked SLOT_FAILED"
+            );
+        }
+        assert_eq!(
+            read_ans(slot5, 1),
+            13 | super::super::FAILED,
+            "pending requested lane must be marked SLOT_FAILED"
+        );
     }
 }

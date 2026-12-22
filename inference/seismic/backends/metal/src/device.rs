@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use seismic_memory::entry::{Backed, DropInChange, Entry, ScopedDrop, Store, Wiring};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{any::Any, ptr::NonNull};
@@ -842,6 +842,69 @@ impl CommittedCommand {
     }
 }
 
+type ActiveDeviceEntry = (Weak<HoldQueue>, Weak<RwLock<CommandQueue>>);
+
+/// Process-global registry of live [`MetalDevice`] hold and command queues,
+/// drained by [`quiesce_for_process_exit`] before `libc::_exit`.
+static ACTIVE_DEVICES: Mutex<Vec<ActiveDeviceEntry>> = Mutex::new(Vec::new());
+
+/// Serializes [`quiesce_for_process_exit`] and prevents any second thread from
+/// racing past it to `libc::_exit` while the first is still draining AGX.
+static EXIT_QUIESCE: Mutex<()> = Mutex::new(());
+
+/// Close every live Metal [`HoldQueue`] and drain every live [`MTLCommandQueue`]
+/// to completion before `libc::_exit`.
+///
+/// On macOS Apple Silicon (AGX), terminating a process via `libc::_exit` while
+/// a committed Metal command buffer is still executing on the GPU can wedge the
+/// AGX driver at 100% GPU utilization and leak wired GPU memory until reboot.
+/// Closing every hold queue first discards uncommitted future command buffers
+/// (such as remaining streamed-MoE layers parked behind host gates), and holding
+/// each command queue's write lock across an empty drain command buffer and
+/// forgetting the lock guard guarantees no thread can commit new GPU work
+/// between `waitUntilCompleted()` and `libc::_exit`.
+pub fn quiesce_for_process_exit() {
+    let quiesce_guard = EXIT_QUIESCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::forget(quiesce_guard);
+
+    let live: Vec<(Arc<HoldQueue>, Arc<RwLock<CommandQueue>>)> = {
+        let mut active = ACTIVE_DEVICES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut upgraded = Vec::new();
+        active.retain(|(hold, queue)| match (hold.upgrade(), queue.upgrade()) {
+            (Some(h), Some(q)) => {
+                upgraded.push((h, q));
+                true
+            }
+            _ => false,
+        });
+        upgraded
+    };
+
+    for (hold, queue) in live {
+        hold.close();
+        let queue: &'static Arc<RwLock<CommandQueue>> = Box::leak(Box::new(queue));
+        let queue_guard = queue
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = crate::try_pooled(|| {
+            if let Some(drain) = queue_guard.raw.commandBuffer() {
+                drain.commit();
+                drain.waitUntilCompleted();
+            }
+        });
+        std::mem::forget(queue_guard);
+    }
+}
+
+struct HoldQueueState {
+    held: VecDeque<HeldCommand>,
+    closed: bool,
+}
+
 /// Host-side FIFO commit queue for one [`MetalDevice`]'s `MTLCommandQueue`.
 ///
 /// Committing a Metal command buffer parked on an unsignaled host
@@ -853,16 +916,35 @@ impl CommittedCommand {
 /// GPU queue while preserving strict Metal commit order and host-write
 /// visibility (every host write before `signal` happens-before `commit()`).
 pub(crate) struct HoldQueue {
-    held: Mutex<VecDeque<HeldCommand>>,
+    state: Mutex<HoldQueueState>,
     changed: Condvar,
 }
 
 impl HoldQueue {
     pub(crate) fn new() -> Self {
         Self {
-            held: Mutex::new(VecDeque::new()),
+            state: Mutex::new(HoldQueueState {
+                held: VecDeque::new(),
+                closed: false,
+            }),
             changed: Condvar::new(),
         }
+    }
+
+    /// Close the hold queue for process exit: discard all uncommitted held
+    /// command buffers so they never reach Metal/AGX, reject any future
+    /// commits, and wake any threads waiting in [`Self::wait_committed`].
+    pub(crate) fn close(&self) {
+        let discarded = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            std::mem::take(&mut state.held)
+        };
+        self.changed.notify_all();
+        let _ = crate::try_pooled(move || drop(discarded));
     }
 
     fn gates_satisfied(gates: &[HostGate]) -> bool {
@@ -893,7 +975,9 @@ impl HoldQueue {
 
     /// Submit `command` in strict FIFO order once every gate in `gates` has
     /// been raised by the host. When nothing is held ahead of it and every
-    /// gate is already raised, commits immediately without queuing.
+    /// gate is already raised, commits immediately without queuing. When closed
+    /// for process exit, returns an uncommitted handle without committing or
+    /// queuing.
     pub(crate) fn submit(
         &self,
         command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -901,60 +985,71 @@ impl HoldQueue {
         handed: Option<HandedSlot>,
     ) -> CommittedCommand {
         let committed = Arc::new(AtomicBool::new(false));
-        let mut held = self.held.lock().expect("Metal hold queue lock poisoned");
-        if held.is_empty() && Self::gates_satisfied(&gates) {
+        let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
+        if state.closed {
+            drop(state);
+            return CommittedCommand { command, committed };
+        }
+        if state.held.is_empty() && Self::gates_satisfied(&gates) {
             Self::commit_now(&command, handed.as_deref());
             committed.store(true, Ordering::Release);
         } else {
-            held.push_back(HeldCommand {
+            state.held.push_back(HeldCommand {
                 command: command.clone(),
                 gates,
                 handed,
                 committed: Arc::clone(&committed),
             });
         }
-        drop(held);
+        drop(state);
         CommittedCommand { command, committed }
     }
 
     /// Commit every held command buffer from the front of the queue whose host
-    /// gates are now raised, in strict FIFO order.
+    /// gates are now raised, in strict FIFO order. No-op once closed for
+    /// process exit.
     pub(crate) fn release(&self) {
-        let mut held = self.held.lock().expect("Metal hold queue lock poisoned");
+        let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
+        if state.closed {
+            return;
+        }
         let mut released = false;
-        while let Some(front) = held.front() {
+        while let Some(front) = state.held.front() {
             if !Self::gates_satisfied(&front.gates) {
                 break;
             }
-            let ready = held.pop_front().expect("checked non-empty front");
+            let ready = state.held.pop_front().expect("checked non-empty front");
             Self::commit_now(&ready.command, ready.handed.as_deref());
             ready.committed.store(true, Ordering::Release);
             released = true;
         }
-        drop(held);
+        drop(state);
         if released {
             self.changed.notify_all();
         }
     }
 
     /// Block until `command` has been committed to `MTLCommandQueue` (Metal
-    /// requires a command buffer to be committed before `waitUntilCompleted`).
-    pub(crate) fn wait_committed(&self, command: &CommittedCommand) {
+    /// requires a command buffer to be committed before `waitUntilCompleted`),
+    /// or until the queue is closed for process exit. Returns `true` iff
+    /// `command` was committed.
+    pub(crate) fn wait_committed(&self, command: &CommittedCommand) -> bool {
         if command.is_committed() {
-            return;
+            return true;
         }
-        let mut held = self.held.lock().expect("Metal hold queue lock poisoned");
-        while !command.is_committed() {
-            held = self
+        let mut state = self.state.lock().expect("Metal hold queue lock poisoned");
+        while !command.is_committed() && !state.closed {
+            state = self
                 .changed
-                .wait(held)
+                .wait(state)
                 .expect("Metal hold queue lock poisoned");
         }
+        command.is_committed()
     }
 
     #[cfg(test)]
     pub(crate) fn held_len(&self) -> usize {
-        self.held.lock().expect("Metal hold queue lock poisoned").len()
+        self.state.lock().expect("Metal hold queue lock poisoned").held.len()
     }
 }
 
@@ -990,7 +1085,11 @@ impl Staging {
             copy(&blit);
             blit.endEncoding();
             let submitted = self.hold.submit(command, Vec::new(), None);
-            self.hold.wait_committed(&submitted);
+            if !self.hold.wait_committed(&submitted) {
+                return Err(ExecutionError::SubmissionFailed(
+                    "Metal command queue closed for process exit".into(),
+                ));
+            }
             submitted.raw().waitUntilCompleted();
             match submitted.raw().error() {
                 Some(error) => Err(self.handle.command_buffer_error(&error, ExecutionError::SynchronizationFailed)),
@@ -1325,6 +1424,13 @@ impl MetalDevice {
             })?;
         let queue = Arc::new(RwLock::new(CommandQueue { raw: raw_queue, capacity: None }));
         let hold = Arc::new(HoldQueue::new());
+        {
+            let mut active = ACTIVE_DEVICES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.retain(|(h, q)| h.strong_count() > 0 && q.strong_count() > 0);
+            active.push((Arc::downgrade(&hold), Arc::downgrade(&queue)));
+        }
         let staging = Arc::new(Staging {
             handle: handle.clone(),
             queue: queue.clone(),
@@ -1454,9 +1560,11 @@ impl MetalDevice {
         self.hold.submit(command, gates, handed)
     }
 
-    /// Block until `command` has been committed to `MTLCommandQueue`.
-    pub(crate) fn wait_command_committed(&self, command: &CommittedCommand) {
-        self.hold.wait_committed(command);
+    /// Block until `command` has been committed to `MTLCommandQueue`, or until
+    /// the hold queue is closed for process exit. Returns `true` iff `command`
+    /// was committed.
+    pub(crate) fn wait_command_committed(&self, command: &CommittedCommand) -> bool {
+        self.hold.wait_committed(command)
     }
 
     /// A new compute encoder of `command`, of `kind`, with every buffer the
@@ -2340,5 +2448,84 @@ mod mapped_tests {
             assert!(timeout.capacity_refusal().is_none(), "{timeout:?}");
             assert!(matches!(timeout, ExecutionError::SubmissionFailed(_)));
         });
+    }
+
+    #[test]
+    fn hold_queue_close_discards_held_commands_and_leaves_queue_drainable() {
+        use objc2_metal::MTLCommandBufferStatus;
+
+        let Ok(handle) = DeviceHandle::system_default() else {
+            return;
+        };
+        let device = MetalDevice::open(handle, crate::test_support::store()).unwrap();
+        let event = crate::direct::SharedEvent::new(&device).unwrap();
+        let raw_event = crate::pooled(|| device.handle().raw().newSharedEvent()).unwrap();
+
+        // Hold two command buffers behind an unsignaled host gate.
+        let cmd1 = device.command_buffer().unwrap();
+        let cmd2 = device.command_buffer().unwrap();
+        let submitted1 = Arc::new(device.submit_command(
+            cmd1,
+            vec![HostGate { event: raw_event.clone(), value: 1 }],
+            None,
+        ));
+        let submitted2 = device.submit_command(cmd2, Vec::new(), None);
+        assert!(!submitted1.is_committed());
+        assert!(!submitted2.is_committed());
+        assert_eq!(device.hold().held_len(), 2);
+
+        // A waiter blocked in `wait_committed` must wake and observe `false`
+        // once `HoldQueue::close()` runs.
+        let wait_hold = Arc::clone(device.hold());
+        let wait_cmd = Arc::clone(&submitted1);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let committed = wait_hold.wait_committed(&wait_cmd);
+            done_tx.send(committed).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        device.hold().close();
+
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            false,
+            "wait_committed must unblock with false when HoldQueue is closed"
+        );
+        waiter.join().unwrap();
+
+        assert_eq!(device.hold().held_len(), 0, "close must discard held command buffers");
+        assert!(!submitted1.is_committed());
+        assert!(!submitted2.is_committed());
+
+        // Raising the gate and calling release/submit after close must never
+        // commit discarded or new command buffers.
+        crate::pooled(|| raw_event.setSignaledValue(1));
+        event.signal(1);
+        device.hold().release();
+        assert!(!submitted1.is_committed());
+        assert!(!submitted2.is_committed());
+        assert_eq!(crate::pooled(|| submitted1.raw().status()), MTLCommandBufferStatus::NotEnqueued);
+        assert_eq!(crate::pooled(|| submitted2.raw().status()), MTLCommandBufferStatus::NotEnqueued);
+
+        let cmd3 = device.command_buffer().unwrap();
+        let submitted3 = device.submit_command(cmd3, Vec::new(), None);
+        assert!(!submitted3.is_committed());
+        assert_eq!(device.hold().held_len(), 0);
+        assert_eq!(crate::pooled(|| submitted3.raw().status()), MTLCommandBufferStatus::NotEnqueued);
+        assert!(!device.wait_command_committed(&submitted3));
+
+        // The underlying MTLCommandQueue remains cleanly drainable.
+        let queue_guard = device.queue.write().unwrap();
+        crate::try_pooled(|| {
+            let drain = queue_guard.raw.commandBuffer().unwrap();
+            drain.commit();
+            drain.waitUntilCompleted();
+            assert_eq!(drain.status(), MTLCommandBufferStatus::Completed);
+            assert!(drain.error().is_none());
+        })
+        .unwrap();
     }
 }

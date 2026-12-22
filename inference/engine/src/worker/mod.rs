@@ -196,7 +196,23 @@ impl Served {
 /// held: every durable effect (including `seismic::ProgramStore::user().settle()`)
 /// is settled before `Unloaded` is announced, so what the process still holds
 /// is released by the OS on exit with no userspace device teardown.
+///
+/// Before invoking `libc::_exit`, abort any in-flight streamed-MoE host waits
+/// (`magnitude_executor::abort_for_process_exit`) and quiesce any active GPU
+/// command queues (`seismic::quiesce_for_process_exit`): on macOS Apple
+/// Silicon (AGX), exiting while a committed Metal command buffer is actively
+/// executing can wedge the GPU driver and leak wired memory until reboot.
 pub(crate) fn end_at_once(code: i32) -> ! {
+    let started = std::time::Instant::now();
+    magnitude_executor::abort_for_process_exit();
+    let aborted_ms = started.elapsed().as_millis() as u64;
+    seismic::quiesce_for_process_exit();
+    tracing::info!(
+        code,
+        aborted_ms,
+        quiesce_ms = started.elapsed().as_millis() as u64,
+        "worker quiesced GPU for process exit"
+    );
     magnitude_service_utils::process::end(code)
 }
 

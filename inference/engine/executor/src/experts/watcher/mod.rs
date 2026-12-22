@@ -144,7 +144,33 @@ use requests::Requests;
 use residency::Residency;
 use resize::{Joins, ResizeHandoff};
 use scratch::Scratch;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Process-global registry of live expert [`Shared`] watcher instances so
+/// process-exit quiescence can immediately stop SSD streaming and refuse
+/// pending expert requests before draining the GPU command queue.
+static ACTIVE_WATCHERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// End serving on every live expert watcher before GPU exit quiescence.
+pub(crate) fn end_all_serving_for_process_exit() {
+    let live: Vec<Arc<Shared>> = {
+        let mut active = ACTIVE_WATCHERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut upgraded = Vec::new();
+        active.retain(|entry| match entry.upgrade() {
+            Some(shared) => {
+                upgraded.push(shared);
+                true
+            }
+            None => false,
+        });
+        upgraded
+    };
+    for shared in live {
+        shared.end_serving("process exit".into());
+    }
+}
 use std::thread::JoinHandle;
 use std::time::Instant;
 pub(in crate::experts) use steps::{MapFrom, MapStep, ParkFrom, Steps, Unbegun, UnmapStep};
@@ -307,7 +333,7 @@ impl Shared {
         overflow: Arc<crate::experts::overflow::HostOverflow>,
     ) -> Arc<Self> {
         transport.attach_events(Arc::clone(steps.events()));
-        Arc::new(Self {
+        let shared = Arc::new(Self {
             steps,
             time,
             pending_verify: Mutex::new(std::collections::BTreeMap::new()),
@@ -336,7 +362,15 @@ impl Shared {
             policy: Mutex::default(),
             mirror,
             overflow,
-        })
+        });
+        {
+            let mut active = ACTIVE_WATCHERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.retain(|entry| entry.strong_count() > 0);
+            active.push(Arc::downgrade(&shared));
+        }
+        shared
     }
 
     /// Tell the interest ledger `told`, and wake the service that drains

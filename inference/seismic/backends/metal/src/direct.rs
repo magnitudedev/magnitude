@@ -816,8 +816,9 @@ impl Drop for DirectBatch {
     fn drop(&mut self) {
         self.end_open();
         for command in self.committed.drain(..) {
-            self.device.wait_command_committed(&command);
-            crate::pooled(|| command.raw().waitUntilCompleted());
+            if self.device.wait_command_committed(&command) {
+                crate::pooled(|| command.raw().waitUntilCompleted());
+            }
         }
     }
 }
@@ -1546,8 +1547,7 @@ impl Drop for DirectSubmission {
         if !self.commands.is_empty() {
             crate::pooled(|| {
                 for command in self.commands.drain(..) {
-                    self.device.wait_command_committed(&command);
-                    if !ended(command.raw()) {
+                    if self.device.wait_command_committed(&command) && !ended(command.raw()) {
                         command.raw().waitUntilCompleted();
                     }
                 }

@@ -16,7 +16,7 @@
 mod pulse;
 mod watchdog;
 
-pub(crate) use pulse::Pulse;
+pub(crate) use pulse::{Pulse, abort_all_for_process_exit as abort_pulses_for_process_exit};
 pub(in crate::experts) use watchdog::{Bound, Bounds, Kind, Park, Parked, Probe, Progress, Trip, Watchdog, Watched, Witness, abort};
 
 use super::Words;

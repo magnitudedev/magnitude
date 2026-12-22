@@ -95,6 +95,21 @@ pub use site::{SITE_TERM_NAMES, SiteServed};
 pub(crate) use site::{Answered, ExpertValues, reference as site_reference};
 pub(crate) use exchange::ExchangeTable;
 pub(crate) use watcher::{AheadOf, DecodeRow, DEPTHS, GroupServing, Measured, MIN_VERIFY_SAMPLES, PLAIN_REPROBE_INTERVAL, VERIFY_REPROBE_INTERVAL, ParkKind, ParkSite, Parks, ScratchGroup, Step};
+
+/// Abort any in-flight expert-streaming watchers and in-kernel exchange waits
+/// before GPU exit quiescence (`seismic::quiesce_for_process_exit`) and
+/// `libc::_exit`.
+///
+/// On backends with in-kernel parks (Metal, CUDA), an already-committed
+/// streamed-MoE prefill command buffer spins on host-shared `ExchangeTable`
+/// lanes while the expert watcher streams layers from SSD. Ending serving on
+/// all live watchers and marking all active/requested exchange lanes
+/// `SLOT_FAILED` lets the GPU skip all remaining streamed layers and complete
+/// the active command buffer cleanly in milliseconds.
+pub fn abort_for_process_exit() {
+    watcher::end_all_serving_for_process_exit();
+    exchange::abort_pulses_for_process_exit();
+}
 pub(crate) use bank::ChainServing;
 pub(crate) use bank::derived;
 #[cfg(any(test, feature = "fixtures"))]

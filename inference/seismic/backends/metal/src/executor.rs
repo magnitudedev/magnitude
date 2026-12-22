@@ -448,7 +448,11 @@ fn complete_command(
     device: &MetalDevice,
     command: &crate::device::CommittedCommand,
 ) -> Result<(), ExecutionError> {
-    device.wait_command_committed(command);
+    if !device.wait_command_committed(command) {
+        return Err(ExecutionError::SynchronizationFailed(
+            "Metal command queue closed for process exit".into(),
+        ));
+    }
     crate::pooled(|| {
         command.raw().waitUntilCompleted();
         if let Some(error) = command.raw().error() {
