@@ -1539,6 +1539,79 @@ describe("HarnessConnection model-set behavior", () => {
     }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
   })
 
+  describe.each([
+    ["without choosing a model", Option.none()],
+    ["with a local model", Option.some(model)],
+  ] as const)("Codex connected %s", (_, selected) => {
+    it.each([
+      ["a custom provider and model", ['model_provider = "azure"', 'model = "gpt-5"']],
+      ["a custom provider and no model", ['model_provider = "azure"']],
+    ])("restores %s on disconnect", async (_, selection) => {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-provider-" })
+        const paths = fixturePaths(root)
+        const original = [
+          ...selection,
+          "",
+          "[model_providers.azure]",
+          'name = "Azure"',
+          'base_url = "https://user.example/v1"',
+          "",
+        ].join("\n")
+        yield* writeFixtures({ [paths.codexUser]: original })
+        const service = yield* installedService(paths)
+
+        yield* service.connect(HarnessIdSchema.make("codex"), { model: selected })
+        yield* service.sync(HarnessIdSchema.make("codex"))
+        yield* service.disconnect(HarnessIdSchema.make("codex"))
+
+        expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(Bun.TOML.parse(original))
+      }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+    })
+  })
+
+  it("keeps an OpenAI model picked in Codex while connected instead of restoring a custom provider", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-picked-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures({ [paths.codexUser]: 'model_provider = "azure"\nmodel = "gpt-5"\n' })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: Option.none() })
+      const connected = yield* fs.readFileString(paths.codexUser)
+      yield* fs.writeFileString(paths.codexUser, connected.replace('model = "gpt-5"', 'model = "openai-fixture"'))
+      yield* service.disconnect(HarnessIdSchema.make("codex"))
+
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual({
+        model_provider: "openai",
+        model: "openai-fixture",
+      })
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
+  it.each([
+    ["without choosing a model", Option.none(), { model_provider: "openai", model: "gpt-5" }],
+    ["with a local model", Option.some(model), {}],
+  ] as const)("does not restore the Magnitude provider after Codex reconnects %s and no saved record", async (_, selected, expected) => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-codex-lost-record-" })
+      const paths = fixturePaths(root)
+      yield* writeFixtures({ [paths.codexUser]: 'model = "gpt-5"\n' })
+      const service = yield* installedService(paths)
+
+      yield* service.connect(HarnessIdSchema.make("codex"), { model: selected })
+      yield* fs.remove(paths.manifest)
+      const reopened = yield* installedService(paths)
+      yield* reopened.connect(HarnessIdSchema.make("codex"), { model: selected })
+      yield* reopened.disconnect(HarnessIdSchema.make("codex"))
+
+      expect(Bun.TOML.parse(yield* fs.readFileString(paths.codexUser))).toEqual(expected)
+    }).pipe(Effect.provide([BunContext.layer, FetchHttpClient.layer, BunSqliteDriverLayer]))))
+  })
+
   it("treats bracketed lines inside multi-line Codex values as content, not tables", async () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem

@@ -73,6 +73,8 @@ export type HarnessModel = typeof HarnessModelSchema.Type
 
 export const HarnessRestoreSchema = Schema.Struct({
   model: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+  /** The previous provider when it was selected without a model; otherwise `model` names it. */
+  provider: Schema.optionalWith(Schema.String, { exact: true }),
 })
 export type HarnessRestore = typeof HarnessRestoreSchema.Type
 

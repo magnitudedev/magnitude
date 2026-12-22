@@ -2,7 +2,7 @@ import * as Command from "@effect/platform/Command"
 import type * as CommandExecutor from "@effect/platform/CommandExecutor"
 import * as FileSystem from "@effect/platform/FileSystem"
 import { Data, Effect, Option, Schema } from "effect"
-import type { HarnessConnectionSpec } from "../contract"
+import type { HarnessConnectionSpec, HarnessRestore } from "../contract"
 import type { HarnessConnectionPaths } from "../paths"
 import {
   CODEX_PROXY_BASE_URL,
@@ -117,6 +117,15 @@ const installMagnitudeProvider = (source: string, baseUrl: string): string => {
   return `${withoutProvider}${withoutProvider.length === 0 ? "" : "\n\n"}${codexProviderTable(baseUrl)}`
 }
 
+const previousSelection = (
+  restore: Option.Option<HarnessRestore>,
+): { readonly provider?: string; readonly model?: string } => {
+  if (Option.isNone(restore)) return {}
+  const { model, provider } = restore.value
+  const previous = Option.isSome(model) ? splitQualifiedModelSelection(model.value) : { provider }
+  return previous === undefined || previous.provider === CODEX_PROVIDER_ID ? {} : previous
+}
+
 export const makeCodexConnector = (
   paths: HarnessConnectionPaths,
   bundledCatalog: CodexBundledCatalogReader = readBundledCatalog,
@@ -157,6 +166,7 @@ export const makeCodexConnector = (
             previousModel,
           )
         : Option.none(),
+      ...(previousModel === undefined && typeof previousProvider === "string" ? { provider: previousProvider } : {}),
     })
   }),
   disconnect: (spec) => Effect.gen(function* () {
@@ -170,17 +180,13 @@ export const makeCodexConnector = (
     if (currentCatalog === paths.codexModels) {
       next = updateTomlTopLevel(next, [["model_catalog_json", undefined]])
     }
-    if (currentProvider === CODEX_PROVIDER_ID && isCodexLocalModelId(currentModel) && Option.isSome(spec.restore)) {
-      const previous = Option.flatMap(spec.restore.value.model, (selection) =>
-        Option.fromNullable(splitQualifiedModelSelection(selection)))
-      next = updateTomlTopLevel(next, [
-        ["model_provider", Option.match(previous, { onNone: () => undefined, onSome: ({ provider }) => provider })],
-        ["model", Option.match(previous, { onNone: () => undefined, onSome: ({ model }) => model })],
-      ])
-    } else if (currentProvider === CODEX_PROVIDER_ID && !isCodexLocalModelId(currentModel)) {
-      // A bundled OpenAI model selected while connected remains selected after
-      // removing the proxy provider.
-      next = updateTomlTopLevel(next, [["model_provider", "openai"]])
+    if (currentProvider === CODEX_PROVIDER_ID) {
+      const previous = previousSelection(spec.restore)
+      next = updateTomlTopLevel(next, isCodexLocalModelId(currentModel)
+        ? [["model_provider", previous.provider], ["model", previous.model]]
+        // A bundled OpenAI model selected while connected remains selected after
+        // removing the proxy provider.
+        : [["model_provider", currentModel === previous.model ? previous.provider : "openai"]])
     }
     yield* writeIfChanged(paths.codexUser, userSource, next)
     yield* Effect.forEach([paths.codex, paths.codexModels], removeConfigurationFile, { discard: true })
