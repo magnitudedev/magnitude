@@ -81,6 +81,7 @@ pub struct StoreRuntimeConfig {
     pub instance_id: String,
     /// Initial duration a ready instance with no lease stays resident; `None` disables idle unloading.
     pub idle_timeout: Option<std::time::Duration>,
+    pub strict_model_names: bool,
 }
 
 /// One complete, immutable store-bound inference service runtime.
@@ -273,6 +274,7 @@ impl PreparedStructure {
                 device,
                 measurement: measurement.clone(),
                 instance_id_namespace: config.instance_id.clone(),
+                strict_model_names: config.strict_model_names,
             },
             initial_instances_revision,
         );
@@ -2267,6 +2269,7 @@ mod tests {
             bounds: LoadBounds::default(),
             instance_id: "test-swappable-runtime".to_owned(),
             idle_timeout: Some(std::time::Duration::from_secs(60 * 60)),
+            strict_model_names: false,
         };
         let runtime = SwappableRuntime::start(
             config,
