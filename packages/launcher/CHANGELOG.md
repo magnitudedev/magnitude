@@ -1,5 +1,61 @@
 # @magnitudedev/cli
 
+## 0.3.49
+
+### Patch Changes
+
+- [`c7486e9`](https://github.com/magnitudedev/magnitude/commit/c7486e90c2acba3d1572acffc4f436f44b354a02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Add resizable workspace layout, Appearance settings, and expandable prompt editor ([#798](https://github.com/magnitudedev/magnitude/issues/798)):
+
+  - Make the left conversation sidebar draggable (`200px`–`480px`) with keyboard arrow resizing, double-click to reset, and automatic persistence across restarts.
+  - Add a dedicated **Settings → Appearance** tab (moving **Theme** out of General) with **Chat width** (`Standard`, `Wide`, `Full`) and a **Reset layout** action.
+  - Auto-grow the chat composer as you type or paste up to `38vh` (`192px`–`380px`) and show a contextual expand button (`Cmd/Ctrl+Shift+E`, `Esc` to collapse) for a full-pane prompt editor that preserves transcript scroll position and works alongside the Files panel.
+
+- [`639889f`](https://github.com/magnitudedev/magnitude/commit/639889f3c8e08232892169a88f89575700a16b4b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal 3 `attention_prefill_k8v4` `COISSUE=1, DIRECT=1` nonfinite prefill bug (Issue [#606](https://github.com/magnitudedev/magnitude/issues/606)):
+
+  - Guard `prefill_coissue::products` (`inference/engine/kernels/kernels/metal/lib/attention/attention.h`) on masked steps so out-of-range KV slab rows outside `[first, next)` and zero-probability gap rows are never loaded or multiplied (`0.0h * NaN/Inf = NaN`), leaving the unmasked pipelined fast path untouched.
+  - Guard all remaining Metal `attention_prefill*` value-accumulation paths against unseen tail/gap KV slab rows: `prefill_coissue::recompute` (`prefill_fragments::accumulate_masked`), `prefill_direct::windows` (`seen_mask`), and staged `prefill_windows` / `prefill_tensors` (`prefill_tile_seen`), plus explicit `-INFINITY` score guards before `fast::exp2`.
+  - Add threadgroup-scope release/acquire fences (`metal::atomic_thread_fence` with `mem_threadgroup`, `memory_order_seq_cst`, `thread_scope_threadgroup`) in `prefill_coissue::publish` and `prefill_coissue::await` for cross-simdgroup visibility between score and product simdgroups (and between 512-column window sibling score simdgroups).
+  - Floor `CHARGED` in `attention.seismic` and `prefill_window` (`metal/attention_prefill_k8v4.metal`) for `DIRECT`-eligible shapes at small `M` so `SPARE >= 256 + STATE` (`WINDOW >= 256`, `ROUND >= 256`) holds by construction for every `M >= 1` with zero underflow or division by zero.
+
+- [`6272d7f`](https://github.com/magnitudedev/magnitude/commit/6272d7f2973a12216bcfede52283d25edc72389d) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix unified-memory (`Placer::Bank`) live-record overwrite during prompt-group host-record leasing ([#606](https://github.com/magnitudedev/magnitude/issues/606)):
+
+  - Introduce `LeaseBarrier` in `HostRecords::lease_records` (`Resolution::BeforeStamp`) so lent `Host::Kept` records still mapped to any live GPU step (earlier steps `< serving.group.first()` or live steps in/around `serving.group` during mid-group `claim_scratch` lease extensions) are unmapped from `serving.group.first()` onward and transitioned into `Host::Pending { ready_at }` rather than immediately entering `Host::Claimed` (preventing conveyor `pread`s or scratch converts from overwriting live bank bytes), while suppressing CPU `memcpy` relocation whenever live readers remain or `!may_evict`, and draining `Host::Pending` cleanly to `Host::Ready` / `Host::Claimed` once `Steps::frontier()` reaches `ready_at`.
+  - Preserve the `compute_lease_records` compact-lease fixed-point bound by checking `mapped_hit` for `serving.group.first()`, suppressing non-lent victim eviction on partial leases, preferring already-leased / `Host::Ready` slots in compact scratch assignment, and restricting prompt-end seeding to `SeedMode::FreeOnly` when unleased `Host::Kept` residents remain inside `0..seeded_from`.
+
+- [`c7486e9`](https://github.com/magnitudedev/magnitude/commit/c7486e90c2acba3d1572acffc4f436f44b354a02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix remaining Qualcomm Adreno X2-90 Vulkan miscompilation and 1,024-thread workgroup hang bugs (Issue [#688](https://github.com/magnitudedev/magnitude/issues/688)):
+
+  - Replace `vec4(unpack8(int(word)))` (`OpConvertSToF` on `i8vec4`) in `packets_detail_signed_bytes` (`inference/seismic/native-library/vulkan/packets.glsl`) unconditionally with pure 32-bit IEEE-754 mantissa unpacking (`uintBitsToFloat(...) - 8388736.0`), eliminating the last 8-bit signed-to-float conversion site in Vulkan shaders (used by `Q8_0` and `Q6_K` embeddings, readouts, and GEMM/GEMV projections), forbid 8-bit `OpConvertSToF` in `seal::contract` alongside 8-bit `OpConvertUToF`, and bump `SEAL_VERSION` to 18.
+  - Cap effective `max_group_threads` to 512 on `QUALCOMM_PROPRIETARY` devices with fixed Wave64 or `maxComputeWorkgroupSubgroups <= 16` while keeping the Vulkan floor check against raw `maxComputeWorkGroupInvocations`, and parameterize/bound all remaining 1,024-thread Vulkan launches (`shape_rows_select` via `SELECT_WIDTH in [1024, 512]` with strided bitonic sort and `SEISMIC_SUBGROUPS`-bounded scans, `rows_topk`, `routed_scratch_request`, `per_layer_inputs`, and the `register_file` probe) so no default or tuned Vulkan kernel launches > 512 threads on Adreno X2-90.
+
+- [`c7486e9`](https://github.com/magnitudedev/magnitude/commit/c7486e90c2acba3d1572acffc4f436f44b354a02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix pressure-yielded adaptive drafters never restoring on partial expert banks ([#789](https://github.com/magnitudedev/magnitude/issues/789)):
+
+  - Track `yielded_bank_slots` and `restore_bank_reclaim_bytes` in `RuntimeDrafterYield` and credit elastic partial-bank growth above `yielded_bank_slots` (capped to live `CacheKind::Bank` and drafter footprint, and `0` when the bank unlocked `Whole` residency) inside `drafter_fits_without_pressure()` so idle re-probe windows reopen cleanly once non-bank pressure clears.
+  - Reclaim up to `restore_bank_reclaim_bytes` from `Spare` / `Table` / `Bank` before `claim_growth` inside `try_bind_component(ReservationLane::Head)` (across both parked and unloaded runtime-yield restores) so restoring the drafter shrinks back elastic bank growth without evicting warm `IdleClass` (`GraphSlots`) or `Prefix` caches and without immediately re-tripping `reclaim_over_bank_ceiling`.
+
+- [`24df779`](https://github.com/magnitudedev/magnitude/commit/24df77940e4da30485327dedf4b60f7e68ae9899) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix partial-bank `MTP-front` runtime drafter yield (`Trigger A`) prematurely killing speculative drafting mid-request (Issue [#793](https://github.com/magnitudedev/magnitude/issues/793)):
+
+  - Add single-owner `Estimate::bank_growth_room_after_release` / `Estimate::hold_room_after_release` so `ExecutorDomain::bank_slots_after_drafter_yield()` accounts for bound committed drafter releases under real budget, cap, and `!admits_growth()` laws instead of hallucinating `freed_bytes.max(room_with_yield)` slots when the store is over ceiling or growth is gated.
+  - Gate `Whole`-cliff `GraphSlots`/`Prefix` coalition room in `bank_slots_after_drafter_yield()` so non-yielding caches are never credited mid-request and caches that already unlock `Whole` without the drafter are never attributed to a small MoE MTP head.
+  - Require at least one confirmed slow `TwoRowPricing` `plain_reprobe` (`plain_reprobe_interval > PLAIN_REPROBE_INTERVAL`) before mid-request Trigger A can irreversibly unload the drafter during an active stream, while preserving idle-boundary Trigger A yield at `plain_streak == 32`.
+
+- [`c7486e9`](https://github.com/magnitudedev/magnitude/commit/c7486e90c2acba3d1572acffc4f436f44b354a02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix remaining macOS Metal `?E` GPU wedge and shutdown race on Quit:
+
+  - Ignore process-group `SIGTERM`/`SIGINT` in serving inference workers (`Duty::Serving`) so ACN's group `SIGTERM` reaches the parent service and triggers graceful IPC `Shutdown` instead of killing active Metal/GPU workers mid-execution.
+  - Quiesce active Metal command queues before `libc::_exit` (`magnitude_executor::abort_for_process_exit` + `seismic::quiesce_for_process_exit` in `end_at_once`): stop live expert-streaming watchers and mark active/requested in-kernel exchange lanes `SLOT_FAILED` so already-committed streamed-MoE prefill command buffers skip remaining layers immediately, close every live `HoldQueue` (discarding uncommitted future command buffers behind host gates), and drain every live `MTLCommandQueue` under an exclusive queue lock so no Metal command buffer is still executing on AGX when the process terminates.
+  - Align the graceful drain and shutdown timeout cascade (`DRAIN_TIMEOUT` 2s < `GRACEFUL_EXIT` 8s < `RUNTIME_SHUTDOWN_TIMEOUT` 12s < ACN `gracefulShutdownTimeout` 15s < ACN shutdown step 18s) so normal decode drains in <50 ms and heavy multi-second Metal prefill cuts cleanly at ~2.2 s without premature `SIGKILL` or AGX wedges.
+  - Signal `measurement_shutdown_tx` before retiring resident workers in `StoreRuntime::shutdown_compute()` and bias `measurement::run()` selects toward shutdown so worker retirement never wakes a blocking `read_stored()` scan or spawns a new measurement worker during shutdown.
+  - Abort in-flight management HTTP handlers (including `POST /api/v1/instances` during model load) with HTTP `503` (`server_shutting_down`) as soon as graceful shutdown fires so `axum::serve` exits immediately instead of deadlocking `runtime.shutdown()` mid-load.
+
+- [`c7486e9`](https://github.com/magnitudedev/magnitude/commit/c7486e90c2acba3d1572acffc4f436f44b354a02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix shutdown hang and GPU teardown on Quit, and polish chat UX:
+
+  - Cancel active in-app agent turns before ACN shutdown drain so quitting during a model load or generation no longer hangs for 30 seconds.
+  - Gracefully unload and reap inference workers on service shutdown instead of force-killing active Metal/GPU workers mid-execution.
+  - Show "Stopping Magnitude…" instead of "Starting Magnitude…" while the desktop app is shutting down.
+  - Collapse single-action activity groups (a lone thought or tool call) to one disclosure level in chat.
+  - Add a native right-click context menu (Cut, Copy, Paste including images, Select All, spelling suggestions, Copy Link) in the desktop app.
+
+- [`c7486e9`](https://github.com/magnitudedev/magnitude/commit/c7486e90c2acba3d1572acffc4f436f44b354a02) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Allow Windows update-directory recovery (`magnitude_recover_update_directory`) to retire legacy inherited `updates/` directories containing `outcome.json` or `unattended-hold.json` (and legacy elevated `BUILTIN\Administrators`-owned inherited caches with trusted `{user, SYSTEM, Administrators}` ACLs) while keeping strict user-owned protected-ACL validation intact for active private directories.
+
 ## 0.3.48
 
 ### Patch Changes
