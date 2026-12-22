@@ -1128,6 +1128,42 @@ fn anthropic_thinking_maps_to_reasoning_intent_and_hard_budget() {
     assert!(request(json!({"type": "enabled", "budget_tokens": 0}), None).is_err());
 }
 
+// Claude Code asks for its session titles this way.
+#[test]
+fn anthropic_output_format_constrains_output_as_chat_does() {
+    let schema = json!({
+        "type": "object",
+        "properties": { "title": { "type": "string" } },
+        "required": ["title"],
+        "additionalProperties": false
+    });
+    let request = |format: Value| {
+        anthropic_request(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hello" }],
+            "output_config": { "effort": "high", "format": format }
+        }))
+    };
+    let mut chat = minimal_request();
+    chat["reasoning_effort"] = json!("high");
+    chat["response_format"] =
+        json!({ "type": "json_schema", "json_schema": { "name": "output", "schema": schema } });
+    assert_eq!(
+        request(json!({ "type": "json_schema", "schema": schema }))
+            .unwrap()
+            .input
+            .output,
+        chat_request(chat).unwrap().input.output
+    );
+    assert_eq!(
+        request(Value::Null).unwrap().input.output,
+        magnitude_chat::request::OutputFormat::Text
+    );
+    let error = request(json!({ "type": "json_schema", "schema": { "type": "integr" } })).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+}
+
 #[test]
 fn anthropic_maps_system_role_messages_to_positioned_user_entries() {
     let request = anthropic_request(json!({
