@@ -3807,6 +3807,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             ReservationLane::Target => false,
         };
         if !needs_bind {
+            if lane == ReservationLane::Head {
+                self.drafter_yield.clear_restore_bank_reclaim();
+            }
             return Ok(());
         }
         // Binding or restoring an optional component (host-RAM H2D copy, disk
@@ -3883,6 +3886,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         available_room,
                     )
                     .map_err(DomainError::Input)?;
+                    let head_demand = self
+                        .family
+                        .bound_head_demand(self.group_places().get())
+                        .map_or(0, |demand| demand.device);
+                    self.reclaim_bank_growth_for_drafter_restore(
+                        bytes
+                            .saturating_add(constants)
+                            .saturating_add(head_demand),
+                    );
                     // Claim both weights and binding constants before consuming
                     // `parked` so a capacity refusal leaves `parked` intact for
                     // retry after opposing-component eviction or bank relief.
@@ -3970,6 +3982,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if bound.is_err() {
                         self.head_component.unload();
                     } else {
+                        self.drafter_yield.clear_restore_bank_reclaim();
                         tracing::info!(
                             bytes,
                             restore_ms = restore_began.elapsed().as_secs_f64() * 1000.0,
@@ -3978,10 +3991,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }
                     return bound;
                 }
-                let loader = self
-                    .head_component
-                    .loader()
-                    .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
+                let head_weights = self.execution.resources().bytes().head_weights;
+                let head_upload_peak = self.execution.load().head_upload_peak_bytes();
                 let available_room = Some(
                     self.memory
                         .borrow()
@@ -3989,20 +4000,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .room_after(self.resources.ledgers())
                         .device
                         .room()
-                        .saturating_sub(self.execution.resources().bytes().head_weights),
+                        .saturating_sub(head_weights),
                 );
-                let constants = crate::planning::device_claim_bytes_for_allocations(
-                    device.backend(),
-                    loader.binding_constant_allocations().map_err(DomainError::Input)?,
-                    available_room,
-                )
-                .map_err(DomainError::Input)?;
+                let constants = {
+                    let loader = self
+                        .head_component
+                        .loader()
+                        .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
+                    crate::planning::device_claim_bytes_for_allocations(
+                        device.backend(),
+                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                        available_room,
+                    )
+                    .map_err(DomainError::Input)?
+                };
+                let head_demand = self
+                    .family
+                    .bound_head_demand(self.group_places().get())
+                    .map_or(0, |demand| demand.device);
+                self.reclaim_bank_growth_for_drafter_restore(
+                    head_weights
+                        .saturating_add(head_upload_peak)
+                        .saturating_add(constants)
+                        .saturating_add(head_demand),
+                );
+                let loader = self
+                    .head_component
+                    .loader()
+                    .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
                 let import_started = std::time::Instant::now();
                 let (resident, fresh) = self.import_component(
                     claiming,
                     loader,
-                    self.execution.resources().bytes().head_weights,
-                    self.execution.load().head_upload_peak_bytes(),
+                    head_weights,
+                    head_upload_peak,
                 )?;
                 let bound = (|| -> Result<(), DomainError> {
                     let mut binding = self.claim_growth(
@@ -4027,8 +4058,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 })();
                 if bound.is_err() && fresh {
                     self.head_component.unload();
-                } else if bound.is_ok() && fresh {
-                    self.served.borrow_mut().drafter_import_seconds = import_started.elapsed().as_secs_f64();
+                } else if bound.is_ok() {
+                    self.drafter_yield.clear_restore_bank_reclaim();
+                    if fresh {
+                        self.served.borrow_mut().drafter_import_seconds = import_started.elapsed().as_secs_f64();
+                    }
                 }
                 bound
             }
