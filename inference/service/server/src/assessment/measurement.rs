@@ -512,10 +512,12 @@ async fn run<M: MeasuredMachine>(
             }
             // A pool that is gone has no work left on the device.
             tokio::select! {
+                biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 _ = settled.wait_for(|settled| *settled) => {}
             }
             let mut held = tokio::select! {
+                biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 held = device.measurement() => held,
             };
@@ -545,6 +547,7 @@ async fn run<M: MeasuredMachine>(
                         let mut preemption = held.preemption();
                         drop(held);
                         tokio::select! {
+                            biased;
                             () = wait_shutdown(&mut shutdown) => return,
                             () = preemption.preempted() => {}
                         }
@@ -730,9 +733,13 @@ async fn run<M: MeasuredMachine>(
         // The last state stands for as long as anything reads it, what is stored read again after
         // each change of the device: a load's requests leave it unsettled, and the jobs resume.
         tokio::select! {
-            () = status.closed() => return,
+            biased;
             () = wait_shutdown(&mut shutdown) => return,
+            () = status.closed() => return,
             () = changes.changed() => {}
+        }
+        if *shutdown.borrow() {
+            return;
         }
         let stored = read_stored(&machine).await;
         stage = stored.stage();
@@ -760,6 +767,7 @@ async fn retry<S: StoredRecords>(
     let delay = (*backoff).max(ran.saturating_mul(2)).min(LAST_RETRY);
     retrying(status, delay);
     tokio::select! {
+        biased;
         () = wait_shutdown(shutdown) => return false,
         () = requests.requested() => {
             *backoff = FIRST_RETRY;
@@ -2698,5 +2706,40 @@ mod tests {
         assert!(failed.is_none());
         assert_eq!(machine.started.load(Ordering::SeqCst), 0);
         drop(waiting_share.await.unwrap());
+    }
+
+    /// Regression for shutdown hanging when worker retirement releases `DeviceLock` and notifies
+    /// `changes` right as service shutdown begins: once `shutdown` is signaled, `measurement::run`
+    /// must exit immediately without waking on `changes.changed()` into a blocking `stored()` scan.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_device_change_skips_read_stored() {
+        let machine = ScriptedMachine::new(Vec::new(), vec![COMPLETE]);
+        let device = DeviceLock::default();
+        let resident = device.try_share().expect("acquire resident share");
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (_status, owner) = start(
+            machine.clone(),
+            COMPLETE,
+            device.clone(),
+            settled(),
+            shutdown,
+        );
+        settle().await;
+        assert_eq!(
+            machine.reads.lock().unwrap().len(),
+            1,
+            "settled measurement loop should park without calling stored()"
+        );
+
+        // Signal shutdown before retiring the resident share (matching StoreRuntime::shutdown_compute).
+        shutdown_tx.send_replace(true);
+        drop(resident);
+        owner.ended().await;
+
+        assert_eq!(
+            machine.reads.lock().unwrap().len(),
+            1,
+            "shutdown must win over changes.changed() and never invoke stored()"
+        );
     }
 }

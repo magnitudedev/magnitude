@@ -1149,7 +1149,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       // Close HTTP listeners first so no request can reach a shutting-down engine, then stop
       // ICN so its event stream closes cleanly before tearing down the remaining services.
       yield* closeHttpScope
-      yield* boundedShutdownStep(icn.shutdown, Duration.seconds(9))
+      yield* boundedShutdownStep(icn.shutdown, Duration.seconds(18))
       yield* closeServerScopes
     }
     if (request.reason === "fatal"

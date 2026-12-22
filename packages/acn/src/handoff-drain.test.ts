@@ -265,7 +265,7 @@ const withFakeIcnAcn = async (
         dataDir,
         inflightMarker,
         triggerShutdown: () => Deferred.succeed(shutdown, undefined),
-        awaitServerExit: Fiber.join(serverFiber).pipe(Effect.timeout("10 seconds")),
+        awaitServerExit: Fiber.join(serverFiber).pipe(Effect.timeout("22 seconds")),
         healthStates,
       })
     })))
@@ -391,5 +391,5 @@ describe.skipIf(process.platform === "win32")("ACN handoff shutdown draining (Is
       const log = yield* Effect.promise(() => Bun.file(join(dataDir, "logs", "inference.log")).text())
       expect(log).toContain("SIGKILL")
     }))
-  }, 20000)
+  }, 30000)
 })

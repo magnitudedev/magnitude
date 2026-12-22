@@ -221,7 +221,7 @@ fn serve(command: Command) -> anyhow::Result<()> {
     }
 }
 
-const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 async fn shutdown_with_deadline(
     shutdown: impl std::future::Future<Output = ()>,

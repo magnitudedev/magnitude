@@ -474,10 +474,13 @@ impl StoreRuntime {
             task.ended().await;
         }
         self.model_downloads.pause_optimizations().await;
+        // Signal measurement shutdown before gracefully retiring resident workers: retiring a
+        // worker releases `DeviceLock` and notifies `changes`, which would otherwise wake
+        // `measurement::run()` into a blocking `read_stored()` pass before shutdown arrives.
+        self.measurement_shutdown_tx.send_replace(true);
         self.assessments.shutdown();
         self.candidates.shutdown();
         self.instances.shutdown().await;
-        self.measurement_shutdown_tx.send_replace(true);
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
         }
