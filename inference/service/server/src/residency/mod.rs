@@ -4999,4 +4999,41 @@ mod tests {
         drop(lease);
         actor.abort();
     }
+
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_warm_load_and_retires_worker() {
+        let (client, mut loads, _workers, actor) = test_residency(false);
+
+        let warm_handle = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .acquire(test_target("model-a"), ResidencyAcquisition::Warm)
+                    .await
+            }
+        });
+        let (instance_id, _) = loads.recv().await.expect("loading instance started");
+        let worker = Arc::new(TestResidencyWorker::default());
+        client.notifier().send(ResidencyNotification::LoadWorkerStarted {
+            instance_id,
+            worker: Arc::clone(&worker) as Arc<dyn ResidencyWorker>,
+        });
+        // Wait for the actor to process LoadWorkerStarted before cancelling.
+        let _ = client.snapshot().await.expect("snapshot");
+
+        // Dropping the HTTP caller's ensure_resident future cancels its waiter before
+        // runtime.shutdown() runs; residency shutdown must still cancel the in-flight
+        // warm load and retire its worker promptly.
+        warm_handle.abort();
+        let _ = warm_handle.await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.shutdown())
+            .await
+            .expect("mid-load residency shutdown must complete promptly")
+            .expect("residency shutdown succeeds");
+        assert!(worker.interrupted.load(Ordering::Acquire) >= 1);
+        assert!(worker.retired.load(Ordering::Acquire));
+
+        actor.abort();
+    }
 }

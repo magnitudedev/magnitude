@@ -319,7 +319,7 @@ impl AppState {
 /// The service router: management routes plus the engine's protocol routes
 /// (`magnitude_serving`), both behind the owner capability.
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
-    let mut protected = Router::new()
+    let mut management = Router::new()
         .route("/api/v1/hardware", get(hardware))
         .route(
             "/api/v1/hardware/devices",
@@ -408,8 +408,14 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         )
         .route("/v1/models", get(standard_models))
         .route("/openapi.json", get(serve_openapi))
-        .with_state(state.clone())
-        .merge(magnitude_serving::router(serving));
+        .with_state(state.clone());
+    if let Some(shutdown) = state.shutdown.clone() {
+        management = management.route_layer(middleware::from_fn_with_state(
+            shutdown,
+            abort_on_shutdown,
+        ));
+    }
+    let mut protected = management.merge(magnitude_serving::router(serving));
     if let Some(capability) = state.authorization.clone() {
         protected = protected.route_layer(middleware::from_fn_with_state(capability, authorize));
     }
@@ -470,12 +476,31 @@ async fn serve_openapi() -> Result<Response, ApiError> {
         .into_response())
 }
 
+async fn wait_for_shutdown(receiver: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|shutdown| *shutdown).await;
+}
+
 async fn shutdown_triggered(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     match shutdown {
-        Some(receiver) => {
-            let _ = receiver.wait_for(|shutdown| *shutdown).await;
-        }
+        Some(receiver) => wait_for_shutdown(receiver).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Abort any in-flight management handler as soon as service shutdown begins so
+/// `axum::serve(...).with_graceful_shutdown(...)` never blocks waiting on a long-running
+/// load, preview, scan, inspection, or network request before `runtime.shutdown()` can run.
+/// SSE handlers additionally wrap their response streams in [`until_shutdown`] so already-open
+/// streams close cleanly once response headers have been sent.
+async fn abort_on_shutdown(
+    State(mut shutdown): State<tokio::sync::watch::Receiver<bool>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown) => ApiError::shutting_down().into_response(),
+        response = next.run(request) => response,
     }
 }
 
@@ -568,6 +593,21 @@ impl ApiError {
                     param: None,
                     code: "backend_error".to_owned(),
                     retryable: true,
+                },
+            },
+        }
+    }
+
+    fn shutting_down() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: ErrorResponse {
+                error: ApiErrorBody {
+                    message: "server is shutting down".to_owned(),
+                    r#type: "server_error",
+                    param: None,
+                    code: "server_shutting_down".to_owned(),
+                    retryable: false,
                 },
             },
         }
@@ -1436,7 +1476,7 @@ async fn stream_model_candidate_inspection(
     // the response's own status, as the request/response inspection reports it.
     let stage = tokio::select! {
         biased;
-        () = shutdown_triggered(&mut shutdown) => InspectionStage::Done,
+        () = shutdown_triggered(&mut shutdown) => return Err(ApiError::shutting_down()),
         Some(progress) = receiver.recv() => InspectionStage::Running { first: Some(progress), receiver, inspection },
         result = &mut inspection => match receiver.try_recv() {
             Ok(progress) => InspectionStage::Draining { first: Some(progress), receiver, result },
@@ -4419,5 +4459,433 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(zero.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    struct DropSignal(Arc<tokio::sync::Notify>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    struct BlockingModelInstanceController {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    impl ModelInstanceController for BlockingModelInstanceController {
+        fn preview_load(
+            &self,
+            _model_id: String,
+        ) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn ensure_resident(
+            &self,
+            _model_id: String,
+        ) -> BoxFuture<'_, Result<ModelInstance, InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn stop_instance(
+            &self,
+            _instance_id: ModelInstanceId,
+        ) -> BoxFuture<'_, Result<(), InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn instances(&self) -> BoxFuture<'_, Result<ModelInstancesSnapshot, InventoryError>> {
+            Box::pin(async {
+                Ok(ModelInstancesSnapshot {
+                    revision: 0,
+                    instances: Vec::new(),
+                })
+            })
+        }
+
+        fn watch_instances(&self) -> BoxStream<'static, ModelInstancesInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct PendingLocalModels;
+
+    impl LocalModels for PendingLocalModels {
+        fn configuration(&self) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+            Box::pin(async { Ok(LocalModelsConfiguration::default()) })
+        }
+
+        fn configure(
+            &self,
+            configuration: LocalModelsConfiguration,
+        ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+            Box::pin(async move { Ok(configuration) })
+        }
+
+        fn list_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+            Box::pin(async {
+                Ok(LocalModelsResponse {
+                    revision: 0,
+                    reconciliation_complete: true,
+                    models: Vec::new(),
+                    hidden: Vec::new(),
+                    unsupported: Vec::new(),
+                })
+            })
+        }
+
+        fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+            self.list_local()
+        }
+
+        fn remove_local(
+            &self,
+            model_id: &ModelId,
+        ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>> {
+            let model_id = model_id.clone();
+            Box::pin(async move {
+                Ok(LocalModelRemoval {
+                    model_id,
+                    removed: false,
+                    freed_bytes: 0,
+                })
+            })
+        }
+
+        fn prune_drafters(&self) -> BoxFuture<'_, Result<DrafterPruning, InventoryError>> {
+            Box::pin(async {
+                Ok(DrafterPruning {
+                    removed: Vec::new(),
+                    freed_bytes: 0,
+                })
+            })
+        }
+
+        fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct PendingModelDownloads;
+
+    impl ModelDownloads for PendingModelDownloads {
+        fn start(
+            &self,
+            _request: StartModelDownloadRequest,
+        ) -> BoxFuture<'_, Result<StartModelDownloadResponse, InventoryError>> {
+            Box::pin(async { Ok(StartModelDownloadResponse { download: None }) })
+        }
+
+        fn list(&self) -> BoxFuture<'_, Result<ModelDownloadsResponse, InventoryError>> {
+            Box::pin(async {
+                Ok(ModelDownloadsResponse {
+                    downloads: Vec::new(),
+                })
+            })
+        }
+
+        fn cancel(
+            &self,
+            id: &ModelDownloadId,
+        ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+            let id = id.0.clone();
+            Box::pin(async move { Err(InventoryError::NotFound(id)) })
+        }
+
+        fn acknowledge_failure(
+            &self,
+            id: &ModelDownloadId,
+        ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+            let id = id.0.clone();
+            Box::pin(async move { Err(InventoryError::NotFound(id)) })
+        }
+
+        fn watch(&self) -> BoxStream<'static, ModelDownloadsInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct PendingModelAssessments;
+
+    impl ModelAssessments for PendingModelAssessments {
+        fn snapshot(&self) -> BoxFuture<'_, Result<ModelAssessmentsSnapshot, InventoryError>> {
+            Box::pin(async {
+                Ok(ModelAssessmentsSnapshot {
+                    revision: 0,
+                    environment_id: magnitude_service_contracts::models::AssessmentEnvironmentId(
+                        "test".to_owned(),
+                    ),
+                    models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+                    measurement: magnitude_service_contracts::models::MeasurementState::Measured,
+                })
+            })
+        }
+
+        fn watch(&self) -> BoxStream<'static, ModelAssessmentsInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct BlockingModelCandidates {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    impl ModelCandidates for BlockingModelCandidates {
+        fn inspect_with_progress(
+            &self,
+            _request: CandidateInspectionRequest,
+            progress: CandidateInspectionProgressSink,
+        ) -> BoxFuture<'_, Result<CandidateInspection, InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                progress.report(CandidateInspectionProgress {
+                    phase: magnitude_service_contracts::models::CandidateInspectionPhase::ReadingHeaders {
+                        completed: 0,
+                        total: 1,
+                    },
+                    versions: Vec::new(),
+                });
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn drafters(
+            &self,
+            _request: DrafterCandidatesRequest,
+        ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn contexts(
+            &self,
+            _request: ContextCandidatesRequest,
+        ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn assess_candidate(
+            &self,
+            _candidate: ModelCandidate,
+        ) -> BoxFuture<'_, Result<ModelAssessment, InventoryError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_model_instance_aborts_with_503_and_drops_future_on_shutdown() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let controller = Arc::new(BlockingModelInstanceController {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+        let state = AppState::new()
+            .with_shutdown(shutdown_rx)
+            .with_model_controller(controller);
+        let router = test_app(state);
+
+        let started_wait = started.notified();
+        let dropped_wait = dropped.notified();
+        let task = tokio::spawn({
+            let router = router.clone();
+            async move {
+                send(
+                    router,
+                    json_request(
+                        "POST",
+                        "/api/v1/instances",
+                        json!({ "modelId": "hf:test/model/model-q4_k_m.gguf" }),
+                    ),
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), started_wait)
+            .await
+            .expect("ensure_resident must enter before shutdown");
+        shutdown_tx.send_replace(true);
+
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_millis(500), task)
+            .await
+            .expect("in-flight POST /api/v1/instances must abort promptly on shutdown")
+            .expect("handler task must not panic");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "server_shutting_down");
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "server is shutting down");
+        assert!(!ApiError::shutting_down().body.error.retryable);
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), dropped_wait)
+            .await
+            .expect("ensure_resident future must be dropped on shutdown");
+
+        // A request arriving after shutdown is already active must fail immediately with 503
+        // without even entering the controller.
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            send(
+                router,
+                json_request(
+                    "POST",
+                    "/api/v1/instances",
+                    json!({ "modelId": "hf:test/model/model-q4_k_m.gguf" }),
+                ),
+            ),
+        )
+        .await
+        .expect("post-shutdown request must return immediately");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "server_shutting_down");
+    }
+
+    #[tokio::test]
+    async fn blocking_management_handlers_abort_with_503_and_drop_futures_on_shutdown() {
+        for request in [
+            Request::post("/api/v1/models/hf:test%2Fmodel%2Fmodel-q4_k_m.gguf/load-plan")
+                .body(Body::empty())
+                .unwrap(),
+            Request::post("/api/v1/instances/instance-1/stop")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let started = Arc::new(tokio::sync::Notify::new());
+            let dropped = Arc::new(tokio::sync::Notify::new());
+            let controller = Arc::new(BlockingModelInstanceController {
+                started: Arc::clone(&started),
+                dropped: Arc::clone(&dropped),
+            });
+            let router = test_app(
+                AppState::new()
+                    .with_shutdown(shutdown_rx)
+                    .with_model_controller(controller),
+            );
+
+            let started_wait = started.notified();
+            let dropped_wait = dropped.notified();
+            let task = tokio::spawn(send(router, request));
+
+            tokio::time::timeout(std::time::Duration::from_millis(500), started_wait)
+                .await
+                .expect("handler must enter before shutdown");
+            shutdown_tx.send_replace(true);
+
+            let (status, body) = tokio::time::timeout(std::time::Duration::from_millis(500), task)
+                .await
+                .expect("blocking handler must abort promptly on shutdown")
+                .expect("handler task must not panic");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["code"], "server_shutting_down");
+
+            tokio::time::timeout(std::time::Duration::from_millis(500), dropped_wait)
+                .await
+                .expect("pending future must be dropped on shutdown");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_streams_terminate_cleanly_on_shutdown() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let controller = Arc::new(BlockingModelInstanceController {
+            started: Arc::new(tokio::sync::Notify::new()),
+            dropped: Arc::new(tokio::sync::Notify::new()),
+        });
+        let inspect_started = Arc::new(tokio::sync::Notify::new());
+        let inspect_dropped = Arc::new(tokio::sync::Notify::new());
+        let candidates = Arc::new(BlockingModelCandidates {
+            started: Arc::clone(&inspect_started),
+            dropped: Arc::clone(&inspect_dropped),
+        });
+        let router = test_app(
+            AppState::new()
+                .with_shutdown(shutdown_rx)
+                .with_model_controller(controller)
+                .with_model_domains(Arc::new(EmptyExplore), Arc::new(PendingLocalModels))
+                .with_model_downloads(Arc::new(PendingModelDownloads))
+                .with_model_assessments(Arc::new(PendingModelAssessments))
+                .with_model_candidates(candidates),
+        );
+
+        let events_response = router
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(events_response.status(), StatusCode::OK);
+        let events_body = tokio::spawn(async move {
+            events_response
+                .into_body()
+                .collect()
+                .await
+                .expect("events SSE stream must close cleanly")
+        });
+
+        let inspect_dropped_wait = inspect_dropped.notified();
+        let inspect_response = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/v1/candidates/inspect/stream",
+                json!({ "_tag": "Local", "path": "/model.gguf" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(inspect_response.status(), StatusCode::OK);
+        let inspect_body = tokio::spawn(async move {
+            inspect_response
+                .into_body()
+                .collect()
+                .await
+                .expect("inspect SSE stream must close cleanly")
+        });
+
+        // Give both SSE tasks a tick to begin polling their underlying streams.
+        tokio::task::yield_now().await;
+        shutdown_tx.send_replace(true);
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), events_body)
+            .await
+            .expect("/api/v1/events SSE stream must terminate promptly on shutdown")
+            .expect("events task must not panic");
+        let inspect_collected =
+            tokio::time::timeout(std::time::Duration::from_millis(500), inspect_body)
+                .await
+                .expect("/api/v1/candidates/inspect/stream must terminate promptly on shutdown")
+                .expect("inspect task must not panic");
+        let inspect_text = String::from_utf8(inspect_collected.to_bytes().to_vec()).unwrap();
+        assert!(inspect_text.contains("ReadingHeaders"));
+        tokio::time::timeout(std::time::Duration::from_millis(500), inspect_dropped_wait)
+            .await
+            .expect("in-flight inspection future must be dropped on shutdown");
     }
 }
