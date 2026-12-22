@@ -616,6 +616,19 @@
 .chat-chip-remove:hover { background: var(--magnitude-slate-200); color: var(--magnitude-slate-800); }
 [data-theme=dark] .chat-chip-remove:hover { background: var(--magnitude-slate-700); color: var(--magnitude-slate-100); }
 .chat-composer-stack { display: flex; flex-direction: column; }
+.chat-composer-stack[data-expanded=true] { flex: 1; min-height: 0; }
+.chat-composer[data-expanded=true] { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.chat-composer-input-row { display: flex; align-items: flex-start; gap: 4px; }
+.chat-composer[data-expanded=true] .chat-composer-input-row { flex: 1; min-height: 0; align-items: stretch; }
+.chat-composer-input-wrap { position: relative; flex: 1; min-width: 0; }
+.chat-composer[data-expanded=true] .chat-composer-input-wrap { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.chat-composer-expand { flex: none; align-self: flex-start; display: inline-flex; width: 26px; height: 26px; align-items: center; justify-content: center; border-radius: 6px; color: var(--quiet); opacity: .65; transition: opacity var(--speed), background-color var(--speed), color var(--speed); }
+.chat-composer-expand:is(:hover,:focus-visible),.chat-composer[data-expanded=true] .chat-composer-expand { opacity: 1; color: var(--ink); }
+.chat-composer-expand:hover { background: var(--hover); }
+.chat-composer :is(.chat-input,.chat-input-backdrop) { min-height: 56px; max-height: clamp(192px, 38vh, 380px); }
+.chat-composer[data-expanded=true] :is(.chat-input,.chat-input-backdrop) { flex: 1; min-height: 0; height: 100%; max-height: none; }
+.chat-column { max-width: var(--chat-max-width, 760px); }
+.chat-column-expanded { max-width: max(var(--chat-max-width, 760px), 1040px); }
 .chat-pending { display: flex; flex-direction: column; margin: 0 12px; border: 1px solid var(--magnitude-slate-300); border-bottom: none; border-radius: 10px 10px 0 0; background: var(--magnitude-slate-50); overflow: hidden; }
 [data-theme=dark] .chat-pending { border-color: var(--magnitude-slate-700); background: var(--magnitude-slate-900); }
 .chat-pending-row { display: flex; align-items: center; gap: 4px; padding: 4px 6px 4px 12px; font-size: 12.5px; color: var(--magnitude-slate-600); }
@@ -1118,8 +1131,8 @@
  .chat-scroll .chat-hover-group>.workspace-activity {margin-bottom:10px}
 
  .chat-hover-group>.whitespace-pre-wrap {background:var(--raised);border:1px solid var(--line)}
- [aria-label=Chat]:has(.chat-scroll .chat-mark) .chat-scroll {flex:0 1 150px}
- [aria-label=Chat]:has(.chat-scroll .chat-mark)>div:nth-child(2)>div:first-of-type {justify-content:center;padding-bottom:12vh}
+ [aria-label=Chat]:has(.chat-scroll .chat-mark):not(:has(.chat-composer[data-expanded=true])) .chat-scroll {flex:0 1 150px}
+ [aria-label=Chat]:has(.chat-scroll .chat-mark):not(:has(.chat-composer[data-expanded=true]))>div:nth-child(2)>div:first-of-type {justify-content:center;padding-bottom:12vh}
  .chat-scroll:has(.chat-mark)>div {min-height:0;padding:0}
  .chat-scroll .chat-mark {opacity:.86;width:54px;height:54px;flex:none}
  .chat-scroll>div:has(.workspace-welcome,.chat-skeleton-welcome) {flex-direction:column;gap:21px;justify-content:flex-end;padding-bottom:26px}
@@ -1154,6 +1167,10 @@
 .workspace-nav {width:var(--sidebar);position:absolute;inset:0 auto 0 0;overflow:clip;z-index:7}
 .workspace-nav+div {margin-left:var(--sidebar);transition:margin-left var(--slide)}
 .workspace-nav:is([inert],[data-drawer=true])+div {margin-left:0}
+.workspace-sidebar-resize {position:absolute;top:0;bottom:0;left:calc(var(--sidebar) - 4px);width:8px;z-index:9;cursor:col-resize;touch-action:none;-webkit-app-region:no-drag}
+.workspace-sidebar-resize:is(:hover,:focus-visible,:active)::before {content:"";display:block;height:100%;width:2px;margin:auto;background:var(--signal)}
+[data-resizing-sidebar=true] :is(.workspace-nav,.workspace-nav+div,.workspace-toggle) {transition:none!important}
+[data-resizing-sidebar=true] {user-select:none;cursor:col-resize}
 .workspace-strip {padding:0 var(--sidebar-inset) 14px;gap:4px;position:absolute;inset:0 0 0 auto;width:var(--sidebar);border-right:1px solid var(--line)}
 .workspace-nav .workspace-destination,.workspace-icon,.workspace-docs {
  display:flex;align-items:center;gap:10px;min-height:36px;padding:0 11px;line-height:1.3;font-weight:480;border-radius:8px;text-align:left;min-width:0

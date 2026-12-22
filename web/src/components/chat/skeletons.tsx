@@ -36,7 +36,7 @@ export function ModelPickerSkeleton() {
 export function ChatSkeleton({ startingService = false, stoppingService = false, existing = false }: { startingService?: boolean; stoppingService?: boolean; existing?: boolean }) {
   const label = stoppingService ? "Stopping Magnitude…" : startingService ? "Starting Magnitude…" : "Loading chat…"
   const composer = (
-    <div className="mx-auto w-full max-w-[760px] shrink-0 pb-4 pt-3">
+    <div className="chat-column mx-auto w-full shrink-0 pb-4 pt-3">
       <div className="chat-composer rounded-xl border border-slate-300 bg-white p-3 dark:border-slate-700 dark:bg-slate-850">
         <div className="min-h-14 select-none px-1 py-1 text-sm leading-6 text-slate-500 dark:text-slate-600">
           Ask Magnitude to do something…
@@ -97,7 +97,7 @@ export function ChatSkeleton({ startingService = false, stoppingService = false,
               </div>
             </div>
           ) : (
-            <div className="mx-auto max-w-[760px] space-y-8 pb-8 pt-7 pr-1">
+            <div className="chat-column mx-auto space-y-8 pb-8 pt-7 pr-1">
               <div className="ml-auto flex w-48 max-w-[88%] flex-col items-end">
                 <div className="w-full rounded-2xl bg-slate-150 px-4 py-3 dark:bg-slate-800">
                   <SkeletonLine className="h-6 text-sm" width="82%" />
@@ -122,7 +122,7 @@ export function ChatTranscriptSkeleton() {
   return (
     <LoadingRegion
       label="Loading conversation…"
-      className="mx-auto max-w-[760px] pb-8 pt-7 pr-1"
+      className="chat-column mx-auto pb-8 pt-7 pr-1"
       innerClassName="space-y-8"
     >
       <div className="ml-auto flex w-48 max-w-[88%] flex-col items-end">

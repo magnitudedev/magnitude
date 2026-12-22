@@ -15,6 +15,17 @@ import { Switch } from "./components/ui/switch"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select"
 import { usePanel } from "./components/panel/state"
 import {
+  CHAT_WIDTH_CSS,
+  MIN_SIDEBAR_WIDTH,
+  maxSidebarWidth,
+  resetWorkspaceLayout,
+  sidebarWidthFor,
+  useChatWidth,
+  useHasCustomLayout,
+  useSidebarWidth,
+  type ChatWidth,
+} from "./components/panel/widths"
+import {
   ArrowLeftIcon,
   ChatCircleIcon,
   PlusIcon,
@@ -25,6 +36,7 @@ import {
   GearSixIcon,
   HardDrivesIcon,
   LightningIcon,
+  PaletteIcon,
   SlidersIcon,
   WifiHighIcon,
   InfoIcon,
@@ -35,7 +47,7 @@ import {
   type Icon,
 } from "@phosphor-icons/react"
 import { CopyCommand } from "./components/copy-command"
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react"
+import { useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { Atom, Result, useAtomValue, useAtomSet, useAtomMount } from "@effect-atom/atom-react"
 import { Cause, Effect, Option } from "effect"
 import { type LocalModelsState, type ProviderModelId } from "@magnitudedev/sdk"
@@ -309,6 +321,24 @@ function ThemeRow() {
       {(["system", "light", "dark"] as const).map(value => { const Icon = value === "system" ? MonitorIcon : value === "light" ? SunIcon : MoonIcon
         return <Button key={value} size="sm" variant={appearance === value ? "secondary" : "ghost"} aria-pressed={appearance === value} disabled={saving.waiting} onClick={() => save(value)}><Icon />{value[0]!.toUpperCase() + value.slice(1)}</Button> })}
     </div>} />
+}
+function ChatWidthRow() {
+  const [chatWidth, saveChatWidth] = useChatWidth()
+  const options: ReadonlyArray<{ readonly value: ChatWidth; readonly label: string }> = [
+    { value: "standard", label: "Standard" },
+    { value: "wide", label: "Wide" },
+    { value: "full", label: "Full" },
+  ]
+  return <SettingsRow label="Chat width" hint="Maximum width of messages and the prompt composer." control={
+    <div className="inline-flex rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label="Chat width">
+      {options.map(({ value, label }) =>
+        <Button key={value} size="sm" variant={chatWidth === value ? "secondary" : "ghost"} aria-pressed={chatWidth === value} onClick={() => saveChatWidth(value)}>{label}</Button>)}
+    </div>} />
+}
+function ResetLayoutRow() {
+  const hasCustom = useHasCustomLayout()
+  return <SettingsRow label="Reset layout" hint="Restore default chat width and panel sizes." control={
+    <Button size="sm" variant="outline" disabled={!hasCustom} onClick={resetWorkspaceLayout}>Reset</Button>} />
 }
 function LaunchAtLoginRow() {
   const { remote } = useRemoteAccess()
@@ -644,9 +674,10 @@ function SignOutRow() {
     alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title="Couldn’t sign out" description="Check that this device can still reach Magnitude, then try again." /> : undefined}
     control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>Sign out</Button>} />
 }
-type SettingsTab = "general" | "chat" | "skills" | "storage" | "network" | "usage" | "about"
+type SettingsTab = "general" | "appearance" | "chat" | "skills" | "storage" | "network" | "usage" | "about"
 const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly label: string; readonly icon: Icon }> = [
   { key: "general", label: "General", icon: SlidersIcon },
+  { key: "appearance", label: "Appearance", icon: PaletteIcon },
   { key: "chat", label: "Chat", icon: ChatCircleIcon },
   { key: "skills", label: "Skills", icon: LightningIcon },
   { key: "storage", label: "Storage", icon: HardDrivesIcon },
@@ -716,7 +747,8 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             description="Try again, or switch to another Settings section."
             actionLabel="Try again"
           >
-            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
+            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
+            {tab === "appearance" && <><SettingsGroup label="Theme"><ThemeRow /></SettingsGroup><SettingsGroup label="Layout"><ChatWidthRow /><ResetLayoutRow /></SettingsGroup></>}
             {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
             {tab === "skills" && <SkillsSettings onOpenChat={() => navigate("chat")} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
@@ -832,14 +864,69 @@ function subscribeResize(update: () => void) {
   return () => window.removeEventListener("resize", update)
 }
 
+/** The sidebar's right edge: drag it, double-click to reset, or use arrow keys to adjust the sidebar width. */
+function SidebarResizeHandle({
+  width,
+  max,
+  onResize,
+  onReset,
+  onResizingChange,
+}: {
+  width: number
+  max: number
+  onResize: (width: number) => void
+  onReset: () => void
+  onResizingChange: (resizing: boolean) => void
+}) {
+  const clamp = (next: number) => Math.min(Math.max(MIN_SIDEBAR_WIDTH, next), max)
+  return (
+    <div
+      className="workspace-sidebar-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sidebar"
+      aria-valuemin={MIN_SIDEBAR_WIDTH}
+      aria-valuemax={max}
+      aria-valuenow={Math.round(width)}
+      tabIndex={0}
+      onDoubleClick={onReset}
+      onPointerDown={(event) => {
+        event.preventDefault()
+        const startX = event.clientX
+        const startWidth = width
+        onResizingChange(true)
+        const move = (moved: PointerEvent) => onResize(clamp(startWidth + moved.clientX - startX))
+        const up = () => {
+          onResizingChange(false)
+          window.removeEventListener("pointermove", move)
+          window.removeEventListener("pointerup", up)
+          window.removeEventListener("pointercancel", up)
+        }
+        window.addEventListener("pointermove", move)
+        window.addEventListener("pointerup", up)
+        window.addEventListener("pointercancel", up)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowRight") { event.preventDefault(); onResize(clamp(width + 24)) }
+        if (event.key === "ArrowLeft") { event.preventDefault(); onResize(clamp(width - 24)) }
+      }}
+    />
+  )
+}
+
 export function AppShell({ page, navigate, platform, serviceState, footer, children, covered = false }: { page: MainPage; covered?: boolean; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState; footer?: ReactNode; children: ReactNode }) {
   const [panel] = usePanel()
   const width = useSyncExternalStore(subscribeResize, () => window.innerWidth, () => 1120)
   const narrow = width < 720 || (page === "chat" && panel.open && width < (platform === "win32" ? 980 : 925))
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
+  const [preferredSidebar, saveSidebar] = useSidebarWidth()
+  const [chatWidth] = useChatWidth()
+  const [resizingSidebar, setResizingSidebar] = useState(false)
   useEffect(() => { if (!narrow) setDrawer(false) }, [narrow])
   const hidden = narrow ? !drawer : collapsed
+  const effectiveSidebar = sidebarWidthFor(preferredSidebar, width)
+  const sidebarMax = maxSidebarWidth(width)
   const pending = useSidebarUpdate().update._tag !== "None"
   const label = hidden ? (pending ? "Expand sidebar, update available" : "Expand sidebar") : "Collapse sidebar"
   const select = useAtomSet(selectedSession)
@@ -850,9 +937,13 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
       <Glyph size={18} weight={page === target ? "fill" : "regular"} />{name}
     </button>
   )
-  return <div className="relative flex h-screen overflow-hidden font-sans" onKeyDown={event => {
-    if (drawer && event.key === "Escape") setDrawer(false)
-  }}>
+  return <div
+    className="relative flex h-screen overflow-hidden font-sans"
+    data-resizing-sidebar={resizingSidebar || undefined}
+    style={{ "--sidebar": `${effectiveSidebar}px`, "--chat-max-width": CHAT_WIDTH_CSS[chatWidth] } as CSSProperties}
+    onKeyDown={event => {
+      if (drawer && event.key === "Escape") setDrawer(false)
+    }}>
     {narrow && drawer && <button aria-label="Dismiss navigation" className="absolute inset-0 z-[6] bg-black/40" onClick={() => setDrawer(false)} />}
     <nav id="workspace-sidebar" className="workspace-nav" data-drawer={narrow} aria-label="Workspace" inert={hidden} aria-hidden={hidden}>
       <div className="workspace-strip">
@@ -880,6 +971,15 @@ export function AppShell({ page, navigate, platform, serviceState, footer, child
       </div>
       {footer}
     </div>
+    {!hidden && !narrow && (
+      <SidebarResizeHandle
+        width={effectiveSidebar}
+        max={sidebarMax}
+        onResize={saveSidebar}
+        onReset={() => saveSidebar(null)}
+        onResizingChange={setResizingSidebar}
+      />
+    )}
     {/* Electron applies drag regions in document order. Keep this hit area after both title bars. */}
     <button className="workspace-toggle workspace-icon" title={label} aria-label={label} aria-expanded={!hidden}
       aria-controls="workspace-sidebar" onClick={() => narrow ? setDrawer(!drawer) : setCollapsed(!collapsed)}>

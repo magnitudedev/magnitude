@@ -1,10 +1,10 @@
-import { useRef, useState, type ReactNode } from "react"
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Option } from "effect"
 import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
 import type { ContextUsage, MentionCandidate, PendingMessage, RawMentionOccurrence, RawMessageUpload, Skill } from "@magnitudedev/sdk"
 import { type PendingUpload, type SessionDraft, uploadProblem, useAgentClient } from "@magnitudedev/client-common"
-import { ArrowLeftIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
+import { ArrowLeftIcon, ArrowsInSimpleIcon, ArrowsOutSimpleIcon, ArrowUpIcon, CircleNotchIcon, FileIcon, FolderIcon, LightningIcon, MagnifyingGlassIcon, PaperPlaneRightIcon, PencilSimpleIcon, PlusIcon, SquareIcon } from "@phosphor-icons/react"
 import { Popover } from "@base-ui/react/popover"
 import { FolderPicker, choosePath, useNativeOpenPath } from "../folder-picker"
 import { Button } from "../ui/button"
@@ -175,6 +175,8 @@ export function Composer({
   controls,
   inputRef,
   notify,
+  expanded = false,
+  onToggleExpanded,
 }: {
   cwd: string
   draft: SessionDraft
@@ -194,6 +196,8 @@ export function Composer({
   controls: ReactNode
   inputRef: React.RefObject<HTMLTextAreaElement | null>
   notify: (text: string) => void
+  expanded?: boolean
+  onToggleExpanded?: () => void
 }) {
   const client = useAgentClient()
   const files = useRef<HTMLInputElement>(null)
@@ -204,6 +208,7 @@ export function Composer({
   const skillOptions: ReadonlyArray<Skill> = skillQuery === undefined ? [] : matchingSkills(skills, skillQuery.query).slice(0, 8)
   const backdrop = useRef<HTMLDivElement>(null)
   const [dragging, setDragging] = useState(false)
+  const [grown, setGrown] = useState(false)
   const openInPanel = useOpenInPanel()
   const candidatesResult = useAtomValue(
     mention !== undefined
@@ -304,8 +309,31 @@ export function Composer({
     commitDraft({ ...draft, text: inserted.text, mentions: [...shiftMentions(draft.text, inserted.text, draft.mentions), inserted.mention] }, inserted.caret)
   }
 
+  // Auto-grow the textarea cleanly to fit content in normal mode, and fill the pane in expanded mode.
+  useLayoutEffect(() => {
+    const node = inputRef.current
+    if (!node) return
+    const sync = () => {
+      if (expanded) {
+        node.style.height = ""
+      } else {
+        node.style.height = "auto"
+        const base = parseFloat(getComputedStyle(node).minHeight) || 56
+        const height = node.scrollHeight
+        node.style.height = `${height}px`
+        setGrown(height > base + 2)
+      }
+      if (backdrop.current) backdrop.current.scrollTop = node.scrollTop
+    }
+    sync()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(sync)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [draft.text, expanded, inputRef])
+
   return (
-    <div className="chat-composer-stack">
+    <div className="chat-composer-stack" data-expanded={expanded || undefined}>
       {pending.length > 0 && (
         <div className="chat-pending" aria-label="Queued messages">
           {pending.map((message) => (
@@ -332,6 +360,7 @@ export function Composer({
         }}
         data-dragging={dragging}
         data-attached={pending.length > 0}
+        data-expanded={expanded || undefined}
         className="chat-composer rounded-xl border border-slate-300 bg-white p-3 transition-colors dark:border-slate-700 dark:bg-slate-850"
       >
         {(draft.uploads.length > 0 || draft.saved.length > 0) && (
@@ -353,7 +382,8 @@ export function Composer({
             ))}
           </div>
         )}
-        <div className="relative">
+        <div className="chat-composer-input-row">
+          <div className="chat-composer-input-wrap">
           {skillOptions.length > 0 && (
             <div role="listbox" aria-label="Skills" className="chat-mention-menu">
               {skillOptions.map((skill, index) => (
@@ -394,7 +424,7 @@ export function Composer({
               ))}
             </div>
           )}
-          <div ref={backdrop} aria-hidden="true" className="chat-input-backdrop max-h-48 min-h-14 px-1 py-1 text-sm leading-6">
+          <div ref={backdrop} aria-hidden="true" className="chat-input-backdrop p-1 text-sm leading-6">
             {mentionSegments(draft.text, draft.mentions).map((segment, index) => segment.mention
               ? <span key={segment.mention.occurrenceId} className="chat-input-mention" data-kind={segment.mention.attachment.type === "mention_skill" ? "skill" : "file"}>{segment.text}</span>
               : <span key={`text-${index}`}>{segment.text}</span>)}
@@ -461,13 +491,44 @@ export function Composer({
                 if (event.key === "Enter" || event.key === "Tab") { event.preventDefault(); choose(selected); return }
                 if (event.key === "Escape") { event.preventDefault(); setMention(undefined); return }
               }
+              if (onToggleExpanded && (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "e" && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                onToggleExpanded()
+                return
+              }
+              if (expanded && onToggleExpanded && event.key === "Escape" && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                onToggleExpanded()
+                return
+              }
               if (submitsChatMessage(event.key, event.shiftKey, event.nativeEvent.isComposing, event.keyCode)) {
                 event.preventDefault()
                 onSubmit()
               }
             }}
-            className="chat-input relative block max-h-48 min-h-14 w-full resize-none bg-transparent px-1 py-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
+            className="chat-input relative block w-full resize-none bg-transparent p-1 text-sm leading-6 outline-none dark:placeholder:text-slate-500"
           />
+          </div>
+          {onToggleExpanded && (expanded || grown) && (
+            <ActionTooltip
+              side="top"
+              label={expanded ? "Collapse editor (Esc)" : "Expand editor"}
+              trigger={
+                <button
+                  type="button"
+                  className="chat-composer-expand"
+                  aria-label={expanded ? "Collapse prompt editor" : "Expand prompt editor"}
+                  aria-expanded={expanded}
+                  onClick={() => {
+                    onToggleExpanded()
+                    inputRef.current?.focus()
+                  }}
+                >
+                  {expanded ? <ArrowsInSimpleIcon size={15} /> : <ArrowsOutSimpleIcon size={15} />}
+                </button>
+              }
+            />
+          )}
         </div>
         <div className="mt-3 flex items-end justify-between gap-2">
           <div className="flex shrink-0 items-center">

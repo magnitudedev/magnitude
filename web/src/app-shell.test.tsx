@@ -19,6 +19,10 @@ describe("AppShell", () => {
       expect(html).toMatch(/<nav [^>]+>.*<svg.*<\/svg>New Chat<\/button>.*aria-label="Chat".*<\/nav>/)
       expect(html).toContain('aria-controls="workspace-sidebar"')
       expect(html).toContain('id="workspace-sidebar"')
+      expect(html).toContain('</nav><div class="flex min-h-0 min-w-0 flex-1 flex-col"')
+      expect(html).toContain('aria-label="Resize sidebar"')
+      expect(html.indexOf('aria-label="Resize sidebar"')).toBeGreaterThan(html.indexOf("</main>"))
+      expect(html).toContain("--chat-max-width:760px")
       for (const label of ["Chat", "Models", "Connections", "Settings"]) expect(html).toContain('aria-label="' + label + '"')
       expect(html).not.toContain(">Docs<")
     }
