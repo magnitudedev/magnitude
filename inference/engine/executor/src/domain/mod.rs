@@ -5067,6 +5067,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         self.attach_reclaimers();
     }
 
+    #[cfg(test)]
+    pub(super) fn set_test_prefill_idle_class_bytes(&mut self, bytes: u64) {
+        Rc::get_mut(&mut self.execution)
+            .expect("test domain holds unique execution plan")
+            .set_test_prefill_idle_class_bytes(bytes);
+    }
+
     #[cfg(any(test, feature = "fixtures"))]
     pub fn with_family_mut<R>(&mut self, f: impl FnOnce(&mut F) -> R) -> R {
         self.detach_reclaimers();

@@ -3472,6 +3472,13 @@ impl ExecutionPlan {
         &self.load
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_prefill_idle_class_bytes(&mut self, bytes: u64) {
+        if let Some(bank) = self.load.bank.as_mut() {
+            bank.prefill_idle_class_bytes = bytes;
+        }
+    }
+
     pub fn programs(&self) -> &ProgramPlan {
         &self.programs
     }

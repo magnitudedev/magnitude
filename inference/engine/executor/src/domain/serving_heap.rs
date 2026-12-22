@@ -3718,15 +3718,34 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         prefill_reserve.saturating_sub(held_prefill)
     }
 
-    /// Elastic partial-bank growth above `yielded_bank_slots` that expanded
-    /// into a runtime-yielded drafter's footprint and can be reclaimed
-    /// synchronously when restoring the drafter.
+    /// Reclaimable elastic partial-bank bytes above the bank's floor once the
+    /// partial bank has grown strictly past `yielded_bank_slots` (proving the
+    /// pressure event cleared and elastic bank growth expanded into the freed
+    /// headroom), capped at `max_reclaim` (typically
+    /// `drafter_bytes + extra_prefill_reserve`).
+    ///
+    /// Crediting elastic slots above `floor` (rather than only slots above
+    /// `yielded_bank_slots`) up to `drafter_bytes + extra_prefill_reserve`
+    /// handles both:
+    /// - discrete GPUs where the elastic partial bank fills all headroom up to
+    ///   `bank_hold_ceiling`, absorbing both the yielded drafter footprint and
+    ///   any unallocated `extra_prefill_reserve()`, and
+    /// - transient over-ceiling pressure spikes where yield happened with
+    ///   `held_before > bank_hold_ceiling`, capping post-yield bank growth
+    ///   below `drafter_bytes + extra_prefill_reserve` even though pressure
+    ///   cleared and the partial bank holds ample elastic slots above `floor`.
+    ///
+    /// Capping at `drafter_bytes + extra_prefill_reserve` preserves zero
+    /// oscillation under standing non-bank pressure: whenever
+    /// `held_now - cheap_non_bank > limit`, `(held_now - cheap - R) + drafter_bytes
+    /// > limit - extra_prefill_reserve` for every
+    /// `R <= drafter_bytes + extra_prefill_reserve`.
     ///
     /// Returns `0` for unbanked loads, `Whole` (`RunStage::Resident`) banks
     /// (never smash `Whole` back to `Partial`), or banks that have not grown
     /// above `yielded_bank_slots`.
-    fn elastic_bank_growth_since_yield(&self, drafter_bytes: u64) -> u64 {
-        if drafter_bytes == 0 {
+    fn elastic_bank_growth_since_yield(&self, max_reclaim: u64) -> u64 {
+        if max_reclaim == 0 {
             return 0;
         }
         let Some(bank) = self.family.expert_bank() else {
@@ -3736,13 +3755,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             return 0;
         }
         let current_slots = bank.slots();
-        let growth = match self.expert_bank_plan() {
+        let elastic_above_floor = match self.expert_bank_plan() {
             Some(plan) => {
+                let floor = plan.floor();
                 let current = current_slots.min(plan.ceiling);
                 let base = self
                     .drafter_yield
                     .yielded_bank_slots
-                    .max(plan.floor())
+                    .max(floor)
                     .min(plan.ceiling);
                 if current <= base {
                     return 0;
@@ -3751,7 +3771,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     plan.resident_charge(slots)
                         .expect("invariant violated: a bank plan charges every size within its ceiling")
                 };
-                charge(current).saturating_sub(charge(base))
+                charge(current).saturating_sub(charge(floor))
             }
             None => {
                 let Ok(targets) = bank.targets() else {
@@ -3763,21 +3783,24 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 else {
                     return 0;
                 };
+                let floor = target.shape.floor_slots();
                 let ceiling = target.shape.saturation_slots();
                 let current = current_slots.min(ceiling);
                 let base = self
                     .drafter_yield
                     .yielded_bank_slots
-                    .max(target.shape.floor_slots())
+                    .max(floor)
                     .min(ceiling);
                 if current <= base {
                     return 0;
                 }
-                (target.charge)(current).saturating_sub((target.charge)(base))
+                (target.charge)(current).saturating_sub((target.charge)(floor))
             }
         };
         let est = self.resources.ledgers().device().estimate();
-        growth.min(est.cache_of(CacheKind::Bank)).min(drafter_bytes)
+        elastic_above_floor
+            .min(est.cache_of(CacheKind::Bank))
+            .min(max_reclaim)
     }
 
     /// Before `try_bind_component(ReservationLane::Head)` calls `claim_growth`,
@@ -3887,15 +3910,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             est.budget()
         };
         let limit = est.cap().map_or(base_ceiling, |cap| base_ceiling.min(cap));
+        let extra_prefill = self.extra_prefill_reserve();
+        let max_bank_reclaim = drafter_bytes.saturating_add(extra_prefill);
         let cheap_releasable = est
             .releasable_spare()
             .saturating_add(est.cache_of(CacheKind::Table))
-            .saturating_add(self.elastic_bank_growth_since_yield(drafter_bytes));
+            .saturating_add(self.elastic_bank_growth_since_yield(max_bank_reclaim));
         let needed_after = est
             .held_now()
             .saturating_sub(cheap_releasable)
             .saturating_add(drafter_bytes);
-        needed_after <= limit.saturating_sub(self.extra_prefill_reserve())
+        needed_after <= limit.saturating_sub(extra_prefill)
     }
 
     /// Open a pending runtime-yield restore or backed-off re-probe window at
@@ -3936,8 +3961,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return;
             }
         }
-        let restore_bank_reclaim =
-            self.elastic_bank_growth_since_yield(self.drafter_restore_bytes());
+        let restore_bank_reclaim = self.elastic_bank_growth_since_yield(
+            self.drafter_restore_bytes()
+                .saturating_add(self.extra_prefill_reserve()),
+        );
         self.drafter_yield
             .open_reprobe(decode_steps, restore_bank_reclaim, counterfactual_revert);
         tracing::info!(

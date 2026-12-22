@@ -6475,3 +6475,493 @@ fn unhit_turn1_prefix_does_not_evict_live_resident_expert_bank() {
         drop(head_fixture);
         let _ = std::fs::remove_dir_all(directory);
     }
+
+    /// Regression test for live 12 GB `#789` Run 1 gap:
+    /// When a banked model has `prefill_idle_class_bytes > 0` while idle
+    /// short turns hold a smaller `IdleClass` (`extra_prefill_reserve() > 0`),
+    /// an elastic partial bank on a discrete GPU expands right up to
+    /// `bank_hold_ceiling` — absorbing BOTH the yielded drafter footprint AND
+    /// the unallocated `extra_prefill_reserve()` headroom.
+    ///
+    /// Verify:
+    /// 1. `drafter_fits_without_pressure()` credits elastic bank bytes up to
+    ///    `drafter_bytes + extra_prefill_reserve()` and returns `true`.
+    /// 2. `maybe_open_drafter_reprobe_at_idle()` opens re-probe with
+    ///    `restore_bank_reclaim_bytes >= drafter_bytes + extra_prefill_reserve()`.
+    /// 3. Restoring the parked drafter via `bind_component(ReservationLane::Head)`
+    ///    reclaims `Bank` first so `held_now <= limit - extra_prefill_reserve()`,
+    ///    `IdleClass` and `Prefix` suffer ZERO evictions, and the immediate next
+    ///    flight boundary does not re-yield the drafter.
+    #[test]
+    fn pressure_yielded_drafter_restores_with_extra_prefill_reserve_when_partial_bank_fills_ceiling() {
+        use super::RUNTIME_YIELD_REPROBE_BASE_STEPS;
+        use crate::domain::{ProgramFamily as _, ReservationLane};
+        use crate::domain::fixtures::{
+            banked_routed_drafted_fixture, loaded, misses_uniform_layers, price_growth,
+        };
+        use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("issue-789-extra-prefill-reserve-restore");
+        let (mut domain, mut bindings) = banked_routed_drafted_fixture(8192, 4, 16, 4);
+        let row = bank_row(&domain);
+        let unified_ledgers = domain.resources.ledgers().clone();
+        let ledger = unified_ledgers.device().clone();
+        let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.set_test_ledgers(split_ledgers);
+
+        domain.bind_component(ReservationLane::Head).unwrap();
+        price_growth(&mut domain, &mut bindings, misses_uniform_layers(4, 16, 10));
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0);
+        assert!(domain.drafter_is_runtime_yieldable());
+
+        // Warm small `IdleClass` + retained `Prefix`, and configure a larger
+        // planned `prefill_idle_class_bytes` so `extra_prefill_reserve() > 0`.
+        let gs_bytes = (drafter_bytes / 2).max(4096);
+        let prefix_bytes = (drafter_bytes / 4).max(4096);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = gs_bytes;
+        });
+        let warm_op = crate::operation::Operation::Forward {
+            request: crate::operation::RequestId::admitted(),
+            kind: crate::operation::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[warm_op]).unwrap();
+        domain.close_group().unwrap();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let prefix_cache = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix cache fits");
+        prefix_cache.value(Value::NONE);
+
+        let extra_prefill_target = drafter_bytes.saturating_mul(2);
+        let held_idle = domain.idle_class.bytes();
+        domain.set_test_prefill_idle_class_bytes(held_idle.saturating_add(extra_prefill_target));
+        assert_eq!(domain.extra_prefill_reserve(), extra_prefill_target);
+
+        domain.served.borrow_mut().decode_steps = 100;
+        domain.value_cache(None).unwrap();
+        assert!(ledger.estimate().graph_slots_yield_to_bank());
+        assert!(ledger.estimate().prefix_yields_to_bank());
+
+        let fill_to_leave_below_ceiling = |keep_below_ceiling: u64| {
+            let est = ledger.estimate();
+            let ceiling = est.bank_hold_ceiling();
+            let limit = est.cap().map_or(ceiling, |cap| ceiling.min(cap));
+            let room = limit.saturating_sub(est.held_now());
+            let take = room.saturating_sub(keep_below_ceiling);
+            assert!(
+                take > 0,
+                "fixture must have headroom to shape ceiling (room={room}, keep={keep_below_ceiling})"
+            );
+            ledger
+                .change(|keeping| {
+                    ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, take)
+                })
+                .expect("filler claim fits")
+        };
+
+        let start = Instant::now();
+        let slots_at_yield = domain.family.expert_bank().unwrap().slots();
+        let held_before = ledger.estimate().held_now();
+        let tight_total = held_before.saturating_sub((drafter_bytes / 2).max(1));
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(tight_total, 0, NO_LAG),
+        );
+        let _ = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(domain.drafter_is_runtime_yielded());
+        assert!(domain.drafter_yield.pressure_yielded);
+        assert_eq!(domain.drafter_yield.yielded_bank_slots, slots_at_yield);
+        assert!(domain.head_component.is_parked());
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+
+        // Clear pressure and grow partial bank strictly past `yielded_bank_slots`,
+        // then pin `held_now` right at `bank_hold_ceiling` (0 free room).
+        crate::domain::fixtures::clock(&domain).set(60_000_000_000);
+        domain
+            .memory
+            .borrow()
+            .settled_read_after(domain.resources.ledgers(), true);
+        let growth_slots = 4u64;
+        let growth_filler = fill_to_leave_below_ceiling(growth_slots * row);
+        assert_eq!(
+            domain
+                .follow_cache_targets(&mut bindings, wake(), wake())
+                .unwrap(),
+            Followed::Grew(BankStep::Begun(crate::planning::BankTier::Bank)),
+        );
+        while domain.advance_expert_bank(wake()).unwrap().is_none() {}
+        let slots_after_growth = domain.family.expert_bank().unwrap().slots();
+        assert!(
+            slots_after_growth > slots_at_yield
+                && !domain.is_bank_whole_resident(domain.family.expert_bank().unwrap()),
+            "bank must grow strictly past yielded_bank_slots ({slots_at_yield}) while remaining partial (got {slots_after_growth})"
+        );
+        drop(growth_filler);
+
+        let pinned_at_ceiling = fill_to_leave_below_ceiling(0);
+        domain.value_cache(None).unwrap();
+        assert_eq!(
+            ledger.estimate().held_now(),
+            ledger.estimate().bank_hold_ceiling(),
+            "precondition: partial bank absorbed headroom right up to bank_hold_ceiling"
+        );
+
+        let extra_prefill = domain.extra_prefill_reserve();
+        assert_eq!(extra_prefill, extra_prefill_target);
+        assert!(
+            domain.drafter_fits_without_pressure(),
+            "elastic partial-bank growth must satisfy drafter_fits_without_pressure even when extra_prefill_reserve ({extra_prefill}) > 0"
+        );
+
+        domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(
+            !domain.drafter_is_runtime_yielded(),
+            "idle boundary must open re-probe when partial bank absorbed drafter + extra_prefill_reserve"
+        );
+        let expected_reclaim = drafter_bytes.saturating_add(extra_prefill);
+        assert!(
+            domain.drafter_yield.restore_bank_reclaim_bytes >= expected_reclaim,
+            "restore_bank_reclaim_bytes ({}) must cover drafter_bytes + extra_prefill_reserve ({expected_reclaim})",
+            domain.drafter_yield.restore_bank_reclaim_bytes
+        );
+
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.family.head_is_bound());
+        assert!(!domain.head_component.is_parked());
+        assert_eq!(host_ledger.estimate().committed(), 0);
+        assert!(
+            domain.family.expert_bank().unwrap().slots() < slots_after_growth,
+            "restore must shrink partial bank first"
+        );
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+        assert!(domain.idle_class.held_places().is_some());
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes, 0);
+        let est_after = ledger.estimate();
+        let limit_after = est_after
+            .cap()
+            .map_or(est_after.bank_hold_ceiling(), |cap| est_after.bank_hold_ceiling().min(cap));
+        assert!(
+            est_after.held_now() <= limit_after.saturating_sub(domain.extra_prefill_reserve()),
+            "held_now ({}) must land at or below limit - extra_prefill_reserve ({})",
+            est_after.held_now(),
+            limit_after.saturating_sub(domain.extra_prefill_reserve()),
+        );
+
+        let _ = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+
+        drop(pinned_at_ceiling);
+        drop(prefix_cache);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Regression test for live 12 GB `#789` Run 3 gap:
+    /// When pressure yield occurred during a transient spike with
+    /// `held_before > bank_hold_ceiling`, post-yield partial-bank growth back
+    /// up to `bank_hold_ceiling` can be strictly smaller than
+    /// `drafter_bytes + extra_prefill_reserve()` (`current_slots > yielded_bank_slots`
+    /// by only a small delta), while the partial bank still holds ample elastic
+    /// slots above `plan.floor()`.
+    ///
+    /// Verify:
+    /// 1. Under standing non-bank pressure (`held_now > limit`), even with
+    ///    `extra_prefill_reserve() > 0` and ample elastic slots above `floor`,
+    ///    `drafter_fits_without_pressure()` stays `false` (zero oscillation).
+    /// 2. Once pressure clears (`held_now <= limit`) and the bank grew modestly
+    ///    past `yielded_bank_slots` (`growth < drafter_bytes + extra_prefill_reserve`),
+    ///    crediting elastic slots above `floor` up to
+    ///    `drafter_bytes + extra_prefill_reserve()` lets `maybe_open_drafter_reprobe_at_idle()`
+    ///    open and `bind_component(ReservationLane::Head)` restore cleanly without
+    ///    evicting `IdleClass` or `Prefix`.
+    #[test]
+    fn pressure_yielded_drafter_restores_after_over_ceiling_yield_with_modest_bank_growth_above_floor() {
+        use super::RUNTIME_YIELD_REPROBE_BASE_STEPS;
+        use crate::domain::{ProgramFamily as _, ReservationLane};
+        use crate::domain::fixtures::{
+            banked_routed_drafted_fixture, loaded, misses_uniform_layers, price_growth,
+        };
+        use crate::memory::ledger::{CacheKind, CommittedKind, Reclaim, Value};
+
+        let (directory, _, mut head_fixture, _) =
+            loaded::drafted("issue-789-over-ceiling-modest-growth-restore");
+        // Start with 8 elastic slots above `floor` (out of 32 max) so bank
+        // holds ample reclaimable slots above `floor` even after modest
+        // post-yield growth.
+        let (mut domain, mut bindings) = banked_routed_drafted_fixture(8192, 4, 32, 8);
+        let row = bank_row(&domain);
+        let unified_ledgers = domain.resources.ledgers().clone();
+        let ledger = unified_ledgers.device().clone();
+        let (split_ledgers, host_ledger) = unified_ledgers.with_split_host_store(1 << 30, 1 << 30);
+
+        domain.detach_reclaimers();
+        head_fixture.detach_reclaimers();
+        std::mem::swap(&mut domain.head_component, &mut head_fixture.head_component);
+        domain.family.head_bound.set(false);
+        domain.attach_reclaimers();
+        domain.set_test_ledgers(split_ledgers);
+
+        domain.bind_component(ReservationLane::Head).unwrap();
+        price_growth(&mut domain, &mut bindings, misses_uniform_layers(4, 32, 10));
+        let drafter_bytes = domain
+            .head_component
+            .resident_device_bytes(&ledger.store());
+        assert!(drafter_bytes > 0);
+
+        let gs_bytes = (drafter_bytes / 2).max(4096);
+        let prefix_bytes = (drafter_bytes / 4).max(4096);
+        domain.with_family_mut(|f| {
+            f.prefill_arena_bytes = gs_bytes;
+        });
+        let warm_op = crate::operation::Operation::Forward {
+            request: crate::operation::RequestId::admitted(),
+            kind: crate::operation::WorkKind::Prefill,
+            tokens: vec![crate::TokenId(1); 64],
+            position: 0,
+            conditioning: None,
+            demand: crate::batching::Demand::NONE,
+            select: Vec::new(),
+            front: Vec::new(),
+            prime: None,
+            chain: None,
+            committed: 64,
+        };
+        domain.open_group(&mut bindings, &[warm_op]).unwrap();
+        domain.close_group().unwrap();
+        ledger.reclaim_kinds(
+            u64::MAX,
+            crate::memory::ledger::ReliefBoundary::Idle,
+            |kind| kind == CacheKind::Spare,
+        );
+        let prefix_cache = ledger
+            .cache(CacheKind::Prefix, prefix_bytes, Reclaim::Unbacked)
+            .expect("prefix cache fits");
+        prefix_cache.value(Value::NONE);
+
+        // Configure `extra_prefill_reserve` so `+1` slot of growth is strictly
+        // smaller than `drafter_bytes + extra_prefill_reserve`, while the full
+        // elastic band above `floor` easily covers it.
+        let slots_at_yield = domain.family.expert_bank().unwrap().slots();
+        let (plan_floor, plan_one_slot, plan_above_floor) = {
+            let plan = domain.expert_bank_plan().unwrap();
+            let floor = plan.floor();
+            let one = plan
+                .resident_charge(slots_at_yield + 1)
+                .unwrap()
+                .saturating_sub(plan.resident_charge(slots_at_yield).unwrap());
+            let above = plan
+                .resident_charge(slots_at_yield + 1)
+                .unwrap()
+                .saturating_sub(plan.resident_charge(floor).unwrap());
+            (floor, one, above)
+        };
+        let extra_prefill_target = plan_one_slot.saturating_mul(4).max(drafter_bytes.saturating_mul(2));
+        let total_needed = drafter_bytes.saturating_add(extra_prefill_target);
+        assert!(
+            plan_one_slot.saturating_mul(2) < total_needed,
+            "precondition: modest 1-2 slot planned growth ({}) must be strictly smaller than drafter + extra_prefill ({total_needed})",
+            plan_one_slot.saturating_mul(2),
+        );
+        assert!(
+            plan_above_floor >= total_needed && ledger.estimate().cache_of(CacheKind::Bank) >= total_needed,
+            "precondition: elastic slots above floor ({plan_above_floor} plan / {} bank cache) must cover {total_needed}",
+            ledger.estimate().cache_of(CacheKind::Bank),
+        );
+        domain.set_test_prefill_idle_class_bytes(
+            domain.idle_class.bytes().saturating_add(extra_prefill_target),
+        );
+        assert_eq!(domain.extra_prefill_reserve(), extra_prefill_target);
+
+        domain.served.borrow_mut().decode_steps = 100;
+        domain.value_cache(None).unwrap();
+        assert!(ledger.estimate().graph_slots_yield_to_bank());
+        assert!(ledger.estimate().prefix_yields_to_bank());
+
+        let fill_to_leave_below_ceiling = |keep_below_ceiling: u64| {
+            let est = ledger.estimate();
+            let ceiling = est.bank_hold_ceiling();
+            let limit = est.cap().map_or(ceiling, |cap| ceiling.min(cap));
+            let room = limit.saturating_sub(est.held_now());
+            let take = room.saturating_sub(keep_below_ceiling);
+            assert!(
+                take > 0,
+                "fixture must have headroom to shape ceiling (room={room}, keep={keep_below_ceiling})"
+            );
+            ledger
+                .change(|keeping| {
+                    ledger.claim_at(&keeping.claims(), None, CommittedKind::Scratch, take)
+                })
+                .expect("filler claim fits")
+        };
+
+        // 1. Over-ceiling transient pressure spike yields drafter at `slots_at_yield`.
+        let start = Instant::now();
+        let held_before = ledger.estimate().held_now();
+        let over_ceiling_total = held_before.saturating_sub((drafter_bytes / 2).max(1));
+        ledger.read(
+            ledger.sampled(start + Duration::from_millis(300)),
+            Reading::device(over_ceiling_total, 0, NO_LAG),
+        );
+        assert!(ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling());
+        let _ = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(domain.drafter_is_runtime_yielded());
+        assert!(domain.drafter_yield.pressure_yielded);
+        assert_eq!(domain.drafter_yield.yielded_bank_slots, slots_at_yield);
+        assert!(domain.head_component.is_parked());
+
+        // 2. Pressure clears; bank grows ONLY +1 slot above `yielded_bank_slots`
+        //    (strictly less than `drafter_bytes + extra_prefill_reserve`), filling
+        //    up to `bank_hold_ceiling`.
+        crate::domain::fixtures::clock(&domain).set(60_000_000_000);
+        domain
+            .memory
+            .borrow()
+            .settled_read_after(domain.resources.ledgers(), true);
+        let growth_filler = fill_to_leave_below_ceiling(2 * row);
+        assert_eq!(
+            domain
+                .follow_cache_targets(&mut bindings, wake(), wake())
+                .unwrap(),
+            Followed::Grew(BankStep::Begun(crate::planning::BankTier::Bank)),
+        );
+        while domain.advance_expert_bank(wake()).unwrap().is_none() {}
+        let slots_after_growth = domain.family.expert_bank().unwrap().slots();
+        let actual_growth_since_yield = {
+            let plan = domain.expert_bank_plan().unwrap();
+            plan.resident_charge(slots_after_growth)
+                .unwrap()
+                .saturating_sub(plan.resident_charge(slots_at_yield).unwrap())
+        };
+        assert!(
+            slots_after_growth > slots_at_yield && actual_growth_since_yield < total_needed,
+            "bank must grow modestly past yielded_bank_slots ({slots_at_yield} -> {slots_after_growth}) with post-yield growth ({actual_growth_since_yield}) < drafter + extra_prefill ({total_needed})"
+        );
+        drop(growth_filler);
+
+        let pinned_at_ceiling = fill_to_leave_below_ceiling(0);
+        domain.value_cache(None).unwrap();
+        domain.served.borrow_mut().decode_steps += RUNTIME_YIELD_REPROBE_BASE_STEPS;
+
+        // 3. Standing non-bank pressure (`held_now > limit`) with `extra_prefill_reserve > 0`
+        //    MUST still keep `drafter_fits_without_pressure()` false (zero oscillation).
+        let held_pinned = ledger.estimate().held_now();
+        ledger.read(
+            ledger.sampled(start + Duration::from_secs(61)),
+            Reading::device(
+                held_pinned.saturating_sub((drafter_bytes / 2).max(1)),
+                0,
+                NO_LAG,
+            ),
+        );
+        assert!(
+            ledger.estimate().held_now() > ledger.estimate().bank_hold_ceiling(),
+            "precondition: tightened reading must place held_now above bank_hold_ceiling"
+        );
+        assert!(
+            !domain.drafter_fits_without_pressure(),
+            "standing non-bank pressure above limit must keep drafter_fits_without_pressure false even with extra_prefill_reserve > 0"
+        );
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(domain.drafter_is_runtime_yielded());
+
+        // 4. Once standing pressure clears (`held_now == bank_hold_ceiling`),
+        //    modest +1 slot bank growth with ample elastic slots above `floor`
+        //    opens idle re-probe and restores cleanly without evicting caches.
+        crate::domain::fixtures::clock(&domain).set(120_000_000_000);
+        domain
+            .memory
+            .borrow()
+            .settled_read_after(domain.resources.ledgers(), true);
+        drop(pinned_at_ceiling);
+        let pinned_clean = fill_to_leave_below_ceiling(0);
+        domain.value_cache(None).unwrap();
+        assert_eq!(
+            ledger.estimate().held_now(),
+            ledger.estimate().bank_hold_ceiling()
+        );
+        assert!(
+            domain.drafter_fits_without_pressure(),
+            "modest bank growth above yielded_bank_slots with ample elastic slots above floor must fit"
+        );
+
+        domain.maybe_open_drafter_reprobe_at_idle();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert!(
+            domain.drafter_yield.restore_bank_reclaim_bytes >= total_needed,
+            "restore_bank_reclaim_bytes ({}) must cover drafter + extra_prefill ({total_needed})",
+            domain.drafter_yield.restore_bank_reclaim_bytes
+        );
+
+        domain.bind_component(ReservationLane::Head).unwrap();
+        assert!(domain.family.head_is_bound());
+        assert!(!domain.head_component.is_parked());
+        assert_eq!(host_ledger.estimate().committed(), 0);
+        let slots_after_restore = domain.family.expert_bank().unwrap().slots();
+        assert!(
+            slots_after_restore < slots_after_growth && slots_after_restore >= plan_floor,
+            "restore must shrink partial bank within [floor={plan_floor}, {slots_after_growth}), got {slots_after_restore}"
+        );
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+        assert!(domain.idle_class.held_places().is_some());
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+        assert_eq!(domain.drafter_yield.restore_bank_reclaim_bytes, 0);
+        let est_after = ledger.estimate();
+        let limit_after = est_after
+            .cap()
+            .map_or(est_after.bank_hold_ceiling(), |cap| est_after.bank_hold_ceiling().min(cap));
+        assert!(
+            est_after.held_now() <= limit_after.saturating_sub(domain.extra_prefill_reserve()),
+            "held_now ({}) must land at or below limit - extra_prefill_reserve ({})",
+            est_after.held_now(),
+            limit_after.saturating_sub(domain.extra_prefill_reserve()),
+        );
+
+        let _ = domain
+            .follow_cache_targets(&mut bindings, wake(), wake())
+            .unwrap();
+        assert!(!domain.drafter_is_runtime_yielded());
+        assert_eq!(domain.served.borrow().idle_class_evictions, 0);
+        assert_eq!(ledger.estimate().cache_of(CacheKind::Prefix), prefix_bytes);
+
+        drop(pinned_clean);
+        drop(prefix_cache);
+        drop(domain);
+        drop(head_fixture);
+        let _ = std::fs::remove_dir_all(directory);
+    }

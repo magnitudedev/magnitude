@@ -726,6 +726,61 @@ pub fn banked_routed_fixture(
     (domain, bindings)
 }
 
+/// Like [`banked_routed_fixture`], with an adaptive MTP drafter head planned so
+/// tests exercise both a real [`crate::ExpertBankPlan`] (including
+/// `prefill_idle_class_bytes`) and runtime drafter yield/restore.
+#[cfg(test)]
+pub fn banked_routed_drafted_fixture(
+    context_limit: u64,
+    layers: u64,
+    experts_per_layer: u64,
+    slots_above_floor: u64,
+) -> Fixture {
+    use crate::planning::fixtures::{
+        RoutedShape, routed_fixture_definition, streamed_experts_manifest, with_mtp_head,
+    };
+    let mut definition = with_mtp_head(routed_fixture_definition(RoutedShape {
+        layers,
+        experts: experts_per_layer,
+        selected: 2,
+        hidden: 256,
+        intermediate: 512,
+    }));
+    definition.decoder.context_limit = context_limit;
+    definition.validate().unwrap();
+    let manifest = streamed_experts_manifest(&definition);
+    let method = PlannedMethod::Mtp {
+        greedy_proposals: 1,
+        sampled_proposals: 1,
+        widths: crate::DraftWidths::Adaptive,
+    };
+    let base = plan_only_fixture_with_bank(
+        definition,
+        manifest,
+        self::limits(512, 1, false),
+        method,
+        Some((slots_above_floor, 0, 0, true)),
+    );
+    let (slots, max_slots, host_slots) = {
+        let plan = base
+            .0
+            .expert_bank_plan()
+            .expect("banked_routed_drafted_fixture carries an ExpertBankPlan");
+        (plan.slots, plan.max_slots(), plan.host_slots)
+    };
+    let (mut domain, bindings) = with_bank(base, seismic::BackendName::Cpu, max_slots, slots);
+    domain.with_family_mut(|f| {
+        if let Some(bank) = f.bank.as_mut() {
+            bank.streamed_shape = Some((layers as usize, experts_per_layer));
+            if host_slots > 0 {
+                bank.host
+                    .store(host_slots, std::sync::atomic::Ordering::Release);
+            }
+        }
+    });
+    (domain, bindings)
+}
+
 /// A lightweight `TestFamily` fixture that prepares its dummy `AttestedPrograms`
 /// from `tiny_definition()` (`Plain`, `max_launch_rows = 2`, sub-second in debug
 /// builds) while planning `ExecutionPlan` (policy, limits, method, load plan,
