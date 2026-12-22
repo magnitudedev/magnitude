@@ -2,6 +2,7 @@ import { expect, it } from "vitest"
 import { FileSystem } from "@effect/platform"
 import { BunContext } from "@effect/platform-bun"
 import { Effect } from "effect"
+import { join } from "node:path"
 import { harnessConnectionPaths, resolveHarnessConnectionPaths } from "./paths"
 
   it("uses resolved configuration roots only outside isolated profiles", () => {
@@ -50,13 +51,70 @@ it("uses explicit harness config paths and agent directories", () => {
 })
 
 it("keeps Cline model catalogs beside the selected provider settings", () => {
-  const root = harnessConnectionPaths(undefined, { CLINE_DATA_DIR: "/custom/cline" })
+  const clineDir = harnessConnectionPaths(undefined, { CLINE_DIR: "/custom/cline-home" }, "linux")
+  expect(clineDir.clineProviders).toBe("/custom/cline-home/data/settings/providers.json")
+  expect(clineDir.clineModels).toBe("/custom/cline-home/data/settings/models.json")
+  expect(clineDir.skillInstallations["cline-user"].skillFile).toBe("/custom/cline-home/data/settings/skills/magnitude/SKILL.md")
+  const root = harnessConnectionPaths(undefined, { CLINE_DIR: "/ignored/cline-home", CLINE_DATA_DIR: "/custom/cline" }, "linux")
   expect(root.clineProviders).toBe("/custom/cline/settings/providers.json")
   expect(root.clineModels).toBe("/custom/cline/settings/models.json")
-  const file = harnessConnectionPaths(undefined, { CLINE_PROVIDER_SETTINGS_PATH: "/custom/providers.json" })
+  const file = harnessConnectionPaths(undefined, { CLINE_PROVIDER_SETTINGS_PATH: "/custom/providers.json" }, "linux")
   expect(file.clineProviders).toBe("/custom/providers.json")
   expect(file.clineModels).toBe("/custom/models.json")
 })
+
+it("respects OPENCODE_CONFIG_DIR and mixed-case Windows environment variables", () => {
+  const customDir = harnessConnectionPaths(undefined, { OPENCODE_CONFIG_DIR: "/custom/opencode-dir", XDG_CONFIG_HOME: "/ignored/xdg" }, "linux")
+  expect(customDir.opencode).toBe("/custom/opencode-dir/opencode.json")
+  const explicit = harnessConnectionPaths(undefined, { OPENCODE_CONFIG_DIR: "/custom/opencode-dir", OPENCODE_CONFIG: "/explicit/oc.jsonc" }, "linux")
+  expect(explicit.opencode).toBe("/explicit/oc.jsonc")
+  const isolated = harnessConnectionPaths("/isolated", { OPENCODE_CONFIG_DIR: "/custom/opencode-dir", CLINE_DIR: "/custom/cline" }, "linux")
+  expect(isolated.opencode).toBe("/isolated/.config/opencode/opencode.json")
+  expect(isolated.clineProviders).toBe("/isolated/.cline/data/settings/providers.json")
+
+  const winMixedCase = harnessConnectionPaths(
+    undefined,
+    {
+      LocalAppData: "C:\\Users\\Ada\\AppData\\Local",
+      cline_dir: "D:\\ClineHome",
+      opencode_config_dir: "D:\\OpenCodeConfig",
+    },
+    "win32",
+  )
+  expect(winMixedCase.hermes).toBe("C:\\Users\\Ada\\AppData\\Local\\hermes\\config.yaml")
+  expect(winMixedCase.clineProviders).toBe("D:\\ClineHome\\data\\settings\\providers.json")
+  expect(winMixedCase.opencode).toBe("D:\\OpenCodeConfig\\opencode.json")
+})
+
+it("resolves OPENCODE_CONFIG_DIR files ahead of global OpenCode files", () => Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-opencode-config-dir-" })
+  const xdg = join(root, "xdg")
+  const customDir = join(root, "custom-opencode")
+  const globalFile = join(xdg, "opencode", "opencode.json")
+  const customJson = join(customDir, "opencode.json")
+  const customJsonc = join(customDir, "opencode.jsonc")
+  yield* fs.makeDirectory(join(xdg, "opencode"), { recursive: true })
+  yield* fs.makeDirectory(customDir, { recursive: true })
+  yield* fs.writeFileString(globalFile, "{}")
+
+  // Empty OPENCODE_CONFIG_DIR still targets OPENCODE_CONFIG_DIR/opencode.json while keeping global file in merge order
+  const emptyCustom = yield* resolveHarnessConnectionPaths(undefined, {
+    XDG_CONFIG_HOME: xdg,
+    OPENCODE_CONFIG_DIR: customDir,
+  })
+  expect(emptyCustom.opencode).toBe(customJson)
+  expect(emptyCustom.opencodeFiles).toEqual([globalFile, customJson])
+
+  // Existing opencode.jsonc inside OPENCODE_CONFIG_DIR becomes the write target
+  yield* fs.writeFileString(customJsonc, "{}")
+  const jsoncCustom = yield* resolveHarnessConnectionPaths(undefined, {
+    XDG_CONFIG_HOME: xdg,
+    OPENCODE_CONFIG_DIR: customDir,
+  })
+  expect(jsoncCustom.opencode).toBe(customJsonc)
+  expect(jsoncCustom.opencodeFiles).toEqual([globalFile, customJsonc])
+})).pipe(Effect.provide(BunContext.layer))))
 
 it("honors OMP named profiles before an agent-directory override", () => {
   const paths = harnessConnectionPaths(undefined, { OMP_PROFILE: "work", PI_CODING_AGENT_DIR: "/other" })

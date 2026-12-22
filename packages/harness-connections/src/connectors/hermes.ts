@@ -4,6 +4,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
+import { envVar } from "../shell-env"
 import {
   HERMES_PROXY_BASE_URL,
   LOCAL_HERMES_MODEL_PREFIX,
@@ -74,11 +75,11 @@ export const findHermesDesktopInstallation = (options?: {
   const candidates: Array<FallbackInstallation> = []
 
   if (platform === "win32") {
-    const localAppData = environment.LOCALAPPDATA?.trim() || join(home, "AppData", "Local")
-    const programFiles = environment.ProgramFiles?.trim()
+    const localAppData = envVar(environment, "LOCALAPPDATA", platform)?.trim() || join(home, "AppData", "Local")
+    const programFiles = envVar(environment, "ProgramFiles", platform)?.trim()
     const hermesRoots = uniqueStrings([
       options?.hermesHome,
-      environment.HERMES_HOME,
+      envVar(environment, "HERMES_HOME", platform),
       join(localAppData, "hermes"),
       join(home, ".hermes"),
     ])
@@ -138,7 +139,7 @@ export const findHermesDesktopInstallation = (options?: {
   } else if (platform === "darwin") {
     const hermesRoots = uniqueStrings([
       options?.hermesHome,
-      environment.HERMES_HOME,
+      envVar(environment, "HERMES_HOME", platform),
       join(home, ".hermes"),
     ])
     const appBundles = HERMES_DESKTOP_PRODUCTS.flatMap((product) => [
@@ -165,10 +166,10 @@ export const findHermesDesktopInstallation = (options?: {
   } else if (platform === "linux") {
     const hermesRoots = uniqueStrings([
       options?.hermesHome,
-      environment.HERMES_HOME,
+      envVar(environment, "HERMES_HOME", platform),
       join(home, ".hermes"),
     ])
-    const xdgDataHome = environment.XDG_DATA_HOME?.trim()
+    const xdgDataHome = envVar(environment, "XDG_DATA_HOME", platform)?.trim()
     const bundlesRoot = join(
       xdgDataHome && isAbsolute(xdgDataHome) ? xdgDataHome : join(home, ".local", "share"),
       "hermes",

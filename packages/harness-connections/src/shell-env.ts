@@ -8,6 +8,26 @@ const Environment = Schema.Record({ key: Schema.String, value: Schema.String })
 type Environment = typeof Environment.Type
 class ShellEnvironmentFailed extends Schema.TaggedError<ShellEnvironmentFailed>()("ShellEnvironmentFailed", {}) {}
 
+/**
+ * Read an environment variable from a plain object or `process.env`.
+ * On Windows, environment variable names are case-insensitive (`Path` vs `PATH`,
+ * `LocalAppData` vs `LOCALAPPDATA`, `ProgramFiles` vs `PROGRAMFILES`); copying
+ * `process.env` into a plain JS object loses that behavior.
+ */
+export const envVar = (
+  environment: Readonly<Record<string, string | undefined>>,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined => {
+  if (Object.hasOwn(environment, name) && environment[name] !== undefined) return environment[name]
+  if (platform !== "win32") return undefined
+  const target = name.toLowerCase()
+  for (const [key, value] of Object.entries(environment)) {
+    if (value !== undefined && key.toLowerCase() === target) return value
+  }
+  return undefined
+}
+
 const probe = (shell: string, flags: string, environment: Environment, timeout: number) => Effect.gen(function* () {
   const runner = yield* GuardedCommand
   const marker = `__MAGNITUDE_ENV_${randomUUID()}__`
@@ -33,7 +53,7 @@ export const resolveHarnessEnvironment = (options: {
 } = {}) => Effect.gen(function* () {
   const environment = Object.fromEntries(Object.entries(options.environment ?? process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
   const platform = options.platform ?? process.platform
-  if (platform === "win32" || environment.MAGNITUDE_SHELL_ENV_INHERITED) return environment
+  if (platform === "win32" || envVar(environment, "MAGNITUDE_SHELL_ENV_INHERITED", platform)) return environment
   const shell = environment.SHELL ?? (yield* Effect.try(() => userInfo().shell).pipe(Effect.option, Effect.map(Option.getOrUndefined))) ?? (platform === "darwin" ? "/bin/zsh" : "/bin/bash")
   if (/[/\\]nu(?:\.exe)?$/.test(shell)) return environment
   const found = yield* probe(shell, "-ilc", environment, options.timeoutMilliseconds ?? 2500).pipe(

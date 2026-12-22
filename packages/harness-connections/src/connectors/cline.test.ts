@@ -6,6 +6,7 @@ import { dirname, join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as executable from "../executable"
 import { harnessConnectionPaths } from "../paths"
+import { WINDOWS_UNINSTALL_REGISTRY_ROOTS } from "../windows-uninstall-registry"
 import { findClineDesktopInstallation, makeClineConnector } from "./cline"
 
 const touch = (file: string, isExecutable = false) => {
@@ -113,9 +114,149 @@ describe("findClineDesktopInstallation", () => {
       probeVersion: true,
     })
   })
+
+  it("detects cline-cli.exe on searchPath and respects CLINE_DESKTOP_CLI_BIN / CLINE_BIN_PATH overrides", () => {
+    const root = mkdtempSync(join(tmpdir(), "magnitude-cline-overrides-"))
+    const binDir = join(root, "path-bin")
+    const pathCli = join(binDir, "cline-cli.exe")
+    const binOverride = join(root, "custom", "cline-bin.exe")
+    const desktopOverride = join(root, "custom", "cline-desktop-cli.exe")
+    touch(pathCli)
+    touch(binOverride)
+    touch(desktopOverride)
+
+    const runRegQuery = vi.fn(() => undefined)
+
+    expect(
+      findClineDesktopInstallation({
+        searchPath: binDir,
+        platform: "win32",
+        environment: { pathext: ".EXE;.CMD" },
+        home: root,
+        runRegQuery,
+      }),
+    ).toEqual({ executable: pathCli, probeVersion: true })
+    expect(runRegQuery).not.toHaveBeenCalled()
+
+    expect(
+      findClineDesktopInstallation({
+        searchPath: binDir,
+        platform: "win32",
+        environment: { cline_bin_path: binOverride },
+        home: root,
+        runRegQuery,
+      }),
+    ).toEqual({ executable: binOverride, probeVersion: true })
+    expect(runRegQuery).not.toHaveBeenCalled()
+
+    expect(
+      findClineDesktopInstallation({
+        searchPath: binDir,
+        platform: "win32",
+        environment: { CLINE_DESKTOP_CLI_BIN: desktopOverride, CLINE_BIN_PATH: binOverride },
+        home: root,
+        runRegQuery,
+      }),
+    ).toEqual({ executable: desktopOverride, probeVersion: true })
+    expect(runRegQuery).not.toHaveBeenCalled()
+  })
+
+  it("detects Cline Dev, Cline Desktop, code-sidecar.exe, ProgramFiles(x86), and mixed-case Windows env vars", () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-cline-win-extra-"))
+    const localAppData = join(home, "AppData", "Local")
+    const programFilesX86 = join(home, "Program Files (x86)")
+    const x86Desktop = join(programFilesX86, "Cline Desktop", "Cline.exe")
+    touch(x86Desktop)
+
+    const runRegQuery = vi.fn(() => undefined)
+
+    expect(
+      findClineDesktopInstallation({
+        platform: "win32",
+        environment: { LocalAppData: localAppData, "programfiles(x86)": programFilesX86 },
+        home,
+        runRegQuery,
+      }),
+    ).toEqual({ executable: x86Desktop, probeVersion: false })
+    expect(runRegQuery).not.toHaveBeenCalled()
+
+    const devSidecar = join(localAppData, "Cline Dev", "code-sidecar.exe")
+    touch(devSidecar)
+
+    expect(
+      findClineDesktopInstallation({
+        platform: "win32",
+        environment: { LocalAppData: localAppData, "programfiles(x86)": programFilesX86 },
+        home,
+        runRegQuery,
+      }),
+    ).toEqual({ executable: devSidecar, probeVersion: true })
+    expect(runRegQuery).not.toHaveBeenCalled()
+  })
+
+  it("falls back to Windows Uninstall Registry InstallLocation and DisplayIcon only when static/PATH miss", () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-cline-win-reg-"))
+    const present = new Set<string>(["D:\\Cline\\Cline.exe", "E:\\Decline\\Cline.exe"])
+    vi.spyOn(executable, "isExecutableFile").mockImplementation((path) => present.has(path))
+
+    const runRegQuery = vi.fn((root: string) => {
+      if (root === WINDOWS_UNINSTALL_REGISTRY_ROOTS[0]) {
+        return [
+          "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Decline",
+          "    DisplayName    REG_SZ    Decline",
+          "    InstallLocation    REG_SZ    E:\\Decline",
+          "",
+          "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Cline",
+          "    DisplayName    REG_SZ    Cline",
+          "    InstallLocation    REG_SZ    D:\\Cline",
+        ].join("\r\n")
+      }
+      return undefined
+    })
+
+    expect(
+      findClineDesktopInstallation({ platform: "win32", environment: {}, home, runRegQuery }),
+    ).toEqual({ executable: "D:\\Cline\\Cline.exe", probeVersion: false })
+    expect(runRegQuery).toHaveBeenCalledTimes(3)
+
+    // Prefers bundled cline-cli.exe inside the registry InstallLocation
+    present.add("D:\\Cline\\cline-cli.exe")
+    expect(
+      findClineDesktopInstallation({ platform: "win32", environment: {}, home, runRegQuery }),
+    ).toEqual({ executable: "D:\\Cline\\cline-cli.exe", probeVersion: true })
+
+    // Resolves DisplayIcon when InstallLocation is absent
+    present.clear()
+    present.add("F:\\CustomCline\\Cline.exe")
+    const iconOnlyRunner = vi.fn((root: string) => {
+      if (root === WINDOWS_UNINSTALL_REGISTRY_ROOTS[1]) {
+        return [
+          "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ClineDesktop",
+          "    DisplayName    REG_SZ    Cline Desktop",
+          "    DisplayIcon    REG_SZ    \"F:\\CustomCline\\Cline.exe\",0",
+        ].join("\r\n")
+      }
+      return undefined
+    })
+
+    expect(
+      findClineDesktopInstallation({ platform: "win32", environment: {}, home, runRegQuery: iconOnlyRunner }),
+    ).toEqual({ executable: "F:\\CustomCline\\Cline.exe", probeVersion: false })
+  })
 })
 
 describe("makeClineConnector fallback detection", () => {
+  it("detects cline-cli on searchPath through connector.detect", async () => {
+    const home = mkdtempSync(join(tmpdir(), "magnitude-cline-path-detect-"))
+    const binDir = join(home, "bin")
+    const cli = join(binDir, process.platform === "win32" ? "cline-cli.exe" : "cline-cli")
+    touch(cli, true)
+
+    const connector = makeClineConnector(harnessConnectionPaths(home))
+    const detected = await Effect.runPromise(connector.detect(binDir).pipe(Effect.provide(BunContext.layer)))
+
+    expect(detected).toEqual(Option.some({ executable: cli }))
+  })
   it("returns Option.some when Cline Desktop is detected via fallback with an empty PATH", async () => {
     const home = mkdtempSync(join(tmpdir(), "magnitude-cline-detect-"))
     const expected = process.platform === "win32"

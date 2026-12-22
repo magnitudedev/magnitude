@@ -2,6 +2,7 @@ import * as Command from "@effect/platform/Command"
 import { Effect, Schema } from "effect"
 import { accessSync, constants, lstatSync, statSync } from "node:fs"
 import { delimiter, extname, resolve } from "node:path"
+import { envVar } from "./shell-env"
 
 export class HarnessCommandUnsupported extends Schema.TaggedError<HarnessCommandUnsupported>()("HarnessCommandUnsupported", {
   message: Schema.String,
@@ -55,7 +56,7 @@ export const findExecutable = (
   name: string,
   searchPath: string,
   platform: NodeJS.Platform = process.platform,
-  pathext: string | undefined = process.env.PATHEXT,
+  pathext: string | undefined = envVar(process.env, "PATHEXT", platform),
 ): string | undefined => {
   const windows = platform === "win32"
   const suffixes = windows

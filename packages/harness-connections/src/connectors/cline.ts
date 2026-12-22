@@ -1,9 +1,15 @@
 import { Effect, Option } from "effect"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, win32 } from "node:path"
 import type { HarnessConnectionSpec } from "../contract"
-import { isExecutableFile } from "../executable"
+import { findExecutable, isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
+import { envVar } from "../shell-env"
+import {
+  findWindowsUninstallInstallations,
+  type RegQueryRunner,
+  type WindowsUninstallEntry,
+} from "../windows-uninstall-registry"
 import {
   LOCAL_TOKEN,
   OPENAI_BASE_URL,
@@ -22,51 +28,97 @@ import {
 import { modelMaxTokens } from "../model-fields"
 import { enabledReasoningEfforts, supportsReasoningEffort } from "../reasoning"
 
-const CLINE_DESKTOP_PRODUCTS = ["Cline", "Cline Beta", "Cline Nightly"] as const
+const CLINE_DESKTOP_PRODUCTS = [
+  "Cline",
+  "Cline Desktop",
+  "Cline Beta",
+  "Cline Nightly",
+  "Cline Dev",
+] as const
+
+const CLINE_UNINSTALL_NAME_PATTERN =
+  /^(?:cline(?:\s+(?:desktop|beta|nightly|dev|cli))?|bot\.cline(?:\.[\w-]+)*|ai\.cline(?:\.[\w-]+)*)(?:\s+v?\d[\w.-]*)?$/i
+
+const isClineUninstallEntry = (entry: WindowsUninstallEntry): boolean =>
+  (entry.displayName !== undefined && CLINE_UNINSTALL_NAME_PATTERN.test(entry.displayName.trim()))
+  || CLINE_UNINSTALL_NAME_PATTERN.test(entry.subkeyName.trim())
+
+const joinRoot = (root: string, ...segments: ReadonlyArray<string>): string =>
+  root.includes("\\") ? win32.join(root, ...segments) : join(root, ...segments)
+
+const clineWindowsRootCandidates = (roots: ReadonlyArray<string>): Array<FallbackInstallation> => [
+  ...roots.flatMap((root) => [
+    { executable: joinRoot(root, "cline-cli.exe"), probeVersion: true },
+    { executable: joinRoot(root, "code-sidecar.exe"), probeVersion: true },
+  ]),
+  ...roots.flatMap((root) => [
+    { executable: joinRoot(root, "Cline.exe"), probeVersion: false },
+    { executable: joinRoot(root, "Cline Desktop.exe"), probeVersion: false },
+    { executable: joinRoot(root, "cline-app.exe"), probeVersion: false },
+  ]),
+]
 
 /**
  * Well-known Cline Desktop (Tauri v2) install locations when `cline` is not on `PATH` (#668).
- * Bundled `cline-cli` sidecars are checked before GUI binaries so version probing stays safe
- * and GUI desktop executables are never spawned with `--version`.
+ * Bundled `cline-cli` / `code-sidecar` sidecars are checked before GUI binaries so version probing
+ * stays safe and GUI desktop executables are never spawned with `--version`.
  */
 export const findClineDesktopInstallation = (options?: {
+  readonly searchPath?: string
   readonly platform?: NodeJS.Platform
   readonly environment?: Readonly<Record<string, string | undefined>>
   readonly home?: string
+  readonly runRegQuery?: RegQueryRunner
 }): FallbackInstallation | undefined => {
   const platform = options?.platform ?? process.platform
   const environment = options?.environment ?? process.env
   const home = options?.home ?? homedir()
+  const searchPath = options?.searchPath ?? ""
+
+  for (const overrideName of ["CLINE_DESKTOP_CLI_BIN", "CLINE_BIN_PATH"] as const) {
+    const override = envVar(environment, overrideName, platform)?.trim()
+    if (override && isExecutableFile(override, platform)) {
+      return { executable: override, probeVersion: true }
+    }
+  }
+
+  if (searchPath !== "") {
+    const pathext = envVar(environment, "PATHEXT", platform)
+    const cliNames = platform === "win32" ? ["cline-cli.exe", "cline-cli"] : ["cline-cli"]
+    for (const name of cliNames) {
+      const found = findExecutable(name, searchPath, platform, pathext)
+      if (found !== undefined) return { executable: found, probeVersion: true }
+    }
+  }
+
   const candidates: Array<FallbackInstallation> = []
   if (platform === "win32") {
-    const localAppData = environment.LOCALAPPDATA?.trim() || join(home, "AppData", "Local")
-    const programFiles = environment.ProgramFiles?.trim()
+    const localAppData = envVar(environment, "LOCALAPPDATA", platform)?.trim() || join(home, "AppData", "Local")
+    const programFiles = envVar(environment, "ProgramFiles", platform)?.trim()
+    const programFilesX86 = envVar(environment, "ProgramFiles(x86)", platform)?.trim()
     const installRoots = CLINE_DESKTOP_PRODUCTS.flatMap((product) => [
-      join(localAppData, product),
-      join(localAppData, "Programs", product),
-      ...(programFiles ? [join(programFiles, product)] : []),
+      joinRoot(localAppData, product),
+      joinRoot(localAppData, "Programs", product),
+      ...(programFiles ? [joinRoot(programFiles, product)] : []),
+      ...(programFilesX86 ? [joinRoot(programFilesX86, product)] : []),
     ])
-    for (const root of installRoots) {
-      candidates.push({ executable: join(root, "cline-cli.exe"), probeVersion: true })
-    }
-    for (const root of installRoots) {
-      candidates.push(
-        { executable: join(root, "Cline.exe"), probeVersion: false },
-        { executable: join(root, "cline-app.exe"), probeVersion: false },
-      )
-    }
+    candidates.push(...clineWindowsRootCandidates(installRoots))
   } else if (platform === "darwin") {
     const appRoots = CLINE_DESKTOP_PRODUCTS.flatMap((product) => [
       `/Applications/${product}.app/Contents/MacOS`,
       join(home, "Applications", `${product}.app`, "Contents", "MacOS"),
     ])
     for (const root of appRoots) {
-      candidates.push({ executable: join(root, "cline-cli"), probeVersion: true })
+      candidates.push(
+        { executable: join(root, "cline-cli"), probeVersion: true },
+        { executable: join(root, "code-sidecar"), probeVersion: true },
+      )
     }
     for (const root of appRoots) {
       candidates.push(
         { executable: join(root, "cline-app"), probeVersion: false },
         { executable: join(root, "Cline"), probeVersion: false },
+        { executable: join(root, "Cline Desktop"), probeVersion: false },
       )
     }
   } else if (platform === "linux") {
@@ -78,7 +130,20 @@ export const findClineDesktopInstallation = (options?: {
       { executable: "/opt/Cline/Cline", probeVersion: false },
     )
   }
-  return candidates.find((candidate) => isExecutableFile(candidate.executable, platform))
+
+  const staticHit = candidates.find((candidate) => isExecutableFile(candidate.executable, platform))
+  if (staticHit !== undefined || platform !== "win32") return staticHit
+
+  const { installRoots, displayIconExecutables } = findWindowsUninstallInstallations(isClineUninstallEntry, {
+    platform,
+    environment,
+    ...(options?.runRegQuery === undefined ? {} : { runRegQuery: options.runRegQuery }),
+  })
+  const registryCandidates: Array<FallbackInstallation> = [
+    ...clineWindowsRootCandidates(installRoots),
+    ...displayIconExecutables.map((executable) => ({ executable, probeVersion: false })),
+  ]
+  return registryCandidates.find((candidate) => isExecutableFile(candidate.executable, platform))
 }
 
 const CLINE_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"])
@@ -131,7 +196,7 @@ export const makeClineConnector = (paths: HarnessConnectionPaths, baseUrl = OPEN
   id: "cline",
   name: "Cline",
   executable: "cline",
-  fallbackInstallation: () => findClineDesktopInstallation(),
+  fallbackInstallation: (searchPath) => findClineDesktopInstallation({ searchPath }),
   skillInstallationTarget: "cline-user",
   configurationFiles: [paths.clineProviders, paths.clineModels],
   selectedModel: readOr(paths.clineProviders, "{}\n").pipe(Effect.map((source) =>

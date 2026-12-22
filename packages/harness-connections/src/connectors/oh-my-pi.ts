@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { parseDocument } from "yaml"
 import { findExecutable, isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
+import { envVar } from "../shell-env"
 import {
   CHAT_COMPLETIONS_API,
   OPENAI_BASE_URL,
@@ -101,16 +102,17 @@ export const findOhMyPiInstallation = (options?: {
   const searchPath = options?.searchPath ?? ""
 
   if (searchPath !== "") {
+    const pathext = envVar(environment, "PATHEXT", platform)
     for (const name of releaseBinaryNames(platform, arch)) {
-      const found = findExecutable(name, searchPath, platform, environment.PATHEXT)
+      const found = findExecutable(name, searchPath, platform, pathext)
       if (found !== undefined) return { executable: found, probeVersion: true }
     }
   }
 
-  const installDir = environment.PI_INSTALL_DIR?.trim()
+  const installDir = envVar(environment, "PI_INSTALL_DIR", platform)?.trim()
   const candidates: Array<string> = []
   if (platform === "win32") {
-    const localAppData = environment.LOCALAPPDATA?.trim() || join(home, "AppData", "Local")
+    const localAppData = envVar(environment, "LOCALAPPDATA", platform)?.trim() || join(home, "AppData", "Local")
     if (installDir) candidates.push(join(installDir, "omp.exe"))
     candidates.push(join(localAppData, "omp", "omp.exe"))
   } else if (platform === "darwin" || platform === "linux") {
