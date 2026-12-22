@@ -188,6 +188,9 @@ pub(crate) struct Loaded {
     pub definition: ModelDefinition,
     /// The census as the owner counts it changing ([`WorkerMessage::Census`]).
     pub census: Arc<super::execution::CensusWatch>,
+    /// Published per-request scheduling snapshots answered directly on the
+    /// session thread without queuing behind execution rounds.
+    pub statuses: Arc<super::execution::StatusTable>,
 }
 
 pub(crate) struct Session {
@@ -201,7 +204,6 @@ pub(crate) struct Session {
     unanswered: Vec<Call<UnloadCause>>,
     /// The measurement room's claim, until its answer is sent.
     room: Option<(RoomClaimId, RoomClaim)>,
-    statuses: Vec<(HostRequestId, Call<UnloadCause>)>,
     observations: Vec<Call<UnloadCause>>,
     /// The model stopped serving; the session ends once every open request
     /// has delivered its terminal outcome.
@@ -229,7 +231,6 @@ impl Session {
             requests: BTreeMap::new(),
             unanswered: Vec::new(),
             room: None,
-            statuses: Vec::new(),
             observations: Vec::new(),
             unloading,
         }
@@ -273,7 +274,6 @@ impl Session {
         self.requests.clear();
         self.unanswered.clear();
         self.room = None;
-        self.statuses.clear();
         self.observations.clear();
         self.loaded.execution.stop();
         let exit = match exit {
@@ -337,21 +337,18 @@ impl Session {
                 }
                 Some(HostRequest::Retiring(_)) | None => {}
             },
-            HostMessage::Status { request_id } => match self.requests.get(&request_id) {
-                Some(HostRequest::Streaming { stream, .. }) => match self.dispatch(WorkerCommand::Status {
-                    request: stream.request,
-                }) {
-                    Ok(call) => self.statuses.push((request_id, call)),
-                    Err(_) => self.send(WorkerMessage::Status {
-                        request_id,
-                        progress: None,
-                    })?,
-                },
-                _ => self.send(WorkerMessage::Status {
+            HostMessage::Status { request_id } => {
+                let progress = match self.requests.get(&request_id) {
+                    Some(HostRequest::Streaming { stream, .. }) => {
+                        self.loaded.statuses.get(stream.request).map(progress)
+                    }
+                    _ => None,
+                };
+                self.send(WorkerMessage::Status {
                     request_id,
-                    progress: None,
-                })?,
-            },
+                    progress,
+                })?;
+            }
             HostMessage::Observe => match self.dispatch(WorkerCommand::Observe) {
                 Ok(call) => self.observations.push(call),
                 Err(error) => self.send(WorkerMessage::Observed { observation: Err(undispatched(error)) })?,
@@ -570,22 +567,6 @@ impl Session {
                 }
                 None => {}
             }
-        }
-        let mut index = 0;
-        while index < self.statuses.len() {
-            let Poll::Ready(reply) = Self::poll_call(&waker, &mut self.statuses[index].1) else {
-                index += 1;
-                continue;
-            };
-            let (request_id, _) = self.statuses.swap_remove(index);
-            let progress = match reply {
-                Ok(WorkerReply::Status(snapshot)) => snapshot.map(progress),
-                _ => None,
-            };
-            self.send(WorkerMessage::Status {
-                request_id,
-                progress,
-            })?;
         }
         let mut index = 0;
         while index < self.observations.len() {
@@ -851,7 +832,7 @@ fn progress(snapshot: RequestSnapshot) -> RequestProgress {
 mod tests {
     use super::*;
     use crate::inputs::{BpeConfig, ByteBpeTokenizer, PieceKind, TokenId};
-    use crate::worker::execution::{CensusWatch, ExecutionOwner};
+    use crate::worker::execution::{CensusWatch, ExecutionOwner, StatusTable};
     use magnitude_chat::{Normalization, PieceEncoding};
     use magnitude_executor::fixtures::{bank_backends, banked, tiny_definition};
     use magnitude_generation::Plain;
@@ -942,6 +923,8 @@ mod tests {
         };
         let census = Arc::new(CensusWatch::default());
         let owner_census = census.clone();
+        let statuses = Arc::new(StatusTable::default());
+        let owner_statuses = statuses.clone();
         let spawned = Worker::spawn(
             move |wakes| {
                 let (domain, bindings) = banked(backend, 4, 4);
@@ -949,15 +932,19 @@ mod tests {
                 // Priced by no kernel cache: every input unavailable.
                 let request = magnitude_executor::platform::DeviceRequest::Backend(backend);
                 let (pricing, _) = crate::execution::LoadPricing::fixture(request, true, None);
-                Ok(Box::new(ExecutionOwner::new(owner, Arc::new(Plain), pricing, owner_census)) as Box<dyn Driven<Stopped = UnloadCause>>)
+                Ok(Box::new(ExecutionOwner::new(owner, Arc::new(Plain), pricing, owner_census, owner_statuses)) as Box<dyn Driven<Stopped = UnloadCause>>)
             },
             usize::MAX,
         );
         let execution = spawned.unwrap_or_else(|error| panic!("{backend:?}: {error}"));
-        recorded_session(execution, census)
+        recorded_session(execution, census, statuses)
     }
 
-    fn recorded_session(execution: Worker<UnloadCause>, census: Arc<CensusWatch>) -> (Session, Arc<Mutex<Vec<WorkerMessage>>>) {
+    fn recorded_session(
+        execution: Worker<UnloadCause>,
+        census: Arc<CensusWatch>,
+        statuses: Arc<StatusTable>,
+    ) -> (Session, Arc<Mutex<Vec<WorkerMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let outbound: Outbound = Arc::new(Mutex::new(Box::new(Recorded(sent.clone()))));
         let loaded = Loaded {
@@ -965,6 +952,7 @@ mod tests {
             binding: binding(),
             definition: tiny_definition(),
             census,
+            statuses,
         };
         (Session::new(outbound, Arc::new(Signal::default()), loaded), sent)
     }
@@ -991,7 +979,7 @@ mod tests {
         }
 
         let execution = Worker::spawn(|_| Ok(Box::new(Control { closing: false })), 1).unwrap();
-        recorded_session(execution, Arc::new(CensusWatch::default()))
+        recorded_session(execution, Arc::new(CensusWatch::default()), Arc::new(StatusTable::default()))
     }
 
     #[test]
@@ -1055,13 +1043,139 @@ mod tests {
 
         let mut execution = Worker::spawn(|_| Ok(Box::new(AlreadyStopped)), 1).unwrap();
         execution.stop();
-        let (session, sent) = recorded_session(execution, Arc::new(CensusWatch::default()));
+        let (session, sent) = recorded_session(
+            execution,
+            Arc::new(CensusWatch::default()),
+            Arc::new(StatusTable::default()),
+        );
         let (exit, _) = session.run();
         assert!(matches!(exit, WorkerExit::Unloaded(UnloadCause::Shutdown)));
         assert!(matches!(
             sent.lock().unwrap().as_slice(),
             [WorkerMessage::Unloaded { cause: UnloadCause::Shutdown }]
         ));
+    }
+
+    /// `HostMessage::Status` must be answered directly on the session thread
+    /// from the published `StatusTable` without waiting for an in-flight
+    /// execution round to finish, so long healthy prefill steps (>10 s) never
+    /// trip `EngineRequest::STATUS_TIMEOUT`.
+    #[test]
+    fn status_replies_immediately_while_execution_thread_is_blocked_in_long_step() {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let statuses = Arc::new(StatusTable::default());
+        let expected = RequestSnapshot {
+            status: Status::AwaitingCompletion,
+            prompt_tokens: 4096,
+            cached_tokens: 512,
+            resident_position: 1024,
+            output_tokens: 0,
+        };
+        statuses.set(RequestId(1), expected);
+
+        struct BlockingStep {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+            closing: bool,
+        }
+
+        impl Driven for BlockingStep {
+            type Stopped = UnloadCause;
+
+            fn command(&mut self, _: WorkerCommand, _: u64) -> Result<WorkerReply, String> {
+                unreachable!("HostMessage::Status must not dispatch to the execution mailbox")
+            }
+
+            fn event(&mut self, event: Event, _: u64) {
+                if matches!(event, Event::Close) {
+                    self.closing = true;
+                }
+            }
+
+            fn run(&mut self, _: u64) -> Result<Reread, UnloadCause> {
+                if self.closing {
+                    return Err(UnloadCause::Shutdown);
+                }
+                {
+                    let (lock, cv) = &*self.entered;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*self.release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Ok(Reread::Settled)
+            }
+        }
+
+        let entered_worker = entered.clone();
+        let release_worker = release.clone();
+        let execution = Worker::spawn(
+            move |_| {
+                Ok(Box::new(BlockingStep {
+                    entered: entered_worker,
+                    release: release_worker,
+                    closing: false,
+                }))
+            },
+            4,
+        )
+        .unwrap();
+
+        // Wait until the execution thread is parked inside `run()`.
+        {
+            let (lock, cv) = &*entered;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+
+        let (mut session, sent) =
+            recorded_session(execution, Arc::new(CensusWatch::default()), statuses);
+        let (_sender, mut stream) = stream();
+        stream.answer = StreamAnswer::Admitted;
+        let id = HostRequestId(42);
+        let retirement = stream.receiver.retirement();
+        session.requests.insert(
+            id,
+            HostRequest::Streaming {
+                stream,
+                retirement: Some(retirement),
+            },
+        );
+
+        let started = Instant::now();
+        session.handle(HostMessage::Status { request_id: id }).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "HostMessage::Status blocked on execution thread: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [WorkerMessage::Status {
+                request_id,
+                progress: Some(RequestProgress {
+                    state: RequestState::AwaitingCompletion,
+                    prompt_tokens: 4096,
+                    cached_tokens: 512,
+                    resident_tokens: 1024,
+                    output_tokens: 0,
+                }),
+            }] if *request_id == id
+        ));
+
+        // Release the blocked execution thread so `Worker` tears down cleanly.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        session.loaded.execution.close();
     }
 
     /// The room answers the session has sent the host, in order.

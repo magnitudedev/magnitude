@@ -89,6 +89,33 @@ impl CensusWatch {
     }
 }
 
+/// Latest per-request scheduling snapshots published by the execution owner
+/// at every request lifecycle and round transition, read directly by `Session`
+/// on the IPC thread so `HostMessage::Status` replies immediately even while
+/// the execution thread is busy inside a long healthy prefill step.
+#[derive(Default)]
+pub(crate) struct StatusTable {
+    snapshots: Mutex<HashMap<RequestId, RequestSnapshot>>,
+}
+
+impl StatusTable {
+    pub(crate) fn get(&self, request: RequestId) -> Option<RequestSnapshot> {
+        self.snapshots.lock().unwrap().get(&request).cloned()
+    }
+
+    pub(crate) fn set(&self, request: RequestId, snapshot: RequestSnapshot) {
+        self.snapshots.lock().unwrap().insert(request, snapshot);
+    }
+
+    fn replace(&self, next: HashMap<RequestId, RequestSnapshot>) {
+        *self.snapshots.lock().unwrap() = next;
+    }
+
+    fn clear(&self) {
+        self.snapshots.lock().unwrap().clear();
+    }
+}
+
 /// The execution lifecycle. Every transition moves the owner by value.
 enum Execution<F: ProgramFamily> {
     Serving(Owner<F>),
@@ -119,17 +146,35 @@ pub(crate) struct ExecutionOwner<F: ProgramFamily> {
     pricing: LoadPricing,
     /// Where the census goes as it changes, and what it was last.
     census: Arc<CensusWatch>,
+    /// Published per-request snapshots read by `Session` on the IPC thread.
+    statuses: Arc<StatusTable>,
     last_census: Option<CountedCensus>,
 }
 
 impl<F: ProgramFamily> ExecutionOwner<F> {
-    pub fn new(owner: Owner<F>, method: Arc<dyn Method>, pricing: LoadPricing, census: Arc<CensusWatch>) -> Self {
+    pub fn new(
+        owner: Owner<F>,
+        method: Arc<dyn Method>,
+        pricing: LoadPricing,
+        census: Arc<CensusWatch>,
+        statuses: Arc<StatusTable>,
+    ) -> Self {
         Self {
             execution: Execution::Serving(owner),
             method,
             pricing,
             census,
+            statuses,
             last_census: None,
+        }
+    }
+
+    fn sync_statuses(&self) {
+        match &self.execution {
+            Execution::Serving(owner) | Execution::Draining(owner, _, _) => {
+                self.statuses.replace(owner.snapshots());
+            }
+            Execution::Stopped { .. } => self.statuses.clear(),
         }
     }
 
@@ -180,7 +225,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
     type Stopped = UnloadCause;
 
     fn command(&mut self, command: WorkerCommand, now: u64) -> Result<WorkerReply, String> {
-        match command {
+        let reply = match command {
             WorkerCommand::Admit(AdmitRequest {
                 seed,
                 input,
@@ -238,7 +283,9 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 }
                 Ok(WorkerReply::Acknowledged)
             }
-        }
+        };
+        self.sync_statuses();
+        reply
     }
 
     fn event(&mut self, event: Event, _: u64) {
@@ -280,6 +327,7 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                 }
             }
         }
+        self.sync_statuses();
     }
 
     fn run(&mut self, now: u64) -> Result<Reread, UnloadCause> {
@@ -287,30 +335,35 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
             match self.take() {
                 Execution::Serving(owner) => match owner.run(now) {
                     Ok((owner, Ran { unload: true, .. })) => {
-                        self.execution = Execution::Draining(owner, UnloadCause::MemoryPressure, Instant::now())
+                        self.execution = Execution::Draining(owner, UnloadCause::MemoryPressure, Instant::now());
+                        self.sync_statuses();
                     }
                     Ok((owner, Ran { reread, .. })) => match self.count(&owner) {
                         Ok(()) => {
                             self.execution = Execution::Serving(owner);
+                            self.sync_statuses();
                             return Ok(reread);
                         }
                         Err(reason) => {
                             self.execution = Execution::Stopped {
                                 cause: UnloadCause::Internal { reason },
                                 ended: Some(owner),
-                            }
+                            };
+                            self.statuses.clear();
                         }
                     },
                     Err(error) => {
                         self.execution = Execution::Stopped {
                             cause: UnloadCause::from(&error),
                             ended: None,
-                        }
+                        };
+                        self.statuses.clear();
                     }
                 },
                 Execution::Draining(owner, cause, started) => match owner.run(now) {
                     Ok((owner, Ran { in_flight: false, .. })) => {
-                        self.execution = Execution::Stopped { cause, ended: Some(owner) }
+                        self.execution = Execution::Stopped { cause, ended: Some(owner) };
+                        self.statuses.clear();
                     }
                     // A draining owner waits for its flight up to
                     // `DRAIN_TIMEOUT` (< controller `GRACEFUL_EXIT`), keeping
@@ -325,9 +378,11 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                                 "worker drain timed out with in-flight work; stopping cleanly"
                             );
                             self.execution = Execution::Stopped { cause, ended: Some(owner) };
+                            self.statuses.clear();
                         } else {
                             let remaining = DRAIN_TIMEOUT.saturating_sub(elapsed);
                             self.execution = Execution::Draining(owner, cause, started);
+                            self.sync_statuses();
                             return Ok(Reread::After(remaining.min(Duration::from_millis(50))));
                         }
                     }
@@ -335,13 +390,15 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
                         self.execution = Execution::Stopped {
                             cause: UnloadCause::from(&error),
                             ended: None,
-                        }
+                        };
+                        self.statuses.clear();
                     }
                 },
                 Execution::Stopped { cause, ended } => {
                     // Before the stop is announced, every durable effect of
                     // the load is made (`magnitude_executor::settle` and
                     // `seismic::ProgramStore::user().settle()`).
+                    self.statuses.clear();
                     settle_durable_effects();
                     self.execution = Execution::Stopped { cause: cause.clone(), ended };
                     return Err(cause);
@@ -1571,6 +1628,27 @@ pub(crate) struct ShardedExecutionOwner<E: ShardedExecutorOps = ShardedMeshExecu
     /// EMA of rank-0 head/drafter round duration (seconds) so streamed banks
     /// across all ranks open idle `DraftWindow` carryover during drafting.
     mean_head_round_s: Option<f64>,
+    /// Published per-request snapshots read by `Session` on the IPC thread.
+    statuses: Arc<StatusTable>,
+}
+
+fn sharded_request_snapshot(r: &ShardedRequest, in_flight: bool) -> RequestSnapshot {
+    let status = if in_flight {
+        Status::AwaitingCompletion
+    } else if !r.output.is_empty() || r.output.has_pending_finish() {
+        Status::OutputBlocked
+    } else if let Some(finish) = r.generation.finish_reason() {
+        Status::Terminal(finish)
+    } else {
+        Status::Runnable
+    };
+    RequestSnapshot {
+        status,
+        prompt_tokens: r.generation.prompt().len(),
+        cached_tokens: r.generation.detailed_usage().cached_tokens,
+        resident_position: r.generation.resident_position(),
+        output_tokens: r.generation.output_len(),
+    }
 }
 
 fn sharded_request_timings(req: &ShardedRequest) -> RequestTimings {
@@ -1598,6 +1676,7 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
         wakes: Arc<dyn Wakes>,
         target_kv_budget_bytes: u64,
         retention_entries: usize,
+        statuses: Arc<StatusTable>,
     ) -> Self {
         Self {
             active: VecDeque::new(),
@@ -1617,6 +1696,20 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
             bank_standing: magnitude_executor::MemoryStanding::Settled,
             pricings: Vec::new(),
             mean_head_round_s: None,
+            statuses,
+        }
+    }
+
+    fn sync_statuses(&self) {
+        if self.stopped.is_some() {
+            self.statuses.clear();
+        } else {
+            self.statuses.replace(
+                self.active
+                    .iter()
+                    .map(|r| (r.id, sharded_request_snapshot(r, false)))
+                    .collect(),
+            );
         }
     }
 
@@ -2192,7 +2285,26 @@ impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
 impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
     type Stopped = UnloadCause;
 
-    fn command(&mut self, command: WorkerCommand, _now: u64) -> Result<WorkerReply, String> {
+    fn command(&mut self, command: WorkerCommand, now: u64) -> Result<WorkerReply, String> {
+        let result = self.handle_command(command, now);
+        self.sync_statuses();
+        result
+    }
+
+    fn event(&mut self, event: Event, now: u64) {
+        self.handle_event(event, now);
+        self.sync_statuses();
+    }
+
+    fn run(&mut self, now: u64) -> Result<Reread, UnloadCause> {
+        let result = self.run_step(now);
+        self.sync_statuses();
+        result
+    }
+}
+
+impl<E: ShardedExecutorOps> ShardedExecutionOwner<E> {
+    fn handle_command(&mut self, command: WorkerCommand, _now: u64) -> Result<WorkerReply, String> {
         match command {
             WorkerCommand::Admit(AdmitRequest {
                 seed,
@@ -2391,22 +2503,11 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                 Ok(WorkerReply::Acknowledged)
             }
             WorkerCommand::Status { request } => {
-                let snap = self.active.iter().find(|r| r.id == request).map(|r| {
-                    let status = if !r.output.is_empty() || r.output.has_pending_finish() {
-                        Status::OutputBlocked
-                    } else if let Some(finish) = r.generation.finish_reason() {
-                        Status::Terminal(finish)
-                    } else {
-                        Status::Runnable
-                    };
-                    RequestSnapshot {
-                        status,
-                        prompt_tokens: r.generation.prompt().len(),
-                        cached_tokens: r.generation.detailed_usage().cached_tokens,
-                        resident_position: r.generation.resident_position(),
-                        output_tokens: r.generation.output_len(),
-                    }
-                });
+                let snap = self
+                    .active
+                    .iter()
+                    .find(|r| r.id == request)
+                    .map(|r| sharded_request_snapshot(r, false));
                 Ok(WorkerReply::Status(snap))
             }
             WorkerCommand::Observe => {
@@ -2495,7 +2596,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         }
     }
 
-    fn event(&mut self, event: Event, _now: u64) {
+    fn handle_event(&mut self, event: Event, _now: u64) {
         match event {
             Event::Completion => {}
             Event::Reread => {
@@ -2567,7 +2668,7 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
         }
     }
 
-    fn run(&mut self, _now: u64) -> Result<Reread, UnloadCause> {
+    fn run_step(&mut self, _now: u64) -> Result<Reread, UnloadCause> {
         if let Some(cause) = &self.stopped {
             settle_durable_effects();
             return Err(cause.clone());
@@ -2606,6 +2707,10 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
             self.maybe_poll_streamed_banks();
             return Ok(self.bank_reread());
         }
+        // Publish `AwaitingCompletion` before entering the synchronous GPU
+        // step so `Session` on the IPC thread answers `HostMessage::Status`
+        // immediately while this step executes.
+        self.statuses.set(req.id, sharded_request_snapshot(&req, true));
         let decode_waiting = self.active.iter().any(|r| {
             r.output.is_empty()
                 && !r.output.has_pending_finish()
@@ -2964,7 +3069,7 @@ mod tests {
         let mut owner = Owner::new(domain, bindings, limits, Arc::new(Unwoken)).unwrap();
         // Priced as the load is once its warm-up ends: the costs, no read line.
         owner.measure_load(load_measures(&pricing).unwrap());
-        let mut execution = ExecutionOwner::new(owner, Arc::new(Plain), pricing, Arc::default());
+        let mut execution = ExecutionOwner::new(owner, Arc::new(Plain), pricing, Arc::default(), Arc::default());
         // Memory stays free across the events: the bank grows to its 4
         // rows, its decode unpriced.
         let now = observe(&mut execution, 0, 100);
@@ -4819,6 +4924,7 @@ mod tests {
                 Arc::new(TestShardedRecordingWakes),
                 16 << 20,
                 4,
+                Arc::default(),
             );
             let reply = owner
                 .command(
@@ -4851,6 +4957,7 @@ mod tests {
                 Arc::new(TestShardedRecordingWakes),
                 16 << 20,
                 4,
+                Arc::default(),
             );
             let reply = owner
                 .command(
@@ -4917,6 +5024,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             16,
+            Arc::default(),
         );
 
         let prompt_len = 72usize;
@@ -5341,6 +5449,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             4,
+            Arc::default(),
         );
 
         let make_req = |start_tok: u32| {
@@ -5449,6 +5558,7 @@ mod tests {
             locality_seconds: 1.0,
             conversations: std::num::NonZeroUsize::MIN,
         };
+        let statuses = Arc::new(StatusTable::default());
         let mut owner = ShardedExecutionOwner::new(
             exec,
             Arc::new(Plain),
@@ -5456,6 +5566,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             4,
+            statuses.clone(),
         );
 
         // Observe returns group_places == 1.
@@ -5484,6 +5595,12 @@ mod tests {
         else {
             panic!("Admit must succeed");
         };
+        // Published StatusTable is populated immediately on Admit before any run().
+        let admitted_snap = statuses
+            .get(request)
+            .expect("StatusTable must publish request immediately on Admit");
+        assert_eq!(admitted_snap.status, Status::Runnable);
+        assert_eq!(admitted_snap.prompt_tokens, 4);
 
         owner.run(0).unwrap();
         owner.run(1).unwrap();
@@ -5500,6 +5617,7 @@ mod tests {
             }
         };
         assert_eq!(snap.status, Status::OutputBlocked);
+        assert_eq!(statuses.get(request), Some(snap));
 
         // Stop while PublicationQueue is full must retain request until buffered tokens drain.
         assert!(matches!(
@@ -5512,6 +5630,7 @@ mod tests {
             panic!("request with buffered tokens after Stop must stay active until drained");
         };
         assert_eq!(after_stop.status, Status::OutputBlocked);
+        assert_eq!(statuses.get(request), Some(after_stop));
 
         let waker = Waker::from(Arc::new(TestShardedNoopWake));
         let mut cx = Context::from_waker(&waker);
@@ -5543,6 +5662,7 @@ mod tests {
             owner.command(WorkerCommand::Status { request }, 13).unwrap(),
             WorkerReply::Status(None)
         ));
+        assert_eq!(statuses.get(request), None);
 
         // Retain a closed request and verify Stop retains CachePoint::Terminal + MemoryPressure evicts it.
         let prompt2: Vec<TokenId> = (0..72).map(|i| TokenId(((i % 13) + 1) as u32)).collect();
@@ -6020,6 +6140,7 @@ mod tests {
                 Arc::new(TestShardedRecordingWakes),
                 16 << 20,
                 4,
+                Arc::default(),
             );
             let waker = Waker::from(Arc::new(TestShardedNoopWake));
             let mut cx = Context::from_waker(&waker);
@@ -6122,6 +6243,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             4,
+            Arc::default(),
         );
         let prompt: Vec<TokenId> = (1..=10).map(TokenId).collect();
         let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
@@ -6351,6 +6473,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             4,
+            Arc::default(),
         );
         let prompt: Vec<TokenId> = (1..=8).map(TokenId).collect();
         let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
@@ -6689,6 +6812,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             4,
+            Arc::default(),
         );
         let prompt: Vec<TokenId> = (1..=8).map(TokenId).collect();
         let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
@@ -6877,6 +7001,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             4,
+            Arc::default(),
         );
 
         // Initial run owes a bank poll and propagates `Opportunity` via `Reread::Stands`.
@@ -7342,6 +7467,7 @@ mod tests {
             Arc::new(TestShardedRecordingWakes),
             16 << 20,
             4,
+            Arc::default(),
         );
 
         // 1. Observe must expose the executor's `group_places` and `group_capacity`.

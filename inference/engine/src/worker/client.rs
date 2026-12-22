@@ -1185,7 +1185,11 @@ impl EngineRequest {
     }
 
     /// Maximum time [`Self::status`] waits for `WorkerMessage::Status` before
-    /// declaring the worker unresponsive and closing the client.
+    /// declaring the worker unresponsive and closing the client. Because
+    /// `Session` answers `HostMessage::Status` directly on the worker's IPC
+    /// thread from published snapshots (never queued behind GPU execution),
+    /// this bounds worker-process/IPC liveness without falsely timing out
+    /// healthy long-running prefill steps.
     pub const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// The request's scheduling state and progress; `None` once it is no
