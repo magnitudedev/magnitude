@@ -320,6 +320,18 @@ jobs:
       ref: ${{ needs.preflight.outputs.source_commit }}
     secrets:
       LANDING_REPO_DEPLOY_KEY: ${{ secrets.LANDING_REPO_DEPLOY_KEY }}
+  # Opens a version-bump PR on Homebrew/homebrew-cask on stable releases. Re-running it is safe.
+  homebrew-cask:
+    permissions:
+      contents: read
+    needs: [preflight, publish]
+    if: needs.preflight.outputs.action == 'release' && !contains(needs.preflight.outputs.version, '-')
+    uses: ./.github/workflows/bump-homebrew-cask.yml
+    with:
+      version: ${{ needs.preflight.outputs.version }}
+      ref: ${{ needs.preflight.outputs.source_commit }}
+    secrets:
+      HOMEBREW_BUMP_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN }}
   register-metadata:
     needs: preflight
     if: needs.preflight.outputs.action == 'register-metadata'
