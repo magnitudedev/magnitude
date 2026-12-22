@@ -456,6 +456,29 @@ impl ResidencyWorker for EngineWorker {
             .is_some_and(|client| !client.unloaded() && client.check().is_err())
     }
 
+    fn process_exiting_reason(&self) -> Option<String> {
+        let mut state = self.process.lock().expect("worker process lock");
+        let state = state.as_mut().expect(STANDS);
+        match &mut *state {
+            ProcessState::Retired(status) => {
+                Some(format!("inference worker process exited ({status})"))
+            }
+            ProcessState::Retiring { pid } => os_process_exiting_reason(*pid),
+            ProcessState::Owned { process, .. } => {
+                let pid = process_id(process);
+                match observe_exit(process) {
+                    Ok(Some(status)) => {
+                        log_exit(pid, status);
+                        *state = ProcessState::Retired(status);
+                        Some(format!("inference worker process exited ({status})"))
+                    }
+                    Ok(None) => os_process_exiting_reason(pid),
+                    Err(_) => None,
+                }
+            }
+        }
+    }
+
     fn terminate(&self, code: &str, reason: &str) -> std::io::Result<()> {
         tracing::info!(worker.pid = self.pid(), code, reason, "terminating inference worker");
         let mut state = self.process.lock().expect("worker process lock");
@@ -710,6 +733,68 @@ fn reported_exit(
 /// worker's own thread retries it.
 pub(crate) const RETIREMENT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[cfg(target_os = "macos")]
+fn os_process_exiting_reason(pid: u32) -> Option<String> {
+    // `PROC_FLAG_INEXIT` (`<sys/proc_info.h>`): set when XNU marks `P_WEXIT`
+    // (`?E` in `ps`), e.g. a process wedged in kernel/driver exit teardown
+    // while its IPC pipe fds have not yet closed.
+    const PROC_FLAG_INEXIT: u32 = 4;
+    let pid_i32 = libc::c_int::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if ret >= size {
+        // SAFETY: `proc_pidinfo` populated the full `proc_bsdinfo` struct.
+        let info = unsafe { info.assume_init() };
+        if info.pbi_status == libc::SZOMB {
+            return Some(format!("inference worker process {pid} is a zombie (SZOMB)"));
+        }
+        if (info.pbi_flags & PROC_FLAG_INEXIT) != 0 {
+            return Some(format!(
+                "inference worker process {pid} is exiting in kernel teardown (P_WEXIT)"
+            ));
+        }
+        return None;
+    }
+    // On macOS XNU, `proc_pidinfo(PROC_PIDTBSDINFO)` returns `0` with `ESRCH`
+    // once the process is no longer an active proc (including unreaped zombies
+    // `SZOMB`, processes past `proc_find` in `P_WEXIT` teardown, and vanished
+    // PIDs), even while `kill(pid, 0)` still returns `0`. Live child processes
+    // owned by this process always return `ret == size`.
+    if ret <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return Some(format!(
+            "inference worker process {pid} exited or is tearing down (proc_pidinfo ESRCH)"
+        ));
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn os_process_exiting_reason(pid: u32) -> Option<String> {
+    let pid_i32 = libc::pid_t::try_from(pid).ok()?;
+    if unsafe { libc::kill(pid_i32, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return Some(format!(
+            "inference worker process {pid} no longer exists (ESRCH)"
+        ));
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn os_process_exiting_reason(_pid: u32) -> Option<String> {
+    None
+}
+
 #[cfg(unix)]
 fn observe_exit(process: &mut BlockingProcess) -> std::io::Result<Option<ExitStatus>> {
     process.try_wait()
@@ -798,6 +883,44 @@ mod tests {
             worker_exit_code(&WorkerExit::Unloaded(UnloadCause::MemoryPressure)),
             worker_exit_code(&WorkerExit::Unloaded(UnloadCause::Shutdown))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_exiting_reason_allows_live_process_and_detects_unreaped_zombie() {
+        // Live current process and a live child process must not be flagged as exiting.
+        assert_eq!(os_process_exiting_reason(std::process::id()), None);
+        let mut live_child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn /bin/sleep");
+        assert_eq!(os_process_exiting_reason(live_child.id()), None);
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+
+        // Spawn a short-lived child without reaping it yet: once it finishes,
+        // `os_process_exiting_reason` must detect it before `wait()`.
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let reason = loop {
+            if let Some(reason) = os_process_exiting_reason(pid) {
+                break reason;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for child {pid} to become zombie/exiting"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            reason.contains("SZOMB") || reason.contains("P_WEXIT") || reason.contains("ESRCH"),
+            "unexpected exiting reason: {reason}"
+        );
+        let status = child.wait().expect("reap /usr/bin/true");
+        assert!(status.success());
     }
 
     #[cfg(unix)]

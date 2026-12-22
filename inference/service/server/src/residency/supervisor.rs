@@ -24,6 +24,11 @@ use magnitude_service_contracts::models::{ModelInstanceId, ModelReleaseReason};
 use super::{ModelOperationFailure, ResidencyNotification, ResidencyNotifier, ResidencyWorker};
 use crate::memory_domains::instance_allocation;
 
+/// How often [`MemorySupervisor`] polls OS-level worker process state alongside
+/// `engine.closed()` so an exited or macOS `?E` (`P_WEXIT`) worker whose IPC
+/// pipe fds have not yet closed is detected promptly.
+const PROCESS_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What the supervisor needs of a resident engine.
 pub trait SupervisedEngine: Send + Sync + 'static {
     /// Why the engine stopped serving, once it stops: its own unload, or its worker's exit or
@@ -34,6 +39,10 @@ pub trait SupervisedEngine: Send + Sync + 'static {
     /// The census once the engine pushed more than `seen` changes of it, with how many it
     /// pushed ([`EngineClient::census`]).
     fn census(&self, seen: u64) -> BoxFuture<'_, Result<(u64, AllocationCensus), RequestError>>;
+    /// Close the underlying client as lost for `reason` when out-of-band
+    /// process supervision observes the worker exited or entered kernel exit
+    /// teardown before its IPC stream closed.
+    fn close_lost(&self, _reason: String) {}
 }
 
 impl SupervisedEngine for EngineClient {
@@ -47,6 +56,10 @@ impl SupervisedEngine for EngineClient {
 
     fn census(&self, seen: u64) -> BoxFuture<'_, Result<(u64, AllocationCensus), RequestError>> {
         Box::pin(EngineClient::census(self, seen))
+    }
+
+    fn close_lost(&self, reason: String) {
+        EngineClient::close_lost(self, reason);
     }
 }
 
@@ -98,12 +111,12 @@ impl MemorySupervisor {
     ) {
         *self.inner.lock() = Some(Supervised {
             instance_id: instance_id.clone(),
-            worker,
+            worker: Arc::clone(&worker),
             engine: Arc::clone(&engine),
         });
         magnitude_service_utils::owner::spawn(
             "a resident's end",
-            Arc::clone(&self.inner).watch(instance_id.clone(), Arc::clone(&engine)),
+            Arc::clone(&self.inner).watch(instance_id.clone(), worker, Arc::clone(&engine)),
         );
         magnitude_service_utils::owner::spawn(
             "a resident's memory census",
@@ -117,9 +130,52 @@ impl Inner {
         self.supervised.lock().expect("supervisor state lock")
     }
 
-    /// Wait for the engine of `instance_id` to stop serving, and answer its end.
-    async fn watch(self: Arc<Self>, instance_id: ModelInstanceId, engine: Arc<dyn SupervisedEngine>) {
-        let error = engine.closed().await;
+    /// Wait for the engine of `instance_id` to stop serving (either via IPC
+    /// closure or OS-level child process exit/teardown detection), and answer
+    /// its end.
+    async fn watch(
+        self: Arc<Self>,
+        instance_id: ModelInstanceId,
+        worker: Arc<dyn ResidencyWorker>,
+        engine: Arc<dyn SupervisedEngine>,
+    ) {
+        let closed = engine.closed();
+        tokio::pin!(closed);
+        let mut interval = tokio::time::interval(PROCESS_WATCH_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        let error = loop {
+            tokio::select! {
+                biased;
+                error = &mut closed => break error,
+                _ = interval.tick() => {
+                    let still_supervised = self
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|supervised| supervised.instance_id == instance_id);
+                    if !still_supervised {
+                        return;
+                    }
+                    if let Some(reason) = worker.process_exiting_reason() {
+                        tracing::warn!(
+                            worker.pid = worker.pid(),
+                            %reason,
+                            "worker process exited or entered teardown while IPC remained open; closing client"
+                        );
+                        engine.close_lost(reason.clone());
+                        break match tokio::time::timeout(
+                            std::time::Duration::from_millis(50),
+                            &mut closed,
+                        )
+                        .await
+                        {
+                            Ok(error) => error,
+                            Err(_) => RequestError::WorkerLost { reason },
+                        };
+                    }
+                }
+            }
+        };
         self.ended(&instance_id, error).await;
     }
 
@@ -409,6 +465,119 @@ mod tests {
             fixture.notifications.try_recv().unwrap(),
             ResidencyNotification::WorkerFailed { failure, .. }
                 if failure.code() == "worker_exited" && failure.message().contains("immediate diagnostics")
+        ));
+    }
+
+    /// Issue #807 (Part B): when the worker process enters OS-level exiting
+    /// state (e.g. macOS `?E` / `P_WEXIT`) while its IPC pipe remains open,
+    /// `MemorySupervisor::watch` must detect it, close the `EngineClient` via
+    /// `close_lost` (failing active streams), and emit `WorkerFailed`.
+    #[tokio::test(start_paused = true)]
+    async fn watch_detects_exiting_worker_process_closes_client_and_emits_worker_failed() {
+        struct ClosableEngine {
+            closed_tx: Mutex<Option<tokio::sync::oneshot::Sender<RequestError>>>,
+            closed_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<RequestError>>>,
+            closed_reason: Mutex<Option<String>>,
+        }
+        impl ClosableEngine {
+            fn new() -> Self {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                Self {
+                    closed_tx: Mutex::new(Some(tx)),
+                    closed_rx: tokio::sync::Mutex::new(Some(rx)),
+                    closed_reason: Mutex::new(None),
+                }
+            }
+        }
+        impl SupervisedEngine for ClosableEngine {
+            fn closed(&self) -> BoxFuture<'_, RequestError> {
+                Box::pin(async move {
+                    let rx = self.closed_rx.lock().await.take().expect("closed awaited once");
+                    rx.await.expect("closed channel")
+                })
+            }
+            fn observe(&self) -> BoxFuture<'_, Result<MemoryObservation, RequestError>> {
+                Box::pin(async { Err(RequestError::Overloaded) })
+            }
+            fn census(&self, _: u64) -> BoxFuture<'_, Result<(u64, AllocationCensus), RequestError>> {
+                Box::pin(std::future::pending())
+            }
+            fn close_lost(&self, reason: String) {
+                *self.closed_reason.lock().unwrap() = Some(reason.clone());
+                if let Some(tx) = self.closed_tx.lock().unwrap().take() {
+                    let _ = tx.send(RequestError::WorkerLost { reason });
+                }
+            }
+        }
+
+        struct ExitingWorker {
+            exiting: AtomicBool,
+        }
+        impl ResidencyWorker for ExitingWorker {
+            fn pid(&self) -> Option<u32> {
+                Some(9999)
+            }
+            fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                Ok(None)
+            }
+            fn terminate(&self, _code: &str, _reason: &str) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn shutdown(&self) {}
+            fn answered_shutdown(&self) -> bool {
+                false
+            }
+            fn process_exiting_reason(&self) -> Option<String> {
+                self.exiting
+                    .load(Ordering::Acquire)
+                    .then(|| "inference worker process 9999 is exiting in kernel teardown (P_WEXIT)".to_owned())
+            }
+            fn loss(&self, error: &dyn std::fmt::Display) -> String {
+                error.to_string()
+            }
+        }
+
+        let mut fixture = fixture();
+        let engine = Arc::new(ClosableEngine::new());
+        let worker = Arc::new(ExitingWorker {
+            exiting: AtomicBool::new(false),
+        });
+        *fixture.inner.lock() = Some(Supervised {
+            instance_id: instance(),
+            worker: worker.clone(),
+            engine: engine.clone(),
+        });
+
+        let watch_task = tokio::spawn(Arc::clone(&fixture.inner).watch(
+            instance(),
+            worker.clone(),
+            engine.clone(),
+        ));
+
+        // Healthy for two intervals: must stay supervised and not fail.
+        tokio::time::advance(PROCESS_WATCH_INTERVAL * 2).await;
+        tokio::task::yield_now().await;
+        assert!(fixture.notifications.try_recv().is_err());
+        assert!(engine.closed_reason.lock().unwrap().is_none());
+
+        // Worker enters macOS `?E` (`P_WEXIT`) while IPC pipe stays open.
+        worker.exiting.store(true, Ordering::Release);
+        tokio::time::advance(PROCESS_WATCH_INTERVAL).await;
+        watch_task.await.unwrap();
+
+        assert!(
+            engine
+                .closed_reason
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|r| r.contains("P_WEXIT")),
+            "watch must call engine.close_lost with P_WEXIT reason"
+        );
+        assert!(matches!(
+            fixture.notifications.try_recv().unwrap(),
+            ResidencyNotification::WorkerFailed { failure, .. }
+                if failure.code() == "worker_exited" && failure.message().contains("P_WEXIT")
         ));
     }
 }

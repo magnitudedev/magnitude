@@ -583,6 +583,69 @@ impl Channel {
         self.state.lock().unwrap().phase.check_open()
     }
 
+    /// Close the connection as lost for `reason` through the single
+    /// `State::close` owner, atomically failing all open requests and waking
+    /// every `closed()` watcher. Respects `ShuttingDown` (`ModelUnloaded { Shutdown }`)
+    /// and is a no-op if already closed.
+    fn close_lost(&self, reason: String) {
+        let mut state = self.state.lock().unwrap();
+        let lost = state.lost(reason);
+        state.close(lost);
+    }
+
+    /// Query `HostMessage::Status` for `id` with a bounded reply `timeout`.
+    /// On timeout (unless a reply arrived concurrently), closes the channel as
+    /// lost via `State::close`, atomically failing all open requests and waking
+    /// every `closed()` watcher.
+    async fn query_status(
+        &self,
+        id: HostRequestId,
+        timeout: std::time::Duration,
+    ) -> Option<RequestProgress> {
+        let sent = self.send_with_state(
+            |state| {
+                if !state.phase.is_open() {
+                    return Ok((false, None));
+                }
+                state
+                    .requests
+                    .get_mut(&id)
+                    .expect("live request slot")
+                    .status = None;
+                Ok((true, Some(HostMessage::Status { request_id: id })))
+            },
+            |_, _, _| {},
+        );
+        if !matches!(sent, Ok(true)) {
+            return None;
+        }
+        let reply = poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap();
+            let slot = state.requests.get_mut(&id).expect("live request slot");
+            match slot.status.take() {
+                Some(progress) => Poll::Ready(progress),
+                None => {
+                    slot.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        });
+        match tokio::time::timeout(timeout, reply).await {
+            Ok(progress) => progress,
+            Err(_) => {
+                let mut state = self.state.lock().unwrap();
+                if let Some(slot) = state.requests.get_mut(&id) {
+                    if let Some(progress) = slot.status.take() {
+                        return progress;
+                    }
+                }
+                let lost = state.lost("inference worker unresponsive (status timeout)".into());
+                state.close(lost);
+                None
+            }
+        }
+    }
+
     async fn closed(&self) -> RequestError {
         let mut guard = WatcherGuard {
             state: &self.state,
@@ -812,6 +875,14 @@ impl EngineClient {
     /// rather than polled.
     pub async fn closed(&self) -> RequestError {
         self.connection.channel.closed().await
+    }
+
+    /// Close this client as lost for `reason` (e.g. when out-of-band process
+    /// supervision observes the worker exited or entered macOS `P_WEXIT`
+    /// kernel teardown before its IPC pipe closed). Atomically fails every
+    /// open request and wakes every `closed()` watcher.
+    pub fn close_lost(&self, reason: impl Into<String>) {
+        self.connection.channel.close_lost(reason.into());
     }
 
     /// The census once the worker pushed more than `seen` of them, with
@@ -1113,42 +1184,21 @@ impl EngineRequest {
         }
     }
 
+    /// Maximum time [`Self::status`] waits for `WorkerMessage::Status` before
+    /// declaring the worker unresponsive and closing the client.
+    pub const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// The request's scheduling state and progress; `None` once it is no
-    /// longer live in the worker.
+    /// longer live in the worker or if the worker fails to reply within
+    /// [`Self::STATUS_TIMEOUT`] (which closes the client as lost).
     pub async fn status(&mut self) -> Option<RequestProgress> {
         if self.finished {
             return None;
         }
-        let id = self.id;
-        let sent = self.connection.send_with_state(
-            |state| {
-                if !state.phase.is_open() {
-                    return Ok((false, None));
-                }
-                state
-                    .requests
-                    .get_mut(&id)
-                    .expect("live request slot")
-                    .status = None;
-                Ok((true, Some(HostMessage::Status { request_id: id })))
-            },
-            |_, _, _| {},
-        );
-        if !matches!(sent, Ok(true)) {
-            return None;
-        }
-        poll_fn(|cx| {
-            let mut state = self.connection.state().lock().unwrap();
-            let slot = state.requests.get_mut(&id).expect("live request slot");
-            match slot.status.take() {
-                Some(progress) => Poll::Ready(progress),
-                None => {
-                    slot.waker = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
-        })
-        .await
+        self.connection
+            .channel
+            .query_status(self.id, Self::STATUS_TIMEOUT)
+            .await
     }
 }
 
@@ -1417,5 +1467,121 @@ mod tests {
         assert!(rolled_back);
         assert!(matches!(err2, RequestError::WorkerLost { .. }));
         assert!(matches!(channel2.check(), Err(RequestError::WorkerLost { .. })));
+    }
+
+    #[tokio::test]
+    async fn status_timeout_closes_client_fails_open_requests_and_wakes_closed_watchers() {
+        use crate::worker::transport::TransportError;
+
+        struct SinkSender(Arc<Mutex<Vec<HostMessage>>>);
+        impl MessageSender<HostMessage> for SinkSender {
+            fn send(&mut self, message: HostMessage) -> Result<(), TransportError> {
+                self.0.lock().unwrap().push(message);
+                Ok(())
+            }
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(State::default()));
+        let (req1_id, req2_id) = {
+            let mut locked = state.lock().unwrap();
+            let id1 = locked.open_request(ReleaseGuard::none()).unwrap();
+            let id2 = locked.open_request(ReleaseGuard::none()).unwrap();
+            locked.deliver(WorkerMessage::Admitted { request_id: id1 }).unwrap();
+            locked.deliver(WorkerMessage::Admitted { request_id: id2 }).unwrap();
+            (id1, id2)
+        };
+        let channel = Arc::new(Channel {
+            sender: Mutex::new(Box::new(SinkSender(Arc::clone(&sent)))),
+            state: Arc::clone(&state),
+        });
+        let watcher_channel = Arc::clone(&channel);
+        let closed_task = tokio::spawn(async move { watcher_channel.closed().await });
+        tokio::task::yield_now().await;
+
+        let timeout = std::time::Duration::from_millis(40);
+        let start = tokio::time::Instant::now();
+        let status = channel.query_status(req1_id, timeout).await;
+        assert!(status.is_none(), "timed-out status query must return None");
+        assert!(
+            start.elapsed() >= timeout,
+            "status query returned before timeout: {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [HostMessage::Status { request_id }] if *request_id == req1_id
+        ));
+
+        // Connection must now be closed with WorkerLost and closed() watcher woken.
+        let closed_err = closed_task.await.unwrap();
+        assert!(
+            matches!(&closed_err, RequestError::WorkerLost { reason } if reason.contains("status timeout")),
+            "expected status timeout WorkerLost, got {closed_err:?}"
+        );
+        assert_eq!(channel.check(), Err(closed_err.clone()));
+
+        // Both open requests (queried and sibling) must have received terminal Failed(WorkerLost).
+        let locked = state.lock().unwrap();
+        for id in [req1_id, req2_id] {
+            assert!(
+                matches!(
+                    &locked.requests[&id].lifecycle,
+                    RequestLifecycle::Terminal(events)
+                        if events.len() == 1 && matches!(&events[0], RequestEvent::Failed(err) if *err == closed_err)
+                ),
+                "request {id:?} was not failed on status timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn close_lost_fails_open_requests_and_respects_shutting_down() {
+        use crate::worker::transport::TransportError;
+
+        struct NoopSender;
+        impl MessageSender<HostMessage> for NoopSender {
+            fn send(&mut self, _message: HostMessage) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        // Open channel -> WorkerLost.
+        let state = Arc::new(Mutex::new(State::default()));
+        let req_id = {
+            let mut locked = state.lock().unwrap();
+            let id = locked.open_request(ReleaseGuard::none()).unwrap();
+            locked.deliver(WorkerMessage::Admitted { request_id: id }).unwrap();
+            id
+        };
+        let channel = Channel {
+            sender: Mutex::new(Box::new(NoopSender)),
+            state: Arc::clone(&state),
+        };
+        channel.close_lost("process stuck in P_WEXIT".into());
+        assert!(matches!(
+            channel.check(),
+            Err(RequestError::WorkerLost { reason }) if reason.contains("P_WEXIT")
+        ));
+        assert!(matches!(
+            &state.lock().unwrap().requests[&req_id].lifecycle,
+            RequestLifecycle::Terminal(events)
+                if matches!(events.front(), Some(RequestEvent::Failed(RequestError::WorkerLost { reason })) if reason.contains("P_WEXIT"))
+        ));
+
+        // ShuttingDown channel -> ModelUnloaded { Shutdown }.
+        let shutting_state = Arc::new(Mutex::new(State::default()));
+        shutting_state.lock().unwrap().phase.begin_shutdown();
+        let shutting_channel = Channel {
+            sender: Mutex::new(Box::new(NoopSender)),
+            state: shutting_state,
+        };
+        shutting_channel.close_lost("process stuck in P_WEXIT".into());
+        assert_eq!(
+            shutting_channel.check(),
+            Err(RequestError::ModelUnloaded {
+                cause: UnloadCause::Shutdown
+            })
+        );
     }
 }

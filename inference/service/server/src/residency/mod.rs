@@ -235,6 +235,16 @@ pub trait ResidencyWorker: Send + Sync {
     fn connection_closed(&self) -> bool {
         false
     }
+    /// Non-blocking OS-level check for whether the worker process has already exited
+    /// or entered an exiting/zombie state (such as macOS `?E` / `P_WEXIT` while its
+    /// IPC pipe file descriptors remain open). Returns `Some(reason)` when the
+    /// process is definitely gone or tearing down and cannot keep serving.
+    fn process_exiting_reason(&self) -> Option<String> {
+        match self.try_wait() {
+            Ok(Some(status)) => Some(format!("inference worker process exited ({status})")),
+            _ => None,
+        }
+    }
     /// The loss of the worker, `error`, as the service reports it, whether the worker was loading
     /// or serving: with its exit status and the tail of its standard error, where a panic or a
     /// fault reported itself. Blocking: the status is observed for up to a second, as the
