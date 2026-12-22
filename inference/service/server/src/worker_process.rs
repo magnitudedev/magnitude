@@ -124,7 +124,7 @@ impl WorkerLauncher {
     /// the caller appends the role's own arguments.
     pub fn command(&self, role: WorkerRole, duty: Duty, threads: ThreadShare) -> anyhow::Result<Command> {
         let mut command = Command::new(&self.executable);
-        configure_parent_lifetime(&mut command)?;
+        configure_parent_lifetime(&mut command, duty)?;
         let duty_arg = match duty {
             Duty::Serving => "serving",
             Duty::Background => "background",
@@ -235,7 +235,7 @@ fn core_limit_refused(error: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
+fn configure_parent_lifetime(command: &mut Command, duty: Duty) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let parent = std::process::id() as libc::pid_t;
     command.env("MAGNITUDE_ICN_PARENT_PID", parent.to_string());
@@ -252,6 +252,15 @@ fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
                     return Err(error);
                 }
             }
+            if matches!(duty, Duty::Serving) {
+                // Serving GPU/Metal workers retire cooperatively via IPC `Shutdown` so active GPU
+                // command buffers finish before exit. Process-group `SIGTERM`/`SIGINT` (e.g. ACN
+                // stopping the ICN group on Quit) must reach the parent service, not kill the
+                // worker directly mid-Metal-execution. `SIG_IGN` is preserved across `exec`, while
+                // `SIGKILL` and parent-death EOF remain active as last-resort containment.
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+            }
             // Linux PDEATHSIG follows the spawning thread, which may be a temporary
             // blocking-pool thread. The worker's process-parent watchdog owns lifetime.
             if libc::getppid() != parent {
@@ -264,7 +273,7 @@ fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
 }
 
 #[cfg(windows)]
-fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
+fn configure_parent_lifetime(command: &mut Command, _duty: Duty) -> anyhow::Result<()> {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle; it is never closed.
     let creation = unsafe { windows_process_creation(GetCurrentProcess()) }?;
@@ -387,12 +396,50 @@ mod tests {
     fn worker_survives_the_spawning_thread() {
         let mut child = std::thread::spawn(|| {
             let mut command = std::process::Command::new("/bin/sh");
-            super::configure_parent_lifetime(&mut command).unwrap();
+            super::configure_parent_lifetime(&mut command, Duty::Background).unwrap();
             command.args(["-c", "sleep 0.2"]).spawn().unwrap()
         })
         .join()
         .unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serving_worker_ignores_sigterm_while_background_worker_exits() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::time::{Duration, Instant};
+
+        let mut serving_cmd = std::process::Command::new("/bin/sh");
+        super::configure_parent_lifetime(&mut serving_cmd, Duty::Serving).unwrap();
+        let mut serving = serving_cmd.args(["-c", "sleep 0.4"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: sending SIGTERM to our own live child pid.
+        unsafe {
+            libc::kill(serving.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let serving_status = serving.wait().unwrap();
+        assert!(
+            serving_status.success(),
+            "Duty::Serving child must ignore process-group SIGTERM, got {serving_status:?}"
+        );
+
+        let mut bg_cmd = std::process::Command::new("/bin/sh");
+        super::configure_parent_lifetime(&mut bg_cmd, Duty::Background).unwrap();
+        let mut bg = bg_cmd.args(["-c", "sleep 5"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        // SAFETY: sending SIGTERM to our own live child pid.
+        unsafe {
+            libc::kill(bg.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let bg_status = bg.wait().unwrap();
+        assert_eq!(
+            bg_status.signal(),
+            Some(libc::SIGTERM),
+            "Duty::Background child must still terminate on SIGTERM, got {bg_status:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     // Re-enter the test executable to exercise the real watchdog across process death.
@@ -408,7 +455,7 @@ mod tests {
             fs::write(directory.join("ready"), b"ready").unwrap();
         } else {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            super::configure_parent_lifetime(&mut command).unwrap();
+            super::configure_parent_lifetime(&mut command, Duty::Background).unwrap();
             let mut child = command
                 .args(["--exact", "worker_process::tests::parent_lifetime_fixture"])
                 .env("ICN_PARENT_LIFETIME_WORKER", "1")

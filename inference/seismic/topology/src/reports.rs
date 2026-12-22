@@ -200,6 +200,26 @@ pub struct VulkanReport {
     pub has_side_queue: bool,
 }
 
+impl VulkanReport {
+    /// The persistent executor [`crate::Identity`] that [`build`] assigns to this
+    /// Vulkan report (`PhysicalIdentity::Host` for software CPU devices,
+    /// `PhysicalIdentity::Uuid` for GPUs).
+    pub fn executor_identity(&self, host_identity: &str) -> crate::Identity {
+        let physical = if self.kind == ExecutorKind::Cpu {
+            PhysicalIdentity::Host {
+                machine: host_identity.to_owned(),
+            }
+        } else {
+            PhysicalIdentity::Uuid(self.uuid)
+        };
+        crate::Identity {
+            physical,
+            backend: crate::BackendName::Vulkan,
+            driver: self.driver.clone(),
+        }
+    }
+}
+
 /// A Vulkan device's memory as the backend reports it.
 #[derive(Debug)]
 pub struct VulkanMemory {
@@ -354,10 +374,18 @@ fn undecided(reports: &Reports, uuid: [u8; 16]) -> String {
     }
 }
 
+impl Reports {
+    /// The persistent machine identity [`build`] assigns to
+    /// [`PhysicalIdentity::Host`].
+    pub fn host_identity(&self) -> String {
+        format!("{};ram={}", self.cpu.identity, self.host.value)
+    }
+}
+
 /// The revision `revision` of the machine `reports` describe.
 pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     let host_info = Host {
-        identity: format!("{};ram={}", reports.cpu.identity, reports.host.value),
+        identity: reports.host_identity(),
         cpu_model: reports.cpu_model.clone(),
         os_build: reports.os_build.clone(),
         page_bytes: reports.page,

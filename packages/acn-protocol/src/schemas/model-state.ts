@@ -4,7 +4,7 @@ import {
   ProviderIdSchema,
   ProviderModelIdSchema,
   ReasoningEffortSchema,
-} from "@magnitudedev/ai/provider/model"
+} from "./model-ids"
 import { FSM } from "@magnitudedev/utils"
 import { HuggingFaceAccessSchema } from "./hugging-face"
 

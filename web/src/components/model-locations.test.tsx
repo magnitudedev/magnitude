@@ -137,6 +137,12 @@ describe("native open dialog", () => {
     choosePath(Option.none(), folder, path => calls.push(`chose ${path}`), () => calls.push("browse"))()
     expect(calls).toEqual(["browse"])
   })
+  it("falls back to browsing when the native folder dialog fails", () => {
+    const calls: string[] = []
+    const native: NativeOpenPath = (_, __, fail) => fail()
+    choosePath(Option.some(native), folder, path => calls.push(path), () => calls.push("browse"))()
+    expect(calls).toEqual(["browse"])
+  })
   it("adds nothing when the native dialog is cancelled", () => {
     const calls: string[] = []
     choosePath(Option.some(() => {}), folder, path => calls.push(path), () => calls.push("browse"))()

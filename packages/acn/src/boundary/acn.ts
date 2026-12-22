@@ -1,10 +1,10 @@
-import { ChatService } from "../chat/service";
-import { ChatModelDefaultsStore } from "../chat/model-defaults";
-import { ChatInference } from "../chat/inference";
+import { AgentInference, Sessions } from "@magnitudedev/agent";
+import { ModelDefaultsStore } from "../model-defaults";
 import { ServingUsage } from "../serving-usage";
 import { AcnRpcGroup } from "@magnitudedev/acn-protocol";
-import { Cause, Chunk, Effect, Option, Stream } from "effect";
-import { ModelSlotController } from "../model-slot-controller";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { Cause, Chunk, Effect, Stream } from "effect";
 import { InferenceActivity } from "../inference-activity";
 import { ACN_VERSION } from "../version";
 import { makeHealthResponse } from "../identity";
@@ -15,18 +15,25 @@ import { Recommendations } from "../recommendations";
 import { ModelCommands } from "../model-commands";
 import { CustomModelCommands } from "../custom-model-commands";
 import { LocalInferenceHardware } from "../local-inference-hardware";
+import { FileMentionSearcher } from "../file-mention-searcher";
+import { FileSystemManager } from "../file-system-manager";
 import { ServerSettings } from "../server-settings";
 import { AcnHarnessConnections } from "../harness-connections";
+import { SkillCatalog } from "../skills/service";
 import { AcnOwner, requestOwner, watchApplicationOwner } from "../application-owner";
 import { HuggingFaceAccount } from "../hugging-face-account";
+
+/** A file request's folder, where `~` is the home folder of the user running Magnitude. */
+const homeRelative = (cwd: string) => cwd === "~" ? homedir() : cwd.startsWith("~/") ? join(homedir(), cwd.slice(2)) : cwd;
 
 /** Exhaustive server implementation of the composed ACN boundary. */
 export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
     const lifecycle = yield* AcnServiceLifecycle;
-    const chats = yield* ChatService;
-    const modelDefaults = yield* ChatModelDefaultsStore;
-    const inference = yield* ChatInference;
-    const modelSlots = yield* ModelSlotController;
+    const sessions = yield* Sessions;
+    const modelDefaults = yield* ModelDefaultsStore;
+    const inference = yield* AgentInference;
+    const fileSystemManager = yield* FileSystemManager;
+    const fileMentionSearcher = yield* FileMentionSearcher;
     const servingUsage = yield* ServingUsage;
     const inferenceActivity = yield* InferenceActivity;
     const changes = yield* AcnChanges;
@@ -37,6 +44,7 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
     const localInferenceHardware = yield* LocalInferenceHardware;
     const serverSettings = yield* ServerSettings;
     const harnessConnections = yield* AcnHarnessConnections;
+    const skills = yield* SkillCatalog;
     const owner = yield* AcnOwner;
     const huggingFace = yield* HuggingFaceAccount;
     const ownerRequest = (name: string, request: Parameters<typeof requestOwner>[0]) => observeRpcDefects(name, requestOwner(request).pipe(Effect.provideService(AcnOwner, owner)));
@@ -71,22 +79,35 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       );
 
     return {
-      // Chats
-      ListChats: ({ offset, limit }) => observeRpcDefects("ListChats", chats.list(offset, limit)),
-      StartChat: (payload) => observeRpcDefects("StartChat", chats.start(payload)),
-      SendChatMessage: (payload) => observeRpcDefects("SendChatMessage", chats.send(payload)),
-      RetryChatResponse: (payload) => observeRpcDefects("RetryChatResponse", chats.retry(payload)),
-      RenameChat: (payload) => observeRpcDefects("RenameChat", chats.rename(payload)),
-      StopChatResponse: (payload) => observeRpcDefects("StopChatResponse", chats.stop(payload)),
-      RemoveChat: ({ chatId }) => observeRpcDefects("RemoveChat", chats.remove(chatId)),
-      ReadChatAttachment: ({ chatId, attachmentId }) =>
-        observeRpcDefects("ReadChatAttachment", chats.readAttachment(chatId, attachmentId)),
-      WatchChat: ({ chatId }) => observeRpcStreamDefects("WatchChat", chats.watch(chatId)),
-      ListChatModelDefaults: () => observeRpcDefects("ListChatModelDefaults", modelDefaults.list),
-      SaveChatModelDefaults: ({ model, defaults }) =>
-        observeRpcDefects("SaveChatModelDefaults", modelDefaults.save(model, defaults)),
-      ClearChatModelDefaults: ({ model }) =>
-        observeRpcDefects("ClearChatModelDefaults", modelDefaults.clear(model)),
+      // Sessions
+      ListSessions: ({ offset, limit }) => observeRpcDefects("ListSessions", sessions.list(offset, limit)),
+      SendMessage: (payload) => observeRpcDefects("SendMessage", sessions.send(payload).pipe(
+        Effect.tap((cwd) => {
+          const fileMentions = payload.mentions.filter((mention) => mention.attachment.type !== "mention_skill");
+          if (fileMentions.length === 0) return Effect.void;
+          return Effect.forEach(fileMentions, (mention) =>
+            fileSystemManager.resolveHostPath(cwd, mention.attachment.path, { expandHome: true }).pipe(
+              Effect.orElseSucceed(() => mention.attachment.path),
+            ),
+          ).pipe(
+            Effect.flatMap((resolved) => serverSettings.recordMentions(resolved)),
+            Effect.catchAll((error) => Effect.logWarning("Recent mentions were not recorded").pipe(Effect.annotateLogs({ error: error.message }))),
+          );
+        }),
+        Effect.asVoid,
+      )),
+      SendNow: ({ sessionId, messageId }) => observeRpcDefects("SendNow", sessions.sendNow(sessionId, messageId)),
+      WithdrawMessage: ({ sessionId, messageId }) => observeRpcDefects("WithdrawMessage", sessions.withdraw(sessionId, messageId)),
+      StopTurn: ({ sessionId, turnId }) => observeRpcDefects("StopTurn", sessions.stop(sessionId, turnId)),
+      SetSessionConfig: (payload) => observeRpcDefects("SetSessionConfig", sessions.setConfig(payload)),
+      RenameSession: ({ sessionId, from, title }) => observeRpcDefects("RenameSession", sessions.rename(sessionId, from, title)),
+      RemoveSession: ({ sessionId }) => observeRpcDefects("RemoveSession", sessions.remove(sessionId)),
+      WatchSession: ({ sessionId }) => observeRpcStreamDefects("WatchSession", sessions.watch(sessionId)),
+      ReadToolOutput: ({ sessionId, blobId, offset, limit }) => observeRpcDefects("ReadToolOutput", sessions.readToolOutput(sessionId, blobId, offset, limit)),
+      ReadBlob: ({ sessionId, blobId }) => observeRpcDefects("ReadBlob", sessions.readBlob(sessionId, blobId)),
+      ListModelDefaults: () => observeRpcDefects("ListModelDefaults", modelDefaults.list),
+      SaveModelDefaults: ({ model, defaults }) => observeRpcDefects("SaveModelDefaults", modelDefaults.save(model, defaults)),
+      ClearModelDefaults: ({ model }) => observeRpcDefects("ClearModelDefaults", modelDefaults.clear(model)),
 
       // Connection
       Health: () => lifecycle.state.pipe(
@@ -94,15 +115,6 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       ),
 
       // Models & Usage
-      RefreshModelCatalog: ({ providerId }) =>
-        observeRpcDefects(
-          "RefreshModelCatalog",
-          modelCatalog.refresh(providerId).pipe(Effect.as({})),
-        ),
-
-      GetModelSlots: () =>
-        observeRpcDefects("GetModelSlots", modelSlots.state),
-
       GetModelCatalog: () =>
         observeRpcDefects("GetModelCatalog", modelCatalog.state),
 
@@ -126,6 +138,8 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       SetNetworkAccess: change => observeRpcDefects("SetNetworkAccess", serverSettings.setNetworkAccess(change).pipe(Effect.as({}))),
       RegenerateNetworkApiKey: () => observeRpcDefects("RegenerateNetworkApiKey", serverSettings.regenerateNetworkApiKey.pipe(Effect.as({}))),
       GetServerMachine: () => observeRpcDefects("GetServerMachine", serverSettings.machine),
+      GetDefaultChatMode: () => observeRpcDefects("GetDefaultChatMode", serverSettings.defaultChatMode),
+      SetDefaultChatMode: ({ mode }) => observeRpcDefects("SetDefaultChatMode", serverSettings.setDefaultChatMode(mode).pipe(Effect.as({}))),
       GetOnboarding: () => observeRpcDefects("GetOnboarding", serverSettings.onboarding),
       CompleteOnboarding: () => observeRpcDefects("CompleteOnboarding", serverSettings.completeOnboarding.pipe(Effect.as({}))),
 
@@ -143,6 +157,13 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       SyncHarnessConnections: ({ harness }) => observeRpcDefects("SyncHarnessConnections", harnessConnections.sync(harness).pipe(Effect.as({}))),
       DisconnectHarness: ({ harness }) => observeRpcDefects("DisconnectHarness", harnessConnections.disconnect(harness).pipe(Effect.as({}))),
       DescribeHarnessSetup: request => observeRpcDefects("DescribeHarnessSetup", harnessConnections.describe(request)),
+
+      // Skills
+      WatchSkills: () => observeRpcStreamDefects("WatchSkills", skills.watch),
+      AddSkillFolder: ({ path }) => observeRpcDefects("AddSkillFolder", skills.addFolder(path).pipe(Effect.as({}))),
+      RemoveSkillFolder: ({ folder }) => observeRpcDefects("RemoveSkillFolder", skills.removeFolder(folder).pipe(Effect.as({}))),
+      SetSkillFolderEnabled: ({ folder, enabled }) => observeRpcDefects("SetSkillFolderEnabled", skills.setFolderEnabled(folder, enabled).pipe(Effect.as({}))),
+      SetSkillUse: ({ skill, use }) => observeRpcDefects("SetSkillUse", skills.setUse(skill, use).pipe(Effect.as({}))),
 
       // Application owner
       GetServiceActivity: () => observeRpcDefects("GetServiceActivity", inferenceActivity.count.pipe(
@@ -186,15 +207,6 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
 
       StopLocalModel: ({ modelId }) =>
         observeRpcDefects("StopLocalModel", modelCommands.stopModel(modelId)),
-
-      LoadModelSlot: ({ slotId }) =>
-        observeRpcDefects("LoadModelSlot", modelCommands.loadSlot(slotId)),
-
-      PreviewModelSlotLoad: ({ slotId }) =>
-        observeRpcDefects("PreviewModelSlotLoad", modelCommands.previewSlotLoad(slotId)),
-
-      StopModelSlot: ({ slotId }) =>
-        observeRpcDefects("StopModelSlot", modelCommands.stopSlot(slotId)),
 
       SearchHuggingFaceModels: (request) =>
         observeRpcDefects("SearchHuggingFaceModels", customModelCommands.searchHuggingFace(request)),
@@ -257,23 +269,86 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       SetModelLocationEnabled: ({ kind, enabled }) =>
         observeRpcDefects("SetModelLocationEnabled", customModelCommands.setLocationEnabled(kind, enabled).pipe(Effect.as({}))),
 
-      AssignModelSlot: ({ slotId, selection }) =>
+      // Files
+      ListFiles: ({ cwd, glob, limit }) =>
         observeRpcDefects(
-          "AssignSlot",
-          modelSlots.updateModelSlot(slotId, Option.some(selection)).pipe(Effect.as({})),
+          "ListFiles",
+          fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.flatMap((directory) => fileMentionSearcher.listFiles(directory, { glob, limit })),
+          )
         ),
 
-      ClearModelSlot: ({ slotId }) =>
+      ReadFile: ({ cwd, path, format, offset, limit }) =>
         observeRpcDefects(
-          "ClearSlot",
-          modelSlots.updateModelSlot(slotId, Option.none()).pipe(Effect.as({})),
+          "ReadFile",
+          fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.flatMap((directory) => fileMentionSearcher.readFile(directory, { path, format, offset, limit })),
+          )
         ),
 
-      SetModelFavorite: ({ model, favorite }) =>
+      ListDirectory: ({ cwd, path }) =>
         observeRpcDefects(
-          "SetModelFavorite",
-          modelSlots.setModelFavorite(model, favorite).pipe(Effect.as({})),
+          "ListDirectory",
+          fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.flatMap((directory) => fileMentionSearcher.listDirectory(directory, { path })),
+          )
         ),
+
+      WriteFile: ({ cwd, path, content, baseSha256 }) =>
+        observeRpcDefects(
+          "WriteFile",
+          fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.flatMap((directory) => fileMentionSearcher.writeFile(directory, { path, content, baseSha256 })),
+          )
+        ),
+
+      CheckFileExists: ({ cwd, path }) =>
+        observeRpcDefects(
+          "CheckFileExists",
+          fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.flatMap((directory) => fileMentionSearcher.checkFileExists(directory, path)),
+          )
+        ),
+
+      WatchFile: ({ cwd, path }) =>
+        observeRpcStreamDefects(
+          "WatchFile",
+          Stream.unwrap(fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.map((directory) => fileMentionSearcher.watchFile(directory, path)),
+          ))
+        ),
+
+      ResolvePath: ({ cwd, path, checkExists }) =>
+        observeRpcDefects(
+          "ResolvePath",
+          fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.flatMap((directory) => fileMentionSearcher.resolvePath(directory, { path, checkExists })),
+          )
+        ),
+
+      SearchMentions: ({ cwd, query, limit, visibleLimit, includeRecent }) =>
+        observeRpcDefects(
+          "SearchMentions",
+          fileSystemManager.normalizeDirectory(homeRelative(cwd)).pipe(
+            Effect.flatMap((directory) => Effect.flatMap(
+              serverSettings.recentMentions.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>)),
+              (recent) => fileMentionSearcher.searchMentions(directory, {
+                query,
+                limit,
+                visibleLimit,
+                includeRecent,
+                recent,
+              }),
+            )),
+          )
+        ),
+
+      SearchDirectories: ({ query, limit }) =>
+        observeRpcDefects("SearchDirectories", fileMentionSearcher.searchDirectories({ query, limit })),
+
+      OpenPath: ({ path }) => observeRpcDefects("OpenPath", fileSystemManager.openPath(homeRelative(path), false)),
+
+      RevealPath: ({ path }) => observeRpcDefects("RevealPath", fileSystemManager.openPath(homeRelative(path), true)),
 
       // Streams
       StreamChanges: () => observeRpcStreamDefects("StreamChanges", changes.stream),

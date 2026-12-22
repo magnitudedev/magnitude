@@ -20,13 +20,32 @@ use seismic_native_target::{ProgramEntry, StatisticValue};
 
 /// The revision of these probes: their kernels and expected results. It
 /// keys their stored results, so a change runs them again.
-pub const REVISION: u32 = 7;
+pub const REVISION: u32 = 10;
 
 /// What every probe kernel declares: the floor's extensions it uses and the
 /// argument block.
 const HEAD: &str = include_str!("probe/head.glsl");
-/// The floor subgroup extensions `logical_subgroup_ops` adds before [`HEAD`].
+/// The floor subgroup extensions `logical_subgroup_ops` and
+/// `maximal_reconvergence` add before [`HEAD`].
 const SUBGROUP_EXTENSIONS: &str = "#extension GL_KHR_shader_subgroup_basic : require\n\
+     #extension GL_KHR_shader_subgroup_vote : require\n\
+     #extension GL_KHR_shader_subgroup_arithmetic : require\n\
+     #extension GL_KHR_shader_subgroup_ballot : require\n\
+     #extension GL_KHR_shader_subgroup_shuffle : require\n\
+     #extension GL_KHR_shader_subgroup_shuffle_relative : require\n\
+     #extension GL_KHR_shader_subgroup_clustered : require\n";
+/// The floor extensions `compute_numerics` stage 1 (repack) adds before
+/// [`HEAD`] (plain spec-constant `shared uint[]` without
+/// `GL_EXT_shared_memory_block`, and no subgroup extensions, matching
+/// `repack_weight.comp` and avoiding Adreno X2-90 QGLC rejection of single
+/// `WorkgroupMemoryExplicitLayoutKHR` blocks, #688).
+const COMPUTE_NUMERICS_REPACK_EXTENSIONS: &str = "#extension GL_EXT_shader_8bit_storage : require\n\
+     #extension GL_KHR_memory_scope_semantics : require\n";
+/// The floor extensions `compute_numerics` stage 2 (gemv) adds before [`HEAD`]
+/// (plain spec-constant `shared uint[]` without `GL_EXT_shared_memory_block`, #688).
+const COMPUTE_NUMERICS_GEMV_EXTENSIONS: &str = "#extension GL_EXT_shader_8bit_storage : require\n\
+     #extension GL_KHR_memory_scope_semantics : require\n\
+     #extension GL_KHR_shader_subgroup_basic : require\n\
      #extension GL_KHR_shader_subgroup_vote : require\n\
      #extension GL_KHR_shader_subgroup_arithmetic : require\n\
      #extension GL_KHR_shader_subgroup_ballot : require\n\
@@ -50,13 +69,23 @@ pub fn run(device: &Device, name: &str) -> Result<ProbeResult<u64>, String> {
         "rte_32_division" => rte_32_division(device),
         "float16_arithmetic" => float16_arithmetic(device),
         "logical_subgroup_ops" => logical_subgroup_ops(device),
+        "shader_fma_32" => shader_fma_32(device),
+        "maximal_reconvergence" => maximal_reconvergence(device),
+        "compute_numerics" => compute_numerics(device),
         "cooperative_matrix_f16" => cooperative_matrix_f16(device),
         "wide_accumulators" => wide_accumulators(device),
         "thread_registers" => Ok(registers(device, 32)),
         // The registers of each of 1024 threads, which share the file.
-        "register_file" => Ok(match registers(device, 1024) {
-            ProbeResult::Answer(registers) => ProbeResult::Answer(registers * 1024),
-            unanswerable => unanswerable,
+        "register_file" => Ok(if device.properties().max_group_threads.get() < 1024 {
+            ProbeResult::Unanswerable(format!(
+                "device caps workgroups at {} threads (below 1024)",
+                device.properties().max_group_threads.get()
+            ))
+        } else {
+            match registers(device, 1024) {
+                ProbeResult::Answer(registers) => ProbeResult::Answer(registers * 1024),
+                unanswerable => unanswerable,
+            }
         }),
         other => Err(format!("`{other}` is not a Vulkan probe")),
     }
@@ -690,12 +719,13 @@ fn float16_arithmetic(device: &Device) -> Result<ProbeResult<u64>, String> {
 
 /// Run `probe/logical_subgroup_ops.glsl` for `subgroup_lanes` (32 or 64) with
 /// an already-compiled `DirectModule`, verifying bit-exact agreement across
-/// all 128 invocations (4 logical 32-lane subgroups).
+/// all 128 invocations (4 logical 32-lane subgroups). Returns `(mismatches,
+/// first_mismatch)`.
 fn execute_logical_subgroup_check(
     device: &Device,
     module: &DirectModule,
     subgroup_lanes: u32,
-) -> Result<usize, String> {
+) -> Result<(usize, Option<String>), String> {
     const THREADS: usize = 128;
     const LOGICAL_SUBGROUPS: usize = 4;
     const LANES: usize = 32;
@@ -782,10 +812,15 @@ fn execute_logical_subgroup_check(
         .collect();
 
     let mut mismatches = 0usize;
+    let mut first_mismatch: Option<String> = None;
     let mut check = |tid: usize, label: &str, got: u32, want: u32| {
         if got != want {
+            let detail = format!("tid={tid} {label}: got 0x{got:08x}, expected 0x{want:08x}");
+            if first_mismatch.is_none() {
+                first_mismatch = Some(detail.clone());
+            }
             if mismatches < 8 {
-                eprintln!("logical_subgroup_ops (lanes={subgroup_lanes}) tid={tid} {label}: got 0x{got:08x}, expected 0x{want:08x}");
+                eprintln!("logical_subgroup_ops (lanes={subgroup_lanes}) {detail}");
             }
             mismatches += 1;
         }
@@ -827,7 +862,7 @@ fn execute_logical_subgroup_check(
             let want_shfl_down = if lane + 5 < LANES {
                 in_u32[sg * LANES + lane + 5]
             } else {
-                0xdead_0000u32 | (lane as u32)
+                in_u32[tid] + 10_000
             };
             check(tid, "gl_SubgroupSize", out[base], subgroup_lanes);
             check(tid, "SEISMIC_SUBGROUPS", out[base + 1], LOGICAL_SUBGROUPS as u32);
@@ -860,7 +895,7 @@ fn execute_logical_subgroup_check(
     if mismatches > 0 {
         eprintln!("logical_subgroup_ops (lanes={subgroup_lanes}): {mismatches} mismatches");
     }
-    Ok(mismatches)
+    Ok((mismatches, first_mismatch))
 }
 
 /// `logical_subgroup_ops`: verifies Seismic's 32-lane logical subgroup
@@ -882,11 +917,580 @@ fn logical_subgroup_ops(device: &Device) -> Result<ProbeResult<u64>, String> {
         Ok(module) => module,
         Err(reason) => {
             eprintln!("logical_subgroup_ops (lanes={lanes}) does not form: {reason}");
+            return Ok(ProbeResult::Unanswerable(format!(
+                "pipeline failed to compile: {reason}"
+            )));
+        }
+    };
+    let (mismatches, first_mismatch) = execute_logical_subgroup_check(device, &module, lanes)?;
+    if mismatches == 0 {
+        Ok(ProbeResult::Answer(1))
+    } else {
+        let first = first_mismatch.unwrap_or_else(|| "numerical mismatch".into());
+        Ok(ProbeResult::Unanswerable(format!(
+            "{first} ({mismatches} mismatches)"
+        )))
+    }
+}
+
+/// Deterministic triples `(a, b, c)` sensitive to fused vs unfused rounding
+/// (`shader_fma_32`), kept in the normal fp32 range so results match bit-for-bit
+/// regardless of `denorm_preserve_32`.
+fn build_shader_fma_32_triples() -> Vec<(f32, f32, f32)> {
+    const COUNT: usize = 512;
+    let mut triples = vec![
+        // Catastrophic cancellation: exact product = 1 - 2^-46; unfused rounds a*b to 1.0 -> 0.0.
+        (1.0 + 2f32.powi(-23), 1.0 - 2f32.powi(-23), -1.0),
+        (-(1.0 + 2f32.powi(-23)), 1.0 - 2f32.powi(-23), 1.0),
+        // Exact product = 1 + 2^-11 + 2^-24; unfused rounds a*b to 1 + 2^-11 -> 0.0.
+        (1.0 + 2f32.powi(-12), 1.0 + 2f32.powi(-12), -(1.0 + 2f32.powi(-11))),
+        (1.0 - 2f32.powi(-12), 1.0 - 2f32.powi(-12), -(1.0 - 2f32.powi(-11))),
+        // Mixed signs and zeros / infinities / NaN.
+        (0.0, 0.0, -0.0),
+        (-0.0, 1.0, -0.0),
+        (1.5, -2.25, 3.375),
+        (f32::INFINITY, 1.0, -1.0),
+        (f32::NEG_INFINITY, 2.0, 5.0),
+        (f32::NAN, 1.0, 0.0),
+    ];
+    let mut rng = Operands(0x7a1c_3b9d_5e2f_1043);
+    while triples.len() < COUNT {
+        // Keep exponents in [-30, +30] so exact product residuals remain normal fp32.
+        let make_val = |w: u64| {
+            let exp = (127 - 30 + ((w >> 32) as u32 % 61)) << 23;
+            let sign = ((w >> 63) as u32) << 31;
+            let mant = (w as u32) & 0x007f_ffff;
+            f32::from_bits(sign | exp | mant)
+        };
+        let a = make_val(rng.next());
+        let b = make_val(rng.next());
+        // Half exact-cancellation residuals (`c = -(a * b)`), half general triples.
+        let c = if triples.len().is_multiple_of(2) { -(a * b) } else { make_val(rng.next()) };
+        triples.push((a, b, c));
+    }
+    triples
+}
+
+/// `shader_fma_32`: verifies that `VK_KHR_shader_fma` (`SPV_KHR_fma` /
+/// `OpFmaKHR` bound by `seal::fma_khr`) compiles and computes exact IEEE-754
+/// single-rounded `fma(a, b, c)` alongside `NoContraction` `a * b + c` (#749).
+///
+/// If the driver miscompiles or rejects `OpFmaKHR`, `properties.fma_32` stays
+/// false and formation leaves `fma` as GLSL `GLSL.std.450 Fma`.
+fn shader_fma_32(device: &Device) -> Result<ProbeResult<u64>, String> {
+    if !device.info().shader_fma().float32 {
+        return Ok(ProbeResult::Unanswerable(
+            "the device does not report VK_KHR_shader_fma for fp32".into(),
+        ));
+    }
+    let source = format!(
+        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#extension GL_KHR_memory_scope_semantics : require\n{HEAD}{}",
+        include_str!("probe/shader_fma_32.glsl")
+    );
+    let entry = ProgramEntry {
+        symbol: "main".into(),
+        group_size: Some([64, 1, 1]),
+        constants: Vec::new(),
+    };
+    let environment = Environment {
+        float16: false,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        ..device.formation().environment()
+    };
+    let words = formation::form(&source, &entry, environment)
+        .unwrap_or_else(|error| panic!("shader_fma_32 probe does not form on the host: {error}"));
+    let module = match DirectModule::compile_with_fma_khr(device, &[(&words[..], &entry)]) {
+        Ok((module, _)) => module,
+        Err(reason) => {
+            eprintln!("shader_fma_32 does not compile with OpFmaKHR: {reason}");
             return Ok(ProbeResult::Answer(0));
         }
     };
-    let mismatches = execute_logical_subgroup_check(device, &module, lanes)?;
+
+    let triples = build_shader_fma_32_triples();
+    let count = triples.len();
+    let in_bytes: Vec<u8> = triples
+        .iter()
+        .flat_map(|&(a, b, c)| [a.to_bits(), b.to_bits(), c.to_bits()])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let in_buf = upload(device, &in_bytes, 0)?;
+    let out_buf = upload(device, &[], count * 2 * 4)?;
+    dispatch(
+        device,
+        &module,
+        &[(&in_buf, 0), (&out_buf, 0)],
+        &(count as u64).to_le_bytes(),
+        count.div_ceil(64) as u64,
+    )?;
+    let raw = download(device, &out_buf, 0, count * 2 * 4)?;
+    let out: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    let mut mismatches = 0usize;
+    for (idx, &(a, b, c)) in triples.iter().enumerate() {
+        let got_fma = out[2 * idx];
+        let got_unfused = out[2 * idx + 1];
+        let want_fma = a.mul_add(b, c).to_bits();
+        let want_unfused = (a * b + c).to_bits();
+        if !f32_bits_match(got_fma, want_fma) || !f32_bits_match(got_unfused, want_unfused) {
+            if mismatches < 8 {
+                eprintln!(
+                    "shader_fma_32[{idx}] ({a:e}, {b:e}, {c:e}): fma got 0x{got_fma:08x} (want 0x{want_fma:08x}), unfused got 0x{got_unfused:08x} (want 0x{want_unfused:08x})"
+                );
+            }
+            mismatches += 1;
+        }
+    }
+    if mismatches > 0 {
+        eprintln!("shader_fma_32: {mismatches} of {count} triples mismatched");
+    }
     Ok(ProbeResult::Answer(u64::from(mismatches == 0)))
+}
+
+/// Execute `probe/maximal_reconvergence.glsl` on an already-compiled
+/// `DirectModule` and verify bit-exact agreement across all 128 invocations.
+fn execute_maximal_reconvergence_check(
+    device: &Device,
+    module: &DirectModule,
+    subgroup_lanes: u32,
+) -> Result<usize, String> {
+    const LOGICAL_SUBGROUPS: usize = 4;
+    const LANES: usize = 32;
+    const SLICE: usize = 64;
+    const THREADS: usize = LOGICAL_SUBGROUPS * LANES;
+    const OUT_STRIDE: usize = 6;
+    const LENS: [u32; 6] = [17, 53, 35, 9, 53, 45];
+
+    // Exact dyadic rationals so every sum/dot product is exact in IEEE-754 fp32
+    // regardless of reduction associativity order.
+    let mut in_a = vec![0f32; LOGICAL_SUBGROUPS * SLICE];
+    let mut in_b = vec![0f32; LOGICAL_SUBGROUPS * SLICE];
+    let mut rng = Operands(0x3141_5926_5358_9793);
+    for sg in 0..LOGICAL_SUBGROUPS {
+        for i in 0..SLICE {
+            let w = rng.next();
+            let a = (((w & 63) as i32) - 31) as f32 * 0.25 + (sg as f32) * 0.125;
+            let b = ((((w >> 8) & 15) as i32) - 7) as f32 * 0.5;
+            in_a[sg * SLICE + i] = a;
+            in_b[sg * SLICE + i] = b;
+        }
+    }
+
+    let f32_bytes = |xs: &[f32]| -> Vec<u8> {
+        xs.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect()
+    };
+    let len_bytes: Vec<u8> = LENS.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf_a = upload(device, &f32_bytes(&in_a), 0)?;
+    let buf_b = upload(device, &f32_bytes(&in_b), 0)?;
+    let buf_lens = upload(device, &len_bytes, 0)?;
+    let buf_out = upload(device, &[], THREADS * OUT_STRIDE * 4)?;
+    dispatch(
+        device,
+        module,
+        &[(&buf_a, 0), (&buf_b, 0), (&buf_lens, 0), (&buf_out, 0)],
+        &[],
+        1,
+    )?;
+    let raw = download(device, &buf_out, 0, THREADS * OUT_STRIDE * 4)?;
+    let out: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    let mut mismatches = 0usize;
+    let mut check = |tid: usize, label: &str, got: u32, want: u32| {
+        if got != want {
+            if mismatches < 8 {
+                eprintln!(
+                    "maximal_reconvergence (lanes={subgroup_lanes}) tid={tid} {label}: got 0x{got:08x}, expected 0x{want:08x}"
+                );
+            }
+            mismatches += 1;
+        }
+    };
+
+    for sg in 0..LOGICAL_SUBGROUPS {
+        let slice_a = &in_a[sg * SLICE..(sg + 1) * SLICE];
+        let slice_b = &in_b[sg * SLICE..(sg + 1) * SLICE];
+        let len_u = LENS[4] as usize;
+        let len_sg = LENS[sg] as usize;
+        let len_helper = LENS[5] as usize;
+
+        let want_sum_u: f32 = slice_a[..len_u].iter().copied().sum();
+        let want_max_u: f32 = slice_a[..len_u].iter().copied().fold(-1e30f32, f32::max);
+        let want_sum_sg: f32 = slice_a[..len_sg].iter().copied().sum();
+        let want_max_sg: f32 = slice_a[..len_sg].iter().copied().fold(-1e30f32, f32::max);
+        let mut want_ballot_sg = 0u32;
+        for lane in 0..LANES {
+            let mut hit = false;
+            let mut i = lane;
+            while i < len_sg {
+                if slice_a[i] > 0.0 {
+                    hit = true;
+                }
+                i += LANES;
+            }
+            if hit {
+                want_ballot_sg |= 1u32 << lane;
+            }
+        }
+        let want_helper_dot: f32 = (0..len_helper)
+            .map(|i| slice_a[i] * slice_b[i])
+            .sum();
+
+        for lane in 0..LANES {
+            let tid = sg * LANES + lane;
+            let base = tid * OUT_STRIDE;
+            check(tid, "uniform_sum", out[base], want_sum_u.to_bits());
+            check(tid, "uniform_max", out[base + 1], want_max_u.to_bits());
+            check(tid, "per_sg_sum", out[base + 2], want_sum_sg.to_bits());
+            check(tid, "per_sg_max", out[base + 3], want_max_sg.to_bits());
+            check(tid, "per_sg_ballot", out[base + 4], want_ballot_sg);
+            check(tid, "helper_dot", out[base + 5], want_helper_dot.to_bits());
+        }
+    }
+    if mismatches > 0 {
+        eprintln!("maximal_reconvergence (lanes={subgroup_lanes}): {mismatches} mismatches");
+    }
+    Ok(mismatches)
+}
+
+/// `maximal_reconvergence`: verifies that `VK_KHR_shader_maximal_reconvergence`
+/// (`OpExecutionMode MaximallyReconvergesKHR`) compiles and reconverges all
+/// lanes after lane-varying strided loops before subgroup reductions/ballots
+/// (#749).
+///
+/// If a driver miscompiles or rejects `MaximallyReconvergesKHR`,
+/// `properties.maximal_reconvergence` stays false and formation automatically
+/// uses uniform-round `seismic_strided` loops and `barrier()` rejoins.
+fn maximal_reconvergence(device: &Device) -> Result<ProbeResult<u64>, String> {
+    if !device.info().queried_maximal_reconvergence() {
+        return Ok(ProbeResult::Unanswerable(
+            "the device does not report VK_KHR_shader_maximal_reconvergence".into(),
+        ));
+    }
+    let lanes = device.formation().subgroup_lanes;
+    let defines = format!("#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES {lanes}\n");
+    let extensions = format!("#extension GL_KHR_memory_scope_semantics : require\n{SUBGROUP_EXTENSIONS}");
+    let environment = Environment {
+        float16: false,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: device.info().prefers_merged_maximal_reconvergence_returns(),
+        ..device.formation().environment()
+    };
+    let module = match form(
+        device,
+        &defines,
+        &extensions,
+        include_str!("probe/maximal_reconvergence.glsl"),
+        environment,
+        128,
+        false,
+    ) {
+        Ok(module) => module,
+        Err(reason) => {
+            eprintln!("maximal_reconvergence (lanes={lanes}) does not form: {reason}");
+            return Ok(ProbeResult::Answer(0));
+        }
+    };
+    let mismatches = execute_maximal_reconvergence_check(device, &module, lanes)?;
+    Ok(ProbeResult::Answer(u64::from(mismatches == 0)))
+}
+
+fn f32_to_bf16_rte(value: f32) -> u16 {
+    let bits = value.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return 0x7fff;
+    }
+    ((bits.wrapping_add(0x7fff).wrapping_add((bits >> 16) & 1)) >> 16) as u16
+}
+
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// Execute both stages of `compute_numerics` (GGUF Q4_0 repack + RMSNorm +
+/// Q4_0 GEMV) on already-compiled modules and verify bit-exact repack + byte
+/// round-trips and accurate GEMV/BF16/i8 outputs. Returns `(mismatches,
+/// first_mismatch)`.
+fn execute_compute_numerics_check(
+    device: &Device,
+    repack_module: &DirectModule,
+    gemv_module: &DirectModule,
+    subgroup_lanes: u32,
+) -> Result<(usize, Option<String>), String> {
+    const N: usize = 16;
+    const K: usize = 256;
+    const BLOCKS_PER_ROW: usize = K / 32;
+    const TOTAL_BLOCKS: usize = N * BLOCKS_PER_ROW;
+
+    let mut rng = Operands(0x517c_c1b7_2722_0a95);
+    // 1. Build 128 deterministic GGUF Q4_0 blocks (18 bytes each: 2B f16 scale + 16B qs).
+    let mut raw_q4 = Vec::with_capacity(TOTAL_BLOCKS * 18);
+    let mut expected_scales = Vec::with_capacity(TOTAL_BLOCKS);
+    let mut expected_qs = Vec::with_capacity(TOTAL_BLOCKS * 16);
+    for blk in 0..TOTAL_BLOCKS {
+        let w = rng.next();
+        // Mix positive/negative normal f16 scales (including a few tiny scales).
+        let scale_f32 = if blk == 0 {
+            0.03125f32
+        } else if blk == 1 {
+            -0.0625f32
+        } else {
+            let signed = ((w & 0x7f) as i32) - 63;
+            let val = (signed as f32) * 0.00390625;
+            if val == 0.0 { 0.015625 } else { val }
+        };
+        let d_bits = f32_to_f16_rte(scale_f32);
+        expected_scales.push(d_bits);
+        raw_q4.extend_from_slice(&d_bits.to_le_bytes());
+        for j in 0..16 {
+            let byte = ((rng.next() >> ((j & 3) * 8)) & 0xff) as u8;
+            expected_qs.push(byte);
+            raw_q4.push(byte);
+        }
+    }
+
+    // 2. Signed int8 test vector covering full [-128..127] range.
+    let signed_in: Vec<i8> = (0..128).map(|i| ((i * 2) as i16 - 128) as i8).collect();
+    let signed_in_bytes: Vec<u8> = signed_in.iter().map(|&v| v as u8).collect();
+
+    let raw_q4_buf = upload(device, &raw_q4, 0)?;
+    let planar_qs_buf = upload(device, &[], TOTAL_BLOCKS * 16)?;
+    let planar_scales_buf = upload(device, &[], TOTAL_BLOCKS * 2)?;
+    let signed_in_buf = upload(device, &signed_in_bytes, 0)?;
+    let byte_check_buf = upload(device, &[], 256)?;
+
+    dispatch(
+        device,
+        repack_module,
+        &[
+            (&raw_q4_buf, 0),
+            (&planar_qs_buf, 0),
+            (&planar_scales_buf, 0),
+            (&signed_in_buf, 0),
+            (&byte_check_buf, 0),
+        ],
+        &[],
+        1,
+    )?;
+
+    let got_qs = download(device, &planar_qs_buf, 0, TOTAL_BLOCKS * 16)?;
+    let got_scales_raw = download(device, &planar_scales_buf, 0, TOTAL_BLOCKS * 2)?;
+    let got_byte_check = download(device, &byte_check_buf, 0, 256)?;
+
+    let mut mismatches = 0usize;
+    let mut first_mismatch: Option<String> = None;
+    let mut report = |msg: String| {
+        if first_mismatch.is_none() {
+            first_mismatch = Some(msg.clone());
+        }
+        if mismatches < 8 {
+            eprintln!("compute_numerics (lanes={subgroup_lanes}): {msg}");
+        }
+        mismatches += 1;
+    };
+
+    for (idx, (&got, &want)) in got_qs.iter().zip(&expected_qs).enumerate() {
+        if got != want {
+            report(format!("repack planar_qs[{idx}]: got 0x{got:02x}, expected 0x{want:02x}"));
+        }
+    }
+    for (idx, chunk) in got_scales_raw.chunks_exact(2).enumerate() {
+        let got = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let want = expected_scales[idx];
+        if got != want {
+            report(format!("repack planar_scales[{idx}]: got 0x{got:04x}, expected 0x{want:04x}"));
+        }
+    }
+    for (idx, &s) in signed_in.iter().enumerate() {
+        let got_i8 = got_byte_check[idx] as i8;
+        let got_u8 = got_byte_check[128 + idx];
+        let want_u8 = ((i32::from(s) + 128) >> 1) as u8;
+        if got_i8 != s || got_u8 != want_u8 {
+            report(format!(
+                "repack i8[{idx}] ({s}): got i8={got_i8} u8={got_u8}, expected i8={s} u8={want_u8}"
+            ));
+        }
+    }
+
+    // 3. Stage 2: RMSNorm + Q4_0 GEMV consuming the GPU-repacked buffers directly.
+    let mut x_in = Vec::with_capacity(K);
+    let mut norm_w_bf16 = Vec::with_capacity(K);
+    for _ in 0..K {
+        let w = rng.next();
+        let x = (((w & 0xff) as i32) - 128) as f32 * 0.03125;
+        let nw = ((((w >> 8) & 0x7f) as i32) - 40) as f32 * 0.0625 + 0.5;
+        x_in.push(x);
+        norm_w_bf16.push(f32_to_bf16_rte(nw));
+    }
+    let x_bytes: Vec<u8> = x_in.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+    let nw_bytes: Vec<u8> = norm_w_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x_buf = upload(device, &x_bytes, 0)?;
+    let nw_buf = upload(device, &nw_bytes, 0)?;
+    let y_f32_buf = upload(device, &[], N * 2 * 4)?;
+    let y_bf16_buf = upload(device, &[], N * 2)?;
+    let y_i8_buf = upload(device, &[], N)?;
+
+    dispatch(
+        device,
+        gemv_module,
+        &[
+            (&x_buf, 0),
+            (&nw_buf, 0),
+            (&planar_qs_buf, 0),
+            (&planar_scales_buf, 0),
+            (&y_f32_buf, 0),
+            (&y_bf16_buf, 0),
+            (&y_i8_buf, 0),
+        ],
+        &[],
+        1,
+    )?;
+
+    let got_y_f32_raw = download(device, &y_f32_buf, 0, N * 2 * 4)?;
+    let got_y_bf16_raw = download(device, &y_bf16_buf, 0, N * 2)?;
+    let got_y_i8_raw = download(device, &y_i8_buf, 0, N)?;
+    let got_y_f32: Vec<f32> = got_y_f32_raw
+        .chunks_exact(4)
+        .map(|c| f32::from_bits(u32::from_le_bytes(c.try_into().unwrap())))
+        .collect();
+
+    // Host f64 reference for RMSNorm + Q4_0 GEMV.
+    let sum_sq: f64 = x_in.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let inv_rms = 1.0 / (sum_sq / (K as f64) + 1e-6).sqrt();
+    let x_norm: Vec<f64> = x_in
+        .iter()
+        .zip(&norm_w_bf16)
+        .map(|(&x, &w)| f64::from(x) * inv_rms * f64::from(bf16_to_f32(w)))
+        .collect();
+
+    for row in 0..N {
+        let mut expected = 0.0f64;
+        for blk in 0..BLOCKS_PER_ROW {
+            let gblk = row * BLOCKS_PER_ROW + blk;
+            let d = f64::from(f16_to_f32_exact(expected_scales[gblk]));
+            let qs = &expected_qs[gblk * 16..(gblk + 1) * 16];
+            let mut blk_sum = 0.0f64;
+            for j in 0..16 {
+                let lo = i32::from(qs[j] & 0x0f) - 8;
+                let hi = i32::from(qs[j] >> 4) - 8;
+                blk_sum += f64::from(lo) * x_norm[blk * 32 + j];
+                blk_sum += f64::from(hi) * x_norm[blk * 32 + 16 + j];
+            }
+            expected += blk_sum * d;
+        }
+        let got_bfly = got_y_f32[row];
+        let got_clst = got_y_f32[N + row];
+        let err_bfly = (f64::from(got_bfly) - expected).abs();
+        let err_clst = (f64::from(got_clst) - expected).abs();
+        if !got_bfly.is_finite() || err_bfly > 1e-3 {
+            report(format!(
+                "gemv bfly row {row}: got {got_bfly:e} (clst {got_clst:e}), expected {expected:e} (err {err_bfly:e})"
+            ));
+        }
+        if !got_clst.is_finite() || err_clst > 1e-3 {
+            report(format!(
+                "gemv clustered row {row}: got {got_clst:e}, expected {expected:e} (err {err_clst:e})"
+            ));
+        }
+        let got_bf16 = u16::from_le_bytes([got_y_bf16_raw[2 * row], got_y_bf16_raw[2 * row + 1]]);
+        let want_bf16 = f32_to_bf16_rte(got_bfly);
+        if got_bf16 != want_bf16 {
+            report(format!(
+                "gemv bf16 row {row}: got 0x{got_bf16:04x}, expected 0x{want_bf16:04x}"
+            ));
+        }
+        let got_i8 = got_y_i8_raw[row] as i8;
+        let want_i8 = ((got_bfly * 4.0) as i32).clamp(-127, 127) as i8;
+        if got_i8 != want_i8 {
+            report(format!(
+                "gemv i8 row {row}: got {got_i8}, expected {want_i8}"
+            ));
+        }
+    }
+
+    if mismatches > 0 {
+        eprintln!("compute_numerics (lanes={subgroup_lanes}): {mismatches} mismatches");
+    }
+    Ok((mismatches, first_mismatch))
+}
+
+fn compute_numerics_repack_source() -> String {
+    format!(
+        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n{COMPUTE_NUMERICS_REPACK_EXTENSIONS}{HEAD}{}",
+        include_str!("probe/compute_numerics_repack.glsl")
+    )
+}
+
+fn compute_numerics_gemv_source(lanes: u32) -> String {
+    format!(
+        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES {lanes}\n{COMPUTE_NUMERICS_GEMV_EXTENSIONS}{HEAD}{}",
+        include_str!("probe/compute_numerics_gemv.glsl")
+    )
+}
+
+/// `compute_numerics`: floor-gating end-to-end compute probe verifying the
+/// mandatory Vulkan compute stack (#pragma use_vulkan_memory_model, explicit
+/// byte-address 8/16/32/128-bit BDA loads/stores, single-block
+/// `GL_EXT_shared_memory_block` specialized via `constant_id`, branchless
+/// software FP16/BF16, GGUF Q4_0 repack, RMSNorm, and Wave32/Wave64 subgroup
+/// GEMV reductions) without requiring optional `float16`, `OpFmaKHR`, or
+/// `maximal_reconvergence` (#688, #749, #757).
+fn compute_numerics(device: &Device) -> Result<ProbeResult<u64>, String> {
+    let lanes = device.formation().subgroup_lanes;
+    let environment = Environment {
+        float16: false,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        ..device.formation().environment()
+    };
+    let entry = ProgramEntry {
+        symbol: "main".into(),
+        group_size: Some([128, 1, 1]),
+        constants: vec![1024],
+    };
+    let compile_stage = |label: &str, source: &str| -> Result<DirectModule, String> {
+        let words = formation::form(source, &entry, environment)
+            .unwrap_or_else(|error| panic!("compute_numerics ({label}) does not form on the host: {error}"));
+        DirectModule::compile(device, &[(&words[..], &entry)])
+            .map(|(module, _)| module)
+            .map_err(|error| error.to_string())
+    };
+    let repack_source = compute_numerics_repack_source();
+    let repack_module = match compile_stage("repack", &repack_source) {
+        Ok(module) => module,
+        Err(reason) => {
+            eprintln!("compute_numerics repack (lanes={lanes}) does not compile: {reason}");
+            return Ok(ProbeResult::Unanswerable(format!(
+                "repack pipeline failed to compile: {reason}"
+            )));
+        }
+    };
+    let gemv_source = compute_numerics_gemv_source(lanes);
+    let gemv_module = match compile_stage("gemv", &gemv_source) {
+        Ok(module) => module,
+        Err(reason) => {
+            eprintln!("compute_numerics gemv (lanes={lanes}) does not compile: {reason}");
+            return Ok(ProbeResult::Unanswerable(format!(
+                "gemv pipeline failed to compile: {reason}"
+            )));
+        }
+    };
+    let (mismatches, first_mismatch) =
+        execute_compute_numerics_check(device, &repack_module, &gemv_module, lanes)?;
+    if mismatches == 0 {
+        Ok(ProbeResult::Answer(1))
+    } else {
+        let first = first_mismatch.unwrap_or_else(|| "numerical mismatch".into());
+        Ok(ProbeResult::Unanswerable(format!(
+            "{first} ({mismatches} mismatches)"
+        )))
+    }
 }
 
 /// f16 bits of `value`, which is exactly representable as a normal f16 or
@@ -1619,6 +2223,89 @@ mod capability_probe_tests {
         }
     }
 
+    /// Verify that `logical_subgroup_ops.glsl` forms cleanly for both 32-lane
+    /// and 64-lane hardware subgroups, exercises both `OpGroupNonUniformShuffleUp`
+    /// and `OpGroupNonUniformShuffleDown`, and never bitwise-ORs a high-half
+    /// (>= 0x10000) constant with `SubgroupLocalInvocationId` (which Intel Arc
+    /// Battlemage `igvk64.dll` 32.0.101.9261 drops the upper 16 bits of, #747).
+    #[test]
+    fn logical_subgroup_ops_spirv_avoids_high_const_or_with_subgroup_lane_id() {
+        const OP_DECORATE: u32 = 71;
+        const OP_CONSTANT: u32 = 43;
+        const OP_LOAD: u32 = 61;
+        const OP_BITWISE_OR: u32 = 197;
+        const OP_SHUFFLE_UP: u32 = 347;
+        const OP_SHUFFLE_DOWN: u32 = 348;
+        const DECORATION_BUILTIN: u32 = 11;
+        const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+
+        // Probe REVISION must be >= 8 to invalidate cached 0.3.44 revision-7
+        // failures on Intel Arc B580 (#747).
+        const { assert!(REVISION >= 8) };
+
+        let entry = ProgramEntry {
+            symbol: "main".into(),
+            group_size: Some([128, 1, 1]),
+            constants: Vec::new(),
+        };
+
+        for lanes in [32u32, 64u32] {
+            let source = format!(
+                "#version 460\n#define SEISMIC_SUBGROUP_LANES {lanes}\n{SUBGROUP_EXTENSIONS}{HEAD}{}",
+                include_str!("probe/logical_subgroup_ops.glsl")
+            );
+            let words = formation::form(
+                &source,
+                &entry,
+                crate::device_info::FormationTarget::FLOOR.environment(),
+            )
+            .unwrap_or_else(|err| panic!("logical_subgroup_ops (lanes={lanes}) must form: {err}"));
+
+            let insts = crate::seal::instructions(&words).expect("valid SPIR-V");
+            let mut lane_vars = std::collections::HashSet::new();
+            let mut lane_loads = std::collections::HashSet::new();
+            let mut high_consts = std::collections::HashSet::new();
+            let mut has_shuffle_up = false;
+            let mut has_shuffle_down = false;
+
+            for inst in &insts {
+                let w = &words[inst.start..inst.start + inst.words];
+                match inst.opcode {
+                    OP_DECORATE
+                        if w.len() >= 4
+                            && w[2] == DECORATION_BUILTIN
+                            && w[3] == BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID =>
+                    {
+                        lane_vars.insert(w[1]);
+                    }
+                    OP_CONSTANT if w.len() == 4 && (w[3] & 0xffff_0000) != 0 => {
+                        high_consts.insert(w[2]);
+                    }
+                    OP_LOAD if w.len() >= 4 && lane_vars.contains(&w[3]) => {
+                        lane_loads.insert(w[2]);
+                    }
+                    OP_BITWISE_OR if w.len() >= 5 => {
+                        let (a, b) = (w[3], w[4]);
+                        let hits_hazard = (high_consts.contains(&a) && lane_loads.contains(&b))
+                            || (high_consts.contains(&b) && lane_loads.contains(&a));
+                        assert!(
+                            !hits_hazard,
+                            "logical_subgroup_ops (lanes={lanes}) must not OpBitwiseOr a high-half constant with SubgroupLocalInvocationId (#747)"
+                        );
+                    }
+                    OP_SHUFFLE_UP => has_shuffle_up = true,
+                    OP_SHUFFLE_DOWN => has_shuffle_down = true,
+                    _ => {}
+                }
+            }
+
+            assert!(
+                has_shuffle_up && has_shuffle_down,
+                "logical_subgroup_ops (lanes={lanes}) must retain both OpGroupNonUniformShuffleUp and OpGroupNonUniformShuffleDown"
+            );
+        }
+    }
+
     #[test]
     fn logical_subgroup_ops_passes_wave32_and_wave64_on_hardware_and_refuses_failed_probe() {
         for description in crate::test_devices() {
@@ -1658,11 +2345,11 @@ mod capability_probe_tests {
                     .expect("Wave64 logical_subgroup_ops forms cleanly");
                 let (module, _) = DirectModule::compile_with_subgroup_size(&device, &[(&words[..], &entry)], Some(64))
                     .expect("Wave64 logical_subgroup_ops compiles with required_subgroup_size=64");
-                let mismatches = execute_logical_subgroup_check(&device, &module, 64)
+                let (mismatches, first) = execute_logical_subgroup_check(&device, &module, 64)
                     .expect("Wave64 logical_subgroup_ops dispatches");
                 assert_eq!(
                     mismatches, 0,
-                    "Wave64 logical_subgroup_ops must be bit-exact across lanes 0..31 and 32..63 on {}",
+                    "Wave64 logical_subgroup_ops must be bit-exact across lanes 0..31 and 32..63 on {} ({first:?})",
                     description.info.name
                 );
             }
@@ -1683,6 +2370,452 @@ mod capability_probe_tests {
             assert!(
                 matches!(err, crate::OpenError::Floor(ref msg) if msg.contains("logical_subgroup_ops")),
                 "unexpected error for failed logical_subgroup_ops probe: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shader_fma_32_probe_emits_op_fma_khr_and_passes_on_hardware() {
+        const OP_FMA_KHR: u32 = 4427;
+        const CAPABILITY_FMA_KHR: u32 = 6030;
+        let source = format!(
+            "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#extension GL_KHR_memory_scope_semantics : require\n{HEAD}{}",
+            include_str!("probe/shader_fma_32.glsl")
+        );
+        let entry = ProgramEntry {
+            symbol: "main".into(),
+            group_size: Some([64, 1, 1]),
+            constants: Vec::new(),
+        };
+        let env = Environment {
+            float16: false,
+            rounding_rte_32: true,
+            denorm_preserve_32: false,
+            subgroup_uniform_control_flow: false,
+            maximal_reconvergence: false,
+            merge_maximal_reconvergence_returns: false,
+            inline_calls: false,
+        };
+        let words = formation::form(&source, &entry, env).expect("shader_fma_32 forms cleanly");
+        let bound = crate::seal::fma_khr(&words).expect("seal::fma_khr rewrites fma");
+        let (mut has_cap, mut has_op) = (false, false);
+        let mut idx = 5usize;
+        while idx < bound.len() {
+            let count = (bound[idx] >> 16) as usize;
+            let opcode = bound[idx] & 0xffff;
+            if opcode == OP_CAPABILITY && bound[idx + 1] == CAPABILITY_FMA_KHR {
+                has_cap = true;
+            }
+            if opcode == OP_FMA_KHR {
+                has_op = true;
+            }
+            idx += count;
+        }
+        assert!(has_cap && has_op, "shader_fma_32 bound module must contain OpCapability FMAKHR and OpFmaKHR");
+
+        for description in crate::test_devices() {
+            let device = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Probed::default(),
+            )
+            .expect("a device meeting the floor opens");
+            let result = run(&device, "shader_fma_32").expect("shader_fma_32 runs");
+            if description.info.shader_fma().float32 {
+                assert_eq!(
+                    result,
+                    ProbeResult::Answer(1),
+                    "shader_fma_32 must pass on {}",
+                    description.info.name
+                );
+            } else {
+                assert!(matches!(result, ProbeResult::Unanswerable(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn maximal_reconvergence_probe_requires_extension_and_passes_wave32_and_wave64() {
+        const MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
+        let extensions = format!("#extension GL_KHR_memory_scope_semantics : require\n{SUBGROUP_EXTENSIONS}");
+        let entry = ProgramEntry {
+            symbol: "main".into(),
+            group_size: Some([128, 1, 1]),
+            constants: Vec::new(),
+        };
+        for lanes in [32u32, 64u32] {
+            let source = format!(
+                "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES {lanes}\n{extensions}{HEAD}{}",
+                include_str!("probe/maximal_reconvergence.glsl")
+            );
+            let env_no_mr = Environment {
+                float16: false,
+                rounding_rte_32: true,
+                denorm_preserve_32: false,
+                subgroup_uniform_control_flow: true,
+                maximal_reconvergence: false,
+                merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
+            };
+            assert!(
+                formation::form(&source, &entry, env_no_mr).is_err(),
+                "maximal_reconvergence probe (lanes={lanes}) must require maximal_reconvergence"
+            );
+            for (merge_returns, inline_calls) in [(false, false), (false, true), (true, false), (true, true)] {
+                let env_mr = Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: merge_returns,
+                    inline_calls,
+                    ..env_no_mr
+                };
+                let words = formation::form(&source, &entry, env_mr)
+                    .unwrap_or_else(|e| panic!("maximal_reconvergence (lanes={lanes}, merge={merge_returns}, inline={inline_calls}) failed: {e}"));
+                let mut has_mr = false;
+                let mut idx = 5usize;
+                while idx < words.len() {
+                    let count = (words[idx] >> 16) as usize;
+                    let opcode = words[idx] & 0xffff;
+                    if opcode == OP_EXECUTION_MODE && count >= 3 && words[idx + 2] == MODE_MAXIMALLY_RECONVERGES {
+                        has_mr = true;
+                    }
+                    idx += count;
+                }
+                assert!(has_mr, "maximal_reconvergence probe must emit MaximallyReconvergesKHR");
+            }
+        }
+
+        for description in crate::test_devices() {
+            let device = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Probed::default(),
+            )
+            .expect("a device meeting the floor opens");
+            let result = run(&device, "maximal_reconvergence").expect("maximal_reconvergence runs");
+            if description.info.queried_maximal_reconvergence() {
+                assert_eq!(
+                    result,
+                    ProbeResult::Answer(1),
+                    "maximal_reconvergence must pass on {}",
+                    description.info.name
+                );
+                let (min_sg, max_sg) = description.info.queried_subgroup_size_bounds();
+                if device.formation().subgroup_lanes == 32 && min_sg <= 64 && max_sg >= 64 {
+                    let source = format!(
+                        "#version 460\n#define PROBE_VULKAN_MEMORY_MODEL 1\n#define SEISMIC_SUBGROUP_LANES 64\n{extensions}{HEAD}{}",
+                        include_str!("probe/maximal_reconvergence.glsl")
+                    );
+                    let env = Environment {
+                        float16: false,
+                        maximal_reconvergence: true,
+                        merge_maximal_reconvergence_returns: description.info.prefers_merged_maximal_reconvergence_returns(),
+                        ..device.formation().environment()
+                    };
+                    let words = formation::form(&source, &entry, env).expect("Wave64 maximal_reconvergence forms");
+                    let (module, _) = DirectModule::compile_with_subgroup_size(&device, &[(&words[..], &entry)], Some(64))
+                        .expect("Wave64 maximal_reconvergence compiles");
+                    let mismatches = execute_maximal_reconvergence_check(&device, &module, 64)
+                        .expect("Wave64 maximal_reconvergence dispatches");
+                    assert_eq!(mismatches, 0, "Wave64 maximal_reconvergence must be bit-exact");
+                }
+            } else {
+                assert!(matches!(result, ProbeResult::Unanswerable(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn compute_numerics_passes_wave32_and_wave64_on_hardware_and_refuses_failed_probe() {
+        const OP_EXTENSION: u32 = 10;
+        const OP_CAPABILITY: u32 = 17;
+        const OP_TYPE_INT: u32 = 21;
+        const OP_TYPE_STRUCT: u32 = 30;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_TYPE_FUNCTION: u32 = 33;
+        const OP_MEMORY_MODEL: u32 = 14;
+        const OP_ENTRY_POINT: u32 = 15;
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_VARIABLE: u32 = 59;
+        const OP_PTR_ACCESS_CHAIN: u32 = 67;
+        const OP_BITFIELD_S_EXTRACT: u32 = 202;
+        const OP_BITFIELD_U_EXTRACT: u32 = 203;
+        const OP_CONTROL_BARRIER: u32 = 224;
+        const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+        const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+        const CAP_GROUP_NON_UNIFORM: u32 = 61;
+        const CAP_WORKGROUP_EXPLICIT_LAYOUT: u32 = 4428;
+        const CAP_WORKGROUP_EXPLICIT_LAYOUT_16BIT: u32 = 4430;
+        const STORAGE_WORKGROUP: u32 = 4;
+        const ADDRESSING_PSB64: u32 = 5348;
+        const MEMORY_MODEL_VULKAN: u32 = 3;
+
+        // Probe REVISION must be >= 10 to invalidate cached 0.3.47 revision-9
+        // compute_numerics repack failures on Qualcomm Adreno X2-90 (#688).
+        const { assert!(REVISION >= 10) };
+
+        let entry = ProgramEntry {
+            symbol: "main".into(),
+            group_size: Some([128, 1, 1]),
+            constants: vec![1024],
+        };
+        let environments = [
+            (
+                "floor-noinline",
+                Environment {
+                    float16: false,
+                    rounding_rte_32: true,
+                    denorm_preserve_32: false,
+                    subgroup_uniform_control_flow: false,
+                    maximal_reconvergence: false,
+                    merge_maximal_reconvergence_returns: false,
+                    inline_calls: false,
+                },
+            ),
+            (
+                "radv-inline",
+                Environment {
+                    float16: false,
+                    rounding_rte_32: true,
+                    denorm_preserve_32: false,
+                    subgroup_uniform_control_flow: false,
+                    maximal_reconvergence: false,
+                    merge_maximal_reconvergence_returns: false,
+                    inline_calls: true,
+                },
+            ),
+            // Exact Qualcomm Adreno X2-90 (32.0.181.0, E17.52.12.00) compute_numerics
+            // probe environment (#688).
+            (
+                "adreno-x2-90",
+                Environment {
+                    float16: false,
+                    rounding_rte_32: false,
+                    denorm_preserve_32: false,
+                    subgroup_uniform_control_flow: true,
+                    maximal_reconvergence: false,
+                    merge_maximal_reconvergence_returns: false,
+                    inline_calls: true,
+                },
+            ),
+        ];
+        for lanes in [32u32, 64u32] {
+            for (env_name, env) in environments {
+                for (label, source) in [
+                    ("repack", compute_numerics_repack_source()),
+                    ("gemv", compute_numerics_gemv_source(lanes)),
+                ] {
+                    let words = formation::form(&source, &entry, env)
+                        .unwrap_or_else(|e| panic!("compute_numerics {label} (lanes={lanes}, env={env_name}) failed: {e}"));
+                    formation::validate(&words).unwrap_or_else(|e| {
+                        panic!("compute_numerics {label} (lanes={lanes}, env={env_name}) failed spirv-val: {e}")
+                    });
+                    assert!(!has_float16_spirv(&words), "compute_numerics {label} must not require OpCapability Float16");
+                    let mut has_vmm = false;
+                    let mut has_wmel_cap = false;
+                    let mut has_wmel_ext = false;
+                    let mut has_group_non_uniform = false;
+                    let mut signed_int8_types = 0usize;
+                    let mut struct_types = std::collections::HashSet::new();
+                    let mut workgroup_struct_ptrs = std::collections::HashSet::new();
+                    let mut workgroup_struct_vars = 0usize;
+                    let mut fn_types = 0usize;
+                    let mut fn_defs = 0usize;
+                    let mut fn_calls = 0usize;
+                    let mut entry_fn = None;
+                    let mut current_fn = None;
+                    let mut workgroup_vars = 0usize;
+                    let mut ptr_access_chains = 0usize;
+                    let mut bitfield_extracts = 0usize;
+                    let mut helper_barriers_or_subgroups = 0usize;
+                    let mut idx = 5usize;
+                    while idx < words.len() {
+                        let count = (words[idx] >> 16) as usize;
+                        let opcode = words[idx] & 0xffff;
+                        match opcode {
+                            OP_EXTENSION if count >= 2 => {
+                                if crate::seal::literal_string(&words[idx + 1..idx + count])
+                                    == "SPV_KHR_workgroup_memory_explicit_layout"
+                                {
+                                    has_wmel_ext = true;
+                                }
+                            }
+                            OP_CAPABILITY if count >= 2 => match words[idx + 1] {
+                                CAP_GROUP_NON_UNIFORM => has_group_non_uniform = true,
+                                CAP_WORKGROUP_EXPLICIT_LAYOUT | CAP_WORKGROUP_EXPLICIT_LAYOUT_16BIT => {
+                                    has_wmel_cap = true;
+                                }
+                                _ => {}
+                            },
+                            OP_TYPE_INT if count >= 4 && words[idx + 2] == 8 && words[idx + 3] == 1 => {
+                                signed_int8_types += 1;
+                            }
+                            OP_TYPE_STRUCT if count >= 2 => {
+                                struct_types.insert(words[idx + 1]);
+                            }
+                            OP_TYPE_POINTER
+                                if count >= 4
+                                    && words[idx + 2] == STORAGE_WORKGROUP
+                                    && struct_types.contains(&words[idx + 3]) =>
+                            {
+                                workgroup_struct_ptrs.insert(words[idx + 1]);
+                            }
+                            OP_TYPE_FUNCTION => fn_types += 1,
+                            OP_MEMORY_MODEL if words[idx + 1] == ADDRESSING_PSB64 && words[idx + 2] == MEMORY_MODEL_VULKAN => {
+                                has_vmm = true;
+                            }
+                            OP_ENTRY_POINT => entry_fn = Some(words[idx + 2]),
+                            OP_FUNCTION => {
+                                fn_defs += 1;
+                                current_fn = Some(words[idx + 2]);
+                            }
+                            OP_FUNCTION_END => current_fn = None,
+                            OP_FUNCTION_CALL => fn_calls += 1,
+                            OP_VARIABLE if words[idx + 3] == STORAGE_WORKGROUP => {
+                                workgroup_vars += 1;
+                                if workgroup_struct_ptrs.contains(&words[idx + 1]) {
+                                    workgroup_struct_vars += 1;
+                                }
+                            }
+                            OP_PTR_ACCESS_CHAIN => ptr_access_chains += 1,
+                            OP_BITFIELD_S_EXTRACT | OP_BITFIELD_U_EXTRACT => bitfield_extracts += 1,
+                            OP_CONTROL_BARRIER | OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST
+                                if current_fn.is_some() && current_fn != entry_fn =>
+                            {
+                                helper_barriers_or_subgroups += 1;
+                            }
+                            _ => {}
+                        }
+                        idx += count;
+                    }
+                    assert!(has_vmm, "compute_numerics {label} must use OpMemoryModel PhysicalStorageBuffer64 Vulkan");
+                    assert!(
+                        !has_wmel_cap && !has_wmel_ext && workgroup_struct_vars == 0,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must use plain shared uint[] without WorkgroupMemoryExplicitLayoutKHR or Workgroup OpTypeStruct (#688)"
+                    );
+                    assert_eq!(
+                        signed_int8_types, 0,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must not emit signed OpTypeInt 8 1 (#688)"
+                    );
+                    if label == "repack" {
+                        assert!(
+                            !has_group_non_uniform,
+                            "compute_numerics repack (env={env_name}) must not declare OpCapability GroupNonUniform (#688)"
+                        );
+                        assert!(
+                            !crate::uniformity::reads_subgroups(&words).expect("valid module"),
+                            "compute_numerics repack (env={env_name}) must not set REQUIRE_FULL_SUBGROUPS (#688)"
+                        );
+                    }
+                    if env.inline_calls {
+                        assert_eq!(fn_calls, 0, "compute_numerics {label} (env={env_name}) must inline all calls");
+                        assert_eq!(fn_defs, 1, "compute_numerics {label} (env={env_name}) must keep only main");
+                        assert_eq!(
+                            fn_types, 1,
+                            "compute_numerics {label} (env={env_name}) must strip dead OpTypeFunction declarations (#688)"
+                        );
+                    }
+                    assert!(
+                        workgroup_vars <= 1,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must use at most 1 Workgroup OpVariable block (got {workgroup_vars}) to avoid multi-block aliasing (#757)"
+                    );
+                    assert_eq!(
+                        ptr_access_chains, 0,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must use explicit byte-address BDA without OpPtrAccessChain (#757)"
+                    );
+                    assert_eq!(
+                        bitfield_extracts, 0,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must avoid OpBitField*Extract (#757)"
+                    );
+                    assert_eq!(
+                        helper_barriers_or_subgroups, 0,
+                        "compute_numerics {label} (lanes={lanes}, env={env_name}) must keep barriers and subgroup ops in main() (#757)"
+                    );
+                }
+            }
+        }
+
+        for description in crate::test_devices() {
+            let device = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Probed::default(),
+            )
+            .expect("a device meeting the floor opens");
+
+            let result = run(&device, "compute_numerics").expect("compute_numerics runs");
+            assert_eq!(
+                result,
+                ProbeResult::Answer(1),
+                "compute_numerics must pass on {} (lanes={})",
+                description.info.name,
+                device.formation().subgroup_lanes
+            );
+
+            // Also test Wave64 on hardware whose subgroup size range spans [32, 64].
+            let (min_sg, max_sg) = description.info.queried_subgroup_size_bounds();
+            if device.formation().subgroup_lanes == 32 && min_sg <= 64 && max_sg >= 64 {
+                let env = Environment {
+                    float16: false,
+                    maximal_reconvergence: false,
+                    merge_maximal_reconvergence_returns: false,
+                    ..device.formation().environment()
+                };
+                let compile64 = |source: &str| {
+                    let words = formation::form(source, &entry, env).expect("Wave64 compute_numerics forms");
+                    DirectModule::compile_with_subgroup_size(&device, &[(&words[..], &entry)], Some(64))
+                        .expect("Wave64 compute_numerics compiles")
+                        .0
+                };
+                let repack64 = compile64(&compute_numerics_repack_source());
+                let gemv64 = compile64(&compute_numerics_gemv_source(64));
+                let (mismatches, first) = execute_compute_numerics_check(&device, &repack64, &gemv64, 64)
+                    .expect("Wave64 compute_numerics dispatches");
+                assert_eq!(
+                    mismatches, 0,
+                    "Wave64 compute_numerics must pass on {} ({first:?})",
+                    description.info.name
+                );
+            }
+
+            // A failed compute_numerics probe refuses opening with an explicit Floor error,
+            // preserving detailed diagnostics when stored via Unanswerable(reason).
+            let mut failed = Probed::default();
+            failed.record("compute_numerics", ProbeResult::Answer(0)).unwrap();
+            let err = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &failed,
+            )
+            .err()
+            .expect("failed compute_numerics probe must refuse opening");
+            assert!(
+                matches!(err, crate::OpenError::Floor(ref msg) if msg.contains("compute_numerics")),
+                "unexpected error for failed compute_numerics probe: {err:?}"
+            );
+
+            let mut detailed_failed = Probed::default();
+            detailed_failed
+                .record(
+                    "compute_numerics",
+                    ProbeResult::Unanswerable("gemv bfly row 0: got 0.0, expected 1.25 (16 mismatches)".into()),
+                )
+                .unwrap();
+            let detailed_err = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &detailed_failed,
+            )
+            .err()
+            .expect("unanswerable compute_numerics probe must refuse opening");
+            assert!(
+                matches!(
+                    detailed_err,
+                    crate::OpenError::Floor(ref msg)
+                        if msg.contains("compute_numerics") && msg.contains("gemv bfly row 0")
+                ),
+                "unexpected error for detailed compute_numerics failure: {detailed_err:?}"
             );
         }
     }

@@ -7,7 +7,7 @@ import { makeHostActions } from "./host-actions"
 import { UpdateSetupRefused, updateSetupReason } from "./update-setup"
 import { RunningFromDiskImage, runsFromDiskImage, startupFailureDetail } from "./startup-failure"
 import { nativeQuitFailureDecision, resolveQuitFailure } from "./quit-failure"
-import { buildApplicationMenu } from "./application-menu"
+import { buildApplicationMenu, buildContextMenu } from "./application-menu"
 import { buildTrayMenu, MODEL_STATUS_ITEM } from "./tray-menu"
 import { loadTrayStatusRow } from "./tray-status"
 import { initializeLoginStartup, makeLoginStartup, WINDOWS_APPLICATION_ID } from "./login-startup"
@@ -26,9 +26,10 @@ import { slate } from "@magnitudedev/client-common"
 import { DESKTOP_APP_ORIGIN, handleAppProtocol, resolveRendererDir } from "./app-protocol"
 import { developmentRelaunchExitCode, rendererServedByDevServer } from "./development-relaunch"
 import { relaunchLinuxPackage } from "./linux-relaunch"
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, session, shell, Tray } from "electron"
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, powerMonitor, session, shell, Tray } from "electron"
 import { join, resolve, dirname } from "node:path"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
+import { isPathInsideDirectory } from "@magnitudedev/storage"
 import { fileURLToPath } from "node:url"
 import { Cause, Context, Deferred, Duration, Effect, Either, Exit, Fiber, Layer, Option, Queue, Ref, Runtime, Schema, Schedule, Scope, Stream } from "effect"
 import { RpcServer } from "@effect/rpc"
@@ -59,6 +60,16 @@ import { configureElectronProxy, electronNetFetch } from "./proxy"
 
 app.setName("Magnitude")
 if (process.platform === "win32") app.setAppUserModelId(WINDOWS_APPLICATION_ID)
+// Never keep a working-directory handle inside the Windows installation tree: Start Menu
+// shortcuts and Explorer launches set cwd=$INSTDIR, which any detached child (browser,
+// editor, crashpad) would inherit without FILE_SHARE_DELETE and block upgrades/uninstall.
+if (process.platform === "win32" && app.isPackaged) {
+  try {
+    if (isPathInsideDirectory(process.cwd(), dirname(process.execPath), "win32")) {
+      process.chdir(tmpdir())
+    }
+  } catch { /* best-effort */ }
+}
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, "../../..")
 const background = process.argv.includes("--background") || (process.platform === "darwin" && app.isPackaged && app.getLoginItemSettings({ type: "mainAppService" }).wasOpenedAtLogin)
@@ -380,7 +391,10 @@ const program = Effect.scoped(Effect.gen(function* () {
       open: page => run(show(page)),
       stopModel: () => run(hostActions.publish({ _tag: "StopModel" })),
       quit: requestQuit,
-      restartUpdate: () => run(updates.requireReady.pipe(Effect.zipRight(Queue.offer(quit, "RestartUpdate")), Effect.catchAll(() => Effect.void))),
+      restartUpdate: () => run(updates.prepareInstall.pipe(
+        Effect.flatMap(outcome => outcome === "Restart" ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void),
+        Effect.catchAll(() => Effect.void),
+      )),
     }))
     if (Option.isSome(statusRow) && Option.isSome(presentation.status)) statusRow.value.present(presentation.status.value)
   })
@@ -408,7 +422,10 @@ const program = Effect.scoped(Effect.gen(function* () {
         case "CheckUpdate": return ownerResult(updateSchedule.check)
         case "DownloadUpdate": return ownerResult(updates.download)
         case "DiscardUpdate": return ownerResult(updates.discard)
-        case "InstallUpdate": return ownerResult(updates.requireReady, Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid))
+        case "InstallUpdate": return updates.prepareInstall.pipe(Effect.match({
+          onSuccess: outcome => ownerDone(outcome === "Restart" ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void),
+          onFailure: error => ({ reply: { _tag: "Failed" as const, message: error.message }, afterReply: Effect.void }),
+        }))
         case "InstallVersion": return ownerResult(preferenceWrites.withPermits(1)(updates.installVersion(request.version)))
         case "SetAutoDownload": return ownerResult(preferenceWrites.withPermits(1)(updates.setAutoDownload(request.enabled)))
         case "SetUpdatePin": return ownerResult(preferenceWrites.withPermits(1)(updates.setPinnedVersion(request.version)))
@@ -478,11 +495,15 @@ const program = Effect.scoped(Effect.gen(function* () {
           yield* preferenceWrites.withPermits(1)(updates.installVersion(targetVersion.value))
         }
       } else {
-        yield* updates.requireReady
-        restart = true
+        const outcome = yield* updates.prepareInstall
+        restart = outcome === "Restart"
       }
     }
-    return { state: yield* updates.state, afterReply: restart ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void }
+    return {
+      state: yield* updates.state,
+      ...(action === "install" ? { restarting: restart } : {}),
+      afterReply: restart ? Queue.offer(quit, "RestartUpdate").pipe(Effect.asVoid) : Effect.void,
+    }
   }).pipe(Effect.mapError(error => new ApplicationUpdateControlFailed({ message: error.message }))), login: action => action === "read" ? loginStartup.read : loginStartup.set(action === "enable"), dispatch: intent => intent === "Quit" ? Queue.offer(quit, "Quit").pipe(Effect.asVoid) : intent === "ShowWindow" ? show() : intent === "Retry" ? service.retry : Effect.void }
   if (process.platform === "win32") {
     const name = yield* Schema.decodeUnknown(WindowsPipeName)(owner.socketPath)
@@ -577,9 +598,21 @@ const program = Effect.scoped(Effect.gen(function* () {
     })
     value.webContents.session.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: {
       ...details.responseHeaders,
-      "Content-Security-Policy": [`default-src 'self'; script-src 'self'${app.isPackaged ? "" : " 'unsafe-inline'"}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*`],
+      "Content-Security-Policy": [`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${app.isPackaged ? "" : " 'unsafe-inline'"}; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*`],
     } }))
     value.webContents.on("will-navigate", event => event.preventDefault())
+    value.webContents.on("context-menu", (_event, params) => {
+      const template = buildContextMenu({
+        ...params,
+        hasClipboardImage: params.isEditable && !params.editFlags.canPaste
+          && clipboard.availableFormats().some(format => format.startsWith("image/")),
+      }, {
+        replaceMisspelling: word => value.webContents.replaceMisspelling(word),
+        addToDictionary: word => value.webContents.session.addWordToSpellCheckerDictionary(word),
+        copyText: text => clipboard.writeText(text),
+      })
+      if (template.length > 0) Menu.buildFromTemplate(template).popup({ window: value })
+    })
     // Links open in the browser: web pages (a model source, a page a chat links to, a server on localhost) and
     // email addresses. Any other scheme could start another program, so it is not opened.
     value.webContents.setWindowOpenHandler(({ url }) => {

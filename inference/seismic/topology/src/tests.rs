@@ -1991,3 +1991,27 @@ fn windows_wddm_discrete_cuda_and_vulkan_grant_discrete_host_aperture_while_linu
         }
     }
 }
+
+#[test]
+fn vulkan_report_executor_identity_matches_built_topology_for_gpu_and_cpu() {
+    let mut reports = crate::fixtures::ryzen_igpu_and_rtx4070();
+    let mut lavapipe = crate::fixtures::rtx3090_vulkan([0xaa; 16]);
+    lavapipe.kind = crate::ExecutorKind::Cpu;
+    lavapipe.memory_is_host = Some(true);
+    lavapipe.name = "llvmpipe".into();
+    reports.vulkan.push(lavapipe);
+
+    let host_identity = reports.host_identity();
+    let topology = crate::build(crate::Revision::next(), &reports);
+    for report in &reports.vulkan {
+        let executor = topology
+            .resolve(ExecutorSelector::Vulkan { uuid: report.uuid })
+            .expect("Vulkan report appears in topology");
+        assert_eq!(
+            Some(report.executor_identity(&host_identity)),
+            topology.executor_identity(executor.id()),
+            "VulkanReport::executor_identity must match DeviceTopology::executor_identity for {}",
+            report.name
+        );
+    }
+}

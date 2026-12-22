@@ -808,18 +808,27 @@ kernel void delta_product_chunk_scan(
             }
         }
 
-        // Publish raw token outputs to `mixed`, rounded to A.
+        // Publish raw token outputs to `mixed`, rounded to A, staged through
+        // this simdgroup's dead slice of `shared.stage.v` via `simdgroup_store`
+        // (avoiding direct `thread_elements()` scattered device stores).
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *out_stage = shared.stage.v + simdgroup * 16u;
         DP_UNROLL for (uint p = 0; p < dpc::Q_TILES; ++p) {
-            const uint piece_tok = 8u * p + row;
-            if (long(piece_tok) < length) {
-                DP_UNROLL for (uint h = 0; h < 2; ++h) {
-                    device delta_product::Storage *destination = mixed
-                        + delta_product::raw_index(ulong(first + long(piece_tok)), head, row0 + 8 * h + column);
-                    *reinterpret_cast<device activation::Act::packed2 *>(destination) =
-                        activation::Act::packed2(activation::Act::store2(
-                            float2(output[p][h].thread_elements()[0], output[p][h].thread_elements()[1])));
-                }
+            DP_UNROLL for (uint h = 0; h < 2; ++h) {
+                simdgroup_store(output[p][h], out_stage + (8u * p) * dpc::V_STRIDE + 8u * h, dpc::V_STRIDE);
             }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint item = lane_index; item < dpc::TOKENS * 8u; item += 32u) {
+            const uint piece_tok = item >> 3u;
+            if (long(piece_tok) >= length)
+                continue;
+            const uint col = (item & 7u) * 2u;
+            threadgroup const float *src = out_stage + piece_tok * dpc::V_STRIDE + col;
+            device delta_product::Storage *destination = mixed
+                + delta_product::raw_index(ulong(first + long(piece_tok)), head, row0 + col);
+            *reinterpret_cast<device activation::Act::packed2 *>(destination) =
+                activation::Act::packed2(activation::Act::store2(float2(src[0], src[1])));
         }
 
         // Scale U by tail decay and update S^T <- factor * S^T + K^T (diag(tail) U).

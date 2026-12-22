@@ -767,6 +767,32 @@ const MAPPINGS: [Mapping; 4] = [
     },
 ];
 
+/// Whether `mapping`'s workgroup sizes fit within `device.max_group_threads`
+/// (e.g. skipping `SIMDGROUPS = 32` / 1,024-thread GEMV mappings on
+/// 512-thread-capped Vulkan devices like Qualcomm Adreno X2-90, Issue #688).
+fn mapping_fits(device: &Device, mapping: Mapping) -> bool {
+    use seismic::device::DeviceValues;
+    if is_cpu(device) {
+        return true;
+    }
+    let max_threads = device.properties().value("max_group_threads");
+    let gemv_ok = mapping.simdgroups * 32 <= max_threads;
+    let secondary_ok = if device.backend() == BackendName::Vulkan {
+        mapping.tile_m * mapping.tile_n * 32 / (mapping.sub_m * mapping.sub_n) <= max_threads
+    } else {
+        mapping.batch_simdgroups * 32 <= max_threads
+    };
+    gemv_ok && secondary_ok
+}
+
+fn mappings_for(device: &Device, mappings: &[Mapping]) -> Vec<Mapping> {
+    mappings
+        .iter()
+        .copied()
+        .filter(|&mapping| mapping_fits(device, mapping))
+        .collect()
+}
+
 /// The static dimensions of an entry on `device`: CPU implementations have
 /// none.
 fn statics_on(device: &Device, statics: &[(&str, usize)]) -> NativeSpecialization {
@@ -1725,7 +1751,7 @@ fn dense_expand_matches_its_portable_body_on(device: &Device, pairs: &[(Repr, Re
                 ],
             );
             let oracle = result(&outcome, 0);
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(&device, &MAPPINGS) {
                 let (_, bound) = dense_expand_reference(
                     device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
                 );
@@ -1770,7 +1796,7 @@ fn dense_expand_matches_the_host_reference_across_row_classes_on(device: &Device
             let out_rows = (0..rows)
                 .map(|i| ((i * 7 + 3) % rows) as i32)
                 .collect::<Vec<_>>();
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(device, &MAPPINGS) {
                 let (expected, bound) = dense_expand_reference(
                     device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
                 );
@@ -4122,7 +4148,7 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
         );
         let oracle = result(&outcome, 0);
         let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
-        for mapping in MAPPINGS {
+        for mapping in mappings_for(&device, &MAPPINGS) {
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
             );
@@ -4149,7 +4175,7 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
             let (expected, bound) = dense_output_reference(
                 device.backend(), act, &down, &residual, &product, &out_rows,
             );
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(&device, &MAPPINGS) {
                 let native = dense_output_native(
                     &device, act, &down, &residual, rows, &product, &out_rows, mapping,
                 );
@@ -5066,7 +5092,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
             ],
         );
         let oracle = result(&outcome, 0);
-        for mapping in MAPPINGS {
+        for mapping in mappings_for(device, &MAPPINGS) {
             let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
@@ -5091,7 +5117,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
         let product = (0..rows * f)
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
-        for mapping in MAPPINGS {
+        for mapping in mappings_for(device, &MAPPINGS) {
             let (expected, bound) = dense_output_reference(
                 device.backend(), act, &down, &residual, &product, &out_rows,
             );
@@ -5482,7 +5508,7 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             let oracle = result(&outcome, 0);
             assert_eq!(oracle.len(), rows * total);
             let (_, bound) = reference(&hidden, rows);
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(device, &MAPPINGS) {
                 assert_within(
                     &format!("recurrent_project portable rows {rows} {mapping:?}"),
                     &native(&hidden, rows, mapping),
@@ -5497,7 +5523,7 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
                 .map(|_| rng.symmetric() * 2.0)
                 .collect::<Vec<_>>();
             let (expected, bound) = reference(&hidden, rows);
-            for &mapping in &mappings {
+            for mapping in mappings_for(device, &mappings) {
                 assert_within(
                     &format!("recurrent_project H {h} M {rows} {mapping:?}"),
                     &native(&hidden, rows, mapping),
@@ -5627,7 +5653,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                     ],
                 );
                 let oracle = result(&outcome, 0);
-                for mapping in MAPPINGS {
+                for mapping in mappings_for(device, &MAPPINGS) {
                     let (_, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("recurrent_output portable {repr:?} rows {rows} {mapping:?}"),
@@ -5639,7 +5665,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
             }
             for &rows in &row_classes {
                 let (hidden, gated) = case(rows);
-                for &mapping in &mappings {
+                for mapping in mappings_for(device, &mappings) {
                     let (expected, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("recurrent_output {repr:?} H {h} M {rows} {mapping:?}"),
@@ -5897,7 +5923,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     floats(&[0], &[]),
                 ],
             );
-            for mapping in MAPPINGS {
+            for mapping in mappings_for(device, &MAPPINGS) {
                 let expected = reference(&hidden, rows);
                 let native = project(&hidden, rows, mapping, 0);
                 for i in 0..3 {
@@ -5916,7 +5942,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             let hidden = (0..rows * d)
                 .map(|_| rng.symmetric() * 2.0)
                 .collect::<Vec<_>>();
-            for &mapping in &mappings {
+            for mapping in mappings_for(device, &mappings) {
                 let expected = reference(&hidden, rows);
                 let native = project(&hidden, rows, mapping, 0);
                 for i in 0..3 {
@@ -6037,7 +6063,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                         &bound,
                     );
                 }
-                for &mapping in &mappings {
+                for mapping in mappings_for(device, &mappings) {
                     let (expected, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("attention_output {repr:?} D {d_out} M {rows} {mapping:?}"),
@@ -6337,7 +6363,7 @@ fn scaled_projections_on(device: &Device) {
             let project_expected = project_reference(&hidden, rows);
             let (output_expected, output_bound) =
                 output_reference(&hidden, &gated, rows);
-            for mapping in mappings {
+            for mapping in mappings_for(device, &mappings) {
                 let projected = project(&hidden, rows, mapping, None);
                 for (segment, (expected, bound)) in project_expected.iter().enumerate() {
                     assert_within(
@@ -6562,7 +6588,7 @@ fn head_logits_match_the_host(
         } else {
             mappings
         };
-        for &mapping in mappings {
+        for mapping in mappings_for(device, mappings) {
             let entry = readout_project_rows::native_entry_with(readout_project_rows::Elements {
                 A: act.element(),
                 OW: repr.resident(device),
@@ -6700,7 +6726,7 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
                     })
                     .collect::<Vec<_>>()
             };
-            for &mapping in check.mappings {
+            for mapping in mappings_for(device, check.mappings) {
                 let specialization = readout_head_specialization_on(
                     device,
                     &[("V", v), ("D", d), ("WS", scale_extent)],
@@ -9922,4 +9948,142 @@ fn metal_segmented_int8_default_resolves_and_matches_reference() {
     for seg in 0..4 {
         assert_bf16_yardstick_precision(&format!("project_segments mixed seg {seg}"), expected_int8, &ps_m_ref[seg], &ps_m_got[seg]);
     }
+}
+
+/// Issue #606 regression test: `gemm_tall_*` (both Metal 3 and Metal 4 paths)
+/// and `gemm_row_run` must stage `bf16_exact` weights (such as MXFP4 with E8M0
+/// scale >= 143, values > 65504) using `gemm_b_element` (`bfloat`) instead of
+/// `half`, which previously overflowed `> 65504 -> ±Inf` and turned `0.0 * Inf`
+/// into `NaN`.
+#[test]
+fn metal_gemm_tall_mxfp4_above_f16_range_stays_finite() {
+    let proj_src = include_str!("../kernels/metal/lib/projection/projection.h");
+    for forbidden in [
+        "typedef metal::tensor<threadgroup half, b_extents, metal::tensor_inline> b_tensor;",
+        "gemm_tall_stage<KS> stage{reinterpret_cast<threadgroup half *>(shared)};",
+        "gemm_tall_stage<KS> stage{reinterpret_cast<threadgroup half2 *>(shared)};",
+        "simdgroup_half8x8 b[TJ];",
+        "threadgroup half *tile = reinterpret_cast<threadgroup half *>(staged + gemm_row_rows * pitch)",
+    ] {
+        assert!(
+            !proj_src.contains(forbidden),
+            "projection.h must stage via gemm_b_element instead of hardcoded half: found `{forbidden}`"
+        );
+    }
+
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let n = 64usize;
+    let k = 256usize;
+    // Raw GGUF MXFP4 blocks (17 bytes = 1 E8M0 scale + 16 packed E2M1 bytes):
+    // e8m0 = 144 -> scale = 2^(144 - 127) = 131072.0 (> FP16 max 65504).
+    // Nibble 0x2 decodes to +1.0 -> every weight equals +131072.0.
+    // Mixing active (1.0) and zero (0.0) activation columns catches both
+    // `half` overflow to `+Inf` AND `0.0 * Inf = NaN`.
+    let mut ext = Vec::with_capacity(n * (k / 32) * 17);
+    for _ in 0..n * (k / 32) {
+        ext.push(144u8);
+        ext.extend_from_slice(&[0x22u8; 16]);
+    }
+    let format = Format::rounded(Encoding::Mxfp4);
+    let repr = Repr::Gguf(format);
+    let w = gguf_weight_of(format, n, k, &ext);
+    let expected_weight = 131_072.0f32;
+    assert!(
+        w.row(0).iter().all(|&v| (v - expected_weight).abs() < 1.0),
+        "MXFP4 e8m0=144 nibble=0x2 decoded weight must equal {expected_weight}, got {}",
+        w.row(0)[0]
+    );
+    let w_tensor = w.tensor(&device);
+    let entry = project_rows::native_entry_with(project_rows::Elements {
+        A: Act::Bf16.element(),
+        W: repr.resident(&device),
+        Y: Element::f32(),
+    });
+    let mapping = gemm_mapping(64, 64, 1);
+    let make_spec = |tall: u64, small: u64| {
+        let spec = with_single_projection::<project_rows::Entry>(
+            &device,
+            scoped_projection_specialization_on::<project_rows::Entry>(
+                &device,
+                &[("G", 1), ("K", k), ("N", n)],
+                mapping,
+                true,
+            )
+            .with_static("WS", 0),
+            mapping,
+        );
+        let spec = with_absent_bounds(&device, spec, &["WB"]);
+        let spec = with_pack::<project_rows::Entry>(spec, PACK_DEFAULT)
+            .with_param("PACK", 0)
+            .with_param("TALL", tall)
+            .with_param("SMALL", small)
+            .with_param("INT8", 0)
+            .with_launch_param(
+                common::metal_launch::<project_rows::Entry>("batch"),
+                "BATCH_PARTS",
+                mapping.batch_parts,
+            );
+        with_matrix::<project_rows::Entry>(
+            &device,
+            spec,
+            &[
+                ("A", Act::Bf16.element()),
+                ("W", repr.resident(&device)),
+                ("Y", Element::f32()),
+            ],
+        )
+    };
+    let charges = seismic::Charges::tally(&device);
+    let mut ran_tall = false;
+    for (label, rows, tall, small) in [
+        ("gemm_tall", 65usize, 1u64, 0u64),
+        ("gemm_accumulate", 17usize, 0u64, 0u64),
+        ("gemm_row_run", 4usize, 0u64, 1u64),
+    ] {
+        let spec = make_spec(tall, small);
+        let Ok(kernel) = declared::prepared(&device, &entry, &spec) else {
+            assert_ne!(tall, 1, "Metal must admit TALL=1 MXFP4 project_rows");
+            continue;
+        };
+        if tall == 1 {
+            ran_tall = true;
+        }
+        let mut x = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            // Put 1.0 in a single column per row; all other 255 columns are 0.0
+            // (so any `half` overflow to +Inf produces `0.0 * Inf = NaN`).
+            x[r * k + (r * 7) % k] = 1.0;
+        }
+        let out = read_f32(
+            &kernel
+                .call(
+                    &charges,
+                    project_rows::Args {
+                        source: &act_tensor(&device, Act::Bf16, &[rows, k], &x),
+                        weight: &w_tensor,
+                        weight_scale: &f32_tensor(&device, &[0], &[]),
+                        weight_bound: &absent_bound(&device),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} call failed: {e:?}"))
+                .value,
+        );
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "{label} MXFP4 (e8m0=144, >65504) produced non-finite output: first bad = {:?}",
+            out.iter().enumerate().find(|(_, v)| !v.is_finite())
+        );
+        for (idx, &v) in out.iter().enumerate() {
+            assert!(
+                (v - expected_weight).abs() <= 1024.0,
+                "{label} MXFP4 output[{idx}] = {v}, expected {expected_weight}"
+            );
+        }
+    }
+    assert!(ran_tall, "must execute TALL=1 MXFP4 path on Metal GPU");
 }

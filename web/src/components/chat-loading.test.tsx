@@ -4,12 +4,14 @@ import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
   AgentClientProvider,
-  selectedChat,
+  idleLive,
+  selectedSession,
   type AgentClient,
   type ApplicationSession,
+  type WatchedSession,
 } from "@magnitudedev/client-common"
 import { makeSetupModel, providerModelId } from "@magnitudedev/client-common/fixtures/model"
-import { ChatAssistantMessage, InferenceModelsResponseSchema, SessionId, type ChatUpdate, type LocalModelsState } from "@magnitudedev/sdk"
+import { DirectoryPathSchema, InferenceModelsResponseSchema, MessageId, ServingModelId, SessionId, StepId, TurnId, type LocalModelsState } from "@magnitudedev/sdk"
 import { SessionProvider } from "../session"
 import type { ServiceObservation } from "../service-view"
 import { ChatPage } from "./chat"
@@ -150,40 +152,56 @@ describe("ChatPage startup loading state", () => {
     observation,
     servable = Result.initial(),
     defaults = Result.initial(),
+    defaultMode = Result.success("full"),
     local = Result.initial(),
     chatId = null,
     watched = Result.initial(),
+    onSearchMentions,
   }: {
     observation: ServiceObservation
     servable?: Result.Result<{ readonly data: readonly (typeof inferenceModel)[] }, unknown>
     defaults?: Result.Result<Record<string, never>, unknown>
+    defaultMode?: Result.Result<"full" | "read_only", unknown>
     local?: Result.Result<LocalModelsState, unknown>
     chatId?: SessionId | null
-    watched?: Result.Result<ChatUpdate, unknown>
+    watched?: Result.Result<WatchedSession, unknown>
+    onSearchMentions?: () => void
   }) => {
     const localModelsService = { state: Atom.make(local) }
     const client = {
       runtime: { atom: () => Atom.make(Result.success(localModelsService)) },
+      Configuration: { GetDefaultChatMode: () => Atom.make({ result: defaultMode }) },
       Models: {
         ListServableModels: () => Atom.make({ result: servable }),
       },
-      Chat: {
-        WatchChat: () => Atom.make({ result: watched }),
-        ListChatModelDefaults: () => Atom.make({ result: defaults }),
-        StartChat: Atom.make(Result.initial()),
-        SendChatMessage: Atom.make(Result.initial()),
-        RetryChatResponse: Atom.make(Result.initial()),
-        StopChatResponse: Atom.make(Result.initial()),
-        RenameChat: Atom.make(Result.initial()),
+      Files: {
+        SearchMentions: () => {
+          onSearchMentions?.()
+          return Atom.make({ result: Result.success({ candidates: [] }) })
+        },
+      },
+      Skills: {
+        WatchSkills: () => Atom.make({ result: Result.success({ folders: [], skills: [] }) }),
+      },
+      Session: {
+        WatchSession: () => Atom.make({ result: watched }),
+        ListModelDefaults: () => Atom.make({ result: defaults }),
+        SendMessage: Atom.make(Result.initial()),
+        SendNow: Atom.make(Result.initial()),
+        WithdrawMessage: Atom.make(Result.initial()),
+        StopTurn: Atom.make(Result.initial()),
+        SetSessionConfig: Atom.make(Result.initial()),
+        RenameSession: Atom.make(Result.initial()),
       },
     } as unknown as AgentClient
     const session = {
+      openPathDialog: Option.none(),
       navigate: () => {
         throw new Error("not expected during static render")
       },
     } as unknown as ApplicationSession
     return renderToStaticMarkup(
-      <RegistryProvider initialValues={[[selectedChat, chatId]]}>
+      <RegistryProvider initialValues={[[selectedSession, chatId]]}>
         <AgentClientProvider tag={client}>
           <SessionProvider session={session}>
             <ChatPage observation={observation} />
@@ -193,6 +211,35 @@ describe("ChatPage startup loading state", () => {
     )
   }
 
+  it("does not search mention files on initial chat render before the user types @", () => {
+    let calls = 0
+    renderChat({
+      observation: { service: Result.success({ _tag: "Ready" as const }), tray: Option.none(), canRetry: false },
+      servable: Result.success({ data: [inferenceModel] }),
+      defaults: Result.success({}),
+      onSearchMentions: () => { calls++ },
+    })
+    expect(calls).toBe(0)
+  })
+
+  it("uses the centered skeleton for a new chat and the bottom-anchored transcript skeleton for an existing chat", () => {
+    const newChat = renderChat({
+      observation: { service: Result.success({ _tag: "Ready" as const }), tray: Option.none(), canRetry: false },
+      chatId: null,
+    })
+    expect(newChat).toContain('data-skeleton="new-chat"')
+    expect(newChat).toContain("chat-skeleton-welcome")
+    expect(newChat).not.toContain("New chat")
+
+    const existing = renderChat({
+      observation: { service: Result.success({ _tag: "Ready" as const }), tray: Option.none(), canRetry: false },
+      chatId: SessionId.make("existing-chat"),
+    })
+    expect(existing).toContain('data-skeleton="existing-chat"')
+    expect(existing).not.toContain("chat-skeleton-welcome")
+    expect(existing).toContain("rounded-2xl")
+  })
+
   it("shows a non-interactive starting skeleton before the service is ready", () => {
     for (const service of [Result.initial(), Result.success({ _tag: "Starting" as const })]) {
       const html = renderChat({ observation: { service, tray: Option.none(), canRetry: true } })
@@ -200,6 +247,17 @@ describe("ChatPage startup loading state", () => {
       expect(html).toContain('aria-busy="true"')
       expect(html).toContain('data-slot="skeleton"')
       expect(html).not.toMatch(/<(button|input|textarea|form)\b/)
+    }
+  })
+
+  it("shows Stopping Magnitude instead of Starting Magnitude while the service is stopping", () => {
+    for (const chatId of [null, SessionId.make("existing-chat")]) {
+      const html = renderChat({
+        observation: { service: Result.success({ _tag: "Stopping" as const }), tray: Option.none(), canRetry: false },
+        chatId,
+      })
+      expect(html).toContain("Stopping Magnitude…")
+      expect(html).not.toContain("Starting Magnitude")
     }
   })
 
@@ -222,6 +280,17 @@ describe("ChatPage startup loading state", () => {
     expect(html).not.toMatch(/<(button|input|textarea|form)\b/)
   })
 
+  it("does not crash when local models settle before servable models arrive", () => {
+    const html = renderChat({
+      observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
+      servable: Result.initial(),
+      defaults: Result.success({}),
+      local: Result.success(localState(true)),
+    })
+    expect(html).toContain("Loading chat…")
+    expect(html).toContain('data-slot="skeleton"')
+  })
+
   it("renders the interactive composer with the selected model once startup data has settled", () => {
     const html = renderChat({
       observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
@@ -231,11 +300,12 @@ describe("ChatPage startup loading state", () => {
     })
     expect(html).toContain("<textarea")
     expect(html).toContain("New chat")
+    expect(html).toContain('aria-label="Change permissions: Full access"')
     expect(html).toContain("Qwen Test")
     expect(html).not.toContain('data-slot="skeleton"')
   })
 
-  it("resolves a legacy catalog alias stored in an older chat transcript to the canonical served hf model", () => {
+  const existingChat = () => {
     const legacyAlias = "setup-model:gguf:q4"
     const base = makeSetupModel(true)
     const aliasedLocal: LocalModelsState = {
@@ -243,33 +313,107 @@ describe("ChatPage startup loading state", () => {
       models: [{ ...base, legacyAliases: [legacyAlias] }],
     }
     const servedHf = { ...inferenceModel, id: providerModelId, name: "Setup Model" } as unknown as typeof inferenceModel
-    const assistant = Schema.decodeUnknownSync(ChatAssistantMessage)({
-      type: "assistant",
-      id: "resp-1",
-      model: legacyAlias,
-      settings: { systemPrompt: "", stop: [] },
-      started: 100,
-      content: [{ type: "text", text: "Hello from the past", time: { started: 100, ended: 200 } }],
-      end: { time: 200, outcome: { type: "finished", finishReason: "stop" } },
-    })
     const chatId = SessionId.make("legacy-chat")
-    const watched: ChatUpdate = {
+    const watched: WatchedSession = {
       _tag: "open",
-      summary: { id: chatId, title: "Old chat", time: { created: 100, updated: 200 }, running: false },
-      messages: [assistant],
-      live: Option.none(),
-    } as unknown as ChatUpdate
-    const html = renderChat({
-      observation: { service: Result.success({ _tag: "Ready" }), tray: Option.none(), canRetry: true },
+      view: {
+        session: { id: chatId, title: "Old chat", cwd: DirectoryPathSchema.make("/Users/sam"), time: { created: 100, updated: 200 }, messageCount: 1, running: false },
+        config: { model: Option.none(), reasoningEffort: Option.none(), mode: "read_only", cwd: Option.none() },
+        activeTurnId: Option.none(),
+        model: Option.some(ServingModelId.make(legacyAlias)),
+        context: { used: 100, limit: Option.some(32768) },
+        transcript: {
+          entries: [
+            {
+              _tag: "step",
+              id: StepId.make("step-1"),
+              turnId: TurnId.make("turn-1"),
+              model: ServingModelId.make(legacyAlias),
+              started: 100,
+              parts: [{ _tag: "text", text: "Hello from the past", time: { started: 100, ended: 200 } }],
+              toolCalls: [],
+              end: Option.some({ time: 200, outcome: { _tag: "completed", finishReason: "stop" }, usage: Option.none(), timings: Option.none() }),
+            },
+          ],
+          pending: [],
+        },
+        live: idleLive,
+      },
+    }
+    return {
+      observation: { service: Result.success({ _tag: "Ready" } as const), tray: Option.none(), canRetry: true },
       servable: Result.success({ data: [servedHf] }),
       defaults: Result.success({}),
       local: Result.success(aliasedLocal),
       chatId,
       watched: Result.success(watched),
-    })
+    }
+  }
+
+  it("uses the default for new chats and keeps saved permissions on existing chats", () => {
+    const props = existingChat()
+    const fresh = { ...props, chatId: null }
+    expect(renderChat({ ...fresh, defaultMode: Result.success("read_only") })).toContain('aria-label="Change permissions: Read only"')
+    expect(renderChat({ ...fresh, defaultMode: Result.initial() })).toContain("Loading chat…")
+    expect(renderChat({ ...fresh, defaultMode: Result.fail(new Error("Invalid permissions")) })).toContain('aria-label="Change permissions: Read only"')
+    expect(renderChat({ ...props, defaultMode: Result.success("full") })).toContain('aria-label="Change permissions: Read only"')
+  })
+
+  it("resolves a legacy catalog alias stored in an older chat transcript to the canonical served hf model", () => {
+    const html = renderChat(existingChat())
     expect(html).toContain("Setup Model")
     expect(html).toContain("Hello from the past")
+    expect(html).toContain('aria-label="Change permissions: Read only"')
     expect(html).not.toContain("setup-model:gguf:q4")
     expect(html).not.toContain("unavailable")
+  })
+
+  it("keeps Edit enabled for a queued message surviving a restart while idle, and shows Send now only while running", () => {
+    const base = existingChat()
+    const baseView = (base.watched as Result.Success<WatchedSession>).value
+    if (baseView._tag !== "open") throw new Error("expected open session")
+    const queued = [
+      { id: MessageId.make("m-queued"), time: 300, parts: [{ _tag: "text" as const, text: "Queued follow-up after restart" }] },
+    ]
+    const idleQueued: WatchedSession = {
+      _tag: "open",
+      view: {
+        ...baseView.view,
+        session: { ...baseView.view.session, running: false },
+        transcript: {
+          entries: [
+            ...baseView.view.transcript.entries,
+            { _tag: "notice", time: 250, turnId: TurnId.make("turn-1"), kind: "closed" },
+          ],
+          pending: queued,
+        },
+      },
+    }
+    const idleHtml = renderChat({ ...base, watched: Result.success(idleQueued) })
+    expect(idleHtml).toContain("Queued follow-up after restart")
+    const idleEditButton = idleHtml.match(/<button[^>]*aria-label="Edit queued message"[^>]*>/)?.[0]
+    expect(idleEditButton).toBeDefined()
+    expect(idleEditButton).not.toContain("disabled")
+    expect(idleHtml).not.toContain('aria-label="Send now"')
+
+    const runningQueued: WatchedSession = {
+      _tag: "open",
+      view: {
+        ...baseView.view,
+        session: { ...baseView.view.session, running: true },
+        activeTurnId: Option.some(TurnId.make("turn-1")),
+        transcript: {
+          ...baseView.view.transcript,
+          pending: queued,
+        },
+      },
+    }
+    const runningHtml = renderChat({ ...base, watched: Result.success(runningQueued) })
+    const runningEditButton = runningHtml.match(/<button[^>]*aria-label="Edit queued message"[^>]*>/)?.[0]
+    const runningSendNowButton = runningHtml.match(/<button[^>]*aria-label="Send now"[^>]*>/)?.[0]
+    expect(runningEditButton).toBeDefined()
+    expect(runningEditButton).not.toContain("disabled")
+    expect(runningSendNowButton).toBeDefined()
+    expect(runningSendNowButton).not.toContain("disabled")
   })
 })

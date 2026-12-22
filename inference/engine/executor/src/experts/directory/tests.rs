@@ -472,7 +472,7 @@ fn tiered(records: &[u32], layers: usize, experts: u64, lent: usize) -> HostTier
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: (0..layers).map(|_| StampedMap::new(cpu_words(&[experts, map_words], 0))).collect(),
-            tier_maps: (0..layers).map(|_| LandingMap::Tier(cpu_words(&[experts], -1))).collect(),
+            tier_maps: (0..layers).map(|_| LandingMap::plain_tier(cpu_words(&[experts], -1))).collect(),
             lent: (0, lent),
             stage_slots: vec![0; records.len()],
         },
@@ -1767,7 +1767,7 @@ fn seed_skips_lent_and_stage_ring_and_keeps_seeded_from_at_lent() {
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: vec![StampedMap::new(cpu_words(&[experts, map_words], 0))],
-            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts], -1))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts], -1))],
             lent: (0, lent),
             stage_slots: vec![stage_slots],
         },
@@ -1863,7 +1863,7 @@ fn alone_excludes_lent_slot_dual_resident_experts() {
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
-            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
             lent: (0, lent),
             stage_slots: vec![0],
         },
@@ -1908,7 +1908,7 @@ fn promotions_and_stage_slots_skip_transport_pinned_slots() {
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
-            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
             lent: (0, lent),
             stage_slots: vec![stage_slots],
         },
@@ -1988,7 +1988,7 @@ fn drain_lent_staging_detaches_hint_owner_so_next_prefill_lease_never_deadlocks(
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
-            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
             lent: (0, 2),
             stage_slots: vec![2],
         },
@@ -2282,7 +2282,7 @@ fn decode_transient_budget_eliminates_dma_overflow_for_m6_k8_by_construction() {
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect();
     let tier_maps = (0..layers)
-        .map(|_| LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect();
     let host = HostTier {
         records: vec![(layers * experts) as u32],
@@ -2398,7 +2398,7 @@ fn tiny_vram_borrows_stage_idle_without_promotion_and_returns_to_stage_idle() {
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
-            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
             lent: (0, 0),
             stage_slots: vec![2],
         },
@@ -2813,8 +2813,8 @@ fn seed_with_free_only_never_evicts_held_slots_even_when_bank_is_full() {
                 StampedMap::new(cpu_words(&[experts as u64, map_words], 0)),
             ],
             tier_maps: vec![
-                LandingMap::Tier(cpu_words(&[experts as u64], -1)),
-                LandingMap::Tier(cpu_words(&[experts as u64], -1)),
+                LandingMap::plain_tier(cpu_words(&[experts as u64], -1)),
+                LandingMap::plain_tier(cpu_words(&[experts as u64], -1)),
             ],
             lent: (0, lent),
             stage_slots: vec![0],
@@ -2919,7 +2919,7 @@ fn seed_with_allow_evict_never_evicts_transport_pinned_held_slot() {
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
-            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
             lent: (0, lent),
             stage_slots: vec![0],
         },
@@ -3145,7 +3145,7 @@ fn reclaim_served_demand_landings_evicts_only_served_unpinned_victims() {
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![(layers * experts) as u32],
@@ -3236,7 +3236,7 @@ fn reclaim_served_demand_landings_reclaims_later_layers_at_layer_zero_and_unmaps
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![(layers * experts) as u32],
@@ -3330,7 +3330,7 @@ fn reclaim_served_demand_landings_never_drops_vram_only_victims_on_three_tier_ba
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![8], // 3-tier bank: 4 VRAM, 8 host, 32 total experts
@@ -3416,7 +3416,7 @@ fn three_tier_demand_finish_and_replenish_never_drop_resident_experts_to_nvme() 
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![8], // 3-tier bank: 6 VRAM, 8 host, 32 total experts (!tier_complete)
@@ -3511,7 +3511,7 @@ fn replenish_demand_free_counts_in_flight_demand_landings_without_over_evicting(
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![(layers * experts) as u32],
@@ -3668,7 +3668,7 @@ fn finish_demand_landings_batch_swaps_hot_miss_with_cold_held_at_and_below_free_
         .map(|_| crate::experts::map::StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![(layers * experts) as u32],
@@ -3861,8 +3861,8 @@ fn shared_physical_stack_promotion_and_recycle_respect_last_visit() {
         placement: Placement::Tier {
             bank_maps: vec![bank_map0, bank_map1],
             tier_maps: vec![
-                LandingMap::Tier(tier_words()),
-                LandingMap::Tier(tier_words()),
+                LandingMap::plain_tier(tier_words()),
+                LandingMap::plain_tier(tier_words()),
             ],
             lent: (0, 0),
             stage_slots: vec![0],
@@ -4429,7 +4429,7 @@ fn finish_demand_landings_batch_swaps_disjoint_vram_only_victim_into_vacated_hos
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![host_slots],
@@ -4574,7 +4574,7 @@ fn lent_slot_experts_marked_banked_during_decode_and_written_back_on_lease() {
         reserve: 0,
         placement: Placement::Tier {
             bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
-            tier_maps: vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))],
+            tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
             lent: (0, lent),
             stage_slots: vec![0],
         },
@@ -4668,7 +4668,7 @@ fn swap_on_promote_respects_active_zero_copy_reader_and_prompt_lease_on_releasin
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![host_slots],
@@ -4831,7 +4831,7 @@ fn decode_transient_budget_drops_to_zero_when_group_fits_all_experts() {
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect();
     let tier_maps = (0..layers)
-        .map(|_| LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect();
     let host = HostTier {
         records: vec![total as u32],
@@ -4862,7 +4862,7 @@ fn landed_prompt_does_not_collapse_host_tier_turnover() {
     let host_slots = 4u32;
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
-    let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
+    let tier_maps = vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))];
     let host = HostTier {
         records: vec![host_slots],
         lent: vec![0],
@@ -4911,7 +4911,7 @@ fn prompt_routing_counts_rank_host_tier_victims_by_frequency() {
     let host_slots = 4u32;
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
-    let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
+    let tier_maps = vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))];
     let host = HostTier {
         records: vec![host_slots],
         lent: vec![0],
@@ -4949,7 +4949,7 @@ fn claim_landing_unconditional_does_not_poison_refill_cache() {
     let host_slots = 4u32;
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))];
-    let tier_maps = vec![LandingMap::Tier(cpu_words(&[experts as u64], -1))];
+    let tier_maps = vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))];
     let host = HostTier {
         records: vec![host_slots],
         lent: vec![0],
@@ -5113,7 +5113,7 @@ fn reclaim_served_demand_landings_never_reclaims_later_layers_when_map_is_mirror
         .map(|(layer, w)| StampedMap::new_mirrored(w, MapMirror::new(mirror.clone(), layer, 0), layer))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![(layers * experts) as u32],
@@ -5219,7 +5219,7 @@ fn unpriced_write_backs_never_emit_link_move() {
         .map(|_| StampedMap::new(cpu_words(&[experts as u64, map_words], 0)))
         .collect::<Vec<_>>();
     let tier_maps = (0..layers)
-        .map(|_| crate::experts::map::LandingMap::Tier(cpu_words(&[experts as u64], -1)))
+        .map(|_| crate::experts::map::LandingMap::plain_tier(cpu_words(&[experts as u64], -1)))
         .collect::<Vec<_>>();
     let host = HostTier {
         records: vec![8], // 3-tier bank: 6 VRAM, 8 host, 32 total experts (!tier_complete)
@@ -5455,7 +5455,7 @@ fn disjoint_vram_plus_ram_cover_fills_all_non_vram_experts_without_thrash() {
     // `host.covers()` is false (6 < 8), while `4 + 6 = 10 >= 8` covers disjointly.
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[8, map_words], 0))];
-    let tier_maps = vec![crate::experts::map::LandingMap::Tier(cpu_words(&[8], -1))];
+    let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
     let mut dir = Directory::new(
         &[4],
         &[0],
@@ -5518,7 +5518,7 @@ fn disjoint_vram_plus_ram_cover_fills_all_non_vram_experts_without_thrash() {
 fn cover_pending_for_excludes_ineligible_groups() {
     let map_words = magnitude_kernels::constants::MAP_WORDS;
     let bank_maps = vec![StampedMap::new(cpu_words(&[8, map_words], 0))];
-    let tier_maps = vec![crate::experts::map::LandingMap::Tier(cpu_words(&[8], -1))];
+    let tier_maps = vec![crate::experts::map::LandingMap::plain_tier(cpu_words(&[8], -1))];
     let mut dir = Directory::new(
         &[4],
         &[0],
@@ -5548,4 +5548,193 @@ fn cover_pending_for_excludes_ineligible_groups() {
         dir.landed(0, HostRecord(grant.record()), e, None);
     }
     assert!(!dir.cover_pending_for(|group| group == 0));
+}
+
+/// Regression for Issue #716: on boundary-parked backends (Vulkan), both
+/// `Directory::promoted` and `Directory::finish_demand_landings_batch` must
+/// publish newly DMA-copied VRAM slots strictly from `unbegun` (never pulling
+/// `MAP_FROM` back into already-submitted steps `< unbegun`, even when the
+/// expert previously held an older `[covered, until)` mapping), while
+/// preserving existing behavior on non-boundary-parked backends (CUDA).
+#[test]
+fn boundary_parked_vram_promotion_and_demand_landing_never_expose_to_in_flight_step() {
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::watcher::UnmapStep;
+
+    let run = |backend: seismic::BackendName| {
+        let steps = std::sync::Arc::new(Steps::new(
+            crate::planning::FlightDepth::PIPELINED,
+            4,
+            crate::experts::exchange::Pulse::of(backend),
+        ));
+        let map_words = magnitude_kernels::constants::MAP_WORDS;
+        let bank_map = StampedMap::new(cpu_words(&[8, map_words], 0));
+        let view = bank_map.view().clone();
+        let tier_map = LandingMap::tier(cpu_words(&[8], -1), steps.clone());
+        let mut dir = Directory::new(
+            &[4],
+            &[0],
+            &[8],
+            HostTier {
+                records: vec![8],
+                lent: vec![0],
+                reserve: 0,
+                placement: Placement::Tier {
+                    bank_maps: vec![bank_map],
+                    tier_maps: vec![tier_map],
+                    lent: (0, 0),
+                    stage_slots: vec![0],
+                },
+            },
+        );
+        dir.price_copies(0, Some(0.0));
+
+        // Land experts 1 and 2 in HostTier while idle.
+        for e in [1usize, 2usize] {
+            let Claim::Taken(grant) = dir.claim_cover(0, e, 0, Taking::Out) else {
+                panic!("expected host slot for expert {e}");
+            };
+            grant.map();
+            dir.landed(0, HostRecord(grant.record()), e, None);
+        }
+
+        // Step 1: hold experts 1 and 2 in VRAM slots 0 and 1, then release both
+        // at UNTIL = 2 so their StampedMap entries hold `covered = 0 < until = 2`.
+        let step1 = steps.begin_group(1, None);
+        dir.commit_group_home_experts(0, &[((0, 1), 0), ((0, 2), 1)]);
+        dir.bank.release(0, BankRecord(0), UnmapStep::at(step1 + 1), Exit::to_file((0, 1)));
+        dir.bank.release(0, BankRecord(1), UnmapStep::at(step1 + 1), Exit::to_file((0, 2)));
+        dir.left_bank(0, 1, None);
+        dir.left_bank(0, 2, None);
+        steps.end_played(step1);
+        dir.retire(past(step1), |_, _| 0, |_| Ending::Ended, &steps);
+        assert_eq!(view.from(1), 0);
+        assert_eq!(view.until(1), step1 + 1);
+
+        // Step 2 is now in flight on the GPU (`unbegun = step2 + 1`).
+        let step2 = steps.begin_group(1, None);
+        let unbegun = steps.next_unbegun();
+        assert_eq!(unbegun, step2 + 1);
+
+        // 1. Re-promote expert 1 into recycled VRAM slot 2 via `Directory::promoted`.
+        let tier1 = dir.hold_tier(0, 1).expect("expert 1 in host tier");
+        dir.bank.promote(&Promotion { group: 0, record: BankRecord(2), layer: 0, expert: 1 });
+        dir.copy(0, BankRecord(2), tier1, 1);
+        dir.promoted(vec![(0, BankRecord(2))], Point::START, &steps);
+
+        // 2. Re-promote expert 2 into recycled VRAM slot 3 via `finish_demand_landings_batch`.
+        let tier2 = dir.host(0).kept_record((0, 2)).expect("expert 2 in host tier");
+        Reuse::of(&dir.ranking()).read(
+            &RoutedRead { sequence: step2, layer: 0, choices: 4, experts: vec![2] },
+            None,
+            crate::experts::reuse::Evidence::Decode,
+        );
+        let claim = dir.claim_demand_landing(0, tier2, false, |_| true);
+        let DemandSlotClaim::Allocated { staged, slot: slot2 } = claim else {
+            panic!("expected demand slot allocation for expert 2");
+        };
+        assert!(dir.finish_demand_landings_batch(&[(0, slot2, staged, true)], Point::START, &steps));
+
+        (view, step2, unbegun, slot2)
+    };
+
+    // Vulkan (`boundary_parked == true`): neither re-promoted expert is visible
+    // to already-submitted `step2 < unbegun`, and both become visible at `unbegun`.
+    let (vk_view, vk_step2, vk_unbegun, vk_slot2) = run(seismic::BackendName::Vulkan);
+    assert_eq!(vk_view.from(1), vk_unbegun, "Vulkan Directory::promoted must publish strictly from unbegun");
+    assert_eq!(vk_view.resolve(1, vk_step2), None, "in-flight Vulkan step must not resolve promoted slot");
+    assert_eq!(vk_view.resolve(1, vk_unbegun), Some(2));
+    assert_eq!(vk_view.from(2), vk_unbegun, "Vulkan demand promotion must publish strictly from unbegun");
+    assert_eq!(vk_view.resolve(2, vk_step2), None, "in-flight Vulkan step must not resolve demand-promoted slot");
+    assert_eq!(vk_view.resolve(2, vk_unbegun), Some(vk_slot2));
+
+    // CUDA (`boundary_parked == false`): preserves existing behavior (`map_covering` + `Unresolved::from`).
+    let (cuda_view, cuda_step2, cuda_unbegun, cuda_slot2) = run(seismic::BackendName::Cuda);
+    assert_eq!(cuda_view.resolve(1, cuda_step2), Some(2), "CUDA keeps immediate visibility for unresolved step");
+    assert_eq!(cuda_view.resolve(1, cuda_unbegun), Some(2));
+    assert_eq!(cuda_view.resolve(2, cuda_step2), Some(cuda_slot2), "CUDA demand promotion visible to unresolved step");
+    assert_eq!(cuda_view.resolve(2, cuda_unbegun), Some(cuda_slot2));
+}
+
+/// On boundary-parked backends (Vulkan), neither `Directory::promotions` nor
+/// `Directory::finish_demand_landings_batch` may overwrite a `StampedMap` entry
+/// whose releasing `[covered, until)` range still overlaps a live scratch-served
+/// prompt group (whose planned hit must continue resolving its old record).
+#[test]
+fn boundary_parked_live_scratch_planned_hit_is_preserved_across_release() {
+    use crate::experts::host_records::{Claim, Taking};
+    use crate::experts::watcher::UnmapStep;
+
+    let steps = std::sync::Arc::new(Steps::new(
+        crate::planning::FlightDepth::PIPELINED,
+        4,
+        crate::experts::exchange::Pulse::of(seismic::BackendName::Vulkan),
+    ));
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let bank_map = StampedMap::new(cpu_words(&[8, map_words], 0));
+    let view = bank_map.view().clone();
+    let tier_map = LandingMap::tier(cpu_words(&[8], -1), steps.clone());
+    let mut dir = Directory::new(
+        &[4],
+        &[0],
+        &[8],
+        HostTier {
+            records: vec![8],
+            lent: vec![0],
+            reserve: 0,
+            placement: Placement::Tier {
+                bank_maps: vec![bank_map],
+                tier_maps: vec![tier_map],
+                lent: (0, 0),
+                stage_slots: vec![0],
+            },
+        },
+    );
+    dir.price_copies(0, Some(0.0));
+
+    let Claim::Taken(grant) = dir.claim_cover(0, 5, 0, Taking::Out) else {
+        panic!("expected host slot for expert 5");
+    };
+    grant.map();
+    dir.landed(0, HostRecord(grant.record()), 5, None);
+    dir.commit_group_home_experts(0, &[((0, 5), 0)]);
+
+    // Begin a 2-step scratch-served prompt group [1, 3) that plans a hit on expert 5 in slot 0.
+    let prompt_first = steps.begin_scratch_group(2);
+    assert_eq!(view.resolve(5, prompt_first), Some(0));
+    assert_eq!(view.resolve(5, prompt_first + 1), Some(0));
+
+    // Mid-group, release slot 0 from `unbegun = 3`: steps 1 and 2 keep resolving slot 0.
+    steps.unbegun(|at| {
+        dir.bank.release(0, BankRecord(0), UnmapStep::from(at), Exit::to_file((0, 5)));
+    });
+    dir.left_bank(0, 5, None);
+
+    // A demand landing for expert 5 during the live prompt group must NOT overwrite
+    // the map entry (preserving prompt step 2's planned hit on slot 0).
+    let tier5 = dir.host(0).kept_record((0, 5)).expect("expert 5 in host tier");
+    Reuse::of(&dir.ranking()).read(
+        &RoutedRead { sequence: prompt_first, layer: 0, choices: 4, experts: vec![5] },
+        None,
+        crate::experts::reuse::Evidence::Decode,
+    );
+    let DemandSlotClaim::Allocated { staged, slot: new_slot } = dir.claim_demand_landing(0, tier5, false, |_| true) else {
+        panic!("expected demand slot");
+    };
+    assert!(
+        !dir.finish_demand_landings_batch(&[(0, new_slot, staged, true)], Point::START, &steps),
+        "must not overwrite live scratch-group planned hit on boundary-parked backend"
+    );
+    assert_eq!(view.resolve(5, prompt_first + 1), Some(0), "prompt group planned hit stays intact");
+
+    // Once the prompt group ends, demand promotion succeeds cleanly from unbegun.
+    steps.end_played(prompt_first);
+    steps.end_played(prompt_first + 1);
+    let DemandSlotClaim::Allocated { staged, slot: new_slot2 } = dir.claim_demand_landing(0, tier5, false, |_| true) else {
+        panic!("expected demand slot after prompt group ends");
+    };
+    let unbegun = steps.next_unbegun();
+    assert!(dir.finish_demand_landings_batch(&[(0, new_slot2, staged, true)], Point::START, &steps));
+    assert_eq!(view.from(5), unbegun);
+    assert_eq!(view.resolve(5, unbegun), Some(new_slot2));
 }

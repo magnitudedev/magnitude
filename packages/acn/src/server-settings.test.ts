@@ -51,6 +51,36 @@ describe("model storage", () => {
     expect(Option.isSome(settings.warning)).toBe(true)
   })
 
+  it("rejects a folder inside the Magnitude installation directory and warns if config.json already points inside it", async () => {
+    const dataDir = fresh()
+    const installDir = join(dataDir, "MagnitudeApp")
+    const nested = join(installDir, "models")
+    mkdirSync(installDir, { recursive: true })
+    const layer = ServerSettingsLive.pipe(
+      Layer.provideMerge(AcnChangesLive),
+      Layer.provide(Layer.succeed(AcnHost, { dataDir, port: 10100, activeNetwork: LOOPBACK_ONLY, container: Option.none(), installationDir: Option.some(installDir) })),
+      Layer.provide(BunContext.layer),
+    )
+    const [sameResult, nestedResult] = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const service = yield* ServerSettings
+      return [
+        yield* service.setModelStorage(Option.some(installDir)).pipe(Effect.either),
+        yield* service.setModelStorage(Option.some(nested)).pipe(Effect.either),
+      ] as const
+    }).pipe(Effect.provide(layer))))
+    expect(sameResult._tag).toBe("Left")
+    expect(nestedResult._tag).toBe("Left")
+    if (sameResult._tag === "Left") expect(sameResult.left.message).toContain("installation folder")
+    if (nestedResult._tag === "Left") expect(nestedResult.left.message).toContain("installation folder")
+
+    mkdirSync(nested, { recursive: true })
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ modelsDirectory: nested }))
+    const existing = await Effect.runPromise(Effect.scoped(Effect.flatMap(ServerSettings, s => s.modelStorage).pipe(Effect.provide(layer))))
+    expect(existing.source).toBe("Configured")
+    expect(existing.path).toBe(nested)
+    expect(Option.getOrThrow(existing.warning)).toContain("blocks application updates")
+  })
+
   it("saves a folder for the next start while the running engine keeps its folder", async () => {
     const dataDir = fresh()
     const next = join(dataDir, "elsewhere")
@@ -279,6 +309,31 @@ describe("directory browsing", () => {
   it("has no parent at the filesystem root", async () => {
     const listing = await run(fresh(), Effect.flatMap(ServerSettings, service => service.browseDirectories(Option.some("/"))))
     expect(listing.parent).toEqual(Option.none())
+  })
+})
+
+describe("default chat permissions", () => {
+  const readMode = Effect.flatMap(ServerSettings, service => service.defaultChatMode)
+
+  it("starts with full access and saves each choice without changing other settings", async () => {
+    const dir = fresh()
+    const path = join(dir, "config.json")
+    expect(await run(dir, readMode)).toBe("full")
+    writeFileSync(path, JSON.stringify({ appearance: "dark" }))
+    for (const mode of ["read_only", "full"] as const) {
+      await run(dir, Effect.flatMap(ServerSettings, service => service.setDefaultChatMode(mode)))
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ appearance: "dark", defaultChatMode: mode })
+      expect(await run(dir, readMode)).toBe(mode)
+    }
+  })
+
+  it("reads a manually configured mode and reports an invalid value", async () => {
+    const dir = fresh()
+    const path = join(dir, "config.json")
+    writeFileSync(path, JSON.stringify({ defaultChatMode: "read_only" }))
+    expect(await run(dir, readMode)).toBe("read_only")
+    writeFileSync(path, JSON.stringify({ defaultChatMode: "other" }))
+    expect((await run(dir, Effect.either(readMode)))._tag).toBe("Left")
   })
 })
 

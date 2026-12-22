@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { hasPowershellSignature, stripPowershellSignature, syncInstallationScripts } from "./sync-installation-scripts"
+import { hasPowershellSignature, hasWindowsCrlf, stripPowershellSignature, syncInstallationScripts } from "./sync-installation-scripts"
 
 const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
 const sourceCommit = "a".repeat(40)
@@ -141,6 +141,65 @@ describe("syncInstallationScripts", () => {
     const third = await runSync(baseOptions(clone, { signWindowsScript }))
     expect(third.status).toBe("synced")
     expect(third.changed).toEqual(["install.ps1"])
+    expect(signCalls).toBe(2)
+  })
+
+  it("preserves CRLF bytes in the committed blob under core.autocrlf=true and upgrades LF-corrupted signed blobs", async () => {
+    const { remote, clone } = createLandingFixture()
+    git(clone, "config", "core.autocrlf", "true")
+
+    let signCalls = 0
+    const signWindowsScript = (scriptPath: string) => Effect.sync(() => {
+      signCalls += 1
+      const current = readFileSync(scriptPath, "utf8")
+      writeFileSync(
+        scriptPath,
+        `${current}\r\n# SIG # Begin signature block\r\n# MIItest${signCalls}\r\n# SIG # End signature block\r\n`,
+      )
+    })
+
+    const first = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(first.status).toBe("synced")
+    expect(signCalls).toBe(1)
+
+    const committedSh = execFileSync("git", ["show", "refs/heads/main:public/install.sh"], {
+      cwd: remote,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    expect(committedSh.includes("\r")).toBe(false)
+    expect(committedSh.includes("\n")).toBe(true)
+
+    const committedBlob = execFileSync("git", ["show", "refs/heads/main:public/install.ps1"], {
+      cwd: remote,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    expect(hasPowershellSignature(committedBlob)).toBe(true)
+    expect(hasWindowsCrlf(committedBlob)).toBe(true)
+
+    // Simulate a previously signed blob whose CRLF line endings were stripped to LF.
+    writeFileSync(join(clone, "public", "install.ps1"), committedBlob.replace(/\r\n/g, "\n"))
+    git(clone, "-c", "core.autocrlf=false", "add", "public/install.ps1")
+    git(clone, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Corrupt CRLF to LF")
+    git(clone, "push", "origin", "main")
+
+    const upgraded = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(upgraded.status).toBe("synced")
+    expect(upgraded.changed).toEqual(["install.ps1"])
+    expect(signCalls).toBe(2)
+
+    const repairedBlob = execFileSync("git", ["show", "refs/heads/main:public/install.ps1"], {
+      cwd: remote,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    expect(hasPowershellSignature(repairedBlob)).toBe(true)
+    expect(hasWindowsCrlf(repairedBlob)).toBe(true)
+
+    // Once repaired with CRLF, re-running is a clean no-op.
+    const noop = await runSync(baseOptions(clone, { signWindowsScript }))
+    expect(noop).toEqual({ status: "up-to-date", changed: [] })
     expect(signCalls).toBe(2)
   })
 })

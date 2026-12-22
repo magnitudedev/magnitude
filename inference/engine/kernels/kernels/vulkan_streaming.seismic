@@ -74,7 +74,7 @@ native routed_scratch_request for vulkan from "vulkan/routed_scratch_request.com
     launch routed_scratch_request:
         threadgroups (1, 1, 1)
         unless (resident)
-        threads_per_threadgroup (REQUEST_THREADS, 1, 1)
+        threads_per_threadgroup (min(REQUEST_THREADS, device.max_group_threads), 1, 1)
         shared_bytes (4 * E)
 
 # A round's landing launch on its park grid (`routed_scratch_grids`), after

@@ -2,20 +2,260 @@
 #include <windows.h>
 #include <winternl.h>
 #include <shlobj.h>
+#include <objbase.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include "windows-security.h"
 
+#ifndef STATUS_INFO_LENGTH_MISMATCH
+#define STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004L)
+#endif
+
 static BOOL leaseHeld = FALSE;
 static HANDLE removalExecutable = INVALID_HANDLE_VALUE;
 static HANDLE removalDirectory = INVALID_HANDLE_VALUE;
+static WCHAR removalDirectoryPath[32768];
 static HANDLE stageDirectory = INVALID_HANDLE_VALUE;
 static HANDLE replacementDirectory = INVALID_HANDLE_VALUE;
 static HANDLE previousDirectory = INVALID_HANDLE_VALUE;
 static HANDLE installationParent = INVALID_HANDLE_VALUE;
 static WCHAR installationLeaf[256];
+static WCHAR lastDetail[512];
+
+static BOOL same_name(LPCWSTR left, LPCWSTR right);
+static DWORD first_stage_entry(HANDLE directory, BYTE *buffer, BOOL ignoreMarker, WCHAR name[256], BOOL *present);
+static DWORD stage_paths(LPCWSTR path, WCHAR parent[32768], WCHAR container[32768], WCHAR payload[32768]);
+static DWORD read_registration_string(HKEY key, LPCWSTR name, LPWSTR output, DWORD capacity);
+__declspec(dllexport) DWORD WINAPI RemoveOwnedStartup(LPCWSTR executable);
+
+static const DWORD transient_lock_delays_ms[] = {
+  50, 100, 200, 400, 500, 500, 500, 500, 500, 500,
+  500, 500, 500, 500, 500, 500, 500, 500, 500,
+};
+static const size_t transient_lock_retry_count = sizeof(transient_lock_delays_ms) / sizeof(transient_lock_delays_ms[0]);
+
+static BOOL is_sharing_or_lock_error(DWORD error) {
+  return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+}
+static BOOL is_transient_lock_error(DWORD error) {
+  return error == ERROR_ACCESS_DENIED || is_sharing_or_lock_error(error);
+}
+static void clear_detail(void) {
+  lastDetail[0] = 0;
+}
+static void set_detail(LPCWSTR text) {
+  if (!text) { lastDetail[0] = 0; return; }
+  wcsncpy(lastDetail, text, 511);
+  lastDetail[511] = 0;
+}
+static void set_detail_path(LPCWSTR prefix, LPCWSTR path) {
+  if (!prefix) prefix = L"";
+  if (!path) path = L"";
+  _snwprintf(lastDetail, 511, L"%ls: %ls", prefix, path);
+  lastDetail[511] = 0;
+}
+static void append_detail_locked_by(LPCWSTR processes) {
+  if (!processes || !processes[0]) return;
+  size_t used = wcslen(lastDetail);
+  if (used >= 490) return;
+  if (used > 0) {
+    _snwprintf(lastDetail + used, 511 - used, L" (locked by: %ls)", processes);
+  } else {
+    _snwprintf(lastDetail, 511, L"locked by: %ls", processes);
+  }
+  lastDetail[511] = 0;
+}
+
+__declspec(dllexport) DWORD WINAPI GetLastInstallDetail(LPWSTR output, DWORD capacity) {
+  if (!output || capacity == 0) return 0;
+  output[0] = 0;
+  if (!lastDetail[0]) return 0;
+  wcsncpy(output, lastDetail, capacity - 1);
+  output[capacity - 1] = 0;
+  return (DWORD)wcslen(output);
+}
+
+static LPCWSTR strip_extended_prefix(LPCWSTR path) {
+  if (!path) return L"";
+  return !wcsncmp(path, L"\\\\?\\", 4) ? path + 4 : path;
+}
+
+static BOOL path_is_inside_directory(LPCWSTR candidate, LPCWSTR directory) {
+  if (!candidate || !directory || !directory[0]) return FALSE;
+  LPCWSTR cand = strip_extended_prefix(candidate);
+  LPCWSTR dir = strip_extended_prefix(directory);
+  size_t dirLen = wcslen(dir);
+  while (dirLen > 3 && (dir[dirLen - 1] == L'\\' || dir[dirLen - 1] == L'/')) --dirLen;
+  size_t candLen = wcslen(cand);
+  if (candLen <= dirLen) return FALSE;
+  if (CompareStringOrdinal(cand, (int)dirLen, dir, (int)dirLen, TRUE) != CSTR_EQUAL) return FALSE;
+  return cand[dirLen] == L'\\' || cand[dirLen] == L'/';
+}
+
+static BOOL is_parent_process_dead(DWORD parentPid, FILETIME childCreation) {
+  if (!parentPid) return FALSE;
+  HANDLE parent = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parentPid);
+  if (!parent) {
+    return GetLastError() == ERROR_INVALID_PARAMETER;
+  }
+  BOOL dead = FALSE;
+  if (WaitForSingleObject(parent, 0) == WAIT_OBJECT_0) {
+    dead = TRUE;
+  } else {
+    FILETIME parentCreate = {0}, exited = {0}, kernel = {0}, user = {0};
+    if (GetProcessTimes(parent, &parentCreate, &exited, &kernel, &user)) {
+      ULARGE_INTEGER pTime, cTime;
+      pTime.LowPart = parentCreate.dwLowDateTime;
+      pTime.HighPart = parentCreate.dwHighDateTime;
+      cTime.LowPart = childCreation.dwLowDateTime;
+      cTime.HighPart = childCreation.dwHighDateTime;
+      if (pTime.QuadPart > cTime.QuadPart) dead = TRUE;
+    }
+  }
+  CloseHandle(parent);
+  return dead;
+}
+
+/* Terminates only verified orphaned subprocesses (dead/reused parent PID) whose executable
+   image lives strictly inside installDir, after HoldOwnership has proved no live owner exists. */
+static DWORD terminate_orphaned_install_processes(LPCWSTR installDir) {
+  if (!leaseHeld || !installDir || !installDir[0]) return 0;
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
+  DWORD selfPid = GetCurrentProcessId();
+  DWORD terminated = 0;
+  PROCESSENTRY32W entry;
+  ZeroMemory(&entry, sizeof(entry));
+  entry.dwSize = sizeof(entry);
+  WCHAR *image = calloc(32768, sizeof(WCHAR));
+  if (image && Process32FirstW(snapshot, &entry)) {
+    do {
+      if (!entry.th32ProcessID || entry.th32ProcessID == selfPid) continue;
+      HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+        FALSE, entry.th32ProcessID);
+      if (!proc) continue;
+      DWORD imageLen = 32768;
+      if (QueryFullProcessImageNameW(proc, 0, image, &imageLen) &&
+          path_is_inside_directory(image, installDir)) {
+        FILETIME created = {0}, exited = {0}, kernel = {0}, user = {0};
+        if (GetProcessTimes(proc, &created, &exited, &kernel, &user) &&
+            is_parent_process_dead(entry.th32ParentProcessID, created)) {
+          if (TerminateProcess(proc, 1)) {
+            WaitForSingleObject(proc, 3000);
+            ++terminated;
+          }
+        }
+      }
+      CloseHandle(proc);
+    } while (Process32NextW(snapshot, &entry));
+  }
+  free(image);
+  CloseHandle(snapshot);
+  return terminated;
+}
+
+typedef struct {
+  ULONG NumberOfProcessIdsInList;
+  ULONG_PTR ProcessIdList[1];
+} magnitude_process_id_list;
+
+static void add_unique_pid(DWORD *pids, size_t *count, size_t limit, DWORD pid, DWORD selfPid) {
+  if (!pid || pid == selfPid || *count >= limit) return;
+  for (size_t i = 0; i < *count; ++i) {
+    if (pids[i] == pid) return;
+  }
+  pids[(*count)++] = pid;
+}
+
+/* Best-effort identification of processes locking target or running from installDir. */
+static void describe_locking_processes(HANDLE target, LPCWSTR installDir, WCHAR *out, size_t capacity) {
+  if (!out || !capacity) return;
+  out[0] = 0;
+  DWORD pids[8];
+  size_t pidCount = 0;
+  DWORD selfPid = GetCurrentProcessId();
+
+  if (target != INVALID_HANDLE_VALUE) {
+    typedef NTSTATUS (NTAPI *QueryInformationFile)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC symbol = ntdll ? GetProcAddress(ntdll, "NtQueryInformationFile") : NULL;
+    QueryInformationFile queryInformation = NULL;
+    if (symbol && sizeof(symbol) == sizeof(queryInformation)) {
+      memcpy(&queryInformation, &symbol, sizeof(queryInformation));
+      ULONG bufSize = 4096;
+      BYTE *buf = malloc(bufSize);
+      if (buf) {
+        IO_STATUS_BLOCK iosb;
+        ZeroMemory(&iosb, sizeof(iosb));
+        NTSTATUS status = queryInformation(target, &iosb, buf, bufSize, (FILE_INFORMATION_CLASS)47);
+        if (status == STATUS_INFO_LENGTH_MISMATCH) {
+          free(buf);
+          bufSize = 65536;
+          buf = malloc(bufSize);
+          if (buf) status = queryInformation(target, &iosb, buf, bufSize, (FILE_INFORMATION_CLASS)47);
+        }
+        if (buf && status >= 0) {
+          magnitude_process_id_list *list = (magnitude_process_id_list *)buf;
+          for (ULONG i = 0; i < list->NumberOfProcessIdsInList && pidCount < 8; ++i) {
+            add_unique_pid(pids, &pidCount, 8, (DWORD)list->ProcessIdList[i], selfPid);
+          }
+        }
+        free(buf);
+      }
+    }
+  }
+
+  if (installDir && installDir[0] && pidCount < 8) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+      PROCESSENTRY32W entry;
+      ZeroMemory(&entry, sizeof(entry));
+      entry.dwSize = sizeof(entry);
+      WCHAR *image = calloc(32768, sizeof(WCHAR));
+      if (image && Process32FirstW(snapshot, &entry)) {
+        do {
+          if (!entry.th32ProcessID || entry.th32ProcessID == selfPid) continue;
+          HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+          if (!proc) continue;
+          DWORD imageLen = 32768;
+          if (QueryFullProcessImageNameW(proc, 0, image, &imageLen) &&
+              path_is_inside_directory(image, installDir)) {
+            add_unique_pid(pids, &pidCount, 8, entry.th32ProcessID, selfPid);
+          }
+          CloseHandle(proc);
+        } while (Process32NextW(snapshot, &entry) && pidCount < 8);
+      }
+      free(image);
+      CloseHandle(snapshot);
+    }
+  }
+
+  WCHAR *image = calloc(32768, sizeof(WCHAR));
+  size_t used = 0;
+  for (size_t i = 0; i < pidCount && used + 32 < capacity; ++i) {
+    LPCWSTR name = L"process";
+    if (image) {
+      HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
+      if (proc) {
+        DWORD imageLen = 32768;
+        if (QueryFullProcessImageNameW(proc, 0, image, &imageLen) && imageLen > 0) {
+          LPCWSTR slash = wcsrchr(image, L'\\');
+          name = slash ? slash + 1 : image;
+        }
+        CloseHandle(proc);
+      }
+    }
+    int written = _snwprintf(out + used, capacity - used - 1, L"%ls%ls (PID %lu)",
+      i > 0 ? L", " : L"", name, (unsigned long)pids[i]);
+    if (written > 0) used += (size_t)written;
+    if (used >= capacity) used = capacity - 1;
+    out[used] = 0;
+  }
+  free(image);
+}
 
 /* Name resolution must reject every reparse point, not only the final component.
    Deletion then acts on the opened object rather than resolving its path again. */
@@ -41,6 +281,16 @@ static BOOL missing_path(DWORD error) {
 static DWORD open_without_reparse(HANDLE root, LPCWSTR path, ACCESS_MASK access,
     ULONG share, ULONG options, HANDLE *output) {
   return open_file_object(root, path, access, share, options, OBJ_DONT_REPARSE, output);
+}
+static DWORD open_without_reparse_retry(HANDLE root, LPCWSTR path, ACCESS_MASK access,
+    ULONG share, ULONG options, HANDLE *output) {
+  DWORD error = ERROR_SUCCESS;
+  for (size_t attempt = 0;; ++attempt) {
+    error = open_without_reparse(root, path, access, share, options, output);
+    if (!error || !is_sharing_or_lock_error(error) || attempt >= transient_lock_retry_count) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
+  return error;
 }
 /* A drive letter is an object-manager symbolic link, which Windows 10 refuses to
    traverse under OBJ_DONT_REPARSE. Resolve only the volume root, then reject every
@@ -81,7 +331,7 @@ __declspec(dllexport) DWORD WINAPI RemovePayload(LPCWSTR relative, BOOL director
   if (!leaseHeld || removalDirectory == INVALID_HANDLE_VALUE ||
       removalExecutable == INVALID_HANDLE_VALUE || !safe_relative_path(relative)) return ERROR_INVALID_PARAMETER;
   HANDLE file = INVALID_HANDLE_VALUE;
-  DWORD error = open_without_reparse(removalDirectory, relative, DELETE | FILE_READ_ATTRIBUTES,
+  DWORD error = open_without_reparse_retry(removalDirectory, relative, DELETE | FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
     directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, &file);
   if (error) return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
@@ -118,13 +368,18 @@ static BOOL same_name(LPCWSTR left, LPCWSTR right) {
 static DWORD read_inventory(HANDLE directory, installation_inventory *inventory) {
   ZeroMemory(inventory, sizeof(*inventory));
   HANDLE file = INVALID_HANDLE_VALUE;
-  DWORD error = open_without_reparse(directory, INVENTORY_FILE, GENERIC_READ,
-    FILE_SHARE_READ, FILE_NON_DIRECTORY_FILE, &file);
-  if (error) return error;
+  DWORD error = open_without_reparse_retry(directory, INVENTORY_FILE, GENERIC_READ,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE, &file);
+  if (error) { set_detail_path(L"open inventory failed", INVENTORY_FILE); return error; }
   LARGE_INTEGER size; BY_HANDLE_FILE_INFORMATION info;
-  if (!GetFileSizeEx(file, &size) || !GetFileInformationByHandle(file, &info)) error = GetLastError();
-  else if (size.QuadPart < 64 || size.QuadPart > 1048576 || size.QuadPart % sizeof(WCHAR) ||
-      info.nNumberOfLinks != 1 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) error = ERROR_INVALID_DATA;
+  if (!GetFileSizeEx(file, &size) || !GetFileInformationByHandle(file, &info)) {
+    error = GetLastError();
+    set_detail_path(L"stat inventory failed", INVENTORY_FILE);
+  } else if (size.QuadPart < 64 || size.QuadPart > 1048576 || size.QuadPart % sizeof(WCHAR) ||
+      info.nNumberOfLinks != 1 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    error = ERROR_INVALID_DATA;
+    set_detail(L"invalid inventory metadata");
+  }
   if (!error) {
     inventory->text = calloc((size_t)size.QuadPart / sizeof(WCHAR) + 1, sizeof(WCHAR));
     inventory->entries = calloc(INVENTORY_LIMIT, sizeof(inventory_entry));
@@ -202,16 +457,25 @@ static DWORD inspect_inventory_directory(HANDLE directory, installation_inventor
           if (same_name(inventory->entries[index].path, relative)) { known = &inventory->entries[index]; break; }
         BOOL isDirectory = (entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (!known || known->seen || known->directory != isDirectory || (entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+          if (entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) set_detail_path(L"reparse point", relative);
+          else if (!known) set_detail_path(isDirectory ? L"unexpected directory" : L"unexpected file", relative);
+          else if (known->seen) set_detail_path(L"duplicate entry", relative);
+          else set_detail_path(L"entry type mismatch", relative);
           error = ERROR_INVALID_DATA; break;
         }
         known->seen = TRUE;
         HANDLE child = INVALID_HANDLE_VALUE;
-        error = open_without_reparse(directory, relative + prefix, FILE_READ_ATTRIBUTES | (isDirectory ? FILE_LIST_DIRECTORY : 0),
-          FILE_SHARE_READ | FILE_SHARE_WRITE, isDirectory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, &child);
-        if (error) break;
+        error = open_without_reparse_retry(directory, relative + prefix, FILE_READ_ATTRIBUTES | (isDirectory ? FILE_LIST_DIRECTORY : 0),
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, isDirectory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, &child);
+        if (error) { set_detail_path(L"open entry failed", relative); break; }
         BY_HANDLE_FILE_INFORMATION childInfo;
-        if (!GetFileInformationByHandle(child, &childInfo)) error = GetLastError();
-        else if ((!isDirectory && childInfo.nNumberOfLinks != 1) || (childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) error = ERROR_INVALID_DATA;
+        if (!GetFileInformationByHandle(child, &childInfo)) {
+          error = GetLastError();
+          set_detail_path(L"stat entry failed", relative);
+        } else if ((!isDirectory && childInfo.nNumberOfLinks != 1) || (childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+          set_detail_path((childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? L"reparse point" : L"hard-linked file", relative);
+          error = ERROR_INVALID_DATA;
+        }
         if (!error && isDirectory) {
           relative[prefix + length] = L'\\'; relative[prefix + length + 1] = 0;
           error = inspect_inventory_directory(child, inventory, relative, prefix + length + 1, depth + 1);
@@ -235,16 +499,11 @@ static DWORD inspect_inventory(HANDLE directory, installation_inventory *invento
   DWORD error = inspect_inventory_directory(directory, inventory, relative, 0, 0);
   free(relative);
   if (!error && !allowMissing) for (DWORD index = 0; index < inventory->count; ++index)
-    if (!inventory->entries[index].seen) { error = ERROR_FILE_NOT_FOUND; break; }
+    if (!inventory->entries[index].seen) {
+      set_detail_path(inventory->entries[index].directory ? L"missing directory" : L"missing file", inventory->entries[index].path);
+      error = ERROR_FILE_NOT_FOUND; break;
+    }
   return error;
-}
-
-static const DWORD transient_lock_delays_ms[] = {
-  50, 100, 200, 400, 500, 500, 500, 500, 500, 500,
-  500, 500, 500, 500, 500, 500, 500, 500, 500,
-};
-static BOOL is_transient_lock_error(DWORD error) {
-  return error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
 }
 
 /* Request DELETE only to rename or remove the directory itself. Windows 10 refuses to
@@ -252,37 +511,39 @@ static BOOL is_transient_lock_error(DWORD error) {
 static DWORD open_installation_directory(LPCWSTR path, ACCESS_MASK access, HANDLE *directory) {
   if (!path) return ERROR_BAD_PATHNAME;
   DWORD error = ERROR_SUCCESS;
-  size_t maxRetries = (access & DELETE) ? sizeof(transient_lock_delays_ms) / sizeof(transient_lock_delays_ms[0]) : 0;
   for (size_t attempt = 0;; ++attempt) {
     error = open_absolute_without_reparse(path, wcslen(path), READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | access,
       FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, directory);
-    if (!error || error != ERROR_SHARING_VIOLATION || attempt >= maxRetries) break;
+    if (!error || !is_sharing_or_lock_error(error) || attempt >= transient_lock_retry_count) break;
     Sleep(transient_lock_delays_ms[attempt]);
   }
-  if (!error) error = magnitude_validate_private_directory(*directory);
+  if (error) set_detail_path(L"open installation directory failed", path);
+  if (!error) {
+    error = magnitude_validate_private_directory(*directory);
+    if (error) set_detail_path(L"private directory ACL validation failed", path);
+  }
   if (error && *directory != INVALID_HANDLE_VALUE) { CloseHandle(*directory); *directory = INVALID_HANDLE_VALUE; }
   return error;
 }
 static DWORD open_staged_payload(HANDLE stage, HANDLE *payload) {
-  DWORD error = ERROR_SUCCESS;
-  size_t maxRetries = sizeof(transient_lock_delays_ms) / sizeof(transient_lock_delays_ms[0]);
-  for (size_t attempt = 0;; ++attempt) {
-    error = open_without_reparse(stage, L"payload", READ_CONTROL | WRITE_DAC | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, payload);
-    if (!error || error != ERROR_SHARING_VIOLATION || attempt >= maxRetries) break;
-    Sleep(transient_lock_delays_ms[attempt]);
-  }
+  DWORD error = open_without_reparse_retry(stage, L"payload", READ_CONTROL | WRITE_DAC | DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, payload);
+  if (error) set_detail(L"open staged payload failed");
   return error;
 }
 /* Inspection grants no replacement rights and never changes an existing installation. */
 __declspec(dllexport) DWORD WINAPI ValidateOwnedInstallation(LPCWSTR path, LPCWSTR version) {
-  if (!version || !version[0]) return ERROR_INVALID_PARAMETER;
+  clear_detail();
+  if (!version || !version[0]) { set_detail(L"missing expected version"); return ERROR_INVALID_PARAMETER; }
   HANDLE directory = INVALID_HANDLE_VALUE;
   DWORD error = open_installation_directory(path, 0, &directory);
   if (error) return error;
   installation_inventory inventory;
   error = read_inventory(directory, &inventory);
-  if (!error && wcscmp(inventory.version, version)) error = ERROR_INVALID_DATA;
+  if (!error && wcscmp(inventory.version, version)) {
+    set_detail_path(L"inventory version mismatch", inventory.version);
+    error = ERROR_INVALID_DATA;
+  }
   if (!error) error = inspect_inventory(directory, &inventory, FALSE);
   release_inventory(&inventory); CloseHandle(directory);
   return error;
@@ -307,13 +568,13 @@ static DWORD rename_directory(HANDLE directory, HANDLE parent, LPCWSTR leaf) {
   /* FileRenameInformation (10) accepts a name relative to the retained target.
      Retry transient NTFS handle locks (exiting child processes, antivirus scanners). */
   DWORD error = ERROR_SUCCESS;
-  size_t maxRetries = sizeof(transient_lock_delays_ms) / sizeof(transient_lock_delays_ms[0]);
   for (size_t attempt = 0;; ++attempt) {
     NTSTATUS result = setInformation(directory, &status, rename, (ULONG)size, (FILE_INFORMATION_CLASS)10);
     error = result < 0 ? RtlNtStatusToDosError(result) : ERROR_SUCCESS;
-    if (!error || !is_transient_lock_error(error) || attempt >= maxRetries) break;
+    if (!error || !is_transient_lock_error(error) || attempt >= transient_lock_retry_count) break;
     Sleep(transient_lock_delays_ms[attempt]);
   }
+  if (error) set_detail_path(L"rename directory failed", leaf);
   free(rename); return error;
 }
 static DWORD require_absent_child(HANDLE parent, LPCWSTR leaf) {
@@ -334,33 +595,65 @@ static DWORD retain_installation_parent(LPCWSTR path) {
   if (!path || installationParent != INVALID_HANDLE_VALUE) return ERROR_INVALID_PARAMETER;
   LPCWSTR leaf = wcsrchr(path, L'\\');
   if (!leaf || leaf == path || wcslen(leaf + 1) >= 256 || !safe_relative_path(leaf + 1)) return ERROR_BAD_PATHNAME;
-  DWORD error = open_absolute_without_reparse(path, leaf == path + 2 ? 3 : (size_t)(leaf - path), FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
-    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &installationParent);
-  if (!error) wcscpy(installationLeaf, leaf + 1);
+  DWORD error = ERROR_SUCCESS;
+  size_t parentLen = leaf == path + 2 ? 3 : (size_t)(leaf - path);
+  for (size_t attempt = 0;; ++attempt) {
+    error = open_absolute_without_reparse(path, parentLen, FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, &installationParent);
+    if (!error || !is_sharing_or_lock_error(error) || attempt >= transient_lock_retry_count) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
+  if (error) set_detail_path(L"open installation parent failed", path);
+  else wcscpy(installationLeaf, leaf + 1);
   return error;
 }
 /* Both trees are validated before the first rename. Retained handles keep the
    rollback targets stable until registration commits or rollback completes. */
 __declspec(dllexport) DWORD WINAPI BeginReplacement(LPCWSTR path, LPCWSTR oldVersion, LPCWSTR newVersion) {
+  clear_detail();
   if (!leaseHeld || stageDirectory == INVALID_HANDLE_VALUE || installationParent != INVALID_HANDLE_VALUE ||
       !path || !oldVersion || !newVersion) return ERROR_INVALID_PARAMETER;
   DWORD error = retain_installation_parent(path);
   if (!error) error = require_absent_child(stageDirectory, L"previous");
-  if (!error) error = open_installation_directory(path, DELETE | WRITE_DAC, &previousDirectory);
+  if (!error) {
+    error = open_installation_directory(path, DELETE | WRITE_DAC, &previousDirectory);
+    if (error && is_transient_lock_error(error) && terminate_orphaned_install_processes(path) > 0) {
+      error = open_installation_directory(path, DELETE | WRITE_DAC, &previousDirectory);
+    }
+    if (error && is_transient_lock_error(error)) {
+      HANDLE probe = INVALID_HANDLE_VALUE;
+      WCHAR lockers[256];
+      open_absolute_without_reparse(path, wcslen(path), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, &probe);
+      describe_locking_processes(probe, path, lockers, 256);
+      if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
+      append_detail_locked_by(lockers);
+    }
+  }
   if (!error) error = magnitude_upgrade_private_directory(previousDirectory);
   if (!error) error = open_staged_payload(stageDirectory, &replacementDirectory);
   if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
   installation_inventory oldInventory = {0}, newInventory = {0};
   if (!error) error = read_inventory(previousDirectory, &oldInventory);
-  if (!error && wcscmp(oldInventory.version, oldVersion)) error = ERROR_INVALID_DATA;
+  if (!error && wcscmp(oldInventory.version, oldVersion)) { set_detail_path(L"old inventory version mismatch", oldInventory.version); error = ERROR_INVALID_DATA; }
   if (!error) error = inspect_inventory(previousDirectory, &oldInventory, FALSE);
   if (!error) error = read_inventory(replacementDirectory, &newInventory);
-  if (!error && wcscmp(newInventory.version, newVersion)) error = ERROR_INVALID_DATA;
+  if (!error && wcscmp(newInventory.version, newVersion)) { set_detail_path(L"new inventory version mismatch", newInventory.version); error = ERROR_INVALID_DATA; }
   if (!error) error = inspect_inventory(replacementDirectory, &newInventory, FALSE);
   release_inventory(&oldInventory); release_inventory(&newInventory);
   if (error) { close_replacement(); return error; }
   error = rename_directory(previousDirectory, stageDirectory, L"previous");
-  if (error) { close_replacement(); return error; }
+  if (error && is_transient_lock_error(error) && terminate_orphaned_install_processes(path) > 0) {
+    error = rename_directory(previousDirectory, stageDirectory, L"previous");
+  }
+  if (error) {
+    if (is_transient_lock_error(error)) {
+      WCHAR lockers[256];
+      describe_locking_processes(previousDirectory, path, lockers, 256);
+      append_detail_locked_by(lockers);
+    }
+    close_replacement(); return error;
+  }
   error = rename_directory(replacementDirectory, installationParent, installationLeaf);
   if (error) {
     DWORD rollback = rename_directory(previousDirectory, installationParent, installationLeaf);
@@ -371,6 +664,7 @@ __declspec(dllexport) DWORD WINAPI BeginReplacement(LPCWSTR path, LPCWSTR oldVer
   return ERROR_SUCCESS;
 }
 __declspec(dllexport) DWORD WINAPI RollbackReplacement(void) {
+  clear_detail();
   if (!leaseHeld || installationParent == INVALID_HANDLE_VALUE || replacementDirectory == INVALID_HANDLE_VALUE ||
       previousDirectory == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
   DWORD error = rename_directory(replacementDirectory, stageDirectory, L"payload");
@@ -381,6 +675,7 @@ __declspec(dllexport) DWORD WINAPI RollbackReplacement(void) {
 /* Publishes a fresh installation from the private stage using the same handle-relative
    rename and transient-lock retry path as in-place upgrades. */
 __declspec(dllexport) DWORD WINAPI CommitStage(LPCWSTR path) {
+  clear_detail();
   if (!leaseHeld || stageDirectory == INVALID_HANDLE_VALUE || installationParent != INVALID_HANDLE_VALUE ||
       !path) return ERROR_INVALID_PARAMETER;
   DWORD error = retain_installation_parent(path);
@@ -392,6 +687,7 @@ __declspec(dllexport) DWORD WINAPI CommitStage(LPCWSTR path) {
 }
 /* Verifies free space on the destination volume before extracting the payload. */
 __declspec(dllexport) DWORD WINAPI CheckDiskSpace(LPCWSTR path, DWORD requiredKiB) {
+  clear_detail();
   if (!leaseHeld || !path || !path[0]) return ERROR_INVALID_PARAMETER;
   if (!requiredKiB) return ERROR_SUCCESS;
   WCHAR probe[32768];
@@ -418,7 +714,7 @@ __declspec(dllexport) DWORD WINAPI CheckDiskSpace(LPCWSTR path, DWORD requiredKi
 
 static DWORD retire_entry(HANDLE directory, const inventory_entry *entry) {
   HANDLE file = INVALID_HANDLE_VALUE;
-  DWORD error = open_without_reparse(directory, entry->path, DELETE | FILE_READ_ATTRIBUTES,
+  DWORD error = open_without_reparse_retry(directory, entry->path, DELETE | FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
     entry->directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, &file);
   if (error) return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
@@ -478,7 +774,7 @@ __declspec(dllexport) DWORD WINAPI FinishReplacement(LPCWSTR previousVersion) {
 /* Retain deletion access before mutation, rejecting existing/future incompatible
    opens. Final retirement acts on this exact file after other removal succeeds. */
 static DWORD open_removal_metadata(LPCWSTR path, HANDLE *output) {
-  DWORD error = open_without_reparse(removalDirectory, path, GENERIC_READ | DELETE,
+  DWORD error = open_without_reparse_retry(removalDirectory, path, GENERIC_READ | DELETE,
     FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE, output);
   if (error) return error;
   BY_HANDLE_FILE_INFORMATION info;
@@ -489,21 +785,48 @@ static DWORD open_removal_metadata(LPCWSTR path, HANDLE *output) {
   return ERROR_SUCCESS;
 }
 /* The retained installed uninstaller is the removal record. Its bytes must match
-   this executing NSIS self-copy before any payload or registration is changed. */
+   this executing NSIS self-copy before any payload or registration is changed.
+   Keep removalDirectory without DELETE so an unrelated Explorer/terminal CWD does not
+   abort uninstall; optional empty-root deletion reopens by verified file identity. */
 __declspec(dllexport) DWORD WINAPI AcquireRemovalExecutable(LPCWSTR executable) {
+  clear_detail();
   if (!leaseHeld || !executable) return ERROR_INVALID_PARAMETER;
   if (removalExecutable != INVALID_HANDLE_VALUE) return ERROR_ALREADY_EXISTS;
   LPCWSTR leaf = wcsrchr(executable, L'\\');
   if (!leaf || leaf == executable || executable[1] != L':' || executable[2] != L'\\' ||
       wcscmp(leaf + 1, L"Uninstall Magnitude.exe")) return ERROR_BAD_PATHNAME;
-  DWORD error = open_absolute_without_reparse(executable, (size_t)(leaf - executable), DELETE | FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &removalDirectory);
+  size_t dirLen = (size_t)(leaf - executable);
+  if (dirLen >= 32768) return ERROR_BAD_PATHNAME;
+  wmemcpy(removalDirectoryPath, executable, dirLen);
+  removalDirectoryPath[dirLen] = 0;
+  DWORD error = ERROR_SUCCESS;
+  for (size_t attempt = 0;; ++attempt) {
+    error = open_absolute_without_reparse(executable, dirLen, FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, &removalDirectory);
+    if (!error || !is_sharing_or_lock_error(error) || attempt >= transient_lock_retry_count) break;
+    Sleep(transient_lock_delays_ms[attempt]);
+  }
   if (!error) {
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(removalDirectory, &info)) error = GetLastError();
     else if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) error = ERROR_ACCESS_DENIED;
+  } else {
+    set_detail_path(L"open installation directory for removal failed", removalDirectoryPath);
   }
-  if (!error) error = open_removal_metadata(leaf + 1, &removalExecutable);
+  if (!error) {
+    error = open_removal_metadata(leaf + 1, &removalExecutable);
+    if (error && is_transient_lock_error(error) && terminate_orphaned_install_processes(removalDirectoryPath) > 0) {
+      error = open_removal_metadata(leaf + 1, &removalExecutable);
+    }
+    if (error) {
+      set_detail_path(L"open installed uninstaller failed", leaf + 1);
+      if (is_transient_lock_error(error)) {
+        WCHAR lockers[256];
+        describe_locking_processes(removalDirectory, removalDirectoryPath, lockers, 256);
+        append_detail_locked_by(lockers);
+      }
+    }
+  }
   HANDLE current = INVALID_HANDLE_VALUE;
   WCHAR path[32768];
   if (!error) {
@@ -549,6 +872,7 @@ __declspec(dllexport) DWORD WINAPI AcquireRemovalExecutable(LPCWSTR executable) 
   }
   if (error && removalDirectory != INVALID_HANDLE_VALUE) {
     CloseHandle(removalDirectory); removalDirectory = INVALID_HANDLE_VALUE;
+    removalDirectoryPath[0] = 0;
   }
   return error;
 }
@@ -558,9 +882,27 @@ __declspec(dllexport) DWORD WINAPI RemoveRemovalExecutable(void) {
   if (!SetFileInformationByHandle(removalExecutable, FileDispositionInfo, &remove, sizeof(remove)))
     return GetLastError();
   CloseHandle(removalExecutable); removalExecutable = INVALID_HANDLE_VALUE;
-  /* Empty root cleanup is optional: unrelated files keep their directory. */
-  SetFileInformationByHandle(removalDirectory, FileDispositionInfo, &remove, sizeof(remove));
-  CloseHandle(removalDirectory); removalDirectory = INVALID_HANDLE_VALUE;
+  /* Empty root cleanup is optional: unrelated files or an open Explorer/CWD keep their directory. */
+  BY_HANDLE_FILE_INFORMATION retained = {0};
+  BOOL known = removalDirectory != INVALID_HANDLE_VALUE && GetFileInformationByHandle(removalDirectory, &retained);
+  if (removalDirectory != INVALID_HANDLE_VALUE) {
+    CloseHandle(removalDirectory); removalDirectory = INVALID_HANDLE_VALUE;
+  }
+  if (known && removalDirectoryPath[0]) {
+    HANDLE directory = INVALID_HANDLE_VALUE;
+    if (!open_absolute_without_reparse(removalDirectoryPath, wcslen(removalDirectoryPath), DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &directory)) {
+      BY_HANDLE_FILE_INFORMATION reopened = {0};
+      if (GetFileInformationByHandle(directory, &reopened) &&
+          reopened.dwVolumeSerialNumber == retained.dwVolumeSerialNumber &&
+          reopened.nFileIndexHigh == retained.nFileIndexHigh &&
+          reopened.nFileIndexLow == retained.nFileIndexLow) {
+        SetFileInformationByHandle(directory, FileDispositionInfo, &remove, sizeof(remove));
+      }
+      CloseHandle(directory);
+    }
+  }
+  removalDirectoryPath[0] = 0;
   return ERROR_SUCCESS;
 }
 
@@ -762,6 +1104,7 @@ __declspec(dllexport) DWORD WINAPI CleanupStage(void) {
 /* A fixed, private scratch container makes interrupted extraction recoverable.
    The application lease serializes callers; there is no second owner election. */
 __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWORD capacity) {
+  clear_detail();
   if (!output || capacity < 1 || capacity > 32768) return ERROR_INVALID_PARAMETER;
   output[0] = 0;
   if (!leaseHeld) return ERROR_INVALID_HANDLE;
@@ -772,18 +1115,29 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
   if (wcslen(payload) >= capacity) return ERROR_BAD_PATHNAME;
   HANDLE parentHandle = INVALID_HANDLE_VALUE;
   error = ensure_parent_directory(parent, &parentHandle);
-  if (error) return error;
+  if (error) { set_detail_path(L"ensure stage parent failed", parent); return error; }
   PSECURITY_DESCRIPTOR descriptor = NULL;
   error = magnitude_private_descriptor(TRUE, &descriptor);
   if (error) { CloseHandle(parentHandle); return error; }
   SECURITY_ATTRIBUTES attributes = {sizeof(attributes), descriptor, FALSE};
-  if (!CreateDirectoryW(container, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) error = GetLastError();
+  if (!CreateDirectoryW(container, &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    error = GetLastError();
+    set_detail_path(L"create stage directory failed", container);
+  }
   if (!error) {
-    stageDirectory = CreateFileW(container, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (stageDirectory == INVALID_HANDLE_VALUE) error = GetLastError();
-    else error = magnitude_upgrade_private_directory(stageDirectory);
+    for (size_t attempt = 0;; ++attempt) {
+      stageDirectory = CreateFileW(container, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+      error = stageDirectory == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+      if (!error || !is_sharing_or_lock_error(error) || attempt >= transient_lock_retry_count) break;
+      Sleep(transient_lock_delays_ms[attempt]);
+    }
+    if (error) set_detail_path(L"open stage directory failed", container);
+    else {
+      error = magnitude_upgrade_private_directory(stageDirectory);
+      if (error) set_detail_path(L"stage ACL validation failed", container);
+    }
   }
   BOOL needsMarker = FALSE;
   if (!error) error = check_stage_marker(stageDirectory, container, &needsMarker);
@@ -869,6 +1223,7 @@ __declspec(dllexport) DWORD WINAPI RetirePreviousForRemoval(LPCWSTR path) {
 /* DisplayVersion is the commit point. A retained previous tree is either retired
    after that commit or restored before it; it is never extraction scratch. */
 __declspec(dllexport) DWORD WINAPI RecoverReplacement(LPCWSTR path, LPCWSTR registeredVersion) {
+  clear_detail();
   if (!leaseHeld || stageDirectory != INVALID_HANDLE_VALUE || installationParent != INVALID_HANDLE_VALUE ||
       !path || !registeredVersion) return ERROR_INVALID_PARAMETER;
   WCHAR parent[32768], container[32768], payload[32768];
@@ -922,13 +1277,16 @@ __declspec(dllexport) DWORD WINAPI RequireAbsentPath(LPCWSTR path) {
 /* An empty directory can remain after successful final record removal. Delete
    only that exact empty directory; the kernel refuses any nonempty directory. */
 __declspec(dllexport) DWORD WINAPI PrepareInstallationDirectory(LPCWSTR path) {
+  clear_detail();
   if (!leaseHeld || !path || !path[0]) return ERROR_INVALID_PARAMETER;
   HANDLE directory = INVALID_HANDLE_VALUE;
   DWORD opened = open_absolute_without_reparse(path, wcslen(path), FILE_READ_ATTRIBUTES | DELETE,
     FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, &directory);
   if (opened) {
     DWORD error = opened;
-    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return ERROR_SUCCESS;
+    set_detail_path(L"open installation directory failed", path);
+    return error;
   }
   BY_HANDLE_FILE_INFORMATION info;
   DWORD error = ERROR_SUCCESS;
@@ -941,20 +1299,235 @@ __declspec(dllexport) DWORD WINAPI PrepareInstallationDirectory(LPCWSTR path) {
       error = GetLastError();
   }
   CloseHandle(directory);
+  if (error) set_detail_path(error == ERROR_DIR_NOT_EMPTY ? L"installation directory is not empty" : L"prepare installation directory failed", path);
+  return error;
+}
+
+static BOOL is_dangling_magnitude_shortcut(LPCWSTR shortcutPath, LPCWSTR expectedInstallDir) {
+  if (!shortcutPath || !shortcutPath[0]) return FALSE;
+  DWORD attrs = GetFileAttributesW(shortcutPath);
+  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return FALSE;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+  BOOL comInitialized = SUCCEEDED(hr);
+  if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return FALSE;
+  BOOL dangling = FALSE;
+  IShellLinkW *link = NULL;
+  if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link)) && link) {
+    IPersistFile *persist = NULL;
+    if (SUCCEEDED(link->lpVtbl->QueryInterface(link, &IID_IPersistFile, (void **)&persist)) && persist) {
+      if (SUCCEEDED(persist->lpVtbl->Load(persist, shortcutPath, STGM_READ))) {
+        WCHAR *target = calloc(32768, sizeof(WCHAR));
+        if (target) {
+          if (SUCCEEDED(link->lpVtbl->GetPath(link, target, 32768, NULL, SLGP_RAWPATH)) && target[0]) {
+            LPCWSTR leaf = wcsrchr(target, L'\\');
+            if (leaf && same_name(leaf + 1, L"Magnitude.exe")) {
+              BOOL matchesExpected = expectedInstallDir && expectedInstallDir[0] &&
+                path_is_inside_directory(target, expectedInstallDir);
+              DWORD targetAttrs = GetFileAttributesW(target);
+              BOOL targetMissing = targetAttrs == INVALID_FILE_ATTRIBUTES && missing_path(GetLastError());
+              if (targetMissing || matchesExpected) dangling = TRUE;
+            }
+          }
+          free(target);
+        }
+      }
+      persist->lpVtbl->Release(persist);
+    }
+    link->lpVtbl->Release(link);
+  }
+  if (comInitialized) CoUninitialize();
+  return dangling;
+}
+
+/* Returns ERROR_SUCCESS with *missingOrEmpty=TRUE only when path does not exist or is a
+   verified non-reparse empty directory. Non-empty, non-directory, or inaccessible paths
+   keep *missingOrEmpty=FALSE so existing files are never discarded. */
+static DWORD check_installation_directory_state(LPCWSTR path, BOOL *missingOrEmpty) {
+  *missingOrEmpty = FALSE;
+  if (!path || !path[0]) return ERROR_BAD_PATHNAME;
+  HANDLE directory = INVALID_HANDLE_VALUE;
+  DWORD error = open_absolute_without_reparse(path, wcslen(path), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, &directory);
+  if (missing_path(error)) { *missingOrEmpty = TRUE; return ERROR_SUCCESS; }
+  if (error) return error;
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(directory, &info)) {
+    error = GetLastError();
+  } else if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    error = ERROR_ACCESS_DENIED;
+  } else {
+    BYTE *buffer = HeapAlloc(GetProcessHeap(), 0, 65536);
+    if (!buffer) {
+      error = ERROR_NOT_ENOUGH_MEMORY;
+    } else {
+      WCHAR name[256];
+      BOOL populated = FALSE;
+      error = first_stage_entry(directory, buffer, FALSE, name, &populated);
+      HeapFree(GetProcessHeap(), 0, buffer);
+      if (!error && !populated) *missingOrEmpty = TRUE;
+    }
+  }
+  CloseHandle(directory);
+  return error;
+}
+
+static BOOL has_stage_previous(LPCWSTR path) {
+  WCHAR *parent = calloc(32768, sizeof(WCHAR));
+  WCHAR *container = calloc(32768, sizeof(WCHAR));
+  WCHAR *payload = calloc(32768, sizeof(WCHAR));
+  BOOL present = FALSE;
+  if (parent && container && payload && stage_paths(path, parent, container, payload) == ERROR_SUCCESS) {
+    HANDLE stage = INVALID_HANDLE_VALUE;
+    DWORD error = open_absolute_without_reparse(container, wcslen(container), FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, &stage);
+    if (!error) {
+      HANDLE previous = INVALID_HANDLE_VALUE;
+      DWORD prevError = open_without_reparse(stage, L"previous", FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, &previous);
+      if (!prevError) {
+        present = TRUE;
+        CloseHandle(previous);
+      } else if (!missing_path(prevError)) {
+        /* Conservatively assume recovery may be needed if previous cannot be ruled absent. */
+        present = TRUE;
+      }
+      CloseHandle(stage);
+    } else if (!missing_path(error)) {
+      present = TRUE;
+    }
+  }
+  free(parent); free(container); free(payload);
+  return present;
+}
+
+static DWORD open_registration_key_any_view(LPCWSTR registration, REGSAM access, HKEY *output) {
+  *output = NULL;
+  REGSAM views[] = {KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+  for (int index = 0; index < 2; ++index) {
+    LONG result = RegOpenKeyExW(HKEY_CURRENT_USER, registration, 0, access | views[index], output);
+    if (result == ERROR_SUCCESS) return ERROR_SUCCESS;
+    if (result != ERROR_FILE_NOT_FOUND) return (DWORD)result;
+  }
+  return ERROR_FILE_NOT_FOUND;
+}
+
+static DWORD delete_registration_all_views(LPCWSTR registration) {
+  REGSAM views[] = {KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+  for (int index = 0; index < 2; ++index) {
+    HKEY key = NULL;
+    LONG opened = RegOpenKeyExW(HKEY_CURRENT_USER, registration, 0, DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | views[index], &key);
+    if (opened == ERROR_FILE_NOT_FOUND) continue;
+    if (opened != ERROR_SUCCESS) return (DWORD)opened;
+    RegDeleteTreeW(key, NULL);
+    RegCloseKey(key);
+    LONG deleted = RegDeleteKeyExW(HKEY_CURRENT_USER, registration, views[index], 0);
+    if (deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND) return (DWORD)deleted;
+  }
+  return ERROR_SUCCESS;
+}
+
+/* Resolves InstallLocation only while the registered installation is live (non-empty) or
+   has an interrupted stage\previous awaiting recovery. Stale registrations return ERROR_FILE_NOT_FOUND. */
+__declspec(dllexport) DWORD WINAPI ResolveRegisteredInstallLocation(LPCWSTR registration, LPWSTR output, DWORD capacity) {
+  clear_detail();
+  if (!registration || !registration[0] || !output || !capacity || capacity > 32768) return ERROR_INVALID_PARAMETER;
+  output[0] = 0;
+  HKEY key = NULL;
+  DWORD error = open_registration_key_any_view(registration, KEY_QUERY_VALUE, &key);
+  if (error) return error;
+  WCHAR *location = calloc(32768, sizeof(WCHAR));
+  if (!location) { RegCloseKey(key); return ERROR_NOT_ENOUGH_MEMORY; }
+  error = read_registration_string(key, L"InstallLocation", location, 32768);
+  RegCloseKey(key);
+  if (error || !location[0] || wcslen(location) >= capacity) {
+    free(location);
+    return ERROR_FILE_NOT_FOUND;
+  }
+  BOOL missingOrEmpty = FALSE;
+  DWORD stateError = check_installation_directory_state(location, &missingOrEmpty);
+  if (!stateError && missingOrEmpty && !has_stage_previous(location)) {
+    set_detail_path(L"stale registration for missing directory", location);
+    free(location);
+    return ERROR_FILE_NOT_FOUND;
+  }
+  wcscpy(output, location);
+  free(location);
+  return ERROR_SUCCESS;
+}
+
+/* Retires a stale uninstall registration (and dangling Start Menu shortcut / startup entry)
+   when its registered InstallLocation is missing or empty and has no stage\previous for recovery.
+   Returns ERROR_SUCCESS when retired, ERROR_FILE_NOT_FOUND when no registration exists, or
+   ERROR_ALREADY_EXISTS when a live or recoverable installation owns the registration. */
+__declspec(dllexport) DWORD WINAPI RetireStaleRegistration(LPCWSTR registration, LPCWSTR shortcut) {
+  clear_detail();
+  if (!leaseHeld || !registration || !registration[0]) return ERROR_INVALID_PARAMETER;
+  HKEY key = NULL;
+  DWORD error = open_registration_key_any_view(registration, KEY_QUERY_VALUE, &key);
+  if (error) return error;
+  WCHAR *location = calloc(32768, sizeof(WCHAR));
+  if (!location) { RegCloseKey(key); return ERROR_NOT_ENOUGH_MEMORY; }
+  DWORD locError = read_registration_string(key, L"InstallLocation", location, 32768);
+  RegCloseKey(key);
+  BOOL stale = FALSE;
+  if (locError == ERROR_FILE_NOT_FOUND || locError == ERROR_INVALID_DATA || !location[0]) {
+    stale = TRUE;
+  } else if (!locError) {
+    BOOL missingOrEmpty = FALSE;
+    DWORD stateError = check_installation_directory_state(location, &missingOrEmpty);
+    if (!stateError && missingOrEmpty && !has_stage_previous(location)) stale = TRUE;
+  }
+  if (!stale) {
+    if (location[0]) set_detail_path(L"existing installation at", location);
+    free(location);
+    return ERROR_ALREADY_EXISTS;
+  }
+  set_detail_path(L"retired stale registration", location[0] ? location : registration);
+  error = delete_registration_all_views(registration);
+  if (!error && shortcut && shortcut[0] && is_dangling_magnitude_shortcut(shortcut, location[0] ? location : NULL)) {
+    DeleteFileW(shortcut);
+  }
+  if (!error && location[0]) {
+    WCHAR *exe = calloc(32768, sizeof(WCHAR));
+    if (exe) {
+      if (swprintf(exe, 32768, L"%ls\\Magnitude.exe", location) > 0) RemoveOwnedStartup(exe);
+      free(exe);
+    }
+  }
+  free(location);
   return error;
 }
 
 __declspec(dllexport) DWORD WINAPI RequireUnusedRegistration(LPCWSTR shortcut, LPCWSTR registration) {
+  clear_detail();
   if (!leaseHeld || !shortcut || !registration || !registration[0]) return ERROR_INVALID_PARAMETER;
   DWORD error = RequireAbsentPath(shortcut);
-  if (error) return error;
+  if (error == ERROR_ALREADY_EXISTS) {
+    if (is_dangling_magnitude_shortcut(shortcut, NULL)) {
+      if (!DeleteFileW(shortcut)) {
+        DWORD delError = GetLastError();
+        set_detail_path(L"remove dangling shortcut failed", shortcut);
+        return delError;
+      }
+      error = ERROR_SUCCESS;
+    } else {
+      set_detail_path(L"existing shortcut blocks installation", shortcut);
+      return ERROR_ALREADY_EXISTS;
+    }
+  }
+  if (error) { set_detail_path(L"check shortcut failed", shortcut); return error; }
   REGSAM views[] = {KEY_WOW64_32KEY, KEY_WOW64_64KEY};
   for (int index = 0; index < 2; ++index) {
     HKEY key;
     LONG result = RegOpenKeyExW(HKEY_CURRENT_USER,
       registration,
       0, KEY_QUERY_VALUE | views[index], &key);
-    if (result == ERROR_SUCCESS) { RegCloseKey(key); return ERROR_ALREADY_EXISTS; }
+    if (result == ERROR_SUCCESS) {
+      RegCloseKey(key);
+      set_detail_path(L"existing uninstall registration", registration);
+      return ERROR_ALREADY_EXISTS;
+    }
     if (result != ERROR_FILE_NOT_FOUND) return result;
   }
   return ERROR_SUCCESS;
@@ -971,6 +1544,7 @@ static DWORD read_registration_string(HKEY key, LPCWSTR name, LPWSTR output, DWO
 #include "windows-cli-path.h"
 
 __declspec(dllexport) DWORD WINAPI ReadInstallationVersion(LPCWSTR path, LPCWSTR registration, LPWSTR output, DWORD capacity) {
+  clear_detail();
   if (!leaseHeld || !path || !registration || !output || !capacity || capacity > 32768) return ERROR_INVALID_PARAMETER;
   output[0] = 0;
   HKEY key;
@@ -979,7 +1553,10 @@ __declspec(dllexport) DWORD WINAPI ReadInstallationVersion(LPCWSTR path, LPCWSTR
   WCHAR *value = calloc(32768, sizeof(WCHAR)), *expected = calloc(32768, sizeof(WCHAR));
   if (!value || !expected) error = ERROR_NOT_ENOUGH_MEMORY;
   if (!error) error = read_registration_string(key, L"InstallLocation", value, 32768);
-  if (!error && !same_name(value, path)) error = ERROR_INVALID_DATA;
+  if (!error && !same_name(value, path)) {
+    set_detail_path(L"registered installation path differs", value);
+    error = ERROR_INVALID_DATA;
+  }
   if (!error && swprintf(expected, 32768, L"\"%ls\\Uninstall Magnitude.exe\"", path) < 0) error = ERROR_BAD_PATHNAME;
   if (!error) error = read_registration_string(key, L"UninstallString", value, 32768);
   if (!error && !same_name(value, expected)) error = ERROR_INVALID_DATA;
@@ -1050,45 +1627,171 @@ static void request_owner_yield(LPCWSTR endpoint) {
   CloseHandle(pipe);
 }
 
-/* Process-scoped installation lease; never starts or adopts a service. */
-__declspec(dllexport) DWORD WINAPI HoldOwnership(void) {
-  WCHAR root[32768], state[32768], path[32768];
-  BOOL createRoot = FALSE;
+static DWORD resolve_magnitude_directories(WCHAR root[32768], WCHAR state[32768], BOOL *createRoot) {
+  *createRoot = FALSE;
+  root[0] = 0; state[0] = 0;
   DWORD length = GetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", state, 32768);
   if (length >= 32768) return ERROR_BAD_PATHNAME;
+  if (length) {
+    wcscpy(root, state);
+    while (length > 3 && (root[length - 1] == L'\\' || root[length - 1] == L'/')) root[--length] = 0;
+    if (length > 6 && (root[length - 6] == L'\\' || root[length - 6] == L'/') && same_name(root + length - 5, L"state")) {
+      root[length - 6] = 0;
+    }
+    return ERROR_SUCCESS;
+  }
+  length = GetEnvironmentVariableW(L"MAGNITUDE_DEV_DATA_DIR", root, 32768);
+  if (length >= 32768) return ERROR_BAD_PATHNAME;
   if (!length) {
-    length = GetEnvironmentVariableW(L"MAGNITUDE_DEV_DATA_DIR", root, 32768);
+    WCHAR profile[32768];
+    length = GetEnvironmentVariableW(L"USERPROFILE", profile, 32768);
     if (length >= 32768) return ERROR_BAD_PATHNAME;
     if (!length) {
-      WCHAR profile[32768];
-      length = GetEnvironmentVariableW(L"USERPROFILE", profile, 32768);
-      if (length >= 32768) return ERROR_BAD_PATHNAME;
-      if (!length) {
-        PWSTR known = NULL;
-        if (FAILED(SHGetKnownFolderPath(&FOLDERID_Profile, 0, NULL, &known)) || !known) return ERROR_PATH_NOT_FOUND;
-        int copied = swprintf(profile, 32768, L"%ls", known);
-        CoTaskMemFree(known);
-        if (copied < 0) return ERROR_BAD_PATHNAME;
-      }
-      if (swprintf(root, 32768, L"%ls\\.magnitude", profile) < 0) return ERROR_BAD_PATHNAME;
+      PWSTR known = NULL;
+      if (FAILED(SHGetKnownFolderPath(&FOLDERID_Profile, 0, NULL, &known)) || !known) return ERROR_PATH_NOT_FOUND;
+      int copied = swprintf(profile, 32768, L"%ls", known);
+      CoTaskMemFree(known);
+      if (copied < 0) return ERROR_BAD_PATHNAME;
     }
-    if (swprintf(state, 32768, L"%ls\\state", root) < 0) return ERROR_BAD_PATHNAME;
-    createRoot = TRUE;
+    if (swprintf(root, 32768, L"%ls\\.magnitude", profile) < 0) return ERROR_BAD_PATHNAME;
   }
+  if (swprintf(state, 32768, L"%ls\\state", root) < 0) return ERROR_BAD_PATHNAME;
+  *createRoot = TRUE;
+  return ERROR_SUCCESS;
+}
+
+static void sanitize_log_field(LPCWSTR input, WCHAR *output, size_t capacity) {
+  if (!output || !capacity) return;
+  size_t out = 0;
+  if (input) {
+    for (size_t i = 0; input[i] && out + 1 < capacity; ++i) {
+      WCHAR ch = input[i];
+      if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+      else if (ch == L'"') ch = L'\'';
+      output[out++] = ch;
+    }
+  }
+  output[out] = 0;
+}
+
+/* Best-effort diagnostic log written beside desktop.log/service.log in <dataDir>\logs\update.log.
+   Rejects reparse points and bounds log size; never fails the installer. */
+__declspec(dllexport) DWORD WINAPI LogInstallEvent(LPCWSTR instdir, LPCWSTR version, LPCWSTR step, DWORD code) {
+  WCHAR *root = calloc(32768, sizeof(WCHAR));
+  WCHAR *state = calloc(32768, sizeof(WCHAR));
+  WCHAR *logsPath = calloc(32768, sizeof(WCHAR));
+  WCHAR *line = calloc(4096, sizeof(WCHAR));
+  if (!root || !state || !logsPath || !line) {
+    free(root); free(state); free(logsPath); free(line);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  BOOL createRoot = FALSE;
+  DWORD error = resolve_magnitude_directories(root, state, &createRoot);
+  if (!error) {
+    for (WCHAR *p = root; *p; ++p) if (*p == L'/') *p = L'\\';
+    LPCWSTR drive = !wcsncmp(root, L"\\\\?\\", 4) ? root + 4 : root;
+    if (!((drive[0] >= L'A' && drive[0] <= L'Z') || (drive[0] >= L'a' && drive[0] <= L'z')) ||
+        drive[1] != L':' || drive[2] != L'\\') error = ERROR_BAD_PATHNAME;
+    else {
+      WCHAR volume[] = {drive[0], L':', L'\\', 0};
+      UINT type = GetDriveTypeW(volume);
+      if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_RAMDISK) error = ERROR_NOT_SUPPORTED;
+      else if (swprintf(logsPath, 32768, L"%ls\\logs", drive) < 0) error = ERROR_BAD_PATHNAME;
+    }
+  }
+  HANDLE logsDir = INVALID_HANDLE_VALUE;
+  if (!error) error = ensure_parent_directory(logsPath, &logsDir);
+  HANDLE logFile = INVALID_HANDLE_VALUE;
+  if (!error) {
+    error = resolve_file_object(logsDir, L"update.log", FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE,
+      OBJ_DONT_REPARSE, FILE_OPEN_IF, &logFile);
+  }
+  if (!error) {
+    BY_HANDLE_FILE_INFORMATION info;
+    LARGE_INTEGER fileSize = {0};
+    if (!GetFileInformationByHandle(logFile, &info) || !GetFileSizeEx(logFile, &fileSize)) {
+      error = GetLastError();
+    } else if (info.nNumberOfLinks != 1 || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+      error = ERROR_ACCESS_DENIED;
+    } else if (fileSize.QuadPart > 2LL * 1024LL * 1024LL) {
+      CloseHandle(logFile); logFile = INVALID_HANDLE_VALUE;
+      error = resolve_file_object(logsDir, L"update.log", FILE_APPEND_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE,
+        OBJ_DONT_REPARSE, FILE_OVERWRITE_IF, &logFile);
+    }
+  }
+  if (!error && logFile != INVALID_HANDLE_VALUE) {
+    SYSTEMTIME st;
+    GetSystemTime(&st);
+    WCHAR cleanDir[512], cleanVer[128], cleanStep[128], cleanDetail[512];
+    sanitize_log_field(instdir, cleanDir, 512);
+    sanitize_log_field(version, cleanVer, 128);
+    sanitize_log_field(step, cleanStep, 128);
+    sanitize_log_field(lastDetail, cleanDetail, 512);
+    int writtenChars = _snwprintf(line, 4095,
+      L"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ [installer] version=%ls instdir=\"%ls\" step=%ls code=%lu%ls%ls%ls\r\n",
+      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+      cleanVer[0] ? cleanVer : L"unknown",
+      cleanDir,
+      cleanStep[0] ? cleanStep : L"unknown",
+      (unsigned long)code,
+      cleanDetail[0] ? L" detail=\"" : L"",
+      cleanDetail[0] ? cleanDetail : L"",
+      cleanDetail[0] ? L"\"" : L"");
+    if (writtenChars > 0) {
+      line[4095] = 0;
+      int utf8Len = WideCharToMultiByte(CP_UTF8, 0, line, -1, NULL, 0, NULL, NULL);
+      if (utf8Len > 1) {
+        char *utf8 = malloc((size_t)utf8Len);
+        if (utf8) {
+          int encoded = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, utf8Len, NULL, NULL);
+          if (encoded > 1) {
+            DWORD written = 0;
+            WriteFile(logFile, utf8, (DWORD)(encoded - 1), &written, NULL);
+          }
+          free(utf8);
+        }
+      }
+    }
+  }
+  if (logFile != INVALID_HANDLE_VALUE) CloseHandle(logFile);
+  if (logsDir != INVALID_HANDLE_VALUE) CloseHandle(logsDir);
+  free(root); free(state); free(logsPath); free(line);
+  return error;
+}
+
+/* Process-scoped installation lease; never starts or adopts a service. */
+__declspec(dllexport) DWORD WINAPI HoldOwnership(void) {
+  clear_detail();
+  WCHAR root[32768], state[32768], path[32768];
+  BOOL createRoot = FALSE;
+  DWORD error = resolve_magnitude_directories(root, state, &createRoot);
+  if (error) { set_detail(L"resolve state directory failed"); return error; }
   LPCWSTR drive = !wcsncmp(state, L"\\\\?\\", 4) ? state + 4 : state;
   if (!((drive[0] >= L'A' && drive[0] <= L'Z') || (drive[0] >= L'a' && drive[0] <= L'z')) ||
       drive[1] != L':' || (drive[2] != L'\\' && drive[2] != L'/') ||
-      swprintf(path, 32768, L"%ls\\application.lock", state) < 0) return ERROR_BAD_PATHNAME;
+      swprintf(path, 32768, L"%ls\\application.lock", state) < 0) {
+    set_detail(L"invalid state directory path");
+    return ERROR_BAD_PATHNAME;
+  }
   WCHAR volume[] = {drive[0], L':', L'\\', 0};
   UINT type = GetDriveTypeW(volume);
-  if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_RAMDISK) return ERROR_NOT_SUPPORTED;
-  if (createRoot && !CreateDirectoryW(root, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return GetLastError();
+  if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_RAMDISK) {
+    set_detail(L"unsupported drive type for state directory");
+    return ERROR_NOT_SUPPORTED;
+  }
+  if (createRoot && !CreateDirectoryW(root, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    error = GetLastError();
+    set_detail_path(L"create data root failed", root);
+    return error;
+  }
   HANDLE file, directory;
-  DWORD error = magnitude_open_private_lock(path, &file, &directory);
-  if (error) return error;
+  error = magnitude_open_private_lock(path, &file, &directory);
+  if (error) { set_detail_path(L"open application lock failed", path); return error; }
   WCHAR endpoint[128];
   error = magnitude_directory_endpoint(directory, endpoint);
-  if (error) { CloseHandle(file); CloseHandle(directory); return error; }
+  if (error) { set_detail(L"resolve application endpoint failed"); CloseHandle(file); CloseHandle(directory); return error; }
   OVERLAPPED offset = {0};
   if (!LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &offset)) {
     error = GetLastError();
@@ -1099,7 +1802,10 @@ __declspec(dllexport) DWORD WINAPI HoldOwnership(void) {
         error = LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &offset) ? ERROR_SUCCESS : GetLastError();
       }
     }
-    if (error) { CloseHandle(file); CloseHandle(directory); return error; }
+    if (error) {
+      set_detail(error == ERROR_LOCK_VIOLATION ? L"application lock held by running Magnitude" : L"lock application.lock failed");
+      CloseHandle(file); CloseHandle(directory); return error;
+    }
   }
   leaseHeld = TRUE;
   /* Non-inheritable kernel handles deliberately live until installer process exit.
@@ -1145,6 +1851,7 @@ static DWORD resolve_native_machine(USHORT *output) {
 __declspec(dllexport)
 #endif
 DWORD WINAPI CheckNativeArchitecture(LPCWSTR targetArchitecture) {
+  clear_detail();
   if (!targetArchitecture || !targetArchitecture[0]) return ERROR_INVALID_PARAMETER;
   USHORT expectedMachine = 0;
   if (same_name(targetArchitecture, L"arm64")) expectedMachine = IMAGE_FILE_MACHINE_ARM64;
@@ -1152,6 +1859,7 @@ DWORD WINAPI CheckNativeArchitecture(LPCWSTR targetArchitecture) {
   else return ERROR_INVALID_PARAMETER;
   USHORT nativeMachine = 0;
   DWORD error = resolve_native_machine(&nativeMachine);
-  if (error) return error;
-  return nativeMachine == expectedMachine ? ERROR_SUCCESS : ERROR_NOT_SUPPORTED;
+  if (error) { set_detail(L"resolve native machine failed"); return error; }
+  if (nativeMachine != expectedMachine) { set_detail_path(L"architecture mismatch for target", targetArchitecture); return ERROR_NOT_SUPPORTED; }
+  return ERROR_SUCCESS;
 }

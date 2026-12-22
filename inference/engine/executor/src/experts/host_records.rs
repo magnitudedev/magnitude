@@ -3126,7 +3126,7 @@ mod tests {
                     let tensor = seismic::Tensor::shared(&charges, seismic::Element::i32(), &[EXPERTS as u64]).unwrap();
                     let words = Words::new(tensor, EXPERTS as u64, -1).unwrap();
                     plain.push(words.clone());
-                    maps[layer] = Some(LandingMap::Tier(words));
+                    maps[layer] = Some(LandingMap::tier(words, steps.clone()));
                 }
                 Resolution::BeforeStamp => {
                     let tensor = seismic::Tensor::shared(&charges, seismic::Element::i32(), &[EXPERTS as u64, MAP_WORDS]).unwrap();

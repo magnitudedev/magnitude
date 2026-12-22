@@ -33,9 +33,13 @@ export const mimeForAppProtocolPath = (path: string): string => {
   if (path.endsWith(".css")) return "text/css; charset=utf-8"
   if (path.endsWith(".json")) return "application/json; charset=utf-8"
   if (path.endsWith(".svg")) return "image/svg+xml"
+  if (path.endsWith(".wasm")) return "application/wasm"
   if (path.endsWith(".png")) return "image/png"
+  if (path.endsWith(".webp")) return "image/webp"
   if (path.endsWith(".ico")) return "image/x-icon"
   if (path.endsWith(".woff2")) return "font/woff2"
   if (path.endsWith(".woff")) return "font/woff"
+  if (path.endsWith(".ttf")) return "font/ttf"
+  if (path.endsWith(".otf")) return "font/otf"
   return "application/octet-stream"
 }

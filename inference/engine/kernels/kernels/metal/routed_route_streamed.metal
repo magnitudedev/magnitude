@@ -52,12 +52,12 @@ constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
     SEISMIC_RESULT_1_PARAM(coefficient_cells),                                              \
     SEISMIC_RESULT_2_PARAM(shared_product_cells),                                           \
     arrive::coherent_device<float> logits [[buffer(SEISMIC_BUFFER_SCRATCH_LOGITS)]],        \
-    device atomic_uint *arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]],               \
+    arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]], \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 #define PROJECTION_ORDERED_PUBLISH 1
 #define PROJECTION_STATIC_K SEISMIC_DIM_H
-#define PROJECTION_ORDERED_PUB_OUT element::Out<Act>(normalized_cells)
+#define PROJECTION_ORDERED_PUB_OUT element::coherent_device(element::Out<Act>(normalized_cells))
 #define PROJECTION_ORDERED_PUB_S0 SEISMIC_RESULT_0_STRIDE_0
 #define PROJECTION_ORDERED_PUB_S1 SEISMIC_RESULT_0_STRIDE_1
 
@@ -107,7 +107,7 @@ constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
                 policy, front, SEISMIC_FRONT_STRIDE_0,                                      \
                 land_grid, SEISMIC_LAND_GRID_STRIDE_0, int(SEISMIC_PARAM_LAND_GROUPS), words, tid, simdgroups * 32u);       \
             if (SEISMIC_DIM_SF > 0) {                                                       \
-                threadgroup_barrier(mem_flags::mem_threadgroup);                            \
+                streaming_device_barrier();                                                 \
                 if (SEISMIC_PARAM_SITED == 2 || land_grid[0] == 0) {                        \
                     const uint choices = m * uint(SEISMIC_DIM_K);                           \
                     if (streaming_site_any(sources, SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, \
@@ -115,16 +115,15 @@ constant constexpr int SHARED_RECIPE = projection::OperandRecipe<
                         const ulong q = streaming_step(step, SEISMIC_STEP_STRIDE_0);        \
                         const ulong slot = q % ulong(SEISMIC_DIM_SF);                       \
                         const auto site_rows = element::system(element::Out<element::F32>(site_rows_cells)); \
-                        device const typename Act::storage *norm_in =                       \
-                            reinterpret_cast<device const typename Act::storage *>(normalized_cells); \
+                        const auto norm_in = element::coherent_device(element::Out<Act>(normalized_cells)); \
                         const ulong cols = SEISMIC_DIM_H;                                   \
                         for (ulong i = tid; i < ulong(m) * cols; i += simdgroups * 32u) {   \
                             const ulong r = i / cols, n = i % cols;                         \
                             site_rows.put(slot * SEISMIC_SITE_ROWS_STRIDE_0                 \
                                     + r * SEISMIC_SITE_ROWS_STRIDE_1                        \
                                     + n * SEISMIC_SITE_ROWS_STRIDE_2,                       \
-                                Act::load(norm_in[r * SEISMIC_RESULT_0_STRIDE_0             \
-                                    + n * SEISMIC_RESULT_0_STRIDE_1]));                     \
+                                norm_in.at(r * SEISMIC_RESULT_0_STRIDE_0                    \
+                                    + n * SEISMIC_RESULT_0_STRIDE_1));                      \
                         }                                                                   \
                         streaming_publish_barrier();                                        \
                         if (tid == 0)                                                       \

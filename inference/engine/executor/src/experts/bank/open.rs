@@ -743,7 +743,7 @@ fn watch(
                 // (`take_victim` / `release`), so GPU resolves read the live
                 // host-shared table directly on VRAM misses (zero PCIe traffic
                 // on VRAM hits, zero stale-mirror corruption).
-                LandingMap::Tier(words(tier, -1)?)
+                LandingMap::tier(words(tier, -1)?, steps.clone())
             }
             Placer::Bank => LandingMap::Bank { map: Arc::new(map), steps: steps.clone() },
         };

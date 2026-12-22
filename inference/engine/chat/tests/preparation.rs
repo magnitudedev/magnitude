@@ -583,6 +583,51 @@ fn tagged(source: &str) -> TemplateBundle {
     .unwrap()
 }
 
+#[test]
+fn permission_switch_on_a_tool_result_keeps_the_rendered_reasoning_prefix() {
+    use serde_json::json;
+
+    let tokenizer = support::byte_tokenizer("<|im_end|>");
+    for source in [
+        include_str!("../../templates/tests/assets/Qwen3.5-4B.jinja"),
+        include_str!("../../templates/tests/assets/Qwen3.6-35B-A3B.jinja"),
+    ] {
+        let bundle = support::bundle(source, "<|endoftext|>", "<|im_end|>");
+        let prepare = |request: &ChatRequest| {
+            PreparedChat::prepare(&bundle, &tokenizer, request, &TemplateSelection::default())
+                .unwrap()
+        };
+        let mut req = ChatRequest::new(
+            vec![
+                json!({"role":"user","content":"Find the release notes."}),
+                json!({"role":"assistant","content":"","reasoning_content":"First search.",
+                "tool_calls":[{"id":"call_0","type":"function",
+                    "function":{"name":"search","arguments":{"query":"release"}}}]}),
+                json!({"role":"tool","tool_call_id":"call_0","content":"Release 1.2"}),
+            ],
+            946684800,
+        );
+        req.tools = vec![
+            json!({"type":"function","function":{"name":"search","parameters":{
+                "type":"object","properties":{"query":{"type":"string"}},"required":["query"]
+            }}}),
+        ];
+        let prefix = prepare(&req);
+        req.messages.extend([
+            json!({"role":"assistant","content":"","reasoning_content":"Check the version.",
+                "tool_calls":[{"id":"call_1","type":"function",
+                    "function":{"name":"search","arguments":{"query":"1.2"}}}]}),
+            json!({"role":"tool","tool_call_id":"call_1",
+                "content":"Found.\n<system-reminder>\nRead-only mode is now enabled.\n</system-reminder>"}),
+        ]);
+        let next = prepare(&req);
+        assert!(prefix.prompt().contains("First search."));
+        assert!(next.input().tokens.starts_with(&prefix.input().tokens));
+        assert!(next.prompt().contains("Check the version."));
+        assert!(next.prompt().contains("Read-only mode is now enabled."));
+    }
+}
+
 /// Each turn opens with the `<bos>` control token and closes with `<eos>`.
 const TURNS: &str =
     "{% for m in messages %}<bos>{{ m.role }}: {{ m.content }}<eos>{% endfor %}<bos>assistant: ";

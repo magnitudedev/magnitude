@@ -1,5 +1,8 @@
 import { Effect, Option } from "effect"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { parseDocument } from "yaml"
+import { findExecutable, isExecutableFile } from "../executable"
 import type { HarnessConnectionPaths } from "../paths"
 import {
   CHAT_COMPLETIONS_API,
@@ -11,6 +14,7 @@ import {
   updateYaml,
   valueAt,
   writeIfChanged,
+  type FallbackInstallation,
 } from "../shared"
 import type { HarnessConnectionSpec } from "../contract"
 import { modelInput, modelMaxTokens, zeroCost } from "../model-fields"
@@ -54,10 +58,75 @@ export const ohMyPiProviderConfig = (models: HarnessConnectionSpec["models"], ba
   models: ohMyPiModels(models),
 })
 
+const releaseBinaryNames = (
+  platform: NodeJS.Platform,
+  arch: NodeJS.Architecture,
+): ReadonlyArray<string> => {
+  if (platform === "win32") {
+    return arch === "arm64"
+      ? ["omp-windows-arm64.exe", "omp-windows-x64.exe"]
+      : ["omp-windows-x64.exe", "omp-windows-arm64.exe"]
+  }
+  if (platform === "darwin") {
+    return arch === "x64"
+      ? ["omp-darwin-x64", "omp-darwin-arm64"]
+      : ["omp-darwin-arm64", "omp-darwin-x64"]
+  }
+  if (platform === "linux") {
+    return arch === "arm64"
+      ? ["omp-linux-arm64", "omp-linux-musl-arm64", "omp-linux-x64", "omp-linux-musl-x64"]
+      : ["omp-linux-x64", "omp-linux-musl-x64", "omp-linux-arm64", "omp-linux-musl-arm64"]
+  }
+  return []
+}
+
+/**
+ * Fallback Oh My Pi detection when canonical `omp` is not on `PATH` (#774):
+ * 1. Official GitHub Release standalone binaries placed on `PATH` without renaming
+ *    (`omp-windows-x64.exe`, `omp-windows-arm64.exe`, `omp-darwin-*`, `omp-linux-*`).
+ * 2. Official installer targets (`$PI_INSTALL_DIR/omp[.exe]`, Windows `%LOCALAPPDATA%\omp\omp.exe`,
+ *    POSIX `~/.local/bin/omp`) when not yet present in the current process `PATH`.
+ */
+export const findOhMyPiInstallation = (options?: {
+  readonly searchPath?: string
+  readonly platform?: NodeJS.Platform
+  readonly arch?: NodeJS.Architecture
+  readonly environment?: Readonly<Record<string, string | undefined>>
+  readonly home?: string
+}): FallbackInstallation | undefined => {
+  const platform = options?.platform ?? process.platform
+  const arch = options?.arch ?? process.arch
+  const environment = options?.environment ?? process.env
+  const home = options?.home ?? homedir()
+  const searchPath = options?.searchPath ?? ""
+
+  if (searchPath !== "") {
+    for (const name of releaseBinaryNames(platform, arch)) {
+      const found = findExecutable(name, searchPath, platform, environment.PATHEXT)
+      if (found !== undefined) return { executable: found, probeVersion: true }
+    }
+  }
+
+  const installDir = environment.PI_INSTALL_DIR?.trim()
+  const candidates: Array<string> = []
+  if (platform === "win32") {
+    const localAppData = environment.LOCALAPPDATA?.trim() || join(home, "AppData", "Local")
+    if (installDir) candidates.push(join(installDir, "omp.exe"))
+    candidates.push(join(localAppData, "omp", "omp.exe"))
+  } else if (platform === "darwin" || platform === "linux") {
+    if (installDir) candidates.push(join(installDir, "omp"))
+    candidates.push(join(home, ".local", "bin", "omp"))
+  }
+
+  const executable = candidates.find((candidate) => isExecutableFile(candidate, platform))
+  return executable === undefined ? undefined : { executable, probeVersion: true }
+}
+
 export const makeOhMyPiConnector = (paths: HarnessConnectionPaths, baseUrl = OPENAI_BASE_URL) => defineConnector({
   id: "oh-my-pi",
   name: "Oh My Pi",
   executable: "omp",
+  fallbackInstallation: (searchPath) => findOhMyPiInstallation({ searchPath }),
   skillInstallationTarget: "shared-agents",
   configurationFiles: [paths.ompModels, paths.ompSettings],
   selectedModel: readOr(paths.ompSettings, "{}\n").pipe(Effect.map((source) => magnitudeSelection(

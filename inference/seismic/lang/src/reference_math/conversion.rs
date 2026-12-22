@@ -11,7 +11,7 @@ use super::*;
 pub fn convert_bits(from: DType, to: DType, bits: u32) -> u32 {
     let recipe = scalar_recipe(ScalarOp::Cast(to), &[from]);
     assert!(from != DType::U64 && to != DType::U64, "32-bit payload conversion");
-    evaluate(&recipe, &[ReferenceScalar::from_bits(from, bits.into())])
+    evaluate(recipe, &[ReferenceScalar::from_bits(from, bits.into())])
         .expect("casts have no failures")
         .bits() as u32
 }
@@ -40,7 +40,7 @@ pub fn exact_f64(dtype: DType, bits: u32) -> f64 {
         (0..=u16::MAX)
             .map(|bits| {
                 let widened = evaluate(
-                    &recipe,
+                    recipe,
                     &[ReferenceScalar::from_bits(dtype, u64::from(bits))],
                 )
                 .expect("casts have no failures")
@@ -66,7 +66,7 @@ pub fn compare_bits(op: CmpOp, dtype: DType, a: u32, b: u32) -> bool {
         ReferenceScalar::from_bits(dtype, a.into()),
         ReferenceScalar::from_bits(dtype, b.into()),
     ];
-    match evaluate(&recipe, &inputs).expect("comparisons have no failures") {
+    match evaluate(recipe, &inputs).expect("comparisons have no failures") {
         ReferenceScalar::Bool(result) => result,
         other => panic!("comparison produced {other:?}"),
     }

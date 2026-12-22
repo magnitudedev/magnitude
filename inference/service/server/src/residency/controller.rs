@@ -62,7 +62,7 @@ use crate::memory_domains::instance_allocation;
 use crate::worker_process::WorkerLauncher;
 
 /// How long a released worker has to answer its shutdown (`Unloaded`) before it is killed.
-pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// The same pre-answer bound for an explicit stop, which must end active execution promptly.
 const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
 /// How long a worker that has already answered `Unloaded` (so every durable effect is settled and
@@ -274,10 +274,17 @@ impl ModelInstances {
         }
     }
 
-    /// Stop the residency actor task (called only once verified idle).
-    pub fn shutdown(&self) {
-        if let Some(task) = self.actor_task.lock().expect("residency actor lock poisoned").take() {
+    /// Gracefully stop any resident or loading worker and then stop the residency actor task.
+    pub async fn shutdown(&self) {
+        let _ = self.residency.shutdown().await;
+        let task = self
+            .actor_task
+            .lock()
+            .expect("residency actor lock poisoned")
+            .take();
+        if let Some(task) = task {
             task.abort();
+            task.ended().await;
         }
     }
 

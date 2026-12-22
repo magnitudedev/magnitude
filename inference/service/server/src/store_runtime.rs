@@ -54,7 +54,7 @@ use tokio::sync::{Mutex, watch};
 use crate::assessment::assessor::{EngineHeaderVerdicts, ModelAssessor};
 use crate::assessment::candidates::{ManagedModelCandidates, engine_architectures};
 use crate::assessment::environment::{AssessmentEnvironment, ServingDevice, assessment_structure};
-use crate::assessment::measurement::{self, MeasurementStatus, ServiceMachine};
+use crate::assessment::measurement::{self, MeasurementStatus, ServiceMachine, StoredRecords as _};
 use crate::assessment::{HostDevice, ManagedModelAssessments};
 use crate::configurations::{LoadBounds, ResolvedConfigurations};
 use crate::device_lock::DeviceLock;
@@ -474,10 +474,13 @@ impl StoreRuntime {
             task.ended().await;
         }
         self.model_downloads.pause_optimizations().await;
+        // Signal measurement shutdown before gracefully retiring resident workers: retiring a
+        // worker releases `DeviceLock` and notifies `changes`, which would otherwise wake
+        // `measurement::run()` into a blocking `read_stored()` pass before shutdown arrives.
+        self.measurement_shutdown_tx.send_replace(true);
         self.assessments.shutdown();
         self.candidates.shutdown();
-        self.instances.shutdown();
-        self.measurement_shutdown_tx.send_replace(true);
+        self.instances.shutdown().await;
         if let Some(owner) = self.measurement_owner.lock().await.take() {
             owner.ended().await;
         }
@@ -528,6 +531,8 @@ struct SwappableRuntimeInner {
     generation_tx: watch::Sender<u64>,
     generation_counter: AtomicU64,
     settled_measurements: std::sync::Mutex<std::collections::HashMap<SettledMeasurementKey, Measurements>>,
+    floor_watcher_shutdown: watch::Sender<bool>,
+    floor_watcher: Mutex<Option<Owner>>,
     #[cfg(test)]
     test_hooks: std::sync::Mutex<Option<Arc<SwapTestHooks>>>,
 }
@@ -585,7 +590,8 @@ impl SwappableRuntime {
         .await?;
         let (swapping, _) = watch::channel(None);
         let (generation_tx, _) = watch::channel(0u64);
-        Ok(Self(Arc::new(SwappableRuntimeInner {
+        let (floor_watcher_shutdown, floor_watcher_shutdown_rx) = watch::channel(false);
+        let swappable = Self(Arc::new(SwappableRuntimeInner {
             config,
             idle_timeout,
             current: RwLock::new(Arc::new(runtime)),
@@ -594,9 +600,220 @@ impl SwappableRuntime {
             generation_tx,
             generation_counter: AtomicU64::new(0),
             settled_measurements: std::sync::Mutex::new(std::collections::HashMap::new()),
+            floor_watcher_shutdown,
+            floor_watcher: Mutex::new(None),
             #[cfg(test)]
             test_hooks: std::sync::Mutex::new(None),
-        })))
+        }));
+        let watcher = swappable.spawn_floor_watcher(floor_watcher_shutdown_rx);
+        *swappable.0.floor_watcher.lock().await = Some(watcher);
+        Ok(swappable)
+    }
+
+    fn spawn_floor_watcher(&self, mut shutdown: watch::Receiver<bool>) -> Owner {
+        enum WaitOutcome {
+            Shutdown,
+            GenerationChanged,
+            MeasurementChanged,
+            MeasurementClosed,
+        }
+
+        let weak = Arc::downgrade(&self.0);
+        let mut generation = self.0.generation_tx.subscribe();
+        let mut measurement = self.active().measurement.clone();
+        magnitude_service_utils::owner::spawn(
+            "the floor-probe disqualification watcher",
+            async move {
+                loop {
+                    let check_now = {
+                        let status = measurement.borrow();
+                        status.unavailable_reason().is_some()
+                            || status.measurements.stage() == measurement::Stage::Settled
+                    };
+                    if check_now {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        SwappableRuntime(inner)
+                            .recover_floor_disqualified_devices()
+                            .await;
+                    }
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|shutting_down| *shutting_down) => WaitOutcome::Shutdown,
+                        changed = generation.changed() => {
+                            if changed.is_err() {
+                                WaitOutcome::Shutdown
+                            } else {
+                                WaitOutcome::GenerationChanged
+                            }
+                        }
+                        changed = measurement.changed() => {
+                            if changed.is_err() {
+                                WaitOutcome::MeasurementClosed
+                            } else {
+                                WaitOutcome::MeasurementChanged
+                            }
+                        }
+                    };
+                    match outcome {
+                        WaitOutcome::Shutdown => return,
+                        WaitOutcome::MeasurementChanged => {}
+                        WaitOutcome::GenerationChanged => {
+                            let Some(inner) = weak.upgrade() else {
+                                return;
+                            };
+                            measurement = SwappableRuntime(inner).active().measurement.clone();
+                        }
+                        WaitOutcome::MeasurementClosed => {
+                            // Outgoing runtime shut down during a swap; wait for the
+                            // replacement generation or watcher shutdown.
+                            let next = tokio::select! {
+                                biased;
+                                _ = shutdown.wait_for(|shutting_down| *shutting_down) => WaitOutcome::Shutdown,
+                                changed = generation.changed() => {
+                                    if changed.is_err() {
+                                        WaitOutcome::Shutdown
+                                    } else {
+                                        WaitOutcome::GenerationChanged
+                                    }
+                                }
+                            };
+                            match next {
+                                WaitOutcome::GenerationChanged => {
+                                    let Some(inner) = weak.upgrade() else {
+                                        return;
+                                    };
+                                    measurement =
+                                        SwappableRuntime(inner).active().measurement.clone();
+                                }
+                                _ => return,
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    /// Re-discover hardware and live-swap to fallback devices when any active
+    /// serving executor fails a mandatory floor probe (e.g. `compute_numerics`
+    /// or `logical_subgroup_ops`) during background first-boot probing (#717,
+    /// #749, #757).
+    async fn recover_floor_disqualified_devices(&self) {
+        let _guard = self.0.swap_gate.lock().await;
+        let old = self.active();
+        let disqualified = {
+            let topology = old.catalog.topology();
+            let active = old.serving_device.active_selectors().to_vec();
+            magnitude_service_utils::blocking::run(move || {
+                disqualified_active_executors(&topology, &active, &*seismic::ProgramStore::user())
+            })
+            .await
+        };
+        if disqualified.is_empty() {
+            return;
+        }
+        for (selector, reason) in &disqualified {
+            tracing::warn!(
+                device = %selector,
+                reason = %reason,
+                "active serving device failed mandatory floor probe; disqualifying and falling back"
+            );
+        }
+        let refresh_result = {
+            let inventory = Arc::clone(old.catalog.inventory());
+            magnitude_service_utils::blocking::run(move || inventory.refresh()).await
+        };
+        if let Err(error) = refresh_result {
+            tracing::error!(
+                %error,
+                "failed to refresh hardware topology after floor probe failure"
+            );
+            return;
+        }
+        let preference = old.serving_device.as_preference();
+        let prepared = match PreparedStructure::build(
+            old.served_store(),
+            Some(Arc::clone(&old.model_downloads)),
+            None,
+            Some(preference),
+            old.limit_diagnostics.clone(),
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "failed to prepare fallback runtime after floor probe disqualification"
+                );
+                return;
+            }
+        };
+        if prepared.serving_device.active_selectors() == old.serving_device.active_selectors() {
+            tracing::warn!(
+                devices = ?old.serving_device.active_selectors(),
+                "topology refresh after floor probe failure left active serving devices unchanged; skipping swap"
+            );
+            return;
+        }
+        let instances_snapshot = old.instances.instances().await.ok();
+        if let Some(snapshot) = &instances_snapshot {
+            for instance in &snapshot.instances {
+                if matches!(
+                    instance.lifecycle,
+                    ModelInstanceLifecycle::Loading { .. } | ModelInstanceLifecycle::Ready { .. }
+                ) {
+                    let _ = old.instances.stop_instance(instance.id.clone()).await;
+                }
+            }
+        }
+        let final_revision = old
+            .instances
+            .instances()
+            .await
+            .map(|snapshot| snapshot.revision)
+            .unwrap_or_else(|_| instances_snapshot.map_or(0, |snapshot| snapshot.revision));
+        let previous_devices: Vec<String> = old
+            .serving_device
+            .active_selectors()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let next_devices: Vec<String> = prepared
+            .serving_device
+            .active_selectors()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        match self
+            .commit_swap(
+                &old,
+                prepared,
+                false,
+                true,
+                final_revision,
+                "Failed to switch to fallback device after floor probe failure",
+            )
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    previous_devices = ?previous_devices,
+                    fallback_devices = ?next_devices,
+                    "switched serving runtime to fallback device after floor probe disqualification"
+                );
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    previous_devices = ?previous_devices,
+                    fallback_devices = ?next_devices,
+                    "failed to swap to fallback device after floor probe disqualification"
+                );
+            }
+        }
     }
 
     fn active(&self) -> Arc<StoreRuntime> {
@@ -810,6 +1027,10 @@ impl SwappableRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.0.floor_watcher_shutdown.send_replace(true);
+        if let Some(watcher) = self.0.floor_watcher.lock().await.take() {
+            watcher.ended().await;
+        }
         let _guard = self.0.swap_gate.lock().await;
         let active = self.active();
         active.shutdown().await;
@@ -871,6 +1092,27 @@ impl SwappableRuntime {
             },
         ))
     }
+}
+
+/// Active serving executors that are currently `Available` in `topology` but
+/// now fail a mandatory floor probe in `probes` (e.g. `compute_numerics` or
+/// `logical_subgroup_ops` stored by the background measurement worker).
+fn disqualified_active_executors(
+    topology: &seismic::DeviceTopology,
+    active: &[seismic::ExecutorSelector],
+    probes: &dyn seismic::ArtifactStore,
+) -> Vec<(seismic::ExecutorSelector, String)> {
+    active
+        .iter()
+        .filter_map(|&selector| {
+            let executor = topology.resolve(selector)?;
+            if !matches!(executor.availability(), seismic::Availability::Available) {
+                return None;
+            }
+            let reason = seismic::probe_floor_failure(topology, executor, probes)?;
+            Some((selector, reason))
+        })
+        .collect()
 }
 
 /// Validates and resolves a requested model store root before opening it.
@@ -2664,5 +2906,48 @@ mod tests {
         assert!(after_snapshot.revision > mid_snapshot.revision);
 
         runtime.shutdown().await;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn disqualified_active_executors_detects_failed_vulkan_floor_probe_and_ignores_unavailable_or_cpu() {
+        let mut reports = seismic::fixtures::ryzen_igpu_and_rtx4070();
+        let topology = seismic::fixtures::topology(&reports);
+        let store = seismic::MemoryStore::default();
+        let gpus: Vec<_> = topology
+            .executors()
+            .iter()
+            .filter(|e| e.backend() == seismic::BackendName::Vulkan)
+            .collect();
+        assert_eq!(gpus.len(), 2);
+        let bad_gpu = gpus[0];
+        let good_gpu = gpus[1];
+        let active = vec![bad_gpu.selector(), good_gpu.selector(), seismic::ExecutorSelector::HostCpu];
+
+        // No stored probe failures -> nothing disqualified.
+        assert!(disqualified_active_executors(&topology, &active, &store).is_empty());
+
+        // Store a compute_numerics failure on bad_gpu -> detected immediately; good_gpu and CPU untouched.
+        let bad_id = topology.executor_identity(bad_gpu.id()).unwrap();
+        let detail = "gemv bfly row 0: got -1.1972498e4 (clst -1.1972498e4), expected -3.6859227e1 (32 mismatches)";
+        seismic::store_vulkan_probes_for_test(
+            &store,
+            &bad_id,
+            &[(
+                "compute_numerics",
+                seismic::device::ProbeResult::Unanswerable(detail.into()),
+            )],
+        );
+        let disqualified = disqualified_active_executors(&topology, &active, &store);
+        assert_eq!(disqualified.len(), 1);
+        assert_eq!(disqualified[0].0, bad_gpu.selector());
+        assert!(disqualified[0].1.contains("compute_numerics"));
+        assert!(disqualified[0].1.contains("gemv bfly row 0"));
+
+        // Once topology has been refreshed with bad_gpu marked unavailable, it is no longer
+        // flagged as needing another refresh/swap.
+        reports.vulkan[0].floor = Err(disqualified[0].1.clone());
+        let refreshed = seismic::fixtures::topology(&reports);
+        assert!(disqualified_active_executors(&refreshed, &active, &store).is_empty());
     }
 }

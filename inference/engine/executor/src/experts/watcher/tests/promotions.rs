@@ -293,7 +293,7 @@ fn zero_recopy_demand_landing_five_way_invariant_test() {
     let map = bank_map.view().clone();
 
     let tier_map_tensor = Tensor::shared(&charges, Element::i32(), &[EXPERTS as u64]).unwrap();
-    let tier_map = crate::experts::map::LandingMap::Tier(Words::new(tier_map_tensor, EXPERTS as u64, 0).unwrap());
+    let tier_map = crate::experts::map::LandingMap::plain_tier(Words::new(tier_map_tensor, EXPERTS as u64, 0).unwrap());
 
     let mut directory = Directory::new(
         &[2], // 2 unified VRAM slots: slot 0 and slot 1

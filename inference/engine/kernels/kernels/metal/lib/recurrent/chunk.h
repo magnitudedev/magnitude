@@ -1008,18 +1008,34 @@ inline void rch_scan(Rule rule, device const recurrent::Storage *projection, dev
                 }
             }
         }
+        // Stage this simdgroup's outputs through its dead slice of
+        // `shared.stage.v` via `simdgroup_store` and publish coalesced rows to
+        // `mixed` (avoiding direct `thread_elements()` scattered device stores).
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            threadgroup float *out_stage = shared.stage.v + simdgroup * 16u;
+            RECURRENT_UNROLL for (uint p = 0; p < 2; ++p) {
+                RECURRENT_UNROLL for (uint h = 0; h < 2; ++h) {
+                    simdgroup_store(output[p][h], out_stage + (8u * p) * RCH_V_STRIDE + 8u * h, RCH_V_STRIDE);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint item = lane_index; item < RCH_PIECE * 8u; item += 32u) {
+                const uint piece_row = item >> 3u;
+                if (long(piece_row) >= length)
+                    continue;
+                const uint col = (item & 7u) * 2u;
+                threadgroup const float *src = out_stage + piece_row * RCH_V_STRIDE + col;
+                device recurrent::Storage *destination = mixed
+                    + recurrent::raw_index(ulong(first + long(piece_row)), head, row0 + col, seismic_words);
+                *reinterpret_cast<device activation::Act::packed2 *>(destination) =
+                    activation::Act::packed2(activation::Act::store2(float2(src[0], src[1])));
+            }
+        }
         RECURRENT_UNROLL for (uint p = 0; p < 2; ++p) {
             const uint piece_row = 8u * p + row;
             const float tl = Form::tail(shared.stage.gates, piece_row);
             RECURRENT_UNROLL for (uint h = 0; h < 2; ++h) {
-                if (long(piece_row) < length) {
-                    device recurrent::Storage *destination = mixed
-                        + recurrent::raw_index(ulong(first + long(piece_row)), head, row0 + 8 * h + column,
-                            seismic_words);
-                    *reinterpret_cast<device activation::Act::packed2 *>(destination) =
-                        activation::Act::packed2(activation::Act::store2(
-                            float2(output[p][h].thread_elements()[0], output[p][h].thread_elements()[1])));
-                }
                 update[p][h].thread_elements()[0] *= tl;
                 update[p][h].thread_elements()[1] *= tl;
             }
@@ -1133,19 +1149,38 @@ inline void rch_scan(Rule rule, device const recurrent::Storage *projection, dev
                 }
             }
         }
+        // Stage this simdgroup's outputs through its dead 16x16-half (16x8-float)
+        // slice of `shared.stage.v` via `simdgroup_store` (one `h` block at a
+        // time) and publish coalesced rows to `mixed`.
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            static_assert(RCH_V_STRIDE % 2u == 0u, "RCH_V_STRIDE in halfs is a whole number of floats");
+            constexpr uint V_F_STRIDE = RCH_V_STRIDE / 2u;
+            threadgroup float *out_stage = reinterpret_cast<threadgroup float *>(shared.stage.v) + simdgroup * 8u;
+            RECURRENT_UNROLL for (uint h = 0; h < 2; ++h) {
+                simdgroup_store(output[0][h], out_stage, V_F_STRIDE);
+                simdgroup_store(output[1][h], out_stage + 8u * V_F_STRIDE, V_F_STRIDE);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint item = lane_index; item < RCH_PIECE * 4u; item += 32u) {
+                    const uint piece_row = item >> 2u;
+                    if (long(piece_row) >= length)
+                        continue;
+                    const uint col = (item & 3u) * 2u;
+                    threadgroup const float *src = out_stage + piece_row * V_F_STRIDE + col;
+                    device recurrent::Storage *destination = mixed
+                        + recurrent::raw_index(ulong(first + long(piece_row)), head, row0 + 8u * h + col,
+                            seismic_words);
+                    *reinterpret_cast<device activation::Act::packed2 *>(destination) =
+                        activation::Act::packed2(activation::Act::store2(float2(src[0], src[1])));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
         simdgroup_half8x8 w_hi[2][2], w_lo[2][2];
         RECURRENT_UNROLL for (uint p = 0; p < 2; ++p) {
             const uint piece_row = 8u * p + row;
             const float tl = Form::tail(shared.stage.gates, piece_row);
             RECURRENT_UNROLL for (uint h = 0; h < 2; ++h) {
-                if (long(piece_row) < length) {
-                    device recurrent::Storage *destination = mixed
-                        + recurrent::raw_index(ulong(first + long(piece_row)), head, row0 + 8 * h + column,
-                            seismic_words);
-                    *reinterpret_cast<device activation::Act::packed2 *>(destination) =
-                        activation::Act::packed2(activation::Act::store2(
-                            float2(output[p][h].thread_elements()[0], output[p][h].thread_elements()[1])));
-                }
                 update[p][h].thread_elements()[0] *= tl;
                 update[p][h].thread_elements()[1] *= tl;
                 rch::split_sg_tile(update[p][h], w_hi[p][h], w_lo[p][h]);

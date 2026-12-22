@@ -14,7 +14,8 @@ export const renderUnixInstallationScript = (input: typeof Configuration.Type) =
   const configuration = yield* Schema.decodeUnknown(Configuration)(input, { onExcessProperty: "error" })
   yield* decodePublisherPublicKey(configuration.publicKey)
   const fs = yield* FileSystem.FileSystem
-  const template = yield* fs.readFileString(fileURLToPath(new URL("../../resources/install.sh", import.meta.url)))
+  const template = (yield* fs.readFileString(fileURLToPath(new URL("../../resources/install.sh", import.meta.url))))
+    .replace(/\r\n/g, "\n")
   return template.replaceAll("@MAGNITUDE_INSTALL_ORIGIN@", configuration.origin)
     .replaceAll("@MAGNITUDE_APPLE_TEAM@", configuration.appleTeam)
     .replaceAll("@MAGNITUDE_PUBLISHER_KEY@", Buffer.from(configuration.publicKey).toString("base64"))

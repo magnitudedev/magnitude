@@ -35,6 +35,7 @@ export const useRetryNowMillis = (active: boolean): number => {
 export type ServiceView =
   | { readonly _tag: "Ready" }
   | { readonly _tag: "Starting"; readonly retry?: StartupRetry }
+  | { readonly _tag: "Stopping" }
   | { readonly _tag: "Failed"; readonly message: string }
   | { readonly _tag: "CleanupFailed"; readonly message: string }
   | { readonly _tag: "Reconnecting" }
@@ -120,13 +121,15 @@ export const useServiceObservation = (): ServiceObservation => {
           case "Ready": return { _tag: "Ready" as const }
           case "Failed": return { _tag: "Failed" as const, message: service.message }
           case "CleanupFailed": return { _tag: "CleanupFailed" as const, message: service.message }
+          case "Stopping":
+          case "Stopped":
+            return { _tag: "Stopping" as const }
           case "Starting": {
             const retry = Option.getOrUndefined(
               Option.flatMap(service.health, health => health.state._tag === "Starting" ? health.state.retry : Option.none()),
             )
             return retry ? { _tag: "Starting" as const, retry } : { _tag: "Starting" as const }
           }
-          default: return { _tag: "Starting" as const }
         }
       }),
       tray: Result.isSuccess(snapshot) && snapshot.value.owner._tag === "Desktop" ? Option.some(snapshot.value.owner.tray) : Option.none(),

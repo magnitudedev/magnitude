@@ -805,11 +805,6 @@ struct CompiledTensorShape {
     dimensions: Vec<usize>,
 }
 
-/// Maximum memoized tensor shapes retained per [`CompiledEntryShapes`] so
-/// continuous overlapping planning sessions cannot grow evaluated shape caches
-/// without bound.
-const MAX_EVALUATED_SHAPES: usize = 2_048;
-
 /// The checked entry's tensor shape expressions compiled once for repeated
 /// numeric graph classes. It is derived from the same schema and expression
 /// arena as ordinary checked shape evaluation.
@@ -817,10 +812,6 @@ pub struct CompiledEntryShapes {
     dimensions: Vec<(String, SymbolId)>,
     parameters: Vec<(String, Option<CompiledTensorShape>)>,
     results: Vec<Option<CompiledTensorShape>>,
-    /// Shapes already evaluated, by tensor and the values of the dimensions
-    /// that tensor's shape reads: graphs repeat the same node in every
-    /// layer, class and model of one geometry.
-    evaluated: std::sync::Mutex<std::collections::HashMap<(ShapeSlot, Vec<u64>), CheckedTensorShape>>,
 }
 
 /// One tensor of an entry's signature.
@@ -862,42 +853,14 @@ impl CompiledEntryShapes {
             .ok_or_else(|| CheckedTensorShapeError::NotTensor(name.to_owned()))
     }
 
-    /// `shape` at `dimensions`, evaluated once per distinct value of the
-    /// dimensions it reads. Every entry dimension must still be supplied.
+    /// Evaluate `shape` directly at `dimensions` with no shared mutable state.
+    /// Every entry dimension must be supplied.
     fn evaluate(
         &self,
-        slot: ShapeSlot,
         shape: &CompiledTensorShape,
         dimensions: &[(&str, u64)],
     ) -> Result<CheckedTensorShape, CheckedTensorShapeError> {
-        let value = |name: &str| {
-            dimensions
-                .iter()
-                .find(|(candidate, _)| *candidate == name)
-                .map(|(_, value)| *value)
-                .ok_or_else(|| CheckedTensorShapeError::MissingDimension(name.to_owned()))
-        };
-        for (name, _) in &self.dimensions {
-            value(name)?;
-        }
-        let key = (
-            slot,
-            shape
-                .dimensions
-                .iter()
-                .map(|&index| value(&self.dimensions[index].0))
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        if let Some(evaluated) = self.lock().get(&key) {
-            return Ok(evaluated.clone());
-        }
-        let evaluated = Self::shape(shape, &self.values(dimensions)?)?;
-        let mut cache = self.lock();
-        if cache.len() >= MAX_EVALUATED_SHAPES && !cache.contains_key(&key) {
-            *cache = std::collections::HashMap::new();
-        }
-        cache.insert(key, evaluated.clone());
-        Ok(evaluated)
+        Self::shape(shape, &self.values(dimensions)?)
     }
 
     /// A tensor's shape with every entry dimension but `varying` fixed at
@@ -944,21 +907,6 @@ impl CompiledEntryShapes {
         .expect("a bound slot is a tensor")
     }
 
-    /// Forget every shape evaluated so far and return how many there were.
-    /// The memo only saves evaluating a shape again, so forgetting changes
-    /// no result: what built many graph classes holds them until it is
-    /// done, and releases them here.
-    pub fn forget_evaluated(&self) -> usize {
-        std::mem::take(&mut *self.lock()).len()
-    }
-
-    fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<(ShapeSlot, Vec<u64>), CheckedTensorShape>>
-    {
-        self.evaluated.lock().expect("evaluated shape memo poisoned")
-    }
-
     fn result_tensor(
         &self,
         ordinal: usize,
@@ -989,7 +937,7 @@ impl CompiledEntryShapes {
         ordinal: usize,
         dimensions: &[(&str, u64)],
     ) -> Result<CheckedTensorShape, CheckedTensorShapeError> {
-        self.evaluate(ShapeSlot::Result(ordinal), self.result_tensor(ordinal)?, dimensions)
+        self.evaluate(self.result_tensor(ordinal)?, dimensions)
     }
 
     fn values(&self, dimensions: &[(&str, u64)]) -> Result<InvocationValues, CheckedTensorShapeError> {
@@ -1025,33 +973,32 @@ impl CompiledEntryShapes {
         name: &str,
         dimensions: &[(&str, u64)],
     ) -> Result<CheckedTensorShape, CheckedTensorShapeError> {
-        let (slot, shape) = self.parameter_slot(name)?;
-        self.evaluate(slot, shape, dimensions)
+        let (_, shape) = self.parameter_slot(name)?;
+        self.evaluate(shape, dimensions)
     }
 
     pub fn all_shapes(
         &self,
         dimensions: &[(&str, u64)],
     ) -> Result<(Vec<Option<CheckedTensorShape>>, Vec<Option<CheckedTensorShape>>), CheckedTensorShapeError> {
+        let values = self.values(dimensions)?;
         let parameters = self
             .parameters
             .iter()
-            .enumerate()
-            .map(|(index, (_, shape))| {
+            .map(|(_, shape)| {
                 shape
                     .as_ref()
-                    .map(|shape| self.evaluate(ShapeSlot::Parameter(index), shape, dimensions))
+                    .map(|shape| Self::shape(shape, &values))
                     .transpose()
             })
             .collect::<Result<Vec<_>, _>>()?;
         let results = self
             .results
             .iter()
-            .enumerate()
-            .map(|(ordinal, shape)| {
+            .map(|shape| {
                 shape
                     .as_ref()
-                    .map(|shape| self.evaluate(ShapeSlot::Result(ordinal), shape, dimensions))
+                    .map(|shape| Self::shape(shape, &values))
                     .transpose()
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1208,7 +1155,6 @@ impl LogicalEntry {
                     _ => None,
                 })
                 .collect(),
-            evaluated: Default::default(),
         }
     }
 
@@ -2187,7 +2133,7 @@ impl SemanticFunction {
         &self,
         primitive: &PrimitiveId,
         operands: &[SemanticValueId],
-    ) -> Option<Arc<crate::reference_math::ReferenceRecipe>> {
+    ) -> Option<&'static crate::reference_math::ReferenceRecipe> {
         semantic_scalar_recipe(primitive, operands.iter().map(|id| &self.value(*id).ty))
     }
     pub(crate) fn has_failure_events(&self) -> bool {
@@ -2225,7 +2171,7 @@ impl SemanticFunction {
 pub(crate) fn semantic_scalar_recipe<'a>(
     primitive: &PrimitiveId,
     operands: impl IntoIterator<Item = &'a SemanticType>,
-) -> Option<Arc<crate::reference_math::ReferenceRecipe>> {
+) -> Option<&'static crate::reference_math::ReferenceRecipe> {
     let operation = crate::reference_math::scalar_operation(primitive)?;
     let operands = operands.into_iter().collect::<Vec<_>>();
     let mixed_index = matches!(primitive, PrimitiveId::Binary(_))

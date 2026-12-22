@@ -108,8 +108,7 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(60);
 /// whose order and types are the stored bytes' layout.
 fn key<P: Probes>(identity: &Identity, revision: u32) -> ArtifactKey {
     let identity = postcard::to_allocvec(identity).expect("an executor identity serializes");
-    let layout = P::PROBES.iter().map(|(name, kind)| format!("{name}:{kind:?}")).collect::<Vec<_>>().join(";");
-    ArtifactKey::of(&[NAMESPACE.as_bytes(), &revision.to_le_bytes(), layout.as_bytes(), &identity])
+    seismic_native_target::probe_artifact_key::<P>(&identity, revision)
 }
 
 /// What `store` holds of the probes of the executor of `identity`: each
@@ -161,6 +160,68 @@ pub fn has_unrun(
         | seismic_topology::ExecutorSelector::Metal { .. }
         | seismic_topology::ExecutorSelector::Cuda { .. } => false,
     }
+}
+
+/// The floor-refusal diagnostic when `store` already holds a failed or
+/// unanswerable floor-gating probe result for `info` at its backend's current
+/// probe revision, or `None` when no floor probe has failed. Opens no device
+/// and runs no probes.
+///
+/// Used by assessment/measurement scheduling so a floor-disqualified GPU on a
+/// multi-GPU host transitions immediately to `Measurements::Unavailable`
+/// instead of staying `Pending` and deadlocking measurement of healthy peers
+/// (#757).
+pub fn floor_failure(
+    topology: &seismic_topology::DeviceTopology,
+    info: &seismic_topology::Executor,
+    store: &dyn ArtifactStore,
+) -> Option<String> {
+    match info.selector() {
+        #[cfg(not(target_os = "macos"))]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => {
+            let identity = topology.executor_identity(info.id())?;
+            let subgroup_lanes = match info.properties() {
+                Some(seismic_lang::device::DeviceProperties::Vulkan(props)) => {
+                    Some(props.subgroup_width.get())
+                }
+                _ => None,
+            };
+            seismic_vulkan::stored_floor_probe_failure(
+                store,
+                &identity,
+                info.name(),
+                info.driver(),
+                subgroup_lanes,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => None,
+        seismic_topology::ExecutorSelector::HostCpu
+        | seismic_topology::ExecutorSelector::Metal { .. }
+        | seismic_topology::ExecutorSelector::Cuda { .. } => None,
+    }
+}
+
+/// Record Vulkan probe results in `store` under the current revision for
+/// `identity` (test helper avoiding key-layout duplication outside `probes`).
+#[doc(hidden)]
+#[cfg(not(target_os = "macos"))]
+pub fn store_vulkan_for_test(
+    store: &dyn ArtifactStore,
+    identity: &Identity,
+    results: &[(&str, ProbeResult<u64>)],
+) {
+    let mut probed = seismic_vulkan::Probed::default();
+    for (name, result) in results {
+        probed
+            .record(name, result.clone())
+            .unwrap_or_else(|error| panic!("invalid Vulkan probe `{name}`: {error}"));
+    }
+    store.put(
+        NAMESPACE,
+        &key::<seismic_vulkan::Probed>(identity, seismic_vulkan::probe::REVISION),
+        &postcard::to_allocvec(&probed).expect("probe results serialize"),
+    );
 }
 
 /// One probe's run that kept nothing, which the next job runs again.
@@ -479,7 +540,7 @@ mod tests {
         let program = directory.join("probe");
         std::fs::write(
             &program,
-            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  float16_arithmetic) echo probing; echo 'answer 1' ;;\n  logical_subgroup_ops) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  float16_arithmetic) echo probing; echo 'answer 1' ;;\n  logical_subgroup_ops) echo probing; echo 'answer 1' ;;\n  shader_fma_32) echo probing; echo 'answer 1' ;;\n  maximal_reconvergence) echo probing; echo 'answer 1' ;;\n  compute_numerics) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -497,10 +558,13 @@ mod tests {
         assert_eq!(kept[0], ("rte_32_division", ProbeResult::Answer(1)));
         assert_eq!(kept[1], ("float16_arithmetic", ProbeResult::Answer(1)));
         assert_eq!(kept[2], ("logical_subgroup_ops", ProbeResult::Answer(1)));
-        assert_eq!(kept[3], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
-        assert!(matches!(&kept[4], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
-        assert_eq!(kept[5], ("register_file", ProbeResult::Answer(65536)));
-        assert_eq!(first.kept[5].report, "registers: measured");
+        assert_eq!(kept[3], ("shader_fma_32", ProbeResult::Answer(1)));
+        assert_eq!(kept[4], ("maximal_reconvergence", ProbeResult::Answer(1)));
+        assert_eq!(kept[5], ("compute_numerics", ProbeResult::Answer(1)));
+        assert_eq!(kept[6], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
+        assert!(matches!(&kept[7], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
+        assert_eq!(kept[8], ("register_file", ProbeResult::Answer(65536)));
+        assert_eq!(first.kept[8].report, "registers: measured");
         assert!(matches!(&first.failures[..], [ProbeFailure::Failed { probe: "thread_registers", reason }] if reason.contains("before it began probing")));
         let probed: Probed = stored(&store, &identity, 1);
         assert_eq!(probed.unrun(), ["thread_registers"]);
@@ -601,5 +665,28 @@ mod report_truncation_tests {
             &encoded,
         );
         assert!(!has_unrun(&topology, gpu, &store));
+        assert!(floor_failure(&topology, gpu, &store).is_none());
+
+        // Storing a failed compute_numerics probe with a detailed reason surfaces it via floor_failure.
+        let mut failed = complete.clone();
+        failed
+            .record(
+                "compute_numerics",
+                ProbeResult::Unanswerable("repack planar_qs[0]: got 0x00, expected 0xab (16 mismatches)".into()),
+            )
+            .unwrap();
+        store.put(
+            NAMESPACE,
+            &key::<seismic_vulkan::Probed>(&identity, seismic_vulkan::probe::REVISION),
+            &postcard::to_allocvec(&failed).unwrap(),
+        );
+        let reason = floor_failure(&topology, gpu, &store)
+            .expect("failed compute_numerics probe must report floor_failure");
+        assert!(reason.contains("compute_numerics"), "missing probe name: {reason}");
+        assert!(
+            reason.contains("repack planar_qs[0]"),
+            "missing detailed mismatch diagnostic: {reason}"
+        );
+        assert!(floor_failure(&topology, cpu, &store).is_none());
     }
 }

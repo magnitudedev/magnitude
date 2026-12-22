@@ -278,7 +278,16 @@ Gemma 4's writes the item types of an array parameter with `map('upper')` when a
 (`"items": {"type": ["string", "null"]}`), and every request carrying such a tool failed. The
 keyword-argument validation the same upstream commit adds to other filters is not ported.
 
-Patch 0052 ports llama.cpp `5de733437bc5` to the extracted parsers, including the local
+Patch 0052 makes `trim`, `strip`, `lstrip` and `rstrip` remove Unicode whitespace and read the
+characters to remove as code points, as upstream's `b9073e548` (llama.cpp PR #33461) does. The
+extracted revision tested each byte with `isspace`, so a template that trims message text kept an
+ideographic space (U+3000), a no-break space (U+00A0) or a line separator (U+2028) at the edge of a
+message where Jinja2 removes it, and `strip` with a multi-byte character removed bytes that other
+characters share and left text that is not UTF-8. Whitespace is what Python's `str.isspace`
+accepts. The `chars=none` handling and argument validation the same upstream commit adds in
+`common/jinja/value.cpp` are not ported.
+
+Patch 0054 ports llama.cpp `5de733437bc5` to the extracted parsers, including the local
 Ergo and Inkling variants. PEG rule names use tool and parameter indices because sanitizing
 names such as `list-databases` and `list_databases` gives the same identifier. The grammar
 still matches the original names in calls.

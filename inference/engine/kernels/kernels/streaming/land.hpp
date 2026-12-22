@@ -387,6 +387,9 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
             streaming_barrier();
             if (STREAMING_GROUP(STREAMING_LAND_CLAIM) < 0)
                 break;
+            // Every thread acquires host-written staged bytes after thread 0
+            // observed HEARD/READY (streaming_barrier is threadgroup-only).
+            streaming_acquire_fence();
         }
         // The claim in hand: its entry landed, its item begun loading.
         const u32 claim = u32(STREAMING_GROUP(STREAMING_LAND_CLAIM));
@@ -408,11 +411,13 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
         if (tid == 0u) {
             const int next = streaming_atomic_add(STREAMING_AT(counters, STREAMING_LAND_CLAIMS), 1);
             const u32 next_entry = u32(next) / per_entry;
+            bool heard_advanced = false;
             if (next_entry >= known) {
                 const u32 heard_count = u32(streaming_atomic_load(STREAMING_AT(counters, STREAMING_LAND_HEARD))) >> 1;
                 if (heard_count > known) {
                     streaming_system_fence();
                     known = heard_count;
+                    heard_advanced = true;
                 }
             }
             const bool landed = next_entry < known;
@@ -421,10 +426,12 @@ STREAMING_FN void streaming_land(STREAMING_LAND_PARAM, STREAMING_SYSTEM_WORDS la
                 streaming_land_entry_cached(entries, next_entry, streaming_group);
             }
             STREAMING_GROUP(STREAMING_LAND_CLAIM) = next;
-            STREAMING_GROUP(STREAMING_LAND_LANDED) = landed ? 1 : 0;
+            STREAMING_GROUP(STREAMING_LAND_LANDED) = landed ? (heard_advanced ? 2 : 1) : 0;
         }
         streaming_barrier();
         if (STREAMING_GROUP(STREAMING_LAND_LANDED) != 0) {
+            if (STREAMING_GROUP(STREAMING_LAND_LANDED) > 1)
+                streaming_acquire_fence();
             const u32 next = u32(STREAMING_GROUP(STREAMING_LAND_CLAIM)) % per_entry;
             const u32 next_tensor = streaming_land_tensor_of(next, gate, up);
             const u32 next_lead = u32(STREAMING_GROUP(STREAMING_LAND_LEAD_GATE + int(next_tensor)));

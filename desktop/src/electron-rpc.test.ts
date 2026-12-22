@@ -27,7 +27,11 @@ describe("renderer-scoped Electron RPC", () => {
       yield* protocol.run((id, message) => Queue.offer(requests, [id, message]).pipe(Effect.asVoid)).pipe(Effect.forkScoped)
       send(session1)
       const [first] = yield* Queue.take(requests)
-      contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true })
+      contents.emit("did-navigate-in-page")
+      // The desktop blocks renderer-initiated navigation, including a dev server reload.
+      contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false })
+      send(session1)
+      expect((yield* Queue.take(requests))[0]).toBe(first)
       expect([...(yield* protocol.clientIds)]).toEqual([first])
       contents.emit("render-process-gone")
       expect(yield* protocol.disconnects.take).toBe(first)
@@ -43,7 +47,7 @@ describe("renderer-scoped Electron RPC", () => {
       expect(responses).toEqual([])
       yield* protocol.send(second, { _tag: "Pong" })
       expect(responses).toEqual([{ session: session2, message: { _tag: "Pong" } }])
-      contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false })
+      contents.emit("did-navigate")
       expect(yield* protocol.disconnects.take).toBe(second)
       send(session3)
       const [third] = yield* Queue.take(requests)
@@ -54,7 +58,7 @@ describe("renderer-scoped Electron RPC", () => {
     }).pipe(Effect.provide(makeElectronRpcServerLayer(main as unknown as IpcMain)), Effect.timeout("3 seconds"))))
     expect(main.listenerCount(DesktopRpcChannel.request)).toBe(0)
     expect(contents.listenerCount("render-process-gone")).toBe(0)
-    expect(contents.listenerCount("did-start-navigation")).toBe(0)
+    expect(contents.listenerCount("did-navigate")).toBe(0)
   })
 
   it("ignores replies queued for an earlier renderer session", async () => {

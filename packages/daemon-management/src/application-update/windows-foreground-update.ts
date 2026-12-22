@@ -7,7 +7,7 @@ import { acquireUpdateInstallationLease } from "../desktop-native/update-install
 import { recoverWindowsUpdateDirectory } from "../desktop-native/windows-update-directory"
 import { PreparedUpdateStore } from "../desktop-native/prepared-update"
 import { WindowsInstallerVerifier } from "../desktop-native/windows-update-signature"
-import { windowsInstallerFailureMessage } from "../desktop-native/windows-update-handoff"
+import { appendWindowsUpdateLog, readLastWindowsInstallerDetail, windowsInstallerFailureMessage } from "../desktop-native/windows-update-handoff"
 import { ApplicationUpdateFailed } from "./application-update"
 import { reconcilePreparedUpdate } from "./prepared-update-installation"
 
@@ -41,11 +41,16 @@ export const completeWindowsForegroundUpdate = (options: {
   return yield* Effect.gen(function* () {
     // A cwd inside the application also keeps its directory mapped during replacement.
     yield* Effect.try(() => process.chdir(tmpdir()))
+    yield* appendWindowsUpdateLog(options.dataDirectory, `invoking foreground silent installer version=${release.version} path="${archive}"`)
     const code = yield* Command.make(archive, "/S").pipe(Command.workingDirectory(tmpdir()),
       Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode)
-    if (code !== 0) return yield* new ApplicationUpdateFailed({
-      message: windowsInstallerFailureMessage(code, "The Windows installer could not finish. Retry with `magnitude update install`."),
-    })
+    yield* appendWindowsUpdateLog(options.dataDirectory, `foreground installer exited version=${release.version} code=${code}`)
+    if (code !== 0) {
+      const detail = Option.getOrUndefined(yield* readLastWindowsInstallerDetail(options.dataDirectory, release.version))
+      return yield* new ApplicationUpdateFailed({
+        message: windowsInstallerFailureMessage(code, "The Windows installer could not finish. Retry with `magnitude update install`.", detail),
+      })
+    }
     const version = (yield* Command.make(join(options.resources, "magnitude.exe"), "--version").pipe(Command.string, Effect.timeout("10 seconds"))).trim()
     if (version !== release.version) return yield* new ApplicationUpdateFailed({ message: "The installed application does not report the prepared update version. Retry the installation." })
     yield* store.complete(release)

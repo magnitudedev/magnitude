@@ -68,6 +68,7 @@ export const service: any = {
  mainPage:Atom.keepAlive(Atom.make(mainPageOf(page))),
  visit:Atom.keepAlive(Atom.make(0)),
  onboardingPending:Atom.keepAlive(Atom.make(Option.some(false))),
+ onboardingDownload:Atom.keepAlive(Atom.make(Option.none())),
  navigate:(value:string)=>Effect.sync(()=>{page=value;registry.set(service.page,value);if(value==='chat'||value==='models'||value==='connections') registry.set(service.mainPage,value)}),
  completeOnboarding:action(),addModelRequest:Atom.keepAlive(Atom.make(Option.none())),clearAddModelRequest:Effect.void,
  notices:Atom.keepAlive(Atom.make([])),dismissNotice:()=>Effect.void,quitFailed:Atom.keepAlive(Atom.make(false)),resolveQuitFailure:action(),retryService:action(),

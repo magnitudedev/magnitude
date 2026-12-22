@@ -16,7 +16,6 @@ describe("memoryLimits config schema and helpers", () => {
     expect(Option.isNone(normalizeMemoryLimitsConfig({ host: {}, vram: { reserveBytes: 0 }, devices: {} }))).toBe(true)
 
     const encoded = Schema.encodeSync(MagnitudeConfigSchema)({
-      providers: Option.none(),
       autoDownloadUpdates: Option.none(),
       pinnedVersion: Option.none(),
       appearance: Option.none(),
@@ -27,8 +26,11 @@ describe("memoryLimits config schema and helpers", () => {
       network: Option.none(),
       inference: Option.none(),
       models: Option.none(),
+      defaultChatMode: Option.none(),
       chatModelDefaults: Option.none(),
       onboarding: Option.none(),
+      recentMentions: Option.none(),
+      skills: Option.none(),
     })
     expect("memoryLimits" in encoded).toBe(false)
   })

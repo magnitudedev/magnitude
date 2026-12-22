@@ -126,6 +126,9 @@ describe("host actions", () => {
       yield* Effect.sleep("20 millis")
       expect(registry.get(session.onboardingPending)).toEqual(Option.some(true))
       expect(onboarding.current).toBe("Completed")
+      registry.set(session.completeOnboarding, Option.none())
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("chat")
     }), onboarding, models)
   })
 
@@ -148,10 +151,32 @@ describe("host actions", () => {
       yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
       expect(registry.get(session.page)).toBe("models")
       expect(loads).toEqual([])
+      expect(registry.get(session.addModelRequest)).toEqual(Option.none())
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.some(modelId))
       registry.set(models, Result.success(ready))
       yield* Effect.sleep("20 millis")
       expect(loads).toEqual([modelId])
       expect(registry.get(session.page)).toBe("chat")
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.none())
+    }), { current: "Pending" }, models, loads)
+  })
+
+  it("waits for a new download to appear and respects navigation away from Your models", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success({ ...none, models: [] }))
+    const loads: string[] = []
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      registry.set(session.completeOnboarding, Option.some(ready.models[0]!.modelId))
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.addModelRequest)).toEqual(Option.none())
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.some(ready.models[0]!.modelId))
+      registry.set(models, Result.success(downloading))
+      yield* session.navigate("connections")
+      registry.set(models, Result.success(ready))
+      yield* Effect.sleep("20 millis")
+      expect(registry.get(session.page)).toBe("connections")
+      expect(loads).toEqual([])
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.none())
     }), { current: "Pending" }, models, loads)
   })
 
@@ -163,6 +188,7 @@ describe("host actions", () => {
       yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
       registry.set(models, Result.success({ ...downloading, models: [] }))
       yield* Effect.sleep("20 millis")
+      expect(registry.get(session.onboardingDownload)).toEqual(Option.none())
       registry.set(models, Result.success(ready))
       yield* Effect.sleep("20 millis")
       expect(loads).toEqual([])
@@ -179,30 +205,46 @@ describe("host actions", () => {
     }), { current: "Pending" }, models)
   })
 
-  it("opens Models or Explore directly when onboarding exits choose Existing or Hugging Face", () => {
-    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(ready))
+  it("opens Explore when no usable model is installed", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(none))
     return withSession([], (session, registry) => Effect.gen(function* () {
-      registry.set(session.completeOnboarding, { download: Option.none(), destination: "models" })
-      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
-      expect(registry.get(session.page)).toBe("models")
-      expect(registry.get(session.addModelRequest)).toEqual(Option.none())
-
-      registry.set(session.completeOnboarding, { download: Option.none(), destination: "explore" })
+      registry.set(session.completeOnboarding, Option.none())
       yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
       expect(registry.get(session.page)).toBe("models")
       expect(registry.get(session.addModelRequest)).toEqual(Option.some({ _tag: "Search", query: "" }))
     }), { current: "Pending" }, models)
   })
 
-  it("opens Models and tracks onboardingDownload when downloading from onboarding even if another model is already ready", () => {
+  it("rechecks an early Skip when discovery finishes", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.initial())
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      registry.set(session.completeOnboarding, Option.none())
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      registry.set(models, Result.success(ready))
+      yield* Effect.sleep("20 millis")
+      expect(registry.get(session.page)).toBe("chat")
+    }), { current: "Pending" }, models)
+  })
+
+  it("keeps the explicit Hugging Face shortcut on Explore even with an installed model", () => {
+    const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(ready))
+    return withSession([], (session, registry) => Effect.gen(function* () {
+      registry.set(session.completeOnboarding, "explore")
+      yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
+      expect(registry.get(session.page)).toBe("models")
+      expect(registry.get(session.addModelRequest)).toEqual(Option.some({ _tag: "Search", query: "" }))
+    }), { current: "Pending" }, models)
+  })
+
+  it("opens Chat immediately while another model downloads if one is already ready", () => {
     const targetId = "hf:other/pick-2.gguf" as LocalModel["modelId"]
     const mixed: LocalModelsState = { ...ready, models: [...ready.models, { ...downloading.models[0]!, modelId: targetId }] }
     const models = Atom.make<Result.Result<LocalModelsState>>(Result.success(mixed))
     return withSession([], (session, registry) => Effect.gen(function* () {
-      registry.set(session.completeOnboarding, { download: Option.some(targetId), destination: "models" })
+      registry.set(session.completeOnboarding, Option.some(targetId))
       yield* Registry.getResult(registry, session.completeOnboarding, { suspendOnWaiting: true })
-      expect(registry.get(session.page)).toBe("models")
-      expect(registry.get(session.onboardingDownload)).toEqual(Option.some(targetId))
+      expect(registry.get(session.page)).toBe("chat")
     }), { current: "Pending" }, models)
   })
 
@@ -212,7 +254,7 @@ describe("host actions", () => {
       expect(registry.get(session.page)).toBe("chat")
       // Mirror OnboardingScreen unmounting immediately when onboardingPending flips false.
       const unmount = registry.mount(session.completeOnboarding)
-      registry.set(session.completeOnboarding, { download: Option.none(), destination: "models" })
+      registry.set(session.completeOnboarding, "explore")
       unmount()
       yield* Effect.sleep("20 millis")
       expect(registry.get(session.onboardingPending)).toEqual(Option.some(false))

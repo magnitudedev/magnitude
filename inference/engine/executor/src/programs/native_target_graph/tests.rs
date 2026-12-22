@@ -1568,6 +1568,106 @@ mod sinkhorn_graph_tests {
         }
     }
 
+    /// Regression stress test for GitHub Issue #723: 32 threads certifying
+    /// streamed-expert target families concurrently on Metal (exercising cold
+    /// `Module::entry_contract`, `ModuleSlot`, `scalar_recipe`, `decode_recipe`,
+    /// `integer_codes`, and parallel `certify_once_block`) complete without
+    /// spinlock stalls, panics, or deadlocks and produce identical storage
+    /// footprints across every thread.
+    #[test]
+    fn thirty_two_thread_parallel_certify_target_family_stress_is_deterministic() {
+        use crate::planning::{HostTier, Parking};
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 32;
+        let (definition, manifest) = glm_slice_b_fixture();
+        let codec = KvCodec::Dense;
+        let selection = ComponentSelection { head: false, vision: false };
+        let limits = crate::planning::fixtures::LIMITS;
+        let backend = BackendName::Metal;
+        let layout = resident_layout(ExecutionPath::Native, backend);
+        let resident = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            selection,
+            layout,
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(HostTier::Unified(Parking::InKernels)),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .unwrap();
+        let load = Arc::new(resident.with_expert_bank_at_floor(&definition, substrate).unwrap());
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = Arc::new(
+            ResourcePlanner::state_plan(
+                &definition,
+                &load,
+                PlannedMethod::Plain,
+                codec,
+                limits,
+                capacity,
+            )
+            .unwrap(),
+        );
+        let plan = Arc::new(load.program_plan(&definition, codec).unwrap());
+        let decoder = Arc::new(definition.decoder);
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let load = Arc::clone(&load);
+                let decoder = Arc::clone(&decoder);
+                let state = Arc::clone(&state);
+                let plan = Arc::clone(&plan);
+                let barrier = Arc::clone(&barrier);
+                seismic::threads::spawn("certify-stress", move || {
+                    barrier.wait();
+                    let certified = certify_target_family::<NativeGraphLayout>(
+                        backend,
+                        &load,
+                        &decoder,
+                        &state,
+                        plan.target(),
+                        limits,
+                        crate::PassLaunches::whole_chain(limits),
+                    )
+                    .expect("parallel target family certification must succeed");
+                    (
+                        certified.resources,
+                        certified.upload_regions,
+                        certified.entries.len(),
+                        certified.blocks.len(),
+                        certified.blocks.iter().map(|b| b.len()).collect::<Vec<_>>(),
+                    )
+                })
+                .expect("spawn certify stress worker")
+            })
+            .collect();
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("certification worker must not panic"))
+            .collect();
+        for pair in results.windows(2) {
+            assert_eq!(
+                pair[0], pair[1],
+                "every concurrent certification worker must produce identical certified storage"
+            );
+        }
+    }
+
     /// `ClassAxes` is derived by construction from each stage's certified
     /// symbolic draft: a split block's `Combine` stage reads only `rows` (never
     /// `segments`, `slots`, `listed`, or `scored`), and recurrent `slot_classes`

@@ -182,11 +182,20 @@ int wmain(void) {
   require(swprintf(update_file, 32768, L"%ls\\update.json", update_directory) > 0, "old record path");
   HANDLE record = CreateFileW(update_file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
   require(record != INVALID_HANDLE_VALUE, "create old cache record"); CloseHandle(record);
+  WCHAR outcome_file[4096], hold_file[4096];
+  require(swprintf(outcome_file, 4096, L"%ls\\outcome.json", update_directory) > 0, "old outcome path");
+  HANDLE outcome = CreateFileW(outcome_file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(outcome != INVALID_HANDLE_VALUE, "create old cache outcome"); CloseHandle(outcome);
+  require(swprintf(hold_file, 4096, L"%ls\\unattended-hold.json", update_directory) > 0, "old hold path");
+  HANDLE hold = CreateFileW(hold_file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  require(hold != INVALID_HANDLE_VALUE, "create old cache hold"); CloseHandle(hold);
   DWORD recovery_error = magnitude_recover_update_directory(update_directory, &retired);
   SetLastError(recovery_error);
   require(recovery_error == ERROR_SUCCESS && retired, "retire inherited cache");
   require(magnitude_prepare_private_directory(update_directory) == ERROR_SUCCESS, "replacement has private ACL");
   require(GetFileAttributesW(update_file) == INVALID_FILE_ATTRIBUTES, "old cache record cannot authorize installation");
+  require(GetFileAttributesW(outcome_file) == INVALID_FILE_ATTRIBUTES, "old cache outcome retired with cache");
+  require(GetFileAttributesW(hold_file) == INVALID_FILE_ATTRIBUTES, "old cache hold retired with cache");
   require(magnitude_recover_update_directory(update_directory, &retired) == ERROR_SUCCESS && !retired, "recovery is repeatable");
   require(RemoveDirectoryW(update_directory), "remove fresh cache");
   require(swprintf(update_link, 32768, L"%ls\\updates-retired-*", cache_parent) > 0, "retired directory pattern");
@@ -196,7 +205,51 @@ int wmain(void) {
   require(swprintf(update_directory, 32768, L"%ls\\%ls", cache_parent, found.cFileName) > 0, "retired path");
   FindClose(search);
   require(swprintf(update_file, 32768, L"%ls\\update.json", update_directory) > 0, "retired record path");
-  require(DeleteFileW(update_file) && RemoveDirectoryW(update_directory), "old cache contents preserved for explicit cleanup");
+  require(swprintf(outcome_file, 4096, L"%ls\\outcome.json", update_directory) > 0, "retired outcome path");
+  require(swprintf(hold_file, 4096, L"%ls\\unattended-hold.json", update_directory) > 0, "retired hold path");
+  require(DeleteFileW(update_file) && DeleteFileW(outcome_file) && DeleteFileW(hold_file) && RemoveDirectoryW(update_directory),
+    "old cache contents preserved for explicit cleanup");
+
+  /* When running elevated, legacy updates/ directories created before explicit user-owner SDDLs carry
+   * Owner=BUILTIN\Administrators with an inherited {user, SYSTEM, Administrators} DACL. Recovery must
+   * retire them cleanly while strict prepare_private_directory still rejects non-user-owned protected dirs. */
+  SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+  PSID admins_sid = NULL;
+  BOOL is_elevated_admin = FALSE;
+  if (AllocateAndInitializeSid(&nt_authority, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+      0, 0, 0, 0, 0, 0, &admins_sid)) {
+    if (CheckTokenMembership(NULL, admins_sid, &is_elevated_admin) && is_elevated_admin) {
+      require(swprintf(update_directory, 32768, L"%ls\\updates", cache_parent) > 0, "admin inherited cache path");
+      SECURITY_DESCRIPTOR admin_owner_sd;
+      require(InitializeSecurityDescriptor(&admin_owner_sd, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorOwner(&admin_owner_sd, admins_sid, FALSE), "set admin inherited cache owner");
+      SECURITY_ATTRIBUTES admin_owner_attr = { sizeof(admin_owner_attr), &admin_owner_sd, FALSE };
+      require(CreateDirectoryW(update_directory, &admin_owner_attr), "create admin-owned inherited cache");
+      require(swprintf(outcome_file, 4096, L"%ls\\outcome.json", update_directory) > 0, "admin cache outcome path");
+      HANDLE admin_rec = CreateFileW(outcome_file, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+      require(admin_rec != INVALID_HANDLE_VALUE, "create admin cache outcome"); CloseHandle(admin_rec);
+      retired = FALSE;
+      recovery_error = magnitude_recover_update_directory(update_directory, &retired);
+      SetLastError(recovery_error);
+      require(recovery_error == ERROR_SUCCESS && retired, "retire admin-owned inherited cache with outcome.json");
+      require_acl_principals(update_directory, TRUE, TRUE, TRUE, TRUE, "replacement admin-recovered cache is user-owned and protected");
+      require(RemoveDirectoryW(update_directory), "remove replacement admin-recovered cache");
+      HANDLE admin_search = FindFirstFileW(update_link, &found);
+      require(admin_search != INVALID_HANDLE_VALUE, "retired admin cache retained separately");
+      require(swprintf(update_directory, 32768, L"%ls\\%ls", cache_parent, found.cFileName) > 0, "retired admin cache path");
+      FindClose(admin_search);
+      require(swprintf(outcome_file, 4096, L"%ls\\outcome.json", update_directory) > 0, "retired admin outcome path");
+      require(DeleteFileW(outcome_file) && RemoveDirectoryW(update_directory), "clean retired admin cache");
+
+      require(swprintf(update_directory, 32768, L"%ls\\admin-protected", cache_parent) > 0, "admin protected dir path");
+      require(CreateDirectoryW(update_directory, &admin_owner_attr), "create admin protected dir");
+      acl(update_directory, private_directory, TRUE);
+      require(magnitude_prepare_private_directory(update_directory) != ERROR_SUCCESS,
+        "strict private directory validation still rejects BUILTIN\\Administrators owner");
+      require(RemoveDirectoryW(update_directory), "clean admin protected dir");
+    }
+    FreeSid(admins_sid);
+  }
   require(RemoveDirectoryW(cache_parent), "remove cache fixture parent");
 
   acl(lock_path, everyone, TRUE);

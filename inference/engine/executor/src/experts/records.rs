@@ -495,6 +495,15 @@ impl BankRecords {
         }
     }
 
+    /// Map `expert` to `record`, strictly from `from` on (`StampedMap::map`),
+    /// never pulling `MAP_FROM` back below `from` into already-submitted steps
+    /// on boundary-parked backends (Vulkan).
+    fn map_strict(&self, (layer, expert): Staged, record: usize, from: MapStep) {
+        if let Some(maps) = self.maps() {
+            maps[layer].map(expert, record, from);
+        }
+    }
+
     fn unmap(&self, (layer, expert): Staged, until: UnmapStep) {
         if let Some(maps) = self.maps() {
             maps[layer].unmap(expert, until);
@@ -598,6 +607,12 @@ impl BankRecords {
         self.maps().map_or(0, |maps| maps[layer].view().from(expert))
     }
 
+    /// The `StampedMap` `UNTIL` step currently stored for `(layer, expert)`
+    /// (`0` when the bank has no device maps).
+    pub fn map_until(&self, layer: usize, expert: usize) -> Step {
+        self.maps().map_or(0, |maps| maps[layer].view().until(expert))
+    }
+
     /// Immediately reclaim an already-served `Record::Held` slot in `group`
     /// (zero D2H write-back, caller verified `steps.served(from, until, v_layer, progress)`
     /// and `can_reuse(record)`) directly into `Record::DemandLanding { staged, borrowed_stage: false }`.
@@ -691,8 +706,13 @@ impl BankRecords {
         if self.layers[staged.0].1[staged.1].is_some() || self.placing.contains(&staged) {
             return false;
         }
+        let from = from(staged.0);
         self.hold(staged, record);
-        self.map(staged, record, from(staged.0).into());
+        if from.is_strict() {
+            self.map_strict(staged, record, from.into());
+        } else {
+            self.map(staged, record, from.into());
+        }
         true
     }
 
@@ -1430,7 +1450,12 @@ impl BankRecords {
             })
             .collect::<Vec<_>>();
         for &(staged, record, _) in &promoted {
-            self.map(staged, record, from(staged.0).into());
+            let from = from(staged.0);
+            if from.is_strict() {
+                self.map_strict(staged, record, from.into());
+            } else {
+                self.map(staged, record, from.into());
+            }
         }
         promoted.into_iter().map(|(staged, record, tier)| (staged, bank_record(record), tier)).collect()
     }
@@ -1519,9 +1544,14 @@ impl BankRecords {
         }
         // The maps alone under the steps' lock.
         if !mapped.is_empty() {
+            let strict = steps.boundary_parked();
             steps.unbegun(|at| {
                 for &(staged, record) in &mapped {
-                    self.map(staged, record, at.into());
+                    if strict {
+                        self.map_strict(staged, record, at.into());
+                    } else {
+                        self.map(staged, record, at.into());
+                    }
                 }
             });
         }

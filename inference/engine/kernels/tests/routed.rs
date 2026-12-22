@@ -10135,11 +10135,54 @@ fn streaming_landing_counters_use_atomic_device_protocol() {
         "streaming_atomic_max",
         "streaming_atomic_exchange",
         "STREAMING_LAND_WAITER_PEEK",
+        "streaming_acquire_fence();",
     ] {
         assert!(land.contains(required), "streaming/land.hpp missing {required}");
     }
+    assert!(
+        land.matches("streaming_acquire_fence();").count() >= 2,
+        "streaming/land.hpp must run per-thread streaming_acquire_fence() on both LANDED == 0 and LANDED != 0 paths"
+    );
     for forbidden in ["streaming_device_add", "streaming_device_cas"] {
         assert!(!land.contains(forbidden), "streaming/land.hpp must not use {forbidden}");
+    }
+    let metal_land = strip_line_comments(include_str!("../kernels/metal/lib/streaming/land.h"));
+    assert!(
+        metal_land.contains("slab::region<uchar, slab::space<true>>(land.destination[tensor], ulong(to))"),
+        "metal/lib/streaming/land.h must pass destination[to] through slab::space<true> without stripping coherency"
+    );
+    assert!(
+        !metal_land.contains("reinterpret_cast<device uchar *>(slab::address<slab::space<true>>"),
+        "metal/lib/streaming/land.h must not strip volatile coherent(system) off destination[to]"
+    );
+    let metal_window = strip_line_comments(include_str!("../kernels/metal/lib/streaming/window.h"));
+    assert!(
+        metal_window.contains("element::SystemOut<Destination>")
+            && metal_window.contains("element::system_out_over_scratch<Destination>"),
+        "metal/lib/streaming/window.h must write dense landed records via element::SystemOut"
+    );
+    assert!(
+        metal_window.contains("slab::space<true>::template pointer<uchar>"),
+        "metal/lib/streaming/window.h must preserve slab::space<true> for packed landed records"
+    );
+    let top_rows = strip_line_comments(include_str!("../kernels/metal/readout_top_rows.metal"));
+    assert!(
+        top_rows.contains("coherent(device) device atomic_uint *bounds"),
+        "metal/readout_top_rows.metal must qualify `bounds` with `coherent(device)`"
+    );
+    assert!(
+        top_rows.contains("atomic_fetch_add_explicit(&bounds[")
+            && top_rows.contains("atomic_exchange_explicit(&bounds["),
+        "metal/readout_top_rows.metal must read and reset `bounds` via coherent RMWs"
+    );
+    for forbidden in [
+        "atomic_load_explicit(&bounds[",
+        "atomic_store_explicit(&bounds[",
+    ] {
+        assert!(
+            !top_rows.contains(forbidden),
+            "metal/readout_top_rows.metal must use coherent RMWs on `bounds`, not `{forbidden}`"
+        );
     }
 }
 
@@ -21599,4 +21642,347 @@ fn routed_route_streamed_plain_input_zero_shared_matches_interpreter() {
     assert_eq!(read_i32(&sources), ref_sources, "S=0 plain-input GPU sources match interpreter");
     assert_eq!(read_i32(&routing), ref_routing, "S=0 plain-input GPU routing matches interpreter");
     assert_eq!(read_i32(&land_grid), ref_grid, "S=0 plain-input GPU land_grid matches interpreter");
+}
+
+/// Every Metal `arrive::last` kernel declares its arrival counter as
+/// `arrive::coherent_device<atomic_uint>`, and `routed_route_streamed.metal`
+/// publishes and reads `normalized_cells` across threadgroups via
+/// `element::coherent_device` (never raw non-coherent device pointers) with a
+/// device+threadgroup barrier before reading `land_grid[0]` / `sources`.
+#[test]
+fn metal_routed_route_streamed_uses_coherent_device_publication() {
+    let strip_line_comments = |src: &str| -> String {
+        src.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let streamed = strip_line_comments(include_str!("../kernels/metal/routed_route_streamed.metal"));
+    for required in [
+        "arrive::coherent_device<atomic_uint> arrivals [[buffer(SEISMIC_BUFFER_SCRATCH_ARRIVALS)]]",
+        "#define PROJECTION_ORDERED_PUB_OUT element::coherent_device(element::Out<Act>(normalized_cells))",
+        "const auto norm_in = element::coherent_device(element::Out<Act>(normalized_cells));",
+        "streaming_device_barrier();",
+    ] {
+        assert!(
+            streamed.contains(required),
+            "metal/routed_route_streamed.metal missing `{required}`"
+        );
+    }
+    assert!(
+        !streamed.contains("reinterpret_cast<device const typename Act::storage *>(normalized_cells)"),
+        "metal/routed_route_streamed.metal must not read `normalized_cells` through a non-coherent device pointer"
+    );
+    for (entry, raw) in [
+        ("metal/routed_route_streamed.metal", include_str!("../kernels/metal/routed_route_streamed.metal")),
+        ("metal/routed_select_streamed.metal", include_str!("../kernels/metal/routed_select_streamed.metal")),
+        ("metal/routed_route.metal", include_str!("../kernels/metal/routed_route.metal")),
+        ("metal/routed_route_shared.metal", include_str!("../kernels/metal/routed_route_shared.metal")),
+        ("metal/routed_select.metal", include_str!("../kernels/metal/routed_select.metal")),
+        ("metal/routed_down.metal", include_str!("../kernels/metal/routed_down.metal")),
+        ("metal/routed_output.metal", include_str!("../kernels/metal/routed_output.metal")),
+        ("metal/stream_mix_down.metal", include_str!("../kernels/metal/stream_mix_down.metal")),
+        ("metal/delta_product_step.metal", include_str!("../kernels/metal/delta_product_step.metal")),
+        ("metal/delta_product_step_convolved.metal", include_str!("../kernels/metal/delta_product_step_convolved.metal")),
+        ("metal/gated_delta_step.metal", include_str!("../kernels/metal/gated_delta_step.metal")),
+        ("metal/gated_delta_step_convolved.metal", include_str!("../kernels/metal/gated_delta_step_convolved.metal")),
+        ("metal/kimi_delta_step.metal", include_str!("../kernels/metal/kimi_delta_step.metal")),
+    ] {
+        let src = strip_line_comments(raw);
+        assert!(
+            !src.contains("device atomic_uint *arrivals"),
+            "{entry} must declare `arrivals` as `arrive::coherent_device<atomic_uint>`, not plain `device atomic_uint *`"
+        );
+        assert!(
+            src.contains("arrive::coherent_device<atomic_uint> arrivals"),
+            "{entry} missing `arrive::coherent_device<atomic_uint> arrivals`"
+        );
+    }
+}
+
+/// GPU regression for cross-threadgroup coherency of inline CPU siting
+/// (`SEISMIC_DIM_SF > 0`) in `routed_route_streamed`: TG 0 publishes
+/// `normalized_cells` while another TG (across `E = 256` ordered router tiles)
+/// can win `arrive::last` and copy `normalized_cells` into `site_rows`. Every
+/// `site_rows` element must match the published `normalized` rows bit-for-bit
+/// across repeated steps, slots, `sited` modes, and single/multi-row launches.
+#[test]
+fn metal_routed_route_streamed_inline_cpu_siting_publishes_coherent_site_rows() {
+    let Some(device) = streaming_device() else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (f32_el, bf16_el, i32_el) = (seismic::Element::f32(), seismic::Element::bf16(), seismic::Element::i32());
+    let zeros = |element, shape: &[u64]| seismic::Tensor::zeros(&charges, element, shape).unwrap();
+    let words = |shape: &[u64]| shared_i32(&device, shape, &vec![0; shape.iter().product::<u64>() as usize]);
+
+    let (h, e, k, s, sf) = (512u64, 256u64, 8u64, 64u64, 4u64);
+    let (hu, eu, su) = (h as usize, e as usize, s as usize);
+    let norm_vals: Vec<f32> = (0..hu).map(|i| 0.75 + 0.5 * ((i % 17) as f32 / 16.0)).collect();
+    let router_vals: Vec<f32> = (0..eu * hu)
+        .map(|i| {
+            let exp = i / hu;
+            let col = i % hu;
+            (((exp * 31 + col * 17) % 29) as f32 - 14.0) * 0.015
+        })
+        .collect();
+    let shared_router_vals: Vec<f32> = (0..hu).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+    let shared_w_vals: Vec<f32> = (0..su * hu).map(|i| ((i % 11) as f32 - 5.0) * 0.01).collect();
+
+    let norm = bf16_tensor(&device, &[h], &norm_vals);
+    let router = bf16_tensor(&device, &[e, h], &router_vals);
+    let shared_router = f32_tensor(&device, &[h], &shared_router_vals);
+    let shared_gate = bf16_tensor(&device, &[s, h], &shared_w_vals);
+    let shared_up = bf16_tensor(&device, &[s, h], &shared_w_vals);
+    // All experts unheld in device map, all held in host tier -> misses are
+    // tier-held (`land_grid[0] == 0`), and priced policy assigns them to CPU.
+    let map = shared_i32(&device, &[e, constants::MAP_WORDS], &vec![0i32; eu * constants::MAP_WORDS as usize]);
+    let tier = shared_i32(&device, &[e], &(0..eu as i32).collect::<Vec<_>>());
+    let mut policy_words = vec![0i32; constants::POLICY_WORDS as usize];
+    policy_words[constants::POLICY_PRICED as usize] = 1;
+    policy_words[constants::POLICY_CPU_NS as usize] = 1;
+    policy_words[constants::POLICY_LINK_NS as usize] = 1_000_000;
+    policy_words[constants::POLICY_HIT_NS as usize] = 1_000_000;
+    let policy = shared_i32(&device, &[constants::POLICY_WORDS], &policy_words);
+
+    let entry = routed_route_streamed::native_entry_with(routed_route_streamed::Elements {
+        NW: bf16_el,
+        RW: bf16_el,
+        SRW: f32_el,
+        SGW: bf16_el,
+        SUW: bf16_el,
+        A: bf16_el,
+    });
+    let imp = entry.offered(&device).unwrap().unwrap();
+    let statics = imp.statics.iter().fold(seismic::NativeSpecialization::new(), |spec, name| {
+        let val = [("H", h), ("PT", 1), ("NM", h), ("E", e), ("K", k), ("S", s), ("ES", 0), ("TM", e)]
+            .into_iter()
+            .find(|(cand, _)| *cand == name.as_str())
+            .unwrap()
+            .1;
+        spec.with_static(name.clone(), val)
+    });
+    let kernel = entry.prepare(&device, &imp.default_specialization(&statics).unwrap()).unwrap();
+
+    for &(m, sited) in &[(1u64, 1i32), (1u64, 2i32), (4u64, 1i32), (4u64, 2i32)] {
+        let mu = m as usize;
+        let choices = m * k;
+        let table = SlotTable::file(FLIGHT, choices);
+        let routing_words = constants::ROUTING_WORDS(choices);
+        let sr = (constants::SITE_ENTRY(choices) + 1) & !1;
+        let mut routes = zeros(i32_el, &[m, k]);
+        let mut scores = zeros(f32_el, &[m, k]);
+        let mut file = words(&table.extents());
+        let mut sources = zeros(i32_el, &[constants::SOURCE_ROWS, m, k]);
+        let mut routing = words(&[FLIGHT, routing_words]);
+        let mut keys = key_records(&device, e);
+        let mut front_ring = words(&[constants::HINT_ENTRY(choices)]);
+        let mut land_grid = shared_i32(&device, &[3], &[9; 3]);
+        let mut site = words(&[sf, sr]);
+        // Seed `site_rows` with sentinel NaNs so any skipped/stale write fails loudly.
+        let sentinel: Vec<u8> = vec![f32::NAN; (sf * constants::VERIFY_ROWS * h) as usize]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut site_rows = shared_bytes(&device, f32_el, &[sf, constants::VERIFY_ROWS, h], &sentinel);
+
+        for step_idx in 1u64..=16u64 {
+            let residual_vals: Vec<f32> = (0..mu * hu)
+                .map(|i| {
+                    let r = i / hu;
+                    let c = i % hu;
+                    let phase = ((step_idx as usize * 131 + r * 53 + c * 7) % 199) as f32 - 99.0;
+                    phase * 0.03125 + (step_idx as f32) * 0.01
+                })
+                .collect();
+            let step = i32_tensor(&device, &[constants::STEP_WORDS], &step_words(step_idx));
+            let normalized = kernel
+                .call(&charges, routed_route_streamed::Args {
+                    residual: &f32_tensor(&device, &[m, h], &residual_vals),
+                    norm: &norm,
+                    router: &router,
+                    shared_router: &shared_router,
+                    shared_gate: &shared_gate,
+                    shared_up: &shared_up,
+                    routes: &mut routes,
+                    scores: &mut scores,
+                    eps: 1e-6,
+                    normalize: 1,
+                    expert_scale: &absent(&device),
+                    map: &map,
+                    tier: &tier,
+                    policy: &policy,
+                    sited,
+                    step: &step,
+                    file: &mut file,
+                    sources: &mut sources,
+                    routing: &mut routing,
+                    keys: &mut keys,
+                    front: &mut front_ring,
+                    land_grid: &mut land_grid,
+                    land_groups: LANDING,
+                    site: &mut site,
+                    site_rows: &mut site_rows,
+                })
+                .unwrap()
+                .r0;
+
+            let norm_f32 = read_bf16(&normalized);
+            let all_site_rows = read_f32(&site_rows);
+            let all_site = read_i32(&site);
+            let slot = (step_idx % sf) as usize;
+            let sru = sr as usize;
+            let req_lo = all_site[slot * sru + constants::SLOT_REQUEST as usize] as u32 as u64;
+            let req_hi = all_site[slot * sru + constants::SLOT_REQUEST as usize + 1] as u32 as u64;
+            let req_q = req_lo | (req_hi << 32);
+            let count = all_site[slot * sru + constants::SITE_COUNT as usize];
+            assert_eq!(req_q, step_idx, "m={m} sited={sited} step={step_idx}: site request sequence");
+            assert!(count > 0, "m={m} sited={sited} step={step_idx}: expected CPU-sited entries, got {count}");
+
+            let slot_base = slot * (constants::VERIFY_ROWS as usize) * hu;
+            for r in 0..mu {
+                for c in 0..hu {
+                    let expected = norm_f32[r * hu + c];
+                    let actual = all_site_rows[slot_base + r * hu + c];
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "m={m} sited={sited} step={step_idx} slot={slot} row={r} col={c}: site_rows={actual} ({:#010x}) != normalized={expected} ({:#010x})",
+                        actual.to_bits(),
+                        expected.to_bits(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Regression for Issue #716: verify Vulkan `routed_output` parity between
+/// `{"GATHERED": 0, "LANES": 32, "ROWS": 1, "SIMDGROUPS": 8}` and
+/// `{"GATHERED": 1, "LANES": 32, "ROWS": 1, "SIMDGROUPS": 8}` at `M = 8`
+/// (`bf16` activations) across `nvfp4g16a4f`, `nvfp4g16`, `iq4xs`, and `q4k`.
+#[test]
+fn vulkan_routed_output_gathered0_vs_gathered1_m8_nvfp4_and_iq4xs_parity() {
+    let Some(device) = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let bf16 = seismic::Element::bf16();
+    let (m, h, e, k, f, s) = (8u64, 512u64, 16u64, 8u64, 512u64, 512u64);
+
+    // Build Zipf-skewed routes across M=8 so GATHERED=1 exercises multi-row
+    // reuse slices alongside single-row experts and the M=8 shared expert.
+    let mut route_vals = Vec::with_capacity((m * k) as usize);
+    for row in 0..m {
+        for choice in 0..k {
+            route_vals.push(((row * 2 + choice) % e) as i32);
+        }
+    }
+    let routes = i32_tensor(&device, &[m, k], &route_vals);
+    let scores = f32_tensor(
+        &device,
+        &[m, k],
+        &(0..(m * k) as usize)
+            .map(|i| 0.05 + 0.02 * ((i % 7) as f32))
+            .collect::<Vec<_>>(),
+    );
+    let coeff = f32_tensor(
+        &device,
+        &[m],
+        &(0..m as usize).map(|i| 0.4 + 0.05 * i as f32).collect::<Vec<_>>(),
+    );
+    let residual = f32_tensor(
+        &device,
+        &[m, h],
+        &(0..(m * h) as usize)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.02)
+            .collect::<Vec<_>>(),
+    );
+    let expert_product = bf16_tensor(
+        &device,
+        &[m, k, f],
+        &(0..(m * k * f) as usize)
+            .map(|i| (((i * 29 + 11) % 97) as f32 - 48.0) * 0.03)
+            .collect::<Vec<_>>(),
+    );
+    let shared_product = bf16_tensor(
+        &device,
+        &[m, s],
+        &(0..(m * s) as usize)
+            .map(|i| (((i * 43 + 7) % 89) as f32 - 44.0) * 0.03)
+            .collect::<Vec<_>>(),
+    );
+    let no_inject = f32_tensor(&device, &[m, 0], &[]);
+    let no_norm = bf16_tensor(&device, &[0], &[]);
+    let sources = no_sources(&device, m, k);
+
+    for repr in ["nvfp4g16a4f", "nvfp4g16", "iq4xs", "q4k"] {
+        let (edw, edw_bytes, _) = packed_planes(&device, repr, &[e, h, f], 9101);
+        let (sdw, sdw_bytes, _) = packed_planes(&device, repr, &[h, s], 9102);
+        let expert_down = seismic::Tensor::from_host(&charges, edw, &[e, h, f], &edw_bytes).unwrap();
+        let shared_down = seismic::Tensor::from_host(&charges, sdw, &[h, s], &sdw_bytes).unwrap();
+        let tier_down = no_tier(&expert_down);
+
+        let run = |gathered: u64| {
+            let out = declared::prepared(
+                &device,
+                &routed_output::native_entry_with(routed_output::Elements {
+                    A: bf16,
+                    EDW: edw,
+                    SDW: sdw,
+                    NW: bf16,
+                }),
+                &decode_specialization::<routed_output::Entry>(
+                    &device,
+                    &[("H", h), ("K", k), ("F", f), ("S", s), ("SN", 1), ("IN", 0)],
+                    &[
+                        ("GATHERED", gathered),
+                        ("LANES", 32),
+                        ("ROWS", 1),
+                        ("SIMDGROUPS", 8),
+                    ],
+                ),
+            )
+            .unwrap()
+            .call(&charges, routed_output::Args {
+                residual: &residual,
+                inject: &no_inject,
+                expert_product: &expert_product,
+                shared_product: &shared_product,
+                routes: &routes,
+                sources: &sources,
+                scores: &scores,
+                coefficient: &coeff,
+                expert_down: &expert_down,
+                tier_down: &tier_down,
+                shared_down: &shared_down,
+                operand_norm: &no_norm,
+                operand_epsilon: 0.0,
+            })
+            .unwrap()
+            .value;
+            read_f32(&out)
+        };
+
+        let g0 = run(0);
+        let g1 = run(1);
+        assert!(g0.iter().all(|v| v.is_finite()), "{repr}: GATHERED=0 non-finite");
+        assert!(g1.iter().all(|v| v.is_finite()), "{repr}: GATHERED=1 non-finite");
+
+        let mut err_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&a, &b) in g0.iter().zip(&g1) {
+            let d = f64::from(a) - f64::from(b);
+            err_sq += d * d;
+            ref_sq += f64::from(b) * f64::from(b);
+        }
+        let rel_rms = (err_sq / ref_sq.max(1e-30)).sqrt();
+        assert!(
+            rel_rms <= 1e-5,
+            "{repr} M=8 routed_output GATHERED=0 vs GATHERED=1 (LANES=32, ROWS=1, SIMDGROUPS=8) rel_rms={rel_rms:.6}"
+        );
+    }
 }

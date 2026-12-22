@@ -2792,6 +2792,64 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// [`MEMORY_TRACE`], of the one estimate the judgment reads, and each
     /// bank holding in the store with what it holds and its derived target
     /// (`experts::derived::derive`, as the bank follows it).
+    /// Like [`Self::read_memory`], taking `bindings` when between flights
+    /// (`ReliefBoundary::Idle`): before answering a device memory shortage
+    /// that would detach `IdleClass` (`CacheKind::GraphSlots`), evict retained
+    /// `CacheKind::Prefix`, or preempt requests, yields any resident
+    /// runtime-yieldable optional drafter first.
+    pub fn read_memory_at_boundary(
+        &mut self,
+        bindings: Option<&mut StateBindings>,
+        after_idle: bool,
+        evictable: &std::collections::BTreeSet<RequestId>,
+    ) -> Result<MemoryReading, DomainError> {
+        let boundary = if bindings.is_some() {
+            crate::memory::ledger::ReliefBoundary::Idle
+        } else {
+            crate::memory::ledger::ReliefBoundary::InFlight
+        };
+        let began = Instant::now();
+        {
+            let probe = self.memory_probe();
+            if !probe.read(self.family.expert_bank(), after_idle) {
+                tracing::debug!(target: MEMORY_TRACE, "memory read deferred: a change of ours stood beside the sample");
+                return Ok(MemoryReading::Beside);
+            }
+        }
+        if let Some(bindings) = bindings {
+            if self.drafter_is_runtime_yieldable()
+                && self
+                    .resources
+                    .ledgers()
+                    .device()
+                    .shortage_would_evict_graph_slots_or_prefix(evictable)
+            {
+                let _ = self.yield_drafter_under_pressure(bindings, "memory shortage")?;
+            }
+        }
+        let cost = began.elapsed();
+        let generation = self.memory_generation();
+        let mut target_error = None;
+        let probe = self.memory_probe();
+        drop(probe.answer(evictable, boundary, || match self.family.expert_bank() {
+            Some(bank) => match self.derived_targets(bank) {
+                Ok(targets) => targets,
+                Err(error) => {
+                    target_error = Some(error);
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        }));
+        if let Some(error) = target_error {
+            return Err(error);
+        }
+        let response = self.answered.borrow_mut().owed.take();
+        Ok(MemoryReading::Read(MemoryRead { cost, generation, response }))
+    }
+
+    /// Read memory at an owner's event (`after_idle` after an idle gap) and
+    /// answer any real shortage at `boundary`.
     pub fn read_memory(
         &self,
         after_idle: bool,
@@ -3749,6 +3807,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             ReservationLane::Target => false,
         };
         if !needs_bind {
+            if lane == ReservationLane::Head {
+                self.drafter_yield.clear_restore_bank_reclaim();
+            }
             return Ok(());
         }
         // Binding or restoring an optional component (host-RAM H2D copy, disk
@@ -3825,6 +3886,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         available_room,
                     )
                     .map_err(DomainError::Input)?;
+                    let head_demand = self
+                        .family
+                        .bound_head_demand(self.group_places().get())
+                        .map_or(0, |demand| demand.device);
+                    self.reclaim_bank_growth_for_drafter_restore(
+                        bytes
+                            .saturating_add(constants)
+                            .saturating_add(head_demand),
+                    );
                     // Claim both weights and binding constants before consuming
                     // `parked` so a capacity refusal leaves `parked` intact for
                     // retry after opposing-component eviction or bank relief.
@@ -3912,6 +3982,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     if bound.is_err() {
                         self.head_component.unload();
                     } else {
+                        self.drafter_yield.clear_restore_bank_reclaim();
                         tracing::info!(
                             bytes,
                             restore_ms = restore_began.elapsed().as_secs_f64() * 1000.0,
@@ -3920,10 +3991,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     }
                     return bound;
                 }
-                let loader = self
-                    .head_component
-                    .loader()
-                    .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
+                let head_weights = self.execution.resources().bytes().head_weights;
+                let head_upload_peak = self.execution.load().head_upload_peak_bytes();
                 let available_room = Some(
                     self.memory
                         .borrow()
@@ -3931,20 +4000,40 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                         .room_after(self.resources.ledgers())
                         .device
                         .room()
-                        .saturating_sub(self.execution.resources().bytes().head_weights),
+                        .saturating_sub(head_weights),
                 );
-                let constants = crate::planning::device_claim_bytes_for_allocations(
-                    device.backend(),
-                    loader.binding_constant_allocations().map_err(DomainError::Input)?,
-                    available_room,
-                )
-                .map_err(DomainError::Input)?;
+                let constants = {
+                    let loader = self
+                        .head_component
+                        .loader()
+                        .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
+                    crate::planning::device_claim_bytes_for_allocations(
+                        device.backend(),
+                        loader.binding_constant_allocations().map_err(DomainError::Input)?,
+                        available_room,
+                    )
+                    .map_err(DomainError::Input)?
+                };
+                let head_demand = self
+                    .family
+                    .bound_head_demand(self.group_places().get())
+                    .map_or(0, |demand| demand.device);
+                self.reclaim_bank_growth_for_drafter_restore(
+                    head_weights
+                        .saturating_add(head_upload_peak)
+                        .saturating_add(constants)
+                        .saturating_add(head_demand),
+                );
+                let loader = self
+                    .head_component
+                    .loader()
+                    .ok_or_else(|| DomainError::Input("head component is disabled".into()))?;
                 let import_started = std::time::Instant::now();
                 let (resident, fresh) = self.import_component(
                     claiming,
                     loader,
-                    self.execution.resources().bytes().head_weights,
-                    self.execution.load().head_upload_peak_bytes(),
+                    head_weights,
+                    head_upload_peak,
                 )?;
                 let bound = (|| -> Result<(), DomainError> {
                     let mut binding = self.claim_growth(
@@ -3969,8 +4058,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 })();
                 if bound.is_err() && fresh {
                     self.head_component.unload();
-                } else if bound.is_ok() && fresh {
-                    self.served.borrow_mut().drafter_import_seconds = import_started.elapsed().as_secs_f64();
+                } else if bound.is_ok() {
+                    self.drafter_yield.clear_restore_bank_reclaim();
+                    if fresh {
+                        self.served.borrow_mut().drafter_import_seconds = import_started.elapsed().as_secs_f64();
+                    }
                 }
                 bound
             }

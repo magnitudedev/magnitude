@@ -1049,35 +1049,68 @@ inline void sg_prefill_impl(
         ord += (r_hi - r_lo);
     }
 
-    if (!valid_row)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active_sg)
         return;
 
-    float total = denominator;
-    float rescale = 1.0f;
-    if (SK > 0u) {
-        const float sink_log2 = sinks[(row % SK) * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1] * LOG2E;
-        if (sink_log2 > maximum) {
-            rescale = (maximum > -1e30f) ? metal::fast::exp2(maximum - sink_log2) : 0.0f;
-            total = total * rescale + 1.0f;
-        } else if (maximum > -1e30f) {
-            total += metal::fast::exp2(sink_log2 - maximum);
-        }
-    }
-    const float inv_denom = rescale / metal::max(total, 1e-30f);
-    const ulong out_base = row * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1;
-    const ulong g_base = row * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
-    _Pragma("clang loop unroll(full)")
-    for (uint d = 0; d < DB; ++d) {
-        _Pragma("clang loop unroll(full)")
-        for (uint e = 0; e < 2u; ++e) {
-            const ulong c = ulong(d * 8u + fn + e);
-            float val = out_frag[d].thread_elements()[e] * inv_denom;
-            if (U > 0u) {
-                const float gv = element::at<activation::Act>(gate, g_base + (c % U) * SEISMIC_GATE_STRIDE_2);
-                val = gated_column(val, gv, gate_function);
+    float inv_denom = 0.0f;
+    if (valid_row) {
+        float total = denominator;
+        float rescale = 1.0f;
+        if (SK > 0u) {
+            const float sink_log2 = sinks[(row % SK) * SEISMIC_SINKS_STRIDE_0 + q_head * SEISMIC_SINKS_STRIDE_1] * LOG2E;
+            if (sink_log2 > maximum) {
+                rescale = (maximum > -1e30f) ? metal::fast::exp2(maximum - sink_log2) : 0.0f;
+                total = total * rescale + 1.0f;
+            } else if (maximum > -1e30f) {
+                total += metal::fast::exp2(sink_log2 - maximum);
             }
-            result.put(out_base + c * SEISMIC_RESULT_0_STRIDE_2, val);
         }
+        inv_denom = rescale / metal::max(total, 1e-30f);
+    }
+
+    // Stage each simdgroup's output fragments through `shared_raw` via
+    // `simdgroup_store` and publish coalesced rows to `result` (avoiding direct
+    // `thread_elements()` scattered device stores on Metal 4).
+    constexpr uint TOTAL_STAGE_BYTES = (DUAL_TILE ? 2u : 1u) * BN * PITCH * uint(sizeof(Operand));
+    constexpr uint PER_SG_FLOATS = TOTAL_STAGE_BYTES / (4u * uint(sizeof(float)));
+    constexpr uint CHUNK_DB = (PER_SG_FLOATS / 64u) < DB ? (PER_SG_FLOATS / 64u) : DB;
+    static_assert(CHUNK_DB >= 1u, "each simdgroup stages at least one 8x8 output tile");
+    threadgroup float *stage = reinterpret_cast<threadgroup float *>(shared_raw) + sg * (CHUNK_DB * 64u);
+    if (fn == 0u)
+        stage[fm] = inv_denom;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float lane_inv = (lane < 8u) ? stage[lane] : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (uint d0 = 0u; d0 < DB; d0 += CHUNK_DB) {
+        const uint chunk = metal::min(CHUNK_DB, DB - d0);
+        const uint chunk_cols = chunk * 8u;
+        _Pragma("clang loop unroll(full)")
+        for (uint dc = 0u; dc < CHUNK_DB; ++dc) {
+            if (d0 + dc < DB)
+                simdgroup_store(out_frag[d0 + dc], stage + dc * 8u, chunk_cols);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r_off = 0u; r_off < 8u; ++r_off) {
+            const float row_inv = simd_shuffle(lane_inv, ushort(r_off));
+            const ulong r = tile_row0 + ulong(sg * 8u + r_off);
+            if (r >= M)
+                continue;
+            const ulong out_base = r * SEISMIC_RESULT_0_STRIDE_0 + q_head * SEISMIC_RESULT_0_STRIDE_1;
+            const ulong g_base = r * SEISMIC_GATE_STRIDE_0 + q_head * SEISMIC_GATE_STRIDE_1;
+            threadgroup const float *src = stage + r_off * chunk_cols;
+            for (uint c = lane; c < chunk_cols; c += 32u) {
+                const ulong col = ulong(d0 * 8u + c);
+                float val = src[c] * row_inv;
+                if (U > 0u) {
+                    const float gv = element::at<activation::Act>(gate, g_base + (col % U) * SEISMIC_GATE_STRIDE_2);
+                    val = gated_column(val, gv, gate_function);
+                }
+                result.put(out_base + col * SEISMIC_RESULT_0_STRIDE_2, val);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -2051,10 +2084,15 @@ inline void sg_verify_partial_impl(
     const long part_hi = metal::min(part_lo + chunk, u_total);
 
     if (part_lo >= part_hi) {
-        if (valid_q && fn == 0u) {
-            const ulong slot = (row * (SEISMIC_DIM_KV * G) + q_head) * parts + part;
-            stats_out[slot * 2] = -INFINITY;
-            stats_out[slot * 2 + 1] = 0.0f;
+        if (lane < 8u) {
+            const ulong qi = q_start + ulong(sg * 8u + lane);
+            if (qi < total_q) {
+                const ulong qr = qi / G;
+                const ulong qh = kv_head * G + (qi % G);
+                const ulong slot = (qr * (SEISMIC_DIM_KV * G) + qh) * parts + part;
+                stats_out[slot * 2] = -INFINITY;
+                stats_out[slot * 2 + 1] = 0.0f;
+            }
         }
         return;
     }
@@ -2321,23 +2359,56 @@ inline void sg_verify_partial_impl(
         r_ord += (r_hi - r_lo);
     }
 
-    if (!valid_q)
-        return;
-
-    const ulong slot = (row * (SEISMIC_DIM_KV * G) + q_head) * parts + part;
+    // Stage each simdgroup's output fragments and statistics through `shared_raw`
+    // via `simdgroup_store` and publish coalesced rows to `partials_out` and
+    // `stats_out` (avoiding direct `thread_elements()` scattered device stores).
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint TOTAL_STAGE_BYTES = (DUAL_TILE ? 2u : 1u) * BN * PITCH * uint(sizeof(Operand));
+    constexpr uint PER_SG_FLOATS = TOTAL_STAGE_BYTES / (4u * uint(sizeof(float)));
+    constexpr uint CHUNK_DB = (PER_SG_FLOATS / 64u) < DB ? (PER_SG_FLOATS / 64u) : DB;
+    static_assert(CHUNK_DB >= 1u, "each simdgroup stages at least one 8x8 output tile");
+    threadgroup float *stage = reinterpret_cast<threadgroup float *>(shared_raw) + sg * (CHUNK_DB * 64u);
     if (fn == 0u) {
-        stats_out[slot * 2] = (denominator > 0.0f) ? (maximum * LN2) : -INFINITY;
-        stats_out[slot * 2 + 1] = denominator;
+        stage[fm * 2u] = (denominator > 0.0f) ? (maximum * LN2) : -INFINITY;
+        stage[fm * 2u + 1u] = denominator;
     }
-    if (denominator > 0.0f) {
-        device float *p_dst = partials_out + slot * W_CONST;
-        _Pragma("clang loop unroll(full)")
-        for (uint d = 0; d < DB; ++d) {
-            const ulong c = ulong(d * 8u + fn);
-            *reinterpret_cast<device float2 *>(p_dst + c) = float2(
-                out_frag[d].thread_elements()[0],
-                out_frag[d].thread_elements()[1]);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float lane_denom = (lane < 8u) ? stage[lane * 2u + 1u] : 0.0f;
+    if (lane < 8u) {
+        const ulong qi = q_start + ulong(sg * 8u + lane);
+        if (qi < total_q) {
+            const ulong qr = qi / G;
+            const ulong qh = kv_head * G + (qi % G);
+            const ulong slot = (qr * (SEISMIC_DIM_KV * G) + qh) * parts + part;
+            stats_out[slot * 2] = stage[lane * 2u];
+            stats_out[slot * 2 + 1] = lane_denom;
         }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (uint d0 = 0u; d0 < DB; d0 += CHUNK_DB) {
+        const uint chunk = metal::min(CHUNK_DB, DB - d0);
+        const uint chunk_cols = chunk * 8u;
+        _Pragma("clang loop unroll(full)")
+        for (uint dc = 0u; dc < CHUNK_DB; ++dc) {
+            if (d0 + dc < DB)
+                simdgroup_store(out_frag[d0 + dc], stage + dc * 8u, chunk_cols);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r_off = 0u; r_off < 8u; ++r_off) {
+            const float row_denom = simd_shuffle(lane_denom, ushort(r_off));
+            const ulong qi = q_start + ulong(sg * 8u + r_off);
+            if (qi >= total_q || !(row_denom > 0.0f))
+                continue;
+            const ulong qr = qi / G;
+            const ulong qh = kv_head * G + (qi % G);
+            const ulong slot = (qr * (SEISMIC_DIM_KV * G) + qh) * parts + part;
+            device float *p_dst = partials_out + slot * W_CONST + d0 * 8u;
+            threadgroup const float *src = stage + r_off * chunk_cols;
+            for (uint c = lane; c < chunk_cols; c += 32u)
+                p_dst[c] = src[c];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

@@ -3259,6 +3259,31 @@ impl DraftController {
         self.load.drafter_yielded()
     }
 
+    /// Abort any unexecuted round decision (for example when a pending neural
+    /// draft or head entry transaction is dropped after a runtime drafter
+    /// yield) without mutating learned acceptance or cost statistics.
+    pub fn abort_round(&mut self) {
+        self.switch = SwitchStage::Ready;
+        self.plain_probe_followup = false;
+        self.drafted = None;
+        self.sealed_plan = None;
+        self.probe_verify = None;
+        self.choice = RoundChoice::default();
+        self.timing = RoundTiming::default();
+        self.last_round_was_neural = false;
+        self.last_round_was_pld = false;
+        self.last_round_was_cover_plain = false;
+        self.last_round_was_plain_probe = false;
+        self.pld_pending_catchup = None;
+        if let Some(lease) = self.singleton_probe.take() {
+            let mut load = self.load.lock();
+            lease.settle_with(&mut load, SingletonSettlement::AbortBeforeSubmission);
+        }
+        if let Some(pending) = self.prev_round_pld.take() {
+            let _ = pending.take();
+        }
+    }
+
     /// Per-request adaptive drafting summary.
     pub fn summary(&self) -> DraftSummary {
         self.summary

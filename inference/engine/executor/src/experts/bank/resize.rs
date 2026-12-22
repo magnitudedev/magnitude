@@ -2773,26 +2773,18 @@ impl ExpertBank {
                 while total_returned < need {
                     passes += 1;
                     let deficit = need - total_returned;
-                    let mut flushed = self
+                    if _traffic.is_none() {
+                        let t_q = Instant::now();
+                        _traffic = Some(self.watcher.shared().hold_traffic());
+                        self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                        wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    let flushed = self
                         .cache
                         .changes()
                         .clone()
                         .back(|_| stores.return_freed_sync(deficit))
                         .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
-                    if flushed == 0 && stores.has_free_block() {
-                        if _traffic.is_none() {
-                            let t_q = Instant::now();
-                            _traffic = Some(self.watcher.shared().hold_traffic());
-                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
-                            wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        flushed = self
-                            .cache
-                            .changes()
-                            .clone()
-                            .back(|_| stores.return_freed_sync(deficit))
-                            .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
-                    }
                     total_returned = total_returned.saturating_add(flushed);
                     if total_returned >= need {
                         break;
@@ -2825,12 +2817,6 @@ impl ExpertBank {
                         break;
                     };
 
-                    if _traffic.is_none() {
-                        let t_q = Instant::now();
-                        _traffic = Some(self.watcher.shared().hold_traffic());
-                        self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
-                        wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
-                    }
                     let evicting = self.evicting(tier);
                     let charged = stores.charged();
                     let Evicted { slots, records, .. } = match sync_reclaim_evict_step(

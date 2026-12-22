@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// Version of these passes and of the emitted contract; part of the
 /// formation identity and SPIR-V cache key, so a kept module was formed
 /// under the current contract.
-pub const SEAL_VERSION: u32 = 16;
+pub const SEAL_VERSION: u32 = 18;
 
 /// The execution modes a sealed module declares beyond the fixed ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,6 +386,7 @@ const OP_TYPE_INT: u32 = 21;
 const OP_TYPE_FLOAT: u32 = 22;
 const OP_TYPE_VECTOR: u32 = 23;
 const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_STRUCT: u32 = 30;
 const OP_TYPE_POINTER: u32 = 32;
 const OP_CONSTANT_TRUE: u32 = 41;
 const OP_CONSTANT_FALSE: u32 = 42;
@@ -399,6 +400,7 @@ const OP_FUNCTION_PARAMETER: u32 = 55;
 const OP_FUNCTION_END: u32 = 56;
 const OP_FUNCTION_CALL: u32 = 57;
 const OP_VARIABLE: u32 = 59;
+const OP_LOAD: u32 = 61;
 const OP_STORE: u32 = 62;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_COMPOSITE_INSERT: u32 = 82;
@@ -432,12 +434,16 @@ const INTEGER_DIVISION: [(u32, &str); 5] = [
 
 /// `OpConvertFToU`, `OpConvertFToS`.
 const FLOAT_TO_INTEGER: [(u32, &str); 2] = [(109, "OpConvertFToU"), (110, "OpConvertFToS")];
+/// `OpConvertSToF`: Qualcomm Adreno QGLC miscompiles 8-bit signed-to-float
+/// conversions (`i8` / `i8vec*`, e.g. `vec4(unpack8(int(word)))`; Issue #688).
+const OP_CONVERT_S_TO_F: u32 = 111;
 /// `OpConvertUToF`: NVIDIA R570 miscompiles 8-bit unsigned-to-float conversions
 /// (`u8` / `u8vec*`) as signed when `RoundingModeRTE 32` is declared.
 const OP_CONVERT_U_TO_F: u32 = 112;
 
 const STORAGE_PRIVATE: u32 = 6;
 const STORAGE_FUNCTION: u32 = 7;
+const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
 /// A construct the emitted contract forbids, with how often and where it
 /// occurs.
@@ -460,15 +466,21 @@ enum Value {
 struct Declarations<'a> {
     names: HashMap<u32, String>,
     int_widths: HashMap<u32, u32>,
+    /// Signed 8-bit integer types (`OpTypeInt 8 1`).
+    signed_int8: HashSet<u32>,
     float_widths: HashMap<u32, u32>,
     /// Vector type → (component type, count).
     vectors: HashMap<u32, (u32, u32)>,
     /// Array type → (element type, length id).
     arrays: HashMap<u32, (u32, u32)>,
+    /// Struct type → member types.
+    structs: HashMap<u32, Vec<u32>>,
     /// Cooperative-matrix types.
     matrices: HashSet<u32>,
     /// Pointer type → storage class.
     storage: HashMap<u32, u32>,
+    /// Pointer type → pointee type.
+    pointees: HashMap<u32, u32>,
     /// Pointer value → its type.
     pointer_types: HashMap<u32, u32>,
     /// Constants, copies and constructions, by result id.
@@ -486,11 +498,14 @@ impl<'a> Declarations<'a> {
         let mut declarations = Self {
             names: HashMap::new(),
             int_widths: HashMap::new(),
+            signed_int8: HashSet::new(),
             float_widths: HashMap::new(),
             vectors: HashMap::new(),
             arrays: HashMap::new(),
+            structs: HashMap::new(),
             matrices: HashSet::new(),
             storage: HashMap::new(),
+            pointees: HashMap::new(),
             pointer_types: HashMap::new(),
             values: HashMap::new(),
             parameters: HashMap::new(),
@@ -529,6 +544,9 @@ impl<'a> Declarations<'a> {
                 }
                 OP_TYPE_INT => {
                     declarations.int_widths.insert(words[1], words[2]);
+                    if words.len() > 3 && words[2] == 8 && words[3] == 1 {
+                        declarations.signed_int8.insert(words[1]);
+                    }
                 }
                 OP_TYPE_FLOAT => {
                     declarations.float_widths.insert(words[1], words[2]);
@@ -539,11 +557,15 @@ impl<'a> Declarations<'a> {
                 OP_TYPE_ARRAY => {
                     declarations.arrays.insert(words[1], (words[2], words[3]));
                 }
+                OP_TYPE_STRUCT => {
+                    declarations.structs.insert(words[1], words[2..].to_vec());
+                }
                 OP_TYPE_COOPERATIVE_MATRIX => {
                     declarations.matrices.insert(words[1]);
                 }
                 OP_TYPE_POINTER => {
                     declarations.storage.insert(words[1], words[2]);
+                    declarations.pointees.insert(words[1], words[3]);
                 }
                 _ => {}
             }
@@ -666,6 +688,32 @@ impl<'a> Declarations<'a> {
         self.value(id).is_some_and(|value| !self.table_free(&value))
     }
 
+    /// Whether `ty` is or contains a signed 8-bit integer (`OpTypeInt 8 1`).
+    fn contains_signed_int8(&self, ty: u32) -> bool {
+        if self.signed_int8.contains(&ty) {
+            return true;
+        }
+        if let Some((component, _)) = self.vectors.get(&ty) {
+            return self.contains_signed_int8(*component);
+        }
+        if let Some((element, _)) = self.arrays.get(&ty) {
+            return self.contains_signed_int8(*element);
+        }
+        if let Some(members) = self.structs.get(&ty) {
+            return members.iter().any(|member| self.contains_signed_int8(*member));
+        }
+        false
+    }
+
+    /// Whether `pointer` addresses a signed 8-bit integer in `PhysicalStorageBuffer`.
+    fn physical_storage_signed_int8(&self, pointer: u32) -> bool {
+        self.pointer_types
+            .get(&pointer)
+            .filter(|ptr_ty| self.storage.get(ptr_ty) == Some(&STORAGE_PHYSICAL_STORAGE_BUFFER))
+            .and_then(|ptr_ty| self.pointees.get(ptr_ty))
+            .is_some_and(|pointee| self.contains_signed_int8(*pointee))
+    }
+
     /// Whether `pointer` addresses per-invocation (Function or Private)
     /// storage.
     fn per_invocation(&self, pointer: u32) -> bool {
@@ -728,7 +776,16 @@ fn matrix_operands(words: &[u32]) -> Vec<u32> {
 /// - `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR` (`4429`): the
 ///   Vulkan floor requires base, 16-bit, and scalar explicit workgroup layout
 ///   without 8-bit access (e.g. Qualcomm Adreno X2-90, Issue #653), so no
-///   formed module may depend on 8-bit explicit workgroup layout.
+///   formed module may depend on 8-bit explicit workgroup layout;
+/// - signed 8-bit (`OpTypeInt 8 1`) `PhysicalStorageBuffer` loads or stores:
+///   real Seismic kernels load/store unsigned `uint8_t` and sign-extend in
+///   32-bit; signed 8-bit BDA accesses are unexercised by model kernels and
+///   expose driver frontend bugs (RADV Wave64 / Qualcomm Adreno QGLC,
+///   Issues #688/#757);
+/// - 8-bit `OpConvertSToF` or `OpConvertUToF`: Qualcomm Adreno QGLC
+///   miscompiles 8-bit signed-to-float conversions (Issue #688) and NVIDIA
+///   R570 miscompiles 8-bit unsigned-to-float conversions under
+///   `RoundingModeRTE 32`.
 ///
 /// The contract is syntactic: it does not infer a table a program computes
 /// element by element. What it forbids of a module's values, rather than of
@@ -782,8 +839,29 @@ pub fn contract(module: &[u32]) -> Result<Vec<Violation>, MalformedModule> {
             {
                 Some("constant table initializing per-invocation storage".to_owned())
             }
+            OP_LOAD
+                if words.len() > 3 && declarations.physical_storage_signed_int8(words[3]) =>
+            {
+                Some(
+                    "signed 8-bit PhysicalStorageBuffer load (load uint8_t and sign-extend in 32-bit; #688/#757)"
+                        .to_owned(),
+                )
+            }
+            OP_STORE
+                if words.len() > 2 && declarations.physical_storage_signed_int8(words[1]) =>
+            {
+                Some(
+                    "signed 8-bit PhysicalStorageBuffer store (store uint8_t; #688/#757)"
+                        .to_owned(),
+                )
+            }
             OP_STORE if declarations.per_invocation(words[1]) && declarations.table(words[2]) => {
                 Some("constant table stored to per-invocation storage".to_owned())
+            }
+            OP_CONVERT_S_TO_F
+                if words.len() > 3 && declarations.int_value_width(words[3]) == Some(8) =>
+            {
+                Some("8-bit signed OpConvertSToF (Qualcomm Adreno QGLC miscompiles i8->f32; decode in 32-bit; #688)".to_owned())
             }
             OP_CONVERT_U_TO_F
                 if words.len() > 3 && declarations.int_value_width(words[3]) == Some(8) =>

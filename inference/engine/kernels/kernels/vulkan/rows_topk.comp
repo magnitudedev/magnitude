@@ -1,38 +1,40 @@
 // rows_topk on Vulkan (contract and portable body in indexer.seismic), as
 // CUDA's (`cuda/rows_topk.cu`) and Metal's (`metal/rows_topk.metal`):
 //
-// A workgroup of TOPK_THREADS (1024) invocations per row (TOPK_ITEMS = 8,
-// TOPK_CHUNK = 8192). The row's listed rows (the sum of its spans' lengths,
-// scanned over chunks of 1024 spans) bound its scored ordinals, the first
-// min(N, listed). A row that reads a prefix (dense, complete <= K, or with at
-// most K scored ordinals) picks the first min(K, scored). A selecting row
-// finds its K-th best score T by a radix select over the scores' order keys
-// (`order_key`: a < b exactly when their keys are, -0.0 and 0.0 one key), a
-// byte a pass from the top: each pass's histogram takes one atomic per
-// distinct digit of a subgroup, and the digit is found by a scan of the bins.
-// It picks every ordinal above T and the first equal ones in ordinal order
-// (ranked by a scan of each invocation's count of equal ones): the K best,
-// ties to the lower ordinal. The rest of the row's K picks are -1.
+// A workgroup of TOPK_THREADS (`gl_WorkGroupSize.x`, 1024 or 512) invocations
+// per row (TOPK_ITEMS = 8, TOPK_CHUNK = 8 * TOPK_THREADS). The row's listed
+// rows (the sum of its spans' lengths, scanned over chunks of TOPK_THREADS
+// spans) bound its scored ordinals, the first min(N, listed). A row that reads
+// a prefix (dense, complete <= K, or with at most K scored ordinals) picks the
+// first min(K, scored). A selecting row finds its K-th best score T by a radix
+// select over the scores' order keys (`order_key`: a < b exactly when their
+// keys are, -0.0 and 0.0 one key), a byte a pass from the top: each pass's
+// histogram takes one atomic per distinct digit of a subgroup, and the digit
+// is found by a scan of the bins. It picks every ordinal above T and the first
+// equal ones in ordinal order (ranked by a scan of each invocation's count of
+// equal ones): the K best, ties to the lower ordinal. The rest of the row's K
+// picks are -1.
 //
-// When `scored <= TOPK_CHUNK` (8192), each invocation loads its contiguous
-// share of TOPK_ITEMS (8) keys ONCE (vectorized `vec4` when unit-stride and
-// 16-byte aligned) into registers and reuses them across all 4 radix passes
-// and the final emit pass (1 global pass instead of 5). When
-// `scored > TOPK_CHUNK`, the radix passes walk coalesced strided chunks of
-// TOPK_CHUNK ordinals and the emit pass walks contiguous chunks with
-// vectorized loads, carrying `ranked` and `placed` across chunks.
+// When `scored <= TOPK_CHUNK`, each invocation loads its contiguous share of
+// TOPK_ITEMS (8) keys ONCE (vectorized `vec4` when unit-stride and 16-byte
+// aligned) into registers and reuses them across all 4 radix passes and the
+// final emit pass (1 global pass instead of 5). When `scored > TOPK_CHUNK`,
+// the radix passes walk coalesced strided chunks of TOPK_CHUNK ordinals and
+// the emit pass walks contiguous chunks with vectorized loads, carrying
+// `ranked` and `placed` across chunks.
 //
 // The workgroup scans are `reduce_group_exclusive_add`. Group memory (u32):
 // the bins [256], the scans' 32 subgroup sums, the select state [4] and one
-// chunk's span offsets [1024], whatever R is (when R <= 1024 the initial scan
-// populates all span offsets once; larger R re-scans in chunks of 1024):
-// nothing the row's spans give is exchanged through device memory.
+// chunk's span offsets [TOPK_THREADS], whatever R is (when R <= TOPK_THREADS
+// the initial scan populates all span offsets once; larger R re-scans in
+// chunks of TOPK_THREADS): nothing the row's spans give is exchanged through
+// device memory.
 #include <seismic/element.glsl>
 #include "lib/core/order.glsl"
 #include "lib/core/reduce.glsl"
 #include "lib/indexer/indexer.glsl"
 
-#define TOPK_THREADS 1024u
+#define TOPK_THREADS gl_WorkGroupSize.x
 #define TOPK_ITEMS 8u
 #define TOPK_CHUNK (TOPK_THREADS * TOPK_ITEMS)
 #define TOPK_BINS 0u

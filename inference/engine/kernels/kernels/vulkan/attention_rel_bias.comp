@@ -1347,16 +1347,16 @@ void rel_bias_flash_tile(
                 [[unroll]] for (uint g = 0u; g < RB_FLASH_EPILOGUE_WIN / 16u; ++g) {
                     if (g >= groups)
                         break;
-                    const uint at = 8u * g + 2u * i;
+                    const vec2 pair = flash_output_pair(out_acc, g, i);
                     const uint c0 = col0 + 16u * g + 2u * cq;
                     if (c0 < W_u)
                         rel_bias_store_flash_col(is_verify, uint64_t(r_u), q_h, c0, W_u,
                             part, parts, U_u, gate_function, gate_buf, partials_out,
-                            out_acc.c[at], sink_rescale, denom);
+                            pair.x, sink_rescale, denom);
                     if (c0 + 1u < W_u)
                         rel_bias_store_flash_col(is_verify, uint64_t(r_u), q_h, c0 + 1u, W_u,
                             part, parts, U_u, gate_function, gate_buf, partials_out,
-                            out_acc.c[at + 1u], sink_rescale, denom);
+                            pair.y, sink_rescale, denom);
                 }
             }
         }

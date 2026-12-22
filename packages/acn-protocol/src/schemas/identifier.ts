@@ -12,12 +12,26 @@ export type SessionId = typeof SessionId.Type
 export const MessageId = Schema.NonEmptyString.pipe(Schema.brand("MessageId"))
 export type MessageId = typeof MessageId.Type
 
-/** An image or document stored with a chat message. */
-export const AttachmentId = Schema.NonEmptyString.pipe(Schema.brand("AttachmentId"))
-export type AttachmentId = typeof AttachmentId.Type
+export const TurnId = Schema.NonEmptyString.pipe(Schema.brand("TurnId"))
+export type TurnId = typeof TurnId.Type
+
+export const StepId = Schema.NonEmptyString.pipe(Schema.brand("StepId"))
+export type StepId = typeof StepId.Type
+
+export const ToolCallId = Schema.NonEmptyString.pipe(Schema.brand("ToolCallId"))
+export type ToolCallId = typeof ToolCallId.Type
+
+export const CompactionId = Schema.NonEmptyString.pipe(Schema.brand("CompactionId"))
+export type CompactionId = typeof CompactionId.Type
+
+/** An opaque ID for a session-owned file in `sessions/<sessionId>/blobs/<blobId>`. */
+export const BlobId = Schema.NonEmptyString.pipe(Schema.brand("BlobId"))
+export type BlobId = typeof BlobId.Type
 
 export const generateSessionId: Effect.Effect<SessionId> = Effect.sync(() => SessionId.make(createId()))
-
 export const generateMessageId: Effect.Effect<MessageId> = Effect.sync(() => MessageId.make(createId()))
-
-export const generateAttachmentId: Effect.Effect<AttachmentId> = Effect.sync(() => AttachmentId.make(createId()))
+export const generateTurnId: Effect.Effect<TurnId> = Effect.sync(() => TurnId.make(createId()))
+export const generateStepId: Effect.Effect<StepId> = Effect.sync(() => StepId.make(createId()))
+export const generateToolCallId: Effect.Effect<ToolCallId> = Effect.sync(() => ToolCallId.make(createId()))
+export const generateCompactionId: Effect.Effect<CompactionId> = Effect.sync(() => CompactionId.make(createId()))
+export const generateBlobId: Effect.Effect<BlobId> = Effect.sync(() => BlobId.make(createId()))

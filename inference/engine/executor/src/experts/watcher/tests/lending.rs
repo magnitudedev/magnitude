@@ -370,3 +370,103 @@ fn compact_scratch_partial_lease_avoids_full_lent_avalanche_on_small_miss() {
     }
     step.complete().unwrap();
 }
+
+/// Issue #606 regression: on unified-memory `Placer::Bank` with in-kernel
+/// parking (`parks.kept() == false`, Metal `MTLStorageModeShared` bank),
+/// `Scratch::lease()` must skip CPU `memcpy` relocation whenever an earlier
+/// step `< serving.group.first()` is still live, instead unmapping lent
+/// records cleanly from `serving.group.first()` onward so earlier live GPU
+/// steps keep reading their slots without CPU writes overwriting victims or
+/// racing against active command buffers.
+#[test]
+fn bank_skips_cpu_relocation_while_earlier_step_is_live() {
+    let conveying = Conveying::of(4);
+    let lent = conveying.lent;
+    let tier = 8 + STAGING;
+    let harness = lending_windowed_passes_with_stacks_and_transport(
+        "bank-earlier-live",
+        EXPERTS,
+        u64::from(tier + lent as u32),
+        2,
+        2,
+        STAGING,
+        conveying,
+        tier,
+        Placer::Bank,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        None,
+    );
+    assert!(
+        !harness.watcher.shared().parks.kept(),
+        "test must exercise Placer::Bank with Parking::InKernels (Metal mode)"
+    );
+
+    // Fill all 8 non-lent slots `lent..total` (`4..12`) with layer 0 experts
+    // first (making them colder), then fill lent slots `0..lent` (`0..4`) with
+    // newer (hotter) layer 1 experts.
+    for chunk in (0..EXPERTS).collect::<Vec<_>>().chunks(2) {
+        let s = harness.step();
+        harness.request_at(&s, 0, chunk);
+        harness.route_at(&s, 1, &[]);
+        s.complete().unwrap();
+    }
+    eventually("all 8 layer 0 experts resident in non-lent slots", || {
+        (0..EXPERTS).all(|e| harness.layers[0].0.held(e).is_some())
+    });
+    for chunk in (0..EXPERTS).collect::<Vec<_>>().chunks(2) {
+        let s = harness.step();
+        harness.route_at(&s, 0, &[]);
+        harness.request_at(&s, 1, chunk);
+        s.complete().unwrap();
+    }
+    eventually("all 8 layer 1 experts resident (spilling into lent slots 0..lent)", || {
+        (0..EXPERTS).all(|e| harness.layers[1].0.held(e).is_some())
+    });
+    let layer0_slots: Vec<(usize, usize)> = (0..EXPERTS)
+        .map(|e| (e, harness.layers[0].0.held(e).expect("layer 0 resident")))
+        .collect();
+    let kept_in_lent: Vec<(usize, usize)> = (0..EXPERTS)
+        .filter_map(|e| harness.layers[1].0.held(e).filter(|&slot| slot < lent).map(|slot| (e, slot)))
+        .collect();
+    assert!(
+        !kept_in_lent.is_empty(),
+        "expected hotter layer 1 experts inside 0..lent ({lent}) before prompt lease"
+    );
+
+    // Keep an earlier step live across the prompt group's `Scratch::lease()`.
+    let earlier = harness.step();
+    let prompt = harness.prompt_step();
+    let probe: Vec<usize> = kept_in_lent.iter().map(|&(e, _)| e).collect();
+    harness.publish(&prompt, 0, &[]);
+    harness.publish(&prompt, 1, &probe);
+
+    // While `earlier` is still live, none of the hotter lent experts may be
+    // CPU-relocated over the colder layer 0 victims in `lent..total`, and every
+    // layer 0 expert must stay mapped at its original slot for `earlier`.
+    for &(expert, old_slot) in &kept_in_lent {
+        let current = harness.layers[1].0.held(expert);
+        assert!(
+            current.is_none() || current == Some(old_slot),
+            "layer 1 expert {expert} (was in lent slot {old_slot}) must not be CPU-relocated to {current:?} while earlier step is live"
+        );
+    }
+    for &(expert, old_slot) in &layer0_slots {
+        assert_eq!(
+            harness.layers[0].0.held(expert),
+            Some(old_slot),
+            "layer 0 victim expert {expert} at slot {old_slot} must not be evicted/overwritten while earlier step is live"
+        );
+    }
+
+    // Complete `earlier` and finish `prompt` cleanly.
+    harness.route_at(&earlier, 0, &[]);
+    harness.route_at(&earlier, 1, &[]);
+    earlier.complete().unwrap();
+    let _ = harness.rounds(&prompt, 0);
+    let _ = harness.rounds(&prompt, 1);
+    prompt.complete().unwrap();
+}

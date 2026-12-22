@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os"
+import { isPathInsideDirectory, resolveInstallationDirectory } from "@magnitudedev/storage"
 import { Command, Options } from "@effect/cli"
 import * as PlatformCommand from "@effect/platform/Command"
 import { BunContext, BunRuntime } from "@effect/platform-bun"
@@ -9,6 +11,18 @@ import { ACN_REVISION, ACN_VERSION } from "./version"
 import { resolveRgPath } from "@magnitudedev/ripgrep"
 import { defaultDataDir } from "./data-dir"
 import { ACN_EXECUTABLE_NAME } from "@magnitudedev/release/executables"
+
+// Never retain a Windows cwd handle inside the replaceable installation directory.
+if (process.platform === "win32") {
+  const installDir = resolveInstallationDirectory(process.execPath, "win32")
+  if (Option.isSome(installDir)) {
+    try {
+      if (isPathInsideDirectory(process.cwd(), installDir.value, "win32")) {
+        process.chdir(tmpdir())
+      }
+    } catch { /* best-effort */ }
+  }
+}
 
 const debug = Options.boolean("debug")
 const port = Options.integer("port").pipe(Options.optional)

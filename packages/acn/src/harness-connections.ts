@@ -16,7 +16,7 @@ import {
   type HarnessSetupRequest,
   type LocalModelsState,
 } from "@magnitudedev/acn-protocol"
-import type { ProviderModelId } from "@magnitudedev/providers/client"
+import type { ProviderModelId } from "@magnitudedev/acn-protocol"
 import {
   harnessCommandExecutor,
   harnessExecutableSearchPath,

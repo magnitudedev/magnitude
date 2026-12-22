@@ -1,6 +1,7 @@
 import { Rpc } from "@effect/rpc"
 import { atMostOnce, replaySafe } from "../transport/recovery"
 import { Schema } from "effect"
+import { AgentMode } from "../schemas/agent-event"
 import {
   DirectoryListing,
   GpuDevicesChange,
@@ -62,6 +63,18 @@ const GetServerMachine = Rpc.make("GetServerMachine", {
   payload: Schema.Struct({}),
   success: ServerMachine,
 }).pipe(replaySafe)
+
+const GetDefaultChatMode = Rpc.make("GetDefaultChatMode", {
+  payload: Schema.Struct({}),
+  success: AgentMode,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+const SetDefaultChatMode = Rpc.make("SetDefaultChatMode", {
+  payload: Schema.Struct({ mode: AgentMode }),
+  success: Schema.Struct({}),
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
 
 const GetOnboarding = Rpc.make("GetOnboarding", {
   payload: Schema.Struct({}),
@@ -129,6 +142,8 @@ export const Configuration = {
   setNetworkAccess: SetNetworkAccess,
   regenerateNetworkApiKey: RegenerateNetworkApiKey,
   getServerMachine: GetServerMachine,
+  getDefaultChatMode: GetDefaultChatMode,
+  setDefaultChatMode: SetDefaultChatMode,
   getOnboarding: GetOnboarding,
   completeOnboarding: CompleteOnboarding,
 }

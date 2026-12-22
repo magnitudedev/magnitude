@@ -37,6 +37,7 @@
 // Where a tile places its records is this file's (`repack::detail`).
 
 #include <seismic/element.h>
+#include <seismic/slab.h>
 
 // Helpers are inlined before they are optimized: optimized alone, their
 // bodies are general in the constants every call site gives them.
@@ -129,17 +130,18 @@ namespace detail {
 // alignments, `SEISMIC_CONVERSION_<F>_<T>_*_ALIGNMENT`); `bytes` and `unit`
 // constants, so every branch but one folds away. The caller computes every
 // word before any is stored.
-REPACK_INLINE void store(device uchar *out, thread const uint *words, uint bytes, uint unit) {
+template <typename Out>
+REPACK_INLINE void store(Out out, thread const uint *words, uint bytes, uint unit) {
     for (uint at = 0; at < bytes; at += unit) {
         const uint word = at / 4;
         if (unit == 16) {
-            *reinterpret_cast<device uint4 *>(out + at) = uint4(words[word], words[word + 1], words[word + 2], words[word + 3]);
+            *slab::as<uint4>(out + at) = uint4(words[word], words[word + 1], words[word + 2], words[word + 3]);
         } else if (unit == 8) {
-            *reinterpret_cast<device uint2 *>(out + at) = uint2(words[word], words[word + 1]);
+            *slab::as<uint2>(out + at) = uint2(words[word], words[word + 1]);
         } else if (unit == 4) {
-            *reinterpret_cast<device uint *>(out + at) = words[word];
+            *slab::as<uint>(out + at) = words[word];
         } else if (unit == 2) {
-            *reinterpret_cast<device ushort *>(out + at) = ushort(words[word] >> (at % 4 * 8));
+            *slab::as<ushort>(out + at) = ushort(words[word] >> (at % 4 * 8));
         } else {
             out[at] = uchar(words[word] >> (at % 4 * 8));
         }
@@ -148,15 +150,15 @@ REPACK_INLINE void store(device uchar *out, thread const uint *words, uint bytes
 
 // ---- packet: the record is the packet form ---------------------------------
 
-template <class B>
-REPACK_INLINE device uchar *destination_packet(device uchar *destination, constant ulong *seismic_words, ulong b,
-                                               ulong n, ulong packet) {
+template <class B, typename Out>
+REPACK_INLINE Out destination_packet(Out destination, constant ulong *seismic_words, ulong b,
+                                     ulong n, ulong packet) {
     return destination + (b * B::out_stride_0(seismic_words) + n * B::out_stride_1(seismic_words) +
                           packet * B::out_stride_2(seismic_words)) * B::packet_size();
 }
 
-template <class B, class A, typename In>
-REPACK_INLINE void packet_tile(In source, device uchar *destination, constant ulong *seismic_words, ulong b,
+template <class B, class A, typename In, typename Out>
+REPACK_INLINE void packet_tile(In source, Out destination, constant ulong *seismic_words, ulong b,
                                uint2 tile, uint lane) {
     constexpr uint group = B::group();
     constexpr uint TILE_COLUMNS = tile_columns<B>();
@@ -175,7 +177,7 @@ REPACK_INLINE void packet_tile(In source, device uchar *destination, constant ul
     const uint within = column0 % group;
     auto in = A::packet(source, seismic_words, b, n, packet);
     auto scale = A::scale(source, seismic_words, b, n, packet);
-    device uchar *out = destination_packet<B>(destination, seismic_words, b, n, packet);
+    Out out = destination_packet<B>(destination, seismic_words, b, n, packet);
     const uint unit = within / TILE_COLUMNS;
     uint words[B::words()];
     B::unit(in, scale, unit, words);
@@ -193,8 +195,8 @@ REPACK_INLINE void packet_tile(In source, device uchar *destination, constant ul
 // ---- rows16 / rows32 / mma16: the record is the row planes' shares ---------
 
 // Start of stored row `n` of matrix `b`.
-template <class B>
-REPACK_INLINE device uchar *row_base(device uchar *destination, constant ulong *seismic_words, ulong b, ulong n) {
+template <class B, typename Out>
+REPACK_INLINE Out row_base(Out destination, constant ulong *seismic_words, ulong b, ulong n) {
     return destination + (b * B::out_stride_0(seismic_words) + n * B::out_stride_1(seismic_words)) *
                              B::out_row_stride_bytes(seismic_words);
 }
@@ -211,9 +213,9 @@ template <class B> constexpr ulong stored_tile() {
 // row offset `offset`: units follow one another along a `rows16` row; in
 // `rows32` the tile's rows of one unit are adjacent
 // (`PackedRowLayout::code_bit`).
-template <class B>
-REPACK_INLINE device uchar *plane_unit(device uchar *destination, constant ulong *seismic_words, ulong b, ulong n,
-                                       ulong offset, ulong unit_bytes, ulong unit) {
+template <class B, typename Out>
+REPACK_INLINE Out plane_unit(Out destination, constant ulong *seismic_words, ulong b, ulong n,
+                             ulong offset, ulong unit_bytes, ulong unit) {
     constexpr ulong stored = stored_tile<B>();
     return row_base<B>(destination, seismic_words, b, n - n % stored) + offset * stored +
            (unit * stored + n % stored) * unit_bytes;
@@ -223,23 +225,24 @@ REPACK_INLINE device uchar *plane_unit(device uchar *destination, constant ulong
 // group plane at row offset `offset` (`row_bytes` a row): a row's groups are
 // contiguous in every layout, and a `rows32` tile holds its rows' shares of
 // the plane one after another (`PackedRowLayout::packet_bit`).
-template <class B>
-REPACK_INLINE device uchar *plane_group(device uchar *destination, constant ulong *seismic_words, ulong b, ulong n,
-                                        ulong offset, ulong row_bytes, ulong group_bytes, ulong group) {
+template <class B, typename Out>
+REPACK_INLINE Out plane_group(Out destination, constant ulong *seismic_words, ulong b, ulong n,
+                              ulong offset, ulong row_bytes, ulong group_bytes, ulong group) {
     constexpr ulong stored = stored_tile<B>();
     return row_base<B>(destination, seismic_words, b, n - n % stored) + offset * stored + n % stored * row_bytes +
            group * group_bytes;
 }
 
-REPACK_INLINE void zero_bytes(device uchar *out, ulong count) {
+template <typename Out>
+REPACK_INLINE void zero_bytes(Out out, ulong count) {
     for (ulong i = 0; i < count; ++i) out[i] = 0;
 }
 
 // Stored row `n`'s share of the `length`-bytes-a-row gap that starts at row
 // offset `offset` (a plane's alignment tail), zero: `rows32` tiles hold
 // their rows' shares one after another.
-template <class B>
-REPACK_INLINE void zero_tail(device uchar *destination, constant ulong *seismic_words, ulong b, ulong n,
+template <class B, typename Out>
+REPACK_INLINE void zero_tail(Out destination, constant ulong *seismic_words, ulong b, ulong n,
                              ulong offset, ulong length) {
     constexpr ulong stored = stored_tile<B>();
     zero_bytes(row_base<B>(destination, seismic_words, b, n - n % stored) + offset * stored + (n % stored) * length,
@@ -248,9 +251,9 @@ REPACK_INLINE void zero_tail(device uchar *destination, constant ulong *seismic_
 
 // Destination of byte `position` of a tile's code-plane sequence V: each
 // `mma16` tile holds all 16 rows of a plane contiguously at `offset * 16`.
-template <class B>
-REPACK_INLINE device uchar *tile_plane_byte(device uchar *destination, constant ulong *seismic_words, ulong b,
-                                            ulong row0, ulong position, ulong row_bytes, ulong offset) {
+template <class B, typename Out>
+REPACK_INLINE Out tile_plane_byte(Out destination, constant ulong *seismic_words, ulong b,
+                                  ulong row0, ulong position, ulong row_bytes, ulong offset) {
     (void)row_bytes;
     return row_base<B>(destination, seismic_words, b, row0) + offset * stored_tile<B>() + position;
 }
@@ -261,8 +264,8 @@ REPACK_INLINE device uchar *tile_plane_byte(device uchar *destination, constant 
 // (`PackedRowLayout::code_bit`): slot `j` of a step holds the code of
 // (`B::fragment_row`, `B::fragment_column`) at bit `bits` j, stored in units
 // of `store_unit`. The tile's 32 threads are the whole threadgroup.
-template <class B>
-REPACK_INLINE void place_fragments(device uchar *destination, constant ulong *seismic_words, ulong b, ulong row0,
+template <class B, typename Out>
+REPACK_INLINE void place_fragments(Out destination, constant ulong *seismic_words, ulong b, ulong row0,
                                    thread const uint *words, uint bits, ulong offset, ulong row_bytes, uint lane,
                                    uint block, uint step0, uint store_unit, threadgroup uint *staged) {
     if (bits == 0) return;
@@ -279,8 +282,8 @@ REPACK_INLINE void place_fragments(device uchar *destination, constant ulong *se
             const uint bit = (B::step_slots() * half_step + slot) * bits;
             value[bit / 32] |= code << (bit % 32);
         }
-    device uchar *out = tile_plane_byte<B>(destination, seismic_words, b, row0,
-                                           B::fragment_byte(block, lane, bits, step0), row_bytes, offset);
+    Out out = tile_plane_byte<B>(destination, seismic_words, b, row0,
+                                 B::fragment_byte(block, lane, bits, step0), row_bytes, offset);
     store(out, value, 2 * bits, store_unit);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -289,14 +292,14 @@ REPACK_INLINE void place_fragments(device uchar *destination, constant ulong *se
 // row `n`: its `chunks` chunks of `chunk` bytes, chunk `c` its bytes [c chunk,
 // (c + 1) chunk), placed as units of the plane, the first at `stored_unit`,
 // each stored in units of `stores` (its role's chunk bytes and alignment).
-template <class B>
-REPACK_INLINE void place_unit(device uchar *destination, constant ulong *seismic_words, ulong b, ulong n,
+template <class B, typename Out>
+REPACK_INLINE void place_unit(Out destination, constant ulong *seismic_words, ulong b, ulong n,
                               thread const uint *words, uint bits, ulong offset, ulong stored_unit, uint chunk,
                               uint stores) {
     constexpr uint chunks = tile_columns<B>() / B::chunk_columns();
     if (bits == 0) return;
     for (uint c = 0; c < chunks; ++c) {
-        device uchar *out = plane_unit<B>(destination, seismic_words, b, n, offset, ulong(chunk), stored_unit + c);
+        Out out = plane_unit<B>(destination, seismic_words, b, n, offset, ulong(chunk), stored_unit + c);
         if (chunk % 4 == 0) {
             store(out, words + c * chunk / 4, chunk, stores);
         } else {
@@ -306,8 +309,8 @@ REPACK_INLINE void place_unit(device uchar *destination, constant ulong *seismic
     }
 }
 
-template <class B, class A, typename In>
-REPACK_INLINE void row_tile(In source, device uchar *destination, constant ulong *seismic_words, ulong b,
+template <class B, class A, typename In, typename Out>
+REPACK_INLINE void row_tile(In source, Out destination, constant ulong *seismic_words, ulong b,
                             uint2 tile, uint lane, threadgroup uint *staged) {
     constexpr uint group = B::group();
     constexpr uint TILE_COLUMNS = tile_columns<B>();
@@ -415,10 +418,10 @@ REPACK_INLINE void row_tile(In source, device uchar *destination, constant ulong
             const ulong rem = row_groups - sb * PACKETS_PER_SB;
             const ulong sb_packets = rem < PACKETS_PER_SB ? rem : PACKETS_PER_SB;
             const uint r = lane % TILE_ROWS;
-            device uchar *mma = row_base<B>(destination, seismic_words, b, row0);
-            device uchar *dst = mma + B::out_supers(seismic_words) * TILE_ROWS +
-                                sb * PACKETS_PER_SB * GROUP_BYTES * TILE_ROWS +
-                                ulong(B::record_factor(r)) * (sb_packets * GROUP_BYTES) + within_sb * GROUP_BYTES;
+            Out mma = row_base<B>(destination, seismic_words, b, row0);
+            Out dst = mma + B::out_supers(seismic_words) * TILE_ROWS +
+                      sb * PACKETS_PER_SB * GROUP_BYTES * TILE_ROWS +
+                      ulong(B::record_factor(r)) * (sb_packets * GROUP_BYTES) + within_sb * GROUP_BYTES;
             store(dst, words + B::supers_word(), GROUP_BYTES, B::supers_alignment());
         } else {
             store(plane_group<B>(destination, seismic_words, b, n, B::out_scales(seismic_words),
@@ -454,8 +457,8 @@ REPACK_INLINE void row_tile(In source, device uchar *destination, constant ulong
 // Where a tile exchanges none (`exchange_words` 1), lanes 16-31 place
 // nothing, so a caller may run another tile on them, as its lanes 0-15. A
 // tile outside the matrix's stored extent does nothing.
-template <class B, class A = Strided<B>, typename In>
-REPACK_INLINE void repack_tile(In source, device uchar *destination, constant ulong *seismic_words, ulong b,
+template <class B, class A = Strided<B>, typename In, typename Out>
+REPACK_INLINE void repack_tile(In source, Out destination, constant ulong *seismic_words, ulong b,
                                uint2 tile, uint lane, threadgroup uint *staged) {
     static_assert(B::converts(), "a repack binding is a registered GGUF-to-resident conversion");
     static_assert(B::layout() != Layout::other, "repack writes packet, rows16, mma16 or rows32 storage");

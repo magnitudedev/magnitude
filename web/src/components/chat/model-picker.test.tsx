@@ -72,6 +72,13 @@ describe("model and thinking picker", () => {
     expect(sortPickerModels([])).toEqual([])
   })
 
+  it("disables rows in an already open picker while a selection is saving", () => {
+    const html = renderToStaticMarkup(
+      <ModelPickerOption entry={entry("qwen", "Qwen 3", true)} current={false} disabled onSelect={() => {}} />
+    )
+    expect(html).toMatch(/<button[^>]+disabled/)
+  })
+
   it("renders a Loaded badge on loaded rows and omits it on unloaded rows", () => {
     const loadedHtml = renderToStaticMarkup(
       <ModelPickerOption entry={entry("llama", "Llama 3.3 70B (Q4_K_M)", true)} current={true} onSelect={() => {}} />

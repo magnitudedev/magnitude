@@ -94,10 +94,19 @@ export const MentionDirectoryAttachment = Schema.Struct({
 })
 export type MentionDirectoryAttachment = Schema.Schema.Type<typeof MentionDirectoryAttachment>
 
+/** A skill the user picked for a message, by the folder holding its SKILL.md; its instructions go with the message. */
+export const MentionSkillAttachment = Schema.Struct({
+  type: Schema.Literal("mention_skill"),
+  path: Schema.String,
+  name: Schema.String,
+})
+export type MentionSkillAttachment = Schema.Schema.Type<typeof MentionSkillAttachment>
+
 export const MentionAttachment = Schema.Union(
   MentionFileAttachment,
   MentionFileRangeAttachment,
   MentionDirectoryAttachment,
+  MentionSkillAttachment,
 )
 export type MentionAttachment = Schema.Schema.Type<typeof MentionAttachment>
 

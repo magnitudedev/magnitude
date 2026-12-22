@@ -65,22 +65,25 @@ void routed_expert_norm() {
     // Cache up to 4 × 8 = 32 floats per thread (width8 <= 8192 for 256 threads)
     // in VGPRs so `rows[b, t]` is read once from DRAM across both passes.
     const bool cache_r = r_vec8 && width8 <= step8 * 4ul;
-    vec4 r_even[4];
-    vec4 r_odd[4];
+    vec4 re0 = vec4(0.0), re1 = vec4(0.0), re2 = vec4(0.0), re3 = vec4(0.0);
+    vec4 ro0 = vec4(0.0), ro1 = vec4(0.0), ro2 = vec4(0.0), ro3 = vec4(0.0);
     float squares = 0.0;
     if (cache_r) {
         vec4 sq4 = vec4(0.0);
-        [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
-            const uint64_t i = base_i + uint64_t(slot) * step8;
-            if (i < width8) {
-                vec4 even, odd;
-                element_load8(ROUTED_NORM_ROWS, row_base, i, even, odd);
-                r_even[slot] = even;
-                r_odd[slot] = odd;
-                sq4 = routed_expert_norm_fma4(even, even, sq4);
-                sq4 = routed_expert_norm_fma4(odd, odd, sq4);
-            }
+#define ROUTED_NORM_CACHE_LOAD(SLOT, RE, RO)                                 \
+        {                                                                    \
+            const uint64_t _i = base_i + uint64_t(SLOT) * step8;             \
+            if (_i < width8) {                                               \
+                element_load8(ROUTED_NORM_ROWS, row_base, _i, RE, RO);       \
+                sq4 = routed_expert_norm_fma4(RE, RE, sq4);                  \
+                sq4 = routed_expert_norm_fma4(RO, RO, sq4);                  \
+            }                                                                \
         }
+        ROUTED_NORM_CACHE_LOAD(0u, re0, ro0)
+        ROUTED_NORM_CACHE_LOAD(1u, re1, ro1)
+        ROUTED_NORM_CACHE_LOAD(2u, re2, ro2)
+        ROUTED_NORM_CACHE_LOAD(3u, re3, ro3)
+#undef ROUTED_NORM_CACHE_LOAD
         squares = routed_expert_norm_sum4(sq4);
         seismic_strided_from(uint64_t, i, width8, uint64_t(thread), width, threads) {
             const float v = element_at(ROUTED_NORM_ROWS, row_base, i);
@@ -116,14 +119,20 @@ void routed_expert_norm() {
         && stored_aligned16(out_stored(result, 0ul));
     if (update_vec8) {
         if (cache_r) {
-            [[unroll]] for (uint slot = 0u; slot < 4u; ++slot) {
-                const uint64_t i = base_i + uint64_t(slot) * step8;
-                if (i < width8) {
-                    vec4 n_even, n_odd;
-                    element_load8(ROUTED_NORM_WEIGHT, norm_base, i, n_even, n_odd);
-                    out_put8(result, i, r_even[slot] * inverse * n_even, r_odd[slot] * inverse * n_odd);
-                }
+#define ROUTED_NORM_CACHE_STORE(SLOT, RE, RO)                                \
+            {                                                                \
+                const uint64_t _i = base_i + uint64_t(SLOT) * step8;         \
+                if (_i < width8) {                                           \
+                    vec4 n_even, n_odd;                                      \
+                    element_load8(ROUTED_NORM_WEIGHT, norm_base, _i, n_even, n_odd); \
+                    out_put8(result, _i, RE * inverse * n_even, RO * inverse * n_odd); \
+                }                                                            \
             }
+            ROUTED_NORM_CACHE_STORE(0u, re0, ro0)
+            ROUTED_NORM_CACHE_STORE(1u, re1, ro1)
+            ROUTED_NORM_CACHE_STORE(2u, re2, ro2)
+            ROUTED_NORM_CACHE_STORE(3u, re3, ro3)
+#undef ROUTED_NORM_CACHE_STORE
         } else {
             for (uint64_t i = base_i; i < width8; i += step8) {
                 vec4 r_ev, r_od, n_even, n_odd;

@@ -43,6 +43,7 @@ env:
 
 jobs:
   sync:
+    environment: windows-signing
     runs-on: blacksmith-8vcpu-windows-2025
     steps:
       - uses: actions/checkout@v4

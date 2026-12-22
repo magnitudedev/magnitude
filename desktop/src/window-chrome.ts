@@ -8,7 +8,7 @@ export const windowControlColors = (dark: boolean) => ({
 
 export const windowChrome = (platform: NodeJS.Platform, dark: boolean): BrowserWindowConstructorOptions =>
   platform === "darwin"
-    ? { titleBarStyle: "hidden", trafficLightPosition: { x: 16, y: 14 } }
+    ? { titleBarStyle: "hidden", trafficLightPosition: { x: 16, y: 18 } }
     : platform === "win32"
-      ? { titleBarStyle: "hidden", titleBarOverlay: { ...windowControlColors(dark), height: 32 }, autoHideMenuBar: true }
+      ? { titleBarStyle: "hidden", titleBarOverlay: { ...windowControlColors(dark), height: 48 }, autoHideMenuBar: true }
       : {}

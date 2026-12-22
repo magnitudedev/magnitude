@@ -363,4 +363,89 @@ describe("single-step `magnitude update` orchestration", () => {
     expect(output.exitCode).toBe(0)
     expect(output.stdout).toContain("`magnitude serve` installs it when idle")
   })
+
+  it("reports restart with exit 0 when Desktop accepts an InstallationFailed retry", async () => {
+    const failed = state({ _tag: "InstallationFailed", version: "0.3.45", message: "The update failed to install." })
+    const actions: Array<ApplicationUpdateAction> = []
+    const output = await captureCommand(() => Effect.runPromise(updateCommand(undefined, {
+      isStandalone: Effect.succeed(false),
+      pollInterval: "1 millis",
+      runAction: (action) => {
+        actions.push(action)
+        return Effect.succeed(action === "status"
+          ? { owner: "Desktop", state: failed }
+          : { owner: "Desktop", state: failed, restarting: true })
+      },
+    })))
+    expect(actions).toEqual(["status", "install"])
+    expect(output.exitCode).toBe(0)
+    expect(output.stdout).toBe("Magnitude is stopping its model and service to install the update and restart.\n")
+    expect(output.stderr).toBe("")
+
+    const explicitActions: Array<string> = []
+    const explicitOutput = await captureCommand(() => Effect.runPromise(updateCommand("0.3.45", {
+      isStandalone: Effect.succeed(false),
+      runningVersion: "0.3.44",
+      pollInterval: "1 millis",
+      runAction: (action, target) => {
+        explicitActions.push(`${action}:${Option.getOrElse(target ?? Option.none(), () => "")}`)
+        return Effect.succeed({ owner: "Desktop", state: failed, restarting: true })
+      },
+    })))
+    expect(explicitActions).toEqual(["install:0.3.45"])
+    expect(explicitOutput.exitCode).toBe(0)
+    expect(explicitOutput.stdout).toBe("Magnitude is stopping its model and service to install the update and restart.\n")
+    expect(explicitOutput.stderr).toBe("")
+  })
+
+  it("still exits non-zero when an offline (owner None) install ends in InstallationFailed", async () => {
+    const failed = state({ _tag: "InstallationFailed", version: "0.3.45", message: "The update failed to install." })
+    const output = await captureCommand(() => Effect.runPromise(updateCommand(undefined, {
+      isStandalone: Effect.succeed(false),
+      pollInterval: "1 millis",
+      runAction: () => Effect.succeed({ owner: "None", state: failed }),
+    })))
+    expect(output.exitCode).toBe(1)
+    expect(output.stderr).toContain("The update failed to install.")
+    expect(output.stdout).toBe("")
+  })
+
+  it("triggers a follow-up install when superseding finishes staging before Desktop reads its reply state", async () => {
+    const failed = state({ _tag: "InstallationFailed", version: "0.3.45", message: "Old installer failed." })
+    const ready = state({ _tag: "Ready", version: "0.3.46" })
+    const actions: Array<ApplicationUpdateAction> = []
+    const queue: UpdateActionResult[] = [
+      { owner: "Desktop", state: failed },
+      // Superseding download finished staging before Desktop read state, so restart was NOT scheduled yet.
+      { owner: "Desktop", state: ready, restarting: false },
+      // Follow-up install triggers the actual restart.
+      { owner: "Desktop", state: ready, restarting: true },
+    ]
+    const output = await captureCommand(() => Effect.runPromise(updateCommand(undefined, {
+      isStandalone: Effect.succeed(false),
+      pollInterval: "1 millis",
+      runAction: (action) => {
+        actions.push(action)
+        return Effect.succeed(queue.shift()!)
+      },
+    })))
+    expect(actions).toEqual(["status", "install", "install"])
+    expect(output.exitCode).toBe(0)
+    expect(output.stdout).toBe("Magnitude is stopping its model and service to install the update and restart.\n")
+    expect(output.stderr).toBe("")
+
+    const noRestartQueue: UpdateActionResult[] = [
+      { owner: "Desktop", state: failed },
+      { owner: "Desktop", state: ready, restarting: false },
+      { owner: "Desktop", state: ready, restarting: false },
+    ]
+    const noRestart = await captureCommand(() => Effect.runPromise(updateCommand(undefined, {
+      isStandalone: Effect.succeed(false),
+      pollInterval: "1 millis",
+      runAction: () => Effect.succeed(noRestartQueue.shift()!),
+    })))
+    expect(noRestart.exitCode).toBe(0)
+    expect(noRestart.stdout).not.toContain("stopping its model and service")
+    expect(noRestart.stdout).toContain("Magnitude 0.3.46 is ready to install.")
+  })
 })

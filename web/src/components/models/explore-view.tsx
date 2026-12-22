@@ -51,7 +51,7 @@ import {
   formatSortSummary,
   ModelSortMenu,
 } from "./sort-filter"
-import { OfferedModelsSkeleton } from "./skeletons"
+import { OfferedModelsSkeleton, PicksLoading } from "./skeletons"
 import { ExpandingModel, type OfferedModel } from "./expanding-model"
 import type { Recommendation } from "./recommendations"
 import type { QuantView } from "./view"
@@ -1216,7 +1216,7 @@ export function ExploreView({
       <>
         {results.loadingPicks ? (
           <div className="mb-7">
-            <OfferedModelsSkeleton count={3} />
+            <PicksLoading />
           </div>
         ) : (
           <MagnitudePicksSection

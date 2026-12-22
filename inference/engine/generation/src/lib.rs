@@ -582,6 +582,18 @@ impl Generation {
         self.two_row = None;
         true
     }
+
+    /// Suspend optional drafter work after the executor runtime-yielded the
+    /// drafter under memory pressure while keeping this generation's adaptive
+    /// method intact for PLD and future drafter re-probe. Cancels any active
+    /// decode pass, marks the method's shared adaptive load as yielded, and
+    /// aborts any unresolved head transaction or buffered drafter tail while
+    /// accounting for unentered rows as skipped.
+    pub fn suspend_drafter_for_yield(&mut self) {
+        self.cancel_active_pass();
+        self.method_factory.observe_drafter_yielded(true);
+        self.method.suspend_for_yield();
+    }
     pub fn method_identity(&self) -> &str {
         self.method_factory.identity()
     }
@@ -856,6 +868,12 @@ impl Generation {
                     .take(end - position)
                     .copied()
                     .collect();
+                let mut replay_requirements = requirements;
+                if self.method.suppresses_head_work() {
+                    replay_requirements.prefill_demand = Demand::NONE;
+                    replay_requirements.closing_demand = Demand::NONE;
+                    replay_requirements.head = false;
+                }
                 RoundState::progress(
                     WorkKind::Replay,
                     tokens,
@@ -864,7 +882,7 @@ impl Generation {
                     None,
                     None,
                     None,
-                    requirements,
+                    replay_requirements,
                 )?
             }
             RoundPlan::Prefill { end } => {
@@ -900,11 +918,15 @@ impl Generation {
                         generation: self.pass_generation,
                         pass: self.next_pass_id,
                     };
-                    let effective_grant = match grant {
-                        FrontGrant::Verify(_) | FrontGrant::Mixed { .. } if remaining_after_exact == 0 => {
-                            FrontGrant::Plain
+                    let effective_grant = if self.method.suppresses_head_work() {
+                        FrontGrant::Plain
+                    } else {
+                        match grant {
+                            FrontGrant::Verify(_) | FrontGrant::Mixed { .. } if remaining_after_exact == 0 => {
+                                FrontGrant::Plain
+                            }
+                            other => other,
                         }
-                        other => other,
                     };
                     let max_drafts = self
                         .granted(limit, allowance, effective_grant)
@@ -1128,9 +1150,14 @@ impl Generation {
                     )?
                 };
                 let rows = plan.build_rows(&all_tokens, GuessKind::Chained)?;
-                // A round that verifies nothing publishes its feature only
-                // where its method reads it.
-                let verify_demand = match rows.acceptable().is_empty() && !self.method.taps() {
+                // A round whose drafter is runtime-yielded (`suppresses_head_work()`)
+                // discards any target features in `observe()`, including on
+                // zero-cost PLD verification passes; otherwise a round that
+                // verifies nothing publishes its feature only where its method
+                // reads it.
+                let verify_demand = match self.method.suppresses_head_work()
+                    || (rows.acceptable().is_empty() && !self.method.taps())
+                {
                     true => Demand::NONE,
                     false => requirements.verify_demand,
                 };
@@ -1647,6 +1674,12 @@ impl Generation {
             .take(end - pending.start)
             .copied()
             .collect();
+        let mut replay_requirements = self.method_factory.requires();
+        if self.method.suppresses_head_work() {
+            replay_requirements.prefill_demand = Demand::NONE;
+            replay_requirements.closing_demand = Demand::NONE;
+            replay_requirements.head = false;
+        }
         let round = RoundState::progress(
             WorkKind::Replay,
             tokens,
@@ -1655,7 +1688,7 @@ impl Generation {
             None,
             None,
             None,
-            self.method_factory.requires(),
+            replay_requirements,
         )?;
         Ok((pending.end, round))
     }

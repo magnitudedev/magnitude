@@ -16,6 +16,7 @@
 // `control.h` first.
 
 #include <seismic/slab.h>
+#include <seismic/coherent.h>
 #include <seismic/repack.h>
 #include "../../../streaming/window.hpp"
 
@@ -207,7 +208,7 @@ template <class B> inline ulong record_items(constant ulong *seismic_words, uint
 // to F32 and rounded into the destination, `import_dense`'s conversion, from
 // the window.
 template <class B>
-inline void convert_span(STAGED *record, element::Out<typename Dense<B>::Destination> out,
+inline void convert_span(STAGED *record, element::SystemOut<typename Dense<B>::Destination> out,
     constant ulong *seismic_words, ulong item,
     threadgroup uchar *window, uint tid, uint threads) {
     typedef typename Dense<B>::Source Source;
@@ -236,7 +237,8 @@ inline void convert_span(STAGED *record, element::Out<typename Dense<B>::Destina
 }
 
 template <class B>
-inline void convert_window(STAGED *record, device uchar *out, constant ulong *seismic_words, ulong item,
+inline void convert_window(STAGED *record, typename slab::space<true>::template pointer<uchar> out,
+    constant ulong *seismic_words, ulong item,
     threadgroup uchar *window, uint tid, uint threads, uint simd, uint simdgroups, uint lane);
 
 // Item `item` (< record_items) of the source record at `record` into the
@@ -244,19 +246,22 @@ inline void convert_window(STAGED *record, device uchar *out, constant ulong *se
 // `simdgroups` simdgroups): a dense record's row by element conversion, a
 // packed record's window by `repack_tile`. Every thread calls it; it begins
 // and ends with a threadgroup barrier, so `window` is free to reuse after it.
-// A record's destination as `convert_item` takes it: a dense record's elements only through the
-// owner's handle, a packed record's bytes.
+// A record's destination as `convert_item` takes it: a dense record's elements
+// through host-coherent `element::SystemOut`, a packed record's bytes through
+// `slab::space<true>` (`volatile coherent(system) device uchar *`), so stores
+// into `destination[to]` stay coherent across GPU cores and the host without
+// stripping qualifiers before `LANDING_DONE`.
 template <class B, bool DENSE = B::dense()>
 struct ItemOut {
-    typedef device uchar *type;
-    static type of(device uchar *region) { return region; }
+    typedef typename slab::space<true>::template pointer<uchar> type;
+    static type of(type region) { return region; }
 };
 template <class B>
 struct ItemOut<B, true> {
     typedef typename Dense<B>::Destination Destination;
-    typedef element::Out<Destination> type;
-    static type of(device uchar *region) {
-        return element::out_over_scratch<Destination>(region);
+    typedef element::SystemOut<Destination> type;
+    static type of(typename slab::space<true>::template pointer<uchar> region) {
+        return element::system_out_over_scratch<Destination>(region);
     }
 };
 
@@ -278,7 +283,8 @@ inline void convert_item(STAGED *record, typename ItemOut<B>::type out, constant
 // tile's lanes past its 16 rows place nothing, so half a simdgroup is a
 // tile's every lane.
 template <class B>
-inline void convert_window(STAGED *record, device uchar *out, constant ulong *seismic_words, ulong item,
+inline void convert_window(STAGED *record, typename slab::space<true>::template pointer<uchar> out,
+    constant ulong *seismic_words, ulong item,
     threadgroup uchar *window, uint tid, uint threads, uint simd, uint simdgroups, uint lane) {
     static_assert(B::layout() != repack::Layout::mma16 || B::grids(),
                   "a streamed record's tiles exchange no words (mma16 code planes do)");

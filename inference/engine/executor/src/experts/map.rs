@@ -250,30 +250,61 @@ impl StampedMap {
 /// into, each mapped from the first step not yet begun.
 #[derive(Clone)]
 pub(in crate::experts) enum LandingMap {
-    Tier(Words),
+    Tier {
+        id: u64,
+        words: Words,
+        steps: Option<std::sync::Arc<Steps>>,
+    },
     Bank { map: std::sync::Arc<StampedMap>, steps: std::sync::Arc<Steps> },
 }
 
 impl LandingMap {
+    /// A host-tier landing map bound to `steps` so boundary-parked backends
+    /// (Vulkan) enforce `SeqCst` WC drain and defer publishing recycled
+    /// `HostTier` records until all earlier compute batches (`< unbegun`) end.
+    pub fn tier(words: Words, steps: std::sync::Arc<Steps>) -> Self {
+        let id = steps.next_tier_map_id();
+        Self::Tier { id, words, steps: Some(steps) }
+    }
+
+    /// A plain host-tier landing map for isolated unit tests without `Steps`.
+    #[cfg(test)]
+    pub fn plain_tier(words: Words) -> Self {
+        Self::Tier { id: 0, words, steps: None }
+    }
+
     /// Map `expert` to `record`, or unmap it (none), from the first step
     /// not yet begun.
     pub fn store(&self, expert: usize, record: Option<u32>) {
         match self {
-            Self::Tier(_) => self.store_unbegun(expert, record, None),
+            Self::Tier { id, words, steps } => match (steps, record) {
+                (Some(steps), Some(record)) => steps.publish_tier(*id, words, expert, record, None),
+                (Some(steps), None) => steps.unmap_tier(*id, words, expert, None),
+                (None, record) => words.store(expert, record.map_or(-1, |record| record as i32)),
+            },
             Self::Bank { steps, .. } => steps.unbegun(|at| self.store_unbegun(expert, record, Some(at))),
         }
     }
 
     /// [`Self::store`] where the caller holds the lock every step begins
     /// under, `at` the first step not yet begun (a stamped map's, which a
-    /// plain word needs none of).
+    /// plain word needs none of on non-boundary-parked backends).
     pub fn store_unbegun(&self, expert: usize, record: Option<u32>, at: Option<&Unbegun>) {
         match self {
-            Self::Tier(tier) => tier.store(expert, record.map_or(-1, |record| record as i32)),
-            Self::Bank { map, .. } => {
+            Self::Tier { id, words, steps } => match (steps, record) {
+                (Some(steps), Some(record)) => steps.publish_tier(*id, words, expert, record, at),
+                (Some(steps), None) => steps.unmap_tier(*id, words, expert, None),
+                (None, record) => words.store(expert, record.map_or(-1, |record| record as i32)),
+            },
+            Self::Bank { map, steps } => {
                 let at = at.expect("a stamped map is stored from the first step not yet begun");
                 match record {
-                    Some(record) => map.map(expert, record as usize, at.into()),
+                    Some(record) => {
+                        if steps.boundary_parked() {
+                            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        }
+                        map.map(expert, record as usize, at.into());
+                    }
                     None => map.unmap(expert, at.into()),
                 }
             }
@@ -286,15 +317,18 @@ impl LandingMap {
     /// under), so a step begun that reaches the layer after it hits it.
     ///
     /// On boundary-parked backends (`steps.boundary_parked()`, Vulkan), host
-    /// writes to non-protocol `Contract::Upload` bank records are only visible
-    /// to GPU compute shaders after a submission-boundary
-    /// `HOST_WRITE -> COMPUTE_SHADER` barrier (`DirectBatch::open`), so
-    /// already-submitted steps (`< unbegun`) must not resolve the newly
-    /// CPU-written record; drain WC store buffers (`SeqCst`) and publish from
-    /// `unbegun`.
+    /// writes to non-protocol `Contract::Upload` bank records and `HostTier`
+    /// records are only visible to non-coherent GPU weight loads after a
+    /// submission-boundary `HOST_WRITE -> COMPUTE_SHADER` barrier
+    /// (`DirectBatch::open`), so already-submitted steps (`< unbegun`) must
+    /// not resolve the newly written record; drain WC store buffers (`SeqCst`)
+    /// and publish strictly from `unbegun`.
     pub fn map_reached(&self, expert: usize, record: u32, reached: Point, layer: usize) {
         match self {
-            Self::Tier(tier) => tier.store(expert, record as i32),
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.publish_tier(*id, words, expert, record, None),
+                None => words.store(expert, record as i32),
+            },
             Self::Bank { map, steps } => {
                 if steps.boundary_parked() {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -320,7 +354,10 @@ impl LandingMap {
     /// non-coherent weight loads.
     pub fn map_from(&self, expert: usize, record: u32, from: MapStep) {
         match self {
-            Self::Tier(tier) => tier.store(expert, record as i32),
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.publish_tier(*id, words, expert, record, None),
+                None => words.store(expert, record as i32),
+            },
             Self::Bank { map, steps } => {
                 if steps.boundary_parked() {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -337,14 +374,24 @@ impl LandingMap {
     /// ([`StampedMap::map_covering`]): relocating an expert out of a lent
     /// record must not shrink the step range already covered before the
     /// scratch group.
+    ///
+    /// On boundary-parked backends (`steps.boundary_parked()`, Vulkan), clamp
+    /// strictly to `unbegun` via `StampedMap::map` (never pulling `MAP_FROM`
+    /// back below `unbegun`) after a `SeqCst` fence so already-submitted GPU
+    /// batches cannot read stale cache lines of a newly written record.
     pub fn map_covering(&self, expert: usize, record: u32, from: MapStep) {
         match self {
-            Self::Tier(tier) => tier.store(expert, record as i32),
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.publish_tier(*id, words, expert, record, None),
+                None => words.store(expert, record as i32),
+            },
             Self::Bank { map, steps } => {
                 if steps.boundary_parked() {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    steps.unbegun(|at| map.map(expert, record as usize, at.into()));
+                } else {
+                    steps.unbegun(|at| map.map_covering(expert, record as usize, from.min(at.into())));
                 }
-                steps.unbegun(|at| map.map_covering(expert, record as usize, from.min(at.into())));
             }
         }
     }
@@ -362,7 +409,10 @@ impl LandingMap {
     /// by every later resolution, so a grace needs no restamp).
     pub fn unmap_from(&self, expert: usize, record: u32, from: Option<UnmapStep>) {
         match self {
-            Self::Tier(tier) => tier.store(expert, -1),
+            Self::Tier { id, words, steps } => match steps {
+                Some(steps) => steps.unmap_tier(*id, words, expert, Some(record)),
+                None => words.store(expert, -1),
+            },
             Self::Bank { map, steps } => steps.unbegun(|at| {
                 let until = if map.has_device_mirror() {
                     at.into()
@@ -510,5 +560,122 @@ mod tests {
             "boundary-parked Vulkan map_from must clamp to unbegun"
         );
         assert_eq!(vk_map.view().resolve(1, vk_next), Some(11));
+    }
+
+    /// Regression for Issue #716: on boundary-parked backends (Vulkan),
+    /// `LandingMap::Bank::map_covering` must clamp strictly to `unbegun` and
+    /// never pull `MAP_FROM` back to an older `[covered, until)` range into an
+    /// already-submitted step `< unbegun`, whereas in-kernel backends (CUDA)
+    /// preserve `map_covering` coverage.
+    #[test]
+    fn boundary_parked_map_covering_never_pulls_from_below_unbegun() {
+        let cuda_steps = std::sync::Arc::new(Steps::new(
+            crate::planning::FlightDepth::PIPELINED,
+            4,
+            crate::experts::exchange::Pulse::of(seismic::BackendName::Cuda),
+        ));
+        let c1 = cuda_steps.begin_group(1, None);
+        let c2 = cuda_steps.begin_group(1, None);
+        let cuda_map = std::sync::Arc::new(map(4));
+        let cuda_landing = LandingMap::Bank { map: cuda_map.clone(), steps: cuda_steps.clone() };
+        cuda_map.map(0, 1, MapStep::at(c1));
+        cuda_map.unmap(0, UnmapStep::at(c2));
+        cuda_landing.map_covering(0, 2, MapStep::at(c2));
+        assert_eq!(cuda_map.view().resolve(0, c1), Some(2), "CUDA map_covering preserves earlier covered range");
+        assert_eq!(cuda_map.view().resolve(0, c2), Some(2));
+
+        let vk_steps = std::sync::Arc::new(Steps::new(
+            crate::planning::FlightDepth::PIPELINED,
+            4,
+            crate::experts::exchange::Pulse::of(seismic::BackendName::Vulkan),
+        ));
+        let v1 = vk_steps.begin_group(1, None);
+        let v2 = vk_steps.begin_group(1, None);
+        let v3 = vk_steps.begin_group(1, None);
+        let v_unbegun = vk_steps.next_unbegun();
+        let vk_map = std::sync::Arc::new(map(4));
+        let vk_landing = LandingMap::Bank { map: vk_map.clone(), steps: vk_steps.clone() };
+        // Prior mapping [v1, v2): `covered < until` would trick `StampedMap::map_covering`
+        // into pulling `MAP_FROM` back to `v1`, exposing record 2 to in-flight `v3 < v_unbegun`.
+        vk_map.map(0, 1, MapStep::at(v1));
+        vk_map.unmap(0, UnmapStep::at(v2));
+        vk_landing.map_covering(0, 2, MapStep::at(v2));
+        assert_eq!(vk_map.view().from(0), v_unbegun, "Vulkan map_covering must start strictly at unbegun");
+        assert_eq!(vk_map.view().resolve(0, v3), None, "in-flight Vulkan step < unbegun must not resolve new record");
+        assert_eq!(vk_map.view().resolve(0, v_unbegun), Some(2), "next Vulkan step >= unbegun resolves new record");
+    }
+
+    /// Regression for Issue #716: on boundary-parked backends (Vulkan),
+    /// `LandingMap::Tier` must defer publishing newly written `HostTier`
+    /// records while compute batches `< unbegun` are in flight (preventing
+    /// non-coherent `direct_tier` weight loads from reading stale GPU cache
+    /// lines without a `HOST_WRITE -> COMPUTE_SHADER` barrier), flush them as
+    /// soon as `frontier >= ready_at`, and honor cancellations from unmaps
+    /// while preserving immediate publication on non-boundary-parked backends
+    /// and when idle.
+    #[test]
+    fn boundary_parked_tier_map_defers_publish_until_in_flight_steps_end() {
+        let cpu = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+        let make_words = || Words::on_cpu(&cpu, 6, -1);
+
+        // Non-boundary-parked (CUDA): publishes immediately even while a step is in flight.
+        let cuda_steps = std::sync::Arc::new(Steps::new(
+            crate::planning::FlightDepth::PIPELINED,
+            4,
+            crate::experts::exchange::Pulse::of(seismic::BackendName::Cuda),
+        ));
+        let _c1 = cuda_steps.begin_group(1, None);
+        let cuda_words = make_words();
+        let cuda_tier = LandingMap::tier(cuda_words.clone(), cuda_steps.clone());
+        cuda_tier.map_reached(0, 4, Point::START, 0);
+        assert_eq!(cuda_words.load(0), 4, "CUDA tier map publishes immediately");
+
+        // Boundary-parked (Vulkan):
+        let vk_steps = std::sync::Arc::new(Steps::new(
+            crate::planning::FlightDepth::PIPELINED,
+            4,
+            crate::experts::exchange::Pulse::of(seismic::BackendName::Vulkan),
+        ));
+        let vk_words = make_words();
+        let vk_tier = LandingMap::tier(vk_words.clone(), vk_steps.clone());
+
+        // 1. When idle (frontier == unbegun), publishes immediately.
+        vk_tier.store(2, Some(3));
+        assert_eq!(vk_words.load(2), 3, "idle Vulkan tier map publishes immediately");
+
+        // 2. While step1 is in flight (frontier=1 < unbegun=2):
+        let step1 = vk_steps.begin_group(1, None);
+        vk_tier.map_reached(0, 7, Point::START, 0);
+        vk_tier.map_from(1, 8, MapStep::at(step1));
+        vk_tier.map_covering(2, 9, MapStep::at(step1));
+        vk_tier.map_reached(3, 12, Point::START, 0);
+        assert_eq!(vk_words.load(0), -1, "map_reached deferred while step1 is in flight");
+        assert_eq!(vk_words.load(1), -1, "map_from deferred while step1 is in flight");
+        assert_eq!(vk_words.load(2), -1, "map_covering clears old slot 3 immediately while deferring 9");
+        assert_eq!(vk_words.load(3), -1, "expert 3 deferred while step1 is in flight");
+
+        // Unmapping expert 1 (matching pending record 8) cancels its deferred publish.
+        vk_tier.unmap_from(1, 8, None);
+        // Stale unmap of expert 3 for an older record (5 != 12) must NOT cancel pending 12.
+        vk_tier.unmap_from(3, 5, None);
+
+        // Ending step1 advances frontier to 2 == ready_at -> flushes 0, 2, 3 but not cancelled 1.
+        vk_steps.end_played(step1);
+        assert_eq!(vk_words.load(0), 7);
+        assert_eq!(vk_words.load(1), -1, "cancelled deferred publish must never resurrect");
+        assert_eq!(vk_words.load(2), 9);
+        assert_eq!(vk_words.load(3), 12);
+
+        // 3. Pipelined overlap: step2 and step3 both in flight; publish requires frontier >= 4.
+        let step2 = vk_steps.begin_group(1, None);
+        let step3 = vk_steps.begin_group(1, None);
+        vk_tier.map_reached(4, 15, Point::START, 0);
+        assert_eq!(vk_words.load(4), -1);
+        vk_steps.end_played(step2);
+        assert_eq!(vk_words.load(4), -1, "still waiting on step3 < ready_at");
+        // Even if step4 begins before step3 ends, ending step3 advances frontier to 4 and flushes.
+        let _step4 = vk_steps.begin_group(1, None);
+        vk_steps.end_played(step3);
+        assert_eq!(vk_words.load(4), 15, "flushed once all steps < ready_at ended");
     }
 }

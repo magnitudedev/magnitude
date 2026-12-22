@@ -1,6 +1,6 @@
 import { Option } from "effect"
 import { describe, expect, it } from "vitest"
-import { ReasoningEffortSchema } from "@magnitudedev/ai/provider/model"
+import { ReasoningEffortSchema } from "@magnitudedev/acn-protocol"
 import {
   AssessmentEnvironmentIdSchema,
   HuggingFaceRepositoryIdSchema,

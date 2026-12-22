@@ -663,4 +663,56 @@ mod tests {
             HardwareReportedBy::DxgiDedicatedMemory
         );
     }
+
+    #[test]
+    fn floor_disqualified_vulkan_gpu_reports_unavailable_and_selects_host_cpu() {
+        let mut reports = seismic::fixtures::ryzen_7530u_windows();
+        let reason = "compute_numerics probe failed on AMD Radeon Graphics (RADV RENOIR) (Mesa 26.2.4, 64 lanes): gemv bfly row 0: got -1.1972498e4, expected -3.6859227e1 (32 mismatches)";
+        reports.vulkan[0].floor = Err(reason.to_owned());
+        let topology = seismic::fixtures::topology(&reports);
+        let serving = ServingDevice::select_with_topology(&topology, None)
+            .expect("automatic selection falls back to host-cpu");
+        assert_eq!(serving.selector(), seismic::ExecutorSelector::HostCpu);
+
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: seismic::host_sample(),
+                volumes: topology
+                    .stores()
+                    .iter()
+                    .filter(|store| matches!(store.kind(), StoreKind::Volume(_)))
+                    .map(|store| (store.id(), Ok(store.capacity())))
+                    .collect(),
+                executors: topology
+                    .executors()
+                    .iter()
+                    .map(seismic::Executor::id)
+                    .collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: RuntimeStatus::default(),
+        };
+        let volumes = ServedVolumes::new(Arc::new(VolumeReserves::new(None)));
+        let observed = snapshot(&topology, &status, &volumes, &serving, &[])
+            .expect("hardware snapshot succeeds");
+        assert_eq!(observed.selected_executor.as_str(), "host-cpu");
+        assert_eq!(
+            observed.selected_executors,
+            vec![HardwareDeviceId::new("host-cpu")]
+        );
+        let gpu_exec = observed
+            .physical_devices
+            .iter()
+            .flat_map(|physical| &physical.executors)
+            .find(|executor| executor.backend == ExecutionBackend::Vulkan)
+            .expect("disqualified Vulkan GPU remains listed in hardware snapshot");
+        assert_eq!(
+            gpu_exec.availability,
+            HardwareExecutorAvailability::Unavailable {
+                reason: reason.to_owned(),
+            }
+        );
+    }
 }

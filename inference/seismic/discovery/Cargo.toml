@@ -39,6 +39,7 @@ fixtures = []
 [dev-dependencies]
 # The recorded machines the inventory's tests discover from.
 seismic-topology = { workspace = true, features = ["fixtures"] }
+postcard.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

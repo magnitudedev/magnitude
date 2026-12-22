@@ -29,11 +29,16 @@ const validateUnixControlPath = (path: string) => Effect.gen(function* () {
 /** Call only while holding the native lifetime lock, in a private current-user directory.
  * The lock must outlive this server. Unlinking a stale socket never changes the lock inode.
  */
+export interface ApplicationUpdateControlResult {
+  readonly state: ApplicationUpdateState
+  readonly restarting?: boolean
+}
+
 export interface ApplicationControlOptions {
   readonly snapshot: Effect.Effect<ApplicationSnapshot>
   readonly dispatch: (intent: ApplicationIntent) => Effect.Effect<void>
   readonly login: (action: LoginStartupAction) => Effect.Effect<LoginStartupState, LoginStartupFailed>
-  readonly update: (action: ApplicationUpdateAction, targetVersion?: Option.Option<string>) => Effect.Effect<{ readonly state: ApplicationUpdateState; readonly afterReply: Effect.Effect<void> }, ApplicationUpdateControlFailed>
+  readonly update: (action: ApplicationUpdateAction, targetVersion?: Option.Option<string>) => Effect.Effect<{ readonly state: ApplicationUpdateState; readonly afterReply: Effect.Effect<void>; readonly restarting?: boolean }, ApplicationUpdateControlFailed>
 }
 
 /** The server profile admits every local account to its control socket, as loopback HTTP already does. */
@@ -83,7 +88,17 @@ export const serveApplicationRequests = <E, R>(connections: Stream.Stream<Duplex
     if (Option.isNone(request)) return
     if ("update" in request.value) {
       const result = yield* options.update(request.value.update, request.value.targetVersion).pipe(Effect.either)
-      yield* sendJsonLine(socket, ApplicationUpdateReply, result._tag === "Left" ? result.left : { _tag: "Update", state: result.right.state })
+      yield* sendJsonLine(
+        socket,
+        ApplicationUpdateReply,
+        result._tag === "Left"
+          ? result.left
+          : {
+              _tag: "Update",
+              state: result.right.state,
+              ...(result.right.restarting !== undefined ? { restarting: result.right.restarting } : {}),
+            },
+      )
       if (result._tag === "Right") yield* result.right.afterReply
       return
     }
@@ -131,6 +146,12 @@ export const requestApplicationUpdate = (
   path: string,
   update: ApplicationUpdateAction,
   targetVersion: Option.Option<string> = Option.none(),
-) => exchange(path, ApplicationUpdateRequest, { version: 1 as const, update, targetVersion }, ApplicationUpdateReply, 20000).pipe(
-  Effect.flatMap(reply => reply._tag === "ApplicationUpdateControlFailed" ? Effect.fail(reply) : Effect.succeed(reply.state)),
-)
+): Effect.Effect<ApplicationUpdateControlResult, ApplicationControlFailed | ApplicationControlUnavailable | ApplicationControlClosed | DataFolderUnusable | ApplicationUpdateControlFailed> =>
+  exchange(path, ApplicationUpdateRequest, { version: 1 as const, update, targetVersion }, ApplicationUpdateReply, 20000).pipe(
+    Effect.flatMap(reply => reply._tag === "ApplicationUpdateControlFailed"
+      ? Effect.fail(reply)
+      : Effect.succeed({
+          state: reply.state,
+          ...(reply.restarting !== undefined ? { restarting: reply.restarting } : {}),
+        })),
+  )

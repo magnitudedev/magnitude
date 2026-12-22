@@ -430,7 +430,7 @@ bool packets_detail_staged = false;
     ? uvec2(seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + 2u * (i)], \
         seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + 2u * (i) + 1u]) \
     : PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i])
-#define PACKETS_DETAIL_TABLE_VALUE(AXES, PLACE, i) (packets_detail_staged ? seismic_shared_f32[PACKETS_DETAIL_TABLES_AT + (PLACE) + (i)] \
+#define PACKETS_DETAIL_TABLE_VALUE(AXES, PLACE, i) (packets_detail_staged ? uintBitsToFloat(seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + (i)]) \
     : PACKETS_DETAIL_CAT(CODEBOOKS_TABLE_, AXES(SEISMIC_AXIS_CODES_TABLE))[i])
 // The u32 words the staged tables reserve at the end of the launch's group
 // memory: its tables and the pad word where its region holds them (a
@@ -447,87 +447,121 @@ bool packets_detail_staged = false;
 // the workgroup's invocations a word each in turn, numbered by
 // `SEISMIC_THREAD`: the staged words feed subgroup operations, so no store
 // of them may derive from the local invocation index (every includer reads
-// its subgroups and declares X a multiple of 64).
+// its subgroups and declares X a multiple of 64). Codebook values are stored
+// as `floatBitsToUint` inside the single `seismic_shared_u32` Workgroup block
+// so codebook quants (`IQ4_XS`, `IQ4_NL`) never introduce a second aliasing
+// `WorkgroupMemoryExplicitLayoutKHR` block on Windows `AMD_PROPRIETARY` LLPC
+// (#500, #716).
 #define PACKETS_DETAIL_STAGE_GRID8(AXES, PLACE) \
-    for (uint i = SEISMIC_THREAD; i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); i += threads) \
-        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + i] = \
-            PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i >> 1u][i & 1u];
+    for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) \
+        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = \
+            PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i >> 1u][_pst_i & 1u];
 #define PACKETS_DETAIL_STAGE_GRID4(AXES, PLACE) \
-    for (uint i = SEISMIC_THREAD; i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); i += threads) \
-        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + i] = PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[i];
+    for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) \
+        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = PACKETS_DETAIL_CAT(GRIDS_TABLE_, AXES(SEISMIC_AXIS_CODES_GRID))[_pst_i];
 #define PACKETS_DETAIL_STAGE_CODEBOOK(AXES, PLACE) \
-    for (uint i = SEISMIC_THREAD; i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); i += threads) \
-        seismic_shared_f32[PACKETS_DETAIL_TABLES_AT + (PLACE) + i] = \
-            PACKETS_DETAIL_CAT(CODEBOOKS_TABLE_, AXES(SEISMIC_AXIS_CODES_TABLE))[i];
+    for (uint _pst_i = SEISMIC_THREAD; _pst_i < PACKETS_DETAIL_TABLE_WORDS_OF(AXES); _pst_i += _pst_threads) \
+        seismic_shared_u32[PACKETS_DETAIL_TABLES_AT + (PLACE) + _pst_i] = \
+            floatBitsToUint(PACKETS_DETAIL_CAT(CODEBOOKS_TABLE_, AXES(SEISMIC_AXIS_CODES_TABLE))[_pst_i]);
+
+#if defined(PACKETS_STAGING)
+#if PACKETS_DETAIL_FIRST_0 && PACKETS_DETAIL_W0_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_0 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W0_AXES, PACKETS_DETAIL_PLACE_0)
+#elif PACKETS_DETAIL_FIRST_0 && PACKETS_DETAIL_W0_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_0 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W0_AXES, PACKETS_DETAIL_PLACE_0)
+#elif PACKETS_DETAIL_FIRST_0
+#define PACKETS_DETAIL_STAGE_SLOT_0 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W0_AXES, PACKETS_DETAIL_PLACE_0)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_0
+#endif
+#if PACKETS_DETAIL_FIRST_1 && PACKETS_DETAIL_W1_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_1 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W1_AXES, PACKETS_DETAIL_PLACE_1)
+#elif PACKETS_DETAIL_FIRST_1 && PACKETS_DETAIL_W1_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_1 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W1_AXES, PACKETS_DETAIL_PLACE_1)
+#elif PACKETS_DETAIL_FIRST_1
+#define PACKETS_DETAIL_STAGE_SLOT_1 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W1_AXES, PACKETS_DETAIL_PLACE_1)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_1
+#endif
+#if PACKETS_DETAIL_FIRST_2 && PACKETS_DETAIL_W2_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_2 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W2_AXES, PACKETS_DETAIL_PLACE_2)
+#elif PACKETS_DETAIL_FIRST_2 && PACKETS_DETAIL_W2_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_2 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W2_AXES, PACKETS_DETAIL_PLACE_2)
+#elif PACKETS_DETAIL_FIRST_2
+#define PACKETS_DETAIL_STAGE_SLOT_2 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W2_AXES, PACKETS_DETAIL_PLACE_2)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_2
+#endif
+#if PACKETS_DETAIL_FIRST_3 && PACKETS_DETAIL_W3_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_3 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W3_AXES, PACKETS_DETAIL_PLACE_3)
+#elif PACKETS_DETAIL_FIRST_3 && PACKETS_DETAIL_W3_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_3 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W3_AXES, PACKETS_DETAIL_PLACE_3)
+#elif PACKETS_DETAIL_FIRST_3
+#define PACKETS_DETAIL_STAGE_SLOT_3 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W3_AXES, PACKETS_DETAIL_PLACE_3)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_3
+#endif
+#if PACKETS_DETAIL_FIRST_4 && PACKETS_DETAIL_W4_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_4 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W4_AXES, PACKETS_DETAIL_PLACE_4)
+#elif PACKETS_DETAIL_FIRST_4 && PACKETS_DETAIL_W4_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_4 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W4_AXES, PACKETS_DETAIL_PLACE_4)
+#elif PACKETS_DETAIL_FIRST_4
+#define PACKETS_DETAIL_STAGE_SLOT_4 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W4_AXES, PACKETS_DETAIL_PLACE_4)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_4
+#endif
+#if PACKETS_DETAIL_FIRST_5 && PACKETS_DETAIL_W5_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_5 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W5_AXES, PACKETS_DETAIL_PLACE_5)
+#elif PACKETS_DETAIL_FIRST_5 && PACKETS_DETAIL_W5_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_5 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W5_AXES, PACKETS_DETAIL_PLACE_5)
+#elif PACKETS_DETAIL_FIRST_5
+#define PACKETS_DETAIL_STAGE_SLOT_5 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W5_AXES, PACKETS_DETAIL_PLACE_5)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_5
+#endif
+#if PACKETS_DETAIL_FIRST_6 && PACKETS_DETAIL_W6_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_6 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W6_AXES, PACKETS_DETAIL_PLACE_6)
+#elif PACKETS_DETAIL_FIRST_6 && PACKETS_DETAIL_W6_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_6 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W6_AXES, PACKETS_DETAIL_PLACE_6)
+#elif PACKETS_DETAIL_FIRST_6
+#define PACKETS_DETAIL_STAGE_SLOT_6 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W6_AXES, PACKETS_DETAIL_PLACE_6)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_6
+#endif
+#if PACKETS_DETAIL_FIRST_7 && PACKETS_DETAIL_W7_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
+#define PACKETS_DETAIL_STAGE_SLOT_7 PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W7_AXES, PACKETS_DETAIL_PLACE_7)
+#elif PACKETS_DETAIL_FIRST_7 && PACKETS_DETAIL_W7_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
+#define PACKETS_DETAIL_STAGE_SLOT_7 PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W7_AXES, PACKETS_DETAIL_PLACE_7)
+#elif PACKETS_DETAIL_FIRST_7
+#define PACKETS_DETAIL_STAGE_SLOT_7 PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W7_AXES, PACKETS_DETAIL_PLACE_7)
+#else
+#define PACKETS_DETAIL_STAGE_SLOT_7
+#endif
 
 // Stages the bound slots' tables (workgroup-collective: every invocation
 // calls it, in uniform control flow), where the includer stages them; a
-// launch calls it before it decodes.
-void packets_stage_tables() {
-#if defined(PACKETS_STAGING)
-    if (!packets_detail_held)
-        return;
-    const uint threads = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
-#if PACKETS_DETAIL_FIRST_0 && PACKETS_DETAIL_W0_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W0_AXES, PACKETS_DETAIL_PLACE_0)
-#elif PACKETS_DETAIL_FIRST_0 && PACKETS_DETAIL_W0_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W0_AXES, PACKETS_DETAIL_PLACE_0)
-#elif PACKETS_DETAIL_FIRST_0
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W0_AXES, PACKETS_DETAIL_PLACE_0)
+// launch calls it before it decodes. Expanded via macro so its `barrier()`
+// stays in the entry function body on drivers with `inline_calls = false`
+// (`AMD_PROPRIETARY` LLPC, Issue #716).
+#define packets_stage_tables() \
+    do { \
+        if (packets_detail_held) { \
+            const uint _pst_threads = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z; \
+            PACKETS_DETAIL_STAGE_SLOT_0 \
+            PACKETS_DETAIL_STAGE_SLOT_1 \
+            PACKETS_DETAIL_STAGE_SLOT_2 \
+            PACKETS_DETAIL_STAGE_SLOT_3 \
+            PACKETS_DETAIL_STAGE_SLOT_4 \
+            PACKETS_DETAIL_STAGE_SLOT_5 \
+            PACKETS_DETAIL_STAGE_SLOT_6 \
+            PACKETS_DETAIL_STAGE_SLOT_7 \
+            barrier(); \
+            packets_detail_staged = true; \
+        } \
+    } while (false)
+#else
+#define packets_stage_tables() do {} while (false)
 #endif
-#if PACKETS_DETAIL_FIRST_1 && PACKETS_DETAIL_W1_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W1_AXES, PACKETS_DETAIL_PLACE_1)
-#elif PACKETS_DETAIL_FIRST_1 && PACKETS_DETAIL_W1_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W1_AXES, PACKETS_DETAIL_PLACE_1)
-#elif PACKETS_DETAIL_FIRST_1
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W1_AXES, PACKETS_DETAIL_PLACE_1)
-#endif
-#if PACKETS_DETAIL_FIRST_2 && PACKETS_DETAIL_W2_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W2_AXES, PACKETS_DETAIL_PLACE_2)
-#elif PACKETS_DETAIL_FIRST_2 && PACKETS_DETAIL_W2_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W2_AXES, PACKETS_DETAIL_PLACE_2)
-#elif PACKETS_DETAIL_FIRST_2
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W2_AXES, PACKETS_DETAIL_PLACE_2)
-#endif
-#if PACKETS_DETAIL_FIRST_3 && PACKETS_DETAIL_W3_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W3_AXES, PACKETS_DETAIL_PLACE_3)
-#elif PACKETS_DETAIL_FIRST_3 && PACKETS_DETAIL_W3_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W3_AXES, PACKETS_DETAIL_PLACE_3)
-#elif PACKETS_DETAIL_FIRST_3
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W3_AXES, PACKETS_DETAIL_PLACE_3)
-#endif
-#if PACKETS_DETAIL_FIRST_4 && PACKETS_DETAIL_W4_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W4_AXES, PACKETS_DETAIL_PLACE_4)
-#elif PACKETS_DETAIL_FIRST_4 && PACKETS_DETAIL_W4_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W4_AXES, PACKETS_DETAIL_PLACE_4)
-#elif PACKETS_DETAIL_FIRST_4
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W4_AXES, PACKETS_DETAIL_PLACE_4)
-#endif
-#if PACKETS_DETAIL_FIRST_5 && PACKETS_DETAIL_W5_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W5_AXES, PACKETS_DETAIL_PLACE_5)
-#elif PACKETS_DETAIL_FIRST_5 && PACKETS_DETAIL_W5_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W5_AXES, PACKETS_DETAIL_PLACE_5)
-#elif PACKETS_DETAIL_FIRST_5
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W5_AXES, PACKETS_DETAIL_PLACE_5)
-#endif
-#if PACKETS_DETAIL_FIRST_6 && PACKETS_DETAIL_W6_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W6_AXES, PACKETS_DETAIL_PLACE_6)
-#elif PACKETS_DETAIL_FIRST_6 && PACKETS_DETAIL_W6_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W6_AXES, PACKETS_DETAIL_PLACE_6)
-#elif PACKETS_DETAIL_FIRST_6
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W6_AXES, PACKETS_DETAIL_PLACE_6)
-#endif
-#if PACKETS_DETAIL_FIRST_7 && PACKETS_DETAIL_W7_AXES(SEISMIC_AXIS_CODES) == SEISMIC_CODES_TABLE
-    PACKETS_DETAIL_STAGE_CODEBOOK(PACKETS_DETAIL_W7_AXES, PACKETS_DETAIL_PLACE_7)
-#elif PACKETS_DETAIL_FIRST_7 && PACKETS_DETAIL_W7_AXES(SEISMIC_AXIS_CODES_GRID_LANES) == 8
-    PACKETS_DETAIL_STAGE_GRID8(PACKETS_DETAIL_W7_AXES, PACKETS_DETAIL_PLACE_7)
-#elif PACKETS_DETAIL_FIRST_7
-    PACKETS_DETAIL_STAGE_GRID4(PACKETS_DETAIL_W7_AXES, PACKETS_DETAIL_PLACE_7)
-#endif
-    barrier();
-    packets_detail_staged = true;
-#endif
-}
 
 // A kind's form, and whether it is dense or has a bias term.
 bool packets_detail_dense(const int kind) {
@@ -607,8 +641,8 @@ struct packets_packet {
 #if PACKETS_DETAIL_ANY_DENSE
     uint64_t values; // dense: the packet's first element
     uint valid;      // dense: elements of this packet inside the row
-    bool aligned;    // dense: `values` is 16-byte aligned, so every whole
-                     // 8-element step of it may load as one vec4 pair
+    uint aligned;    // dense: 1u if `values` is 16-byte aligned, so every whole
+                     // 8-element step of it may load as one vec4 pair (uint avoids OpTypeBool in OpTypeStruct)
 #endif
 #if !PACKETS_DETAIL_ANY_PACKED && !PACKETS_DETAIL_ANY_DENSE
     uint unused;     // GLSL forbids empty structs when included without packet weight slots
@@ -726,8 +760,10 @@ vec4 packets_detail_unsigned_bytes(uint word, const bool arithmetic) {
 }
 
 vec4 packets_detail_signed_bytes(uint word, const bool arithmetic) {
-    if (!arithmetic)
-        return vec4(unpack8(int(word)));
+    // Avoid `vec4(unpack8(int(word)))` (`OpConvertSToF` on `i8vec4`): Qualcomm
+    // Adreno QGLC miscompiles 8-bit signed-to-float conversions (#688). Decode
+    // unconditionally in pure 32-bit integer/fp32 arithmetic (sign-bit flip
+    // maps [-128, 127] to [0, 255] in the mantissa of 2^23, less 2^23 + 128).
     return uintBitsToFloat(((uvec4(word ^ 0x80808080u) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u)
         - 8388736.0;
 }
@@ -1248,7 +1284,7 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
 #if PACKETS_DETAIL_ANY_DENSE
     packet.values = 0ul;
     packet.valid = 0u;
-    packet.aligned = false;
+    packet.aligned = 0u;
 #endif
 #if !PACKETS_DETAIL_ANY_PACKED && !PACKETS_DETAIL_ANY_DENSE
     packet.unused = 0u;
@@ -1263,7 +1299,7 @@ packets_packet packets_load(const int kind, uint64_t row, packets_rows16 geometr
         // 132-byte stride: row 0 at the tensor's aligned base, row 1 at
         // base + 132, 4-aligned, not 16). Computed once a packet, not per
         // decode step, and as a mask, never a 64-bit modulo.
-        packet.aligned = (packet.values & 15ul) == 0ul;
+        packet.aligned = (packet.values & 15ul) == 0ul ? 1u : 0u;
         return packet;
     }
 #endif
@@ -1379,7 +1415,7 @@ void packets_detail_decode(const int kind, packets_packet packet, uint step, con
         // one. A step past the first stays 16-byte aligned too, since it
         // moves by 8 elements of the slot's dtype (its element kind: 2 or 4 bytes),
         // i.e. a multiple of 16 bytes, from an aligned packet.
-        if (first + 8u <= packet.valid && packet.aligned) {
+        if (first + 8u <= packet.valid && packet.aligned != 0u) {
             element_load8(PACKETS_DETAIL_AXIS(kind, SEISMIC_AXIS_DTYPE), packet.values, first, even, odd);
         } else {
             even = vec4(packets_detail_dense_element(kind, packet, first), packets_detail_dense_element(kind, packet, first + 2u),

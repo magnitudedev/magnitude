@@ -479,6 +479,9 @@ enum ResidencyCommand<R> {
         instance_id: ModelInstanceId,
         result: Result<PreparedResidency<R>, ModelOperationFailure>,
     },
+    Shutdown {
+        reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
+    },
     Notification(ResidencyNotification),
 }
 
@@ -676,6 +679,16 @@ impl<R: Send + 'static> ResidencyClient<R> {
         let (reply, response) = tokio::sync::oneshot::channel();
         self.commands
             .send(ResidencyCommand::ReleasePackages { package_ids, loaded, reply })
+            .map_err(|_| owner_stopped())?;
+        response.await.map_err(|_| owner_stopped())?
+    }
+
+    /// Gracefully stop any active or loading model instance and prove its worker has exited
+    /// before the residency actor itself is torn down.
+    pub async fn shutdown(&self) -> Result<(), InventoryError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(ResidencyCommand::Shutdown { reply })
             .map_err(|_| owner_stopped())?;
         response.await.map_err(|_| owner_stopped())?
     }
@@ -984,6 +997,8 @@ pub struct ModelResidency<D: ModelResidencyDriver> {
     demanded: bool,
     /// Circuit breaker tracking consecutive `device_lost` failures across loads and serving.
     device_lost: DeviceLostBreaker,
+    /// Once graceful shutdown has begun, no new load or acquisition may start.
+    shutting_down: bool,
 }
 
 impl<D: ModelResidencyDriver> ModelResidency<D> {
@@ -1002,6 +1017,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             idle: None,
             demanded: false,
             device_lost: DeviceLostBreaker::default(),
+            shutting_down: false,
         }
     }
 
@@ -1094,6 +1110,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 instance_id,
                 result,
             } => self.load_finished(instance_id, result),
+            ResidencyCommand::Shutdown { reply } => self.begin_shutdown(reply),
             ResidencyCommand::Notification(notification) => self.notify(notification),
         }
     }
@@ -1254,6 +1271,10 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
 
     fn acquire(&mut self, waiter: AcquisitionWaiter<D::Resident>) {
         if waiter.reply.is_closed() {
+            return;
+        }
+        if self.shutting_down {
+            let _ = waiter.reply.send(Err(owner_stopped()));
             return;
         }
         self.reconcile_retirement_failure();
@@ -1723,6 +1744,74 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             },
         };
         self.publish_current();
+    }
+
+    fn begin_shutdown(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
+    ) {
+        self.shutting_down = true;
+        for waiter in self.queue.drain(..) {
+            let _ = waiter
+                .reply
+                .send(Err(stopped_instance_preparation_error(&ModelReleaseReason::UserStop)));
+        }
+        match std::mem::replace(&mut self.state, ResidencyState::Vacant) {
+            ResidencyState::Vacant => {
+                let _ = reply.send(Ok(()));
+            }
+            ResidencyState::Loading(loading) => {
+                self.state = ResidencyState::Loading(loading);
+                self.cancel_loading(ModelReleaseReason::UserStop, vec![reply]);
+            }
+            ResidencyState::Ready(ready) => {
+                // Use the graceful shutdown path (`interrupted = false`) so GPU/Metal workers can
+                // finish in-flight command buffers, answer `Unloaded`, and release device buffers
+                // cleanly before the service exits instead of getting `SIGKILL`'d mid-execution.
+                if ready.ready_since.elapsed() >= DEVICE_LOST_HEALTHY_WINDOW {
+                    self.device_lost.reset();
+                }
+                let stopping = ready.stopping(ModelReleaseReason::UserStop);
+                let control = self.controller.start_worker_release(
+                    ready.instance.id.clone(),
+                    ready.resources.worker,
+                    false,
+                );
+                self.state = ResidencyState::Releasing(ReleasingResidency {
+                    instance: stopping,
+                    reason: ModelReleaseReason::UserStop,
+                    terminal_failure: None,
+                    operation: ReleaseOperation::Stopping { control },
+                    stop_replies: vec![reply],
+                });
+                self.publish_current();
+            }
+            ResidencyState::Releasing(mut releasing) => {
+                releasing.reason = ModelReleaseReason::UserStop;
+                releasing.stop_replies.push(reply);
+                match &mut releasing.operation {
+                    ReleaseOperation::StoppingLoad { .. } | ReleaseOperation::Stopping { .. } => {}
+                    ReleaseOperation::Draining { resources } => {
+                        let control = self.controller.start_worker_release(
+                            releasing.instance.id.clone(),
+                            Arc::clone(&resources.worker),
+                            false,
+                        );
+                        releasing.operation = ReleaseOperation::Stopping { control };
+                    }
+                    ReleaseOperation::RetirementFailed { worker, .. } => {
+                        let control = self.controller.start_worker_release(
+                            releasing.instance.id.clone(),
+                            Arc::clone(worker),
+                            false,
+                        );
+                        releasing.operation = ReleaseOperation::Stopping { control };
+                    }
+                }
+                self.state = ResidencyState::Releasing(releasing);
+                self.publish_current();
+            }
+        }
     }
 
     fn load_progress(
@@ -4879,6 +4968,35 @@ mod tests {
         assert_eq!(lease5.instance_id(), &id5);
         drop(lease5);
         client.stop(id5).await.unwrap();
+        actor.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_gracefully_unloads_ready_worker_and_rejects_new_acquisitions() {
+        let (client, mut loads, workers, actor) = test_residency(true);
+        let inference = || ResidencyAcquisition::Inference { progress: None };
+
+        let ResidencyGrant::Lease(lease) = client
+            .acquire(test_target("model-a"), inference())
+            .await
+            .expect("ready lease")
+        else {
+            panic!("expected lease");
+        };
+        let _ = loads.recv().await.expect("worker spawned");
+        let worker = Arc::clone(&workers.lock().unwrap()[0]);
+
+        // Even with an active lease held, graceful service shutdown must request worker.shutdown()
+        // (not instant terminate/SIGKILL) and prove the worker retired before returning.
+        client.shutdown().await.expect("graceful shutdown");
+        assert_eq!(worker.shutdown.load(Ordering::Acquire), 1);
+        assert_eq!(worker.interrupted.load(Ordering::Acquire), 0);
+        assert!(worker.retired.load(Ordering::Acquire));
+
+        // New acquisitions after shutdown starts are rejected immediately.
+        assert!(client.acquire(test_target("model-a"), inference()).await.is_err());
+
+        drop(lease);
         actor.abort();
     }
 }

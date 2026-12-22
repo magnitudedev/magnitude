@@ -9495,7 +9495,7 @@ mod tests {
             let host_records = Arc::new(std::sync::Mutex::new(HostRecords::new(
                 4,
                 4,
-                vec![(0, count, Some(LandingMap::Tier(tier_map.clone())))],
+                vec![(0, count, Some(LandingMap::plain_tier(tier_map.clone())))],
                 Resolution::AfterStore,
                 (0, 0),
                 Arc::new(InboundTable::new(&[count])),

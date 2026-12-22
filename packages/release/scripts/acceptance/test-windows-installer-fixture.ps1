@@ -56,7 +56,7 @@ $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([En
 if ($shortcut.WorkingDirectory -ne $installation) { throw 'Application shortcut has an invalid working directory' }
 $unknown = Join-Path $installation 'unrelated user file.txt'
 [IO.File]::WriteAllText($unknown, 'preserve this file')
-Invoke-Installer $next 1
+Invoke-Installer $next 13
 Assert-Version '1.2.3'
 if ([IO.File]::ReadAllText($unknown) -ne 'preserve this file') { throw 'Unexpected file was changed' }
 Remove-Item -LiteralPath $unknown

@@ -25,7 +25,7 @@ use crate::types::DType;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 pub const VERSION: &str = "seismic-scalar-reference-bits-v5";
 
@@ -606,26 +606,70 @@ impl Recipe {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ScalarKey {
+    op: ScalarOp,
+    operands: [DType; 3],
+    len: u8,
+}
+
+impl ScalarKey {
+    fn new(op: ScalarOp, operands: &[DType]) -> Self {
+        assert!(
+            operands.len() <= 3,
+            "scalar recipe operand arity exceeds maximum (3): {}",
+            operands.len()
+        );
+        let mut fixed = [DType::F32; 3];
+        fixed[..operands.len()].copy_from_slice(operands);
+        Self {
+            op,
+            operands: fixed,
+            len: operands.len() as u8,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RecipeKey {
-    Scalar(ScalarOp, Vec<DType>),
+    Scalar(ScalarKey),
     Code(crate::registry::CodeInterpretation, u32),
     FloatCode(crate::registry::FloatCodeFormat),
     GridCode(&'static crate::registry::GridCodes),
     SignedCode(u32),
 }
-fn cached_recipe(key: RecipeKey, build: impl FnOnce() -> ReferenceRecipe) -> Arc<ReferenceRecipe> {
-    static RECIPES: OnceLock<Mutex<HashMap<RecipeKey, Arc<ReferenceRecipe>>>> = OnceLock::new();
-    let cache = RECIPES.get_or_init(Mutex::default);
-    if let Some(recipe) = cache.lock().unwrap().get(&key).cloned() {
+
+fn cached_recipe(
+    key: RecipeKey,
+    build: impl FnOnce() -> ReferenceRecipe,
+) -> &'static ReferenceRecipe {
+    thread_local! {
+        static LOCAL: RefCell<HashMap<RecipeKey, &'static ReferenceRecipe>> =
+            RefCell::new(HashMap::new());
+    }
+    if let Some(recipe) = LOCAL.with(|local| local.borrow().get(&key).copied()) {
         return recipe;
     }
-    let recipe = Arc::new(build());
-    cache.lock().unwrap().entry(key).or_insert(recipe).clone()
+    static RECIPES: OnceLock<Mutex<HashMap<RecipeKey, &'static OnceLock<ReferenceRecipe>>>> =
+        OnceLock::new();
+    let slot = {
+        let mut cache = RECIPES
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("reference recipe cache poisoned");
+        *cache
+            .entry(key.clone())
+            .or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+    };
+    let recipe = slot.get_or_init(build);
+    LOCAL.with(|local| {
+        local.borrow_mut().insert(key, recipe);
+    });
+    recipe
 }
 
-pub fn scalar_recipe(op: ScalarOp, operands: &[DType]) -> Arc<ReferenceRecipe> {
-    cached_recipe(RecipeKey::Scalar(op, operands.to_vec()), || {
+pub fn scalar_recipe(op: ScalarOp, operands: &[DType]) -> &'static ReferenceRecipe {
+    cached_recipe(RecipeKey::Scalar(ScalarKey::new(op, operands)), || {
         let b = Recipe::default();
         let inputs: Vec<_> = operands
             .iter()
@@ -642,7 +686,7 @@ pub fn scalar_recipe(op: ScalarOp, operands: &[DType]) -> Arc<ReferenceRecipe> {
 pub fn code_recipe(
     interpretation: &crate::registry::CodeInterpretation,
     bits: u32,
-) -> Arc<ReferenceRecipe> {
+) -> &'static ReferenceRecipe {
     assert!((1..=32).contains(&bits), "code width is invalid");
     cached_recipe(RecipeKey::Code(interpretation.clone(), bits), || {
         let b = Recipe::default();
@@ -655,7 +699,7 @@ pub fn code_recipe(
 
 /// A signed bias's code (`DecodeStep::SignedCode`): code `code` (operand 0),
 /// negated where bit `bit` of `raw` (operand 1) is set.
-pub fn signed_code_recipe(bit: u32) -> Arc<ReferenceRecipe> {
+pub fn signed_code_recipe(bit: u32) -> &'static ReferenceRecipe {
     assert!(bit < 32, "a sign bit of a word");
     cached_recipe(RecipeKey::SignedCode(bit), || {
         let b = Recipe::default();
@@ -718,7 +762,7 @@ fn code_word(
 /// (operand 0) and its lane (operand 1, below `GRID_VALUES`), in ordinary
 /// word operations: the grid is finite registry data, expanded into
 /// comparisons and selections before kernel closure like a code table.
-pub fn grid_code_recipe(grid: &'static crate::registry::GridCodes) -> Arc<ReferenceRecipe> {
+pub fn grid_code_recipe(grid: &'static crate::registry::GridCodes) -> &'static ReferenceRecipe {
     use crate::registry::GridSigns;
     cached_recipe(RecipeKey::GridCode(grid), || {
         let b = Recipe::default();
@@ -837,7 +881,7 @@ pub fn grid_code_recipe(grid: &'static crate::registry::GridCodes) -> Arc<Refere
 
 /// Floating code formats are finite registry data. Expand their exact payload
 /// table into ordinary word comparisons and selections before kernel closure.
-pub fn float_code_recipe(format: crate::registry::FloatCodeFormat) -> Arc<ReferenceRecipe> {
+pub fn float_code_recipe(format: crate::registry::FloatCodeFormat) -> &'static ReferenceRecipe {
     cached_recipe(RecipeKey::FloatCode(format), || {
         let b = Recipe::default();
         let input = b.input(0, DType::U32);
@@ -1144,7 +1188,7 @@ mod tests {
 
     fn apply(op: ScalarOp, args: &[ReferenceScalar]) -> Result<ReferenceScalar, ScalarFailure> {
         let types: Vec<_> = args.iter().map(|x| x.dtype()).collect();
-        evaluate(&scalar_recipe(op, &types), args)
+        evaluate(scalar_recipe(op, &types), args)
     }
     fn canonical(bits: u32) -> u32 {
         if bits & 0x7fff_ffff > 0x7f80_0000 {
@@ -1452,14 +1496,14 @@ mod tests {
             for bits in 0..=u16::MAX {
                 let value = ReferenceScalar::from_bits(dtype, u64::from(bits));
                 assert_eq!(
-                    evaluate(&abs, &[value]).unwrap().bits() as u32,
+                    evaluate(abs, &[value]).unwrap().bits() as u32,
                     u32::from(bits & 0x7fff)
                 );
                 assert_eq!(
-                    evaluate(&neg, &[value]).unwrap().bits() as u32,
+                    evaluate(neg, &[value]).unwrap().bits() as u32,
                     u32::from(bits ^ 0x8000)
                 );
-                assert_eq!(evaluate(&identity, &[value]).unwrap(), value);
+                assert_eq!(evaluate(identity, &[value]).unwrap(), value);
             }
         }
     }
@@ -1513,7 +1557,7 @@ mod tests {
                 );
             }
             let result = evaluate(
-                &fma,
+                fma,
                 &[
                     ReferenceScalar::F32(a),
                     ReferenceScalar::F32(c),
@@ -1585,14 +1629,14 @@ mod tests {
                 0x7f80_0001,
             ] {
                 assert!(
-                    evaluate(&recipe, &[ReferenceScalar::F32(bits)]).is_ok(),
+                    evaluate(recipe, &[ReferenceScalar::F32(bits)]).is_ok(),
                     "{op:?}({bits:08x})"
                 );
             }
         }
         assert_eq!(
             evaluate(
-                &scalar_recipe(ScalarOp::Math(MathOp::Exp), &[DType::F32]),
+                scalar_recipe(ScalarOp::Math(MathOp::Exp), &[DType::F32]),
                 &[ReferenceScalar::F32(0)]
             )
             .unwrap(),
@@ -1600,7 +1644,7 @@ mod tests {
         );
         assert_eq!(
             evaluate(
-                &scalar_recipe(ScalarOp::Math(MathOp::Log), &[DType::F32]),
+                scalar_recipe(ScalarOp::Math(MathOp::Log), &[DType::F32]),
                 &[ReferenceScalar::F32(0x3f80_0000)]
             )
             .unwrap(),
@@ -1619,7 +1663,7 @@ mod tests {
     fn unary(op: MathOp, dtype: DType) -> impl Fn(u32) -> u32 {
         let recipe = scalar_recipe(ScalarOp::Math(op), &[dtype]);
         move |bits| {
-            evaluate(&recipe, &[ReferenceScalar::from_bits(dtype, bits.into())])
+            evaluate(recipe, &[ReferenceScalar::from_bits(dtype, bits.into())])
                 .unwrap()
                 .bits() as u32
         }
@@ -1710,7 +1754,7 @@ mod tests {
                         0xffff
                     };
                 let expected = evaluate(
-                    &divide,
+                    divide,
                     &[
                         ReferenceScalar::from_bits(dtype, one.into()),
                         ReferenceScalar::from_bits(dtype, sqrt(bits).into()),
@@ -1833,7 +1877,7 @@ mod tests {
                 for payload in payloads {
                     let args = vec![ReferenceScalar::from_bits(dtype, payload); op.arity()];
                     assert_eq!(
-                        evaluate(&recipe, &args).unwrap().bits() as u32,
+                        evaluate(recipe, &args).unwrap().bits() as u32,
                         nan,
                         "{op:?}({dtype:?} {payload:08x})"
                     );
@@ -1922,7 +1966,7 @@ mod tests {
                     ReferenceScalar::U32((value >> 32) as u32),
                 ];
                 assert_eq!(
-                    evaluate(&recipe, &words),
+                    evaluate(recipe, &words),
                     Ok(integer_to_float(dtype, &BigInt::from(value))),
                     "{dtype:?}({value})"
                 );
@@ -1940,7 +1984,7 @@ mod tests {
         for (a, c) in [(7, 2), (-7, 2), (i32::MIN, 3), (5, -1)] {
             assert_eq!(
                 evaluate(&projected, &[I32(a), I32(c)]),
-                evaluate(&full, &[I32(a), I32(c)])
+                evaluate(full, &[I32(a), I32(c)])
             );
         }
         let add = scalar_recipe(ScalarOp::Binary(B::Add), &[DType::F32; 2]);
@@ -1950,7 +1994,7 @@ mod tests {
         ];
         assert_eq!(
             evaluate(&add.without_failures(), &args),
-            evaluate(&add, &args)
+            evaluate(add, &args)
         );
     }
 
@@ -2003,17 +2047,17 @@ mod tests {
         let signed = code_recipe(&CodeInterpretation::TwosComplement, 8);
         for raw in 0u32..256 {
             assert_eq!(
-                evaluate(&signed, &[ReferenceScalar::U32(raw)]),
+                evaluate(signed, &[ReferenceScalar::U32(raw)]),
                 Ok(ReferenceScalar::I32(raw as u8 as i8 as i32))
             );
         }
         let shifted = code_recipe(&CodeInterpretation::Offset(32), 6);
         assert_eq!(
-            evaluate(&shifted, &[ReferenceScalar::U32(0)]),
+            evaluate(shifted, &[ReferenceScalar::U32(0)]),
             Ok(ReferenceScalar::I32(-32))
         );
         assert_eq!(
-            evaluate(&shifted, &[ReferenceScalar::U32(63)]),
+            evaluate(shifted, &[ReferenceScalar::U32(63)]),
             Ok(ReferenceScalar::I32(31))
         );
         for (format, raw, expected) in [
@@ -2027,7 +2071,7 @@ mod tests {
             (FloatCodeFormat::UE4M3, 0x80, 0),
         ] {
             assert_eq!(
-                evaluate(&float_code_recipe(format), &[ReferenceScalar::U32(raw)]),
+                evaluate(float_code_recipe(format), &[ReferenceScalar::U32(raw)]),
                 Ok(ReferenceScalar::F32(expected))
             );
         }
@@ -2036,6 +2080,96 @@ mod tests {
     #[should_panic(expected = "reference operand arity")]
     fn malformed_recipe_invocation_is_a_caller_defect() {
         let recipe = scalar_recipe(ScalarOp::Unary(ast::UnaryOp::Neg), &[DType::F32]);
-        let _ = evaluate(&recipe, &[ReferenceScalar::F32(0), ReferenceScalar::F32(0)]);
+        let _ = evaluate(recipe, &[ReferenceScalar::F32(0), ReferenceScalar::F32(0)]);
+    }
+
+    #[test]
+    fn thirty_two_thread_recipe_and_registry_cache_contention_is_deterministic() {
+        use crate::registry::{self, CodeInterpretation, FloatCodeFormat};
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 32;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let representations: Vec<_> = registry::representations().iter().map(|r| r.id).collect();
+        let expected_add = evaluate(
+            scalar_recipe(ScalarOp::Binary(B::Add), &[DType::I32, DType::I32]),
+            &[ReferenceScalar::I32(17), ReferenceScalar::I32(25)],
+        )
+        .unwrap();
+        let expected_fma = evaluate(
+            scalar_recipe(ScalarOp::Math(MathOp::Fma), &[DType::F32; 3]),
+            &[
+                ReferenceScalar::F32(2.0f32.to_bits()),
+                ReferenceScalar::F32(3.0f32.to_bits()),
+                ReferenceScalar::F32(4.0f32.to_bits()),
+            ],
+        )
+        .unwrap();
+        let expected_grid = crate::repr::IQ2XS_CODES.point_values();
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let barrier = Arc::clone(&barrier);
+                let representations = representations.clone();
+                seismic_threads::spawn("recipe-stress", move || {
+                    barrier.wait();
+                    let mut add_ptr = 0usize;
+                    let mut fma_ptr = 0usize;
+                    let mut code_ptr = 0usize;
+                    for iter in 0..256 {
+                        let add =
+                            scalar_recipe(ScalarOp::Binary(B::Add), &[DType::I32, DType::I32]);
+                        let fma = scalar_recipe(ScalarOp::Math(MathOp::Fma), &[DType::F32; 3]);
+                        let code = code_recipe(&CodeInterpretation::TwosComplement, 4);
+                        let signed = signed_code_recipe(7);
+                        let float_code = float_code_recipe(FloatCodeFormat::E2M1);
+                        let grid_recipe = grid_code_recipe(&crate::repr::IQ2XS_CODES);
+                        if iter == 0 {
+                            add_ptr = std::ptr::from_ref(add) as usize;
+                            fma_ptr = std::ptr::from_ref(fma) as usize;
+                            code_ptr = std::ptr::from_ref(code) as usize;
+                        } else {
+                            assert_eq!(std::ptr::from_ref(add) as usize, add_ptr);
+                            assert_eq!(std::ptr::from_ref(fma) as usize, fma_ptr);
+                            assert_eq!(std::ptr::from_ref(code) as usize, code_ptr);
+                        }
+                        assert_eq!(
+                            evaluate(add, &[ReferenceScalar::I32(17), ReferenceScalar::I32(25)])
+                                .unwrap(),
+                            expected_add
+                        );
+                        assert_eq!(
+                            evaluate(
+                                fma,
+                                &[
+                                    ReferenceScalar::F32(2.0f32.to_bits()),
+                                    ReferenceScalar::F32(3.0f32.to_bits()),
+                                    ReferenceScalar::F32(4.0f32.to_bits()),
+                                ]
+                            )
+                            .unwrap(),
+                            expected_fma
+                        );
+                        assert!(evaluate(signed, &[ReferenceScalar::I32(3), ReferenceScalar::U32(0)]).is_ok());
+                        assert!(evaluate(float_code, &[ReferenceScalar::U32(3)]).is_ok());
+                        assert!(evaluate(grid_recipe, &[ReferenceScalar::U32(0), ReferenceScalar::U32(0)]).is_ok());
+                        let repr = representations[(tid + iter) % representations.len()];
+                        let _ = registry::decode_recipe(repr, DType::F32);
+                        let pts = crate::repr::IQ2XS_CODES.point_values();
+                        assert!(std::ptr::eq(pts, expected_grid));
+                    }
+                    (add_ptr, fma_ptr, code_ptr)
+                })
+                .expect("spawn recipe stress worker")
+            })
+            .collect();
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker thread must not panic"))
+            .collect();
+        for pair in results.windows(2) {
+            assert_eq!(pair[0], pair[1], "all 32 threads must observe identical static recipe pointers");
+        }
     }
 }

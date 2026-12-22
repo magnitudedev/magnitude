@@ -30,3 +30,56 @@ export const buildApplicationMenu = (platform: NodeJS.Platform, actions: {
     { label: "Window", submenu: [{ role: "minimize" }, { role: "close" }] },
   ]
 }
+
+export interface ContextMenuInput {
+  readonly isEditable: boolean
+  readonly selectionText: string
+  readonly linkURL: string
+  readonly misspelledWord: string
+  readonly dictionarySuggestions: ReadonlyArray<string>
+  readonly editFlags: {
+    readonly canUndo: boolean
+    readonly canRedo: boolean
+    readonly canCut: boolean
+    readonly canCopy: boolean
+    readonly canPaste: boolean
+    readonly canSelectAll: boolean
+  }
+  readonly hasClipboardImage?: boolean
+}
+
+export const buildContextMenu = (params: ContextMenuInput, actions: {
+  readonly replaceMisspelling: (word: string) => void
+  readonly addToDictionary: (word: string) => void
+  readonly copyText: (text: string) => void
+}): MenuItemConstructorOptions[] => {
+  const items: MenuItemConstructorOptions[] = []
+  if (params.isEditable) {
+    if (params.misspelledWord) {
+      for (const suggestion of params.dictionarySuggestions) {
+        items.push({ label: suggestion, click: () => actions.replaceMisspelling(suggestion) })
+      }
+      if (params.dictionarySuggestions.length > 0) items.push({ type: "separator" })
+      items.push({ label: "Add to Dictionary", click: () => actions.addToDictionary(params.misspelledWord) })
+      items.push({ type: "separator" })
+    }
+    items.push(
+      { role: "undo", enabled: params.editFlags.canUndo },
+      { role: "redo", enabled: params.editFlags.canRedo },
+      { type: "separator" },
+      { role: "cut", enabled: params.editFlags.canCut },
+      { role: "copy", enabled: params.editFlags.canCopy },
+      { role: "paste", enabled: params.editFlags.canPaste || Boolean(params.hasClipboardImage) },
+      { type: "separator" },
+      { role: "selectAll", enabled: params.editFlags.canSelectAll },
+    )
+    return items
+  }
+  if (params.selectionText.length > 0 && params.editFlags.canCopy) {
+    items.push({ role: "copy" })
+  }
+  if (/^(https?:\/\/|mailto:)/i.test(params.linkURL)) {
+    items.push({ label: "Copy Link", click: () => actions.copyText(params.linkURL) })
+  }
+  return items
+}

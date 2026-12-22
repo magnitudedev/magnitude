@@ -2718,7 +2718,11 @@ impl SlabStore {
                     }
                 }
             }
-            // Update pool granule holder records first (leaf lock, never nested with `slabs`).
+            // Repoint the slab address table first so any `point_many` error
+            // leaves `pool` granule holders, `slabs`, and `generation`
+            // completely untouched.
+            slots.point_many(&updates)?;
+            // Update pool granule holder records (leaf lock, never nested with `slabs`).
             {
                 let mut state = pool.state();
                 for &(granule, to) in &rebinds {
@@ -2744,7 +2748,6 @@ impl SlabStore {
                 }
                 slots.generation.fetch_add(1, Ordering::AcqRel);
             }
-            slots.point_many(&updates)?;
             for cycle in &pointer_cycles {
                 for (i, &from) in cycle.iter().enumerate() {
                     let to = cycle[(i + 1) % cycle.len()];
@@ -4134,6 +4137,82 @@ mod tests {
                 assert_eq!(read_tag(dst, region), expected, "slot {dst} region {region}");
             }
         }
+    }
+
+    #[test]
+    fn permute_slots_point_many_error_leaves_pool_and_slabs_untouched() {
+        let catalog = crate::devices::Devices::discover(&[]).unwrap();
+        let id = catalog.resolve(seismic_topology::ExecutorSelector::HostCpu).unwrap();
+        let device = catalog.open(id).unwrap();
+        let charges = Charges::tally(&device);
+        let pool = Pool::open(&PoolCharges::one(&charges), Contract::DeviceOnly, 1 << 16, 1 << 18).unwrap();
+        let i32s = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+        let lent0 = Arc::new(TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap());
+        let lent1 = Arc::new(TensorInner::zeros(&charges, i32s, &[8, 2]).unwrap());
+        let geometry = SlabGeometry {
+            rows_per_slab: 4,
+            logical_rows: 32,
+            capacity: 8,
+            slab_bytes: 2 * BLOCK_ALIGNMENT,
+            slab_alignment: BLOCK_ALIGNMENT,
+            regions: vec![(i32s, vec![2], 0), (i32s, vec![2], BLOCK_ALIGNMENT)],
+        };
+        let slabs = SlabStore::in_pool(&charges, &pool, geometry, &[lent0, lent1]).unwrap();
+        slabs.add_slabs(6, SlabFill::Zeroed).unwrap();
+
+        let write_tag = |slot: usize, tag: i32| {
+            for region in 0..2 {
+                let view = slabs.slab_region(slot, region).unwrap().unwrap();
+                let vals: Vec<i32> = (0..8).map(|i| tag * 100 + (region as i32) * 10 + i).collect();
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                view.write_from_host(&bytes).unwrap();
+            }
+        };
+        let read_tag = |slot: usize, region: usize| -> Vec<i32> {
+            let view = slabs.slab_region(slot, region).unwrap().unwrap();
+            let bytes = view.read_to_host().unwrap();
+            bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        for slot in 2..8 {
+            write_tag(slot, (slot as i32) + 1);
+        }
+
+        let granule_of = |slot: usize| -> GranuleId {
+            slabs.slots.slabs().slots.get(&slot).unwrap().granule().unwrap()
+        };
+        let (g2, g4, g6) = (granule_of(2), granule_of(4), granule_of(6));
+        let gen_before = slabs.slots.generation.load(Ordering::Acquire);
+
+        // Inject a `point_many` failure during Phase 1 pointer-cycle rotation.
+        *slabs.slots.inject_point_error.lock().unwrap() =
+            Some(ExecutionError::SubmissionFailed("injected point_many failure".into()));
+        let err = slabs.permute_slots(&[(2, 4), (4, 6), (6, 2)], None, &charges);
+        assert!(err.is_err(), "injected point_many error must surface");
+        *slabs.slots.inject_point_error.lock().unwrap() = None;
+
+        // `slabs`, `pool` granule holders, `generation`, and data must be untouched.
+        assert_eq!(slabs.slots.generation.load(Ordering::Acquire), gen_before);
+        assert_eq!(granule_of(2), g2);
+        assert_eq!(granule_of(4), g4);
+        assert_eq!(granule_of(6), g6);
+        {
+            let state = pool.0.state();
+            assert_eq!(state.granules.holder(g2).unwrap().slot, 2);
+            assert_eq!(state.granules.holder(g4).unwrap().slot, 4);
+            assert_eq!(state.granules.holder(g6).unwrap().slot, 6);
+        }
+        for slot in [2usize, 4, 6] {
+            for region in 0..2 {
+                let expected: Vec<i32> = (0..8).map(|i| ((slot as i32) + 1) * 100 + (region as i32) * 10 + i).collect();
+                assert_eq!(read_tag(slot, region), expected);
+            }
+        }
+
+        // Once the transient error clears, retrying the exact same permutation succeeds cleanly.
+        slabs.permute_slots(&[(2, 4), (4, 6), (6, 2)], None, &charges).unwrap();
+        assert_eq!(granule_of(4), g2);
+        assert_eq!(granule_of(6), g4);
+        assert_eq!(granule_of(2), g6);
     }
 
     #[test]

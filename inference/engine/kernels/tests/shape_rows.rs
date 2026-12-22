@@ -555,6 +555,152 @@ fn cuda_shape_and_sample_rows_launch_cleanly_at_wide_blocks() {
     assert_eq!(wide_sampled, base_sampled, "WIDTH 512 sample_rows diverged from WIDTH 256");
 }
 
+/// Regression for Issue #688: Vulkan `shape_rows_select` at `SELECT_WIDTH = 512`
+/// (required on 512-thread-capped devices like Qualcomm Adreno X2-90) matches
+/// both `SELECT_WIDTH = 1024` (bit-for-bit on 1024-thread GPUs) and the host
+/// reference across:
+/// - the compact fast path with 1025..=2048 candidates (multi-pass bitonic sort
+///   stride and 4-element-per-thread top-p prefix scan),
+/// - the compact fast path with top-k + min-p + top-p,
+/// - the non-compact multi-pass radix top-k / top-p path with heavy ties.
+#[test]
+fn vulkan_shape_rows_select_512_matches_1024_and_host_reference() {
+    use seismic::device::DeviceValues;
+    let Some(device) = seismic_native_tests::fresh_device(seismic::BackendName::Vulkan) else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let max_threads = device.properties().value("max_group_threads");
+    let run = |logits_host: &[f32],
+               rows: usize,
+               vocabulary: usize,
+               params_host: &[f32],
+               history_host: &[i32],
+               select_width: u64|
+     -> Vec<f32> {
+        let hn = history_host.len() / rows;
+        let f32_bytes = |values: &[f32]| -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let mut logits = seismic::Tensor::from_host(
+            &charges,
+            seismic::Element::f32(),
+            &[rows as u64, vocabulary as u64],
+            &f32_bytes(logits_host),
+        )
+        .unwrap();
+        let mask = seismic::Tensor::zeros(
+            &charges,
+            seismic::Element::u32(),
+            &[rows as u64, vocabulary.div_ceil(32) as u64],
+        )
+        .unwrap();
+        let constrained =
+            seismic::Tensor::zeros(&charges, seismic::Element::i32(), &[rows as u64]).unwrap();
+        let params = seismic::Tensor::from_host(
+            &charges,
+            seismic::Element::f32(),
+            &[rows as u64, 8],
+            &f32_bytes(params_host),
+        )
+        .unwrap();
+        let history = seismic::Tensor::from_host(
+            &charges,
+            seismic::Element::i32(),
+            &[rows as u64, hn as u64],
+            &history_host
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let spec = seismic::NativeSpecialization::new()
+            .with_param("PARTS", 64)
+            .with_param("WIDTH", 256)
+            .with_param("SELECT_WIDTH", select_width)
+            .with_static("V", vocabulary as u64)
+            .with_static("Hn", hn as u64);
+        declared::prepared(&device, &shape_rows::native_entry(), &spec)
+            .unwrap()
+            .call(
+                &charges,
+                shape_rows::Args {
+                    logits: &mut logits,
+                    mask: &mask,
+                    constrained: &constrained,
+                    params: &params,
+                    history: &history,
+                },
+            )
+            .unwrap();
+        logits
+            .read_to_host()
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    };
+
+    let param_rows: [[f32; 8]; 6] = [
+        // Compact path with >1024 and <=2048 candidates (when V=1800 or top_k=1500).
+        [1.0, 0.0, 0.85, 0.0, 1.0, 0.0, 0.0, 0.0],
+        [0.8, 1500.0, 0.9, 0.0, 1.0, 0.0, 0.0, 0.0],
+        // Compact path with top-k + min-p + top-p + penalties.
+        [0.7, 40.0, 0.9, 0.05, 1.1, 0.2, 0.1, 0.0],
+        // Non-compact radix top-p + tie cutoff (when V > 2048).
+        [1.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0],
+        // Degenerate top_p = 0 (all removed).
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        // Top-k only across 1500 survivors.
+        [1.0, 1500.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+    ];
+    let rows = param_rows.len();
+    let params: Vec<f32> = param_rows.iter().flatten().copied().collect();
+    for (vocabulary, quantized) in [(1800usize, false), (1800, true), (32_768, false), (32_768, true)]
+    {
+        let logits = logits_pattern(
+            rows * vocabulary,
+            0x688_512 ^ (vocabulary as u64) ^ u64::from(quantized),
+            quantized,
+        );
+        let history: Vec<i32> = (0..rows * 64)
+            .map(|i| {
+                if i % 3 == 0 {
+                    -1
+                } else {
+                    ((i * 7919) % vocabulary) as i32
+                }
+            })
+            .collect();
+        let actual_512 = run(&logits, rows, vocabulary, &params, &history, 512);
+        if max_threads >= 1024 {
+            let actual_1024 = run(&logits, rows, vocabulary, &params, &history, 1024);
+            assert!(
+                actual_512
+                    .iter()
+                    .zip(&actual_1024)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "V={vocabulary} quantized={quantized}: SELECT_WIDTH=512 diverged from SELECT_WIDTH=1024"
+            );
+        }
+        for row in 0..rows {
+            let row_logits = &logits[row * vocabulary..(row + 1) * vocabulary];
+            let row_history = &history[row * 64..(row + 1) * 64];
+            let (expected, cuts) = shaping_reference(row_logits, &param_rows[row], row_history);
+            let actual_row = &actual_512[row * vocabulary..(row + 1) * vocabulary];
+            let expected_kept: Vec<bool> = expected.iter().map(|v| v.is_finite()).collect();
+            let actual_kept: Vec<bool> = actual_row.iter().map(|v| v.is_finite()).collect();
+            let bad = decision::selected(&expected_kept, &actual_kept, |t| cuts[t].clone());
+            assert!(
+                bad.is_empty(),
+                "V={vocabulary} quantized={quantized} row={row}: SELECT_WIDTH=512 disagreed with host reference on {} tokens (first {:?})",
+                bad.len(),
+                &bad[..bad.len().min(8)]
+            );
+        }
+    }
+}
+
 fn native_sample(
     device: &seismic::Device,
     logits: &[f32],

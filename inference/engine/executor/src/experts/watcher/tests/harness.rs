@@ -731,7 +731,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
     let placement = match placer {
         Placer::Tier => crate::experts::directory::Placement::Tier {
             bank_maps: std::mem::take(&mut maps),
-            tier_maps: host.maps.iter().map(|words| LandingMap::Tier(words.clone())).collect(),
+            tier_maps: host.maps.iter().map(|words| LandingMap::tier(words.clone(), steps.clone())).collect(),
             lent: (0, bank_lent),
             stage_slots: vec![0],
         },

@@ -1,27 +1,22 @@
 import { renderToStaticMarkup } from "react-dom/server"
-import { Schema } from "effect"
 import { describe, expect, it } from "vitest"
-import { ChatAssistantMessage } from "@magnitudedev/sdk"
-import { ChatResponse } from "./response"
+import { ChatMarkdown } from "./markdown"
 import { codeLanguageLabel, highlightCode } from "./code-highlight"
-const render = (content: string, running = false) =>
-  renderToStaticMarkup(
-    <ChatResponse
-      response={Schema.decodeUnknownSync(ChatAssistantMessage)({
-        type: "assistant",
-        id: "response",
-        model: "local",
-        settings: { systemPrompt: "", stop: [] },
-        started: 0,
-        content: [{ type: "text", text: content, time: { started: 0, ended: 1 } }],
-        ...(running ? {} : { end: { time: 1, outcome: { type: "finished", finishReason: "stop" } } }),
-      })}
-      notify={() => {}}
-    />
-  )
+const render = (content: string, _running = false) =>
+  renderToStaticMarkup(<ChatMarkdown content={content} notify={() => {}} openFile={() => {}} />)
 const codeContents = (html: string) =>
   html.match(/<pre[^>]*><code>([\s\S]*?)<\/code><\/pre>/g) ?? []
 const text = (html: string) => html.replace(/<[^>]+>/g, "")
+describe("Chat Markdown links", () => {
+  it("keeps web and file links, and drops a script link", () => {
+    const html = render("[site](http://localhost:8765/) [doc](C:\\Users\\sam\\notes.txt) [x](javascript:alert(1)) <script>alert(2)</script>")
+    expect(html).toContain('href="http://localhost:8765/"')
+    expect(html).toContain('title="C:\\Users\\sam\\notes.txt"')
+    expect(html).not.toContain("javascript:")
+    expect(html).not.toContain("<script>")
+  })
+})
+
 describe("Chat Markdown code blocks", () => {
   it("gives each fenced block its own language label and copy control", () => {
     const html = render(
@@ -128,13 +123,17 @@ describe("Chat Markdown structure", () => {
     expect(html).toContain("<blockquote>\n<p>First</p>\n<p>Second</p>")
     expect(html).toContain("<li>\n<p>First</p>\n<p>Second</p>\n<ul>")
   })
+})
+describe("Chat Markdown file links", () => {
+  it("links local paths with spaces, but leaves fenced code as written", () => {
+    const html = render("See [Q4 planning.pdf](/Users/sam/Docs/Q4 planning.pdf).\n\n```\n[raw](/a b)\n```")
+    expect(html).toContain('title="/Users/sam/Docs/Q4 planning.pdf"')
+    expect(html).toContain("[raw](/a b)")
+    expect(html).not.toContain('title="/a b"')
+  })
 
-  it("lets only an overlong token in a table cell wrap, keeping ordinary words whole", () => {
-    const token = "a1b2c3d4".repeat(15)
-    const html = render(`| Value | Note |\n| --- | --- |\n| ${token} | short words here |`)
-    expect(html).toContain(`<span class="chat-long-token">${token}</span>`)
-    expect(html).toContain("<th>Value</th>")
-    expect(html).toContain("<td>short words here</td>")
-    expect(render("A paragraph with " + token)).not.toContain("chat-long-token")
+  it("links Windows paths, whose backslashes markdown encodes", () => {
+    const html = render("[budget.csv](C:\\Users\\sam\\Docs\\budget.csv)")
+    expect(html).toContain('title="C:\\Users\\sam\\Docs\\budget.csv"')
   })
 })

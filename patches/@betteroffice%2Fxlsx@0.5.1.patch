@@ -1,0 +1,14 @@
+diff --git a/package.json b/package.json
+index 73651a0e7e5438d0a2f346e07c388c0724ff2bd7..f42cb112557dd39ee44ac8e71f160847e6c4e812 100644
+--- a/package.json
++++ b/package.json
+@@ -48,7 +48,8 @@
+     "./collaboration": {
+       "types": "./dist/collaboration.d.ts",
+       "import": "./dist/collaboration.js"
+-    }
++    },
++    "./wasm/xlsx.wasm": "./dist/generated/xlsx_wasm_bg.wasm"
+   },
+   "files": [
+     "dist"

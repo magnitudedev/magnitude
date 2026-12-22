@@ -1,5 +1,5 @@
+import { AgentMode } from '@magnitudedev/acn-protocol/schemas/agent-event'
 import { Option, Schema } from 'effect'
-import { CustomEndpointDeclarationsSchema } from './custom-endpoints'
 import { CustomModelsConfigSchema } from './custom-models'
 
 const NullableOptional = <A, I, R>(schema: Schema.Schema<A, I, R>) =>
@@ -160,9 +160,19 @@ export const ModelIdleTimeoutMinutesSchema = Schema.NullOr(
 )
 export type ModelIdleTimeoutMinutes = Schema.Schema.Type<typeof ModelIdleTimeoutMinutesSchema>
 
+/**
+ * The user's skill settings: folders they added, built-in folders they switched off, and how each skill is used,
+ * by the skill folder's path. A skill without an entry is used as its own file says.
+ */
+export const SkillsConfigSchema = Schema.Struct({
+  addedFolders: Schema.optionalWith(Schema.Array(Schema.Struct({ path: Schema.NonEmptyTrimmedString, enabled: Schema.Boolean })), { default: () => [] }),
+  disabledBuiltInFolders: Schema.optionalWith(Schema.Array(Schema.NonEmptyTrimmedString), { default: () => [] }),
+  uses: Schema.optionalWith(Schema.Record({ key: Schema.String, value: Schema.Literal("Automatic", "Manual", "Off") }), { default: () => ({}) }),
+})
+export type SkillsConfig = Schema.Schema.Type<typeof SkillsConfigSchema>
+
 export const MagnitudeConfigSchema = Schema.Struct({
   contextLimits: Schema.optional(ContextLimitPolicySchema),
-  providers: SerializableOptional(CustomEndpointDeclarationsSchema),
   autoDownloadUpdates: SerializableOptional(Schema.Boolean),
   pinnedVersion: SerializableOptional(SemverVersionSchema),
   appearance: SerializableOptional(Schema.Literal("system", "light", "dark")),
@@ -174,8 +184,11 @@ export const MagnitudeConfigSchema = Schema.Struct({
   network: SerializableOptional(NetworkAccessConfigSchema),
   inference: SerializableOptional(InferenceConfigSchema),
   models: SerializableOptional(CustomModelsConfigSchema),
+  defaultChatMode: SerializableOptional(AgentMode),
   chatModelDefaults: SerializableOptional(ChatModelDefaultsConfigSchema),
   onboarding: SerializableOptional(Schema.Literal("Pending", "Completed")),
+  recentMentions: SerializableOptional(Schema.Array(Schema.String)),
+  skills: SerializableOptional(SkillsConfigSchema),
 })
 
 export type MagnitudeConfig = Schema.Schema.Type<typeof MagnitudeConfigSchema>

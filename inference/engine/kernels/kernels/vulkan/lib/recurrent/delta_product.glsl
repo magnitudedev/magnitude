@@ -42,36 +42,29 @@ struct dp_inputs {
     uint64_t convolution;
     uint64_t rate;
     uint64_t time_bias;
-    SlabOut window;
-    SlabOut delta;
-    SlabOut tape;
     float epsilon;
     float decay_min;
-    bool grouped;
 };
 
 dp_inputs dp_inputs_of() {
     return dp_inputs(SEISMIC_PTR(SEISMIC_BUFFER_PROJECTION), SEISMIC_PTR(SEISMIC_BUFFER_CONVOLUTION),
-        SEISMIC_PTR(SEISMIC_BUFFER_RATE), SEISMIC_PTR(SEISMIC_BUFFER_TIME_BIAS), SEISMIC_OUT_WINDOW,
-        SEISMIC_OUT_DELTA, SEISMIC_OUT_TAPE, element_word_f32(SEISMIC_PARAM_NORM_EPSILON),
-        element_word_f32(SEISMIC_PARAM_DECAY_MIN), SEISMIC_PARAM_GROUPED != 0ul);
+        SEISMIC_PTR(SEISMIC_BUFFER_RATE), SEISMIC_PTR(SEISMIC_BUFFER_TIME_BIAS),
+        element_word_f32(SEISMIC_PARAM_NORM_EPSILON), element_word_f32(SEISMIC_PARAM_DECAY_MIN));
 }
 
 // Tape row `entry` of `bank`.
-Out dp_tape_row(dp_inputs in_, int bank, int entry) {
-    return out_offset(versions_out_bank(in_.tape, bank, SEISMIC_TAPE_STRIDE_0),
+Out dp_tape_row(int bank, int entry) {
+    return out_offset(versions_out_bank(SEISMIC_OUT_TAPE, bank, SEISMIC_TAPE_STRIDE_0),
         uint64_t(entry) * SEISMIC_TAPE_STRIDE_1);
 }
 
-// The key head of value head `head`.
-uint dp_key_head(dp_inputs in_, uint head) {
-    return in_.grouped ? head * DP_NK / DP_NV : head % DP_NK;
-}
+// The key head of value head `head` (macro-inlined branchless `OpSelect`).
+#define dp_key_head(HEAD) \
+    mix(uint(HEAD) % DP_NK, uint(HEAD) * DP_NK / DP_NV, SEISMIC_PARAM_GROUPED != 0ul)
 
 // The one value head of each key head that records its keys in a tape row.
-bool dp_records_key(dp_inputs in_, uint head) {
-    return in_.grouped ? (head == 0u || dp_key_head(in_, head - 1u) != dp_key_head(in_, head)) : head < DP_NK;
-}
+#define dp_records_key(HEAD) \
+    (SEISMIC_PARAM_GROUPED != 0ul ? (uint(HEAD) == 0u || dp_key_head(uint(HEAD) - 1u) != dp_key_head(HEAD)) : uint(HEAD) < DP_NK)
 
 // Element (row, value head, state row) of the raw outputs, an [M, NV, DV]
 // scratch in A.
@@ -83,14 +76,14 @@ float dp_projection(dp_inputs in_, uint64_t row, uint64_t column) {
     return element_at(ACTIVATION_A, in_.projection, row * SEISMIC_PROJECTION_STRIDE_0 + column);
 }
 
-Out dp_window_at(dp_inputs in_, int bank, int tap, uint64_t channel) {
-    return out_offset(versions_out_bank(in_.window, bank, SEISMIC_WINDOW_STRIDE_0),
+Out dp_window_at(int bank, int tap, uint64_t channel) {
+    return out_offset(versions_out_bank(SEISMIC_OUT_WINDOW, bank, SEISMIC_WINDOW_STRIDE_0),
         uint64_t(tap) * SEISMIC_WINDOW_STRIDE_1 + channel);
 }
 
 // State row `state_row` of value head `head` in `bank`: DK contiguous floats.
-Out dp_state_row(dp_inputs in_, int bank, uint head, uint state_row) {
-    return out_offset(versions_out_bank(in_.delta, bank, SEISMIC_DELTA_STRIDE_0),
+Out dp_state_row(int bank, uint head, uint state_row) {
+    return out_offset(versions_out_bank(SEISMIC_OUT_DELTA, bank, SEISMIC_DELTA_STRIDE_0),
         uint64_t(head) * SEISMIC_DELTA_STRIDE_1 + uint64_t(state_row) * SEISMIC_DELTA_STRIDE_2);
 }
 
@@ -117,7 +110,7 @@ void dp_row_gates(dp_inputs in_, uint64_t row, uint head, out float decay, out f
 // window rows before the slot, the projection after.
 float dp_raw_input(dp_inputs in_, versions_slot slot, int position, uint channel) {
     if (position < 0)
-        return out_at(dp_window_at(in_, slot.source, slot.taped + int(DP_C) - 1 + position, uint64_t(channel)), 0ul);
+        return out_at(dp_window_at(slot.source, slot.taped + int(DP_C) - 1 + position, uint64_t(channel)), 0ul);
     return dp_projection(in_, uint64_t(slot.lo + position), uint64_t(channel));
 }
 
@@ -131,8 +124,8 @@ void dp_publish_window(dp_inputs in_, versions_slot slot, uint part, uint parts)
     const uint per = (total + parts - 1u) / parts;
     const uint first = part * per;
     const uint last = min(total, first + per);
-    const Out source_bank = versions_out_bank(in_.window, slot.source, SEISMIC_WINDOW_STRIDE_0);
-    const Out target_bank = versions_out_bank(in_.window, slot.target, SEISMIC_WINDOW_STRIDE_0);
+    const Out source_bank = versions_out_bank(SEISMIC_OUT_WINDOW, slot.source, SEISMIC_WINDOW_STRIDE_0);
+    const Out target_bank = versions_out_bank(SEISMIC_OUT_WINDOW, slot.target, SEISMIC_WINDOW_STRIDE_0);
     seismic_strided_from(uint, index, first, SEISMIC_THREAD, last, gl_WorkGroupSize.x) {
         const int row = int(index / ch_vecs);
         const uint channel = (index % ch_vecs) * vec;
@@ -149,12 +142,12 @@ void dp_publish_window(dp_inputs in_, versions_slot slot, uint part, uint parts)
     }
 }
 
-void dp_load_rows(dp_inputs in_, const uint rows, int bank, uint head, uint first_row,
+void dp_load_rows(const uint rows, int bank, uint head, uint first_row,
     out float state[DP_MAX_ROWS][DP_CPL]) {
     const uint lane = SEISMIC_LANE;
     [[unroll]] for (uint r = 0u; r < DP_MAX_ROWS; ++r) {
         if (r < rows) {
-            const Stored row = out_stored(dp_state_row(in_, bank, head, first_row + r), 0ul);
+            const Stored row = out_stored(dp_state_row(bank, head, first_row + r), 0ul);
             if (DP_CPL % 4u == 0u) {
                 [[unroll]] for (uint c = 0u; c + 3u < DP_CPL; c += 4u) {
                     const vec4 v = stored_load4(row, uint64_t(lane * DP_CPL + c));
@@ -171,12 +164,12 @@ void dp_load_rows(dp_inputs in_, const uint rows, int bank, uint head, uint firs
     }
 }
 
-void dp_store_rows(dp_inputs in_, const uint rows, int bank, uint head, uint first_row,
+void dp_store_rows(const uint rows, int bank, uint head, uint first_row,
     float state[DP_MAX_ROWS][DP_CPL]) {
     const uint lane = SEISMIC_LANE;
     [[unroll]] for (uint r = 0u; r < DP_MAX_ROWS; ++r) {
         if (r < rows) {
-            const Out row = dp_state_row(in_, bank, head, first_row + r);
+            const Out row = dp_state_row(bank, head, first_row + r);
             if (DP_CPL % 4u == 0u) {
                 [[unroll]] for (uint c = 0u; c + 3u < DP_CPL; c += 4u)
                     out_put4(row, uint64_t(lane * DP_CPL + c),
@@ -191,13 +184,13 @@ void dp_store_rows(dp_inputs in_, const uint rows, int bank, uint head, uint fir
 
 // A subgroup's `rows` rows of the slot's source version: the bank's state
 // advanced by its first `taped` tape rows (decay once, then P rank-1 updates).
-void dp_load_version(dp_inputs in_, versions_slot slot, const uint rows, uint head, uint first_row,
+void dp_load_version(versions_slot slot, const uint rows, uint head, uint first_row,
     out float state[DP_MAX_ROWS][DP_CPL]) {
-    dp_load_rows(in_, rows, slot.source, head, first_row, state);
+    dp_load_rows(rows, slot.source, head, first_row, state);
     const uint lane = SEISMIC_LANE;
-    const uint key = dp_key_head(in_, head);
+    const uint key = dp_key_head(head);
     for (int entry = 0; entry < slot.taped; ++entry) {
-        const Stored tape = out_stored(dp_tape_row(in_, slot.source, entry), 0ul);
+        const Stored tape = out_stored(dp_tape_row(slot.source, entry), 0ul);
         const float factor = stored_at(tape, uint64_t(DP_TAPE_D + head));
         [[unroll]] for (uint s = 0u; s < DP_MAX_ROWS; ++s) {
             if (s < rows) {
@@ -249,12 +242,12 @@ void dp_advance_rows(dp_inputs in_, versions_slot slot, int begin, uint head, ui
     const uint decay_at = DP_SPAN * prepared_width;
     const uint beta_at = decay_at + DP_SPAN;
     const uint lane = SEISMIC_LANE, thread = SEISMIC_THREAD;
-    const uint key_row = dp_key_head(in_, head);
+    const uint key_row = dp_key_head(head);
     const int publish = slot.lo + slot.stop;
     const int taped = versions_tape_rows(slot, int(SEISMIC_DIM_T));
-    const bool records_keys = dp_records_key(in_, head);
+    const bool records_keys = dp_records_key(head);
     if (begin == publish)
-        dp_store_rows(in_, rows, slot.target, head, first_row, state);
+        dp_store_rows(rows, slot.target, head, first_row, state);
 
     const float root = inversesqrt(float(DK));
     for (int first = begin; first < slot.hi; first += int(DP_SPAN)) {
@@ -333,7 +326,7 @@ void dp_advance_rows(dp_inputs in_, versions_slot slot, int begin, uint head, ui
             const bool taping = row >= publish && row - publish < taped;
             Out entry;
             if (taping)
-                entry = dp_tape_row(in_, slot.target, row - publish);
+                entry = dp_tape_row(slot.target, row - publish);
             if (taping && first_row == 0u && lane == 0u)
                 out_put(entry, uint64_t(DP_TAPE_D + head), factor);
 
@@ -399,7 +392,7 @@ void dp_advance_rows(dp_inputs in_, versions_slot slot, int begin, uint head, ui
                 element_put(ACTIVATION_A, mixed, dp_raw_index(uint64_t(row), head, first_row + lane), value);
             }
             if (row + 1 == publish)
-                dp_store_rows(in_, rows, slot.target, head, first_row, state);
+                dp_store_rows(rows, slot.target, head, first_row, state);
         }
         barrier();
     }
@@ -416,7 +409,7 @@ void dp_sequential(const uint rows) {
     if (slot.lo == slot.hi)
         return;
     float state[DP_MAX_ROWS][DP_CPL];
-    dp_load_version(in_, slot, rows, head, first_row, state);
+    dp_load_version(slot, rows, head, first_row, state);
     dp_publish_window(in_, slot, head * gl_NumWorkGroups.y + gl_WorkGroupID.y, DP_NV * gl_NumWorkGroups.y);
     dp_advance_rows(in_, slot, slot.lo, head, block_row, block_rows, rows, first_row, state, mixed);
 }
