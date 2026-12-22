@@ -442,7 +442,10 @@ fn bank_skips_cpu_relocation_while_earlier_step_is_live() {
     let prompt = harness.prompt_step();
     let probe: Vec<usize> = kept_in_lent.iter().map(|&(e, _)| e).collect();
     harness.publish(&prompt, 0, &[]);
-    harness.publish(&prompt, 1, &probe);
+    eventually("prompt group layer 0 published and lease ran while earlier step is live", || {
+        let state = residency::lock(&harness.watcher.state);
+        state.scratch.conveyor.serving.is_some()
+    });
 
     // While `earlier` is still live, none of the hotter lent experts may be
     // CPU-relocated over the colder layer 0 victims in `lent..total`, and every
@@ -453,6 +456,11 @@ fn bank_skips_cpu_relocation_while_earlier_step_is_live() {
             current.is_none() || current == Some(old_slot),
             "layer 1 expert {expert} (was in lent slot {old_slot}) must not be CPU-relocated to {current:?} while earlier step is live"
         );
+        assert_eq!(
+            harness.layers[1].0.resolve(expert, earlier.sequence()),
+            Some(old_slot),
+            "earlier live step must still resolve layer 1 expert {expert} at slot {old_slot}"
+        );
     }
     for &(expert, old_slot) in &layer0_slots {
         assert_eq!(
@@ -462,11 +470,342 @@ fn bank_skips_cpu_relocation_while_earlier_step_is_live() {
         );
     }
 
-    // Complete `earlier` and finish `prompt` cleanly.
+    // Complete `earlier` and finish `prompt` cleanly (publishing layer 1 only
+    // after layer 0's rounds, matching real device order).
     harness.route_at(&earlier, 0, &[]);
     harness.route_at(&earlier, 1, &[]);
     earlier.complete().unwrap();
     let _ = harness.rounds(&prompt, 0);
+    harness.publish(&prompt, 1, &probe);
     let _ = harness.rounds(&prompt, 1);
     prompt.complete().unwrap();
+}
+
+/// Issue #606 regression (conveyor live-lease overwrite + deadlock freedom):
+/// On `Placer::Bank` (Metal unified memory), when an earlier step
+/// `< serving.group.first()` is still live:
+/// 1. Leasing must NOT immediately transition lent records still mapped to that
+///    earlier step into `Host::Claimed`, and `admits_conveyor` / `convey()` must
+///    NOT submit any conveyor `pread` over those live `MTLBuffer` bytes.
+/// 2. Once the earlier step retires (`earlier.complete()`), `Host::Pending`
+///    drains cleanly to `Host::Claimed`, conveyor reads run, and the prompt
+///    group finishes with zero deadlock.
+#[test]
+fn bank_earlier_live_blocks_conveyor_overwrite_until_earlier_step_retires() {
+    use crate::experts::directory::HostRecord;
+
+    let conveying = Conveying::of(4);
+    let lent = conveying.lent;
+    let tier = 8 + STAGING;
+    let harness = lending_windowed_passes_with_stacks_and_transport(
+        "bank-earlier-conveyor",
+        EXPERTS,
+        u64::from(tier + lent as u32),
+        2,
+        2,
+        STAGING,
+        conveying,
+        tier,
+        Placer::Bank,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        None,
+    );
+
+    // Fill `lent..total` with layer 1 experts first, then spill layer 0 experts
+    // into lent slots `0..lent` so layer 0 itself immediately demands conveyor
+    // reads once `prompt` publishes layer 0.
+    for chunk in (0..EXPERTS).collect::<Vec<_>>().chunks(2) {
+        let s = harness.step();
+        harness.route_at(&s, 0, &[]);
+        harness.request_at(&s, 1, chunk);
+        s.complete().unwrap();
+    }
+    eventually("all 8 layer 1 experts resident", || {
+        (0..EXPERTS).all(|e| harness.layers[1].0.held(e).is_some())
+    });
+    for chunk in (0..EXPERTS).collect::<Vec<_>>().chunks(2) {
+        let s = harness.step();
+        harness.request_at(&s, 0, chunk);
+        harness.route_at(&s, 1, &[]);
+        s.complete().unwrap();
+    }
+    eventually("all 8 layer 0 experts resident (spilling into 0..lent)", || {
+        (0..EXPERTS).all(|e| harness.layers[0].0.held(e).is_some())
+    });
+    let kept_in_lent: Vec<(usize, usize)> = (0..EXPERTS)
+        .filter_map(|e| harness.layers[0].0.held(e).filter(|&slot| slot < lent).map(|slot| (e, slot)))
+        .collect();
+    assert!(
+        !kept_in_lent.is_empty(),
+        "expected layer 0 resident experts inside 0..lent ({lent})"
+    );
+    let probe: Vec<usize> = kept_in_lent.iter().map(|&(e, _)| e).collect();
+
+    // Keep an earlier step live while `prompt` publishes layer 0 demanding `probe`.
+    let earlier = harness.step();
+    let prompt = harness.prompt_step();
+    harness.publish(&prompt, 0, &probe);
+    eventually("prompt layer 0 published and unmapped lent records for prompt", || {
+        probe
+            .iter()
+            .all(|&e| harness.layers[0].0.resolve(e, prompt.sequence()).is_none())
+    });
+
+    // While `earlier` is still live:
+    // - every lent slot previously mapped to `earlier` stays mapped for `earlier`,
+    // - NONE of those slots may be `Host::Claimed`,
+    // - the conveyor MUST NOT admit or submit any read over `0..lent`.
+    let (awaiting, reads_in_flight, slot_states) = {
+        let state = residency::lock(&harness.watcher.state);
+        let lender = state.scratch.conveyor.lending().group;
+        let slot_states: Vec<(usize, usize, bool, bool)> = kept_in_lent
+            .iter()
+            .map(|&(expert, old_slot)| {
+                (
+                    expert,
+                    old_slot,
+                    state.core.directory.lent_claimed(lender, HostRecord(old_slot as u32)),
+                    state.scratch.conveyor.state(0, expert).is_some(),
+                )
+            })
+            .collect();
+        (
+            state.scratch.awaiting_lease(&state.core),
+            state.scratch.conveyor.reads_in_flight(),
+            slot_states,
+        )
+    };
+    assert!(awaiting, "prompt group must await lease while earlier step is live");
+    for (expert, old_slot, claimed, in_conveyor) in slot_states {
+        assert_eq!(
+            harness.layers[0].0.resolve(expert, earlier.sequence()),
+            Some(old_slot),
+            "earlier live step must still resolve expert {expert} at slot {old_slot}"
+        );
+        assert!(
+            !claimed,
+            "lent slot {old_slot} still mapped to earlier live step must NOT be Host::Claimed"
+        );
+        assert!(
+            !in_conveyor,
+            "conveyor must not start reading expert {expert} into live lent slot {old_slot}"
+        );
+    }
+    assert_eq!(
+        reads_in_flight, 0,
+        "zero conveyor preads may run over lent slots while earlier step is live"
+    );
+
+    // Retire `earlier`: lease must unblock automatically and `prompt` must
+    // complete both layers with intact conveyor bytes and zero deadlock.
+    harness.route_at(&earlier, 0, &[]);
+    harness.route_at(&earlier, 1, &[]);
+    earlier.complete().unwrap();
+
+    eventually("all lent slots become Host::Claimed once earlier step retires", || {
+        let state = residency::lock(&harness.watcher.state);
+        let lender = state.scratch.conveyor.lending().group;
+        kept_in_lent
+            .iter()
+            .all(|&(_, slot)| state.core.directory.lent_claimed(lender, HostRecord(slot as u32)))
+    });
+    let listed = harness.rounds_checked(&prompt, 0).concat();
+    let mut got: Vec<i32> = Harness::experts(&listed);
+    got.sort_unstable();
+    let mut want: Vec<i32> = probe.iter().map(|&e| e as i32).collect();
+    want.sort_unstable();
+    assert_eq!(got, want, "all demoted layer 0 experts converted cleanly after earlier step retired");
+    harness.publish(&prompt, 1, &[]);
+    let _ = harness.rounds(&prompt, 1);
+    prompt.complete().unwrap();
+}
+
+/// Issue #606 regression (mid-group `claim_scratch` lease extension on `Placer::Bank`):
+/// When a prompt group starts with a partial compact lease leaving `Host::Kept`
+/// residents mapped inside `0..seeded_from`, live steps in `serving.group` read
+/// those records as hits. If mid-group `claim_scratch` later extends
+/// `lease_records` to include one of those `Host::Kept` records while
+/// `serving.group` is still live, it must NOT immediately transition that
+/// record into `Host::Claimed` / conveyor-overwritable (nor CPU-relocate it);
+/// once `serving.group` retires, deferred `Host::Pending` records drain cleanly.
+#[test]
+fn bank_mid_group_claim_scratch_does_not_mark_live_kept_records_overwritable() {
+    use crate::experts::conveyor::LentPool;
+    use crate::experts::directory::HostRecord;
+
+    // 3 stacks × 8 experts = 24 total experts; `lent = 10` (`[0..8)` scratch,
+    // `[8..10)` conveyor), `tier = 10 + STAGING` -> 24 total backed bank records
+    // (`0..10` lent, `10..24` non-lent). Populating 23/24 experts (missing only
+    // layer 0 expert 5) leaves `reserve = min(STAGING, lacked) = 1` ready slot
+    // in `10..24` and fills ALL 10 records `0..10` with `Host::Kept` residents!
+    let lent = EXPERTS + ROUND_RECORDS as usize; // 10
+    let conveying = Conveying {
+        conveyed: ROUND_RECORDS,
+        lent,
+        bytes: RECORD,
+        scratch: true,
+    };
+    let tier = 10 + STAGING;
+    let harness = lending_windowed_passes_with_stacks_and_transport(
+        "bank-mid-group-claim",
+        EXPERTS,
+        u64::from(tier + lent as u32),
+        3,
+        3,
+        STAGING,
+        conveying,
+        tier,
+        Placer::Bank,
+        false,
+        0,
+        false,
+        EXPERTS,
+        1,
+        None,
+    );
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        state.scratch.conveyor.carrier.lending.pools = (0..3)
+            .map(|_| LentPool {
+                record: RECORD,
+                offset: EXPERTS as u64 * RECORD,
+                conveyor: RECORD,
+            })
+            .collect();
+        state.scratch.conveyor.carrier.lending.scratch = (0..3)
+            .map(|_| LentPool {
+                record: RECORD,
+                offset: 0,
+                conveyor: RECORD,
+            })
+            .collect();
+    }
+
+    // Populate 23 of 24 experts (missing only layer 0 expert 5), filling ALL
+    // records in `0..10` with `Host::Kept` residents.
+    let l0_keep: Vec<usize> = (0..EXPERTS).filter(|&e| e != 5).collect();
+    let all: Vec<usize> = (0..EXPERTS).collect();
+    for &(layer, list) in &[(0usize, &l0_keep), (1, &all), (2, &all)] {
+        for chunk in list.chunks(2) {
+            let s = harness.step();
+            for l in 0..3 {
+                if l == layer {
+                    harness.request_at(&s, l, chunk);
+                } else {
+                    harness.route_at(&s, l, &[]);
+                }
+            }
+            s.complete().unwrap();
+        }
+    }
+    eventually("23 of 24 experts resident (filling all 0..lent)", || {
+        let kept = (0..3usize)
+            .map(|l| (0..EXPERTS).filter(|&e| harness.layers[l].0.held(e).is_some()).count())
+            .sum::<usize>();
+        kept == 23
+    });
+
+    // Start prompt group and serve layer 0 under compact partial leasing
+    // (`serving.group` is now mid-group with `!may_evict`, having taken hits
+    // in unleased `0..lent` records).
+    let prompt = harness.prompt_step();
+    harness.publish(&prompt, 0, &all);
+    let _ = harness.rounds_checked_compact(&prompt, 0);
+
+    // Record which lent records in `0..lent` are still unleased `Host::Kept`
+    // after layer 0 (readable by live `prompt`), and unmap 3 non-lent layer-1
+    // experts so layer 1 arrives at `claim_scratch` with 3 cold experts needing
+    // a mid-group lease extension into those `Host::Kept` records in `0..lent`.
+    let (compact, initial_lease_len, unleased_kept, unleased_ready_in_lent, demoted_count) = {
+        let mut state = residency::lock(&harness.watcher.state);
+        let compact = state.scratch.compact_scratch_for_test();
+        let initial_len = state.scratch.lease_records_len_for_test().unwrap_or(lent);
+        let lender = state.scratch.conveyor.lending().group;
+        let kept: Vec<u32> = (0..lent as u32)
+            .filter(|&r| {
+                !state.core.directory.lent_claimed(lender, HostRecord(r))
+                    && state.core.directory.host_kept_at(lender, r).is_some()
+            })
+            .collect();
+        let ready_in_lent = (0..lent as u32)
+            .filter(|&r| {
+                !state.core.directory.lent_claimed(lender, HostRecord(r))
+                    && state.core.directory.host_kept_at(lender, r).is_none()
+            })
+            .count();
+        let mut demoted = 0usize;
+        for expert in 0..EXPERTS {
+            if let Some(rec) = harness.layers[1].0.resolve(expert, prompt.sequence()) {
+                if rec >= lent {
+                    state.core.directory.host_mut_for_test(lender).unmap_from_for_test(
+                        (1, expert),
+                        rec as u32,
+                        prompt.sequence(),
+                    );
+                    demoted += 1;
+                    if demoted == 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        (compact, initial_len, kept, ready_in_lent, demoted)
+    };
+    assert!(compact, "small miss on Placer::Bank must start with compact partial lease");
+    assert!(initial_lease_len < lent, "partial lease must leave unleased records in 0..lent");
+    assert!(!unleased_kept.is_empty(), "expected unleased Host::Kept residents inside 0..lent");
+    assert!(
+        demoted_count > unleased_ready_in_lent + 1,
+        "need enough layer-1 misses ({demoted_count}) to exceed both initial lease and {unleased_ready_in_lent} ready lent slots"
+    );
+
+    // Publish layer 1 and arrive at layer 1 round 0 so `claim_scratch` extends
+    // `lease_records` mid-group into `unleased_kept`.
+    harness.publish(&prompt, 1, &all);
+    harness.layers[1]
+        .2
+        .request(prompt.sequence(), magnitude_kernels::constants::ROUND_LANE(0));
+
+    eventually("mid-group claim_scratch extended lease_records", || {
+        let state = residency::lock(&harness.watcher.state);
+        state
+            .scratch
+            .lease_records_len_for_test()
+            .is_some_and(|len| len > initial_lease_len)
+    });
+
+    // While `prompt` is still live, NONE of the newly extended `Host::Kept`
+    // records may enter `Host::Claimed` (overwritable by conveyor/scratch).
+    let (awaiting, claimed_kept) = {
+        let state = residency::lock(&harness.watcher.state);
+        let lender = state.scratch.conveyor.lending().group;
+        let claimed_kept: Vec<u32> = unleased_kept
+            .iter()
+            .copied()
+            .filter(|&r| state.core.directory.lent_claimed(lender, HostRecord(r)))
+            .collect();
+        (state.scratch.awaiting_lease(&state.core), claimed_kept)
+    };
+    assert!(
+        awaiting,
+        "mid-group extension into live Host::Kept records must await retirement"
+    );
+    assert!(
+        claimed_kept.is_empty(),
+        "mid-group extended records {claimed_kept:?} still readable by live prompt group must NOT be Host::Claimed"
+    );
+
+    // Retiring `prompt` must cleanly clear the prompt group and drain deferred
+    // `Host::Pending` records back to `Host::Ready` (zero leaked records).
+    drop(prompt);
+    eventually("prompt group cleared and deferred pending records drained", || {
+        let state = residency::lock(&harness.watcher.state);
+        let lender = state.scratch.conveyor.lending().group;
+        state.scratch.conveyor.serving.is_none()
+            && state.core.directory.host(lender).claimed() == 0
+    });
 }

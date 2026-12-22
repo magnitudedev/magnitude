@@ -1505,6 +1505,11 @@ impl Directory {
         &self.host[group]
     }
 
+    #[cfg(test)]
+    pub fn host_mut_for_test(&mut self, group: usize) -> &mut HostRecords {
+        &mut self.host[group]
+    }
+
     /// Every group's host records, in group order.
     pub fn hosts(&self) -> &[HostRecords] {
         &self.host
@@ -4336,7 +4341,11 @@ impl Directory {
         target_records: Option<&[u32]>,
         may_evict: bool,
         copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
+        barrier: super::host_records::LeaseBarrier<'_>,
     ) -> Vec<Staged> {
+        if self.placer == crate::planning::Placer::Bank {
+            self.host[lender].drain_pending(barrier.frontier);
+        }
         let before = self.host[lender].claimed();
         let unmapped = if may_evict || !self.host[lender].leased_records(target_records) {
             let tier = self.host_tier();
@@ -4344,9 +4353,9 @@ impl Directory {
                 let reuse = Reuse::of(&self.ranking);
                 let at = self.host[lender].progress().map(|p| (p.sequence, p.layer));
                 let rank = store_rank(reuse.ranker(lender, tier, Reader::Move), &self.prompt_reads, &self.prompt_layer_total, &self.token_reads, &self.last_visits, at);
-                self.host[lender].lease_records(scratch_group, target_records, rank, may_evict, copy).1
+                self.host[lender].lease_records(scratch_group, target_records, rank, may_evict, copy, barrier).1
             } else {
-                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, may_evict, None).1
+                self.host[lender].lease_records(scratch_group, target_records, |_, _| 0u64, may_evict, None, barrier).1
             }
         } else {
             Vec::new()
@@ -4428,7 +4437,14 @@ impl Directory {
         copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
         mut can_reuse: impl FnMut(usize, usize) -> bool,
     ) -> bool {
-        self.lease_host_records(lender, scratch_group, target_records, may_evict, copy);
+        self.lease_host_records(
+            lender,
+            scratch_group,
+            target_records,
+            may_evict,
+            copy,
+            super::host_records::LeaseBarrier::NONE,
+        );
         if let Some((group, records)) = self.bank.lent() {
             let reusable: Vec<bool> = (0..records).map(|record| can_reuse(group, record)).collect();
             self.lease_bank_records(lender, scratch_group, &reusable);

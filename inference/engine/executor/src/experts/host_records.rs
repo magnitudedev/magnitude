@@ -917,6 +917,14 @@ impl HostRecords {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn unmap_from_for_test(&mut self, staged: Staged, record: u32, from: Step) {
+        let kept = self.unkeep(record);
+        assert_eq!(kept, staged);
+        self.unmap_from(staged, record, Some(UnmapStep::at(from)));
+        self.set(record, Host::Ready);
+    }
+
     /// Unmap `staged` from its record `record` at `park`, from the first
     /// step yet to resolve its stack's last visit ([`Self::unmap_from`]).
     fn unmap_parked(&self, staged: Staged, record: u32, park: &Park) {
@@ -2725,6 +2733,63 @@ impl HostRecords {
         self.unprepare();
     }
 
+}
+
+/// Live-reader retirement barrier for [`HostRecords::lease_records`] on
+/// `Resolution::BeforeStamp` (`Placer::Bank`, unified memory).
+///
+/// - `frontier` is the current [`Steps::frontier`]: any `Host::Pending { ready_at }`
+///   record with `ready_at <= frontier` drains back to `Host::Ready` before
+///   claiming.
+/// - `group_ready_at` (when `Some(at)` with `frontier < at`) defers every
+///   lent `Host::Kept` record whose mapping covers steps `< at`
+///   (`whole.from.step() < at`) into `Host::Pending { ready_at: at }` rather
+///   than `Host::Claimed`, preventing conveyor `pread`s or scratch converts
+///   from overwriting bytes still mapped to earlier live GPU steps.
+/// - `extended` names sorted records added mid-group (after the prompt group
+///   began taking hits in unleased `0..seeded_from`): any `Host::Kept` record
+///   in `extended` whose mapping covers steps `< extended_ready_at` (when
+///   `frontier < extended_ready_at`) is deferred into
+///   `Host::Pending { ready_at: extended_ready_at }` instead of `Host::Claimed`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::experts) struct LeaseBarrier<'a> {
+    pub frontier: Step,
+    pub group_ready_at: Option<Step>,
+    pub extended: &'a [u32],
+    pub extended_ready_at: Option<Step>,
+}
+
+impl LeaseBarrier<'_> {
+    /// No live GPU readers (idle or discrete `Placer::Tier`).
+    pub const NONE: Self = Self {
+        frontier: Step::MAX,
+        group_ready_at: None,
+        extended: &[],
+        extended_ready_at: None,
+    };
+
+    /// Whether any live-reader barrier is currently active (suppressing CPU
+    /// relocation into host-accessible bank records).
+    pub fn has_live_readers(&self) -> bool {
+        self.group_ready_at.is_some_and(|at| self.frontier < at)
+            || (!self.extended.is_empty() && self.extended_ready_at.is_some_and(|at| self.frontier < at))
+    }
+
+    /// The `ready_at` step `frontier` must reach before `record` (mapped from
+    /// `from`) may transition to `Host::Claimed`, or `None` when no live GPU
+    /// step can still read it after unmapping from `scratch_group.first()`.
+    pub fn defer_until(&self, record: u32, from: MapStep) -> Option<Step> {
+        let mut ready_at = self.group_ready_at.filter(|&at| self.frontier < at && from.step() < at);
+        if self.extended.binary_search(&record).is_ok() {
+            if let Some(ext_at) = self.extended_ready_at.filter(|&at| self.frontier < at && from.step() < at) {
+                ready_at = Some(ready_at.map_or(ext_at, |cur| cur.max(ext_at)));
+            }
+        }
+        ready_at
+    }
+}
+
+impl HostRecords {
     /// Grant scratch group `scratch_group` its lease, record by record:
     /// claim each lent record it does not yet hold, relocating hot kept
     /// experts out of `0..self.lent` into `self.lent..` (first into ready
@@ -2739,7 +2804,7 @@ impl HostRecords {
         may_evict: bool,
         copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
     ) -> bool {
-        self.lease_records(scratch_group, None, rank, may_evict, copy).0
+        self.lease_records(scratch_group, None, rank, may_evict, copy, LeaseBarrier::NONE).0
     }
 
     /// Grant scratch group `scratch_group` its lease of `target_records` (or
@@ -2747,9 +2812,16 @@ impl HostRecords {
     /// target records into `self.lent..` before claiming them and leaving all
     /// unrequested records in `0..self.lent` resident and untouched.
     ///
+    /// On `Resolution::BeforeStamp` (`Placer::Bank`), `barrier` ensures no
+    /// record still readable by live GPU steps is CPU-relocated or marked
+    /// `Host::Claimed` before those steps retire: instead it is unmapped from
+    /// `scratch_group.first()` onward and placed in `Host::Pending { ready_at }`
+    /// until `barrier.frontier >= ready_at`.
+    ///
     /// Returns `(all_leased, unmapped)` where `unmapped` lists every expert
-    /// unmapped without relocation (either evicted as a victim or dropped from
-    /// a lent record that could not be relocated).
+    /// unmapped without relocation (either evicted as a victim, deferred into
+    /// `Host::Pending`, or dropped from a lent record that could not be
+    /// relocated).
     pub fn lease_records<K: Ord + Copy>(
         &mut self,
         scratch_group: ScratchGroup,
@@ -2757,7 +2829,11 @@ impl HostRecords {
         rank: impl Rank<K>,
         may_evict: bool,
         mut copy: Option<&mut dyn FnMut(u32, u32) -> bool>,
+        barrier: LeaseBarrier<'_>,
     ) -> (bool, Vec<Staged>) {
+        if self.resolution == Resolution::BeforeStamp {
+            self.drain_pending(barrier.frontier);
+        }
         // At group start (`may_evict`), claim up to `self.lent` (including any
         // bulk-prefill extension `[seeded_from, lent)`). Once tiers are active
         // (`!may_evict`), bound both full and partial leases to the permanently
@@ -2777,7 +2853,16 @@ impl HostRecords {
             match self.records[record as usize] {
                 Host::Claimed => {}
                 Host::Ready => self.set(record, Host::Claimed),
-                Host::Kept(Whole { staged, kept, read, holds: 0, .. }) => {
+                Host::Kept(Whole { staged, kept, read, holds: 0, from, .. }) => {
+                    if self.resolution == Resolution::BeforeStamp {
+                        if let Some(ready_at) = barrier.defer_until(record, from) {
+                            let unkept = self.unkeep(record);
+                            self.unmap_from(unkept, record, Some(scratch_group.into()));
+                            unmapped.push(unkept);
+                            self.set(record, Host::Pending { ready_at });
+                            continue;
+                        }
+                    }
                     kept_in_lent.push(((kept, rank(staged, read)), record));
                 }
                 Host::Kept(_)
@@ -2790,7 +2875,13 @@ impl HostRecords {
                 Host::Absent => unreachable!("lent record {record} is a hole: the floor holds every lent record"),
             }
         }
-        if let Some(copy_fn) = copy.as_deref_mut().filter(|_| !kept_in_lent.is_empty()) {
+        // On `Resolution::BeforeStamp` (`Placer::Bank`), CPU memcpy relocation
+        // (`copy_fn` + `map_covering`) is only safe at group start (`may_evict`)
+        // when no live GPU readers remain; mid-group (`!may_evict`) or while
+        // earlier/live readers remain, suppress relocation by construction.
+        let allow_copy = self.resolution != Resolution::BeforeStamp
+            || (may_evict && !barrier.has_live_readers());
+        if let Some(copy_fn) = copy.as_deref_mut().filter(|_| allow_copy && !kept_in_lent.is_empty()) {
             // Process hottest first so ready slots and coldest victims go to
             // the most valuable experts, with at most one copy per expert.
             kept_in_lent.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -2813,7 +2904,13 @@ impl HostRecords {
                     unplaced.push((idx, hot_rank, src));
                 }
             }
-            if !unplaced.is_empty() && may_evict {
+            // Evicting a non-lent victim in `self.lent..` is only safe on a
+            // full lease (`target_records.is_none()`): on a demand-derived
+            // partial lease (`Some(subset)`), evicting a non-lent expert of
+            // another stack can push that stack's miss count above the
+            // fixed-point closure computed by `compute_lease_records` and force
+            // a mid-group extension into live `Host::Kept` lent records.
+            if !unplaced.is_empty() && may_evict && target_records.is_none() {
                 let mut victims = (self.lent..self.extent())
                     .filter_map(|dst| match self.records[dst as usize] {
                         Host::Kept(Whole { staged, kept, read, holds: 0, .. }) => {
@@ -4216,7 +4313,7 @@ mod tests {
         tier.seeded_from = 12;
         // Only 2 lent records (`0` and `5`) are needed for the prompt group.
         let subset = [0u32, 5u32];
-        assert!(tier.lease_records(scratch_group, Some(&subset), |_, _| 0u64, false, None).0);
+        assert!(tier.lease_records(scratch_group, Some(&subset), |_, _| 0u64, false, None, LeaseBarrier::NONE).0);
         assert!(tier.leased_records(Some(&subset)), "requested subset is fully leased");
         assert!(!tier.leased(), "full 0..lent lease was not taken");
         assert_eq!(tier.claimed(), 2, "only the 2 requested records are claimed");
@@ -4430,7 +4527,7 @@ mod tests {
         // expert (0, 5) in `[base_lent, wide_lent)` resident and untouched!
         let group2 = ScratchGroup::at(30, 1);
         let core_subset: Vec<u32> = (0..base_lent).collect();
-        let (ok, unmapped) = host.lease_records(group2, Some(&core_subset), |_, _| 0u64, true, None);
+        let (ok, unmapped) = host.lease_records(group2, Some(&core_subset), |_, _| 0u64, true, None, LeaseBarrier::NONE);
         assert!(ok);
         assert!(unmapped.is_empty());
         assert_eq!(
@@ -4477,7 +4574,7 @@ mod tests {
 
         // 1. Initial group-start lease (`may_evict = true`) claims core + extension records in subset.
         let (ok, unmapped) =
-            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, true, None);
+            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, true, None, LeaseBarrier::NONE);
         assert!(ok);
         assert!(unmapped.is_empty());
         assert!(host.is_claimed(0));
@@ -4500,7 +4597,7 @@ mod tests {
 
         // 3. Mid-group `lease_records(..., may_evict = false)` must not block on Host::Seeding.
         let (ok_seeding, unmapped_seeding) =
-            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, false, None);
+            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, false, None, LeaseBarrier::NONE);
         assert!(ok_seeding, "mid-group partial lease must not block on Host::Seeding in extension");
         assert!(unmapped_seeding.is_empty());
         assert!(!host.is_claimed(base_lent + 1));
@@ -4512,7 +4609,7 @@ mod tests {
         assert!(host.leased_records(Some(&partial_subset)));
 
         let (ok_kept, unmapped_kept) =
-            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, false, None);
+            host.lease_records(group1, Some(&partial_subset), |_, _| 0u64, false, None, LeaseBarrier::NONE);
         assert!(ok_kept, "mid-group partial lease must succeed without reclaiming Kept seed");
         assert!(unmapped_kept.is_empty(), "committed extension seed must never be evicted");
         assert_eq!(
@@ -4655,12 +4752,164 @@ mod tests {
         }
         assert_eq!(host.lacked(), 0);
         assert!(host.settled(), "all experts kept outside 0..lent");
-        let (ok, unmapped) = host.lease_records(ScratchGroup::at(2, 1), None, |_, _| 0u64, true, None);
+        let (ok, unmapped) = host.lease_records(ScratchGroup::at(2, 1), None, |_, _| 0u64, true, None, LeaseBarrier::NONE);
         assert!(ok && unmapped.is_empty());
         assert!(!host.has_ready_beyond_pool(), "all unlent records hold experts and lent are claimed");
         assert!(
             host.reclaim_victims_for_scratch_dma(|_, _| 0u64, true).is_empty(),
             "complete/settled host tier must never evict kept experts for scratch DMA"
         );
+    }
+
+    /// Issue #606: on `Resolution::BeforeStamp` (`Placer::Bank`), when an
+    /// earlier step `< scratch_group.first()` is still live (`frontier < first`),
+    /// `lease_records` must skip CPU relocation (`copy`) AND transition lent
+    /// `Host::Kept` records mapped to earlier steps into `Host::Pending { ready_at }`
+    /// rather than `Host::Claimed`, leaving them readable by the earlier step
+    /// until `frontier >= scratch_group.first()`.
+    #[test]
+    fn before_stamp_lease_defers_earlier_live_mapped_records_until_frontier_retires() {
+        let steps = Arc::new(Steps::new(crate::planning::FlightDepth::SERIAL, 4, crate::experts::exchange::Pulse::new()));
+        steps.begin_through(5); // step 5 is live (`frontier == 5` conceptually)
+        let group_start = steps.begin_group(1, None);
+        assert_eq!(group_start, 6);
+        let scratch_group = ScratchGroup::at(group_start, 1);
+
+        let (mut tier, maps) = mapped_on(steps.clone(), 8, 1, &[(0, EXPERTS)], Resolution::BeforeStamp);
+        let Maps::Stamped(views) = maps else { unreachable!() };
+        for r in 0..4u32 {
+            assert_eq!(tier.land((0, r as usize)), r);
+        }
+        tier.lent = 4;
+        tier.seeded_from = 4;
+
+        let mut copy_calls = 0usize;
+        let mut copy_fn = |_src: u32, _dst: u32| {
+            copy_calls += 1;
+            true
+        };
+        let earlier_barrier = LeaseBarrier {
+            frontier: 5,
+            group_ready_at: Some(group_start),
+            extended: &[],
+            extended_ready_at: None,
+        };
+        let (ok, unmapped) = tier.lease_records(
+            scratch_group,
+            None,
+            |_, _| 1u64,
+            true,
+            Some(&mut copy_fn),
+            earlier_barrier,
+        );
+        assert_eq!(copy_calls, 0, "CPU relocation must not run while earlier step < group_start is live");
+        assert!(!ok, "lease must not be satisfied while lent records await earlier step retirement");
+        assert!(!tier.leased());
+        assert_eq!(unmapped.len(), 4);
+        for r in 0..4u32 {
+            assert!(!tier.is_claimed(r), "lent record {r} must NOT enter Host::Claimed while step 5 is live");
+            assert_eq!(
+                views[0].resolve(r as usize, 5),
+                Some(r as usize),
+                "earlier live step 5 must keep resolving lent record {r}"
+            );
+            assert_eq!(
+                views[0].resolve(r as usize, group_start),
+                None,
+                "prompt step {group_start} must not resolve unmapped lent record {r}"
+            );
+        }
+
+        // Even if the prompt group cancels/returns its lease before step 5 ends,
+        // `Pending` lent records must stay protected (never prematurely `Ready`).
+        tier.return_lease();
+        assert_eq!(tier.ready(), 4, "only non-lent records 4..8 are Ready while step 5 is live");
+
+        // Once step 5 retires (`frontier >= group_start`), `lease_records` drains
+        // `Pending -> Ready -> Claimed` cleanly with zero deadlock.
+        let retired_barrier = LeaseBarrier {
+            frontier: group_start,
+            group_ready_at: None,
+            extended: &[],
+            extended_ready_at: None,
+        };
+        let (ok_after, unmapped_after) =
+            tier.lease_records(scratch_group, None, |_, _| 1u64, false, None, retired_barrier);
+        assert!(ok_after && tier.leased(), "lease must complete cleanly once earlier step retires");
+        assert!(unmapped_after.is_empty());
+        for r in 0..4u32 {
+            assert!(tier.is_claimed(r), "lent record {r} claimed after earlier step retired");
+        }
+    }
+
+    /// Issue #606: on `Resolution::BeforeStamp` (`Placer::Bank`), a mid-group
+    /// lease extension (`!may_evict`) into `extended` records must:
+    /// - immediately claim `Host::Ready` records (zero live readers),
+    /// - NEVER CPU-relocate (`copy_fn`) or immediately mark `Host::Kept` records
+    ///   still mapped to live steps in `scratch_group` as `Host::Claimed`,
+    /// - cleanly return deferred `Host::Pending` records to `Host::Ready` once
+    ///   `frontier` advances past `scratch_group`.
+    #[test]
+    fn before_stamp_mid_group_extended_lease_defers_live_kept_records_without_copy() {
+        let steps = Arc::new(Steps::new(crate::planning::FlightDepth::SERIAL, 4, crate::experts::exchange::Pulse::new()));
+        steps.begin_through(5);
+        let group_start = steps.begin_group(2, None); // steps 6..=7
+        let scratch_group = ScratchGroup::at(group_start, 2);
+        let group_end = scratch_group.last() + 1; // 8
+
+        let (mut tier, maps) = mapped_on(steps.clone(), 8, 1, &[(0, EXPERTS)], Resolution::BeforeStamp);
+        let Maps::Stamped(views) = maps else { unreachable!() };
+        // Records 0 and 1 hold resident experts; records 2..8 are Ready.
+        assert_eq!(tier.land((0, 0)), 0);
+        assert_eq!(tier.land((0, 1)), 1);
+        tier.lent = 4;
+        tier.seeded_from = 4;
+
+        // Initial group-start partial lease of `[0]` with no earlier live steps (`frontier == 6`).
+        let start_barrier = LeaseBarrier {
+            frontier: group_start,
+            group_ready_at: None,
+            extended: &[],
+            extended_ready_at: None,
+        };
+        let (ok_start, _) =
+            tier.lease_records(scratch_group, Some(&[0]), |_, _| 0u64, true, None, start_barrier);
+        assert!(ok_start && tier.is_claimed(0));
+        assert_eq!(views[0].resolve(1, group_start), Some(1), "record 1 stays resident for live group");
+
+        // Mid-group extension adds record 1 (`Host::Kept`, readable by live group 6..=7)
+        // and record 2 (`Host::Ready`, zero live readers).
+        let mut copy_calls = 0usize;
+        let mut copy_fn = |_src: u32, _dst: u32| {
+            copy_calls += 1;
+            true
+        };
+        let mid_group_barrier = LeaseBarrier {
+            frontier: group_start,
+            group_ready_at: None,
+            extended: &[1, 2],
+            extended_ready_at: Some(group_end),
+        };
+        let (ok_mid, unmapped_mid) = tier.lease_records(
+            scratch_group,
+            Some(&[0, 1, 2]),
+            |_, _| 1u64,
+            false,
+            Some(&mut copy_fn),
+            mid_group_barrier,
+        );
+        assert_eq!(copy_calls, 0, "mid-group extension must never CPU-relocate on Placer::Bank");
+        assert!(tier.is_claimed(2), "Host::Ready record 2 has zero live readers and claims immediately");
+        assert!(
+            !tier.is_claimed(1),
+            "Host::Kept record 1 still readable by live group 6..=7 must NOT immediately enter Host::Claimed"
+        );
+        assert!(!ok_mid && !tier.leased_records(Some(&[0, 1, 2])));
+        assert_eq!(unmapped_mid, vec![(0, 1)]);
+
+        // Once the group retires (`frontier == group_end`), `drain_pending` returns record 1 to Ready.
+        assert!(!tier.drain_pending(group_end - 1));
+        assert!(tier.drain_pending(group_end));
+        assert!(tier.ready.contains(&1), "deferred record 1 returns cleanly to Ready after group retires");
     }
 }

@@ -1238,6 +1238,12 @@ pub(super) struct Scratch {
     /// Demand-derived subset of `0..lent` leased for the active prompt group on
     /// `Placer::Bank` (`None` = full `0..lent` lease).
     lease_records: Option<Vec<u32>>,
+    /// Sorted lent record indices added to `lease_records` mid-group (after
+    /// `self.tiers` became non-empty) by [`Self::claim_scratch`]: records that
+    /// remained unleased and resident-readable while live steps of the active
+    /// group executed, so `HostRecords::lease_records` defers any `Host::Kept`
+    /// member into `Host::Pending` until those live steps retire.
+    extended_lease_records: Vec<u32>,
     /// Whether the active `Placer::Bank` partial lease remaps cold experts into
     /// compact scratch slots `0..k` instead of direct-mapped `expert % lw`
     /// (preventing small misses across layers from colliding across all `0..lent`).
@@ -1444,6 +1450,7 @@ impl Scratch {
             in_flight_gpu_converts: Vec::new(),
             in_flight_d2h_warms: Vec::new(),
             lease_records: None,
+            extended_lease_records: Vec::new(),
             compact_scratch: false,
             pillar_c_attempted: None,
             proactive_live: HashSet::new(),
@@ -2109,6 +2116,7 @@ impl Scratch {
         core.directory.end_prompt_group(self.conveyor.lending().group);
         self.conveyor.serving = None;
         self.lease_records = None;
+        self.extended_lease_records.clear();
         self.compact_scratch = false;
         self.pillar_c_attempted = None;
         self.proactive_unused += self.proactive_live.len() as u64;
@@ -2177,6 +2185,7 @@ impl Scratch {
         assert_eq!(scratch_group.first(), group, "the conveyor serves group {group} from its first step");
         self.conveyor.serving = Some(Serving { group: scratch_group, past: false });
         self.lease_records = None;
+        self.extended_lease_records.clear();
         self.compact_scratch = false;
         self.pillar_c_attempted = None;
         self.proactive_unused += self.proactive_live.len() as u64;
@@ -3163,14 +3172,18 @@ impl Scratch {
         if lease_cap == 0 {
             return None;
         }
+        let group_first = self.conveyor.serving.map(|serving| serving.group.first());
         let mut stack_missing = vec![0usize; core.stack_visits.len()];
         let mut max_missing = 0usize;
         let mut max_lw = 0usize;
         for stack in 0..core.stack_visits.len() {
-            let layer = &core.layers[core.stack_rep(stack)];
+            let rep = core.stack_rep(stack);
+            let layer = &core.layers[rep];
             max_lw = max_lw.max(layer.layer_window);
             for expert in 0..layer.experts {
-                if !matches!(core.directory.located(stack, expert), crate::experts::host_records::Located::Kept(_)) {
+                let kept_for_group = matches!(core.directory.located(stack, expert), crate::experts::host_records::Located::Kept(_))
+                    && group_first.is_none_or(|step| mapped_hit(core, rep, expert, step));
+                if !kept_for_group {
                     stack_missing[stack] += 1;
                 }
             }
@@ -3208,7 +3221,10 @@ impl Scratch {
             }
             for r in pending {
                 inspected.insert(r);
-                if let Some((stack, _expert)) = core.directory.host_kept_at(lender, r) {
+                if let Some((stack, expert)) = core.directory.host_kept_at(lender, r) {
+                    if group_first.is_some_and(|step| !mapped_hit(core, core.stack_rep(stack), expert, step)) {
+                        continue;
+                    }
                     stack_missing[stack] += 1;
                     if stack_missing[stack] > max_missing {
                         max_missing = stack_missing[stack];
@@ -3300,23 +3316,34 @@ impl Scratch {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             true
         };
-        // On `Placer::Bank` (unified memory on both Vulkan and Metal),
-        // relocating via CPU memcpy into host-accessible bank records and
-        // updating `slot_maps` with `map_covering` races with any still-live
-        // earlier step `< serving.group.first()`:
-        // - Evicting a colder kept victim `dst` overwrites `dst`'s bank bytes
-        //   in place via CPU memcpy while earlier steps still read `dst`
-        //   (their mappings stay live because `unmap_from` starts at
-        //   `serving.group`).
-        // - Writing a ready `dst` exposes CPU-written bytes via `map_covering`
-        //   to earlier steps whose command-buffer / `HOST_WRITE -> COMPUTE_SHADER`
-        //   barrier has already run.
-        // Only relocate when no earlier step remains live; otherwise unmap
-        // `src` cleanly from `serving.group.first()` onward so earlier steps
-        // keep reading `src`.
-        let bank_earlier_live = core.extents.placer == crate::planning::Placer::Bank
-            && shared.steps.live().start < serving.group.first();
-        let copy = (tier.is_some() && !bank_earlier_live)
+        // On `Placer::Bank` (unified memory on both Vulkan and Metal), a lent
+        // `Host::Kept` record still mapped to ANY live GPU step (earlier steps
+        // `< serving.group.first()`, or live steps in/cut-in around
+        // `serving.group` during a mid-group `!may_evict` lease extension)
+        // must neither be CPU-relocated (`copy = None`) nor immediately
+        // transitioned to `Host::Claimed` (which would admit conveyor `pread`s
+        // or scratch converts directly over live GPU-readable bank bytes).
+        // `LeaseBarrier` enforces both in `HostRecords::lease_records`,
+        // deferring live-mapped records into `Host::Pending { ready_at }` until
+        // `frontier >= ready_at`.
+        let live = shared.steps.live();
+        let frontier = live.start;
+        let barrier = if core.extents.placer == crate::planning::Placer::Bank {
+            let group_ready_at = (frontier < serving.group.first()).then_some(serving.group.first());
+            let extended_end = live.end.max(serving.group.last() + 1);
+            let extended_ready_at = (!may_evict && frontier < extended_end).then_some(extended_end);
+            crate::experts::host_records::LeaseBarrier {
+                frontier,
+                group_ready_at,
+                extended: &self.extended_lease_records,
+                extended_ready_at,
+            }
+        } else {
+            crate::experts::host_records::LeaseBarrier::NONE
+        };
+        let bank_no_copy = core.extents.placer == crate::planning::Placer::Bank
+            && (!may_evict || barrier.has_live_readers());
+        let copy = (tier.is_some() && !bank_no_copy)
             .then_some(&mut copy_fn as &mut dyn FnMut(u32, u32) -> bool);
         // Host-record leasing (including any host-record memcpy via `copy`) runs
         // completely outside `transport.registry` lock.
@@ -3326,6 +3353,7 @@ impl Scratch {
             self.lease_records.as_deref(),
             may_evict,
             copy,
+            barrier,
         );
         let unmapped_any = !unmapped.is_empty();
         for (owner_stack, expert) in unmapped {
@@ -3443,9 +3471,20 @@ impl Scratch {
                             }
                         }
                     }
-                    let slot = used
-                        .iter()
-                        .position(|&taken| !taken)
+                    let lending = self.conveyor.lending();
+                    let lender = lending.group;
+                    let lent = core.directory.host_lent(lender) as usize;
+                    let slot = (0..lw)
+                        .filter(|&s| !used[s])
+                        .min_by_key(|&s| {
+                            let all_leased = self.lease_records.as_ref().is_none_or(|target| {
+                                lending.scratch_records(s).all(|r| r >= lent || target.binary_search(&(r as u32)).is_ok())
+                            });
+                            let has_kept = lending
+                                .scratch_records(s)
+                                .any(|r| r < lent && core.directory.host_kept_at(lender, r as u32).is_some());
+                            (!all_leased, has_kept, s)
+                        })
                         .expect("at most layer_window cold experts in one window");
                     self.tiers[index].sets[set_idx].set_scratch_slot(layer, expert, slot);
                 }
@@ -3489,6 +3528,9 @@ impl Scratch {
                     target.sort_unstable();
                     target.dedup();
                 }
+                self.extended_lease_records.extend_from_slice(&extra);
+                self.extended_lease_records.sort_unstable();
+                self.extended_lease_records.dedup();
                 *progressed |= self.lease(core, shared);
                 continue;
             }
@@ -4427,7 +4469,25 @@ impl Scratch {
                 let filled = |expert: usize| set_experts[expert].is_cold() && !set_experts[expert].is_failed();
                 // Synchronous fill/compute-queue seeding may evict unpinned
                 // `Record::Held` victims, but must still honor live transport
-                // reader pins and quarantines (`can_reuse`).
+                // reader pins and quarantines (`can_reuse`). When a partial
+                // `Placer::Bank` lease left `Host::Kept` residents inside the
+                // permanently lent core `0..seeded_from`, restrict seeding to
+                // `SeedMode::FreeOnly` so earlier layers cannot evict a later
+                // layer's resident expert and force mid-group `claim_scratch`
+                // to steal a core record still readable by live group steps.
+                let seed_mode = if core.extents.placer == crate::planning::Placer::Bank
+                    && self.lease_records.as_ref().is_some_and(|leased| {
+                        let core_cap = core.directory.host_seeded_from(lender);
+                        (0..core_cap).any(|r| {
+                            leased.binary_search(&r).is_err()
+                                && core.directory.host_kept_at(lender, r).is_some()
+                        })
+                    })
+                {
+                    SeedMode::FreeOnly
+                } else {
+                    SeedMode::AllowEvict
+                };
                 let (seeds, evicted) = shared.transport.with_slot_reuse(|can_reuse| {
                     core.directory.seed_with(
                         at.point,
@@ -4436,7 +4496,7 @@ impl Scratch {
                         &tier_routed,
                         &read,
                         filled,
-                        SeedMode::AllowEvict,
+                        seed_mode,
                         |g, slot| can_reuse(DestSlot { group: g, slot }),
                     )
                 });
