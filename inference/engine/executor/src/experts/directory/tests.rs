@@ -2427,6 +2427,198 @@ fn promotions_follow_a_new_working_set_at_a_copy_budget_of_one() {
 }
 
 #[test]
+fn promotions_follow_working_set_on_tight_bank_and_lending_when_floor_plus_k_exceeds_most_reserved() {
+    use crate::experts::host_records::{Claim, Taking};
+
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let make_dir = |present: usize, lent: usize, experts: usize, k: usize| {
+        let host = HostTier {
+            records: vec![experts as u32],
+            lent: vec![0],
+            reserve: 0,
+            placement: Placement::Tier {
+                bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
+                tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
+                lent: (0, lent),
+                stage_slots: vec![0],
+            },
+        };
+        let mut directory = Directory::new(&[present], &[0], &[experts], host);
+        directory.configure_decode_budget(1, k, 1);
+        for expert in 0..experts {
+            let Claim::Taken(grant) = directory.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+                panic!("the host tier holds every expert");
+            };
+            directory.landed(0, HostRecord(grant.record()), expert, Some(1));
+        }
+        directory.price_copies(0, Some(0.0));
+        directory
+    };
+    let follow_one = |directory: &mut Directory, experts: usize, lending: bool, working_set: std::ops::Range<usize>, read: std::ops::RangeInclusive<Step>| {
+        let chosen: Vec<usize> = working_set.clone().collect();
+        read.for_each(|step| log(directory, step, 0, &chosen));
+        for _ in 0..8 * experts {
+            let asked = if lending {
+                directory.promotions(&Unbegun::lending_at(1), 1)
+            } else {
+                steps().unbegun(|at| directory.promotions(at, 1))
+            };
+            asked.promotions.iter().for_each(|promotion| {
+                directory.complete(promotion);
+            });
+            directory.drain(Point::START, &steps());
+        }
+        working_set.filter(|&expert| directory.held(0, expert).is_none()).collect::<Vec<_>>()
+    };
+
+    // Case 1: Tiny partial bank `present=2, members=1, K=4` (`most_reserved == 1`,
+    // `demand_floor == 1`, `demand_floor + K == 5 > 1`). Headroom must cap to 0
+    // so `reserve == demand_replenish_target == 1 <= most_reserved`.
+    let mut tiny = make_dir(2, 0, 16, 4);
+    assert_eq!(tiny.decode_budget(0).demand_floor, 1);
+    assert_eq!(tiny.decode_budget(0).promote_headroom, 0);
+    assert_eq!(tiny.reserved(0), 1);
+    assert_eq!(tiny.demand_replenish_target(0), tiny.reserved(0));
+    assert!(tiny.reserved(0) <= most_reserved(tiny.capacity(0), 1));
+    assert_eq!(follow_one(&mut tiny, 16, false, 0..1, 1..=8), Vec::<usize>::new());
+    assert_eq!(follow_one(&mut tiny, 16, false, 1..2, 9..=40), Vec::<usize>::new(), "tiny bank switches working set without deadlock");
+
+    // Case 2: Partially capped headroom `present=12, members=1, K=8`
+    // (`most_reserved == 11`, `demand_floor == 8`, `promote_headroom == 3 < 8`).
+    let mut tight = make_dir(12, 0, 64, 8);
+    assert_eq!(tight.decode_budget(0).demand_floor, 8);
+    assert_eq!(tight.decode_budget(0).promote_headroom, 3);
+    assert_eq!(tight.reserved(0), 11);
+    assert_eq!(tight.demand_replenish_target(0), tight.reserved(0));
+    assert!(tight.reserved(0) <= most_reserved(tight.capacity(0), 1));
+    assert_eq!(follow_one(&mut tight, 64, false, 0..1, 1..=8), Vec::<usize>::new());
+    assert_eq!(follow_one(&mut tight, 64, false, 1..2, 9..=40), Vec::<usize>::new(), "tight bank switches working set without deadlock");
+
+    // Case 3: Tight `Placer::Tier` lending window (`present=16, lent=6, K=6`):
+    // before lending `cap=16, most=15 -> floor=6, headroom=6, reserve=12`;
+    // during lending `cap=10, most=9 -> floor=6, headroom=3, reserve=9 == target`.
+    let mut lending_dir = make_dir(16, 6, 64, 6);
+    assert_eq!(lending_dir.decode_budget(0).demand_floor, 6);
+    assert_eq!(lending_dir.decode_budget(0).promote_headroom, 6);
+    assert_eq!(lending_dir.reserved(0), 12);
+    assert_eq!(lending_dir.demand_replenish_target(0), 12);
+
+    let scratch_group = ScratchGroup::at(100, 1);
+    lending_dir.lease_bank_records(0, scratch_group, &[true; 6]);
+    assert!(lending_dir.leased(0));
+    assert_eq!(lending_dir.capacity(0), 10);
+    assert_eq!(lending_dir.decode_budget(0).demand_floor, 6);
+    assert_eq!(lending_dir.decode_budget(0).promote_headroom, 3);
+    assert_eq!(lending_dir.reserved(0), 9);
+    assert_eq!(lending_dir.demand_replenish_target(0), lending_dir.reserved(0));
+    assert!(lending_dir.reserved(0) <= most_reserved(lending_dir.capacity(0), 1));
+    assert_eq!(follow_one(&mut lending_dir, 64, true, 0..1, 1..=8), Vec::<usize>::new());
+    assert_eq!(follow_one(&mut lending_dir, 64, true, 1..2, 9..=40), Vec::<usize>::new(), "tight lending window switches working set without deadlock");
+}
+
+#[test]
+fn observe_demand_misses_and_outstanding_demand_keep_promote_headroom_and_reserve_coherent() {
+    use crate::experts::horizon::{Advance, Tier, Tokens};
+    use crate::experts::host_records::{Claim, Taking};
+
+    let experts = 64usize;
+    let map_words = magnitude_kernels::constants::MAP_WORDS;
+    let make_dir = |present: usize| {
+        let host = HostTier {
+            records: vec![experts as u32],
+            lent: vec![0],
+            reserve: 0,
+            placement: Placement::Tier {
+                bank_maps: vec![StampedMap::new(cpu_words(&[experts as u64, map_words], 0))],
+                tier_maps: vec![LandingMap::plain_tier(cpu_words(&[experts as u64], -1))],
+                lent: (0, 0),
+                stage_slots: vec![0],
+            },
+        };
+        Directory::new(&[present], &[0], &[experts], host)
+    };
+
+    // Part 1: `observe_demand_misses` recomputes full steady `DecodeTransientBudget`
+    // (including `promote_headroom` clamping when `demand_floor` rises toward
+    // `most_reserved`, and recovering headroom/reserve when misses drop).
+    let mut dir = make_dir(16); // most_reserved(16, 1) == 15
+    dir.configure_decode_budget(2, 6, 1);
+    // Uniform p_miss = 48/64 = 0.75 -> ceil(12 * 0.75) = 9, headroom = min(6, 9, 15 - 9) = 6.
+    assert_eq!(dir.decode_budget(0).demand_floor, 9);
+    assert_eq!(dir.decode_budget(0).promote_headroom, 6);
+    assert_eq!(dir.reserved(0), 15);
+    assert_eq!(dir.demand_replenish_target(0), 15);
+
+    // Observe 100% misses (12/12): floor rises to 12, headroom MUST clamp to 15 - 12 = 3.
+    dir.observe_demand_misses(0, 12, 2);
+    assert_eq!(dir.decode_budget(0).demand_floor, 12);
+    assert_eq!(dir.decode_budget(0).promote_headroom, 3);
+    assert_eq!(dir.reserved(0), 15);
+    assert_eq!(dir.demand_replenish_target(0), dir.reserved(0));
+
+    // Roll two turnover epochs (16 moves per turnover) and observe 0% misses:
+    // floor drops to k=6, headroom recovers to 6, reserve drops to 12.
+    for step in 1..=2 {
+        {
+            let mut times = dir.time().lock();
+            times.register(step, Advance::Known(Tokens::new(1.0)));
+            for _ in 0..16 {
+                times.moved(0, Tier::COMPUTE);
+            }
+        }
+        dir.observe_demand_misses(0, 0, 2);
+    }
+    assert_eq!(dir.decode_budget(0).demand_floor, 6);
+    assert_eq!(dir.decode_budget(0).promote_headroom, 6);
+    assert_eq!(dir.reserved(0), 12);
+    assert_eq!(dir.demand_replenish_target(0), dir.reserved(0));
+
+    // Part 2: `outstanding_demand` in `compute_group_decode_budget` clamps
+    // `promote_headroom` so `budget.reserve() <= most_reserved`, and
+    // `observe_demand_misses` recovers `reserve` once landings retire even when
+    // `steady.demand_floor` matches the baseline floor.
+    let mut dir2 = make_dir(12); // most_reserved(12, 1) == 11
+    for expert in 0..experts {
+        let Claim::Taken(grant) = dir2.claim_landing(0, expert, 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("host tier holds all experts");
+        };
+        dir2.landed(0, HostRecord(grant.record()), expert, Some(1));
+    }
+    dir2.configure_decode_budget(1, 4, 1);
+    assert_eq!(dir2.decode_budget(0).demand_floor, 4);
+    assert_eq!(dir2.decode_budget(0).promote_headroom, 4);
+    assert_eq!(dir2.reserved(0), 8);
+
+    // Claim 9 in-flight `DemandLanding` slots and recompute budget:
+    // `demand_floor` rises to 9, so `promote_headroom` must clamp to 11 - 9 = 2.
+    let mut claimed_slots = Vec::new();
+    for expert in 0..9 {
+        let DemandSlotClaim::Allocated { slot, .. } = dir2.claim_demand_landing(0, expert, false, |_| true) else {
+            panic!("free slot available for demand landing {expert}");
+        };
+        claimed_slots.push(slot);
+    }
+    dir2.configure_decode_budget(1, 4, 1);
+    assert_eq!(dir2.decode_budget(0).demand_floor, 9);
+    assert_eq!(dir2.decode_budget(0).promote_headroom, 2);
+    assert_eq!(dir2.reserved(0), 11);
+    assert_eq!(dir2.demand_replenish_target(0), dir2.reserved(0));
+    assert!(dir2.reserved(0) <= most_reserved(dir2.capacity(0), 1));
+
+    // Retire the in-flight landings and observe misses: steady reserve (8) != 11
+    // must restore both `decode_budget` and `reserved` cleanly.
+    let steps = steps();
+    for slot in claimed_slots {
+        dir2.finish_demand_landing(0, slot, None, Point::START, &steps, true);
+    }
+    dir2.observe_demand_misses(0, 4, 1);
+    assert_eq!(dir2.decode_budget(0).demand_floor, 4);
+    assert_eq!(dir2.decode_budget(0).promote_headroom, 4);
+    assert_eq!(dir2.reserved(0), 8);
+    assert_eq!(dir2.demand_replenish_target(0), dir2.reserved(0));
+}
+
+#[test]
 fn tiny_vram_borrows_stage_idle_without_promotion_and_returns_to_stage_idle() {
     use crate::experts::host_records::{Claim, Taking};
     use crate::experts::reuse::Evidence;

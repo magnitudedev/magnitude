@@ -312,9 +312,11 @@ pub(super) struct Wants {
 /// - `demand_floor`: minimum `Record::Free` slots reserved for on-demand decode
 ///   DMA landings (`W_max = min(E, M_max * K)`, sized from the load's actual
 ///   max decode batch `M_max` and bounded by `cap - members` and `avail - members`).
-/// - `promote_headroom`: extra `Free + Releasing` headroom (`K.min(demand_floor)`)
+/// - `promote_headroom`: extra `Free + Releasing` headroom
+///   (`K.min(demand_floor)`, capped to `most_reserved(cap, members) - demand_floor`)
 ///   so `finish_demand_landing` can promote ranked landings in place without
-///   dipping below `demand_floor`.
+///   dipping below `demand_floor`, while `demand_floor + promote_headroom <=
+///   most_reserved(cap, members)` holds by construction.
 /// - `stage_slots`: dedicated even/odd double-buffered DMA staging ring size
 ///   (`LinkMover` opportunistic `MAP_STAGE`), bounded strictly by what fits
 ///   after `demand_floor + members` without shrinking permanent capacity below
@@ -355,6 +357,7 @@ impl DecodeTransientBudget {
         let p_miss = p_miss.clamp(0.0, 1.0);
         let w_max = e.min(m_max.saturating_mul(k));
         let expected_misses = ((w_max as f64) * p_miss).ceil() as usize;
+        let most = most_reserved(cap, members);
         // Size `demand_floor` to one active layer's expected misses at the live
         // decode width `m_max` using the group's empirical `p_miss` (falling
         // back to uniform `1 - present / total` before live misses are seen).
@@ -365,9 +368,9 @@ impl DecodeTransientBudget {
         // stealing permanent `Held` VRAM.
         let demand_floor = expected_misses
             .max(k.min(w_max))
-            .min(cap.saturating_sub(members))
+            .min(most)
             .min(avail.saturating_sub(members));
-        let promote_headroom = k.min(demand_floor);
+        let promote_headroom = k.min(demand_floor).min(most.saturating_sub(demand_floor));
         // Bound dedicated `MAP_STAGE` ring per group to the actual in-flight
         // even/odd `LinkMover` staging depth (`2 * lookahead_layers` for
         // `M = 1`, `2 * (lookahead_layers + 1)` for `M > 1`) so multi-group
@@ -1224,6 +1227,51 @@ impl Directory {
         (0..self.homes.len()).map(|group| self.capacity(group)).collect()
     }
 
+    /// Steady-state per-group [`DecodeTransientBudget`] from live `m_active`
+    /// and live empirical `observed_p_miss[group]` (falling back to uniform
+    /// `1 - present / total_experts`), without transient in-flight
+    /// `DemandLanding` leases. Satisfies
+    /// `budget.reserve() <= most_reserved(self.capacity(group), members)` by
+    /// construction.
+    fn compute_group_steady_decode_budget(
+        &self,
+        group: usize,
+        m_active: usize,
+        k: usize,
+        lookahead_layers: usize,
+    ) -> DecodeTransientBudget {
+        let cap = self.capacity(group);
+        let members = self.homes[group].len();
+        let present = self.bank.counts()[group];
+        let lent = self.bank.seeded_from(group);
+        let avail = present.saturating_sub(lent);
+        let total_experts: usize = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .sum();
+        if !self.group_splits[group] || present >= total_experts {
+            return DecodeTransientBudget::default();
+        }
+        let e = self.homes[group]
+            .iter()
+            .map(|&(_, layer)| self.bank.experts(layer))
+            .max()
+            .unwrap_or(0);
+        let uniform_p_miss = (1.0 - (present as f64 / total_experts.max(1) as f64)).clamp(0.0, 1.0);
+        let p_miss = self.group_observed_p_miss(group).unwrap_or(uniform_p_miss);
+        DecodeTransientBudget::compute(
+            m_active,
+            k,
+            e,
+            p_miss,
+            cap,
+            avail,
+            members,
+            lookahead_layers.min(members),
+            members,
+        )
+    }
+
     /// Single owner computing group `group`'s [`DecodeTransientBudget`] from
     /// live `m_active`, live empirical `observed_p_miss[group]` (falling back
     /// to uniform `1 - present / total_experts` before live misses are
@@ -1237,10 +1285,11 @@ impl Directory {
     ) -> DecodeTransientBudget {
         let cap = self.capacity(group);
         let members = self.homes[group].len();
+        let most = most_reserved(cap, members);
         let present = self.bank.counts()[group];
         let lent = self.bank.seeded_from(group);
         let avail = present.saturating_sub(lent);
-        let max_floor = cap.saturating_sub(members).min(avail.saturating_sub(members));
+        let max_floor = most.min(avail.saturating_sub(members));
         let outstanding_demand = self
             .bank
             .records(group)
@@ -1248,36 +1297,9 @@ impl Directory {
             .filter(|record| matches!(record, crate::experts::records::Record::DemandLanding { .. }))
             .count()
             .min(max_floor);
-        let total_experts: usize = self.homes[group]
-            .iter()
-            .map(|&(_, layer)| self.bank.experts(layer))
-            .sum();
-        if !self.group_splits[group] || present >= total_experts {
-            return DecodeTransientBudget {
-                demand_floor: outstanding_demand,
-                promote_headroom: 0,
-                stage_slots: 0,
-            };
-        }
-        let e = self.homes[group]
-            .iter()
-            .map(|&(_, layer)| self.bank.experts(layer))
-            .max()
-            .unwrap_or(0);
-        let uniform_p_miss = (1.0 - (present as f64 / total_experts.max(1) as f64)).clamp(0.0, 1.0);
-        let p_miss = self.group_observed_p_miss(group).unwrap_or(uniform_p_miss);
-        let mut budget = DecodeTransientBudget::compute(
-            m_active,
-            k,
-            e,
-            p_miss,
-            cap,
-            avail,
-            members,
-            lookahead_layers.min(members),
-            members,
-        );
+        let mut budget = self.compute_group_steady_decode_budget(group, m_active, k, lookahead_layers);
         budget.demand_floor = budget.demand_floor.max(outstanding_demand).min(max_floor);
+        budget.promote_headroom = budget.promote_headroom.min(most.saturating_sub(budget.demand_floor));
         budget
     }
 
@@ -1289,13 +1311,16 @@ impl Directory {
     fn resize_pool(&mut self, group: usize) {
         let capacity = self.capacity(group);
         let members = (0..self.bank.layers()).filter(|&layer| self.bank.group(layer) == group).count();
+        let most = most_reserved(capacity, members);
         if let Some((m_active, k, lookahead_layers)) = self.decode_params {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
             self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
             self.reserve[group] = budget.reserve();
+            debug_assert!(self.reserve[group] <= most);
+        } else {
+            self.reserve[group] = self.reserve[group].min(most);
         }
-        self.reserve[group] = self.reserve[group].min(most_reserved(capacity, members));
         {
             let mut reuse = Reuse::of(&self.ranking);
             if self.placer == crate::planning::Placer::Tier {
@@ -1325,13 +1350,8 @@ impl Directory {
             let budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
             self.bank.set_stage_limit(group, budget.stage_slots);
             self.decode_budget[group] = budget;
-            self.reserve_decode(group);
+            self.reserve(group, budget.reserve());
         }
-    }
-
-    fn reserve_decode(&mut self, group: usize) {
-        let most = most_reserved(self.capacity(group), self.homes[group].len());
-        self.reserve(group, self.decode_budget[group].reserve().min(most));
     }
 
     /// Whether `group`'s current backed bank record count is large enough to
@@ -1399,7 +1419,8 @@ impl Directory {
     /// Record one deduplicated single-layer demand miss count (`misses` out of
     /// `min(E, rows * K)`) for `group`, updating the group's turnover-windowed
     /// empirical `p_miss` (`horizon::Window` on `group_epoch`) and refreshing
-    /// `demand_floor` without resizing unless the integer floor changes.
+    /// the steady [`DecodeTransientBudget`] without resizing unless the integer
+    /// reserve (`demand_floor + promote_headroom`) changes.
     ///
     /// Must be called strictly once per `(step, layer)` (including true all-hit
     /// `0`, excluding maintenance replenish calls, and aggregated across Phase A
@@ -1422,37 +1443,14 @@ impl Directory {
         let tally = self.observed_p_miss[group].count(epoch);
         tally.misses = tally.misses.saturating_add(misses.min(w_active) as u64);
         tally.active = tally.active.saturating_add(w_active as u64);
-        let next = self.group_observed_p_miss(group).unwrap_or(0.0);
-        // Compute steady-state budget without letting transient in-flight
-        // `outstanding_demand` bounce `self.reserve[group]` (which triggers
-        // `Reuse::resize` + `HostRecords::unprepare`) on every layer.
-        let prev_floor = self.decode_budget[group].demand_floor;
-        let mut budget = self.compute_group_decode_budget(group, m_active, k, lookahead_layers);
-        let cap = self.capacity(group);
-        let members = self.homes[group].len();
-        let present = self.bank.counts()[group];
-        let lent = self.bank.seeded_from(group);
-        let avail = present.saturating_sub(lent);
-        let steady_floor = if self.group_splits[group] && !self.group_fits_all_experts(group) {
-            DecodeTransientBudget::compute(
-                m_active,
-                k,
-                e,
-                next,
-                cap,
-                avail,
-                members,
-                lookahead_layers.min(members),
-                members,
-            )
-            .demand_floor
-        } else {
-            0
-        };
-        budget.demand_floor = steady_floor;
-        self.decode_budget[group] = budget;
-        if steady_floor != prev_floor {
-            self.reserve_decode(group);
+        // Recompute the full steady-state budget without letting transient
+        // in-flight `outstanding_demand` bounce `self.reserve[group]` (which
+        // triggers `Reuse::resize` + `HostRecords::unprepare`) on every layer.
+        let steady = self.compute_group_steady_decode_budget(group, m_active, k, lookahead_layers);
+        self.bank.set_stage_limit(group, steady.stage_slots);
+        self.decode_budget[group] = steady;
+        if steady.reserve() != self.reserve[group] {
+            self.reserve(group, steady.reserve());
         }
     }
 
