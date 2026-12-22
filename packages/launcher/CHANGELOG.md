@@ -1,5 +1,27 @@
 # @magnitudedev/cli
 
+## 0.3.50
+
+### Patch Changes
+
+- [`01ed5c0`](https://github.com/magnitudedev/magnitude/commit/01ed5c060c80f796a588273cb411df070a27450b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Improve Windows detection for Cline Desktop and OpenCode Desktop, including case-insensitive Windows environment lookups, `PATH` and override checks, and Uninstall Registry fallback ([#668](https://github.com/magnitudedev/magnitude/issues/668))
+
+- [`01ed5c0`](https://github.com/magnitudedev/magnitude/commit/01ed5c060c80f796a588273cb411df070a27450b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Prevent silent KV prefix-cache eviction on tight-VRAM streamed MoE models during sustained multi-turn decoding by decoupling partial-bank valuation from cumulative lifetime decode steps, protecting matched prefixes from self-eviction on resume, and eliminating double-counting of already-resident prefix slabs ([#704](https://github.com/magnitudedev/magnitude/issues/704))
+
+- [`01ed5c0`](https://github.com/magnitudedev/magnitude/commit/01ed5c060c80f796a588273cb411df070a27450b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Windows installer and daemon lock `code 5` failures by avoiding unconditional `WRITE_DAC` requests on private state directories, upgrading legacy ACLs safely via `OpenFileById`, and surfacing specific error diagnostics instead of misleading tray prompts ([#801](https://github.com/magnitudedev/magnitude/issues/801))
+
+- [`01ed5c0`](https://github.com/magnitudedev/magnitude/commit/01ed5c060c80f796a588273cb411df070a27450b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Close the Metal prefill stall watchdog blind spot, size multi-place Metal command buffers cleanly, reduce idle worker poll CPU spin, and bound worker status timeouts and macOS exiting/zombie (`?E`) worker recovery so stalled Metal sessions fail fast and recover cleanly ([#807](https://github.com/magnitudedev/magnitude/issues/807))
+
+- [`01ed5c0`](https://github.com/magnitudedev/magnitude/commit/01ed5c060c80f796a588273cb411df070a27450b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix `no certified layout` assessment crashes on DeepSeek-V4.1-Flash across sparse-indexer context boundaries, label unassessed model versions accurately as "Not assessed" instead of "Doesn't fit", and allow `models pull --force` to fall back cleanly when automatic drafter selection fails ([#808](https://github.com/magnitudedev/magnitude/issues/808), [#727](https://github.com/magnitudedev/magnitude/issues/727))
+
+- [`01ed5c0`](https://github.com/magnitudedev/magnitude/commit/01ed5c060c80f796a588273cb411df070a27450b) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Fix Metal load failure (`native graph port 19 is unbound`) on `Q8_0` fused Lightning Indexer models (such as NemoChonk Nano MXFP4_MOE) by binding indexer query/key packing bounds in `attention_project` and respecting Metal's 31-buffer slot limit ([#811](https://github.com/magnitudedev/magnitude/issues/811))
+
+- [`8092f8a`](https://github.com/magnitudedev/magnitude/commit/8092f8a1f5356971d62b88c652769d4c80fbf2c4) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Allow dragging and dropping selected text into the chat composer without swallowing the drop event, and fall back to `clipboardData.items` when pasting clipboard images
+
+- [`7f98448`](https://github.com/magnitudedev/magnitude/commit/7f984480c106209c931dda3147b29d2a6db31754) Thanks [@thrgreenwald](https://github.com/thrgreenwald)! - Remove the leading UTF-8 BOM from Authenticode-signed `install.ps1` so both documented Windows PowerShell one-liners (`irm https://magnitude.dev/install.ps1 | iex` and `& ([scriptblock]::Create((irm https://magnitude.dev/install.ps1))) -Desktop`) parse and execute cleanly in Windows PowerShell 5.1 and PowerShell 7, enforce pure-ASCII no-BOM invariants on render and sync, and automatically upgrade legacy BOM-prefixed landing scripts on release sync.
+
+- [`16802e3`](https://github.com/magnitudedev/magnitude/commit/16802e3a1d70edf5b569d7be5f5489c2bdf283b4) Thanks [@AdzerKI](https://github.com/AdzerKI)! - Keep background expert promotions moving on partially resident MoE models: the bank's pool now leaves room for the promote headroom its replenish keeps free
+
 ## 0.3.49
 
 ### Patch Changes
