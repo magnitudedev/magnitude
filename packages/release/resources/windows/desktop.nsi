@@ -61,16 +61,19 @@ Var ExitCode
 !macro Lease
   System::Call '$PLUGINSDIR\MagnitudeInstallGuard.dll::HoldOwnership() i .r0'
   ${If} $0 != 0
+    !insertmacro LogStep "HoldOwnership" $0
+    !insertmacro FormatDetail $6
     ${If} $0 == 32
     ${OrIf} $0 == 33
       StrCpy $ExitCode 32
+      MessageBox MB_OK|MB_ICONSTOP "Close Magnitude using Quit from its tray menu, then run setup again. Installation access could not be acquired (code $0).$6" /SD IDOK
     ${ElseIf} $0 == 5
       StrCpy $ExitCode 5
+      MessageBox MB_OK|MB_ICONSTOP "Windows denied access to Magnitude's state folder (code $0). Check folder permissions, antivirus or Controlled Folder Access settings, and run setup normally as your user account.$6" /SD IDOK
     ${Else}
       StrCpy $ExitCode 1
+      MessageBox MB_OK|MB_ICONSTOP "Installation access could not be acquired (code $0). Check that your user profile folder is accessible and run setup again.$6" /SD IDOK
     ${EndIf}
-    !insertmacro LogStep "HoldOwnership" $0
-    MessageBox MB_OK|MB_ICONSTOP "Close Magnitude using Quit from its tray menu, then run setup again. Installation access could not be acquired (code $0)." /SD IDOK
     SetErrorLevel $ExitCode
     Abort
   ${EndIf}

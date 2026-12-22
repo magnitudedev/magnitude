@@ -205,6 +205,7 @@ static void check_replacement(HMODULE library) {
   DWORD (WINAPI *remove_commands)(LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, DWORD);
   DWORD (WINAPI *commit_stage)(LPCWSTR);
   DWORD (WINAPI *check_disk_space)(LPCWSTR, DWORD);
+  DWORD (WINAPI *get_detail)(LPWSTR, DWORD);
   RESOLVE_FUNCTION(library, hold, "HoldOwnership");
   RESOLVE_FUNCTION(library, create_stage, "CreateStage");
   RESOLVE_FUNCTION(library, begin, "BeginReplacement");
@@ -219,11 +220,32 @@ static void check_replacement(HMODULE library) {
   RESOLVE_FUNCTION(library, remove_commands, "RemovePreviousCliCommands");
   RESOLVE_FUNCTION(library, commit_stage, "CommitStage");
   RESOLVE_FUNCTION(library, check_disk_space, "CheckDiskSpace");
+  RESOLVE_FUNCTION(library, get_detail, "GetLastInstallDetail");
   WCHAR originalState[4096];
   DWORD stateLength = GetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState, 4096);
   require(stateLength > 0 && stateLength < 4096, "isolated test state directory");
   require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", L"\\\\server\\profile\\.magnitude\\state"), "set network state fixture");
   require(hold() == ERROR_BAD_PATHNAME, "reject network coordination before opening a lock");
+  /* Verify HoldOwnership surfaces granular ACL rejection details when returning ERROR_ACCESS_DENIED. */
+  WCHAR badState[4096], holdDetail[512];
+  require(GetCurrentDirectoryW(4096, badState) > 0 && wcslen(badState) < 3500, "bad state fixture cwd");
+  wcscat(badState, L"\\bad-inherited-state");
+  PSECURITY_DESCRIPTOR badStateDescriptor = NULL;
+  require_success(magnitude_private_descriptor(TRUE, &badStateDescriptor), "bad state base descriptor");
+  SECURITY_ATTRIBUTES badStateAttrs = {sizeof(badStateAttrs), badStateDescriptor, FALSE};
+  require(CreateDirectoryW(badState, &badStateAttrs), "create bad state directory");
+  PACL badStateDacl = NULL; BOOL badPresent = FALSE, badDefaulted = FALSE;
+  require(GetSecurityDescriptorDacl(badStateDescriptor, &badPresent, &badStateDacl, &badDefaulted) && badPresent, "extract bad state DACL");
+  require_success(SetNamedSecurityInfoW(badState, SE_FILE_OBJECT,
+    DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, badStateDacl, NULL),
+    "mark bad state DACL inherited");
+  LocalFree(badStateDescriptor);
+  require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", badState), "point HoldOwnership at inherited state dir");
+  require(hold() == ERROR_ACCESS_DENIED, "HoldOwnership rejects inherited state directory with ERROR_ACCESS_DENIED");
+  require(get_detail(holdDetail, 512) > 0 && wcsstr(holdDetail, L"state directory") != NULL &&
+    wcsstr(holdDetail, L"permissions are inherited") != NULL,
+    "HoldOwnership records granular inherited-DACL detail");
+  require(RemoveDirectoryW(badState), "remove bad state directory");
   require(SetEnvironmentVariableW(L"MAGNITUDE_DESKTOP_STATE_DIR", originalState), "restore isolated test state");
   require(hold() == ERROR_SUCCESS, "hold actual application lease");
   WCHAR payload[4096], root[4096], file[4096];

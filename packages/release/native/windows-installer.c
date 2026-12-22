@@ -519,8 +519,9 @@ static DWORD open_installation_directory(LPCWSTR path, ACCESS_MASK access, HANDL
   }
   if (error) set_detail_path(L"open installation directory failed", path);
   if (!error) {
-    error = magnitude_validate_private_directory(*directory);
-    if (error) set_detail_path(L"private directory ACL validation failed", path);
+    WCHAR detail[512];
+    error = magnitude_validate_private_directory_detail(*directory, detail, 512);
+    if (error) set_detail_path(detail[0] ? detail : L"private directory ACL validation failed", path);
   }
   if (error && *directory != INVALID_HANDLE_VALUE) { CloseHandle(*directory); *directory = INVALID_HANDLE_VALUE; }
   return error;
@@ -630,9 +631,17 @@ __declspec(dllexport) DWORD WINAPI BeginReplacement(LPCWSTR path, LPCWSTR oldVer
       append_detail_locked_by(lockers);
     }
   }
-  if (!error) error = magnitude_upgrade_private_directory(previousDirectory);
+  if (!error) {
+    WCHAR detail[512];
+    error = magnitude_upgrade_private_directory_detail(previousDirectory, detail, 512);
+    if (error) set_detail_path(detail[0] ? detail : L"installation directory ACL validation failed", path);
+  }
   if (!error) error = open_staged_payload(stageDirectory, &replacementDirectory);
-  if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
+  if (!error) {
+    WCHAR detail[512];
+    error = magnitude_upgrade_private_directory_detail(replacementDirectory, detail, 512);
+    if (error) set_detail(detail[0] ? detail : L"staged payload ACL validation failed");
+  }
   installation_inventory oldInventory = {0}, newInventory = {0};
   if (!error) error = read_inventory(previousDirectory, &oldInventory);
   if (!error && wcscmp(oldInventory.version, oldVersion)) { set_detail_path(L"old inventory version mismatch", oldInventory.version); error = ERROR_INVALID_DATA; }
@@ -680,7 +689,11 @@ __declspec(dllexport) DWORD WINAPI CommitStage(LPCWSTR path) {
       !path) return ERROR_INVALID_PARAMETER;
   DWORD error = retain_installation_parent(path);
   if (!error) error = open_staged_payload(stageDirectory, &replacementDirectory);
-  if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
+  if (!error) {
+    WCHAR detail[512];
+    error = magnitude_upgrade_private_directory_detail(replacementDirectory, detail, 512);
+    if (error) set_detail(detail[0] ? detail : L"staged payload ACL validation failed");
+  }
   if (!error) error = rename_directory(replacementDirectory, installationParent, installationLeaf);
   close_replacement();
   return error;
@@ -1135,8 +1148,9 @@ __declspec(dllexport) DWORD WINAPI CreateStage(LPCWSTR path, LPWSTR output, DWOR
     }
     if (error) set_detail_path(L"open stage directory failed", container);
     else {
-      error = magnitude_upgrade_private_directory(stageDirectory);
-      if (error) set_detail_path(L"stage ACL validation failed", container);
+      WCHAR detail[512];
+      error = magnitude_upgrade_private_directory_detail(stageDirectory, detail, 512);
+      if (error) set_detail_path(detail[0] ? detail : L"stage ACL validation failed", container);
     }
   }
   BOOL needsMarker = FALSE;
@@ -1240,15 +1254,27 @@ __declspec(dllexport) DWORD WINAPI RecoverReplacement(LPCWSTR path, LPCWSTR regi
     CloseHandle(stageDirectory); stageDirectory = INVALID_HANDLE_VALUE; return ERROR_SUCCESS;
   }
   if (!error && !registeredVersion[0]) error = ERROR_INVALID_DATA;
-  if (!error) error = magnitude_upgrade_private_directory(stageDirectory);
-  if (!error) error = magnitude_upgrade_private_directory(previousDirectory);
+  if (!error) {
+    WCHAR detail[512];
+    error = magnitude_upgrade_private_directory_detail(stageDirectory, detail, 512);
+    if (error) set_detail_path(detail[0] ? detail : L"stage ACL validation failed", container);
+  }
+  if (!error) {
+    WCHAR detail[512];
+    error = magnitude_upgrade_private_directory_detail(previousDirectory, detail, 512);
+    if (error) set_detail(detail[0] ? detail : L"previous installation ACL validation failed");
+  }
   installation_inventory previous = {0}, current = {0};
   DWORD previousRead = error ? error : read_inventory(previousDirectory, &previous);
   BOOL currentMissing = FALSE;
   if (!error) {
     error = open_installation_directory(path, DELETE | WRITE_DAC, &replacementDirectory);
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) { currentMissing = TRUE; error = ERROR_SUCCESS; }
-    else if (!error) error = magnitude_upgrade_private_directory(replacementDirectory);
+    else if (!error) {
+      WCHAR detail[512];
+      error = magnitude_upgrade_private_directory_detail(replacementDirectory, detail, 512);
+      if (error) set_detail_path(detail[0] ? detail : L"installation directory ACL validation failed", path);
+    }
   }
   if (!error && !currentMissing) error = read_inventory(replacementDirectory, &current);
   if (!error && !currentMissing) error = inspect_inventory(replacementDirectory, &current, FALSE);
@@ -1787,8 +1813,13 @@ __declspec(dllexport) DWORD WINAPI HoldOwnership(void) {
     return error;
   }
   HANDLE file, directory;
-  error = magnitude_open_private_lock(path, &file, &directory);
-  if (error) { set_detail_path(L"open application lock failed", path); return error; }
+  WCHAR detail[512];
+  error = magnitude_open_private_lock_detail(path, &file, &directory, detail, 512);
+  if (error) {
+    if (detail[0]) set_detail(detail);
+    else set_detail_path(L"open application lock failed", path);
+    return error;
+  }
   WCHAR endpoint[128];
   error = magnitude_directory_endpoint(directory, endpoint);
   if (error) { set_detail(L"resolve application endpoint failed"); CloseHandle(file); CloseHandle(directory); return error; }

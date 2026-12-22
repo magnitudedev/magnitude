@@ -51,10 +51,14 @@ static void require_acl_principals(const WCHAR *path, BOOL directory, BOOL expec
   require(has_user && (has_system == (want_sy != FALSE)) && (has_admins == (want_ba != FALSE)), message);
   free(user); LocalFree(descriptor);
 }
-static void rejects(const WCHAR *path, const char *message) {
+static void rejects_with_detail(const WCHAR *path, const WCHAR *expected_detail, const char *message) {
   HANDLE file, directory;
-  DWORD error = magnitude_open_private_lock(path, &file, &directory);
+  WCHAR detail[512];
+  DWORD error = magnitude_open_private_lock_detail(path, &file, &directory, detail, 512);
   require(error != ERROR_SUCCESS && file == INVALID_HANDLE_VALUE && directory == INVALID_HANDLE_VALUE, message);
+  if (expected_detail) {
+    require(detail[0] != 0 && wcsstr(detail, expected_detail) != NULL, message);
+  }
 }
 static void extends(const WCHAR *full, const WCHAR *expected, const char *message) {
   WCHAR *extended = NULL;
@@ -246,6 +250,10 @@ int wmain(void) {
       acl(update_directory, private_directory, TRUE);
       require(magnitude_prepare_private_directory(update_directory) != ERROR_SUCCESS,
         "strict private directory validation still rejects BUILTIN\\Administrators owner");
+      WCHAR admin_lock_path[4096];
+      require(swprintf(admin_lock_path, 4096, L"%ls\\application.lock", update_directory) > 0, "admin lock path");
+      rejects_with_detail(admin_lock_path, L"owned by BUILTIN\\Administrators instead of current user",
+        "lock rejection reports BUILTIN\\Administrators owner");
       require(RemoveDirectoryW(update_directory), "clean admin protected dir");
     }
     FreeSid(admins_sid);
@@ -253,22 +261,22 @@ int wmain(void) {
   require(RemoveDirectoryW(cache_parent), "remove cache fixture parent");
 
   acl(lock_path, everyone, TRUE);
-  rejects(lock_path, "reject broad file permissions");
+  rejects_with_detail(lock_path, L"unexpected Everyone ACE in DACL", "reject broad file permissions");
   acl(lock_path, private_file, TRUE);
   acl(lock_path, private_file, FALSE);
-  rejects(lock_path, "reject inherited file permissions");
+  rejects_with_detail(lock_path, L"permissions are inherited (unprotected DACL)", "reject inherited file permissions");
   acl(lock_path, private_file, TRUE);
   require(SetNamedSecurityInfoW(lock_path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
     NULL, NULL, NULL, NULL) == ERROR_SUCCESS, "install null file DACL");
-  rejects(lock_path, "reject null file DACL");
+  rejects_with_detail(lock_path, L"missing or invalid DACL", "reject null file DACL");
   acl(lock_path, private_file, TRUE);
 
   acl(directory_path, everyone, TRUE);
-  rejects(lock_path, "reject broad directory permissions even with a private file");
+  rejects_with_detail(lock_path, L"unexpected Everyone ACE in DACL", "reject broad directory permissions even with a private file");
   require(magnitude_inspect_application_endpoint(directory_path, inspected, &missing) != ERROR_SUCCESS && !missing, "unsafe lookup is not absence");
   acl(directory_path, private_directory, TRUE);
   acl(directory_path, private_directory, FALSE);
-  rejects(lock_path, "reject inherited directory permissions");
+  rejects_with_detail(lock_path, L"permissions are inherited (unprotected DACL)", "reject inherited directory permissions");
   acl(directory_path, private_directory, TRUE);
   require(magnitude_open_private_lock(lock_path, &file, &directory) == ERROR_SUCCESS, "accept restored exact private permissions");
   require(magnitude_directory_endpoint(directory, inspected) == ERROR_SUCCESS && !wcscmp(endpoint, inspected), "endpoint survives lock reacquisition");
@@ -324,14 +332,14 @@ int wmain(void) {
   require_acl_principals(directory_path, TRUE, TRUE, TRUE, TRUE, "preparePrivateDirectory adds SYSTEM and Administrators");
 
   acl(directory_path, users_dir, TRUE);
-  rejects(lock_path, "reject protected directory granting BUILTIN\\Users");
+  rejects_with_detail(lock_path, L"unexpected BUILTIN\\Users ACE in DACL", "reject protected directory granting BUILTIN\\Users");
   require(magnitude_prepare_private_directory(directory_path) != ERROR_SUCCESS, "refuse to repair directory granting BUILTIN\\Users");
   acl(directory_path, no_user_dir, TRUE);
-  rejects(lock_path, "reject directory missing current user");
+  rejects_with_detail(lock_path, L"DACL does not grant access to current user", "reject directory missing current user");
   acl(directory_path, deny_dir, TRUE);
-  rejects(lock_path, "reject directory with deny ACE");
+  rejects_with_detail(lock_path, L"unexpected deny or non-allow ACE in DACL", "reject directory with deny ACE");
   acl(directory_path, readonly_dir, TRUE);
-  rejects(lock_path, "reject directory with partial user access");
+  rejects_with_detail(lock_path, L"unexpected ACE access mask in DACL", "reject directory with partial user access");
   acl(directory_path, private_directory, TRUE);
   LocalFree(legacy_dir); LocalFree(legacy_file); LocalFree(users_dir); LocalFree(no_user_dir); LocalFree(deny_dir); LocalFree(readonly_dir);
 
