@@ -25,8 +25,9 @@ const SEARCH_TIMEOUT = Duration.seconds(30)
 const STDERR_KEPT = 2000
 
 /**
- * Runs ripgrep and returns at most `limit + 1` lines of its output, stopping it once it has them, and the paths it
- * could not open. When it finds nothing because it failed (a bad pattern, say), the search fails with ripgrep's own message.
+ * Runs ripgrep and returns at most `limit + 1` lines of its output that `keep` accepts, stopping it once it has them, and
+ * the paths it could not open. When it finds nothing because it failed (a bad pattern, say), the search fails with
+ * ripgrep's own message.
  */
 const sameDirectory = (left: string, right: string) =>
   process.platform === "win32" || process.platform === "darwin"
@@ -38,6 +39,7 @@ export const ripgrep = (
   cwd: string,
   limit: number,
   homeDirectory?: string,
+  keep: (line: string) => boolean = () => true,
 ) => Effect.gen(function* () {
   const executor = yield* CommandExecutor
   const rg = yield* Effect.tryPromise(() => resolveRgPath()).pipe(Effect.mapError(() => failure("Search is unavailable: ripgrep could not be started.")))
@@ -61,7 +63,7 @@ export const ripgrep = (
     const found = Chunk.toReadonlyArray(yield* process.stdout.pipe(
       Stream.decodeText(),
       Stream.splitLines,
-      Stream.filter((line) => line.length > 0),
+      Stream.filter((line) => line.length > 0 && keep(line)),
       Stream.take(limit + 1),
       Stream.runCollect,
     ))
