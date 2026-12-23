@@ -3585,20 +3585,18 @@ pub fn plane_element_dtype(representation: RepresentationId, plane: &str) -> DTy
 /// representations need no recipe.
 pub fn decode_recipe(id: RepresentationId, output: DType) -> Option<DecodeRecipe> {
     // A recipe is a pure function of the process-global registry; derive
-    // each one once rather than re-evaluating its reference math per query.
-    type Recipes = std::collections::HashMap<(RepresentationId, DType), Option<DecodeRecipe>>;
-    static RECIPES: std::sync::OnceLock<std::sync::RwLock<Recipes>> = std::sync::OnceLock::new();
-    let recipes = RECIPES.get_or_init(Default::default);
-    if let Some(known) = recipes.read().unwrap().get(&(id, output)) {
-        return known.clone();
-    }
-    let recipe =
-        internals::packed(id).map(|representation| representation.decode_recipe_to(output));
-    recipes
-        .write()
-        .unwrap()
-        .entry((id, output))
-        .or_insert(recipe)
+    // each one once in a lock-free table indexed by (representation, output).
+    static RECIPES: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<DecodeRecipe>>>> =
+        std::sync::OnceLock::new();
+    let table = RECIPES.get_or_init(|| {
+        let count = representations().len() * DType::ALL.len();
+        (0..count).map(|_| std::sync::OnceLock::new()).collect()
+    });
+    let index = id.position() * DType::ALL.len() + usize::from(output.ordinal());
+    table[index]
+        .get_or_init(|| {
+            internals::packed(id).map(|representation| representation.decode_recipe_to(output))
+        })
         .clone()
 }
 

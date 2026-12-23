@@ -8,7 +8,7 @@ use crate::{
 };
 use magnitude_kernels::{import_dense, packing_bound, repack_weight};
 use seismic_io::Want;
-use seismic::{NativeKernel, NativeTensorBatch, Tensor};
+use seismic::{NativeKernel, NativeTensorBatch, Tensor, memory::TransientBuffer};
 
 pub struct NativeImportProgram {
     identity: WeightStorageIdentity,
@@ -112,8 +112,20 @@ pub(crate) fn fill_staged_source(
         return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
     }
     if plan.host_prepared() {
-        let bytes = stored_source_bytes(stored)?;
-        let bytes = crate::import_transforms::upload_bytes(plan, stored, bytes).map_err(transfer)?;
+        let raw = stored_source_bytes(stored)?;
+        if let Some(base) = upload.shared_address() {
+            let length = usize::try_from(upload.byte_len())
+                .map_err(|_| transfer("transformed source exceeds the host address range".into()))?;
+            // SAFETY: the upload is this import's alone, bound to no device work
+            // until it is filled (`ResourceAllocator::import_workspace`), and its
+            // `length` bytes from its first byte are its own (its byte length).
+            let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), length) };
+            crate::import_transforms::upload_bytes_into(plan, stored, raw, dst)
+                .map_err(transfer)?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
+        let bytes = crate::import_transforms::upload_bytes(plan, stored, raw).map_err(transfer)?;
         if upload.byte_len() != bytes.len() as u64 {
             return Err(transfer("transformed source byte length differs from its tensor".into()));
         }
@@ -132,7 +144,9 @@ pub(crate) fn fill_staged_source(
         // until it is filled (`ResourceAllocator::import_workspace`), and its
         // `length` bytes from its first byte are its own (its byte length).
         let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), length) };
-        return source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
+        let result = source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        return result;
     }
     upload.write_chunks(|write| stream_stored(stored, write)).map_err(|error| transfer(error.to_string()))
 }
@@ -143,7 +157,7 @@ fn slice_transformed_upload_bytes(
     plan: &crate::WeightPlan,
     stored: &Stored,
     transformed: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<TransientBuffer, String> {
     let shape = &plan.descriptor.shape;
     if plan.upload != plan.source {
         return crate::mesh::slice_raw_bytes(
@@ -176,16 +190,18 @@ fn slice_transformed_upload_bytes(
     }
 }
 
-/// The artifact bytes of one stored source tensor ([`stream_stored`]).
-pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitError> {
+/// The artifact bytes of one stored source tensor, backed by OS anonymous
+/// pages for large (`>= 1 MiB`) tensors so dropping returns physical RAM
+/// immediately rather than retaining multi-GB slabs in `malloc`.
+pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<TransientBuffer, SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
-    let length = usize::try_from(stored.file_range().2)
+    let (source, offset, length) = stored.file_range();
+    let length = usize::try_from(length)
         .map_err(|_| transfer("stored tensor exceeds the host address range".into()))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
+    let mut bytes = TransientBuffer::zeroed(length)
         .map_err(|error| transfer(format!("stored tensor of {length} bytes: {error}")))?;
-    stream_stored(stored, &mut |_, chunk| Ok(bytes.extend_from_slice(chunk)))
+    source
+        .read_into_for(offset, &mut bytes, Want::undated(0.))
         .map_err(|error| transfer(error.to_string()))?;
     Ok(bytes)
 }
@@ -320,8 +336,8 @@ pub(crate) fn import_whole_bounded(
     stored: &Stored,
     records: &Tensor,
     record_at: &dyn Fn(u64) -> Result<Tensor, String>,
-) -> Result<(), String> {
-    let [experts, _, _] = import_view(&weight.shape).map_err(|error| error.to_string())?;
+) -> Result<(), crate::WeightImportError> {
+    let [experts, _, _] = import_view(&weight.shape).map_err(crate::WeightImportError::Submit)?;
     import_expert_ranges_bounded(handle, charges, weight, stored, records, &[(0, experts)], record_at)
 }
 
@@ -336,21 +352,22 @@ pub(crate) fn import_expert_ranges_bounded(
     records: &Tensor,
     ranges: &[(u64, u64)],
     record_at: &dyn Fn(u64) -> Result<Tensor, String>,
-) -> Result<(), String> {
+) -> Result<(), crate::WeightImportError> {
+    use crate::WeightImportError;
+
     if ranges.is_empty() {
         return Ok(());
     }
-    let import_full = || -> Result<(), String> {
-        let source = crate::resources::filled_import(weight, stored, charges)
-            .map_err(|error| error.to_string())?;
+    let import_full = || -> Result<(), WeightImportError> {
+        let source = crate::resources::filled_import(weight, stored, charges)?;
         if handle.writes_records() {
-            import_into(handle, charges, &source, records, None).map_err(|error| error.to_string())
+            import_into(handle, charges, &source, records, None).map_err(WeightImportError::Submit)
         } else {
             import_records(handle, charges, &source, records.extents(), record_at)
-                .map_err(|error| error.to_string())
+                .map_err(WeightImportError::Submit)
         }
     };
-    let [experts, n, k] = import_view(&weight.shape).map_err(|error| error.to_string())?;
+    let [experts, n, k] = import_view(&weight.shape).map_err(WeightImportError::Submit)?;
     if experts == 0 || !weight.slice.is_full() {
         return import_full();
     }
@@ -386,22 +403,25 @@ pub(crate) fn import_expert_ranges_bounded(
             let mut start = range_start;
             while start < range_end {
                 let count = (range_end - start).min(chunk_experts);
-                let chunk_stored = stored
-                    .slice_experts(start, count)
-                    .ok_or_else(|| format!("expert slice [{start}..{}) exceeds stored tensor", start + count))?;
+                let chunk_stored = stored.slice_experts(start, count).ok_or_else(|| {
+                    WeightImportError::Invalid(format!(
+                        "expert slice [{start}..{}) exceeds stored tensor",
+                        start + count
+                    ))
+                })?;
                 let mut chunk_weight = weight.clone();
                 chunk_weight.shape[0] = count;
                 chunk_weight.descriptor.shape[0] = count;
-                let source = crate::resources::filled_import(&chunk_weight, &chunk_stored, charges)
-                    .map_err(|error| error.to_string())?;
+                let source = crate::resources::filled_import(&chunk_weight, &chunk_stored, charges)?;
                 if handle.writes_records() {
                     let dest = records
                         .slice_leading(start, start + count)
-                        .map_err(|error| error.to_string())?;
-                    import_into(handle, charges, &source, &dest, None).map_err(|error| error.to_string())?;
+                        .map_err(|error| WeightImportError::Device(error.to_string()))?;
+                    import_into(handle, charges, &source, &dest, None)
+                        .map_err(WeightImportError::Submit)?;
                 } else {
                     import_records(handle, charges, &source, &[count, n, k], &|i| record_at(start + i))
-                        .map_err(|error| error.to_string())?;
+                        .map_err(WeightImportError::Submit)?;
                 }
                 start += count;
             }
@@ -415,33 +435,35 @@ pub(crate) fn import_expert_ranges_bounded(
     let expert_bytes = length / experts;
     let matrix_elems = n
         .checked_mul(k)
-        .ok_or_else(|| "expert matrix element count overflows".to_owned())?;
+        .ok_or_else(|| WeightImportError::Invalid("expert matrix element count overflows".to_owned()))?;
     let chunk_experts = (CHUNK_TARGET_BYTES / expert_bytes.max(1)).clamp(1, experts);
     if ranges == [(0, experts)] && chunk_experts == experts {
         return import_full();
     }
-    let fill_chunk = |upload: &mut Tensor, chunk_offset: u64, chunk_len: u64| -> Result<(), String> {
+    let fill_chunk = |upload: &mut Tensor, chunk_offset: u64, chunk_len: u64| -> Result<(), WeightImportError> {
         if upload.byte_len() != chunk_len {
-            return Err(format!(
+            return Err(WeightImportError::Invalid(format!(
                 "chunked expert upload byte length {} differs from stored chunk {}",
                 upload.byte_len(),
                 chunk_len,
-            ));
+            )));
         }
         if let Some(base) = upload.shared_address() {
             let len = usize::try_from(chunk_len)
-                .map_err(|_| "chunked expert upload exceeds host address range".to_owned())?;
+                .map_err(|_| WeightImportError::Invalid("chunked expert upload exceeds host address range".to_owned()))?;
             // SAFETY: `upload` is owned exclusively here and not bound to any device work yet.
             let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), len) };
-            file_source
+            let result = file_source
                 .read_into_for(chunk_offset, bytes, Want::undated(0.))
-                .map_err(|error| error.to_string())
+                .map_err(WeightImportError::Artifact);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            result
         } else {
             upload
                 .write_chunks(|write| {
                     file_source.stream(chunk_offset, chunk_len, Want::undated(0.), write)
                 })
-                .map_err(|error| error.to_string())
+                .map_err(|error| WeightImportError::Device(error.to_string()))
         }
     };
     let mut full_upload: Option<Tensor> = None;
@@ -451,7 +473,7 @@ pub(crate) fn import_expert_ranges_bounded(
             let count = (range_end - start).min(chunk_experts);
             let chunk_elems = count
                 .checked_mul(matrix_elems)
-                .ok_or_else(|| "chunked expert element count overflows".to_owned())?;
+                .ok_or_else(|| WeightImportError::Invalid("chunked expert element count overflows".to_owned()))?;
             let chunk_offset = offset + start * expert_bytes;
             let chunk_len = count * expert_bytes;
             let mut tail_upload;
@@ -459,7 +481,7 @@ pub(crate) fn import_expert_ranges_bounded(
                 if full_upload.is_none() {
                     // SAFETY: filled immediately below before any kernel binds it.
                     let tensor = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| WeightImportError::allocating(seismic::Contract::Upload, &error))?;
                     full_upload = Some(tensor);
                 }
                 full_upload.as_mut().expect("full_upload just initialized")
@@ -469,20 +491,21 @@ pub(crate) fn import_expert_ranges_bounded(
                 full_upload = None;
                 // SAFETY: filled immediately below before any kernel binds it.
                 tail_upload = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| WeightImportError::allocating(seismic::Contract::Upload, &error))?;
                 &mut tail_upload
             };
             fill_chunk(upload, chunk_offset, chunk_len)?;
             if handle.writes_records() {
                 let dest = records
                     .slice_leading(start, start + count)
-                    .map_err(|error| error.to_string())?;
-                import_into(handle, charges, upload, &dest, None).map_err(|error| error.to_string())?;
+                    .map_err(|error| WeightImportError::Device(error.to_string()))?;
+                import_into(handle, charges, upload, &dest, None)
+                    .map_err(WeightImportError::Submit)?;
             } else {
                 import_records(handle, charges, upload, &[count, n, k], &|i| {
                     record_at(start + i)
                 })
-                .map_err(|error| error.to_string())?;
+                .map_err(WeightImportError::Submit)?;
             }
             start += count;
         }
@@ -598,7 +621,9 @@ mod tests {
         assert_eq!(upload.read_to_host().unwrap(), values);
 
         // A transformed weight uploads the host's transformed bytes: swapping
-        // adjacent elements swaps each pair of words.
+        // adjacent elements swaps each pair of words. Because the tensor is
+        // >= 1 MiB, `stored_source_bytes` uses OS-mapped pages rather than `malloc`.
+        assert!(stored_source_bytes(&stored).unwrap().is_mapped());
         let swap =
             vec![magnitude_family_contracts::ImportTransform::PermuteRows { order: vec![1, 0] }];
         fill_staged_source(&stored, &plan(swap), &mut upload).unwrap();
@@ -970,8 +995,8 @@ mod tests {
         let transformed = crate::import_transforms::apply(
             &descriptor,
             &shape,
-            raw_codes.clone(),
-            Some(&raw_grid),
+            TransientBuffer::from_slice(&raw_codes).unwrap(),
+            Some(TransientBuffer::from_slice(&raw_grid).unwrap()),
             &[],
         )
         .expect("import_transforms::apply");

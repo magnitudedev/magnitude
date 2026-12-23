@@ -94,11 +94,14 @@ const reaches = (rung: Rung, tokensPerSecond: number): boolean =>
 
 const isTwoBit = (name: string): boolean => /(?:^|[-_])I?Q2(?:$|[-_])/i.test(name)
 const isNativeFp4 = (name: string): boolean => /(?:^|[-_])(?:NVFP4|MXFP4)(?:$|[-_])/i.test(name)
-const isIstaRepository = (repository: string): boolean => repository.toLowerCase().startsWith("ista-daslab/")
+const isGsqRcoRepository = (repository: string): boolean => {
+  const lower = repository.toLowerCase()
+  return lower.startsWith("ista-daslab/") || lower.includes("-gsq-rco-")
+}
 
 const rungTier = (rung: Rung): number => {
   const { repository, name } = rung.quant
-  if (isIstaRepository(repository) && isTwoBit(name)) return 0
+  if (isGsqRcoRepository(repository) && isTwoBit(name)) return 0
   if (isNativeFp4(name)) return 1
   if (isTwoBit(name)) return 2
   return 3
@@ -118,6 +121,8 @@ const chooseRung = (ladder: readonly Rung[]): Option.Option<Rung> => {
 interface RankedModel {
   readonly model: RecommendedModel
   readonly speed: Option.Option<number>
+  readonly settled: boolean
+  readonly comingSoon: boolean
 }
 
 const byIntelligence = Order.mapInput(
@@ -165,11 +170,12 @@ export const projectRecommendations = (inputs: RecommendationInputs): Recommenda
       if (!Array.isNonEmptyReadonlyArray(ladder)) return []
       const first = ladder[0].model
       const firstExplore = Option.getOrThrow(first.explore)
-      if (!comingSoon(first)) {
+      const isComingSoon = comingSoon(first)
+      if (!isComingSoon) {
         rungs += ladder.length
         measured += ladder.filter((candidate) => candidate.measured).length
       }
-      const chosen = comingSoon(first) ? Option.none() : chooseRung(ladder)
+      const chosen = isComingSoon ? Option.none() : chooseRung(ladder)
       return [{
         model: {
           base: base as ExploreGroupId,
@@ -181,13 +187,51 @@ export const projectRecommendations = (inputs: RecommendationInputs): Recommenda
           meetsTarget: Option.exists(chosen, (candidate) => reaches(candidate, TARGET_TOKENS_PER_SECOND)),
         },
         speed: Option.flatMap(chosen, (candidate) => candidate.speed),
+        settled: ladder.every((candidate) => candidate.measured),
+        comingSoon: isComingSoon,
       }]
     })
-    return { measured, rungs, models: Array.sort(models, recommendationOrder).map(({ model }) => model) }
+    return {
+      measured,
+      rungs,
+      rankedModels: models,
+      models: Array.sort(models, recommendationOrder).map(({ model }) => model),
+    }
   }
 
   const freeBytes = Option.map(inputs.hardware.modelStorage, ({ freeBytes }) => freeBytes)
-  const { measured, rungs, models } = ranked(freeBytes)
+  const { measured, rungs, rankedModels, models } = ranked(freeBytes)
+  const complete = measured === rungs
+
+  // Provably final Picks frontier: walk non-ComingSoon ladders grouped by descending intelligence
+  // (tie groups of equal intelligence). Stop at the first tie group containing any unsettled
+  // ladder. Once at least 3 ladders in the contiguous settled prefix meet the speed target, the
+  // top-3 Picks (and any disk-space roomShortfall leader) cannot change as lower-intelligence
+  // ladders finish measuring.
+  const activeLadders = rankedModels.filter((entry) => !entry.comingSoon)
+  const tieGroups = new Map<number | null, RankedModel[]>()
+  for (const entry of activeLadders) {
+    const key = Option.getOrNull(entry.model.intelligence)
+    const group = tieGroups.get(key)
+    if (group) group.push(entry)
+    else tieGroups.set(key, [entry])
+  }
+  const orderedKeys = [...tieGroups.keys()].sort((left, right) => {
+    if (left === right) return 0
+    if (left === null) return 1
+    if (right === null) return -1
+    return right - left
+  })
+  let settledPrefixMeetsTargetCount = 0
+  for (const key of orderedKeys) {
+    const group = tieGroups.get(key)!
+    if (!group.every((entry) => entry.settled)) break
+    for (const entry of group) {
+      if (entry.model.meetsTarget) settledPrefixMeetsTargetCount += 1
+    }
+  }
+  const picksComplete = complete || settledPrefixMeetsTargetCount >= 3
+
   const byId = new Map(exploreModels.map(({ model }) => [model.modelId as string, model] as const))
   const leader = (ranking: readonly RecommendedModel[]) => Array.findFirst(ranking, (model) => model.meetsTarget)
   const leading = Option.map(leader(models), ({ base }) => base)
@@ -199,7 +243,7 @@ export const projectRecommendations = (inputs: RecommendationInputs): Recommenda
         return missingBytes > 0 ? Option.some({ base: model.base, name: model.name, rung, missingBytes }) : Option.none()
       })),
     ))
-  return { complete: measured === rungs, measured, rungs, models, roomShortfall, families: inputs.families }
+  return { complete, picksComplete, measured, rungs, models, roomShortfall, families: inputs.families }
 }
 
 export const recommendationViews = (inputs: Omit<RecommendationInputs, "developerCountry">): readonly RecommendationsState[] => {

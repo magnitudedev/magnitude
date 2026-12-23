@@ -309,20 +309,22 @@ impl<'a> Metadata<'a> {
         layers: u64,
         read: impl Fn(Element<'a>) -> Option<T>,
     ) -> Result<Option<Vec<T>>, HeaderError> {
-        if layers > self.directory.tensors.len() as u64 {
-            return Err(self.malformed(
-                key,
-                "a layer count not exceeding the stored tensor count",
-            ));
-        }
         match self.value(key) {
             Some(Value::Array(_)) => self.array(key, expected, Some(layers), read),
-            _ => self.typed(key, expected, |value| match value {
-                Value::Scalar(scalar) => {
-                    read(scalar.element()).map(|value| vec![value; layers as usize])
+            _ => {
+                if layers > self.directory.tensors.len() as u64 {
+                    return Err(self.malformed(
+                        key,
+                        "a layer count not exceeding the stored tensor count",
+                    ));
                 }
-                Value::Array(_) => unreachable!("an array value is read by `array`"),
-            }),
+                self.typed(key, expected, |value| match value {
+                    Value::Scalar(scalar) => {
+                        read(scalar.element()).map(|value| vec![value; layers as usize])
+                    }
+                    Value::Array(_) => unreachable!("an array value is read by `array`"),
+                })
+            }
         }
     }
 

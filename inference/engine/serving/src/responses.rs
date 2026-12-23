@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::http::HeaderMap;
@@ -1479,6 +1479,7 @@ pub fn adapt(request: ResponseCreateRequest) -> Result<AdaptedResponseRequest, A
                 stops: Vec::new(),
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: None,
+                suppressed_tokens: BTreeSet::new(),
                 prompt_cache: PromptCache::Allowed { partition },
             },
         },
@@ -1869,7 +1870,7 @@ pub async fn responses(
     headers: HeaderMap,
     payload: Result<Json<ResponseCreateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+    let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
     if request.stream {
         let sse_shutdown = state.shutdown();
         let stream = start_response_stream(state, &headers, request).await?;
@@ -2094,12 +2095,20 @@ async fn project(
     }
 }
 
-pub async fn responses_websocket(
+pub(crate) async fn responses_websocket(
     State(state): State<Serving>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
+    Extension(claimable): Extension<crate::ClaimablePermit>,
 ) -> Response {
-    upgrade.on_upgrade(move |socket| serve_responses_websocket(socket, state, headers))
+    // Claim the admission permit for the socket's lifetime. The 101 upgrade
+    // response body ends immediately; without this, the middleware's body
+    // hold would drop the permit and WebSocket traffic would bypass the cap.
+    let permit = claimable.take();
+    upgrade.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        serve_responses_websocket(socket, state, headers).await;
+    })
 }
 
 async fn send_websocket_value(socket: &mut SplitSink<WebSocket, Message>, value: Value) -> bool {

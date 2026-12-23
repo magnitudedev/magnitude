@@ -39,9 +39,11 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -108,7 +110,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         // Match complete <function=name> opener for Qwen3-Coder models that occasionally omit the
         // starting <tool_call>. The model may hallucinate a tool name, but it is preferable over
         // constraining on <function which may occur in valid content generation, e.g. #include <functional>
-        foreach_function(inputs.tools, [&](const json & tool) {
+        foreach_function(inputs.tools, [&](size_t, const json & tool) {
             const std::string name = tool.at("function").at("name");
             tool_call_starts.push_back("<function=" + name + ">");
         });
@@ -125,36 +127,37 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                                    (p.literal("</think>") | p.peek(p.literal("<tool_call>")) | p.end()));
         }
 
-        // Response format parser. Without tool calls, only </think> closes
-        // reasoning: an implicit close before a tool call has no GBNF form
-        // here and would let reasoning run into the response.
-        if (has_response_format) {
+        // Standalone response format parser (no callable tools). Without tool calls,
+        // only </think> closes reasoning: an implicit close before a tool call has no
+        // GBNF form here and would let reasoning run into the response.
+        if (has_response_format && !has_tool_calls) {
             if (reasoning_closed_in_prefix) {
                 return generation_prompt << p.content(p.schema(p.json(), "response-format", inputs.json_schema));
             }
             auto response_reasoning = p.eps();
             if (parse_reasoning) {
-                response_reasoning = p.optional("<think>" + p.space() + p.reasoning(p.until("</think>")) + "</think>");
+                auto closed_think  = "<think>" + p.space() + p.reasoning(p.until("</think>")) + "</think>";
+                response_reasoning = thinking_opened ? closed_think : p.optional(closed_think);
             }
             return generation_prompt + (response_reasoning << p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
         }
 
-        // Tool call parser
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        // Tool call parser (optionally composed with response_format under AUTO)
+        if (has_tool_calls) {
             auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
             auto arg_string = p.rule("xml-arg-string",
                 p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
 
             auto tool_choice = p.choice();
-            foreach_function(inputs.tools, [&](const json & tool) {
+            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
 
                 std::vector<common_peg_parser> required_args;
                 std::vector<common_peg_parser> optional_args;
 
-                foreach_parameter(function, [&](const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
-                    auto rule_name = "tool-" + name + "-arg-" + param.name;
+                foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & param, const common_chat_schema_document_ptr & doc) {
+                    auto rule_name = "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index);
 
                     auto arg_open = p.tool_arg_open("<parameter=" + p.tool_arg_name(p.literal(param.name)) + ">\n");
 
@@ -217,7 +220,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
 
                 // Accept required arguments in any order, as Qwen does not always adhere to the
                 // order provided.
-                auto args = p.permute("tool-" + name + "-args", required_args);
+                auto args = p.permute("tool-" + std::to_string(tool_index) + "-args", required_args);
                 if (!optional_args.empty()) {
                     args = args + p.zero_or_more(p.choice(optional_args));
                 }
@@ -226,7 +229,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                                    p.tool_args(args) +
                                    p.tool_close(p.literal("</function>\n")));
 
-                tool_choice |= p.rule("tool-" + name, func);
+                tool_choice |= p.rule("tool-" + std::to_string(tool_index), func);
             });
 
             auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
@@ -240,21 +243,51 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 tool_call;
 
             auto calls      = p.rule("tool-calls", inputs.parallel_tool_calls ? tool_call_first + p.zero_or_more(tool_call) : tool_call_first);
+
+            if (has_response_format && !require_tools) {
+                auto calls_root      = p.trigger_rule("tool-call-root", calls);
+                auto response_format = p.rule("response-format",
+                    p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+                if (reasoning_closed_in_prefix || !parse_reasoning) {
+                    return generation_prompt << (calls_root | response_format);
+                }
+                auto think_body   = "<think>" + p.space() +
+                                    p.rule("reasoning-text", p.reasoning(p.until_one_of({ "</think>", "<tool_call>" })));
+                auto after_closed = p.space() + (calls_root | response_format);
+                auto thought      = think_body + ((p.literal("</think>") + after_closed) |
+                                                  (p.peek(p.literal("<tool_call>")) + calls_root));
+                auto body         = thinking_opened ? thought : (thought | after_closed);
+                std::string think             = "\"<think>\" reasoning-text";
+                std::string after_closed_gbnf = "space (tool-call-root | response-format)";
+                std::string with_think        = think + " (\"</think>\" " + after_closed_gbnf + " | tool-call-root)";
+                std::string grammar           = thinking_opened ? with_think : "(" + with_think + " | " + after_closed_gbnf + ")";
+                return generation_prompt + p.gbnf(body, grammar);
+            }
+
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(calls, min_calls, 1));
             auto content    = p.rule("content-text", p.content(p.until_one_of(tool_call_starts)));
 
+            // `content` is a greedy `until_one_of` scanner (matching all whitespace)
+            // and under `REQUIRED`, `text_before_calls` is already `p.space()`. Never
+            // append a redundant trailing `space` before `tool_calls`: it creates an
+            // ambiguous whitespace DFA state that defeats llguidance's bias cache and
+            // vocabulary slicer on every whitespace/content transition.
             auto body = reasoning_closed_in_prefix
-                ? (p.text_before_calls(content, inputs.tool_choice) << tool_calls)
-                : (reasoning << p.text_before_calls(content, inputs.tool_choice) << tool_calls);
+                ? (p.text_before_calls(content, inputs.tool_choice) + tool_calls)
+                : ((reasoning << p.text_before_calls(content, inputs.tool_choice)) + tool_calls);
             if (parse_reasoning) {
                 // GBNF has no lookahead. Reasoning closed implicitly by a tool
                 // call is exactly reasoning followed directly by the calls;
                 // rendering the peek as empty would let reasoning run into
                 // content and split a tool-call opener across both. Every
                 // way to reach the first call shares one path into the calls.
-                std::string think         = "\"<think>\" space reasoning-text";
+                // Neither `reasoning-text` nor `content-text` needs surrounding
+                // `space` in GBNF: both already match all whitespace, and
+                // trailing `space` creates a whitespace DFA state that defeats
+                // llguidance's bias cache and vocabulary slicer.
+                std::string think         = "\"<think>\" reasoning-text";
                 std::string closed        = think + " \"</think>\"";
-                std::string text          = min_calls == 0 ? " space content-text space" : " space";
+                std::string text          = min_calls == 0 ? " content-text" : " space";
                 std::string before_calls  = think + " (\"</think>\"" + text + ")?";
                 std::string without_calls = closed + text;
                 // Reasoning the generation prompt opens is only reasoning:

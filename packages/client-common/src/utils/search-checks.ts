@@ -15,11 +15,13 @@ export const SEARCH_BATCH_SIZE = 10
  * A listed repository's quick check, as a search schedule reads it:
  * - `"Checking"`: initial quick check is still in flight; holds the settled frontier while within the grace window.
  * - `"Retrying"`: a previously shown unchecked row is being retried; keeps its place without pulling the frontier back.
- * - `"Runnable"`: settled and offers a quant on this machine; shown and eligible for background full inspection.
+ * - `"Runnable"`: settled and offers a fitting quant on this machine; shown and eligible for background full inspection.
+ * - `"TooLarge"`: settled with a known quant that does not fit on this machine (`DoesNotFit`); counted inline during
+ *   explicit Search (`countTooLarge: true`), or partitioned below fitting cards on browse tabs (`countTooLarge: false`).
  * - `"Unchecked"`: settled without a verdict and actionable (e.g. gated repository or explicitly looked up); shown with retry.
  * - `"Hidden"`: settled as unsupported, not a model, or non-actionable failure; never shown and skipped silently.
  */
-export type QuickSearchCheck = "Checking" | "Retrying" | "Runnable" | "Unchecked" | "Hidden"
+export type QuickSearchCheck = "Checking" | "Retrying" | "Runnable" | "TooLarge" | "Unchecked" | "Hidden"
 
 /** What one pass of `readSearchChecks` established over `listed`. */
 export interface SearchChecksProgress {
@@ -60,9 +62,18 @@ export const readSearchChecks = (input: {
   readonly urgent?: string | null
   /** User-intent repositories (e.g. hovered/focused) whose full quant inspection starts ahead of background work. */
   readonly priority?: readonly string[]
+  /** Maximum concurrent quick checks (defaults to `QUICK_SEARCH_CHECKS`). */
+  readonly maxQuickChecks?: number
+  /**
+   * Whether `"TooLarge"` (`DoesNotFit`) results count toward `target` and background full-inspection prefetch.
+   * Defaults to `true` (explicit Search); browse tabs pass `false` so only fitting models fill the primary target.
+   */
+  readonly countTooLarge?: boolean
   readonly quick: (key: string) => QuickSearchCheck
   readonly full: (key: string) => boolean
 }): SearchChecksProgress => {
+  const maxQuickChecks = Math.max(1, input.maxQuickChecks ?? QUICK_SEARCH_CHECKS)
+  const countTooLarge = input.countTooLarge ?? true
   const listedSet = new Set(input.listed)
   const fullState = new Map<string, boolean>()
   let fullRunning = 0
@@ -92,7 +103,7 @@ export const readSearchChecks = (input: {
     const key = input.listed[index]!
     const alreadyRevealed = input.revealed?.has(key) ?? false
     if (alreadyRevealed) remainingRevealed -= 1
-    const capped = shownTotal >= input.target || running >= QUICK_SEARCH_CHECKS || urgentLoading
+    const capped = shownTotal >= input.target || running >= maxQuickChecks || urgentLoading
     if (!alreadyRevealed && capped) {
       reachedEnd = false
       if (urgentLoading && shownTotal < input.target) pausedByUrgent = true
@@ -120,6 +131,19 @@ export const readSearchChecks = (input: {
       runnable.push(key)
       if (frontierOpen) {
         shownInFrontier += 1
+        frontier = index + 1
+      }
+      continue
+    }
+    if (state === "TooLarge") {
+      if (countTooLarge) {
+        shownTotal += 1
+        runnable.push(key)
+        if (frontierOpen) {
+          shownInFrontier += 1
+          frontier = index + 1
+        }
+      } else if (frontierOpen) {
         frontier = index + 1
       }
       continue

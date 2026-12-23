@@ -244,7 +244,7 @@ pub(crate) fn split(
     component_index: usize,
     controls: ControlSource,
 ) -> Result<(NGramTopology<f64, Arc<[u8]>>, NGramNumbers<u64>), GraphError> {
-    if crate::planning::NGramRowRule::of(hash) != binding.rule {
+    if crate::planning::NGramRowRule::of(hash, binding.rule.media_blocking != 0) != binding.rule {
         return Err("the n-gram row rule disagrees with its binding".into());
     }
     let (elements, numbers) = match binding.convolution {
@@ -325,6 +325,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
     constants: &mut Vec<GraphConstant>,
     residual: &WorkflowTensor,
     controls: Option<&RecurrentControlPorts>,
+    media_mask: Option<&WorkflowTensor>,
 ) -> Result<(WorkflowTensor, NGramPorts), GraphError> {
     let rows = &numbers.rows;
     let (s, h) = (Dim::from(topology.streams), &numbers.hidden);
@@ -400,12 +401,20 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
             })
         }
     };
+    let media_mask = if rule.media_blocking != 0 {
+        media_mask
+            .cloned()
+            .ok_or("blocking n-gram input requires a media_mask port")?
+    } else {
+        GraphConstant::empty_of(graph, Element::i32(), &[0], constants)?
+    };
     let table_rows = graph
         .enqueue(
             entries.rows,
             &table_dimensions,
             ngram_rows::WorkflowArgs {
                 tokens: tokens.tensor().into(),
+                media_mask: (&media_mask).into(),
                 multipliers: rule_tables[0].port().tensor().into(),
                 sizes: rule_tables[1].port().tensor().into(),
                 offsets: rule_tables[2].port().tensor().into(),
@@ -492,7 +501,13 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
     let scales = graph
         .enqueue(
             entries.gate,
-            &[("M", rows), ("H", h), ("S", &s), ("PR", &Dim::from(gate_form))],
+            &[
+                ("M", rows),
+                ("H", h),
+                ("S", &s),
+                ("PR", &Dim::from(gate_form)),
+                ("NM", &Dim::from(rule.media_blocking)),
+            ],
             ngram_gate::WorkflowArgs {
                 hidden: (&residual.reshape(&[rows, &s, h])).into(),
                 key: (&key.reshape(&[rows, &s, h])).into(),
@@ -500,6 +515,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
                 key_norm: (&key_norm).into(),
                 query_norm: (&query_norm).into(),
                 form: (&form).into(),
+                media_mask: (&media_mask).into(),
                 epsilon: topology.epsilon.f32(),
             },
         )?

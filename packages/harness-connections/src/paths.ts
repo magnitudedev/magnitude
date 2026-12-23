@@ -1,4 +1,5 @@
 import { HarnessConnectionError } from "./types"
+import { envVar } from "./shell-env"
 import { FileSystem } from "@effect/platform"
 import { Effect } from "effect"
 import { createHash } from "node:crypto"
@@ -46,10 +47,13 @@ export interface HarnessConnectionPaths {
   readonly skillInstallations: Readonly<Record<SkillInstallationTarget, SkillInstallationPaths>>
 }
 
-const keychainAccount = (environment: Readonly<Record<string, string | undefined>>): string => {
+const keychainAccount = (
+  environment: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform,
+): string => {
   let account: string
   try {
-    account = environment.USER || userInfo().username
+    account = envVar(environment, "USER", platform) || userInfo().username
   } catch {
     return "claude-code-user"
   }
@@ -66,15 +70,17 @@ const claudeCodeLoginLocations = (
   environment: Readonly<Record<string, string | undefined>>,
   keychain: boolean,
   path: PlatformPath,
+  platform: NodeJS.Platform,
 ): ClaudeCodeLoginLocations => {
-  const configDirectory = (environment.CLAUDE_CONFIG_DIR ?? path.join(home, ".claude")).normalize("NFC")
-  const suffix = environment.CLAUDE_CONFIG_DIR
+  const claudeConfigDir = envVar(environment, "CLAUDE_CONFIG_DIR", platform)
+  const configDirectory = (claudeConfigDir ?? path.join(home, ".claude")).normalize("NFC")
+  const suffix = claudeConfigDir
     ? `-${createHash("sha256").update(configDirectory).digest("hex").substring(0, 8)}`
     : ""
-  const account = keychainAccount(environment)
+  const account = keychainAccount(environment, platform)
   return {
     credentialFiles: [path.join(configDirectory, ".credentials.json")],
-    globalConfigFiles: [path.join(configDirectory, ".config.json"), path.join(environment.CLAUDE_CONFIG_DIR || home, ".claude.json")],
+    globalConfigFiles: [path.join(configDirectory, ".config.json"), path.join(claudeConfigDir || home, ".claude.json")],
     keychainItems: keychain
       ? [`Claude Code-credentials${suffix}`, `Claude Code${suffix}`].map((service) => ({ service, account }))
       : [],
@@ -89,25 +95,29 @@ export const harnessConnectionPaths = (
   const path = pathsFor(platform)
   const home = isolatedHome ?? homedir()
   const environment = isolatedHome === undefined ? inheritedEnvironment : {}
-  const piRoot = path.resolve(environment.PI_CODING_AGENT_DIR ?? path.join(home, ".pi", "agent"))
-  const ompProfile = (environment.OMP_PROFILE ?? environment.PI_PROFILE)?.trim()
+  const env = (name: string) => envVar(environment, name, platform)
+  const piRoot = path.resolve(env("PI_CODING_AGENT_DIR") ?? path.join(home, ".pi", "agent"))
+  const ompProfile = (env("OMP_PROFILE") ?? env("PI_PROFILE"))?.trim()
   const namedOmpProfile = ompProfile && ompProfile !== "default" ? ompProfile : undefined
   if (namedOmpProfile && (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(namedOmpProfile)
       || namedOmpProfile.endsWith(".") || /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i.test(namedOmpProfile))) {
     throw new Error("Invalid Oh My Pi profile name")
   }
-  const ompConfigRoot = path.join(home, environment.PI_CONFIG_DIR || ".omp")
+  const ompConfigRoot = path.join(home, env("PI_CONFIG_DIR") || ".omp")
   const ompRoot = path.resolve(namedOmpProfile ? path.join(ompConfigRoot, "profiles", namedOmpProfile, "agent")
-    : environment.PI_CODING_AGENT_DIR || path.join(ompConfigRoot, "agent"))
-  const clineRoot = environment.CLINE_DATA_DIR || path.join(home, ".cline", "data")
-  const clineProviders = environment.CLINE_PROVIDER_SETTINGS_PATH || path.join(clineRoot, "settings", "providers.json")
+    : env("PI_CODING_AGENT_DIR") || path.join(ompConfigRoot, "agent"))
+  const clineDir = env("CLINE_DIR")?.trim()
+  const clineRoot = env("CLINE_DATA_DIR")?.trim() || path.join(clineDir || path.join(home, ".cline"), "data")
+  const clineProviders = env("CLINE_PROVIDER_SETTINGS_PATH")?.trim() || path.join(clineRoot, "settings", "providers.json")
+  const openCodeConfigDir = env("OPENCODE_CONFIG_DIR")?.trim()
+    || path.join(env("XDG_CONFIG_HOME")?.trim() || path.join(home, ".config"), "opencode")
   // Native Windows Hermes keeps its home in the local application data folder, not the profile.
-  const hermesRoot = environment.HERMES_HOME ?? (platform === "win32"
-    ? path.join(environment.LOCALAPPDATA?.trim() || path.join(home, "AppData", "Local"), "hermes")
+  const hermesRoot = env("HERMES_HOME") ?? (platform === "win32"
+    ? path.join(env("LOCALAPPDATA")?.trim() || path.join(home, "AppData", "Local"), "hermes")
     : path.join(home, ".hermes"))
-  const openClawRoot = environment.OPENCLAW_STATE_DIR ?? path.join(home, ".openclaw")
-  const codexRoot = environment.CODEX_HOME ?? path.join(home, ".codex")
-  const claudeRoot = environment.CLAUDE_CONFIG_DIR ?? path.join(home, ".claude")
+  const openClawRoot = env("OPENCLAW_STATE_DIR") ?? path.join(home, ".openclaw")
+  const codexRoot = env("CODEX_HOME") ?? path.join(home, ".codex")
+  const claudeRoot = env("CLAUDE_CONFIG_DIR") ?? path.join(home, ".claude")
   const skillInstallation = (root: string): SkillInstallationPaths => ({
     skillFile: path.join(root, "magnitude", "SKILL.md"),
   })
@@ -115,14 +125,14 @@ export const harnessConnectionPaths = (
     manifest: path.join(home, ".magnitude", "harness-connections.json"),
     piModels: path.join(piRoot, "models.json"),
     piSettings: path.join(piRoot, "settings.json"),
-    opencode: environment.OPENCODE_CONFIG || path.join(environment.XDG_CONFIG_HOME || path.join(home, ".config"), "opencode", "opencode.json"),
+    opencode: env("OPENCODE_CONFIG")?.trim() || path.join(openCodeConfigDir, "opencode.json"),
     hermes: path.join(hermesRoot, "config.yaml"),
-    openclaw: environment.OPENCLAW_CONFIG_PATH || path.join(openClawRoot, "openclaw.json"),
+    openclaw: env("OPENCLAW_CONFIG_PATH") || path.join(openClawRoot, "openclaw.json"),
     codex: path.join(codexRoot, "magnitude.config.toml"),
     codexUser: path.join(codexRoot, "config.toml"),
     codexModels: path.join(codexRoot, "magnitude.models.json"),
     claude: path.join(claudeRoot, "settings.json"),
-    claudeLogin: claudeCodeLoginLocations(home, environment, isolatedHome === undefined && process.platform === "darwin", path),
+    claudeLogin: claudeCodeLoginLocations(home, environment, isolatedHome === undefined && process.platform === "darwin", path, platform),
     ompModels: path.join(ompRoot, "models.yml"),
     ompSettings: path.join(ompRoot, "config.yml"),
     clineProviders,
@@ -148,12 +158,44 @@ export const resolveHarnessConnectionPaths = (
     catch: error => new HarnessConnectionError({ operation: "list", message: String(error) }),
   })
   const fs = yield* FileSystem.FileSystem
-  const globalRoot = path.join(isolatedHome === undefined ? environment.XDG_CONFIG_HOME || path.join(homedir(), ".config") : path.join(isolatedHome, ".config"), "opencode")
-  const candidates = [path.join(globalRoot, "config.json"), path.join(globalRoot, "opencode.json"), path.join(globalRoot, "opencode.jsonc")]
-  const explicit = isolatedHome === undefined ? environment.OPENCODE_CONFIG : undefined
-  const existing = yield* Effect.filter(candidates, candidate => fs.exists(candidate))
-  const target = explicit || existing.at(-1) || paths.opencode
+  const home = isolatedHome ?? homedir()
+  const activeEnv = isolatedHome === undefined ? environment : {}
+  const env = (name: string) => envVar(activeEnv, name, platform)
+  const configCandidates = (dir: string) => [
+    path.join(dir, "config.json"),
+    path.join(dir, "opencode.json"),
+    path.join(dir, "opencode.jsonc"),
+  ]
+  const globalRoot = path.join(env("XDG_CONFIG_HOME")?.trim() || path.join(home, ".config"), "opencode")
+  const openCodeConfigDir = env("OPENCODE_CONFIG_DIR")?.trim()
+  const globalExisting = yield* Effect.filter(configCandidates(globalRoot), candidate => fs.exists(candidate))
+  const customExisting = openCodeConfigDir && openCodeConfigDir !== globalRoot
+    ? yield* Effect.filter(configCandidates(openCodeConfigDir), candidate => fs.exists(candidate))
+    : []
+  const existing = [...globalExisting, ...customExisting]
+  const explicit = env("OPENCODE_CONFIG")?.trim()
+  const target = explicit || (openCodeConfigDir ? customExisting.at(-1) : globalExisting.at(-1)) || paths.opencode
   const files = [...new Set([...existing.filter(candidate => candidate !== target), target])]
-  return { ...paths, opencode: target, opencodeFiles: files }
+  // Mirror Hermes Desktop's legacy Windows fallback (apps/desktop/electron/data-paths.mjs):
+  // when HERMES_HOME is unset and %LOCALAPPDATA%\hermes does not exist, use an existing %USERPROFILE%\.hermes directory.
+  const directoryExists = (directory: string) => fs.stat(directory).pipe(
+    Effect.map(info => info.type === "Directory"),
+    Effect.orElseSucceed(() => false),
+  )
+  let hermes = paths.hermes
+  let skillInstallations = paths.skillInstallations
+  const explicitHermesHome = env("HERMES_HOME")?.trim()
+  if (platform === "win32" && !explicitHermesHome) {
+    const defaultHermesRoot = path.dirname(paths.hermes)
+    const legacyHermesRoot = path.join(home, ".hermes")
+    if (!(yield* directoryExists(defaultHermesRoot)) && (yield* directoryExists(legacyHermesRoot))) {
+      hermes = path.join(legacyHermesRoot, "config.yaml")
+      skillInstallations = {
+        ...paths.skillInstallations,
+        "hermes-user": { skillFile: path.join(legacyHermesRoot, "skills", "magnitude", "SKILL.md") },
+      }
+    }
+  }
+  return { ...paths, opencode: target, opencodeFiles: files, hermes, skillInstallations }
 }).pipe(Effect.mapError(error => error instanceof HarnessConnectionError ? error
   : new HarnessConnectionError({ operation: "list", message: `Could not resolve harness configuration: ${error.message}` })))

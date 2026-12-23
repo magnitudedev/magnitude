@@ -80,12 +80,18 @@ projection_prologue projected_part(uint part) {
 
 // The stream's first workgroup publishes its rows' inverses, row m by
 // invocation `SEISMIC_THREAD`: its subgroups stored the rows' squares.
-void projected_part_first(uint part, projection_prologue x) {
-    const uint m = SEISMIC_THREAD;
-    if (m < PROJECTION_M)
-        out_put(SEISMIC_RESULT_2_OUT, uint64_t(m) * SEISMIC_RESULT_2_STRIDE_0
-            + uint64_t(part) * SEISMIC_RESULT_2_STRIDE_1, projection_gemv_inverse(x, m));
-}
+// Expanded via macro so Workgroup LDS reads stay in the entry function under
+// `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issue #716).
+#define projected_part_first(PART_ARG, X_ARG) \
+    do { \
+        const uint _ppf_m = SEISMIC_THREAD; \
+        if (_ppf_m < PROJECTION_M) { \
+            float _ppf_inv; \
+            PROJECTION_GEMV_INVERSE_INLINE((X_ARG), _ppf_m, _ppf_inv); \
+            out_put(SEISMIC_RESULT_2_OUT, uint64_t(_ppf_m) * SEISMIC_RESULT_2_STRIDE_0 \
+                + uint64_t(PART_ARG) * SEISMIC_RESULT_2_STRIDE_1, _ppf_inv); \
+        } \
+    } while (false)
 
 #include "lib/projection/operator.glsl"
 
@@ -93,8 +99,9 @@ void projected_part_first(uint part, projection_prologue x) {
 void stream_mix_down_stage() {
     const uint streams = uint(SEISMIC_DIM_S);
     const uint m = gl_WorkGroupID.x / streams, stream = gl_WorkGroupID.x % streams;
-    const float inverse = projection_stage_stream(stream_mix_down_input(), m, stream, uint(SEISMIC_DIM_H),
-        PROJECTION_STAGED, MIX_K);
+    float inverse;
+    PROJECTION_STAGE_STREAM_INLINE(stream_mix_down_input(), m, stream, uint(SEISMIC_DIM_H),
+        PROJECTION_STAGED, MIX_K, inverse);
     if (gl_LocalInvocationIndex == 0u)
         out_put(SEISMIC_RESULT_2_OUT,
             uint64_t(m) * SEISMIC_RESULT_2_STRIDE_0 + uint64_t(stream) * SEISMIC_RESULT_2_STRIDE_1, inverse);

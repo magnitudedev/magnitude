@@ -109,11 +109,15 @@ fn routed_block(
         experts,
         selected: 2,
         intermediate: features,
+        routed_input: None,
         router: Router {
             weight: desc(unique, &name("router"), &[experts, hidden]),
             input: RouterInput::Operator,
             score: ScoreFunction::Softmax,
-            selection: ExpertSelection::TopK { bias: None },
+            selection: ExpertSelection::TopK {
+                bias: None,
+                bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+            },
             media_bias: None,
             normalization: RouteNormalization::Sum,
             scale: 1.0,

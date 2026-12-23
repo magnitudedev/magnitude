@@ -9,15 +9,20 @@
 // One row's selection by one warp (`select::rank_row`, its keys to `keys`).
 template <class Logit, class Keys = selection::NoKeys>
 __device__ __forceinline__ void select_row(unsigned long long row, Logit logit, const float *bias,
+                                           const float *media_bias, const int *media_mask,
                                            const float *expert_scale, int *routes,
                                            const element::Out<element::F32> &weights,
                                            const seismic_words_t &seismic_words_value, Keys keys = Keys{}) {
     constexpr unsigned K = SEISMIC_DIM_K;
     const unsigned lane = threadIdx.x % 32;
+    const bool use_media = (SEISMIC_DIM_MB != 0)
+        && (media_mask[row * SEISMIC_MEDIA_MASK_STRIDE_0] != 0);
+    const float *row_bias = use_media ? media_bias : bias;
+    const unsigned long long bias_stride = use_media ? SEISMIC_MEDIA_BIAS_STRIDE_0 : SEISMIC_BIAS_STRIDE_0;
     const select::Selected<K> selected = select::rank_row<static_cast<unsigned>(SEISMIC_DIM_E), K>(
         static_cast<int>(SEISMIC_PARAM_SCORE),
         [&](unsigned expert) { return logit(expert); },
-        [&](int expert) { return bias[static_cast<unsigned long long>(expert) * SEISMIC_BIAS_STRIDE_0]; }, lane,
+        [&](int expert) { return row_bias[static_cast<unsigned long long>(expert) * bias_stride]; }, lane,
         keys);
     float denominator = 0.0f;
 #pragma unroll

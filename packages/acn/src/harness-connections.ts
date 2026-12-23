@@ -16,8 +16,9 @@ import {
   type HarnessSetupRequest,
   type LocalModelsState,
 } from "@magnitudedev/acn-protocol"
-import type { ProviderModelId } from "@magnitudedev/providers/client"
+import type { ProviderModelId } from "@magnitudedev/acn-protocol"
 import {
+  envVar,
   harnessCommandExecutor,
   harnessExecutableSearchPath,
   makeHarnessConnectionService,
@@ -124,7 +125,7 @@ export const AcnHarnessConnectionsLive = Layer.scoped(AcnHarnessConnections, Eff
       canonicalModel,
       paths: yield* resolveHarnessConnectionPaths(isolated ? join(host.dataDir, "harness-home") : undefined, values),
       serviceEndpoint: `http://127.0.0.1:${host.port}`,
-      detect: connector => connector.detect(harnessExecutableSearchPath(values.PATH)),
+      detect: connector => connector.detect(harnessExecutableSearchPath(envVar(values, "PATH") ?? "")),
     }).pipe(Effect.provideService(CommandExecutor.CommandExecutor, executor))
   }).pipe(Effect.provide(Layer.mergeAll(Layer.succeedContext(context), BunSqliteDriverLayer))))
   const changed = PubSub.publish(changes, undefined).pipe(Effect.asVoid)

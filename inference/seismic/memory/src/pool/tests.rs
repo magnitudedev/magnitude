@@ -852,6 +852,65 @@ fn block_bytes_bounds_blocks_by_max_allocation_and_rejects_oversized_granule() {
     );
 }
 
+/// Regression test (#413): on mixed-quant MoE models with many heterogeneous
+/// granule pools (e.g. 14–17 GSQ-RCO pools under CUDA's 2 MiB VMM granularity),
+/// `block_bytes_for_capacity` balances internal rounding against trailing
+/// partial-block tail waste, recovering hundreds of MiB of VRAM and avoiding
+/// 100+ MiB per-pool step cliffs on small pools.
+#[test]
+fn block_bytes_for_capacity_reduces_mixed_quant_tail_waste() {
+    const MIB: u64 = 1 << 20;
+    let cuda = NativeAllocations { least: 0, granularity: 2 * MIB, max_allocation: u64::MAX };
+    // Representative GSQ-RCO mixed-quant granules (bytes/record, layer_count)
+    let pools: &[(u64, u64)] = &[
+        (330 * 4096, 14),
+        (274 * 4096, 6),
+        (242 * 4096, 4),
+        (258 * 4096, 3),
+        (306 * 4096, 2),
+        (246 * 4096, 2),
+        (318 * 4096, 2),
+        (214 * 4096, 1),
+        (222 * 4096, 1),
+        (294 * 4096, 1),
+        (178 * 4096, 1),
+        (432 * 4096, 1),
+        (302 * 4096, 1),
+        (290 * 4096, 1),
+    ];
+    let charge_at = |blocks: &[BlockSize], slots: u64| -> u64 {
+        pools
+            .iter()
+            .zip(blocks)
+            .map(|(&(granule, layers), blk)| blk.charge(granule, layers * slots).unwrap())
+            .sum()
+    };
+    let legacy: Vec<_> = pools
+        .iter()
+        .map(|&(granule, _)| block_bytes(BlockSizing { granule, allocations: cuda }).unwrap())
+        .collect();
+    let bounded: Vec<_> = pools
+        .iter()
+        .map(|&(granule, layers)| {
+            block_bytes_for_capacity(BlockSizing { granule, allocations: cuda }, Some(layers * 256)).unwrap()
+        })
+        .collect();
+    let legacy_256 = charge_at(&legacy, 256);
+    let bounded_256 = charge_at(&bounded, 256);
+    assert!(
+        legacy_256.saturating_sub(bounded_256) >= 300 * MIB,
+        "expected >=300 MiB VRAM savings at 256 slots (legacy={legacy_256}, bounded={bounded_256})"
+    );
+    let legacy_193 = charge_at(&legacy, 193);
+    let bounded_193 = charge_at(&bounded, 193);
+    assert!(
+        bounded_193 + 200 * MIB <= legacy_193,
+        "expected >=200 MiB savings at 193 slots (legacy={legacy_193}, bounded={bounded_193})"
+    );
+    let max_blk = bounded.iter().map(|b| b.held).max().unwrap();
+    assert!(max_blk <= 48 * MIB, "per-pool max block must stay compact, got {max_blk}");
+}
+
 /// `can_return_freed()` reports whether `return_empty()` or `vacate_emptiest()`
 /// can currently make progress — returning `false` when owed granules sit in a
 /// partially-occupied block that cannot vacate anywhere else.

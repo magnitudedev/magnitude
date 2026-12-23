@@ -38,8 +38,8 @@
 pub use seismic_memory::entry::{Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging, DropInChange, Entry, Refused, ScopedDrop, Store, Tally, Wiring};
 use crate::api::device::DeviceInner;
 pub use seismic_memory::{
-    AllocationFailure, HostBlock, NoBlockingAllocationGuard, PageSize, assert_blocking_allocation_allowed,
-    enter_no_blocking_allocation,
+    AllocationFailure, HostBlock, NoBlockingAllocationGuard, PageSize, TransientBuffer,
+    assert_blocking_allocation_allowed, enter_no_blocking_allocation,
 };
 use seismic_compiler::errors::ExecutionError;
 use seismic_native_target::process::{ProcessFootprint, ProcessId};
@@ -114,6 +114,24 @@ fn combine_host_footprint(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub left: u64,
+    /// Admissible room on `DEVICE_LOCAL` heaps alone (when the backend
+    /// distinguishes device-local from host-visible heaps, e.g. 2-heap
+    /// unified Vulkan APUs). `None` when not separately reported.
+    pub device_local_left: Option<u64>,
+    /// Largest single-heap admissible room across `device_heaps`. `None` when
+    /// not separately reported.
+    pub max_block_left: Option<u64>,
+}
+
+impl Grant {
+    /// A grant carrying only aggregate remaining room `left`.
+    pub const fn of(left: u64) -> Self {
+        Self {
+            left,
+            device_local_left: None,
+            max_block_left: None,
+        }
+    }
 }
 
 /// Where one contract's storage lies.

@@ -31,6 +31,11 @@ bun icn:build
 bun run inference/scripts/smoke.ts inference/target/development/installation.json
 ```
 
+The build resolves every catalog model on Hugging Face for the planner bundle.
+Where a catalog repository is gated or unavailable, pass a bundle built from
+the same catalog inputs, such as `catalog/model-planner-inputs.bundle` of the
+release installation: `bun icn:build --catalog-bundle <path>`.
+
 From this directory, check the Rust workspace or run a focused crate test:
 
 ```sh

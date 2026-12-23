@@ -3,6 +3,7 @@
 // bias, the clamp, then the activation, the gate or the F32 residual.
 #define KERNEL_A SEISMIC_ELEMENT_A
 #define KERNEL_W0 SEISMIC_WEIGHT
+#define PACKETS_CONFIG_STAGED_TABLES 1
 #include "lib/core/activation.glsl"
 #include "lib/vision/vision.glsl"
 
@@ -15,6 +16,7 @@
 
 
 void vision_linear() {
+    packets_stage_tables();
     const uint n = uint(SEISMIC_DIM_N), k = uint(SEISMIC_DIM_K);
     const projection_prologue in_ = projection_plain(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_X), SEISMIC_X_STRIDE_0, 1ul,
         k, 0ul);

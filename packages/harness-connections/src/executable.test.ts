@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { findExecutable, harnessCommand } from "./executable"
+import { findExecutable, harnessCommand, isExecutableFile } from "./executable"
 
 const npmGlobalDirectory = () => {
   const directory = mkdtempSync(join(tmpdir(), "magnitude-npm-shims-"))
@@ -30,6 +30,53 @@ describe("findExecutable", () => {
     const directory = mkdtempSync(join(tmpdir(), "magnitude-path-dir-"))
     mkdirSync(join(directory, "codex.cmd"))
     expect(findExecutable("codex", directory, "win32", ".cmd")).toBeUndefined()
+  })
+})
+
+describe("isExecutableFile", () => {
+  const errno = (code: string) => Object.assign(new Error(code), { code })
+  const fakeStats = (flags: { file?: boolean; symlink?: boolean; dir?: boolean }) => ({
+    isFile: () => flags.file ?? false,
+    isSymbolicLink: () => flags.symlink ?? false,
+    isDirectory: () => flags.dir ?? false,
+  })
+
+  it("recognizes Windows MSIX AppExecutionAlias reparse points when stat/access fails with EACCES", () => {
+    const aliasPath = "C:\\Users\\qa\\AppData\\Local\\Microsoft\\WindowsApps\\hermes.exe"
+    expect(isExecutableFile(aliasPath, "win32", {
+      accessSync: () => { throw errno("EACCES") },
+      statSync: () => { throw errno("EACCES") },
+      lstatSync: () => fakeStats({ file: true }),
+    })).toBe(true)
+
+    expect(isExecutableFile(aliasPath, "win32", {
+      accessSync: () => {},
+      statSync: () => { throw errno("EINVAL") },
+      lstatSync: () => fakeStats({ symlink: true }),
+    })).toBe(true)
+
+    expect(isExecutableFile(aliasPath, "win32", {
+      accessSync: () => { throw errno("EACCES") },
+      statSync: () => { throw errno("EACCES") },
+      lstatSync: () => fakeStats({ dir: true }),
+    })).toBe(false)
+  })
+
+  it("does not fall back to lstatSync on ENOENT or on POSIX platforms", () => {
+    let lstatCalled = false
+    expect(isExecutableFile("C:\\missing\\hermes.exe", "win32", {
+      accessSync: () => { throw errno("ENOENT") },
+      statSync: () => { throw errno("ENOENT") },
+      lstatSync: () => { lstatCalled = true; return fakeStats({ file: true }) },
+    })).toBe(false)
+    expect(lstatCalled).toBe(false)
+
+    expect(isExecutableFile("/usr/local/bin/hermes", "darwin", {
+      accessSync: () => { throw errno("EACCES") },
+      statSync: () => { throw errno("EACCES") },
+      lstatSync: () => { lstatCalled = true; return fakeStats({ file: true }) },
+    })).toBe(false)
+    expect(lstatCalled).toBe(false)
   })
 })
 

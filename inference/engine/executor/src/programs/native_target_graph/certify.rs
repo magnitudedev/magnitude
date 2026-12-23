@@ -1105,7 +1105,7 @@ struct RunTask {
     slot_idx: usize,
     block_index: usize,
     of_untapped: bool,
-    regime_idx: usize,
+    rows: Vec<u64>,
     listed: bool,
     scored: bool,
     stage: RunStage,
@@ -1174,7 +1174,7 @@ fn certify_run_task<L: Certified>(
     let slot = ctx.plan.blocks()[index];
     let paired = paired_block(&ctx.geometry.blocks[index]).map_err(|error| error.to_string())?;
     let keeps = paired.keeps();
-    let regime_rows = &ctx.regimes[task.regime_idx];
+    let regime_rows = &task.rows;
     let empty_listings = BlockListings::default();
     let listings = if task.listed {
         &prefill_listings[task.slot_idx]
@@ -1236,7 +1236,7 @@ fn certify_run_task<L: Certified>(
     .map_err(|error| error.context(format!("target block {index}")))?;
     Ok((
         task.slot_idx,
-        class_topology(drafted),
+        ctx.outline.block_topology(index, drafted),
         CertifiedBlockGraph { layout, owned, axes },
         Included::PerRow(per_row),
     ))
@@ -1264,7 +1264,7 @@ fn collect_run_tasks(
         };
         let scores = slot_scores(slot);
         let is_attention = matches!(slot.mixer(), crate::MixerProgramSlot::Attention(_));
-        for (regime_idx, regime_rows) in ctx.regimes.iter().enumerate() {
+        for regime_rows in ctx.regimes {
             let largest = *regime_rows.last().expect("a regime holds a row class");
             let is_decode = crate::operators::attention::graph::decodes(largest);
             let stages = served.sealed_stages(largest);
@@ -1281,17 +1281,25 @@ fn collect_run_tasks(
                     continue;
                 }
                 for &stage in stages.iter().filter(|&&stage| (stage == RunStage::Combine) == group) {
-                    tasks.push(RunTask {
-                        slot_idx,
-                        block_index: index,
-                        of_untapped,
-                        regime_idx,
-                        listed,
-                        scored,
-                        stage,
-                        largest,
-                        is_attention,
-                    });
+                    let mut by_tile: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+                    for &rows in regime_rows {
+                        let tag = ctx.outline.tile_tag(index, rows, scored, Stage::Run(stage));
+                        by_tile.entry(tag).or_default().push(rows);
+                    }
+                    for rows in by_tile.into_values() {
+                        let largest = *rows.last().expect("a tiled regime holds a row class");
+                        tasks.push(RunTask {
+                            slot_idx,
+                            block_index: index,
+                            of_untapped,
+                            rows,
+                            listed,
+                            scored,
+                            stage,
+                            largest,
+                            is_attention,
+                        });
+                    }
                 }
             }
         }
@@ -2489,7 +2497,13 @@ impl TargetFamilyComposition {
                         if count == 0 {
                             continue;
                         }
-                        let topology = (form, listed, scored, run_stage, 0);
+                        let topology = (
+                            form,
+                            listed,
+                            scored,
+                            run_stage,
+                            outline.tile_tag(index, rows, scored, run_stage),
+                        );
                         let certified = lookup(block_holder, topology, index, false)?;
                         let count_usize = usize::try_from(count)
                             .map_err(|_| GraphError::from("planned graph count overflows"))?;
@@ -2614,8 +2628,10 @@ impl TargetFamilyComposition {
                                 .flat_map(|(ul, ug)| ul.iter().chain(ug.iter()));
                             block_iter
                                 .chain(untapped_iter)
-                                .filter(|(&(f, _, _, of, _), _)| {
-                                    f == form && matches!(of, Stage::Run(of) if of.place() == stage)
+                                .filter(|(&(f, _, scored, of, tag), _)| {
+                                    f == form
+                                        && matches!(of, Stage::Run(of) if of.place() == stage)
+                                        && tag == outline.tile_tag(index, rows, scored, of)
                                 })
                                 .map(|(_, (graph, _))| upload(&graph.layout))
                                 .max()
@@ -2775,7 +2791,14 @@ impl TargetFamilyComposition {
                     if !direct_launch {
                         for &stage in g.served.sealed_stages(rows) {
                             let axes = stage_axes.of(g.first, form, stage);
-                            let topo = (form, listed > 0 && axes.listed, scored && axes.segments, Stage::Run(stage), 0);
+                            let scored_flag = scored && axes.segments;
+                            let topo = (
+                                form,
+                                listed > 0 && axes.listed,
+                                scored_flag,
+                                Stage::Run(stage),
+                                outline.tile_tag(g.first, rows, scored_flag, Stage::Run(stage)),
+                            );
                             let id = graphed_ids[&Graphed::Block(g.first, topo)];
                             runs[id as usize] += g.count;
                             if has_untapped_graph(g.u_holder.is_some(), rows, untapped_rows) {
@@ -2919,7 +2942,7 @@ fn verify_composition_against_enumeration<L: Certified>(
             false => Some(Holder::Block(outline.first_of_shape(index))),
         };
         holder
-            .and_then(|holder| by_holder.get(&(holder, class_topology(class))).copied())
+            .and_then(|holder| by_holder.get(&(holder, outline.block_topology(index, class))).copied())
             .ok_or_else(|| {
                 GraphError::from(format!(
                     "target graph class {class:?} of block {index} (untapped: {of_untapped}) has no certified layout"
@@ -3092,7 +3115,7 @@ fn verify_composition_against_enumeration<L: Certified>(
         .copied()
         .chain(enumeration.sharing.iter().map(|&(index, class, _)| (index, class)))
     {
-        let id = intern(Graphed::Block(outline.first_of_shape(index), class_topology(staged)));
+        let id = intern(Graphed::Block(outline.first_of_shape(index), outline.block_topology(index, staged)));
         if let Stage::Once(once) = staged.1 {
             once_staged.push((id, once, staged.0.0));
         }
@@ -3104,7 +3127,7 @@ fn verify_composition_against_enumeration<L: Certified>(
         .copied()
         .chain(enumeration.untapped_sharing.iter().map(|&(index, class, _)| (index, class)))
     {
-        let topology = class_topology(staged);
+        let topology = outline.block_topology(index, staged);
         let graphed = match untapped_holders[index].expect("an untapped graph is a tapped block's") {
             Holder::Block(block) => Graphed::Block(outline.first_of_shape(block), topology),
             Holder::Untapped(first) => Graphed::Untapped(first, topology),
@@ -3451,5 +3474,151 @@ mod cache_scope_tests {
         )
         .expect("certifying >65,535 distinct graphed layouts must not overflow u16");
         assert_eq!(checked.group_demand.most(), pass);
+    }
+
+    /// Regression for issue #808: on windowed + pooled-indexer models (like
+    /// DeepSeek-V4.1-Flash), `LayerRef::Target(block)` is a context-invariant
+    /// 128-row sliding window while the pooled history and sparse-indexer row
+    /// tiling grow with `context_limit`. Reusing `FamilyLayouts` via
+    /// `certify_with_cache` across `32K` (`tile_tag = 0`) and `262K`
+    /// (`tile_tag >= 2`, crossing `INDEXER_SCORE_TILE_BUDGET_BYTES`) must
+    /// distinguish both `BlockStateShape::pooled` and `BlockGraphShape::tiling`
+    /// instead of hitting a stale `32K` layout and failing with
+    /// `has no certified layout`.
+    #[test]
+    fn certify_with_cache_handles_windowed_pooled_indexer_across_tile_boundary() {
+        use super::super::classes::FamilyOutline;
+        use super::{CheckedTargetFamily, checked_target_family};
+        use crate::operators::attention::tests::selected::{CompressedForm, SMALL_POOL, compressed};
+        use crate::operators::routed::split::{RunStage, Stage};
+        use crate::{
+            ComponentSelection, ExecutionPath, ModelLoadPlan, PassLaunches, PlannedMethod,
+            ResourceCapacity, ResourceLimits, ResourcePlanner, resident_layout,
+        };
+        use magnitude_state::KvCodec;
+        use std::num::NonZeroUsize;
+
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            ..crate::planning::fixtures::LIMITS
+        };
+        let capacity = ResourceCapacity {
+            domain_bytes: 32u64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let backend = BackendName::Metal;
+        let pass = PassLaunches::new(NonZeroUsize::MIN);
+
+        for form in [CompressedForm::FullAndReuse, SMALL_POOL] {
+            let (mut def_small, manifest) = compressed(form);
+            def_small.decoder.context_limit = 32_768;
+            let mut def_large = def_small.clone();
+            def_large.decoder.context_limit = 262_144;
+
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &def_small,
+                ComponentSelection { head: false, vision: false },
+                resident_layout(ExecutionPath::Native, backend),
+                PlannedMethod::Plain,
+                limits,
+            )
+            .unwrap();
+            let state_small = ResourcePlanner::state_plan(
+                &def_small,
+                &load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+                capacity,
+            )
+            .unwrap();
+            let state_large = ResourcePlanner::state_plan(
+                &def_large,
+                &load,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+                capacity,
+            )
+            .unwrap();
+            let plan_small = load.program_plan(&def_small, KvCodec::Dense).unwrap();
+            let plan_large = load.program_plan(&def_large, KvCodec::Dense).unwrap();
+
+            let outline_small = FamilyOutline::of(
+                backend,
+                &load,
+                &def_small.decoder,
+                &state_small,
+                plan_small.target(),
+                limits,
+            )
+            .unwrap();
+            let outline_large = FamilyOutline::of(
+                backend,
+                &load,
+                &def_large.decoder,
+                &state_large,
+                plan_large.target(),
+                limits,
+            )
+            .unwrap();
+            assert_eq!(
+                outline_small.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)),
+                0,
+                "{form:?}: 32K must be untiled (tile_tag = 0)"
+            );
+            assert!(
+                outline_large.tile_tag(0, 512, false, Stage::Run(RunStage::Whole)) >= 2,
+                "{form:?}: 262K must cross INDEXER_SCORE_TILE_BUDGET_BYTES (tile_tag >= 2)"
+            );
+            assert_ne!(
+                outline_small.shapes[0], outline_large.shapes[0],
+                "{form:?}: block 0 shape must distinguish 32K vs 262K pooled state and tiling"
+            );
+            assert_ne!(
+                outline_small.shapes[1], outline_large.shapes[1],
+                "{form:?}: block 1 shape must distinguish 32K vs 262K pooled state"
+            );
+
+            let small_checked = checked_target_family(
+                backend,
+                &load,
+                &def_small.decoder,
+                &state_small,
+                plan_small.target(),
+                limits,
+                pass,
+            )
+            .unwrap();
+            let reused_large = CheckedTargetFamily::certify_with_cache(
+                &small_checked.cache_handle(),
+                backend,
+                &load,
+                &def_large.decoder,
+                &state_large,
+                plan_large.target(),
+                limits,
+                pass,
+            )
+            .unwrap_or_else(|err| {
+                panic!("{form:?}: certify_with_cache failed across 32K -> 262K tile transition: {err}")
+            });
+            let cold_large = checked_target_family(
+                backend,
+                &load,
+                &def_large.decoder,
+                &state_large,
+                plan_large.target(),
+                limits,
+                pass,
+            )
+            .unwrap();
+            assert_eq!(reused_large.resources.storage, cold_large.resources.storage);
+            assert_eq!(reused_large.prefill_arena, cold_large.prefill_arena);
+            assert_eq!(reused_large.group_demand, cold_large.group_demand);
+        }
     }
 }

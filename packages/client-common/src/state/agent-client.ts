@@ -13,14 +13,14 @@ import {
   type ClientServices,
   type ClientServicesOptions,
 } from "./client-services"
-import { MagnitudeOperations } from "./application-operations"
+import { AcnQueries } from "../operations"
 
 const acnImplementationsLayer = (client: MagnitudeClient) => Layer.succeed(MagnitudeClient, client)
 
 export type AcnClientRequirements = Layer.Layer.Success<ReturnType<typeof acnImplementationsLayer>>
 
 export type AgentClient = Client.GroupClient<
-  typeof MagnitudeOperations,
+  typeof AcnQueries,
   AcnClientRequirements | ClientServices,
   never
 >
@@ -30,13 +30,13 @@ export function createAgentClient(
   options: ClientServicesOptions = {},
 ): AgentClient {
   return Client.make<
-    typeof MagnitudeOperations,
+    typeof AcnQueries,
     AcnClientRequirements,
     never,
     ClientServices,
     never
   >(
-    MagnitudeOperations,
+    AcnQueries,
     acnImplementationsLayer(client),
     (client) => clientServicesLayer(client, options),
   )

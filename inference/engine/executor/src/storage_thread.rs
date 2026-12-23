@@ -1,11 +1,18 @@
 //! The threads a load's storage work runs on off the submitting thread.
 
 use crate::CompletionWake;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, LockResult};
 use std::time::Instant;
 
+struct DoneState<T> {
+    outcome: Mutex<Option<(T, Instant)>>,
+    ready: Condvar,
+    finished: AtomicBool,
+}
+
 /// A step's outcome once it ends on a [`StorageThread`], and when.
-pub(crate) struct Done<T>(Arc<(Mutex<Option<(T, Instant)>>, Condvar)>);
+pub(crate) struct Done<T>(Arc<DoneState<T>>);
 
 impl<T> Clone for Done<T> {
     fn clone(&self) -> Self {
@@ -15,27 +22,43 @@ impl<T> Clone for Done<T> {
 
 impl<T> Done<T> {
     pub(crate) fn new() -> Self {
-        Self(Arc::new((Mutex::new(None), Condvar::new())))
+        Self(Arc::new(DoneState {
+            outcome: Mutex::new(None),
+            ready: Condvar::new(),
+            finished: AtomicBool::new(false),
+        }))
     }
 
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Option<(T, Instant)>>> {
-        self.0.0.lock()
+        self.0.outcome.lock()
+    }
+
+    /// Block until the storage thread has recorded its outcome, without
+    /// consuming the value. Safe to race with another caller consuming via
+    /// [`Self::wait`] or [`Self::lock`].
+    pub(crate) fn wait_ready(&self) {
+        let mut guard = self.0.outcome.lock().expect("storage work outcome");
+        while !self.0.finished.load(Ordering::Acquire) {
+            guard = self.0.ready.wait(guard).expect("storage work outcome");
+        }
     }
 
     /// Block until the storage thread records the outcome and take it.
     pub(crate) fn wait(&self) -> (T, Instant) {
-        let mut guard = self.0.0.lock().expect("storage work outcome");
+        let mut guard = self.0.outcome.lock().expect("storage work outcome");
         loop {
             if let Some(done) = guard.take() {
                 return done;
             }
-            guard = self.0.1.wait(guard).expect("storage work outcome");
+            guard = self.0.ready.wait(guard).expect("storage work outcome");
         }
     }
 
     fn complete(&self, outcome: T) {
-        *self.0.0.lock().expect("storage work outcome") = Some((outcome, Instant::now()));
-        self.0.1.notify_all();
+        let mut guard = self.0.outcome.lock().expect("storage work outcome");
+        *guard = Some((outcome, Instant::now()));
+        self.0.finished.store(true, Ordering::Release);
+        self.0.ready.notify_all();
     }
 }
 
@@ -71,19 +94,34 @@ impl StorageThread {
     /// (one alternated pair); spread, 7.6%; on the workers' own nodes, 21.9
     /// ms against 11.9.
     pub(crate) fn start(name: &str) -> Result<Self, String> {
-        let every = seismic::discover_processors().allowed().iter().copied().collect::<Vec<_>>();
+        let every = seismic::unplaced_processors().allowed().iter().copied().collect::<Vec<_>>();
         let (work, received) = std::sync::mpsc::channel::<Work>();
         let (placed, placement) = std::sync::mpsc::sync_channel(1);
+        let thread_name = name.to_owned();
         let thread = seismic::threads::spawn(name, move || {
-            let pinned = seismic::pin(&every);
-            let serves = pinned.is_ok();
-            placed.send(pinned).expect("a storage thread's start waits for its placement");
-            if serves {
-                received.iter().for_each(|work| work());
+            if let Err(error) = seismic::pin(&every) {
+                // If the container's cpuset shifted between reading `every` and
+                // pinning, retry once with the live allowed CPUs before
+                // continuing unpinned.
+                let fresh: Vec<usize> = seismic::discover_processors()
+                    .allowed()
+                    .iter()
+                    .copied()
+                    .collect();
+                if let Err(retry_error) = seismic::pin(&fresh) {
+                    tracing::warn!(
+                        thread = %thread_name,
+                        initial_error = %error,
+                        error = %retry_error,
+                        "continuing storage thread without CPU pin"
+                    );
+                }
             }
+            let _ = placed.send(());
+            received.iter().for_each(|work| work());
         })
         .map_err(|error| format!("the {name} thread: {error}"))?;
-        placement.recv().map_err(|error| format!("the {name} thread: {error}"))?.map_err(|error| format!("the {name} thread's placement: {error}"))?;
+        placement.recv().map_err(|error| format!("the {name} thread: {error}"))?;
         Ok(Self {
             work: Some(work),
             thread: Some(thread),

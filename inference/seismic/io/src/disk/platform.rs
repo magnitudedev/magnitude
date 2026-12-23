@@ -531,6 +531,44 @@ fn advise_random(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Enable `F_NOCACHE` on `file` so reads and writes bypass XNU's Unified Buffer
+/// Cache (`external_page_count`).
+#[cfg(target_os = "macos")]
+fn set_nocache(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a flag on a descriptor the caller owns; F_NOCACHE takes an int.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether bulk sequential streams on this platform rely on explicit post-I/O
+/// cache eviction ([`release_file_cache`]) rather than an unaligned open-time
+/// bypass ([`bypass_file_cache`]).
+pub const STREAM_CACHE_NEEDS_RELEASE: bool = cfg!(target_os = "linux");
+
+/// Configure an open file descriptor to bypass the OS file cache for bulk
+/// sequential streaming (such as model downloads, copies, and full-file
+/// integrity verification) where the OS supports unaligned cache bypass.
+///
+/// - macOS: sets `F_NOCACHE` and disables speculative read-ahead
+///   (`F_RDAHEAD = 0`) so multi-GiB transfers never flood XNU's Unified Buffer
+///   Cache (`external_page_count`).
+/// - Other platforms: no-op (direct I/O requires strict block alignment; Linux
+///   drops completed ranges via [`release_file_cache`]).
+#[cfg(target_os = "macos")]
+pub fn bypass_file_cache(file: &File) -> io::Result<()> {
+    let nocache = set_nocache(file);
+    let rdahead = advise_random(file);
+    nocache.and(rdahead)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn bypass_file_cache(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// The file `file` has open, opened again (a new open file, whose flags are
 /// its own): past the cache where `direct`, through it (advised random access)
 /// where not. It is never what `file`'s path names now, which may be another
@@ -584,10 +622,7 @@ pub(crate) fn reopen(file: &File, direct: bool) -> io::Result<IoFile> {
         ));
     }
     if direct {
-        // SAFETY: an fcntl on a descriptor this function owns.
-        if unsafe { libc::fcntl(reopened.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        set_nocache(&reopened)?;
     }
     // Disable read-ahead unconditionally so any residual XNU UBC/cluster
     // path on an `F_NOCACHE` descriptor never triggers sequential read-ahead.
@@ -712,20 +747,17 @@ pub(crate) fn refuses_direct_sink(_error: &io::Error) -> bool {
     false
 }
 
-/// Drops the file cache's pages of `start..end`, or the error that kept
-/// them: pages left cached would be served from memory the reads were meant
-/// not to fill.
 #[cfg(target_os = "linux")]
-pub(crate) fn drop_pages(file: &File, start: u64, end: u64) -> io::Result<()> {
+fn fadvise_dontneed(file: &File, start: u64, length: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let (Ok(first), Ok(count)) = (libc::off_t::try_from(start), libc::off_t::try_from(end - start))
+    let (Ok(first), Ok(count)) = (libc::off_t::try_from(start), libc::off_t::try_from(length))
     else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the range exceeds the host file domain",
         ));
     };
-    // SAFETY: advice on a range of a descriptor this source owns.
+    // SAFETY: advice on a range of a descriptor this caller owns.
     let code =
         unsafe { libc::posix_fadvise(file.as_raw_fd(), first, count, libc::POSIX_FADV_DONTNEED) };
     // posix_fadvise returns the error number itself, never setting errno.
@@ -733,6 +765,43 @@ pub(crate) fn drop_pages(file: &File, start: u64, end: u64) -> io::Result<()> {
         0 => Ok(()),
         code => Err(io::Error::from_raw_os_error(code)),
     }
+}
+
+/// Hint the OS to drop clean cached pages in `start..end` (or `start..` to EOF
+/// when `end` is `None`) after bulk streaming reads or synced writes, where the
+/// OS did not already bypass the cache at open time ([`bypass_file_cache`]).
+///
+/// - Linux: issues `POSIX_FADV_DONTNEED`, tolerating sandbox/seccomp refusals.
+/// - macOS / Windows / other: no-op (macOS already bypassed UBC via
+///   `F_NOCACHE` in [`bypass_file_cache`]).
+#[cfg(target_os = "linux")]
+pub fn release_file_cache(file: &File, start: u64, end: Option<u64>) -> io::Result<()> {
+    let length = match end {
+        Some(end) if end <= start => return Ok(()),
+        Some(end) => end - start,
+        None => 0,
+    };
+    match fadvise_dontneed(file, start, length) {
+        Ok(()) => Ok(()),
+        Err(error) if crate::waited::kernel_tuning_refused(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn release_file_cache(_file: &File, _start: u64, _end: Option<u64>) -> io::Result<()> {
+    Ok(())
+}
+
+/// Drops the file cache's pages of `start..end`, or the error that kept
+/// them: pages left cached would be served from memory the reads were meant
+/// not to fill.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_pages(file: &File, start: u64, end: u64) -> io::Result<()> {
+    if end <= start {
+        return Ok(());
+    }
+    fadvise_dontneed(file, start, end - start)
 }
 
 /// macOS drops a range's cached pages by invalidating them through a
@@ -817,6 +886,117 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bypass_file_cache_keeps_written_and_read_pages_out_of_ubc() {
+        use std::fs::OpenOptions;
+        use std::io::{Read, Write};
+
+        let size = 4 * 1024 * 1024usize;
+        let chunk = vec![0x5Au8; 1024 * 1024];
+        let path = std::env::temp_dir().join(format!(
+            "seismic-io-bypass-cache-{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("create test file");
+            super::bypass_file_cache(&file).expect("F_NOCACHE + F_RDAHEAD");
+            for _ in 0..(size / chunk.len()) {
+                file.write_all(&chunk).expect("write chunk");
+            }
+            file.sync_data().expect("sync written file");
+        }
+
+        let (cached_after_write, total_pages) =
+            super::cached_pages(&path, 0, size as u64).expect("mincore after write");
+        assert!(total_pages > 0);
+        assert_eq!(
+            cached_after_write, 0,
+            "F_NOCACHE writes must not populate macOS UBC ({cached_after_write}/{total_pages} pages cached)"
+        );
+
+        {
+            let mut file = std::fs::File::open(&path).expect("open for read");
+            super::bypass_file_cache(&file).expect("F_NOCACHE + F_RDAHEAD on read");
+            let mut sink = vec![0u8; 1024 * 1024];
+            let mut read_total = 0usize;
+            loop {
+                let n = file.read(&mut sink).expect("read chunk");
+                if n == 0 {
+                    break;
+                }
+                read_total += n;
+            }
+            assert_eq!(read_total, size);
+        }
+
+        let (cached_after_read, _) =
+            super::cached_pages(&path, 0, size as u64).expect("mincore after read");
+        assert_eq!(
+            cached_after_read, 0,
+            "F_NOCACHE reads must not populate macOS UBC ({cached_after_read}/{total_pages} pages cached)"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_file_cache_drops_clean_pages_and_ignores_empty_range() {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+
+        let size = 1024 * 1024usize;
+        let payload = vec![0xA5u8; size];
+        let path = std::env::temp_dir().join(format!(
+            "seismic-io-release-cache-{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("create test file");
+        file.write_all(&payload).expect("write payload");
+        file.sync_data().expect("sync payload");
+
+        // Empty range must be a safe no-op (not interpreted as POSIX len=0 to EOF).
+        super::release_file_cache(&file, 4096, Some(4096)).expect("empty range no-op");
+        super::release_file_cache(&file, 8192, Some(4096)).expect("inverted range no-op");
+
+        // Whole-file release evicts clean pages from Linux page cache (skip on tmpfs
+        // where POSIX_FADV_DONTNEED is a kernel no-op).
+        super::release_file_cache(&file, 0, None).expect("release whole file");
+        let (cached, total) =
+            super::cached_pages(&path, 0, size as u64).expect("mincore after release");
+        assert!(total > 0);
+        // Only assert zero when the backing filesystem is not memory-backed tmpfs.
+        let mut statfs: libc::statfs = unsafe { std::mem::zeroed() };
+        let c_path = std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstring");
+        let is_tmpfs = unsafe { libc::statfs(c_path.as_ptr(), &mut statfs) } == 0
+            && statfs.f_type == libc::TMPFS_MAGIC;
+        if !is_tmpfs {
+            assert_eq!(
+                cached, 0,
+                "POSIX_FADV_DONTNEED must drop synced pages on non-tmpfs ({cached}/{total} cached)"
+            );
+        }
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }
 

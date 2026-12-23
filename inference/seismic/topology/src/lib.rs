@@ -13,6 +13,7 @@ mod aperture;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 mod kind;
+mod limits;
 mod model;
 mod normalized;
 mod placement;
@@ -26,10 +27,11 @@ mod tests;
 
 pub use aperture::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable,
-    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
-    wddm_non_local_room,
+    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
+    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room,
 };
 pub use kind::{HostReads, Kind, KindMemory, KindReport, NativeKind, Reach};
+pub use limits::{parse_gpu_physical_identity, MemoryLimits, StoreMemoryLimit};
 pub use model::{
     resolve, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize, DeviceMemory,
     DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId, ExecutorKind, Grant,
@@ -37,7 +39,10 @@ pub use model::{
     PhysicalDevice, PhysicalDeviceId, PhysicalIdentity, Reported, ReportedBy, Revision, Store,
     StoreId, StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
 };
-pub use placement::{mirrors_upload_to_device, place, Contract, WINDOW_BYTES};
+pub use placement::{
+    is_secondary_window_heap, is_usable_unified_heap, mirrors_upload_to_device, place, Contract,
+    WINDOW_BYTES,
+};
 pub use processors::{flat_nodes, Core, HostNode, MemoryNode, PciLocation, Processors};
 pub use reports::{
     build, AdapterReport, CpuReport, CudaMemory, CudaPeerReport, CudaReport, DrmMemory,

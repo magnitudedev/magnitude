@@ -21,7 +21,7 @@ export function ModelLoadNotice({ failure, actions }: { failure: ModelInstanceFa
 export function ModelLoadFailureIndicator({ failure }: { failure: ModelInstanceFailure }) {
   const notice = modelLoadNotice(failure)
   return <Tooltip>
-    <TooltipTrigger render={<span role="img" aria-label={notice.title} className="inline-flex shrink-0 text-amber-500 dark:text-amber-400" />}>
+    <TooltipTrigger render={<span role="img" aria-label={notice.title} className="inline-flex shrink-0 text-orange-500 dark:text-orange-400" />}>
       <WarningCircleIcon aria-hidden="true" weight="fill" className="size-4" />
     </TooltipTrigger>
     <TooltipContent side="top" sideOffset={6} className="max-w-sm flex-col items-start gap-1 border border-slate-300 bg-white px-3 py-2.5 text-left text-slate-900 shadow-md dark:border-slate-600 dark:bg-slate-750 dark:text-slate-100">
@@ -44,6 +44,7 @@ export const downloadNotice = (failure: ModelAcquisitionFailure): NoticeContent 
     case "HuggingFaceAccessRequired": return failure.access === "SignIn"
       ? { title: "Sign in to Hugging Face to use this model", description: "This model is gated. Sign in under Settings → General → Hugging Face, then try the download again." }
       : { title: "Accept this model’s terms on Hugging Face", description: "Accept its terms on the model’s Hugging Face page, then try the download again. Some models also need the author’s approval." }
+    case "SourceAccessRefused": return { title: "This model isn’t available", description: failure.message }
   }
 }
 

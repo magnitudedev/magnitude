@@ -51,8 +51,21 @@ fn affine_encode[W, N, C](x: &tensor[W] f32, codes: &mut tensor[N] u32,
             if i < W:
                 low = min(low, x[i])
                 high = max(high, x[i])
-        let zero = f16(low)
-        let scale = f16((high - low) / f32(levels))
+        let mut zero = f16(low)
+        let mut scale = f16((high - low) / f32(levels))
+        if low > -inf and low < inf and high > -inf and high < inf:
+            let clow = select(low < -65504.0, -65504.0, select(low > 65504.0, 65504.0, low))
+            let chigh = select(high < -65504.0, -65504.0, select(high > 65504.0, 65504.0, high))
+            zero = f16(clow)
+            scale = f16((chigh - clow) / f32(levels))
+            if fma(f32(levels), f32(scale), f32(zero)) > 65504.0:
+                scale = f16((65504.0 - f32(zero)) / f32(levels))
+                if fma(f32(levels), f32(scale), f32(zero)) > 65504.0:
+                    let s = f32(scale)
+                    let bits = bitcast_u32(s)
+                    let exp = (bits >> u32(23)) & u32(255)
+                    let ulp = select((bits & u32(8388607)) != u32(0), bitcast_f32((exp - u32(10)) << u32(23)), bitcast_f32((exp - u32(11)) << u32(23)))
+                    scale = f16(s - ulp)
         let mut inverse = 0.0
         if f32(scale) > 0.0:
             inverse = 1.0 / f32(scale)
@@ -256,7 +269,7 @@ native attention_output for cpu from "cpu/attention_output.rs":
 # where a pooled source pools them, `pooled.seismic`), and segment 5
 # (`indexer_key`) is published in IY (F32 for grouped pooled keys, A
 # otherwise).
-fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB](hidden: &tensor[M, PT * D] f32,
+fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB](hidden: &tensor[M, PT * D] f32,
     input_norm: &tensor[NM] NW,
     query_weight: &tensor[Q, D] QW, gate_weight: &tensor[GR, D] GW,
     key_weight: &tensor[K, D] KW, value_weight: &tensor[V, D] VW,
@@ -264,9 +277,10 @@ fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, 
     epsilon: f32, project_mode: i32, query_scale: &tensor[QS] f32, gate_scale: &tensor[GS] f32,
     key_scale: &tensor[KS] f32, value_scale: &tensor[VS] f32,
     query_bound: &tensor[QB] f32, gate_bound: &tensor[GB] f32,
-    key_bound: &tensor[KB] f32, value_bound: &tensor[VB] f32)
+    key_bound: &tensor[KB] f32, value_bound: &tensor[VB] f32,
+    indexer_query_bound: &tensor[IQB] f32, indexer_key_bound: &tensor[IKB] f32)
     -> (tensor[M, Q] Y, tensor[M, GR] Y, tensor[M, K] Y, tensor[M, V] Y, tensor[M, IQ] Y, tensor[M, IK] IY)
-    where Q >= 0 and GR >= 0 and K >= 0 and V >= 0 and IQ >= 0 and IK >= 0 and QS >= 0 and QS <= 1 and GS >= 0 and GS <= 1 and KS >= 0 and KS <= 1 and VS >= 0 and VS <= 1 and QB >= 0 and GB >= 0 and KB >= 0 and VB >= 0 and (QB == 0 or D % QB == 0) and (GB == 0 or D % GB == 0) and (KB == 0 or D % KB == 0) and (VB == 0 or D % VB == 0) and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(KW) and operands(QW) == operands(VW) and operands(QW) == operands(IQW) and operands(QW) == operands(IKW):
+    where Q >= 0 and GR >= 0 and K >= 0 and V >= 0 and IQ >= 0 and IK >= 0 and QS >= 0 and QS <= 1 and GS >= 0 and GS <= 1 and KS >= 0 and KS <= 1 and VS >= 0 and VS <= 1 and QB >= 0 and GB >= 0 and KB >= 0 and VB >= 0 and IQB >= 0 and IKB >= 0 and (QB == 0 or D % QB == 0) and (GB == 0 or D % GB == 0) and (KB == 0 or D % KB == 0) and (VB == 0 or D % VB == 0) and (IQB == 0 or D % IQB == 0) and (IKB == 0 or D % IKB == 0) and NM >= 0 and ((NM == D and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(KW) and operands(QW) == operands(VW) and operands(QW) == operands(IQW) and operands(QW) == operands(IKW):
     let mut normalized = tensor[M, D] A
     let mut query = tensor[M, Q] Y
     let mut gate = tensor[M, GR] Y
@@ -319,7 +333,7 @@ fn attention_project[M, D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, 
 # `stage_tall` in the tall GEMM's order. Mode 1's query and gate segments
 # are zeros in every form.
 native attention_project for metal from "metal/attention_project.metal":
-    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB)
+    static (D, PT, NM, Q, GR, K, V, IQ, IK, QS, GS, KS, VS, QB, GB, KB, VB, IQB, IKB)
     where D > 0
     project dense segmented (query_weight, gate_weight, key_weight, value_weight, indexer_query_weight, indexer_key_weight)
     scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * D * 2) when M > 16 or M >= MATRIX_FROM
@@ -1798,9 +1812,10 @@ native attention_decode_k8v4 for cpu from "cpu/attention_decode_k8v4.rs":
 # state, in round order by the merge rule; the last stores the gated output.
 # No scratch or launch of the entry is sized by T. DIRECT is declared for at
 # most 8 kv head groups, which leaves it partitions in launches of up to 512
-# rows (a class whose rows do not hold a tile fails to evaluate), and a call
-# that lists no tiles (L = 0) takes the staged form alone. The kernels place
-# the window by the same terms (`prefill_window` in the source).
+# rows, and floors CHARGED for small M so SPARE >= 256 + STATE (WINDOW >= 256
+# and ROUND >= 256) holds by construction for every M >= 1. A call that lists
+# no tiles (L = 0) takes the staged form alone. The kernels place the window by
+# the same terms (`prefill_window` in the source).
 #
 # COISSUE (128- and 256-column heads, on simdgroup matrices; with tensor
 # operations the direct form) pairs the attend launch's simdgroups over that
@@ -1835,12 +1850,15 @@ native attention_prefill_k8v4 for metal from "metal/attention_prefill_k8v4.metal
     params (arithmetic QT in [16, 8, 32] default 16, arithmetic HEADS in [16, 8, 4, 2, 1] default greatest where (HEADS <= G or HEADS / 2 < G) and (HEADS >= G or G % HEADS == 0) and (QT * min(HEADS, G) * 4 <= device.max_group_threads / 2 or HEADS == 1), arithmetic SPLIT_GROUPS in [256, 128, 512, 1] default least where SPLIT_GROUPS / 4 >= device.units or SPLIT_GROUPS == 512,
         arithmetic form DIRECT in [0, 1] default greatest where DIRECT == 0 or (device.tensor_ops == 1 and L == 1 and KV * ceil_div(G, 16) <= 8 and QT >= 16) reference 0, arithmetic form COISSUE in [0, 1] default 0)
     let SPLIT = max(1, ceil_div(SPLIT_GROUPS, ceil_div(M, QT) * KV * ceil_div(G, HEADS)))
-    # Larger row grids keep the per-row reserve of the 512-row grid;
-    # the fold state and one decoded history round must still fit.
-    let CHARGED = ceil_div(512, ceil_div(min(M, 512), 32) * KV * ceil_div(G, 16))
+    # Larger row grids keep the per-row reserve of the 512-row grid; small M
+    # floors CHARGED (for DIRECT-eligible KV * ceil_div(G, 16) <= 8 shapes) so
+    # SPARE >= 256 + STATE (WINDOW >= 256 and ROUND >= 256) holds for every M >= 1.
+    let STATE_ROWS = M * G + ceil_div(M * G * 4, 2 * P + S)
+    let DIRECT_ELIGIBLE = 1 - min(1, KV * ceil_div(G, 16) / 9)
+    let CHARGED = max(ceil_div(512, ceil_div(min(M, 512), 32) * KV * ceil_div(G, 16)), DIRECT_ELIGIBLE * 2 * ceil_div(353 + STATE_ROWS, M * G))
     let TAKEN = min(SPLIT, max(1, CHARGED / 2) + (1 - DIRECT) * 512)
     let SPARE = max((CHARGED - DIRECT * TAKEN) * M * G, 33 * (1 - DIRECT)) - 33 - 64 * COISSUE
-    let STATE = DIRECT * (M * G + ceil_div(M * G * 4, 2 * P + S))
+    let STATE = DIRECT * STATE_ROWS
     let WINDOW = SPARE / 256 * 256
     let ROUND = max((SPARE - STATE) / 256 * 256, 256 * (1 - DIRECT))
     let ROUNDS = max(1, DIRECT * min(1, HT * 256 / (WINDOW + 1)) * ceil_div(HT * 256, ROUND))
@@ -2248,17 +2266,21 @@ native attention_rel_bias for cuda from "cuda/attention_rel_bias.cu":
 native attention_rel_bias for vulkan from "vulkan/attention_rel_bias.comp":
     scratch partials bytes (M * KV * G * REL_BIAS_PARTS * W * 4) when M <= VERIFY_ROWS
     scratch statistics bytes (M * KV * G * REL_BIAS_PARTS * 8) when M <= VERIFY_ROWS
-    launch attention_rel_bias_partial when M <= VERIFY_ROWS:
-        threadgroups (KV * G, REL_BIAS_PARTS, M)
+    launch attention_rel_bias_partial when M == 1 or (M <= VERIFY_ROWS and (W != 128 or dense_bytes(A) != 2)):
+        threadgroups (KV, REL_BIAS_PARTS, M)
+        threads_per_threadgroup (128, 1, 1)
+        shared_bytes ((4 * REL_BIAS_MAX_WIDTH + 64) * 4)
+    launch attention_rel_bias_partial_verify when M >= 2 and M <= VERIFY_ROWS and W == 128 and dense_bytes(A) == 2:
+        threadgroups (KV, REL_BIAS_PARTS, ceil_div(M * G, 32))
         threads_per_threadgroup (64, 1, 1)
-        shared_bytes (128)
+        shared_bytes (26624)
     launch attention_rel_bias_merge when M <= VERIFY_ROWS:
         threadgroups (KV * G, M, 1)
         threads_per_threadgroup (64, 1, 1)
     launch attention_rel_bias_prefill when M > VERIFY_ROWS:
-        threadgroups (KV * G, min(M, 65535), 1)
+        threadgroups (KV * G, min(ceil_div(M, 32), 65535), 1)
         threads_per_threadgroup (64, 1, 1)
-        shared_bytes (128)
+        shared_bytes (26624)
 
 native attention_rel_bias for cpu from "cpu/attention_rel_bias.rs":
     launch attention_rel_bias:

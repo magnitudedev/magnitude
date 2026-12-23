@@ -57,6 +57,13 @@ pub struct DeviceCapability {
     /// the floor deduct `elastic_bank_reserve_bytes`.
     #[serde(default)]
     pub elastic_bank_reserve_bytes: u64,
+    /// Optional exact per-device VRAM budget for bank-streamed MoE candidates
+    /// (`device_available - banked_overhead`), overriding
+    /// `vram_available_bytes - streamed_overhead_delta_bytes` when present.
+    /// Supports both `banked_overhead > resident_overhead` and
+    /// `banked_overhead < resident_overhead` per rank without lossy clamping.
+    #[serde(default)]
+    pub streamed_vram_available_bytes: Option<u64>,
 }
 
 impl DeviceCapability {
@@ -74,6 +81,7 @@ impl DeviceCapability {
             launch_overhead_seconds,
             rate_source: RateSource::Measured,
             elastic_bank_reserve_bytes: 0,
+            streamed_vram_available_bytes: None,
         }
     }
 
@@ -91,6 +99,7 @@ impl DeviceCapability {
             launch_overhead_seconds,
             rate_source: RateSource::Estimated,
             elastic_bank_reserve_bytes: 0,
+            streamed_vram_available_bytes: None,
         }
     }
 
@@ -98,6 +107,32 @@ impl DeviceCapability {
     pub const fn with_elastic_bank_reserve(mut self, bytes: u64) -> Self {
         self.elastic_bank_reserve_bytes = bytes;
         self
+    }
+
+    /// Attach an exact per-device VRAM budget for bank-streamed MoE candidates.
+    pub const fn with_streamed_vram_available(mut self, bytes: u64) -> Self {
+        self.streamed_vram_available_bytes = Some(bytes);
+        self
+    }
+
+    /// Single-owner effective VRAM budget for the given MoE residency mode.
+    ///
+    /// When `is_bank_streamed` is `true`, prefers exact
+    /// [`Self::streamed_vram_available_bytes`] when present and falls back to
+    /// `vram_available_bytes.checked_sub(streamed_overhead_delta)`.
+    pub fn effective_vram_bytes(
+        &self,
+        is_bank_streamed: bool,
+        streamed_overhead_delta: u64,
+    ) -> Option<u64> {
+        if is_bank_streamed {
+            match self.streamed_vram_available_bytes {
+                Some(vram) => Some(vram),
+                None => self.vram_available_bytes.checked_sub(streamed_overhead_delta),
+            }
+        } else {
+            Some(self.vram_available_bytes)
+        }
     }
 
     /// Whether this capability's rates are backed by stored measurements.
@@ -296,6 +331,11 @@ pub struct MoeGeometry {
     /// `ExpertBank` floor (`0` uses `selected_experts * expert_bytes`).
     #[serde(default)]
     pub min_streamed_bank_bytes: u64,
+    /// Additional per-rank device runtime/workspace/graph overhead (bytes)
+    /// incurred only when routed experts stream through an `ExpertBank`
+    /// (`banked_overhead.saturating_sub(resident_overhead)`).
+    #[serde(default)]
+    pub streamed_overhead_delta_bytes: u64,
     /// Number of weight matrices per routed expert (`0` or `3` for SwiGLU
     /// gate+up+down; `2` for plain up+down such as squared-ReLU).
     #[serde(default)]
@@ -304,6 +344,13 @@ pub struct MoeGeometry {
     /// from `expert_bytes` and `weight_bytes_per_elem`).
     #[serde(default)]
     pub expert_intermediate_override: u64,
+    /// Optional latent bottleneck width (`0` when routed experts operate
+    /// directly in `hidden`). When non-zero, routed experts act in
+    /// `latent_width`, EP AllReduce runs in `latent_width` (4x smaller than
+    /// `hidden`), and the shared expert (if present) is replicated on every
+    /// rank so no second `hidden`-wide AllReduce is needed.
+    #[serde(default)]
+    pub latent_width: u64,
 }
 
 /// Default conservative host-to-device transfer bandwidth (bytes/sec) used to
@@ -346,9 +393,27 @@ impl MoeGeometry {
             streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: Self::ROUTED_PARTIALS_NARROWED,
             min_streamed_bank_bytes: 0,
+            streamed_overhead_delta_bytes: 0,
             expert_matrices: 3,
             expert_intermediate_override: expert_intermediate,
+            latent_width: 0,
         }
+    }
+
+    /// Effective hidden width routed experts act in (`latent_width` when
+    /// latent experts are active, else `hidden`).
+    pub const fn effective_expert_hidden(&self, hidden: u64) -> u64 {
+        if self.latent_width > 0 {
+            self.latent_width
+        } else {
+            hidden
+        }
+    }
+
+    /// Element width reduced across ranks in an EP AllReduce (`latent_width`
+    /// when latent experts are active, else `hidden`).
+    pub const fn ep_allreduce_width(&self, hidden: u64) -> u64 {
+        self.effective_expert_hidden(hidden)
     }
 
     /// Effective number of weight matrices per routed expert (`2` for plain, `3` for gated).
@@ -387,7 +452,8 @@ impl MoeGeometry {
         if self.expert_intermediate_override > 0 {
             return self.expert_intermediate_override;
         }
-        let denom = self.effective_matrices() as f64 * hidden as f64 * weight_bytes_per_elem;
+        let expert_h = self.effective_expert_hidden(hidden);
+        let denom = self.effective_matrices() as f64 * expert_h as f64 * weight_bytes_per_elem;
         if denom <= 0.0 {
             0
         } else {
@@ -397,10 +463,11 @@ impl MoeGeometry {
 
     /// Per-layer, per-token-row matmul FLOPs for one routed expert (`2 * params`).
     pub fn expert_flops_per_row(&self, hidden: u64, weight_bytes_per_elem: f64) -> f64 {
-        if self.expert_intermediate_override > 0 && hidden > 0 {
+        let expert_h = self.effective_expert_hidden(hidden);
+        if self.expert_intermediate_override > 0 && expert_h > 0 {
             return 2.0
                 * self.effective_matrices() as f64
-                * hidden as f64
+                * expert_h as f64
                 * self.expert_intermediate_override as f64;
         }
         2.0 * (self.expert_bytes as f64 / weight_bytes_per_elem.max(0.125))
@@ -611,8 +678,14 @@ pub struct RecurrentGeometry {
     pub key_heads: u64,
     /// Total value heads `NV`.
     pub value_heads: u64,
-    /// Per-head state width `W`.
+    /// Per-head key state width `DK` (`W` for square Gated DeltaNet).
     pub width: u64,
+    /// Optional per-head value state width `DV` (`None` defaults to `width`).
+    #[serde(default)]
+    pub value_width: Option<u64>,
+    /// Optional Householder step count `P` (`None` defaults to `1`).
+    #[serde(default)]
+    pub householder_steps: Option<u64>,
     /// `true` for `RecurrentHeadMapping::Tiled` (Q/K stay replicated at
     /// whole-tile splits); `false` for `Grouped` (Q/K also shard).
     pub tiled: bool,
@@ -639,6 +712,11 @@ pub struct RecurrentGeometry {
 }
 
 const RECURRENT_BASE_N_ALIGN: u64 = 32;
+
+/// Value heads the CUDA recurrent kernels group together: the CUDA step and
+/// chunk entries of `gated_delta`, `kimi_delta` and `delta_product` in
+/// `recurrent.seismic` require `NV % 4 == 0` of the rank-local head count.
+const RECURRENT_VALUE_HEAD_ALIGN: u64 = 4;
 
 const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
@@ -690,11 +768,14 @@ fn expected_recurrent_key_range(
 }
 
 /// Single-owner validation of a per-rank `(key_heads, value_heads)` partition
-/// against `(nk, nv, width, tiled, k_align)` and `RECURRENT_BASE_N_ALIGN`.
-pub fn validate_recurrent_head_partition(
+/// against `(nk, nv, key_width, value_width, tiled, k_align)` and
+/// `RECURRENT_BASE_N_ALIGN`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_recurrent_head_partition_rect(
     nk: u64,
     nv: u64,
-    width: u64,
+    key_width: u64,
+    value_width: u64,
     tiled: bool,
     ranges: &[(IndexRange, IndexRange)],
     expected_ranks: usize,
@@ -706,9 +787,9 @@ pub fn validate_recurrent_head_partition(
             ranges.len()
         ));
     }
-    if nk == 0 || nv == 0 || width == 0 || !nv.is_multiple_of(nk) {
+    if nk == 0 || nv == 0 || key_width == 0 || value_width == 0 || !nv.is_multiple_of(nk) {
         return Err(format!(
-            "sharded recurrent placement invalid geometry: nk={nk} nv={nv} width={width}"
+            "sharded recurrent placement invalid geometry: nk={nk} nv={nv} key_width={key_width} value_width={value_width}"
         ));
     }
     let k_align = k_align.max(1);
@@ -722,13 +803,19 @@ pub fn validate_recurrent_head_partition(
         }
         v_cursor = v_r.end;
         let v_len = v_r.len();
-        if !(v_r.start * width).is_multiple_of(k_align)
-            || !(v_len * width).is_multiple_of(k_align)
-            || !(v_r.start * width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
-            || !(v_len * width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
+        if !v_len.is_multiple_of(RECURRENT_VALUE_HEAD_ALIGN) {
+            return Err(format!(
+                "rank {r} recurrent value_heads {:?} violates VALUE_HEAD_ALIGN={RECURRENT_VALUE_HEAD_ALIGN}",
+                v_r
+            ));
+        }
+        if !(v_r.start * value_width).is_multiple_of(k_align)
+            || !(v_len * value_width).is_multiple_of(k_align)
+            || !(v_r.start * value_width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
+            || !(v_len * value_width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
         {
             return Err(format!(
-                "rank {r} recurrent value_heads {:?} violates k_align={k_align} or BASE_N_ALIGN={RECURRENT_BASE_N_ALIGN} (width={width})",
+                "rank {r} recurrent value_heads {:?} violates k_align={k_align} or BASE_N_ALIGN={RECURRENT_BASE_N_ALIGN} (value_width={value_width})",
                 v_r
             ));
         }
@@ -740,11 +827,11 @@ pub fn validate_recurrent_head_partition(
                 k_r, expected_k, v_r
             ));
         }
-        if !(k_r.start * width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
-            || !(k_r.len() * width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
+        if !(k_r.start * key_width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
+            || !(k_r.len() * key_width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
         {
             return Err(format!(
-                "rank {r} recurrent key_heads {:?} violates BASE_N_ALIGN={RECURRENT_BASE_N_ALIGN} (width={width})",
+                "rank {r} recurrent key_heads {:?} violates BASE_N_ALIGN={RECURRENT_BASE_N_ALIGN} (key_width={key_width})",
                 k_r
             ));
         }
@@ -757,36 +844,51 @@ pub fn validate_recurrent_head_partition(
     Ok(())
 }
 
-/// Single-owner partition of `GatedDelta` `(key_heads, value_heads)` across
-/// `weights.len()` ranks, used identically by placement admission, per-rank
-/// VRAM accounting, and runtime weight/state slicing.
-///
-/// Enforces `k_align` on `RecurrentOutput` K-columns, `RECURRENT_BASE_N_ALIGN`
-/// (`32`) on both K and V channel row slices, and exact preservation of
-/// `Grouped` (`tiled == false`) or `Tiled` (`tiled == true`) head mappings.
-/// Returns `None` if no valid aligned head partition exists.
-pub fn partition_recurrent_heads(
+/// Single-owner validation of a per-rank `(key_heads, value_heads)` partition
+/// against `(nk, nv, width, tiled, k_align)` and `RECURRENT_BASE_N_ALIGN`.
+pub fn validate_recurrent_head_partition(
     nk: u64,
     nv: u64,
     width: u64,
+    tiled: bool,
+    ranges: &[(IndexRange, IndexRange)],
+    expected_ranks: usize,
+    k_align: u64,
+) -> Result<(), String> {
+    validate_recurrent_head_partition_rect(nk, nv, width, width, tiled, ranges, expected_ranks, k_align)
+}
+
+/// Single-owner partition of rectangular `GatedDelta` `(key_heads, value_heads)`
+/// across `weights.len()` ranks, supporting `key_width != value_width`
+/// (Gated DeltaProduct).
+pub fn partition_recurrent_heads_rect(
+    nk: u64,
+    nv: u64,
+    key_width: u64,
+    value_width: u64,
     tiled: bool,
     weights: &[u64],
     k_align: u64,
 ) -> Option<Vec<(IndexRange, IndexRange)>> {
     let p = weights.len();
-    if p <= 1 || nk == 0 || nv == 0 || width == 0 || !nv.is_multiple_of(nk) {
+    if p <= 1 || nk == 0 || nv == 0 || key_width == 0 || value_width == 0 || !nv.is_multiple_of(nk)
+    {
         return None;
     }
     let k_align = k_align.max(1);
-    let v_k_head_align = k_align / gcd_u64(k_align, width);
-    let n_head_align = RECURRENT_BASE_N_ALIGN / gcd_u64(RECURRENT_BASE_N_ALIGN, width);
-    let base_v_align = lcm_u64(v_k_head_align, n_head_align);
+    let v_k_head_align = k_align / gcd_u64(k_align, value_width);
+    let v_n_head_align = RECURRENT_BASE_N_ALIGN / gcd_u64(RECURRENT_BASE_N_ALIGN, value_width);
+    let k_n_head_align = RECURRENT_BASE_N_ALIGN / gcd_u64(RECURRENT_BASE_N_ALIGN, key_width);
+    let base_v_align = lcm_u64(
+        lcm_u64(v_k_head_align, v_n_head_align),
+        RECURRENT_VALUE_HEAD_ALIGN,
+    );
 
     let v_align = if tiled {
         base_v_align
     } else {
         let group = nv / nk;
-        lcm_u64(base_v_align, lcm_u64(group, group * n_head_align))
+        lcm_u64(base_v_align, lcm_u64(group, group * k_n_head_align))
     };
 
     if !nv.is_multiple_of(v_align) {
@@ -808,21 +910,57 @@ pub fn partition_recurrent_heads(
         cursor = v_end;
         let v_range = IndexRange::new(v_start, v_end);
         let k_range = expected_recurrent_key_range(nk, nv, tiled, v_range).ok()?;
-        if !(k_range.start * width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
-            || !(k_range.len() * width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
+        if !(k_range.start * key_width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
+            || !(k_range.len() * key_width).is_multiple_of(RECURRENT_BASE_N_ALIGN)
         {
             return None;
         }
         out.push((k_range, v_range));
     }
     debug_assert_eq!(cursor, nv);
-    debug_assert!(
-        validate_recurrent_head_partition(nk, nv, width, tiled, &out, p, k_align).is_ok()
-    );
+    debug_assert!(validate_recurrent_head_partition_rect(
+        nk,
+        nv,
+        key_width,
+        value_width,
+        tiled,
+        &out,
+        p,
+        k_align,
+    )
+    .is_ok());
     Some(out)
 }
 
+/// Single-owner partition of `GatedDelta` `(key_heads, value_heads)` across
+/// `weights.len()` ranks, used identically by placement admission, per-rank
+/// VRAM accounting, and runtime weight/state slicing.
+///
+/// Enforces `k_align` on `RecurrentOutput` K-columns, `RECURRENT_BASE_N_ALIGN`
+/// (`32`) on both K and V channel row slices, `RECURRENT_VALUE_HEAD_ALIGN`
+/// (`4`) on the rank-local value-head count, and exact preservation of
+/// `Grouped` (`tiled == false`) or `Tiled` (`tiled == true`) head mappings.
+/// Returns `None` if no valid aligned head partition exists.
+pub fn partition_recurrent_heads(
+    nk: u64,
+    nv: u64,
+    width: u64,
+    tiled: bool,
+    weights: &[u64],
+    k_align: u64,
+) -> Option<Vec<(IndexRange, IndexRange)>> {
+    partition_recurrent_heads_rect(nk, nv, width, width, tiled, weights, k_align)
+}
+
 impl RecurrentGeometry {
+    /// Effective per-head value state width `DV` (`value_width` if set, else `width`).
+    pub const fn effective_value_width(&self) -> u64 {
+        match self.value_width {
+            Some(dv) if dv > 0 => dv,
+            _ => self.width,
+        }
+    }
+
     /// Logical per-step sharded weight bytes read across all `layers` visits
     /// (`step_sharded_weight_bytes` if set, else `total_sharded_weight_bytes`).
     pub fn effective_step_sharded_weight_bytes(&self) -> u64 {
@@ -831,7 +969,7 @@ impl RecurrentGeometry {
     }
 
     /// Compute the exact per-rank `(key_heads, value_heads)` partition using
-    /// the single shared [`partition_recurrent_heads`] authority.
+    /// the single shared [`partition_recurrent_heads_rect`] authority.
     pub fn partition_for_weights(
         &self,
         weights: &[u64],
@@ -840,10 +978,11 @@ impl RecurrentGeometry {
         if !self.uniform || self.layers == 0 {
             return None;
         }
-        partition_recurrent_heads(
+        partition_recurrent_heads_rect(
             self.key_heads,
             self.value_heads,
             self.width,
+            self.effective_value_width(),
             self.tiled,
             weights,
             k_align,
@@ -1235,6 +1374,16 @@ pub struct ModelGeometry {
     /// vision projector weights owned exclusively by rank 0).
     #[serde(default)]
     pub rank0_auxiliary_weight_bytes: u64,
+    /// Whether rank 0 must hold the full unsharded `Target::Output` (`lm_head`)
+    /// table even when `!tied_embeddings` (e.g. a rank-0 speculative drafter
+    /// without its own output projection sharing `Target::Output`).
+    #[serde(default)]
+    pub rank0_full_lm_head: bool,
+    /// Rank-0-only unsharded KV/state bytes (e.g. speculative drafter
+    /// `head_state`), excluded from KV-head sharding across ranks `1..P` and
+    /// added directly onto rank 0's KV budget.
+    #[serde(default)]
+    pub rank0_unsharded_kv_bytes: u64,
 }
 
 impl ModelGeometry {
@@ -1274,6 +1423,8 @@ impl ModelGeometry {
             moe_shared_matrices: 3,
             extra_replicated_weight_bytes: 0,
             rank0_auxiliary_weight_bytes: 0,
+            rank0_full_lm_head: false,
+            rank0_unsharded_kv_bytes: 0,
         }
     }
 
@@ -1691,6 +1842,34 @@ impl PlacementInput {
     }
 }
 
+/// Closest-to-fitting VRAM shortage recorded by [`solve_placement`] when no
+/// candidate device group fits within per-rank VRAM.
+///
+/// All byte figures are net of any per-rank runtime/workspace/graph overhead
+/// already deducted from [`DeviceCapability::vram_available_bytes`] /
+/// [`DeviceCapability::streamed_vram_available_bytes`]; callers add the active
+/// ranks' overheads back to report physical VRAM totals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementShortage {
+    /// Ordered indices into [`PlacementInput::devices`] of the closest candidate.
+    pub active_devices: Vec<usize>,
+    /// Whether the closest candidate was evaluated in bank-streamed MoE mode.
+    pub streamed_experts: bool,
+    /// Sum of mandatory VRAM bytes across `active_devices` (net of external overhead).
+    pub total_required_bytes: u64,
+    /// Sum of effective available VRAM bytes across `active_devices` (net of external overhead).
+    pub total_available_bytes: u64,
+    /// Index into [`PlacementInput::devices`] of the bottleneck rank with the
+    /// largest per-rank deficit (`limiting_rank_required_bytes - limiting_rank_available_bytes`).
+    pub limiting_device: usize,
+    /// Bottleneck rank's mandatory VRAM bytes (net of external overhead).
+    pub limiting_rank_required_bytes: u64,
+    /// Bottleneck rank's effective available VRAM bytes (net of external overhead).
+    pub limiting_rank_available_bytes: u64,
+    /// Largest per-rank VRAM deficit across `active_devices` (`>= 1`).
+    pub max_rank_deficit_bytes: u64,
+}
+
 /// Errors returned by [`solve_placement`] when no candidate device group can
 /// satisfy the model's mandatory per-rank weight + KV VRAM requirements.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1704,6 +1883,10 @@ pub enum PlacementError {
         target_kv_budget_bytes: u64,
         /// Number of candidate groups evaluated (all singletons + measured groups).
         candidates_evaluated: usize,
+        /// Exact VRAM shortage of the closest-to-fitting evaluated candidate,
+        /// when at least one valid candidate reached the mandatory VRAM gate.
+        #[serde(default)]
+        shortage: Option<PlacementShortage>,
     },
 }
 
@@ -1714,6 +1897,7 @@ impl fmt::Display for PlacementError {
                 model_weight_bytes,
                 target_kv_budget_bytes,
                 candidates_evaluated,
+                ..
             } => write!(
                 f,
                 "no feasible placement found across {candidates_evaluated} candidate(s) \
@@ -2309,6 +2493,11 @@ pub struct PlacementPlan {
     /// `ExpertBank` rather than keeping all routed experts resident in VRAM.
     #[serde(default)]
     pub streamed_experts: bool,
+    /// Rank owning the full shared MoE expert when `streamed_experts == true`
+    /// on `P >= 2` (`None` when the model has no shared expert or `P == 1`;
+    /// older serialized plans without this field default to rank 0).
+    #[serde(default)]
+    pub streamed_shared_owner: Option<usize>,
     /// Unique resident model weight bytes per active rank.
     pub device_weight_bytes: Vec<u64>,
     /// KV cache bytes per active rank.
@@ -2395,9 +2584,37 @@ fn break_even_single(
     let vram_weights = model.resident_weight_bytes();
     let (dec_bytes, dec_flops, pre_bytes, pre_flops) = model.step_work(prefill_rows);
 
-    let single_gpu_fits = vram_weights
-        .checked_add(target_kv_budget_bytes)
-        .is_some_and(|need| need <= rank0.vram_available_bytes);
+    let is_bank_streamed = model
+        .moe
+        .as_ref()
+        .is_some_and(MoeGeometry::is_bank_streamed);
+    let streamed_overhead_delta = if is_bank_streamed {
+        model
+            .moe
+            .as_ref()
+            .map_or(0, |moe| moe.streamed_overhead_delta_bytes)
+    } else {
+        0
+    };
+    let streamed_floor = model
+        .moe
+        .as_ref()
+        .filter(|m| m.is_bank_streamed())
+        .map_or(0, |moe| {
+            moe.selected_experts
+                .min(moe.routed_experts)
+                .saturating_mul(moe.expert_bytes)
+                .max(moe.min_streamed_bank_bytes)
+        });
+    let single_gpu_fits = rank0
+        .effective_vram_bytes(is_bank_streamed, streamed_overhead_delta)
+        .is_some_and(|rank0_vram| {
+            vram_weights
+                .checked_add(target_kv_budget_bytes)
+                .and_then(|v| v.checked_add(model.rank0_unsharded_kv_bytes))
+                .and_then(|v| v.checked_add(streamed_floor))
+                .is_some_and(|need| need <= rank0_vram)
+        });
     let single_gpu_decode_seconds =
         roofline_seconds(dec_bytes, dec_flops, 1, rank0) + rank0.launch_overhead_seconds;
     let single_gpu_prefill_seconds =
@@ -2609,6 +2826,7 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
             model_weight_bytes: input.model.resident_weight_bytes(),
             target_kv_budget_bytes: input.target_kv_budget_bytes,
             candidates_evaluated: 0,
+            shortage: None,
         });
     };
     if !input.model.weight_bytes_per_elem.is_finite() || input.model.weight_bytes_per_elem <= 0.0 {
@@ -2616,6 +2834,7 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
             model_weight_bytes: input.model.resident_weight_bytes(),
             target_kv_budget_bytes: input.target_kv_budget_bytes,
             candidates_evaluated: 0,
+            shortage: None,
         });
     }
 
@@ -2631,6 +2850,7 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
             model_weight_bytes: input.model.resident_weight_bytes(),
             target_kv_budget_bytes: input.target_kv_budget_bytes,
             candidates_evaluated: 0,
+            shortage: None,
         });
     };
     let ref_be = break_even_single(
@@ -2646,6 +2866,7 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
     // 2. Evaluate all singletons (ordered fastest-first) plus all multi-device
     //    groups that have an exact measured LinkCurve in `input.group_links`.
     let mut best: Option<(f64, PlacementPlan)> = None;
+    let mut closest_shortage: Option<PlacementShortage> = None;
     let mut candidates_evaluated = 0usize;
 
     let mut consider = |candidate: &[usize], link: Option<&LinkCurve>| {
@@ -2658,6 +2879,7 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
             norm_pre,
             ref_decode,
             ref_prefill,
+            &mut closest_shortage,
         ) else {
             return;
         };
@@ -2694,6 +2916,7 @@ pub fn solve_placement(input: &PlacementInput) -> Result<PlacementPlan, Placemen
             model_weight_bytes: input.model.resident_weight_bytes(),
             target_kv_budget_bytes: input.target_kv_budget_bytes,
             candidates_evaluated,
+            shortage: closest_shortage,
         })
 }
 
@@ -2851,8 +3074,10 @@ pub fn price_expert_owned(
         .activation_bytes_per_elem
         .max(EXPERT_OWNED_WIRE_BYTES_PER_ELEM);
 
+    let shared_replicated = moe.latent_width > 0;
+    let ar_width = moe.ep_allreduce_width(model.hidden);
     let rank_decode_layer_s = |r: usize, x: u64| -> f64 {
-        let has_shared = shared_owner == Some(r) && shared_bytes > 0.0;
+        let has_shared = (shared_replicated || shared_owner == Some(r)) && shared_bytes > 0.0;
         let bytes = x as f64 * expert_bytes + if has_shared { shared_bytes } else { 0.0 };
         let flops = x as f64 * expert_flops + if has_shared { shared_flops } else { 0.0 };
         roofline_seconds(bytes, flops, 1, active_caps[r])
@@ -2917,7 +3142,7 @@ pub fn price_expert_owned(
 
     let decode_compute_seconds = layers * expected_layer_dec_s;
     let decode_allreduce_seconds =
-        layers * link.allreduce_rows_seconds(1, model.hidden, wire_bytes);
+        layers * link.allreduce_rows_seconds(1, ar_width, wire_bytes);
 
     // 2. Prefill (M = prefill_rows): under independent rows with uniform
     //    distinct-top-K routing, each owned expert sees X ~ Binomial(M, K / E):
@@ -2936,7 +3161,7 @@ pub fn price_expert_owned(
             let e_r = expert_ranges[r].len() as f64;
             let active_experts_r = e_r * prob_touched;
             let padded_tokens_r = e_r * padded_rows_per_expert;
-            let has_shared = shared_owner == Some(r) && shared_bytes > 0.0;
+            let has_shared = (shared_replicated || shared_owner == Some(r)) && shared_bytes > 0.0;
             let bytes_r =
                 active_experts_r * expert_bytes + if has_shared { shared_bytes } else { 0.0 };
             let flops_r = padded_tokens_r * expert_flops
@@ -2953,7 +3178,7 @@ pub fn price_expert_owned(
 
     let prefill_compute_seconds = layers * layer_pre_s;
     let prefill_allreduce_seconds =
-        layers * link.allreduce_rows_seconds(prefill_rows, model.hidden, wire_bytes);
+        layers * link.allreduce_rows_seconds(prefill_rows, ar_width, wire_bytes);
 
     ExpertOwnedPrice {
         decode_compute_seconds,
@@ -2984,6 +3209,7 @@ fn partition_aligned_axis(total: u64, weights: &[u64], align: u64) -> Option<Vec
 enum ExpertCandidateMode {
     DefaultOrFeatureSplit,
     ExpertOwned { shared_owner: Option<usize> },
+    StreamedEp { shared_owner: Option<usize> },
 }
 
 /// Price extra `(decode_miss_seconds, prefill_miss_seconds)` incurred when a
@@ -3107,6 +3333,22 @@ fn price_streamed_moe_misses(
     (layers * expected_layer_dec_miss, layers * layer_pre_miss)
 }
 
+fn record_shortage(best: &mut Option<PlacementShortage>, cand: PlacementShortage) {
+    let take = match best {
+        None => true,
+        Some(prev) => {
+            cand.max_rank_deficit_bytes < prev.max_rank_deficit_bytes
+                || (cand.max_rank_deficit_bytes == prev.max_rank_deficit_bytes
+                    && (cand.active_devices.len() > prev.active_devices.len()
+                        || (cand.active_devices.len() == prev.active_devices.len()
+                            && cand.total_required_bytes < prev.total_required_bytes)))
+        }
+    };
+    if take {
+        *best = Some(cand);
+    }
+}
+
 /// Build the actual aligned per-rank allocation for one candidate group,
 /// evaluating recurrent sharding (`Replicated` vs `Sharded`), MoE residency
 /// (resident vs bank-streamed when `allow_streamed_experts` is enabled), and
@@ -3114,6 +3356,7 @@ fn price_streamed_moe_misses(
 /// against identical `ref_decode`/`ref_prefill` denominators and per-rank VRAM
 /// feasibility. Returns `None` if ANY rank's mandatory weights + KV exceed its
 /// `vram_available_bytes` (never hides a deficit via `saturating_sub`).
+#[allow(clippy::too_many_arguments)]
 fn evaluate_candidate(
     input: &PlacementInput,
     active_devices: &[usize],
@@ -3122,6 +3365,7 @@ fn evaluate_candidate(
     norm_pre: f64,
     ref_decode: f64,
     ref_prefill: f64,
+    closest_shortage: &mut Option<PlacementShortage>,
 ) -> Option<(f64, PlacementPlan)> {
     let forced_streamed = input.model.moe.as_ref().is_some_and(|m| m.streamed_experts);
     let allow_streamed = input
@@ -3142,6 +3386,7 @@ fn evaluate_candidate(
             norm_pre,
             ref_decode,
             ref_prefill,
+            closest_shortage,
         )
     };
     if !allow_streamed {
@@ -3165,6 +3410,7 @@ fn evaluate_candidate(
         norm_pre,
         ref_decode,
         ref_prefill,
+        closest_shortage,
     );
     match (resident, streamed) {
         (Some(res), Some(str_)) => {
@@ -3189,6 +3435,7 @@ fn evaluate_candidate_for_residency(
     norm_pre: f64,
     ref_decode: f64,
     ref_prefill: f64,
+    closest_shortage: &mut Option<PlacementShortage>,
 ) -> Option<(f64, PlacementPlan)> {
     let p = active_devices.len();
     let expert_owned_eligible = p >= 2
@@ -3197,14 +3444,68 @@ fn evaluate_candidate_for_residency(
             .moe
             .as_ref()
             .is_some_and(|m| m.is_resident_moe() && m.routed_experts >= p as u64);
+    let streamed_shared_eligible = p >= 2
+        && link.is_some()
+        && model.moe_shared_intermediate > 0
+        && model.moe.as_ref().is_some_and(MoeGeometry::is_bank_streamed);
     let recurrent_eligible = p > 1
         && link.is_some()
         && model
             .recurrent
             .as_ref()
             .is_some_and(|r| r.uniform && r.layers > 0);
+    let streamed_delta = model
+        .moe
+        .as_ref()
+        .map_or(0, |moe| moe.streamed_overhead_delta_bytes);
 
-    let eval_for_recurrent = |shard_recurrent: bool| -> Option<(f64, PlacementPlan)> {
+    let mut eval_for_recurrent = |shard_recurrent: bool| -> Option<(f64, PlacementPlan)> {
+        if streamed_shared_eligible {
+            let mut best_streamed: Option<(f64, u64, PlacementPlan)> = None;
+            for owner in 0..p {
+                let cand = evaluate_candidate_with_modes(
+                    input,
+                    model,
+                    active_devices,
+                    link,
+                    norm_dec,
+                    norm_pre,
+                    ref_decode,
+                    ref_prefill,
+                    shard_recurrent,
+                    ExpertCandidateMode::StreamedEp {
+                        shared_owner: Some(owner),
+                    },
+                    closest_shortage,
+                );
+                if let Some((score, plan)) = cand {
+                    let min_spare = (0..p)
+                        .map(|r| {
+                            let cap = input.devices[active_devices[r]]
+                                .effective_vram_bytes(true, streamed_delta)
+                                .unwrap_or(0);
+                            let used = plan.device_weight_bytes[r]
+                                .saturating_add(plan.device_kv_bytes[r])
+                                .saturating_add(plan.device_overlap_bytes[r]);
+                            cap.saturating_sub(used)
+                        })
+                        .min()
+                        .unwrap_or(0);
+                    let take = match &best_streamed {
+                        None => true,
+                        Some((best_s, best_min_spare, _)) => {
+                            score < *best_s - 1e-12
+                                || ((score - *best_s).abs() <= 1e-12
+                                    && min_spare > *best_min_spare)
+                        }
+                    };
+                    if take {
+                        best_streamed = Some((score, min_spare, plan));
+                    }
+                }
+            }
+            return best_streamed.map(|(score, _, plan)| (score, plan));
+        }
         let mut best_eo: Option<(f64, PlacementPlan)> = None;
         if expert_owned_eligible {
             let owners: Vec<Option<usize>> = if model.moe_shared_intermediate > 0 {
@@ -3224,6 +3525,7 @@ fn evaluate_candidate_for_residency(
                     ref_prefill,
                     shard_recurrent,
                     ExpertCandidateMode::ExpertOwned { shared_owner },
+                    closest_shortage,
                 );
                 if let Some(c) = cand {
                     let take = match &best_eo {
@@ -3251,6 +3553,7 @@ fn evaluate_candidate_for_residency(
             ref_prefill,
             shard_recurrent,
             ExpertCandidateMode::DefaultOrFeatureSplit,
+            closest_shortage,
         );
         match (best_eo, default_cand) {
             (Some(eo), Some(def)) => {
@@ -3373,9 +3676,10 @@ fn price_uniform_routed_moe(
         let wire_bytes = model
             .activation_bytes_per_elem
             .max(EXPERT_OWNED_WIRE_BYTES_PER_ELEM);
+        let ar_width = moe.ep_allreduce_width(model.hidden);
         (
-            layers * link.allreduce_rows_seconds(1, model.hidden, wire_bytes),
-            layers * link.allreduce_rows_seconds(prefill_rows, model.hidden, wire_bytes),
+            layers * link.allreduce_rows_seconds(1, ar_width, wire_bytes),
+            layers * link.allreduce_rows_seconds(prefill_rows, ar_width, wire_bytes),
         )
     } else {
         (0.0, 0.0)
@@ -3395,11 +3699,40 @@ fn evaluate_candidate_with_modes(
     ref_prefill: f64,
     shard_recurrent_mixers: bool,
     expert_mode: ExpertCandidateMode,
+    closest_shortage: &mut Option<PlacementShortage>,
 ) -> Option<(f64, PlacementPlan)> {
-    let active_caps: Vec<&DeviceCapability> = active_devices
-        .iter()
-        .map(|&i| &input.devices[i])
-        .collect();
+    let is_bank_streamed = model
+        .moe
+        .as_ref()
+        .is_some_and(MoeGeometry::is_bank_streamed);
+    let streamed_overhead_delta = if is_bank_streamed {
+        model
+            .moe
+            .as_ref()
+            .map_or(0, |moe| moe.streamed_overhead_delta_bytes)
+    } else {
+        0
+    };
+    let mut effective_caps_owned = Vec::with_capacity(active_devices.len());
+    let mut overhead_shortfall = Vec::with_capacity(active_devices.len());
+    for &i in active_devices {
+        let mut cap = input.devices[i].clone();
+        match cap.effective_vram_bytes(is_bank_streamed, streamed_overhead_delta) {
+            Some(vram) => {
+                cap.vram_available_bytes = vram;
+                overhead_shortfall.push(0);
+            }
+            None => {
+                overhead_shortfall.push(
+                    streamed_overhead_delta.saturating_sub(cap.vram_available_bytes),
+                );
+                cap.vram_available_bytes = 0;
+            }
+        }
+        cap.streamed_vram_available_bytes = None;
+        effective_caps_owned.push(cap);
+    }
+    let active_caps: Vec<&DeviceCapability> = effective_caps_owned.iter().collect();
     if !active_caps.iter().all(|d| d.is_valid())
         || link.is_some_and(|l| !l.is_valid())
         || !model.weight_bytes_per_elem.is_finite()
@@ -3447,7 +3780,26 @@ fn evaluate_candidate_with_modes(
             }
             Some((ranges, shared_owner))
         }
-        ExpertCandidateMode::DefaultOrFeatureSplit => None,
+        ExpertCandidateMode::DefaultOrFeatureSplit
+        | ExpertCandidateMode::StreamedEp { .. } => None,
+    };
+    let streamed_shared_owner = match expert_mode {
+        ExpertCandidateMode::StreamedEp { shared_owner } => {
+            if let Some(owner) = shared_owner {
+                if owner >= p {
+                    return None;
+                }
+            }
+            shared_owner
+        }
+        ExpertCandidateMode::DefaultOrFeatureSplit
+            if p > 1
+                && model.moe_shared_intermediate > 0
+                && model.moe.as_ref().is_some_and(MoeGeometry::is_bank_streamed) =>
+        {
+            Some(0)
+        }
+        _ => None,
     };
     let feature_split_partition = if expert_owned_partition.is_none() && p > 1 {
         model.moe.as_ref().and_then(|moe| {
@@ -3525,7 +3877,7 @@ fn evaluate_candidate_with_modes(
                 .len()
                 .checked_mul(model.moe_routed_weight_layers())?
                 .checked_mul(moe.expert_bytes)?;
-            let owned_shared = if shared_owner == Some(r) {
+            let owned_shared = if moe.latent_width > 0 || shared_owner == Some(r) {
                 shared_bytes_all_layers
             } else {
                 0
@@ -3563,9 +3915,10 @@ fn evaluate_candidate_with_modes(
                 (static_ffn_ranges[r].len() as f64 * ffn_col_bytes_all_layers).ceil() as u64;
             let owned_shared = if model.moe.is_some() && shared_bytes_all_layers > 0 {
                 if p > 1 && model.moe.as_ref().is_some_and(|m| m.is_bank_streamed()) {
-                    // Streamed EP (`MeshShardPlan::apply_streamed_bank`) pins
-                    // shared experts strictly to rank 0; ranks 1..P drop them.
-                    if r == 0 {
+                    // Streamed EP (`MeshShardPlan::apply_streamed_bank`) assigns
+                    // shared experts to `streamed_shared_owner`; non-owner ranks
+                    // drop them.
+                    if streamed_shared_owner == Some(r) {
                         shared_bytes_all_layers
                     } else {
                         0
@@ -3599,6 +3952,8 @@ fn evaluate_candidate_with_modes(
         };
         let lm_b = if model.tied_embeddings {
             0
+        } else if r == 0 && model.rank0_full_lm_head {
+            model.lm_head_bytes()
         } else {
             (vocab_placement.ranges[r].len() as f64
                 * model.hidden as f64
@@ -3635,10 +3990,12 @@ fn evaluate_candidate_with_modes(
                 .saturating_mul(moe.expert_bytes)
                 .max(moe.min_streamed_bank_bytes)
         });
-    let non_attn_plus_bank_floor: Vec<u64> = non_attn_weight_bytes
+    let mut non_attn_plus_bank_floor: Vec<u64> = non_attn_weight_bytes
         .iter()
         .map(|&w| w.checked_add(min_streamed_bank_bytes))
         .collect::<Option<Vec<_>>>()?;
+    non_attn_plus_bank_floor[0] =
+        non_attn_plus_bank_floor[0].checked_add(model.rank0_unsharded_kv_bytes)?;
 
     let (mut attention_placement, attn_weight_bytes) = solve_attention(
         &active_caps,
@@ -3646,22 +4003,63 @@ fn evaluate_candidate_with_modes(
         input.target_kv_budget_bytes,
         &non_attn_plus_bank_floor,
     )?;
+    attention_placement.kv_bytes_per_device[0] = attention_placement.kv_bytes_per_device[0]
+        .checked_add(model.rank0_unsharded_kv_bytes)?;
 
-    // 3. Per-rank mandatory VRAM feasibility gate (checked_sub: reject on any overflow).
+    // 3. Per-rank mandatory VRAM feasibility gate (reject on any overflow,
+    //    recording exact closest-to-fitting shortage for multi-GPU diagnostics).
     let mut base_rank_weight_bytes = Vec::with_capacity(p);
     let mut device_weight_bytes = Vec::with_capacity(p);
     let mut spare_vram_per_rank = Vec::with_capacity(p);
+    let mut total_required_bytes = 0u64;
+    let mut total_available_bytes = 0u64;
+    let mut max_rank_deficit = 0u64;
+    let mut limiting_r = 0usize;
+    let mut limiting_req = 0u64;
+    let mut limiting_avail = 0u64;
+    let mut infeasible = false;
     for r in 0..p {
         let base_w = non_attn_base_bytes[r].checked_add(attn_weight_bytes[r])?;
         let weight_bytes = non_attn_weight_bytes[r].checked_add(attn_weight_bytes[r])?;
+        let effective_vram = active_caps[r].vram_available_bytes;
         let mandatory = weight_bytes.checked_add(attention_placement.kv_bytes_per_device[r])?;
-        let spare = active_caps[r].vram_available_bytes.checked_sub(mandatory)?;
-        if spare < min_streamed_bank_bytes {
-            return None;
+        let required_with_floor = mandatory
+            .saturating_add(min_streamed_bank_bytes)
+            .saturating_add(overhead_shortfall[r]);
+        total_required_bytes = total_required_bytes.saturating_add(required_with_floor);
+        total_available_bytes = total_available_bytes.saturating_add(effective_vram);
+        let deficit = required_with_floor.saturating_sub(effective_vram);
+        if deficit > 0 || overhead_shortfall[r] > 0 {
+            infeasible = true;
+            let eff_deficit = deficit.max(1);
+            if eff_deficit > max_rank_deficit {
+                max_rank_deficit = eff_deficit;
+                limiting_r = r;
+                limiting_req = required_with_floor;
+                limiting_avail = effective_vram;
+            }
+        } else {
+            let spare = effective_vram - mandatory;
+            base_rank_weight_bytes.push(base_w);
+            device_weight_bytes.push(weight_bytes);
+            spare_vram_per_rank.push(spare);
         }
-        base_rank_weight_bytes.push(base_w);
-        device_weight_bytes.push(weight_bytes);
-        spare_vram_per_rank.push(spare);
+    }
+    if infeasible {
+        record_shortage(
+            closest_shortage,
+            PlacementShortage {
+                active_devices: active_devices.to_vec(),
+                streamed_experts: is_bank_streamed,
+                total_required_bytes,
+                total_available_bytes,
+                limiting_device: active_devices[limiting_r],
+                limiting_rank_required_bytes: limiting_req,
+                limiting_rank_available_bytes: limiting_avail,
+                max_rank_deficit_bytes: max_rank_deficit,
+            },
+        );
+        return None;
     }
 
     let mut be = match link {
@@ -3811,9 +4209,11 @@ fn evaluate_candidate_with_modes(
             })
             .collect();
         let extra_weight_bytes: u64 = need_extra_weights.iter().copied().sum();
-        let extra_kv_rank0 = input
+        let total_kv_rank0 = input
             .target_kv_budget_bytes
-            .saturating_sub(attention_placement.kv_bytes_per_device[0]);
+            .saturating_add(model.rank0_unsharded_kv_bytes);
+        let extra_kv_rank0 =
+            total_kv_rank0.saturating_sub(attention_placement.kv_bytes_per_device[0]);
         let rank0_can_hold_full_kv = remaining_spare[0]
             .checked_sub(need_extra_weights[0])
             .is_some_and(|rem| rem >= extra_kv_rank0);
@@ -3862,7 +4262,7 @@ fn evaluate_candidate_with_modes(
                             device_overlap_bytes[r].saturating_add(need_extra_weights[r]);
                     }
                     if fund_rank0_kv {
-                        attention_placement.kv_bytes_per_device[0] = input.target_kv_budget_bytes;
+                        attention_placement.kv_bytes_per_device[0] = total_kv_rank0;
                         full_kv_replicated_on_decode_rank = true;
                     }
                     spare_entries.push(SpareVramEntry::funded(
@@ -3978,10 +4378,11 @@ fn evaluate_candidate_with_modes(
                 .is_bank_streamed()
             {
                 // Streamed multi-GPU MoE executes as single-owner streamed EP
-                // (via `MeshShardPlan::apply_streamed_bank`) with rank 0 owning
-                // the shared expert and `1x [M, H]` ExactF32 AllReduce per layer.
+                // (via `MeshShardPlan::apply_streamed_bank`) with
+                // `streamed_shared_owner` owning the shared expert and
+                // `1x [M, H]` ExactF32 AllReduce per layer.
                 if let Some(ep_ranges) = partition_experts(moe.routed_experts, &workload_weights) {
-                    let shared_owner = (model.moe_shared_intermediate > 0).then_some(0);
+                    let shared_owner = streamed_shared_owner;
                     let eo = price_expert_owned(
                         model,
                         moe,
@@ -4138,11 +4539,14 @@ fn evaluate_candidate_with_modes(
             be.multi_gpu_prefill_seconds += pre_miss_s;
             // Price rank-0 single-GPU streaming miss on the same basis so
             // break_even reflects actual single-GPU streamed cost.
-            let rank0_raw_spare = active_caps[0].vram_available_bytes.saturating_sub(
-                model
-                    .resident_weight_bytes()
-                    .saturating_add(input.target_kv_budget_bytes),
-            );
+            let rank0_raw_spare = active_caps[0]
+                .vram_available_bytes
+                .saturating_sub(
+                    model
+                        .resident_weight_bytes()
+                        .saturating_add(input.target_kv_budget_bytes)
+                        .saturating_add(model.rank0_unsharded_kv_bytes),
+                );
             let rank0_spare = rank0_raw_spare
                 .saturating_sub(active_caps[0].elastic_bank_reserve_bytes)
                 .max(min_streamed_bank_bytes.min(rank0_raw_spare));
@@ -4274,6 +4678,7 @@ fn evaluate_candidate_with_modes(
             },
             expert_placement,
             streamed_experts: model.moe.as_ref().is_some_and(|m| m.streamed_experts),
+            streamed_shared_owner,
             device_weight_bytes,
             device_kv_bytes,
             device_overlap_bytes,
@@ -5627,14 +6032,22 @@ mod tests {
         ))
         .expect_err("model exceeding all devices must return Err(Infeasible)");
 
-        assert_eq!(
-            err,
+        match err {
             PlacementError::Infeasible {
-                model_weight_bytes: model.total_weight_bytes(),
-                target_kv_budget_bytes: 4 * GIB,
-                candidates_evaluated: 3, // 2 singletons + 1 measured pair
+                model_weight_bytes,
+                target_kv_budget_bytes,
+                candidates_evaluated,
+                shortage,
+            } => {
+                assert_eq!(model_weight_bytes, model.total_weight_bytes());
+                assert_eq!(target_kv_budget_bytes, 4 * GIB);
+                assert_eq!(candidates_evaluated, 3); // 2 singletons + 1 measured pair
+                let s = shortage.expect("infeasible placement must report closest shortage");
+                assert_eq!(s.active_devices, vec![0, 1]);
+                assert!(s.total_required_bytes > s.total_available_bytes);
+                assert!(s.max_rank_deficit_bytes > 0);
             }
-        );
+        }
     }
 
     /// Rank-local VRAM deficit on one GPU rejects that split/candidate instead
@@ -5707,14 +6120,21 @@ mod tests {
         })
         .expect_err("unmeasured 3-rank group must NOT be priced with a 2-rank curve");
 
-        assert_eq!(
-            err,
+        match err {
             PlacementError::Infeasible {
-                model_weight_bytes: model.total_weight_bytes(),
-                target_kv_budget_bytes: 4 * GIB,
-                candidates_evaluated: 4, // 3 singletons + 1 measured 2-rank group
+                model_weight_bytes,
+                target_kv_budget_bytes,
+                candidates_evaluated,
+                shortage,
+            } => {
+                assert_eq!(model_weight_bytes, model.total_weight_bytes());
+                assert_eq!(target_kv_budget_bytes, 4 * GIB);
+                assert_eq!(candidates_evaluated, 4); // 3 singletons + 1 measured 2-rank group
+                let s = shortage.expect("infeasible placement must report closest shortage");
+                assert_eq!(s.active_devices, vec![0, 1]);
+                assert!(s.max_rank_deficit_bytes > 0);
             }
-        );
+        }
 
         // Once [0, 1, 2] has its own measured curve, the 3-rank placement succeeds.
         group_links.insert(vec![0, 1, 2], host_staged_link());
@@ -5915,8 +6335,10 @@ mod tests {
             streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: false,
             min_streamed_bank_bytes: 0,
+            streamed_overhead_delta_bytes: 0,
             expert_matrices: 3,
             expert_intermediate_override: 0,
+            latent_width: 0,
         });
 
         // First compute exact mandatory bytes per rank on roomy 2x 32 GiB GPUs.
@@ -6003,8 +6425,10 @@ mod tests {
             streamed_transfer_bytes_per_sec: 0.0,
             feature_split_fidelity_excluded: false,
             min_streamed_bank_bytes: 0,
+            streamed_overhead_delta_bytes: 0,
             expert_matrices: 3,
             expert_intermediate_override: 0,
+            latent_width: 0,
         });
 
         let link = LinkCurve::two_regime(
@@ -6250,6 +6674,33 @@ mod tests {
     }
 
     #[test]
+    fn recurrent_partition_gives_every_rank_whole_value_head_groups() {
+        // GLM-5.3-Flash KDA: 64 grouped heads of width 128. The 256-column output
+        // packing alone allows 2-head steps, which split 5 ranks 14/14/12/12/12.
+        let heads = |ranks: usize| -> Vec<u64> {
+            partition_recurrent_heads(64, 64, 128, false, &vec![1; ranks], 256)
+                .unwrap()
+                .iter()
+                .map(|(_, v)| v.len())
+                .collect()
+        };
+        assert_eq!(heads(4), [16, 16, 16, 16]);
+        assert_eq!(heads(5), [16, 12, 12, 12, 12]);
+        assert_eq!(heads(6), [12, 12, 12, 12, 8, 8]);
+
+        // A stored plan with the old split is refused before any kernel is prepared.
+        let mut start = 0;
+        let stale: Vec<_> = [14, 14, 12, 12, 12]
+            .map(|n| {
+                let range = IndexRange::new(start, start + n);
+                start += n;
+                (range, range)
+            })
+            .to_vec();
+        assert!(validate_recurrent_head_partition(64, 64, 128, false, &stale, 5, 256).is_err());
+    }
+
+    #[test]
     fn recurrent_sharding_priced_by_link_economics() {
         // Qwen3.6-like hybrid recurrent model (30 GatedDelta layers, H=2048, NK=16, NV=32, W=128)
         // large enough to use 2x 5090 without full-model replication.
@@ -6259,6 +6710,8 @@ mod tests {
             key_heads: 16,
             value_heads: 32,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: true,
             uniform: true,
             total_sharded_weight_bytes: 30 * 25 * 1024 * 1024,
@@ -6371,6 +6824,8 @@ mod tests {
             key_heads: 12,
             value_heads: 12,
             width: 64,
+            value_width: None,
+            householder_steps: None,
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 30 * 16 * 1024 * 1024,
@@ -7235,6 +7690,8 @@ mod tests {
             key_heads: 16,
             value_heads: 32,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 1_400_000_000,
@@ -7293,6 +7750,8 @@ mod tests {
             key_heads: 16,
             value_heads: 48,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 1_200_000_000,
@@ -7450,6 +7909,8 @@ mod tests {
             key_heads: 16,
             value_heads: 32,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: true,
             uniform: true,
             total_sharded_weight_bytes: 24 * 32 * 1024 * 1024,
@@ -7521,6 +7982,8 @@ mod tests {
             key_heads: 16,
             value_heads: 64,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: true,
             uniform: true,
             total_sharded_weight_bytes: 48 * 60 * 1024 * 1024,
@@ -7928,6 +8391,8 @@ mod tests {
             key_heads: 16,
             value_heads: 32,
             width: 128,
+            value_width: None,
+            householder_steps: None,
             tiled: false,
             uniform: true,
             total_sharded_weight_bytes: 2 << 30,
@@ -8169,31 +8634,27 @@ mod tests {
             );
         }
 
-        // 2. With 6.48 GiB DSpark BF16 drafter on rank 0: 1 GPU and 2 GPUs cannot fit,
-        //    while 4 GPUs fit cleanly with rank 0 carrying shared experts + drafter and
-        //    ranks 1..P holding significantly lower non-banked weight floor (no shared/drafter).
+        // 2. With 6.48 GiB DSpark BF16 drafter on rank 0: 1 GPU cannot fit, while
+        //    multi-GPU streamed EP searches `streamed_shared_owner` across ranks so
+        //    the shared expert moves off heavy rank 0 onto a peer rank and fits cleanly.
         let drafter_bytes = 6_635 * MIB; // ~6.48 GiB
         let geom_with_draft = build_ergo_geom(drafter_bytes);
         assert!(
             solve_placement(&make_n_gpu_input(1, geom_with_draft.clone())).is_err(),
             "Ergo IQ2_XXS + DSpark must not fit on 1x RTX A4500"
         );
-        assert!(
-            solve_placement(&make_n_gpu_input(2, geom_with_draft.clone())).is_err(),
-            "Ergo IQ2_XXS + DSpark rank 0 exceeds 2x RTX A4500"
-        );
         let plan_4_draft = solve_placement(&make_n_gpu_input(4, geom_with_draft))
             .expect("Ergo IQ2_XXS + DSpark must fit across 4x RTX A4500 via streamed MoE");
         assert!(plan_4_draft.streamed_experts);
-        assert!(
-            plan_4_draft.active_devices.len() >= 3,
-            "expected >= 3 active GPUs with drafter, got {:?}",
-            plan_4_draft.active_devices
+        assert_ne!(
+            plan_4_draft.streamed_shared_owner,
+            Some(0),
+            "with a 6.48 GiB drafter on rank 0, streamed_shared_owner must move off rank 0"
         );
         assert!(
-            plan_4_draft.device_weight_bytes[0] > plan_4_draft.device_weight_bytes[1],
-            "rank 0 (shared + drafter) should carry more non-banked bytes than rank 1: {:?}",
-            plan_4_draft.device_weight_bytes
+            plan_4_draft.active_devices.len() >= 2,
+            "expected multi-GPU placement with drafter, got {:?}",
+            plan_4_draft.active_devices
         );
         for (r, &w) in plan_4_draft.device_weight_bytes.iter().enumerate() {
             let kv = plan_4_draft.device_kv_bytes[r];
@@ -8203,6 +8664,144 @@ mod tests {
                 rtx_a4500.vram_available_bytes
             );
         }
+    }
+
+    #[test]
+    fn ergo_1_1t_iq2_xxs_real_dims_2x_and_4x_20gb_streamed_shared_owner_and_full_lm_head() {
+        const MIB: u64 = 1024 * 1024;
+        // Exact real dimensions of `magnitudedev/Ergo-GGUF` (`Ergo-IQ2_XXS` +
+        // `Ergo-DSpark-BF16.gguf`) on 2x and 4x 20 GB GPUs (RTX A4500 / RTX 4000 Ada,
+        // ~20.82 GB available minus ~2.3 GB banked device overhead = ~18.52 GB net):
+        // D=8192, L=64 (1 dense F=32768 + 63 MoE), E=256, K=8, F_exp=4096,
+        // S=8192 (plain 2-matrix, ~8.72 GB), vocab=262144 (~2.22 GB embed + 2.22 GB
+        // untied lm_head), Q=64, KV=8, head_dim=128 (~9.97 GB attn), non-routed
+        // ~1.03 B/elem (FP8 + E8M0), router/norms ~0.80 GB, bank floor ~2.4 GB.
+        let net_vram = 18_520 * MIB;
+        let gpu_20gb = DeviceCapability::measured(360e9, 47e12, net_vram, 25e-6);
+        let pcie_p2p = LinkCurve::single_regime(InterconnectKind::PcieP2p, 12e-6, 14e9, 20e-6);
+
+        let build_real_ergo = |with_dspark: bool| -> ModelGeometry {
+            let mut g = ModelGeometry::dense(8192, 32768, 8, 64, 64, 262_144, 1.03125, 256);
+            g.head_dim = Some(128);
+            g.dense_ffn_layers = Some(1);
+            g.ffn_matrices = 2;
+            g.moe_shared_intermediate = 8192;
+            g.moe_shared_matrices = 2;
+            g.extra_replicated_weight_bytes = 803 * MIB;
+            if with_dspark {
+                // Q8_0 narrowed DSpark weights + unsharded rank-0 head_state + full Target::Output.
+                g.rank0_auxiliary_weight_bytes = 3_200 * MIB;
+                g.rank0_full_lm_head = true;
+                g.rank0_unsharded_kv_bytes = 128 * MIB;
+            }
+            let mut moe = MoeGeometry::resident(256, 8, 8192, 4096, 0.27);
+            moe.expert_matrices = 2;
+            moe.expert_intermediate_override = 4096;
+            moe.expert_bytes = 17_300_000;
+            moe.allow_streamed_experts = true;
+            moe.streamed_transfer_bytes_per_sec = 12e9;
+            moe.min_streamed_bank_bytes = 2_400 * MIB;
+            g.moe = Some(moe);
+            g
+        };
+
+        let make_input = |n: usize, model: ModelGeometry| -> PlacementInput {
+            let devices = vec![gpu_20gb.clone(); n];
+            let mut group_links = BTreeMap::new();
+            for k in 2..=n {
+                group_links.insert((0..k).collect(), pcie_p2p);
+            }
+            PlacementInput {
+                devices,
+                group_links,
+                model,
+                target_kv_budget_bytes: 1_024 * MIB,
+                workload: WorkloadPrior::interactive(512),
+            }
+        };
+
+        // 1. 2x 20 GB without DSpark: accurate `min_streamed_bank_bytes` forces
+        //    `solve_attention` to shift KV/Q heads off shared-owning rank 0 so both
+        //    ranks fit with room for the streamed bank floor (preventing #412's
+        //    21,309,475,780 > 20,824,129,536 failure).
+        let plan_2_plain = solve_placement(&make_input(2, build_real_ergo(false)))
+            .expect("real Ergo IQ2_XXS without drafter must fit on 2x 20 GB GPUs");
+        assert!(plan_2_plain.streamed_experts);
+        assert_eq!(plan_2_plain.active_devices.len(), 2);
+        let shared_r = plan_2_plain.streamed_shared_owner.expect("streamed shared owner");
+        let peer_r = 1 - shared_r;
+        assert!(
+            plan_2_plain.sublayers.attention.shifted_for_vram,
+            "2x 20 GB Ergo must shift attention/KV heads off the shared-owning rank"
+        );
+        assert!(
+            plan_2_plain.sublayers.attention.kv_head_ranges[shared_r].len()
+                < plan_2_plain.sublayers.attention.kv_head_ranges[peer_r].len(),
+            "shared-owning rank {shared_r} must hold fewer KV heads than peer {peer_r}: {:?}",
+            plan_2_plain.sublayers.attention.kv_head_ranges
+        );
+
+        // 2. 4x 20 GB WITH DSpark: rank 0 carries DSpark + full lm_head + head_state,
+        //    so `streamed_shared_owner` must move off rank 0 onto a peer rank!
+        let geom_dspark = build_real_ergo(true);
+        let plan_4_dspark = solve_placement(&make_input(4, geom_dspark.clone()))
+            .expect("real Ergo IQ2_XXS + DSpark must fit on 4x 20 GB GPUs");
+        assert!(plan_4_dspark.streamed_experts);
+        assert_ne!(
+            plan_4_dspark.streamed_shared_owner,
+            Some(0),
+            "4x 20 GB Ergo + DSpark must place shared expert off rank 0, got {:?}",
+            plan_4_dspark.streamed_shared_owner
+        );
+        // Verify rank 0 holds full `rank0_unsharded_kv_bytes` on top of its target KV share.
+        let sum_kv: u64 = plan_4_dspark.device_kv_bytes.iter().copied().sum();
+        assert!(
+            sum_kv >= 1_024 * MIB + 128 * MIB,
+            "total KV across ranks ({sum_kv}) must preserve full target KV + rank0_unsharded_kv_bytes"
+        );
+        assert!(
+            plan_4_dspark.device_kv_bytes[0] >= 128 * MIB,
+            "rank 0 KV ({}) must include full rank0_unsharded_kv_bytes",
+            plan_4_dspark.device_kv_bytes[0]
+        );
+        // Verify rank 0 was charged full `lm_head_bytes()` (not 1/P).
+        let mut geom_no_full_lm = geom_dspark.clone();
+        geom_no_full_lm.rank0_full_lm_head = false;
+        let plan_4_sharded_lm = solve_placement(&make_input(4, geom_no_full_lm))
+            .expect("4x 20 GB Ergo with sharded lm_head");
+        if plan_4_dspark.active_devices.len() == plan_4_sharded_lm.active_devices.len()
+            && plan_4_dspark.sublayers.attention.kv_head_ranges[0]
+                == plan_4_sharded_lm.sublayers.attention.kv_head_ranges[0]
+        {
+            assert!(
+                plan_4_dspark.device_weight_bytes[0] > plan_4_sharded_lm.device_weight_bytes[0],
+                "rank0_full_lm_head must charge full Target::Output on rank 0"
+            );
+        }
+
+        // 3. 2x 20 GB WITH DSpark: total mandatory demand (~35.8 GiB) genuinely
+        //    exceeds 2x net 20 GB VRAM, so placement rejects cleanly instead of
+        //    overcommitting rank 0; on 2x 24 GB GPUs (~21.5 GiB net each), moving
+        //    shared expert to rank 1 balances rank 0 (DSpark + full lm_head) against
+        //    rank 1 (shared expert) so 2 GPUs fit cleanly!
+        assert!(
+            solve_placement(&make_input(2, geom_dspark.clone())).is_err(),
+            "2x 20 GB Ergo + DSpark genuinely exceeds aggregate 2-GPU VRAM and must reject cleanly"
+        );
+        let gpu_24gb = DeviceCapability::measured(900e9, 100e12, 22_000 * MIB, 15e-6);
+        let mut links_2 = BTreeMap::new();
+        links_2.insert(vec![0, 1], pcie_p2p);
+        let plan_2x24_dspark = solve_placement(&PlacementInput {
+            devices: vec![gpu_24gb.clone(), gpu_24gb],
+            group_links: links_2,
+            model: geom_dspark,
+            target_kv_budget_bytes: 1_024 * MIB,
+            workload: WorkloadPrior::interactive(512),
+        })
+        .expect("real Ergo IQ2_XXS + DSpark must fit on 2x 24 GB GPUs with shared_owner = 1");
+        assert!(plan_2x24_dspark.streamed_experts);
+        assert_eq!(plan_2x24_dspark.active_devices.len(), 2);
+        assert_eq!(plan_2x24_dspark.streamed_shared_owner, Some(1));
     }
 
     #[test]
@@ -8222,8 +8821,10 @@ mod tests {
             streamed_transfer_bytes_per_sec: 16e9,
             feature_split_fidelity_excluded: false,
             min_streamed_bank_bytes: 256 * MIB,
+            streamed_overhead_delta_bytes: 0,
             expert_matrices: 3,
             expert_intermediate_override: 0,
+            latent_width: 0,
         });
         let gpu_no_reserve = DeviceCapability::measured(900e9, 150e12, 16 * GIB, 10e-6);
         let gpu_with_reserve = gpu_no_reserve.clone().with_elastic_bank_reserve(2 * GIB);
@@ -8254,5 +8855,129 @@ mod tests {
             with_res.break_even.multi_gpu_decode_seconds,
             no_res.break_even.multi_gpu_decode_seconds,
         );
+    }
+
+    /// Issue #453 follow-up regression (`2x RTX 3060 Ti 8 GB`, Qwen4-35B-A3B-scale
+    /// streamed MoE + separate drafter):
+    /// 1. When `banked_overhead < resident_overhead`, attaching exact per-rank
+    ///    `streamed_vram_available_bytes` (> `vram_available_bytes`) admits `P = 2`
+    ///    streamed EP without clamping up to `resident_overhead` (while resident
+    ///    candidates still enforce `vram_available_bytes`).
+    /// 2. When even `2x 8 GB` is slightly short on rank 0, `PlacementError::Infeasible`
+    ///    reports the multi-GPU `[0, 1]` `PlacementShortage` (with bottleneck rank 0),
+    ///    never the far larger single-GPU `[0]` deficit.
+    #[test]
+    fn two_x_8gb_streamed_moe_honors_lower_banked_overhead_and_reports_multigpu_shortage() {
+        const MIB: u64 = 1 << 20;
+        let mut model = ModelGeometry::dense(2048, 0, 2, 16, 40, 248_320, 0.45, 256);
+        model.head_dim = Some(256);
+        model.moe_shared_intermediate = 512;
+        model.rank0_auxiliary_weight_bytes = 660 * MIB;
+        model.rank0_full_lm_head = true;
+        model.rank0_unsharded_kv_bytes = 256 * MIB;
+        let mut moe = MoeGeometry::resident(256, 8, 2048, 512, 0.31);
+        moe.allow_streamed_experts = true;
+        moe.min_streamed_bank_bytes = 1_536 * MIB;
+        model.moe = Some(moe);
+
+        let kv_budget = 6 * GIB; // ~3 GiB per GPU + 256 MiB head KV on rank 0
+        let raw_vram = 8_084_258_816u64; // RTX 3060 Ti 8 GB usable VRAM
+        let resident_oh = 1_800 * MIB;
+        let banked_oh = 1_200 * MIB; // strictly lower than resident_oh
+
+        // Without exact `streamed_vram_available_bytes`, deducting `resident_oh`
+        // overflows rank 0; with `streamed_vram_available_bytes` reflecting
+        // `raw_vram - banked_oh`, `P = 2` streamed EP succeeds cleanly.
+        let gpu_clamped = DeviceCapability::measured(448e9, 16e12, raw_vram - resident_oh, 15e-6);
+        let gpu_exact = gpu_clamped
+            .clone()
+            .with_streamed_vram_available(raw_vram - banked_oh);
+        let link = host_staged_link();
+
+        assert!(
+            solve_placement(&PlacementInput::two_device(
+                [gpu_clamped.clone(), gpu_clamped.clone()],
+                link,
+                model.clone(),
+                kv_budget,
+                WorkloadPrior::interactive(512),
+            ))
+            .is_err(),
+            "clamped resident overhead must be too tight on 2x 8 GB to exercise streamed_vram_available_bytes"
+        );
+
+        let plan = solve_placement(&PlacementInput::two_device(
+            [gpu_exact.clone(), gpu_exact],
+            link,
+            model.clone(),
+            kv_budget,
+            WorkloadPrior::interactive(512),
+        ))
+        .expect("2x 8 GB streamed MoE must succeed when banked overhead is below resident overhead");
+        assert_eq!(plan.active_devices, vec![0, 1]);
+        assert!(plan.streamed_experts);
+        assert!(
+            plan.device_weight_bytes[0] + plan.device_kv_bytes[0] + 1_536 * MIB
+                <= raw_vram - banked_oh
+        );
+
+        // Resident-only (`allow_streamed_experts = false`) must still enforce `vram_available_bytes`
+        // and refuse even with `streamed_vram_available_bytes` set.
+        let mut resident_only = model.clone();
+        resident_only.moe.as_mut().unwrap().allow_streamed_experts = false;
+        let res_err = solve_placement(&PlacementInput::two_device(
+            [
+                gpu_clamped
+                    .clone()
+                    .with_streamed_vram_available(raw_vram - banked_oh),
+                gpu_clamped
+                    .clone()
+                    .with_streamed_vram_available(raw_vram - banked_oh),
+            ],
+            link,
+            resident_only,
+            kv_budget,
+            WorkloadPrior::interactive(512),
+        ))
+        .expect_err("resident-only must ignore streamed_vram_available_bytes");
+        assert!(matches!(res_err, PlacementError::Infeasible { .. }));
+
+        // Tightening both GPUs so rank 0 overflows by ~256 MiB must surface the
+        // 2-GPU `[0, 1]` shortage (NOT the multi-GiB single-GPU `[0]` shortage).
+        let tight_streamed_vram = (plan.device_weight_bytes[0]
+            + plan.device_kv_bytes[0]
+            + 1_536 * MIB)
+            .saturating_sub(256 * MIB);
+        let gpu_tight = gpu_clamped
+            .clone()
+            .with_streamed_vram_available(tight_streamed_vram);
+        let err = solve_placement(&PlacementInput::two_device(
+            [gpu_tight.clone(), gpu_tight],
+            link,
+            model,
+            kv_budget,
+            WorkloadPrior::interactive(512),
+        ))
+        .expect_err("tight 2x 8 GB exceeding rank 0 by 256 MiB must be infeasible");
+        match err {
+            PlacementError::Infeasible {
+                shortage: Some(s),
+                ..
+            } => {
+                assert_eq!(
+                    s.active_devices,
+                    vec![0, 1],
+                    "closest infeasible candidate must be the 2-GPU split, not single GPU"
+                );
+                assert!(s.streamed_experts);
+                assert_eq!(s.limiting_device, 0);
+                assert!(
+                    s.max_rank_deficit_bytes <= 512 * MIB,
+                    "2-GPU deficit ({}) must reflect the small rank-0 overflow, not a multi-GiB single-GPU deficit",
+                    s.max_rank_deficit_bytes
+                );
+            }
+            other => panic!("expected Infeasible with Some(PlacementShortage), got {other:?}"),
+        }
     }
 }

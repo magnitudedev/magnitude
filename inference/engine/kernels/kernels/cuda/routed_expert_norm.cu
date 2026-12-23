@@ -5,6 +5,7 @@
 // Pass 1 caches the widened row in registers so Pass 2 avoids re-reading it.
 #include "lib/core/activation.cuh"
 #include "lib/core/reduce.cuh"
+#include "lib/streaming/control.cuh"
 
 using element::u64;
 using element::u8;
@@ -24,14 +25,23 @@ extern "C" __global__ void routed_expert_norm(SEISMIC_KERNEL_PARAMS) {
     if (used_blocks <= 0 || b >= static_cast<u64>(used_blocks)) {
         return;
     }
+    const int *experts = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_EXPERTS));
+    const int e = experts[b * SEISMIC_EXPERTS_STRIDE_0];
+    if (SEISMIC_DIM_X > 0ull) {
+        const int *map = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_MAP));
+        const int *step = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_STEP));
+        if (e < 0 || static_cast<u64>(e) >= SEISMIC_DIM_X
+            || streaming_held_input(map + static_cast<u64>(e) * SEISMIC_MAP_STRIDE_0, SEISMIC_MAP_STRIDE_1,
+                   streaming_step(step, SEISMIC_STEP_STRIDE_0)) == -1) {
+            return;
+        }
+    }
     const u64 t = blockIdx.x;
     const u64 width = SEISMIC_DIM_H;
     const u64 width4 = width & ~3ull;
     const u64 step4 = static_cast<u64>(blockDim.x) * 4ull;
     const u64 base4 = static_cast<u64>(threadIdx.x) * 4ull;
     const auto result = SEISMIC_OUT_RESULT.offset(b * SEISMIC_RESULT_STRIDE_0 + t * SEISMIC_RESULT_STRIDE_1);
-    const int *experts = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_EXPERTS));
-    const int e = experts[b * SEISMIC_EXPERTS_STRIDE_0];
     if (e < 0 || static_cast<u64>(e) >= SEISMIC_DIM_E) {
         const bool out_vec = SEISMIC_RESULT_STRIDE_2 == 1ull &&
                              (reinterpret_cast<u64>(result.stored(0)) & (4ull * ResultElem::bytes - 1ull)) == 0ull;

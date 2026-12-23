@@ -13,6 +13,7 @@ const run = Effect.gen(function* () {
     ),
   )
   const dryRun = yield* Config.boolean("MAGNITUDE_SYNC_DRY_RUN").pipe(Config.withDefault(false))
+  const deployHookUrl = (yield* Config.string("MAGNITUDE_LANDING_DEPLOY_HOOK").pipe(Config.withDefault(""))).trim()
   const signing = yield* windowsSigning.pipe(
     Effect.mapError(error => new SyncInstallationScriptsError({ message: error.message })),
   )
@@ -35,6 +36,7 @@ const run = Effect.gen(function* () {
       }
       : {}),
     push: !dryRun,
+    ...(deployHookUrl ? { deployHookUrl } : {}),
   })
   yield* Effect.logInfo("Installation scripts sync finished", { ...result, dryRun, signedPowershell: signing.mode === "artifact-signing" })
 })

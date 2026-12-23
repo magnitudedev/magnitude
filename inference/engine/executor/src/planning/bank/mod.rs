@@ -634,6 +634,25 @@ impl ExpertBankPlan {
     }
 }
 
+/// Select the GGUF artifact storing a banked `WeightPlan` from its planned
+/// `ArtifactComponentKind` — single owner across bank storage lookup,
+/// expert output norm reads, home imports, and bulk whole-bank imports.
+pub(crate) fn banked_weight_artifact<'a>(
+    weight: &WeightPlan,
+    target: &'a magnitude_artifacts::gguf::GgufArtifact,
+    draft: Option<&'a magnitude_artifacts::gguf::GgufArtifact>,
+) -> Result<&'a magnitude_artifacts::gguf::GgufArtifact, &'static str> {
+    match weight.component.kind {
+        crate::planning::ArtifactComponentKind::Target => Ok(target),
+        crate::planning::ArtifactComponentKind::Draft => {
+            draft.ok_or("a banked draft layer has no draft artifact")
+        }
+        crate::planning::ArtifactComponentKind::Projector => {
+            Err("a banked layer cannot come from a projector artifact")
+        }
+    }
+}
+
 impl ExpertBankPlan {
     /// Where each physical expert stack is stored in `artifact`, in
     /// physical-stack order (`0..num_stacks`), one of each routed tensor of
@@ -648,14 +667,9 @@ impl ExpertBankPlan {
     ) -> Result<Vec<RecordTensors<StoredStack>>, String> {
         self.stacks()
             .map(|layer| {
-                let source_artifact = match layer.scope {
-                    WeightScope::DraftSublayer(_) => {
-                        draft.ok_or("a banked draft layer has no draft artifact")?
-                    }
-                    _ => artifact,
-                };
                 let record = &self.groups()[layer.group].record;
                 layer.resident.as_ref().try_map(|kind, weight| {
+                    let source_artifact = banked_weight_artifact(weight, artifact, draft)?;
                     let stored = crate::residency::Stored::from_gguf(source_artifact, &weight.descriptor)
                         .map_err(|error| error.to_string())?;
                     let name = &weight.descriptor.name;
@@ -1239,6 +1253,30 @@ impl ExpertBankPlan {
     /// distinct side queue (never enabled on single-queue Vulkan devices).
     pub fn tier_copy_dma(&self) -> bool {
         self.tiered() && self.backend.fills_beside_compute() && self.has_side_queue
+    }
+
+    /// Whether this bank plan ever launches `routed_round` on the device at
+    /// runtime (single owner consulted by both bank qualification and
+    /// residency):
+    /// - A whole bank (`self.whole()`) streams no scratch rounds.
+    /// - Under `tier_copy_dma`, `OnceStage::Fill` is replaced by async DMA
+    ///   (`native_target.rs`), and only CUDA launches non-spinning GPU
+    ///   `routed_round` (`PrefillConverter`); Vulkan repacks cold reads on the
+    ///   host into `HostTier` and never launches `routed_round`.
+    /// - Without `tier_copy_dma`, `OnceStage::Fill` (`fill_scratch`) launches
+    ///   `routed_round` during prefill.
+    pub fn launches_routed_round(&self) -> bool {
+        if self.whole() {
+            return false;
+        }
+        !self.tier_copy_dma() || self.backend == seismic::BackendName::Cuda
+    }
+
+    /// Whether this bank plan runs non-spinning GPU `routed_round`
+    /// (`PrefillConverter` on `NativeQueue::Fill`) alongside async
+    /// `tier_copy_dma`.
+    pub fn prefill_gpu_rounds(&self) -> bool {
+        self.tier_copy_dma() && self.launches_routed_round()
     }
 
     /// The slab regions of group `group`'s store, a record a slab: each
@@ -1889,6 +1927,45 @@ impl ExpertBankPlan {
             .ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 
+    /// The physical demand of the bank at its minimum floor (`slots == self.floor()`,
+    /// `host_slots == 0`): layout buffers (conveyor / scratch / lent records),
+    /// floor placed allocations, pooled records at `self.floor()`, shared
+    /// decode-stage buffer, slab address tables, and CPU site host staging.
+    pub fn floor_storage_demand(&self) -> Result<ClaimDemand, String> {
+        let (layout, floor) = (self.layout()?, self.placed_allocations(NonZeroU64::MIN)?);
+        let floor_pool = ClaimDemand {
+            device: self.resident_charge(self.floor())?,
+            ..ClaimDemand::default()
+        };
+        let shared_stage = ClaimDemand {
+            device: self.shared_decode_stage_bytes()?,
+            ..ClaimDemand::default()
+        };
+        let slab_tables = self.slab_table_demand()?;
+        let site_host = self.site_host_demand()?;
+        self.demand(layout.iter().chain(&floor))?
+            .checked_plus(floor_pool)
+            .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(slab_tables))
+            .and_then(|d| d.checked_plus(site_host))
+            .ok_or_else(|| "bank floor storage demand overflows".to_owned())
+    }
+
+    /// Mandatory allocation-store bytes required by this bank at its minimum floor
+    /// (`self.floor()`), matching the bank portion subtracted from
+    /// [`crate::AssessmentMemoryCharge::device_overhead_bytes`]: routes
+    /// [`Self::floor_storage_demand`] through [`crate::StoreDemands::from_claim_demand`]
+    /// so split discrete GPUs count device VRAM only while unified-memory devices
+    /// count the full unified store demand.
+    pub fn floor_allocation_bytes(
+        &self,
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+    ) -> Result<u64, String> {
+        let demand = self.floor_storage_demand()?;
+        Ok(crate::StoreDemands::from_claim_demand(topology, executor, demand)?.allocation_bytes())
+    }
+
     /// Per-group device `SlabTensor` address table bytes
     /// (`seismic::record_table_bytes(regions * slab_records(group))`).
     pub fn slab_table_device_allocations(&self) -> Result<Vec<u64>, String> {
@@ -2060,7 +2137,7 @@ impl ExpertBankPlan {
         let (selected, host, groups, _) = self.structured.into_parts();
         let structured = conveyor::Structured::new(selected, host, groups, layers, Some(window_slots), decode_rows)
             .expect("the layers keep the bank's lending");
-        let blocks = size_pool_blocks(structured.granules(), self.allocations)
+        let blocks = size_pool_blocks_for_structured(&structured, self.allocations)
             .expect("the layers size valid bank blocks");
         let residency = ResidencyOrder::default_for(
             structured.groups(),
@@ -2221,6 +2298,10 @@ impl ExpertBankPlan {
             demand,
             ClaimDemand { device: self.shared_decode_stage_bytes()?, ..ClaimDemand::default() },
         )?;
+        let demand = sub(
+            demand,
+            ClaimDemand { device: self.vram_stage_bytes()?, ..ClaimDemand::default() },
+        )?;
         let places_demand = self.places_storage_demand(places)?;
         let paths_demand = self.paths_layout_demand(paths)?;
         let pooled_demand = self.pooled_demand_at(slots, paths)?;
@@ -2228,16 +2309,48 @@ impl ExpertBankPlan {
             device: self.shared_decode_stage_bytes_at(self.whole_at(slots) || self.may_hold_homes())?,
             ..ClaimDemand::default()
         };
+        let vram_stage = ClaimDemand {
+            device: self.vram_stage_bytes_at(self.whole_at(slots) || self.resident)?,
+            ..ClaimDemand::default()
+        };
         demand
             .checked_plus(places_demand)
             .and_then(|d| d.checked_plus(paths_demand))
             .and_then(|d| d.checked_plus(pooled_demand))
             .and_then(|d| d.checked_plus(shared_stage))
+            .and_then(|d| d.checked_plus(vram_stage))
             .ok_or_else(|| "bank storage demand overflows".to_owned())
     }
 }
 
+/// Size each distinct granule's pool block under `allocations`, accounting for
+/// each pool's ceiling granule capacity across all member layers mapped to it
+/// (`seismic::block_bytes_for_capacity`).
+pub(super) fn size_pool_blocks_for_structured(
+    structured: &conveyor::Structured,
+    allocations: seismic::NativeAllocations,
+) -> Result<Vec<seismic::BlockSize>, String> {
+    let granules = structured.granules();
+    let mut per_pool_cap = vec![0u64; granules.len()];
+    for layer in structured.layers().iter() {
+        let pool = structured.group_pools()[layer.group];
+        per_pool_cap[pool] = per_pool_cap[pool].saturating_add(layer.experts);
+    }
+    granules
+        .iter()
+        .zip(per_pool_cap)
+        .map(|(&granule, cap)| {
+            seismic::block_bytes_for_capacity(
+                seismic::BlockSizing { granule, allocations },
+                Some(cap.max(1)),
+            )
+            .map_err(|error| format!("the bank's records pool blocks: {error:?}"))
+        })
+        .collect()
+}
+
 /// Size each distinct granule's pool block under `allocations`.
+#[cfg(test)]
 pub(super) fn size_pool_blocks(
     granules: &[u64],
     allocations: seismic::NativeAllocations,

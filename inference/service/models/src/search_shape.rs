@@ -56,7 +56,7 @@ pub trait CatalogFingerprints: Send + Sync {
 }
 
 /// What search shows of a repository's versions at a commit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SearchRecommendation {
     /// The version candidate inspection would recommend, or, when none fits, the smallest with
     /// its verdict.
@@ -74,6 +74,7 @@ pub trait RecommendedVersions: Send + Sync {
         &self,
         repository: String,
         commit: String,
+        background: bool,
     ) -> BoxFuture<'_, SearchRecommendation>;
 }
 
@@ -588,11 +589,16 @@ impl ManagedModelStore {
         let url = crate::preview::resolve_url(self.client.endpoint(), repository, commit, path)?;
         let range = format!("bytes=0-{}", SHAPE_PREFIX_BYTES - 1);
         let token = self.hub_token();
-        let (mut response, _) =
+        let (mut response, credentialed) =
             crate::preview::send_with_credential_fallback(token.as_deref(), || {
                 self.http.get(url.clone()).header(RANGE, &range)
             })
             .await?;
+        if let Some(refusal) =
+            crate::hugging_face::classify_hub_response_refusal(&response, credentialed)
+        {
+            return Err(crate::preview::hub_refusal_error(refusal));
+        }
         if !response.status().is_success() {
             return Err(InventoryError::Upstream(format!(
                 "GGUF prefix request returned HTTP {}",

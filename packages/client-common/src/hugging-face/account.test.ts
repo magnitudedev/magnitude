@@ -17,6 +17,8 @@ describe("Hugging Face account wording", () => {
       .toBe("Accept this model's terms on Hugging Face, then try again. Some models also need the author's approval.")
     expect(modelDownloadFailureMessage({ _tag: "ProxyAuthenticationRequired" }))
       .toContain("Proxy authentication required")
+    expect(modelDownloadFailureMessage({ _tag: "SourceAccessRefused", message: "This model is not available in your region." }))
+      .toBe("This model is not available in your region.")
     expect(huggingFaceAccessMessage("AcceptTerms")).not.toMatch(/HF_TOKEN/)
   })
 })

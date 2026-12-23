@@ -33,7 +33,7 @@ describe("desktop failure presentation", () => {
   it("marks a failed row with a labelled amber indicator instead of an alert", () => {
     const html = renderToStaticMarkup(<ModelLoadFailureIndicator failure={memory} />)
     expect(html).toContain('aria-label="Not enough memory right now"')
-    expect(html).toContain("text-amber-500")
+    expect(html).toContain("text-orange-500")
     expect(html).not.toMatch(/role="alert"|PRIVATE|bytes|32358673408/)
   })
   it("explains a load refused because the model does not fit, without retry advice", () => {
@@ -47,6 +47,8 @@ describe("desktop failure presentation", () => {
     expect(html).toContain("This model couldn’t start")
     expect(html).not.toContain("PRIVATE")
     expect(JSON.stringify(downloadNotice({ _tag: "Internal", message: "PRIVATE" }))).not.toContain("PRIVATE")
+    expect(downloadNotice({ _tag: "SourceAccessRefused", message: "This model is not available in your region." }))
+      .toEqual({ title: "This model isn’t available", description: "This model is not available in your region." })
     const rejection = new LocalModelMutationFailed({ code: "unknown", message: "PRIVATE", retryable: false })
     expect(JSON.stringify(modelCommandNotice({ operation: "remove", rejection: Option.some(rejection) }))).not.toContain("PRIVATE")
   })

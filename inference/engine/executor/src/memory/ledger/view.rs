@@ -220,6 +220,19 @@ impl Ledger {
         self.state().pool_releasing(PoolKey::of(class, self.rank))
     }
 
+    /// Whether `class`'s state pool currently holds at least one
+    /// `CacheKind::Prefix` entry whose per-byte [`Value`] yields to
+    /// `CacheKind::Bank`.
+    pub(crate) fn pool_prefix_yields_to_bank(&self, class: PoolClass) -> bool {
+        self.state().pool_prefix_yields_to_bank(PoolKey::of(class, self.rank))
+    }
+
+    /// Last published marginal `CacheKind::Bank` per-byte [`Value`] against
+    /// `CacheKind::Prefix`, if any.
+    pub(crate) fn bank_marginal_prefix_value(&self) -> Option<Value> {
+        self.state().bank_marginal_prefix
+    }
+
     /// Reconcile any unreleasable residual `releasing` bytes on `class`'s
     /// granule pool entry back into `allocated` (and spare pool granules) once
     /// its holder has finished shrinking and no asynchronous pool block drop is
@@ -281,6 +294,37 @@ impl Ledger {
             self.store.identity
         );
         classes
+    }
+
+    /// Pure read-only peek: whether an unanswered real shortage on this store
+    /// would yield `CacheKind::GraphSlots` or `CacheKind::Prefix`, preempt a
+    /// live request, or exhaust remaining cache without covering the deficit.
+    /// Never marks the reading answered or mutates ledger state.
+    pub fn shortage_would_evict_graph_slots_or_prefix(
+        &self,
+        evictable: &std::collections::BTreeSet<crate::operation::RequestId>,
+    ) -> bool {
+        let state = self.state();
+        let Some(folded) = state.folded.as_ref() else {
+            return false;
+        };
+        if folded.answered == Some(folded.read.at) {
+            return false;
+        }
+        let estimate = state.estimate_at(folded.read, self.rank);
+        let Some(cause) = shortage::cause(&estimate, state.boundary.harmed(), state.boundary.pressed()) else {
+            return false;
+        };
+        let need = shortage::lacks(&estimate, cause);
+        match state.plan_relief(
+            &self.store.identity,
+            need,
+            shortage::allows(cause, evictable),
+            super::admission::Frees::Room,
+        ) {
+            Some(plan) => plan.yields_graph_slots_or_prefix() || !plan.preempt().is_empty(),
+            None => true,
+        }
     }
 
     /// The store's real shortage at its latest reading and the response to

@@ -27,7 +27,7 @@ export interface ActivePlacementSummary {
 }
 
 function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDomainBarLayout; readonly sharePercent?: number }) {
-  const { domain, modelBytes, leftSegments, rightSegment, freeBytes } = layout
+  const { domain, modelBytes, leftSegments, rightSegment, freeBytes, limitOverlay } = layout
   const visibleLeft = leftSegments.filter(segment => segment.bytes > 0)
   const hasRight = rightSegment !== null && rightSegment.bytes > 0
   const flushRight = hasRight && visibleLeft.length > 0 && freeBytes === 0
@@ -43,15 +43,28 @@ function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDoma
           : <span>{formatMemoryCapacity(domain.totalBytes)} total</span>}
       </span>
     </div>
-    <div className="settings-memory-bar" aria-hidden="true">
-      {visibleLeft.map(segment => <span
-        key={segment.key}
-        className={`settings-memory-segment model ${segment.key}`}
-        style={{ width: `${segment.widthPercent}%` }}
-      />)}
-      {hasRight && <span
-        className={`settings-memory-segment other${flushRight ? " flush" : ""}`}
-        style={{ width: `${rightSegment.widthPercent}%` }}
+    <div className={`settings-memory-bar${limitOverlay ? " has-limit" : ""}`} aria-hidden="true">
+      <div className="settings-memory-bar-clip">
+        {visibleLeft.map(segment => <span
+          key={segment.key}
+          className={`settings-memory-segment model ${segment.key}`}
+          style={{ width: `${segment.widthPercent}%` }}
+        />)}
+        {hasRight && <span
+          className={`settings-memory-segment other${flushRight ? " flush" : ""}`}
+          style={{ width: `${rightSegment.widthPercent}%` }}
+        />}
+        {limitOverlay && limitOverlay.shadedWidthPct > 0 && <span
+          className="settings-memory-reserved"
+          style={{
+            left: `${limitOverlay.shadedLeftPct}%`,
+            width: `${limitOverlay.shadedWidthPct}%`,
+          }}
+        />}
+      </div>
+      {limitOverlay && <span
+        className="settings-memory-limit-tick"
+        style={{ left: `${limitOverlay.tickLeftPct}%` }}
       />}
     </div>
     <div className="settings-memory-legend">
@@ -68,6 +81,11 @@ function DomainMemoryBar({ layout, sharePercent }: { readonly layout: MemoryDoma
               <span aria-hidden="true" className="settings-memory-key free" />
               <span>Free</span>
               <strong data-memory-category="Free" data-bytes={freeBytes}>{formatMemoryCapacity(freeBytes)}</strong>
+            </span>}
+            {limitOverlay && <span className="settings-memory-item">
+              <span aria-hidden="true" className="settings-memory-key reserved" />
+              <span>Limit</span>
+              <strong data-memory-category="Limit" data-bytes={limitOverlay.limitBytes}>{formatMemoryCapacity(limitOverlay.limitBytes)}</strong>
             </span>}
             {rightSegment !== null && <span className="settings-memory-item">
               <span aria-hidden="true" className="settings-memory-key other" />

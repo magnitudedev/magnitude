@@ -136,14 +136,18 @@ impl Bounds {
 }
 
 /// Snapshot of an auxiliary host/device progress surface watched alongside
-/// exchange lanes and parks (e.g. a waiting `ResizeHandoff` or active
-/// `DecodeReactor` flights).
+/// exchange lanes and parks (e.g. a waiting `ResizeHandoff`, active
+/// `DecodeReactor` flights, or in-kernel prefill steps).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::experts) struct Progress {
     /// Progress token: while the probe returns `Some`, an unchanged token
-    /// past `bounds.lane.limit` trips the watchdog with `summary`.
+    /// past the probe's bound trips the watchdog with `summary`.
     pub token: u64,
     pub summary: String,
+    /// Optional lower bound on how long `token` may remain unchanged before
+    /// tripping (`bounds.lane.limit.max(floor)`). Used when a probe spans
+    /// GPU compute not priced by `Answers::longest`'s host I/O bound alone.
+    pub min_limit: Option<Duration>,
 }
 
 /// Auxiliary progress probe checked at every watchdog look.
@@ -343,6 +347,15 @@ impl Watch {
     fn look(&mut self, at: Instant, bounds: &Bounds) -> Option<String> {
         let Bounds { lane: Bound { limit, derivation }, volumes } = bounds;
         let (limit, volumes) = (*limit, *volumes);
+        // While a test starves the load's pulse (`Pulse::starve`), simulate a
+        // process the OS is not scheduling: do not credit host-active time or
+        // trip (which would abort mid-GPU-spin and wedge AGX) until starvation
+        // ends.
+        #[cfg(test)]
+        if self.tables.iter().any(|watched| watched.slots.is_starved()) {
+            self.clock.look(at, limit / 10, true);
+            return None;
+        }
         let (tables, ended, witnesses) = (&self.tables, &*self.ended, &self.witnesses);
         let looked = (self.reads)();
         let served = self.serving.look(&looked, volumes, at);
@@ -402,9 +415,10 @@ impl Watch {
                         entry.recorded = Some((progress.token, now, seen));
                     }
                     let (_, since, events) = entry.recorded.expect("probe state recorded above");
-                    if now - since >= limit {
+                    let probe_limit = progress.min_limit.map_or(limit, |floor| limit.max(floor));
+                    if now - since >= probe_limit {
                         let header = format!(
-                            "magnitude-engine: {} stalled without progress past its bound of {limit:?} ({derivation}).",
+                            "magnitude-engine: {} stalled without progress past its bound of {probe_limit:?} ({derivation}).",
                             progress.summary
                         );
                         return Some(report(header, tables, &self.open, events, now, seen, ended, &engine(), witnesses));

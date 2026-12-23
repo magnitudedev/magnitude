@@ -50,20 +50,23 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Make a request with installed input resident: fresh state at zero, or
     /// `from`'s state at its position. Features `from` holds for an image
     /// with a span straddling that position are adopted; every image placed
-    /// after it that still lacks features is returned as an encode. Opening
-    /// into free banks changes no bindings; growing one concludes the queued
-    /// steps first (`conclude_chain`): an open during another request's
-    /// chain waits for its end (`unchained`), so as not to cut it short. Admission is new
-    /// work's: refused, changing nothing, where the device's ledger cannot
-    /// reserve the rows it is about to write, its `rows` (its prompt, or the
-    /// history it replays), with its drafter's rows past them and a launch's
-    /// rows ahead (`RequestRows::opening`, `Ledger::reserve`), so no prompt
-    /// row waits on memory. Its later rows are reserved ahead at its steps'
-    /// boundaries ([`Self::provision`]). The idle optional components are
-    /// kept for it to draft and encode with in the same change, before its
-    /// reservation claims (`Self::keep_components`), so the reservation
-    /// cannot take them; refused, they idle again as they were. Opened, the
-    /// request holds its reservation, backed.
+    /// after it that still lacks features is returned as an encode. Any queued
+    /// speculative successor concludes first (`conclude_chain`) before
+    /// reserving or reclaiming memory so a capacity refusal never leaves a
+    /// pipelined step pinning `queue_pinned` / expert steps against subsequent
+    /// relief; an open during another request's chain waits for its end
+    /// (`unchained`), so as not to cut it short. Admission is new
+    /// work's: refused, changing nothing in the ledger or residency, where the
+    /// device's ledger cannot reserve the rows it is about to write, its `rows`
+    /// (its prompt, or the history it replays), with its drafter's rows past
+    /// them and a launch's rows ahead (`RequestRows::opening`,
+    /// `Ledger::reserve`), so no prompt row waits on memory. Its later rows
+    /// are reserved ahead at its steps' boundaries ([`Self::provision`]). The
+    /// idle optional components are kept for it to draft and encode with in
+    /// the same change, before its reservation claims
+    /// (`Self::keep_components`), so the reservation cannot take them;
+    /// refused, they idle again as they were. Opened, the request holds its
+    /// reservation, backed.
     pub fn open_state(
         &mut self,
         unchained: Unchained<'_>,
@@ -118,6 +121,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             request.0
         );
         let needs_vision = !entry.images.is_empty();
+        // Conclude any queued speculative successor before reserving or
+        // reclaiming memory: `open_state_at` holds `Unchained<'_>` (no active
+        // chain), and leaving a `Queue::Successor` un-orphaned across a
+        // `Capacity` refusal keeps `queue_pinned` set and `steps_idle()` false,
+        // causing subsequent synchronous `Bank` / `Spare` / `Prefix` reclaim
+        // passes to return `ReclaimOutcome::Pending` indefinitely.
+        self.conclude_chain()?;
         // If an earlier in-flight relief pass logically took the idle drafter
         // head, park or unload it before opening the new request so later
         // restoration needs zero `head_upload_peak_bytes` staging.
@@ -126,89 +136,171 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let reserved = crate::memory::ledger::RequestRows::of(&self.execution).opening(rows);
         let changes = self.resources.ledgers().changes().clone();
-        let mut reservation = changes
-            .change(|keeping| {
+        let encodes = if let Some((state, resume_pos)) = from {
+            // Resuming from a cached prefix: `0..resume_pos` KV slabs are
+            // already resident on the ledger as `CacheKind::Prefix` and
+            // transfer in place upon `fork_resume_state_at` +
+            // `settle_state_slabs`. Perform reservation (crediting the exact
+            // transferring prefix bytes), fork, residency installation, and
+            // `StateSlabs` settle atomically inside one ledger change before
+            // restoring kept optional-component reserves so admission never
+            // double-counts resident prefix KV slabs as brand-new free room.
+            changes.change(|keeping| -> Result<Vec<Operation>, DomainError> {
                 self.keep_components(&keeping, needs_vision);
                 let claiming = keeping.claims();
-                match self.resources.ledgers().device().reserve(&claiming, &self.request_slot, request, reserved) {
-                    Ok(reservation) => {
-                        self.restore_kept_reserves(&claiming);
-                        Ok(reservation)
-                    }
+                let prefix_transfer = {
+                    let ledger = self.resources.ledgers().device();
+                    (
+                        ledger
+                            .history_pool_state_bytes(resumes)
+                            .min(self.state_slabs.history_prefix_held()),
+                        ledger
+                            .recurrent_pool_state_bytes(resumes)
+                            .min(self.state_slabs.recurrent_prefix_held()),
+                    )
+                };
+                let mut reservation = match self.resources.ledgers().device().reserve_resuming(
+                    &claiming,
+                    &self.request_slot,
+                    request,
+                    reserved,
+                    prefix_transfer,
+                ) {
+                    Ok(reservation) => reservation,
                     Err(short) => {
                         self.idle_kept();
-                        Err(short)
+                        return Err(DomainError::request_short(short));
                     }
-                }
-            })
-            .map_err(DomainError::request_short)?;
-        let opened = (|| -> Result<_, DomainError> {
-            self.conclude_chain()?;
-            match from {
-                Some((state, position)) => self.fork_resume_state_at(state, position),
-                None => self.fresh_state(&mut unchained),
-            }
-        })();
-        let (target, head) = match opened {
-            Ok(state) => state,
-            Err(error) => {
-                changes.change(|_| {
-                    drop(reservation);
-                    self.idle_kept();
+                };
+                let (target, head) = match self.fork_resume_state_at(state, resume_pos) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        drop(reservation);
+                        self.idle_kept();
+                        return Err(error);
+                    }
+                };
+                let position = target.position();
+                reservation.grow(position as u64);
+                let boundary = (resume_pos == state.position())
+                    .then(|| state.boundary.clone())
+                    .flatten();
+                let tokens = input::TokenHistory::starting(&state.tokens[..resume_pos]);
+                let (image_features, encodes) = {
+                    let entry = self.requests.get(&request).expect("request checked above");
+                    let mut image_features = BTreeMap::new();
+                    let mut encodes = Vec::new();
+                    for (identity, image) in &entry.images {
+                        match classify_image_resume(entry, identity, position, from) {
+                            ImageResume::AlreadyConsumed => {}
+                            ImageResume::ReuseFeatures(features) => {
+                                image_features.insert(identity.clone(), features);
+                            }
+                            ImageResume::NeedsEncode => {
+                                encodes.push(Operation::Encode {
+                                    request,
+                                    image: image.clone(),
+                                });
+                            }
+                        }
+                    }
+                    (image_features, encodes)
+                };
+                let graph_replays_at_open = self.graph_replays();
+                let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
+                let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
+                self.requests
+                    .get_mut(&request)
+                    .expect("request checked above")
+                    .residency = RequestResidency::Resident(ResidentRequest {
+                    claim: reservation,
+                    target: Some(target),
+                    head,
+                    tokens,
+                    boundary,
+                    graph_replays_at_open,
+                    graph_record_seconds_at_open,
+                    idle_class_rebuilds_at_open,
+                    image_features,
+                    verifying: false,
+                    publishing: false,
                 });
-                return Err(error);
-            }
-        };
-        let position = target.position();
-        reservation.grow(position as u64);
-        let boundary = from.and_then(|(state, pos)| {
-            (pos == state.position()).then(|| state.boundary.clone()).flatten()
-        });
-        // A resumed sequence holds the tokens of the state it resumes.
-        let tokens = from.map_or_else(Default::default, |(state, pos)| {
-            input::TokenHistory::starting(&state.tokens[..pos])
-        });
-        let (image_features, encodes) = {
-            let entry = self.requests.get(&request).expect("request checked above");
-            let mut image_features = BTreeMap::new();
-            let mut encodes = Vec::new();
-            for (identity, image) in &entry.images {
-                match classify_image_resume(entry, identity, position, from) {
-                    ImageResume::AlreadyConsumed => {}
-                    ImageResume::ReuseFeatures(features) => {
-                        image_features.insert(identity.clone(), features);
+                self.settle_state_slabs();
+                self.restore_kept_reserves(&claiming);
+                Ok(encodes)
+            })?
+        } else {
+            let mut reservation = changes
+                .change(|keeping| {
+                    self.keep_components(&keeping, needs_vision);
+                    let claiming = keeping.claims();
+                    match self.resources.ledgers().device().reserve(&claiming, &self.request_slot, request, reserved) {
+                        Ok(reservation) => {
+                            self.restore_kept_reserves(&claiming);
+                            Ok(reservation)
+                        }
+                        Err(short) => {
+                            self.idle_kept();
+                            Err(short)
+                        }
                     }
-                    ImageResume::NeedsEncode => {
-                        encodes.push(Operation::Encode {
-                            request,
-                            image: image.clone(),
-                        });
+                })
+                .map_err(DomainError::request_short)?;
+            let (target, head) = match self.fresh_state(&mut unchained) {
+                Ok(state) => state,
+                Err(error) => {
+                    changes.change(|_| {
+                        drop(reservation);
+                        self.idle_kept();
+                    });
+                    return Err(error);
+                }
+            };
+            let position = target.position();
+            reservation.grow(position as u64);
+            let (image_features, encodes) = {
+                let entry = self.requests.get(&request).expect("request checked above");
+                let mut image_features = BTreeMap::new();
+                let mut encodes = Vec::new();
+                for (identity, image) in &entry.images {
+                    match classify_image_resume(entry, identity, position, None) {
+                        ImageResume::AlreadyConsumed => {}
+                        ImageResume::ReuseFeatures(features) => {
+                            image_features.insert(identity.clone(), features);
+                        }
+                        ImageResume::NeedsEncode => {
+                            encodes.push(Operation::Encode {
+                                request,
+                                image: image.clone(),
+                            });
+                        }
                     }
                 }
-            }
-            (image_features, encodes)
-        };
-        let graph_replays_at_open = self.graph_replays();
-        let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
-        let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
-        self.change_state(|this, _| {
-            this.requests
-                .get_mut(&request)
-                .expect("request checked above")
-                .residency = RequestResidency::Resident(ResidentRequest {
-                claim: reservation,
-                target: Some(target),
-                head,
-                tokens,
-                boundary,
-                graph_replays_at_open,
-                graph_record_seconds_at_open,
-                idle_class_rebuilds_at_open,
-                image_features,
-                verifying: false,
-                publishing: false,
+                (image_features, encodes)
+            };
+            let graph_replays_at_open = self.graph_replays();
+            let graph_record_seconds_at_open = self.domain.device().graph_record_seconds();
+            let idle_class_rebuilds_at_open = self.served.borrow().idle_class_rebuilds;
+            self.change_state(|this, _| {
+                this.requests
+                    .get_mut(&request)
+                    .expect("request checked above")
+                    .residency = RequestResidency::Resident(ResidentRequest {
+                    claim: reservation,
+                    target: Some(target),
+                    head,
+                    tokens: Default::default(),
+                    boundary: None,
+                    graph_replays_at_open,
+                    graph_record_seconds_at_open,
+                    idle_class_rebuilds_at_open,
+                    image_features,
+                    verifying: false,
+                    publishing: false,
+                });
             });
-        });
+            encodes
+        };
         if let Err(error) = self.back_reservation(unchained.bindings(), request) {
             self.change_state(|this, _| {
                 this.requests
@@ -347,7 +439,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Drop a request's input and any numerical state. A resident request's
     /// state must not be in flight; a chain holder's chain concludes first
     /// ([`Self::conclude_chain`]), its queued chunks, which still read the
-    /// chain's rows, waited for.
+    /// chain's rows, waited for, and any queued successor referencing the
+    /// request concludes before its state, prefetches, and expert-bank records
+    /// drop.
     pub fn close(&mut self, request: RequestId) -> Result<(), String> {
         if self.chain_holder() == Some(request) {
             self.conclude_chain().map_err(|error| error.to_string())?;
@@ -365,6 +459,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         } else {
             None
         };
+        if self.queue.references(request) {
+            self.conclude_chain().map_err(|error| error.to_string())?;
+        }
         self.release_prefetches(&[request])?;
         if let Some((before, record_s_before, rebuilds_before)) = close_metrics {
             let delta = self.graph_replays().since(before);
@@ -395,6 +492,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         });
         self.idle_vision_slots();
         if self.requests.is_empty() {
+            debug_assert!(
+                self.queue.is_empty(),
+                "invariant violated: queued steps outlived all requests"
+            );
             let _ = self.close_group();
             self.maybe_open_drafter_reprobe_at_idle();
         }
@@ -407,8 +508,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Evict these requests: release their numerical state and encoded
     /// features. Their input stays installed for when they are resident
     /// again. A chain one holds concludes first ([`Self::conclude_chain`]),
-    /// its state then the holder's. Refused, releasing nothing, where one
-    /// holds no resolved state (a head priming not yet completed).
+    /// its state then the holder's, and any queued successor referencing an
+    /// evicted request concludes before its state, prefetches, and expert-bank
+    /// records drop. Refused, releasing nothing, where one holds no resolved
+    /// state (a head priming not yet completed).
     pub fn release_state(&mut self, requests: &[RequestId]) -> Result<(), String> {
         if self.chain_holder().is_some_and(|holder| requests.contains(&holder)) {
             self.conclude_chain().map_err(|error| error.to_string())?;
@@ -428,6 +531,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return Err("an evicted request has unresolved or absent head state".into());
             }
         }
+        if requests.iter().any(|&request| self.queue.references(request)) {
+            self.conclude_chain().map_err(|error| error.to_string())?;
+        }
         // Prefetched for the residency that ends; a state opened again
         // prefetches its own.
         self.release_prefetches(requests)?;
@@ -441,6 +547,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         });
         self.idle_vision_slots();
         if self.resident_requests().next().is_none() {
+            debug_assert!(
+                self.queue.is_empty(),
+                "invariant violated: queued steps outlived all resident requests"
+            );
             let _ = self.close_group();
         }
         if let Some(bank) = self.family.expert_bank() {

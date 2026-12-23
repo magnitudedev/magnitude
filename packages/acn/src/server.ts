@@ -1,7 +1,8 @@
 import { BunSqliteDriverLayer } from "@magnitudedev/storage/sqlite/bun"
-import { ChatInferenceLive } from "./chat/inference"
-import { ChatServiceLive } from "./chat/service"
-import { ChatModelDefaultsStoreLive } from "./chat/model-defaults"
+import { AgentInferenceLive, Sessions, SessionsLive } from "@magnitudedev/agent"
+import { AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive } from "./agent-host"
+import { skillCatalogLayer } from "./skills/service"
+import { ModelDefaultsStoreLive } from "./model-defaults"
 import {
   BunHttpServer,
   BunFileSystem,
@@ -9,6 +10,8 @@ import {
   BunCommandExecutor,
 } from "@effect/platform-bun"
 import { Error as PlatformError, FetchHttpClient, FileSystem, HttpServerResponse, Socket as PlatformSocket } from "@effect/platform"
+import { createPrivateKey, X509Certificate } from "node:crypto"
+import { connect, createServer } from "node:net"
 import { join } from "node:path"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
 import * as HttpServer from "@effect/platform/HttpServer"
@@ -33,11 +36,10 @@ import {
   Stream,
 } from "effect"
 import {
-  ChatStoreLive,
+  SessionStoreLive,
   StorageLive,
   GlobalStorage,
   makeGlobalStorage,
-  ProjectStorageLiveFromCwd,
   VersionLive,
   MagnitudeConfigSchema,
   readStructuredFile,
@@ -46,10 +48,15 @@ import {
   makeConfigStorage,
   admitsRequestHost,
   authorizesRemoteInference,
+  LOOPBACK_BIND,
   LOOPBACK_ONLY,
   ALL_INTERFACES_BIND,
+  DEFAULT_SERVICE_PORT,
+  formatPortAccessDeniedMessage,
+  resolveServicePort,
   type NetworkAccess,
   type NetworkAccessConfig,
+  type NetworkTls,
 } from "@magnitudedev/storage"
 import type { JsonLineChannelFailed } from "@magnitudedev/utils/json-line-channel"
 import {
@@ -58,20 +65,13 @@ import {
   RemoteAcnRpcGroup,
   type AcnStoppingReason,
 } from "@magnitudedev/acn-protocol"
-import { IcnHardware, IcnInstances, IcnProcess, makeIcnProvider, ReleaseIcnInstallationError } from "@magnitudedev/icn"
+import { IcnHardware, IcnInstances, IcnProcess, ReleaseIcnInstallationError } from "@magnitudedev/icn"
 import { AcnBoundaryLive } from "./boundary/acn"
 import { defaultDataDir } from "./data-dir"
-import { ProviderModelCatalogLive } from "./provider-model-catalog"
-import { ModelSlotControllerLive } from "./model-slot-controller"
 import { ServingUsage, ServingUsageLive } from "./serving-usage"
 import { InferenceActivity, InferenceActivityLive, finishWithBody, type InferenceActivityApi } from "./inference-activity"
 import { makeUsageFetch, makeUsageWebSocket } from "./serving-usage-observer"
 import type { InferenceFetch } from "./inference-gateway"
-import {
-  ProviderClientRegistryLive,
-  SharedProviderClientLive,
-} from "./shared-client"
-import { ModelSelectionLive } from "./model-selection"
 import { makeAcnIcn } from "./icn"
 import { LocalModelSourcesLive } from "./local-model-sources"
 import { LocalModelsLive } from "./local-models"
@@ -80,15 +80,14 @@ import { RecommendationsLive } from "./recommendations"
 import { ModelCommandsLive } from "./model-commands"
 import { LocalProviderOfferingsLive } from "./local-provider-offerings"
 import type { AcnOwnerControl } from "./owned-control"
-import { LocalProviderResolverLive } from "./local-provider-resolver"
 import { LocalInferenceHardwareLive } from "./local-inference-hardware"
-import { CustomEndpointsLive } from "./custom-endpoints"
-import { CustomEndpointReconcilerLive } from "./custom-endpoint-reconciler"
 import { CustomModelsLive } from "./custom-models"
 import { CustomModelReconcilerLive } from "./custom-model-reconciler"
 import { HuggingFaceAccountLive, HuggingFaceOAuthConfigLive } from "./hugging-face-account"
 import { CustomModelCommandsLive } from "./custom-model-commands"
 import { ModelLocationsLive } from "./model-locations"
+import { FileMentionSearcherLive } from "./file-mention-searcher"
+import { FileSystemManagerLive } from "./file-system-manager"
 import { ACN_VERSION } from "./version"
 import { TracingLayer } from "./tracing"
 import {
@@ -126,7 +125,7 @@ export interface AcnServerOptions {
   readonly drainTimeout?: Duration.DurationInput
 }
 
-export const ACN_PUBLIC_PORT = 10_100
+export const ACN_PUBLIC_PORT = DEFAULT_SERVICE_PORT
 export const ACN_INFERENCE_DRAIN_TIMEOUT = Duration.seconds(30)
 
 class InferenceProxyFailed extends Data.TaggedError("InferenceProxyFailed")<{
@@ -136,6 +135,19 @@ class InferenceProxyFailed extends Data.TaggedError("InferenceProxyFailed")<{
 /** ACN stopped for a reason it has already logged; its supervisor restarts it. */
 export class AcnRestartRequired extends Data.TaggedError("AcnRestartRequired")<{
   readonly reason: "fatal" | "icn-exited" | "startup-failed"
+  readonly message: string
+}> {}
+
+/** The HTTP server could not bind its configured address or port, classified via OS socket errors. */
+export class AcnServerBindError extends Data.TaggedError("AcnServerBindError")<{
+  readonly hostname: string
+  readonly port: number
+  readonly code: Option.Option<string>
+  readonly message: string
+  readonly cause: unknown
+}> {}
+
+export class AcnNetworkTlsError extends Data.TaggedError("AcnNetworkTlsError")<{
   readonly message: string
 }> {}
 
@@ -296,32 +308,32 @@ const AcnProcessHandlersLive = Layer.scopedDiscard(
 export const acnRpcServerOptions = { disableFatalDefects: true } as const
 
 const AcnServicesLayer = (dataDir: string) => {
-  const storageBase = Layer.mergeAll(
-    VersionLive(ACN_VERSION),
-    ProjectStorageLiveFromCwd(process.cwd())
+  const storageLayer = StorageLive.pipe(Layer.provide(VersionLive(ACN_VERSION)))
+  const withSubscriptions = Layer.provideMerge(
+    AcnSubscriptionsLive,
+    Layer.provideMerge(FileSystemManagerLive, storageLayer),
   )
-  const storageLayer = StorageLive.pipe(Layer.provide(storageBase))
-  const withSubscriptions = Layer.provideMerge(AcnSubscriptionsLive, storageLayer)
   const withChanges = Layer.provideMerge(AcnChangesLive, withSubscriptions)
   const withHuggingFace = Layer.provideMerge(
     HuggingFaceAccountLive.pipe(Layer.provide(HuggingFaceOAuthConfigLive)),
     withChanges,
   )
   const localServices = addLocalInferenceServices(withHuggingFace, dataDir)
-  const withSharedClient = Layer.provideMerge(SharedProviderClientLive, localServices)
-  const withCatalog = Layer.provideMerge(ProviderModelCatalogLive, withSharedClient)
-  const withUsage = Layer.provideMerge(Layer.merge(ServingUsageLive, InferenceActivityLive), withCatalog)
-  const withInference = Layer.provideMerge(ChatInferenceLive, withUsage)
-  const withChats = Layer.provideMerge(
-    ChatServiceLive.pipe(Layer.provide(ChatStoreLive.pipe(Layer.provide(BunSqliteDriverLayer)))),
+  const withUsage = Layer.provideMerge(Layer.merge(ServingUsageLive, InferenceActivityLive), localServices)
+  const withSkills = Layer.provideMerge(skillCatalogLayer(dataDir), withUsage)
+  const withInference = Layer.provideMerge(
+    Layer.mergeAll(AgentInferenceLive, AgentInferenceObserverLive, AgentSessionListObserverLive, AgentSkillsLive),
+    withSkills,
+  )
+  const withSessions = Layer.provideMerge(
+    SessionsLive.pipe(Layer.provide(SessionStoreLive.pipe(Layer.provide(BunSqliteDriverLayer)))),
     withInference,
   )
-  const withModelCatalog = Layer.provideMerge(Layer.merge(ModelCatalogLive, RecommendationsLive), withChats)
-  const withModelSlots = Layer.provideMerge(ModelSlotControllerLive, withModelCatalog)
-  const withCustomModelReconciliation = Layer.provideMerge(CustomModelReconcilerLive, withModelSlots)
+  const withModelCatalog = Layer.provideMerge(Layer.merge(ModelCatalogLive, RecommendationsLive), withSessions)
+  const withCustomModelReconciliation = Layer.provideMerge(CustomModelReconcilerLive, withModelCatalog)
   const withCustomModelCommands = Layer.provideMerge(CustomModelCommandsLive, withCustomModelReconciliation)
   const withModelCommands = Layer.provideMerge(ModelCommandsLive, withCustomModelCommands)
-  return Layer.provideMerge(CustomEndpointReconcilerLive, withModelCommands)
+  return Layer.provideMerge(FileMentionSearcherLive, withModelCommands)
 }
 
 const addLocalInferenceServices = <A, E, R>(
@@ -329,17 +341,9 @@ const addLocalInferenceServices = <A, E, R>(
   dataDir: string
 ) => {
   const withIcn = Layer.provideMerge(makeAcnIcn(dataDir), base)
-  const withSelection = Layer.provideMerge(
-    ModelSelectionLive,
-    withIcn
-  )
-  const withCustomEndpoints = Layer.provideMerge(
-    CustomEndpointsLive,
-    withSelection,
-  )
   const withHardware = Layer.provideMerge(
     LocalInferenceHardwareLive,
-    withCustomEndpoints
+    withIcn
   )
   const withCustomModels = Layer.provideMerge(
     Layer.mergeAll(CustomModelsLive, ModelLocationsLive),
@@ -347,17 +351,7 @@ const addLocalInferenceServices = <A, E, R>(
   )
   const withCatalogAdapter = Layer.provideMerge(LocalModelSourcesLive, withCustomModels)
   const withLocalModels = Layer.provideMerge(LocalModelsLive, withCatalogAdapter)
-  const withOfferings = Layer.provideMerge(LocalProviderOfferingsLive, withLocalModels)
-  const withResolver = Layer.provideMerge(
-    LocalProviderResolverLive,
-    withOfferings
-  )
-  const withIcnProvider = Layer.provideMerge(makeIcnProvider(), withResolver)
-  const withProviderClients = Layer.provideMerge(
-    ProviderClientRegistryLive,
-    withIcnProvider
-  )
-  return withProviderClients
+  return Layer.provideMerge(LocalProviderOfferingsLive, withLocalModels)
 }
 
 /**
@@ -366,7 +360,7 @@ const addLocalInferenceServices = <A, E, R>(
  */
 /** Services that answer for the machine running this ACN: its settings and its harness configuration. */
 const withServerOwnedServices = <A, E, R>(base: Layer.Layer<A, E, R>, host: AcnHostApi, owner: AcnOwnerControl) =>
-  Layer.mergeAll(ServerSettingsLive, ChatModelDefaultsStoreLive, AcnHarnessConnectionsLive, Layer.succeed(AcnOwner, owner)).pipe(
+  Layer.mergeAll(ServerSettingsLive, ModelDefaultsStoreLive, AcnHarnessConnectionsLive, Layer.succeed(AcnOwner, owner)).pipe(
     Layer.provideMerge(base),
     Layer.provide(Layer.succeed(AcnHost, host)),
   )
@@ -384,7 +378,7 @@ const keyOnlyNetwork = (): NetworkAccessConfig => ({ enabled: false, requireApiK
  * except in a container, whose network access is always on and whose output is where people look.
  */
 const ensureNetworkKey = (dataDir: string, network: NetworkAccess, container: Option.Option<ContainerInstallation>) => {
-  if (!network.enabled || !network.requireApiKey || Option.isSome(network.apiKey)) return Effect.succeed(network)
+  if (!network.enabled || (!network.requireApiKey && !network.remoteApp) || Option.isSome(network.apiKey)) return Effect.succeed(network)
   const storage = makeGlobalStorage({ root: dataDir })
   const apiKey = generateApiKey()
   return makeConfigStorage().pipe(
@@ -417,7 +411,7 @@ export const readNetworkAccess = (dataDir: string, container: Option.Option<Cont
     Effect.flatMap((network) => ensureNetworkKey(dataDir, network, container)),
     Effect.tap((network) => Option.isSome(network.warning) ? Effect.logWarning(network.warning.value) : Effect.void),
     Effect.tap((network) => Effect.logInfo("Network access resolved").pipe(
-      Effect.annotateLogs({ bind: network.bind, requireApiKey: network.requireApiKey }),
+      Effect.annotateLogs({ bind: network.bind, requireApiKey: network.requireApiKey, remoteApp: network.remoteApp }),
     )),
   )
 
@@ -673,7 +667,8 @@ const REMOTE_WEB_APP_FORBIDDEN_BODY = [
   "OpenAI-compatible API:     /inference/v1",
   "Anthropic-compatible API:  /inference/anthropic",
   "",
-  "The Magnitude app is available only on the computer running Magnitude, or through an SSH tunnel.",
+  "The Magnitude web interface is disabled for remote devices.",
+  "Enable Remote web interface in Settings → Network (or set network.remoteApp: true in config.json), or use an SSH tunnel.",
   "Documentation: https://docs.magnitude.dev/api/network-access",
   "",
 ].join("\n")
@@ -699,7 +694,7 @@ export const installAcnHealthRoutes = (
   }))
   yield* router.add("OPTIONS", "/*", OptionsRouteHandler)
   // The browser app is served even while the service starts, so it can show that state.
-  // On native installations, network access exposes inference only; remote callers cannot load the app.
+  // Unless remoteApp is enabled (opt-in on native, always on in containers), remote callers cannot load the app.
   const fs = yield* FileSystem.FileSystem
   const webApp = yield* resolveWebAppSource
   const webAppRoute = Effect.gen(function* () {
@@ -748,7 +743,7 @@ export const installAcnPublicRoutes = (
     }
     if (!remote.allowRemoteApp) {
       return HttpServerResponse.text(
-        "Magnitude application control is available only on this computer. Use an SSH tunnel to open Magnitude from another device.",
+        "Magnitude application control is disabled for remote devices. Enable Remote web interface in Settings → Network, or use an SSH tunnel.",
         { status: 403 },
       )
     }
@@ -784,6 +779,176 @@ const allInterfacesListenAddress = Effect.try(() => Bun.serve({ hostname: "::", 
   Effect.as("::"),
   Effect.orElseSucceed(() => ALL_INTERFACES_BIND),
 )
+
+const socketErrorCode = (error: unknown): Option.Option<string> =>
+  typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? Option.some(error.code)
+    : Option.none()
+
+/** Probes a host/port via `node:net` to get the real OS listen error code (`Bun.serve` collapses all failures to `EADDRINUSE`). */
+const probeSocketBindError = (hostname: string, port: number): Effect.Effect<Option.Option<string>> =>
+  Effect.scoped(Effect.gen(function* () {
+    const server = yield* Effect.acquireRelease(
+      Effect.sync(() => createServer(socket => socket.destroy())),
+      server => Effect.async<void>(resume => {
+        if (!server.listening) {
+          resume(Effect.void)
+          return
+        }
+        server.close(() => resume(Effect.void))
+      }),
+    )
+    return yield* Effect.async<Option.Option<string>>(resume => {
+      const failed = (error: unknown) => resume(Effect.succeed(socketErrorCode(error)))
+      server.once("error", failed)
+      server.once("listening", () => resume(Effect.succeed(Option.none())))
+      try {
+        server.listen({ host: hostname, port, exclusive: true })
+      } catch (error) {
+        failed(error)
+      }
+    })
+  }))
+
+const probePortAccepts = (hostname: string, port: number): Effect.Effect<boolean> =>
+  Effect.async<boolean>(resume => {
+    const targetHost = hostname === ALL_INTERFACES_BIND || hostname === "::" ? LOOPBACK_BIND : hostname
+    const socket = connect({ host: targetHost, port })
+    const settle = (accepted: boolean) => { socket.destroy(); resume(Effect.succeed(accepted)) }
+    socket.setTimeout(1000, () => settle(false))
+    socket.once("connect", () => settle(true))
+    socket.once("error", () => settle(false))
+    return Effect.sync(() => socket.destroy())
+  })
+
+/** When dual-stack `::` failed to bind, probe IPv4 explicitly to catch IPv4-only excludedportrange or conflicts. */
+const probeDualStackFallback = (hostname: string, port: number): Effect.Effect<Option.Option<string>> =>
+  hostname === "::" && port > 0
+    ? probeSocketBindError(ALL_INTERFACES_BIND, port).pipe(
+        Effect.flatMap(v4All => Option.isSome(v4All)
+          ? Effect.succeed(v4All)
+          : probeSocketBindError(LOOPBACK_BIND, port)),
+      )
+    : Effect.succeed(Option.none())
+
+/**
+ * Classifies why `Bun.serve` could not bind `hostname:port`. Probing port 0 first separates an
+ * address missing from local interfaces (`EADDRNOTAVAIL`) from port conflicts even when another
+ * listener holds `port` on loopback (including Windows `SO_EXCLUSIVEADDRUSE`).
+ */
+const diagnoseBindError = (hostname: string, port: number): Effect.Effect<Option.Option<string>> =>
+  probeSocketBindError(hostname, 0).pipe(
+    Effect.flatMap(addressProbe => Option.contains(addressProbe, "EADDRNOTAVAIL")
+      ? Effect.succeed(addressProbe)
+      : port === 0
+        ? Effect.succeed(addressProbe)
+        : probeSocketBindError(hostname, port).pipe(
+            Effect.flatMap(portProbe => Option.isSome(portProbe)
+              ? Effect.succeed(portProbe)
+              : probeDualStackFallback(hostname, port).pipe(
+                  Effect.map(fallback => Option.orElse(fallback, () => addressProbe)),
+                )),
+          )),
+  )
+
+export const formatBindError = (
+  hostname: string,
+  port: number,
+  code: Option.Option<string>,
+  cause: unknown,
+  options?: { readonly platform?: NodeJS.Platform; readonly accepts?: boolean },
+): string => {
+  const endpoint = `${hostname.includes(":") ? `[${hostname}]` : hostname}:${port}`
+  const platform = options?.platform ?? process.platform
+  if (Option.contains(code, "EADDRNOTAVAIL")) {
+    return `Cannot bind to ${endpoint}: address is not available on any local network interface.`
+  }
+  if (Option.contains(code, "EADDRINUSE")) {
+    return `Cannot bind to ${endpoint}: port ${port} is already in use. Stop the program using it, or set MAGNITUDE_PORT or network.port in config.json.`
+  }
+  if (Option.contains(code, "EACCES")) {
+    if (platform === "win32" && options?.accepts === true) {
+      return `Cannot bind to ${endpoint}: port ${port} is already in use (another process holds it exclusively). Stop it, or set MAGNITUDE_PORT or network.port in config.json.`
+    }
+    return formatPortAccessDeniedMessage(endpoint, port, platform)
+  }
+  const detail = Option.getOrElse(code, () => cause instanceof Error ? cause.message : String(cause))
+  return `Cannot bind to ${endpoint}: ${detail}`
+}
+
+export interface NetworkTlsPem {
+  readonly cert: string
+  readonly key: string
+}
+
+const readPem = <A>(field: keyof NetworkTls, path: string, parse: (pem: string) => A) =>
+  Effect.tryPromise({
+    try: () => Bun.file(path).text().then(pem => ({ pem, parsed: parse(pem) })),
+    catch: error => new AcnNetworkTlsError({
+      message: `Cannot use network.tls ${field} "${path}": ${error instanceof Error ? error.message : String(error)}`,
+    }),
+  })
+
+export const readNetworkTls = (tls: NetworkTls): Effect.Effect<NetworkTlsPem, AcnNetworkTlsError> =>
+  Effect.gen(function* () {
+    const certificate = yield* readPem("certificate", tls.certificate, pem => new X509Certificate(pem))
+    const key = yield* readPem("key", tls.key, pem => createPrivateKey(pem))
+    if (!certificate.parsed.checkPrivateKey(key.parsed)) {
+      return yield* new AcnNetworkTlsError({
+        message: `Cannot use network.tls: key "${tls.key}" does not belong to certificate "${tls.certificate}"`,
+      })
+    }
+    return { cert: certificate.pem, key: key.pem }
+  })
+
+export const bindHttpServer = (hostname: string, port: number, scope: Scope.Scope, tls: Option.Option<NetworkTlsPem> = Option.none()) =>
+  Layer.buildWithScope(
+    BunHttpServer.layer({
+      port,
+      hostname,
+      idleTimeout: 0,
+      ...Option.match(tls, {
+        onNone: () => ({}),
+        onSome: pem => ({ tls: pem }),
+      }),
+    }),
+    scope,
+  ).pipe(
+    Effect.catchAllCause(cause => {
+      if (Cause.isInterruptedOnly(cause)) return Effect.failCause(cause)
+      const defect = Cause.squash(cause)
+      return diagnoseBindError(hostname, port).pipe(
+        Effect.flatMap(code =>
+          (Option.contains(code, "EACCES") && process.platform === "win32" && port > 0
+            ? probePortAccepts(hostname, port)
+            : Effect.succeed(false)
+          ).pipe(
+            Effect.flatMap(accepts => Effect.fail(new AcnServerBindError({
+              hostname,
+              port,
+              code,
+              message: formatBindError(hostname, port, code, defect, { accepts }),
+              cause: defect,
+            }))),
+          )),
+      )
+    }),
+  )
+
+const unavailableBindWarning = (bind: string) =>
+  `Configured network.bind "${bind}" is not available on this computer. Listening on ${LOOPBACK_BIND} only until you choose an available address and restart.`
+
+const unusableTlsWarning = (error: AcnNetworkTlsError) =>
+  `${error.message}. Listening on ${LOOPBACK_BIND} only until you fix network.tls and restart.`
+
+export const loopbackFallback = (network: NetworkAccess, warning: string): NetworkAccess => ({
+  ...network,
+  enabled: false,
+  remoteApp: false,
+  bind: LOOPBACK_BIND,
+  tls: Option.none(),
+  warning: Option.some(warning),
+})
 
 export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerControl) =>
   Effect.scoped(Effect.gen(function* () {
@@ -826,28 +991,59 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     const container = yield* readContainerInstallation().pipe(Effect.provide(BunFileSystem.layer))
     const inContainer = Option.isSome(container)
     const network = yield* readNetworkAccess(dataDir, container).pipe(Effect.provide(BunFileSystem.layer))
+    const requestedPort = options.port ?? resolveServicePort({ dataDirectory: dataDir })
     // Loopback always listens; all-interfaces subsumes it, any other address is added beside it.
-    const primaryBind = network.bind === ALL_INTERFACES_BIND ? yield* allInterfacesListenAddress : "127.0.0.1"
+    const primaryBind = network.bind === ALL_INTERFACES_BIND ? yield* allInterfacesListenAddress : LOOPBACK_BIND
     const baseInfrastructure = yield* Layer.buildWithScope(
       makeAcnBaseInfrastructure(options, lifecycle),
       baseScope,
     )
-    const primaryHttp = yield* Layer.buildWithScope(
-      BunHttpServer.layer({
-        port: options.port ?? ACN_PUBLIC_PORT,
-        hostname: primaryBind,
-        idleTimeout: 0,
-      }),
-      httpScope,
+    const reportBindFailure = (error: AcnServerBindError) =>
+      lifecycle.beginStopping({
+        reason: "startup-failed",
+        detail: error.message,
+        permanent: Option.contains(error.code, "EACCES")
+          || Option.contains(error.code, "EADDRINUSE")
+          || Option.contains(error.code, "EADDRNOTAVAIL"),
+      }).pipe(
+        Effect.zipRight(Effect.logError(error.message)),
+        Effect.zipRight(closeServerScopes),
+        Effect.zipRight(Effect.fail(error)),
+      )
+    const primaryHttp = yield* bindHttpServer(primaryBind, requestedPort, httpScope).pipe(
+      Effect.catchTag("AcnServerBindError", reportBindFailure),
     )
     const router = Context.get(baseInfrastructure, HttpLayerRouter.HttpRouter)
     const server = Context.get(primaryHttp, HttpServer.HttpServer)
-    const sessions = inContainer
-      ? yield* fileSessionStore(join(dataDir, REMOTE_SESSIONS_FILE), network).pipe(
+    const boundPort = server.address._tag === "TcpAddress" ? server.address.port : requestedPort
+    let activeNetwork: NetworkAccess = network
+    let additionalHttp = Option.none<Context.Context<HttpServer.HttpServer>>()
+    if (network.enabled && network.bind !== ALL_INTERFACES_BIND && network.bind !== primaryBind) {
+      const fallBackToLoopback = (warning: string) => {
+        activeNetwork = loopbackFallback(network, warning)
+        return Effect.logWarning(warning).pipe(
+          Effect.annotateLogs({ configuredBind: network.bind, fallbackBind: LOOPBACK_BIND, port: boundPort }),
+          Effect.as(Option.none<Context.Context<HttpServer.HttpServer>>()),
+        )
+      }
+      additionalHttp = yield* Effect.transposeMapOption(network.tls, readNetworkTls).pipe(
+        Effect.flatMap(tls => bindHttpServer(network.bind, boundPort, httpScope, tls)),
+        Effect.map(Option.some),
+        Effect.catchTags({
+          AcnNetworkTlsError: error => fallBackToLoopback(unusableTlsWarning(error)),
+          AcnServerBindError: error => Option.contains(error.code, "EADDRNOTAVAIL")
+            ? fallBackToLoopback(unavailableBindWarning(network.bind))
+            : reportBindFailure(error),
+        }),
+      )
+    }
+    const allowRemoteApp = activeNetwork.remoteApp
+    const sessions = allowRemoteApp
+      ? yield* fileSessionStore(join(dataDir, REMOTE_SESSIONS_FILE), activeNetwork).pipe(
           Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
         )
       : memorySessionStore
-    const remote = yield* makeRemoteAccess(network, sessions, inContainer)
+    const remote = yield* makeRemoteAccess(activeNetwork, sessions)
     yield* installAcnHealthRoutes(router, lifecycle, remote, inContainer).pipe(
       Effect.provideService(FileSystem.FileSystem, Context.get(baseInfrastructure, FileSystem.FileSystem)),
     )
@@ -855,15 +1051,10 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       Effect.provide(Context.merge(baseInfrastructure, primaryHttp)),
       Scope.extend(httpScope),
     )
-    if (network.enabled && network.bind !== ALL_INTERFACES_BIND && network.bind !== primaryBind) {
-      const additional = yield* Layer.buildWithScope(BunHttpServer.layer({
-        port: options.port ?? ACN_PUBLIC_PORT,
-        hostname: network.bind,
-        idleTimeout: 0,
-      }), httpScope)
-      const additionalServer = Context.get(additional, HttpServer.HttpServer)
+    if (Option.isSome(additionalHttp)) {
+      const additionalServer = Context.get(additionalHttp.value, HttpServer.HttpServer)
       yield* additionalServer.serve(router.asHttpEffect()).pipe(
-        Effect.provide(Context.merge(baseInfrastructure, additional)),
+        Effect.provide(Context.merge(baseInfrastructure, additionalHttp.value)),
         Scope.extend(httpScope),
       )
     }
@@ -885,7 +1076,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       const builtServices = yield* Layer.buildWithScope(
         withServerOwnedServices(
           AcnServicesLayer(dataDir),
-          { dataDir, port: options.port ?? ACN_PUBLIC_PORT, activeNetwork: network, container },
+          { dataDir, port: boundPort, activeNetwork, container },
           owner,
         ),
         servicesScope,
@@ -908,8 +1099,8 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
         Effect.provide(applicationContext),
         Effect.forkIn(servicesScope),
       )
-      // Container browser sessions get a separate RpcServer built strictly from RemoteAcnRpcGroup.
-      const remoteRpc = inContainer
+      // Remote browser sessions get a separate RpcServer built strictly from RemoteAcnRpcGroup.
+      const remoteRpc = allowRemoteApp
         ? yield* Effect.gen(function* () {
             const remoteRpcRouter = yield* HttpLayerRouter.make
             const remoteRawProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
@@ -945,6 +1136,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       )
       return {
         subscriptions: Context.get(applicationContext, AcnSubscriptions),
+        sessions: Context.get(applicationContext, Sessions),
         activity,
         icn,
       }
@@ -973,12 +1165,16 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
     if (Option.isNone(started)) {
       yield* closeServerScopes
     } else {
-      const { subscriptions, activity, icn } = started.value
+      const { subscriptions, sessions, activity, icn } = started.value
       yield* (request.reason === "administrative" ? Effect.logDebug : Effect.logInfo)("ACN shutdown requested").pipe(Effect.annotateLogs({
         reason: request.reason,
         detail: Option.getOrNull(request.safeDetail),
       }))
       yield* boundedShutdownStep(subscriptions.terminate)
+      // Stop in-app agent turns before draining external inference requests: an in-app turn holds
+      // `InferenceActivity` inside `servicesScope` and would otherwise self-deadlock `activity.drain`
+      // for the full timeout instead of cancelling its ICN call cleanly.
+      yield* boundedShutdownStep(sessions.closeAll)
       if (isCooperativeStopReason(request.reason)) {
         const activeBeforeDrain = yield* activity.count
         if (activeBeforeDrain > 0) {
@@ -1002,7 +1198,7 @@ export const launchAcnServer = (options: AcnServerOptions, owner: AcnOwnerContro
       // Close HTTP listeners first so no request can reach a shutting-down engine, then stop
       // ICN so its event stream closes cleanly before tearing down the remaining services.
       yield* closeHttpScope
-      yield* boundedShutdownStep(icn.shutdown, Duration.seconds(2))
+      yield* boundedShutdownStep(icn.shutdown, Duration.seconds(18))
       yield* closeServerScopes
     }
     if (request.reason === "fatal"

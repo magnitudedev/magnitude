@@ -439,7 +439,10 @@ impl ModelDomainResolver {
                 .models
                 .iter()
                 .chain(&projection.hidden)
-                .find(|projected| projected.model.model_id == *model_id)
+                .find(|projected| {
+                    projected.model.model_id == *model_id
+                        && !matches!(projected.model.state, LocalModelState::NotInstalled)
+                })
         {
             return projected.model.drafter_withheld_reason.or_else(|| {
                 projected
@@ -469,6 +472,18 @@ impl ModelDomainResolver {
                     .map(|attachment| attachment.context)
             })
             .unwrap_or(ContextChoice::Auto)
+    }
+
+    /// Whether `model_id` is currently hidden from selection (and excluded from background assessments).
+    pub fn is_model_hidden(&self, model_id: &ModelId) -> bool {
+        self.local_projection()
+            .map(|projection| {
+                projection
+                    .hidden
+                    .iter()
+                    .any(|projected| projected.model.model_id == *model_id)
+            })
+            .unwrap_or(false)
     }
 
     /// Republishes the local-models list after something it shows changed without the inventory.
@@ -1580,6 +1595,7 @@ impl ModelContext<'_> {
                     repository: lineage_repository.as_deref(),
                     base_repositories: &base_repositories,
                     variant_of: variant_of.as_ref(),
+                    architecture: Some(installed.package.properties.architecture.as_str()),
                 })
             });
         Some(ProjectedModel {
@@ -1708,6 +1724,7 @@ impl ModelContext<'_> {
                     repository: Some(added.repository.as_str()),
                     base_repositories: &[],
                     variant_of: variant_of.as_ref(),
+                    architecture: None,
                 })
             });
         Some(ProjectedModel {
@@ -4907,6 +4924,8 @@ mod tests {
             [local_id(&folder.join("kept.gguf")).to_string()]
         );
         assert_eq!(ids(&listed.hidden), [hidden.to_string()]);
+        assert!(fixture.resolver.is_model_hidden(&hidden));
+        assert!(!fixture.resolver.is_model_hidden(&local_id(&folder.join("kept.gguf"))));
     }
 
     /// Only a `local:` ID's hash names the model: a hidden entry and a drafter choice stored under
@@ -8298,5 +8317,51 @@ mod tests {
             fixture.resolver.serving_configuration(&id).unwrap().bundle,
             ServableModelBundle::SpeculativeDecoding { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn not_installed_added_explore_model_falls_through_to_explore_drafter_withheld_reason() {
+        struct ExploreWithheld(ModelId);
+        impl CustomModelEnrichment for ExploreWithheld {
+            fn enrich(&self, _: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
+                CustomModelEnrichmentResult::default()
+            }
+
+            fn explore_drafter_withheld_reason(
+                &self,
+                model_id: &ModelId,
+                _context_choice: ContextChoice,
+            ) -> Option<DrafterWithheldReason> {
+                (*model_id == self.0).then_some(DrafterWithheldReason::DoesNotFit)
+            }
+        }
+
+        let fixture = Fixture::new().await;
+        let pending = added(
+            "owner/explore-GGUF",
+            "model-Q4_K_M.gguf",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let id: ModelId = "hf:owner/explore-GGUF/model-Q4_K_M.gguf"
+            .parse()
+            .expect("model ID");
+        fixture
+            .resolver
+            .set_custom_model_enrichment(Arc::new(ExploreWithheld(id.clone())));
+
+        let mut config = fixture.local.configuration().await.unwrap();
+        config.added.push(pending);
+        let listed = fixture.apply(config).await;
+        let model = listed
+            .models
+            .iter()
+            .find(|model| model.model_id == id)
+            .expect("not-installed added model");
+        assert!(matches!(model.state, LocalModelState::NotInstalled));
+        assert!(!model.drafter_withheld);
+        assert_eq!(
+            fixture.resolver.model_drafter_withheld_reason(&id),
+            Some(DrafterWithheldReason::DoesNotFit)
+        );
     }
 }

@@ -1,4 +1,6 @@
-use crate::operators::streams::{BlockStreams, MixDownBinding, MixUpBinding, SinkhornBinding, Sites};
+use crate::operators::streams::{
+    BlockStreams, MixDownBinding, MixUpBinding, SinkhornBinding, Sites, StaticBinding,
+};
 use crate::planning::RecordTensors;
 use crate::{
     AttentionBinding, DenseBinding, EmbeddingBinding, FeaturesBinding, GeneralRoutedBinding,
@@ -8,7 +10,9 @@ use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
     attention_output, attention_prefill, attention_prefill_k8v4, attention_project, block_fwht_256,
     dense_expand,
-    dense_output, embedding_rows, gated_delta_chunk, gated_delta_project,
+    dense_output, delta_product_chunk, delta_product_project, delta_product_project_convolved,
+    delta_product_step, delta_product_step_convolved, embedding_rows,
+    gated_delta_chunk, gated_delta_project,
     gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved,
     gated_post_norm_residual, kimi_delta_chunk, kimi_delta_step,
     post_norm_residual, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
@@ -24,7 +28,7 @@ use magnitude_kernels::{
 use magnitude_kernels::{short_conv_project, short_conv_rows};
 use magnitude_kernels::{
     candidate_blocks, candidate_rows, indexer_keys, indexer_score, pool_rows, rows_topk,
-    select_unit_segments, unit_reads,
+    select_unit_segments, unit_reads, vision_norm,
 };
 use seismic::{Dim, Entry, NativeKernel};
 use std::collections::HashMap;
@@ -358,12 +362,26 @@ pub struct SinkhornKernels {
     pub join: NativeKernel<magnitude_kernels::stream_join::Entry>,
 }
 
+/// The entries of static wide-residual streams (`operators::streams`):
+/// `stream_read_static` at `W = 1, D = 0` (sublayer site), `W = 1, D = 1`
+/// (fused pre-mixer + shortcut read), `W = 0, D = 0` (exit / read-only),
+/// and `stream_join`.
+#[derive(Clone, Debug)]
+pub struct StaticStreamKernels {
+    pub read_site: NativeKernel<magnitude_kernels::stream_read_static::Entry>,
+    pub read_dual: NativeKernel<magnitude_kernels::stream_read_static::Entry>,
+    pub read_only: NativeKernel<magnitude_kernels::stream_read_static::Entry>,
+    pub join: NativeKernel<magnitude_kernels::stream_join::Entry>,
+}
+
 /// A block's mix sites' entries, by its streams' mixing: each low-rank
-/// site's, at that site's own binding, or the Sinkhorn entries.
+/// site's, at that site's own binding, the Sinkhorn entries, or static wide
+/// residual entries.
 #[derive(Clone, Debug)]
 pub enum MixingKernels {
     LowRank(Sites<MixSiteKernels>),
     Sinkhorn(SinkhornKernels),
+    Static(StaticStreamKernels),
 }
 
 /// A block's hyper-connection streams (`operators::streams`): its mix
@@ -386,6 +404,7 @@ pub struct StreamsEntryKernels {
     pub(super) down: HashMap<MixDownBinding, RangedKernels<magnitude_kernels::stream_mix_down::Entry>>,
     pub(super) up: HashMap<MixUpBinding, RangedKernels<magnitude_kernels::stream_mix_up::Entry>>,
     pub(super) sinkhorn: HashMap<SinkhornBinding, SinkhornKernels>,
+    pub(super) static_streams: HashMap<StaticBinding, StaticStreamKernels>,
     pub(super) join: HashMap<(u64, u64, u64), NativeKernel<magnitude_kernels::stream_join::Entry>>,
     pub(super) extract: HashMap<(u64, u64), NativeKernel<magnitude_kernels::stream_collapse::Entry>>,
     pub(super) repeat: Option<NativeKernel<magnitude_kernels::repeat_rows::Entry>>,
@@ -397,6 +416,7 @@ impl StreamsEntryKernels {
         let (h, s, join_w) = match binding {
             BlockStreams::LowRank(b) => (b.geometry.hidden, b.geometry.streams, b.geometry.streams),
             BlockStreams::Sinkhorn(b) => (b.hidden, b.streams, b.streams + b.streams * b.streams),
+            BlockStreams::Static(b) => (b.hidden, b.streams, b.streams + b.streams * b.streams),
         };
         Some(StreamsKernels {
             mixing: match binding {
@@ -412,6 +432,7 @@ impl StreamsEntryKernels {
                         .flatten()?,
                 ),
                 BlockStreams::Sinkhorn(binding) => MixingKernels::Sinkhorn(self.sinkhorn.get(&binding)?.clone()),
+                BlockStreams::Static(binding) => MixingKernels::Static(self.static_streams.get(&binding)?.clone()),
             },
             repeat: self.repeat.clone()?,
             join: self.join.get(&(h, s, join_w))?.clone(),
@@ -595,11 +616,20 @@ pub enum PoolKernel {
     Identity(NativeKernel<attention_append_dense::Entry>),
 }
 
+/// Pre-projection norms for `IndexerQuery::pre_norm`: optional input RMSNorm
+/// followed by centered LayerNorm (`vision_norm`).
+#[derive(Clone, Debug)]
+pub struct IndexerPreNormKernels {
+    pub input_norm: NativeKernel<vision_norm::Entry>,
+    pub pre_norm: NativeKernel<vision_norm::Entry>,
+}
+
 /// An indexer's entries (`operators::attention::selection`): its query and
 /// (projected) head-weight projections, scores and picks, and a producing
 /// indexer's candidate pool's block scores and rows.
 #[derive(Clone, Debug)]
 pub struct IndexerKernels {
+    pub query_pre_norm: Option<IndexerPreNormKernels>,
     pub query_project: Option<RangedKernels<attention_project::Entry>>,
     pub weights_project: Option<RangedKernels<attention_project::Entry>>,
     pub score: NativeKernel<indexer_score::Entry>,
@@ -637,13 +667,25 @@ pub struct SelectionKernels {
     pub prefill: SelectedPrefillKernel,
 }
 
+/// How a selected read writes its indexer keys into the Block plane:
+/// grouped pooling (`rate >= 2`, `pool_rows`) or rate-1 identity (`Pool::Identity`,
+/// optional token centered LayerNorm + `attention_append_dense` in F32).
+#[derive(Clone, Debug)]
+pub enum SelectionKeyPoolKernel {
+    Grouped(NativeKernel<pool_rows::Entry>),
+    Identity {
+        token_norm: Option<NativeKernel<vision_norm::Entry>>,
+        append: NativeKernel<attention_append_dense::Entry>,
+    },
+}
+
 /// A selected read's keys' entries: the tokens' `u` (and gated, `g`)
 /// projection over `x` (`attention_project`, published directly in F32), and
-/// the pooling into F32 keys (`pool_rows`).
+/// the pooling or rate-1 write into F32 keys.
 #[derive(Clone, Debug)]
 pub struct SelectionKeyKernels {
     pub project: Option<RangedKernels<attention_project::Entry>>,
-    pub pool: NativeKernel<pool_rows::Entry>,
+    pub pool: SelectionKeyPoolKernel,
 }
 
 /// The WorkList prefill of a selected read's history codec.
@@ -848,6 +890,12 @@ pub enum RecurrentFormKernels {
         step: RecurrentStepKernels,
         chunk: NativeKernel<gated_delta_chunk::Entry>,
     },
+    /// Gated DeltaProduct (Mistral 5).
+    DeltaProduct {
+        project: RangedKernels<delta_product_project::Entry>,
+        step: DeltaProductStepKernels,
+        chunk: NativeKernel<delta_product_chunk::Entry>,
+    },
     /// Kimi Delta Attention.
     Kimi(KimiKernels),
 }
@@ -873,6 +921,19 @@ pub enum RecurrentStepKernels {
     Convolved {
         project: RangedKernels<gated_delta_project_convolved::Entry>,
         step: NativeKernel<gated_delta_step_convolved::Entry>,
+    },
+}
+
+/// The step row classes' entries for Gated DeltaProduct, by the backend's
+/// `StepForm::delta_product`.
+#[derive(Clone, Debug)]
+pub enum DeltaProductStepKernels {
+    /// `delta_product_project`, then `delta_product_step` which convolves.
+    Step(NativeKernel<delta_product_step::Entry>),
+    /// `delta_product_project_convolved`, then `delta_product_step_convolved`.
+    Convolved {
+        project: RangedKernels<delta_product_project_convolved::Entry>,
+        step: NativeKernel<delta_product_step_convolved::Entry>,
     },
 }
 
@@ -909,6 +970,9 @@ pub struct GeneralRoutedKernels {
         RangedKernels<project_rows::Entry>,
         RangedKernels<dense_output::Entry>,
     )>,
+    /// Post-sum latent RMSNorm (`LatentExperts::norm`), applied to the F32
+    /// latent sum `[M, latent_width]` before `LatentUp`.
+    pub latent_norm: Option<NativeKernel<readout_features_rows::Entry>>,
     /// Per-expert output RMSNorm (`RoutedFfn::expert_output_norm`), together
     /// with the resident split-down kernels (`routed_down_project` +
     /// `routed_down_sited` at `FLIGHT = 0`) used on decode rows.

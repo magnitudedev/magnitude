@@ -37,7 +37,8 @@ void head_l2_clip() {
                 v *= element_f32_at(scale + (scale_base + c * SEISMIC_SCALE_STRIDE_1) * 4ul);
             sq = seismic_fma_rn(v, v, sq);
         }
-        const float total_sq = reduce_group_sum(sq, 0u);
+        float total_sq;
+        REDUCE_GROUP_SUM_INLINE(sq, 0u, total_sq);
         const float clip = min(1.0, seismic_div_rn(threshold, sqrt(total_sq) + eps));
         const float factor = clip * tau;
 

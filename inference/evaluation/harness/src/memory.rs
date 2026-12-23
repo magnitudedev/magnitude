@@ -126,7 +126,7 @@ pub fn load(load: Load) -> Result<(), String> {
     let context = manifest.definition.decoder.context_limit;
     // The charge the load's planning confirmed of its plan.
     let charge = planned.charge().clone();
-    let draft = planned.into_draft();
+    let draft = Box::new(planned.into_draft());
     // Where a streamed load's experts are stored, none of whose pages the
     // file cache may hold.
     let package = magnitude_artifacts::Package::open_manifest(&manifest.package)
@@ -222,7 +222,7 @@ pub fn load(load: Load) -> Result<(), String> {
     let mut pressure = pressure
         .zip(pressed)
         .map(|(pressing, store)| Pressure::new(backend, pressing, store, rooms));
-    let loaded = connect_worker(transport, Some((manifest, UnpreparedUnits::ServeDefaults)), |_| {})
+    let loaded = connect_worker(transport, Some((*manifest, UnpreparedUnits::ServeDefaults)), |_| {})
         .map_err(|error| error.to_string())?;
     let LoadAttempt::Loaded(connection) = loaded else {
         return Err("a load serving canonical defaults stopped unprepared".into());
@@ -307,7 +307,7 @@ struct StoreRoom {
 /// Pass each line of the worker's `diagnostics` on to this process's
 /// standard error unchanged, keeping `rooms` at each store's latest
 /// reading of its room ([`room_read`]), until the stream closes.
-fn forward(diagnostics: std::process::ChildStderr, rooms: &Mutex<HashMap<String, StoreRoom>>) -> Result<(), String> {
+fn forward(diagnostics: std::fs::File, rooms: &Mutex<HashMap<String, StoreRoom>>) -> Result<(), String> {
     use std::io::{BufRead, Write};
     let mut lines = std::io::BufReader::new(diagnostics);
     let mut line = Vec::new();
@@ -357,10 +357,10 @@ fn room_read(line: &str) -> Result<Option<(String, StoreRoom)>, String> {
 /// assessment structure the plan is drawn on, and the plan.
 struct Planned {
     host: Arc<magnitude_engine::host::HostArtifacts>,
-    manifest: magnitude_engine::options::ExecutionManifest,
+    manifest: Box<magnitude_engine::options::ExecutionManifest>,
     devices: Devices,
-    structure: AssessmentStructure,
-    planned: magnitude_executor::ChargedDraft,
+    structure: Box<AssessmentStructure>,
+    planned: Box<magnitude_executor::ChargedDraft>,
 }
 
 /// Plan `target` on `backend`'s device ([`Planned`]): plain, without its
@@ -387,7 +387,13 @@ fn plan(
     let ResolvedEngineConfiguration { host, manifest } =
         configured(target, policy.clone(), context_tokens, device, kernel_cache, release)?;
     let (structure, planned) = charged(&devices, &manifest, device, release, policy)?;
-    Ok(Planned { host, manifest, devices, structure, planned })
+    Ok(Planned {
+        host,
+        manifest: Box::new(manifest),
+        devices,
+        structure: Box::new(structure),
+        planned: Box::new(planned),
+    })
 }
 
 /// The configuration the worker loads `target` at: plain `policy`, without

@@ -31,8 +31,9 @@ mod uniformity;
 pub use ash::vk;
 pub use device::{Device, DeviceHandle, HeapBudget, MemoryBudget, OpenError};
 pub use device_info::{
-    Allocation, Description, DeviceInfo, DeviceType, FormationTarget, Limits, MemoryHeap,
-    MemoryLayout, MemoryType, Probed, Properties, SUBGROUP_WIDTH,
+    floor_probe_failure, stored_floor_probe_failure, Allocation, Description, DeviceInfo,
+    DeviceType, FormationTarget, Limits, MemoryHeap, MemoryLayout, MemoryType, Probed, Properties,
+    SUBGROUP_WIDTH,
 };
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 
@@ -41,7 +42,7 @@ pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 /// process's program store).
 pub type VulkanPrograms = std::sync::Arc<dyn seismic_native_target::Programs<toolchain::VulkanToolchain>>;
 pub use instance::LoaderError;
-pub use memory::{Buffer, MemoryStores};
+pub use memory::{Buffer, MemoryStores, ReconcileHeadroom};
 
 /// Enumerate the physical devices against the floor, from their reported
 /// properties alone: discovery opens no logical device. GPUs come first, so

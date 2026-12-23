@@ -261,6 +261,11 @@ struct Inbox<C> {
     phase: InboxPhase<C>,
     /// Dispatched calls not yet consumed or abandoned.
     outstanding: usize,
+    /// Set by [`Mailbox::close`] to release the stopped execution owner to drop
+    /// on its thread. While `false`, the execution thread parks holding the
+    /// owner after [`Mailbox::stop`] so an out-of-process worker that ends via
+    /// `_exit` never runs device teardown.
+    release_owner: bool,
 }
 impl<C: Clone> Inbox<C> {
     fn open() -> Self {
@@ -270,6 +275,7 @@ impl<C: Clone> Inbox<C> {
                 stop_watcher: None,
             },
             outstanding: 0,
+            release_owner: false,
         }
     }
     fn stopped(&self) -> Option<C> {
@@ -342,6 +348,23 @@ impl<C: Clone> Mailbox<C> {
     fn push(&self, event: Event) {
         if self.state.lock().unwrap().push_event(event) {
             self.changed.notify_one();
+        }
+    }
+    /// Close the worker: request shutdown if still open and allow the
+    /// execution thread to drop its owner once stopped.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.release_owner = true;
+        state.push_event(Event::Close);
+        drop(state);
+        self.changed.notify_one();
+    }
+    /// Park the execution thread after [`Self::stop`] until [`Self::close`]
+    /// releases the owner to drop.
+    fn wait_release(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !state.release_owner {
+            state = self.changed.wait(state).unwrap();
         }
     }
     fn dispatch(&self, command: WorkerCommand) -> Result<Arc<Reply<C>>, DispatchError<C>> {
@@ -600,6 +623,13 @@ impl<C: Clone + Send + 'static> Worker<C> {
                     let _ = ready.send(Ok(readiness));
                     let cause = run(owner.as_mut(), &queue);
                     queue.stop(cause);
+                    // Keep `owner` alive on this thread until `Worker::close`
+                    // (or drop) releases it: in-process callers drop `Worker`
+                    // and tear down cleanly, while out-of-process workers end
+                    // via `_exit` after announcing `Unloaded` and skip device
+                    // teardown altogether.
+                    queue.wait_release();
+                    drop(owner);
                 }
                 Err(error) => {
                     let _ = ready.send(Err(SpawnError::Factory(error)));
@@ -623,17 +653,18 @@ impl<C: Clone + Send + 'static> Worker<C> {
         }
     }
     /// Terminate every request, let the flight finish, and return once
-    /// execution has stopped, with why: its owner has settled what it owes,
-    /// and its teardown runs on from here until [`Self::close`] (or the
-    /// drop) joins it.
+    /// execution has stopped, with why: its owner has settled what it owes
+    /// and remains parked on the execution thread until [`Self::close`] (or
+    /// the drop) releases it to drop and joins the thread.
     pub fn stop(&self) -> C {
         self.mailbox.push(Event::Close);
         self.mailbox.wait_stopped()
     }
-    /// Terminate every request, let the flight finish, and join the thread.
+    /// Terminate every request, let the flight finish, release the stopped
+    /// owner to drop, and join the thread.
     pub fn close(&mut self) {
         if let Some(thread) = self.thread.take() {
-            self.mailbox.push(Event::Close);
+            self.mailbox.close();
             thread.join().expect("the execution thread's panic ends the process");
         }
     }
@@ -1120,5 +1151,114 @@ mod tests {
         assert_eq!(ordered, ["command", "command", "command", "command", "release room", "cancel"]);
         drop(held);
         worker.close();
+    }
+
+    #[test]
+    fn stop_parks_owner_until_close_releases_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropTracked {
+            closed: bool,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropTracked {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl Driven for DropTracked {
+            type Stopped = String;
+            fn command(&mut self, _: WorkerCommand, _: u64) -> Result<WorkerReply, String> {
+                Ok(WorkerReply::Acknowledged)
+            }
+            fn event(&mut self, event: Event, _: u64) {
+                if matches!(event, Event::Close) {
+                    self.closed = true;
+                }
+            }
+            fn run(&mut self, _: u64) -> Result<Reread, String> {
+                if self.closed {
+                    return Err("closed".into());
+                }
+                Ok(Reread::Settled)
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owner_dropped = dropped.clone();
+        let mut worker = Worker::spawn(
+            move |_| {
+                Ok(Box::new(DropTracked {
+                    closed: false,
+                    dropped: owner_dropped,
+                }) as Owner<String>)
+            },
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(worker.stop(), "closed");
+        // Give the execution thread ample time to advance past `queue.stop`:
+        // it must stay parked holding `owner` until `Worker::close()`.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "owner must stay parked after stop() until close() releases it"
+        );
+
+        worker.close();
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "close() must release and drop the parked owner before joining"
+        );
+    }
+
+    #[test]
+    fn self_stopped_owner_stays_parked_until_worker_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SelfStopping {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for SelfStopping {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        impl Driven for SelfStopping {
+            type Stopped = String;
+            fn command(&mut self, _: WorkerCommand, _: u64) -> Result<WorkerReply, String> {
+                Ok(WorkerReply::Acknowledged)
+            }
+            fn event(&mut self, _: Event, _: u64) {}
+            fn run(&mut self, _: u64) -> Result<Reread, String> {
+                Err("memory pressure".into())
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owner_dropped = dropped.clone();
+        let worker = Worker::spawn(
+            move |_| {
+                Ok(Box::new(SelfStopping {
+                    dropped: owner_dropped,
+                }) as Owner<String>)
+            },
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(worker.stop(), "memory pressure");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "self-stopped owner must stay parked until Worker drops or closes"
+        );
+
+        drop(worker);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "dropping Worker must release and drop the parked owner"
+        );
     }
 }

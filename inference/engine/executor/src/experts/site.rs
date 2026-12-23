@@ -419,6 +419,7 @@ impl SiteLayer {
         // SAFETY: no request of this slot is being served (the caller issues
         // it after the slot's last answer), so nothing reads its rows.
         unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), self.rows.as_ptr().add(slot * shape.rows * shape.hidden), rows.len()) };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         self.slots.store(step, 0, constants::SITE_COUNT, entries.len() as i32);
     }
 
@@ -457,6 +458,7 @@ impl SiteLayer {
     /// flag), after every output write: the answer only moves forward
     /// (`ExchangeTable::answer`).
     fn publish(&self, step: u64, failed: bool) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         self.slots.answer(step, 0, failed);
     }
 

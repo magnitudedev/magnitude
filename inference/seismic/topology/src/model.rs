@@ -919,17 +919,36 @@ impl DeviceTopology {
     }
 
     /// Whether `Contract::Upload` reaches every non-window device-local heap
-    /// that `Contract::DeviceOnly` places on `executor`.
+    /// or dedicated device-memory carve-out that `Contract::DeviceOnly` places
+    /// on `executor`.
     ///
-    /// False on discrete GPUs without ReBAR and on integrated GPUs (such as
-    /// non-ReBAR Windows AMD APUs) whose large `device_local` carve-out heap is
-    /// unmapped (`Reach::Device` only), restricting `Contract::Upload` to the
-    /// smaller shared heap.
+    /// False on:
+    /// - discrete GPUs without ReBAR,
+    /// - integrated Vulkan GPUs (such as non-ReBAR Windows AMD APUs) whose
+    ///   large `device_local` carve-out heap is unmapped (`Reach::Device`
+    ///   only), restricting `Contract::Upload` to the smaller shared heap, and
+    /// - split-carveout unified CUDA GPUs (such as Windows ARM64 RTX Spark
+    ///   N1X with a 96 GiB DXGI dedicated GPU carve-out beside 30.5 GiB
+    ///   Windows host RAM, Issue #630), where `Contract::DeviceOnly`
+    ///   (`KindMemory::DeviceMemory`, `cuMemAlloc`) allocates from the
+    ///   dedicated GPU carve-out while `Contract::Upload`
+    ///   (`KindMemory::HostRam`, pinned/registered host memory) is confined
+    ///   to OS-managed host RAM.
+    ///
+    /// Remains true on non-carveout unified CUDA (such as Linux GB10, which
+    /// has no `StoreKind::DeviceMemory` carve-out store and backs managed
+    /// allocations across the full unified RAM pool), unified Apple Silicon
+    /// Metal, and ReBAR Windows APUs (such as Strix Halo).
     pub fn upload_covers_device_memory(&self, executor: &Executor) -> bool {
         if !self.shared_ranges_lie_in_device_memory(executor) {
             return false;
         }
         let upload = executor.placement(Contract::Upload);
+        let has_dedicated_store = executor.paths(Contract::DeviceOnly).iter().any(|&path_id| {
+            self.access_path(path_id)
+                .and_then(|path| self.store(path.store()))
+                .is_some_and(|store| matches!(store.kind(), StoreKind::DeviceMemory(_)))
+        });
         executor.placement(Contract::DeviceOnly).iter().all(|&id| {
             let Some(kind) = self.kind(id) else {
                 return false;
@@ -943,6 +962,12 @@ impl DeviceTopology {
                     matches!(
                         self.kind(uid).map(Kind::memory),
                         Some(KindMemory::Heap { index: u_index, .. }) if u_index == index
+                    )
+                }),
+                KindMemory::DeviceMemory if has_dedicated_store => upload.iter().any(|&uid| {
+                    matches!(
+                        self.kind(uid).map(Kind::memory),
+                        Some(KindMemory::DeviceMemory)
                     )
                 }),
                 _ => true,

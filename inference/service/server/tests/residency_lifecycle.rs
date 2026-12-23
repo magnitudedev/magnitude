@@ -102,7 +102,7 @@ impl Served {
             configurations: self.configurations.clone(),
             assessor: None,
             catalog: self.catalog.clone(),
-            idle_timeout,
+            idle_timeout: Arc::new(std::sync::RwLock::new(Some(idle_timeout))),
             launcher: WorkerLauncher::current().expect("harness executable"),
             device: DeviceLock::default(),
             measurement: self.measurement.clone(),

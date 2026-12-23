@@ -197,6 +197,11 @@ const READY_RING_STAGE_BASE = 10
 const READY_RING_MASK_HITS = 11
 const READY_RING_READY_GEN = 12
 const READY_RING_FILE_GATE_ADDR = 14
+# Exact count of unique host-RAM experts SM-staged into tail VRAM scratch by
+# `routed_stage_host` (`0` under `direct_tier`, CE DMA, or hit-only flights;
+# `1..=DECODE_STAGE_SLOTS` when SM-staged). Single owner so `DecodeReactor`
+# never re-derives SM-staging counts from `front_sources_host`.
+const READY_RING_STAGE_COUNT = 16
 const READY_RING_WORDS = 32
 
 const READY_FLAG_FILE_PENDING = 1
@@ -281,6 +286,12 @@ const SLOT_VIOLATED = 5
 const VIOLATED_STAMP = 2147483648
 const SLOT_EXPIRED = 6
 const SLOT_PAYLOAD = 8
+# Cache-line granule for exchange table lanes (128 bytes = 32 i32 words,
+# matching `READY_RING_WORDS`): every lane of `ScratchTable`, `FileTable`, and
+# `SiteTable` starts on a disjoint 128-byte cache line so concurrent host and
+# device writes to neighbouring lanes or pipelined step slots never false-share
+# on non-coherent GPU caches (e.g. Vulkan).
+const SLOT_CACHE_LINE_WORDS = 32
 # The failure bit of an answer, bit 63: bit 31 of its high word.
 const SLOT_FAILED = 2147483648
 # The host's pulse period, and the spins a wait sees its pulse still before
@@ -455,7 +466,7 @@ const SCRATCH_ASK = 0
 const SCRATCH_ROUND = 1
 const SCRATCH_STAGED = 8
 const SCRATCH_FOLLOWED = 9
-const SCRATCH_SLOT = 10
+const SCRATCH_SLOT = 32
 
 # The lane of a scratch slot's round lane `R` (window w's round r: R = w RW +
 # r): a slot of R round lanes has ROUND_LANE(R) lanes.

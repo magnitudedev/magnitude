@@ -11,9 +11,10 @@ use magnitude_artifacts::{
     gguf::{Encoding, TensorDescriptor},
 };
 use magnitude_family_contracts::{
-    ActivationDType, BlockElement, BlockScale, HeadComponent, HeadHistory, ImportTransform, ModelDefinition,
-    ProgressiveCodeDepth, ProgressivePlane, RowRounding, ScaleCodes, ScaledActivations, VisionDescription,
-    WeightDescriptor, WeightKind, WeightRole, WeightScope,
+    ActivationDType, BlockElement, BlockScale, HeadComponent, HeadHistory, ImportTransform,
+    LinearPart, ModelDefinition, ProgressiveCodeDepth, ProgressivePlane, RowRounding, ScaleCodes,
+    ScaledActivations, VisionDescription, VisionWeight, WeightDescriptor, WeightKind, WeightRole,
+    WeightScope,
 };
 use magnitude_state::KvCodec;
 use crate::operators::{code, scalar};
@@ -1505,6 +1506,9 @@ impl PooledBinding {
 pub struct IndexerBinding {
     /// The row its query projects: `x`, or the low-rank query's `qr`.
     pub input: magnitude_family_contracts::IndexerInput,
+    /// Optional centered LayerNorm `(weight, bias)` elements applied to the
+    /// query input before `query` (`IndexerQuery::pre_norm`).
+    pub pre_norm: Option<(Element, Element)>,
     pub heads: u64,
     pub width: u64,
     pub top: u64,
@@ -1666,14 +1670,17 @@ impl AttentionBinding {
     }
 
     /// Whether this attention layer fuses its selected-read indexer query (`IQ`)
-    /// and pooled indexer key (`IK`) into the main 6-segment `attention_project`
-    /// launch instead of emitting separate `attention_project` launches over the
-    /// same normalized input `x`.
-    pub fn fuses_selection_projections(&self) -> bool {
+    /// into segment 4 of the main `attention_project` launch.
+    ///
+    /// Requires the indexer query to read the same RMS-normalized hidden input
+    /// as Q/K/V (`IndexerInput::Hidden`, no `pre_norm`), an attending launch
+    /// (`!key_value_only`), and a matching rounded operand recipe.
+    pub fn fuses_indexer_query(&self) -> bool {
         let Some(selection) = self.selection else {
             return false;
         };
-        if selection.keys.gate.is_some()
+        if self.key_value_only
+            || selection.indexer.pre_norm.is_some()
             || !matches!(
                 selection.indexer.input,
                 magnitude_family_contracts::IndexerInput::Hidden
@@ -1683,16 +1690,33 @@ impl AttentionBinding {
         }
         let recipe = self.query_segment().operand_recipe();
         recipe == seismic::OperandRecipe::Rounded
+            && selection.indexer.query.operand_recipe() == recipe
+    }
+
+    /// Whether this attention layer fuses its selected-read pooled indexer key
+    /// (`IK`) into segment 5 of the main `attention_project` launch.
+    ///
+    /// Independent of `IQ` (and `IndexerQuery::pre_norm`): `IK` always reads
+    /// the main RMS-normalized hidden input whenever there is no key pool gate
+    /// and the key projection matches the rounded operand recipe.
+    pub fn fuses_indexer_key(&self) -> bool {
+        let Some(selection) = self.selection else {
+            return false;
+        };
+        if selection.keys.gate.is_some() {
+            return false;
+        }
+        let recipe = self.query_segment().operand_recipe();
+        recipe == seismic::OperandRecipe::Rounded
             && selection.keys.projection.operand_recipe() == recipe
-            && (self.key_value_only || selection.indexer.query.operand_recipe() == recipe)
     }
 
     /// The weight segment 4 (`indexer_query_weight`) reads: the selected read's
-    /// indexer query weight when fused (and not key-value-only), else `query_segment()`.
+    /// indexer query weight when fused, else `query_segment()`.
     pub fn indexer_query_segment(&self) -> Element {
-        if self.fuses_selection_projections() && !self.key_value_only {
+        if self.fuses_indexer_query() {
             self.selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_query implies selection")
                 .indexer
                 .query
         } else {
@@ -1703,9 +1727,9 @@ impl AttentionBinding {
     /// The weight segment 5 (`indexer_key_weight`) reads: the selected read's
     /// pooled key projection weight when fused, else `query_segment()`.
     pub fn indexer_key_segment(&self) -> Element {
-        if self.fuses_selection_projections() {
+        if self.fuses_indexer_key() {
             self.selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_key implies selection")
                 .keys
                 .projection
         } else {
@@ -1716,19 +1740,19 @@ impl AttentionBinding {
     /// The output element `IY` of segment 5 (`indexer_key`): F32 when fused
     /// (grouped pooled keys), else `activation`.
     pub fn indexer_key_output(&self) -> Element {
-        if self.fuses_selection_projections() {
+        if self.fuses_indexer_key() {
             Element::f32()
         } else {
             self.activation
         }
     }
 
-    /// `IQ`: the rows segment 4 (`indexer_query`) projects when fused and attended.
+    /// `IQ`: the rows segment 4 (`indexer_query`) projects when fused.
     pub fn indexer_query_rows(&self) -> u64 {
-        if self.fuses_selection_projections() && !self.key_value_only {
+        if self.fuses_indexer_query() {
             let indexer = self
                 .selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_query implies selection")
                 .indexer;
             indexer.heads * indexer.width
         } else {
@@ -1738,9 +1762,9 @@ impl AttentionBinding {
 
     /// `IK`: the rows segment 5 (`indexer_key`) projects when fused.
     pub fn indexer_key_rows(&self) -> u64 {
-        if self.fuses_selection_projections() {
+        if self.fuses_indexer_key() {
             self.selection
-                .expect("fuses_selection_projections implies selection")
+                .expect("fuses_indexer_key implies selection")
                 .indexer
                 .width
         } else {
@@ -1878,6 +1902,36 @@ pub struct RecurrentBinding {
     pub form: RecurrentForm,
 }
 
+impl RecurrentBinding {
+    /// Value head width (`DV`): `value_width` for DeltaProduct, else `width`.
+    pub const fn value_width(&self) -> u64 {
+        match self.form {
+            RecurrentForm::DeltaProduct { value_width, .. } => value_width,
+            RecurrentForm::PerHead | RecurrentForm::PerChannel { .. } => self.width,
+        }
+    }
+
+    /// Householder reflection steps per token (`P`): `householder_steps` for
+    /// DeltaProduct, else `1`.
+    pub const fn householder_steps(&self) -> u64 {
+        match self.form {
+            RecurrentForm::DeltaProduct { householder_steps, .. } => householder_steps,
+            RecurrentForm::PerHead | RecurrentForm::PerChannel { .. } => 1,
+        }
+    }
+
+    /// Whether this binding dispatches to the Gated DeltaProduct entries.
+    pub const fn is_delta_product(&self) -> bool {
+        matches!(self.form, RecurrentForm::DeltaProduct { .. })
+    }
+
+    /// Convolved QKV channels `(1 + P) * NK * DK + P * NV * DV`.
+    pub const fn channels(&self) -> u64 {
+        let p = self.householder_steps();
+        (1 + p) * self.key_heads * self.width + p * self.value_heads * self.value_width()
+    }
+}
+
 /// How a recurrent layer forms its decay and output-gate inputs, which
 /// decides its entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1886,6 +1940,15 @@ pub enum RecurrentForm {
     /// output-gate projection; `gated_delta_project` publishes every input of
     /// the `gated_delta_*` state entries.
     PerHead,
+    /// Gated DeltaProduct (Mistral 5): rectangular `[NV, DV, DK]` state,
+    /// `householder_steps` rank-1 Householder reflections per token, optional
+    /// log-decay floor `decay_min` (as `f32` bits, `-inf` when absent), and
+    /// `GateBeforeNorm` (`[NV * DV]` recurrent norm).
+    DeltaProduct {
+        value_width: u64,
+        householder_steps: u64,
+        decay_min: u32,
+    },
     /// Kimi Delta Attention: one bounded decay per key channel. `gate` and
     /// `alpha` are the low-rank down projections, which `attention_project`
     /// publishes with qkv and beta, and `project_rows` expands their products
@@ -2151,6 +2214,12 @@ pub struct ModelLoadPlan {
     /// them stand and their demand is derived, and not placed. A weight has
     /// one stored form.
     pub(super) unplaced_output: Vec<WeightPlan>,
+    /// The streamed (`DeviceTable`) fallback for an untied target embedding
+    /// opportunistically held whole on Metal (`Layout::Rows32`) for non-chained
+    /// loads: swapped back into `target` via [`Self::with_streamed_embedding`]
+    /// when a load streams experts from a partial bank (so embedding bytes
+    /// never steal resident expert slots) or needs the headroom to fit whole.
+    pub(super) streamed_embedding: Option<WeightPlan>,
     /// The expert bank of a load that streams its routed experts
     /// (`with_expert_bank`): the target's expert stacks are `Banked`.
     pub(super) bank: Option<super::ExpertBankPlan>,
@@ -2214,6 +2283,7 @@ impl ModelLoadPlan {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding: None,
             bank: Some(bank),
             record_ports: None,
             recorded_routes: false,
@@ -2598,9 +2668,25 @@ impl ModelLoadPlan {
         super::ImportPlan::new(self.weights())
     }
 
-    /// Peak upload backing while the target component is imported.
+    /// Target import schedule: front-loaded outlier weights (imported one by
+    /// one before the sequential pass) and the resulting tail batch bound.
+    pub fn target_import_plan(&self) -> super::ImportPlan {
+        super::ImportPlan::staged(self.target.iter(), |weight| {
+            self.weight_storage_demand(weight)
+                .map_or(weight.resident_bytes, |demand| demand.device)
+        })
+    }
+
+    /// Peak device upload memory above total target resident weights while the
+    /// target component is imported through [`Self::target_import_plan`].
     pub fn target_upload_peak_bytes(&self) -> u64 {
-        super::ImportPlan::new(self.target.iter()).peak_bytes()
+        self.target_import_plan().device_overhead_bytes()
+    }
+
+    /// Largest single target weight upload source (host staging peak and
+    /// single-allocation ceiling while importing [`ImportPlan::front`]).
+    pub fn target_staging_peak_bytes(&self) -> u64 {
+        self.target_import_plan().peak_bytes()
     }
 
     /// The target's weights as its import claims them, held for the load:
@@ -2655,10 +2741,10 @@ impl ModelLoadPlan {
             .ok_or_else(|| "target non-bank weight demand underflows".to_owned())
     }
 
-    /// The target import's uploads: device storage staged through host
-    /// RAM, held while the target imports.
+    /// The target tail pass's upload window: device storage staged through
+    /// host RAM, held while non-front target weights import sequentially.
     pub fn target_upload_demand(&self) -> Result<ClaimDemand, String> {
-        let upload = self.target_upload_peak_bytes();
+        let upload = self.target_import_plan().tail_bytes();
         Ok(ClaimDemand { device: upload, staged: upload, ..ClaimDemand::default() })
     }
 
@@ -2835,6 +2921,30 @@ impl ModelLoadPlan {
         self.head.as_ref().map(|head| head.weights.as_slice())
     }
 
+    /// Whether target steps carry a per-row media mask (`LaunchControl::MediaMask`):
+    /// true iff the load has a vision component and the target uses either
+    /// media-row router selection biases (`Router::media_bias`) or blocking
+    /// n-gram media rules (`NGramMedia::Blocking`).
+    pub(crate) fn has_media_mask(&self, decoder: &magnitude_family_contracts::Decoder) -> bool {
+        if self.vision.is_none() {
+            return false;
+        }
+        decoder.blocks.iter().any(|block| {
+            block.sublayers.iter().any(|sublayer| match &sublayer.op {
+                magnitude_family_contracts::Operator::RoutedFfn(routed) => {
+                    routed.router.media_bias.is_some()
+                }
+                magnitude_family_contracts::Operator::NGramInput(ngram) => {
+                    ngram.hash.media == magnitude_family_contracts::NGramMedia::Blocking
+                }
+                magnitude_family_contracts::Operator::Parallel(branches) => branches.iter().any(
+                    |branch| matches!(&branch.op, magnitude_family_contracts::Operator::RoutedFfn(routed) if routed.router.media_bias.is_some()),
+                ),
+                _ => false,
+            })
+        })
+    }
+
     pub fn vision(&self) -> Option<&[WeightPlan]> {
         self.vision.as_deref()
     }
@@ -2924,6 +3034,7 @@ impl ModelLoadPlan {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding: None,
             bank: None,
             record_ports: None,
             recorded_routes: false,
@@ -3169,8 +3280,20 @@ impl ModelLoadPlan {
         // device-selected token on the next pass inside one device graph.
         // Holding the embedding table whole avoids a host timeline round trip
         // (`landed_read`) between every pair of consecutive draft steps.
-        let read_whole_embeddings =
+        // Metal (`Layout::Rows32`) executes on Apple Silicon UMA where any
+        // pipelined `EntryTokens::Selected` decode step (plain, DFlash, or
+        // MTP) would otherwise emit a zero-overlap `landed_read`
+        // (`selection_notice` -> signal -> wait) command-buffer cut and host
+        // timeline round trip inside `Entry`. For non-chained Metal loads we
+        // also keep the streamed `DeviceTable` plan as a fallback so partial
+        // streamed-MoE banks (or tight resident fits) can reclaim the whole
+        // embedding's bytes for expert slots instead of stealing them.
+        // Discrete layouts (`Mma16`, `Rows16`) keep large untied embeddings
+        // streamed on non-chained loads so tight-VRAM discrete GPUs still fit.
+        let require_whole_embeddings =
             selection.head && method.draft_form() == Some(crate::DraftForm::Chained);
+        let read_whole_embeddings = layout == Layout::Rows32 || require_whole_embeddings;
+        let mut streamed_embedding = None;
         let exit_output = operators::exit_output_descriptor(decoder)
             .map_err(|error| error.to_string())?;
         target_weights.push((target_role(WeightKind::Output), exit_output.as_ref()));
@@ -3182,6 +3305,8 @@ impl ModelLoadPlan {
             target_form,
             reads,
             read_whole_embeddings,
+            (layout == Layout::Rows32 && !require_whole_embeddings)
+                .then_some(&mut streamed_embedding),
         )?;
 
         // The executed definition carries at most one drafter.
@@ -3219,6 +3344,7 @@ impl ModelLoadPlan {
                 target_form,
                 reads,
                 read_whole_embeddings,
+                None,
             )
         };
         let head = match (selection.head, &definition.head, &definition.draft, draft) {
@@ -3396,6 +3522,7 @@ impl ModelLoadPlan {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding,
             bank: None,
             record_ports: None,
             recorded_routes: false,
@@ -3542,6 +3669,43 @@ impl ModelLoadPlan {
         self
     }
 
+    /// Whether the target's embedding table is currently planned streamed
+    /// (`Holding::Streamed`).
+    pub(crate) fn has_streamed_embedding(&self) -> bool {
+        self.target.iter().any(|w| {
+            w.role
+                == WeightRole {
+                    scope: WeightScope::Target,
+                    kind: WeightKind::Embedding,
+                }
+                && w.streamed().is_some()
+        })
+    }
+
+    /// Whether this load holds a streamed (`DeviceTable`) fallback for a whole
+    /// target embedding table that can be reclaimed when streaming experts or
+    /// fitting under a tight memory budget.
+    pub(crate) fn has_streamed_embedding_fallback(&self) -> bool {
+        self.streamed_embedding.is_some()
+    }
+
+    /// Replace the target's opportunistically whole embedding weight with its
+    /// streamed (`DeviceTable`) fallback, reclaiming the whole table's bytes
+    /// (e.g. for resident expert slots in a partial streamed MoE bank). Returns
+    /// `None` when no fallback exists (already streamed, tied to output, small,
+    /// or required whole for chained MTP).
+    pub(crate) fn with_streamed_embedding(mut self) -> Option<Self> {
+        let streamed = self.streamed_embedding.take()?;
+        let slot = self
+            .target
+            .iter_mut()
+            .find(|w| w.role == streamed.role)
+            .expect("a streamed embedding fallback matches its planned target embedding");
+        *slot = streamed;
+        self.rebuild_role_index();
+        Some(self)
+    }
+
     /// Resolve how target-prefill launches of `rows` rows submit under `limits`
     /// using this load's single stored [`PrefillSubmission`] decision, folded
     /// with `direct_prefill_once` so `block.rs`, `certify.rs`, and `prepared.rs`
@@ -3576,7 +3740,7 @@ impl ModelLoadPlan {
     /// A weight's physical demand ([`Self::weight_storage_bytes`]) by where
     /// each of its allocations lies: its device storage is
     /// [`Self::weight_device_allocations`].
-    fn weight_storage_demand(&self, weight: &WeightPlan) -> Result<ClaimDemand, String> {
+    pub fn weight_storage_demand(&self, weight: &WeightPlan) -> Result<ClaimDemand, String> {
         let bytes = weight.storage_bytes()?;
         let device = self
             .weight_device_allocation_sizes(weight)?
@@ -3633,6 +3797,9 @@ impl ModelLoadPlan {
     /// weight's device demand.
     fn weight_device_allocation_sizes(&self, weight: &WeightPlan) -> Result<[u64; 5], String> {
         let tables = match self.record_ports {
+            // CPU `import_dense` / `repack_weight` do not declare `records (result 0)`,
+            // so whole-imported weights allocate no record table on CPU.
+            Some(BackendName::Cpu) if matches!(weight.holding, Holding::Whole) => 0,
             Some(_) => seismic::record_table_bytes(weight.record_table_entries()?)
                 .ok_or_else(|| "record table byte count overflows".to_owned())?,
             None => 0,
@@ -3707,7 +3874,7 @@ impl ModelLoadPlan {
             largest = largest.max(bank.largest_single_allocation()?);
         }
         largest = largest
-            .max(self.target_upload_peak_bytes())
+            .max(self.target_staging_peak_bytes())
             .max(self.head_upload_peak_bytes())
             .max(self.vision_upload_peak_bytes());
         Ok(largest)
@@ -4054,25 +4221,32 @@ pub struct NGramRowRule {
     pub mapped: u64,
     /// Boundary tokens (NB): 1 where one cuts the lookback, else 0.
     pub boundaries: u64,
+    /// Blocking media mask (NM): 1 when vision is attached and media rows block
+    /// lookback and zero their gate (`NGramMedia::Blocking`), else 0.
+    pub media_blocking: u64,
 }
 
 impl NGramRowRule {
-    pub fn of(hash: &magnitude_family_contracts::NGramHash) -> Self {
+    pub fn of(hash: &magnitude_family_contracts::NGramHash, vision: bool) -> Self {
         Self {
             context: hash.context,
             heads_per_order: hash.heads_per_order,
             mapped: hash.token_map.as_ref().map_or(0, |map| map.len() as u64),
             boundaries: u64::from(hash.boundary.is_some()),
+            media_blocking: u64::from(
+                vision && hash.media == magnitude_family_contracts::NGramMedia::Blocking,
+            ),
         }
     }
 
     /// `ngram_rows`'s statics.
-    pub fn statics(self) -> [(&'static str, u64); 4] {
+    pub fn statics(self) -> [(&'static str, u64); 5] {
         [
             ("C", self.context),
             ("P", self.heads_per_order),
             ("V", self.mapped),
             ("NB", self.boundaries),
+            ("NM", self.media_blocking),
         ]
     }
 }
@@ -4387,8 +4561,10 @@ fn gathered_table(kind: WeightKind) -> bool {
 /// Plan the weights of one component's roles. A gathered table whose stored
 /// tensor no other of these roles reads is planned streamed
 /// (`push_gathered_table`), unless `read_whole_embeddings` keeps embedding
-/// tables whole for zero-round-trip chained drafting or a tied output
-/// projection reads the whole table.
+/// tables whole (for zero-round-trip chained drafting or Metal `Layout::Rows32`
+/// where a zero-overlap `landed_read` would cut a micro command buffer inside
+/// `Entry`) or a tied output projection reads the whole table.
+#[allow(clippy::too_many_arguments)]
 fn push_weights(
     out: &mut Vec<WeightPlan>,
     inventory: &TensorIndex<'_>,
@@ -4397,16 +4573,36 @@ fn push_weights(
     form: ResidentForm,
     reads: TableReads,
     read_whole_embeddings: bool,
+    mut streamed_embedding_fallback: Option<&mut Option<WeightPlan>>,
 ) -> Result<(), String> {
     out.reserve(weights.len());
     for (role, descriptor) in &weights {
         if gathered_table(role.kind) {
-            let read_whole = (role.kind == WeightKind::Embedding && read_whole_embeddings)
-                || weights
-                    .iter()
-                    .any(|(other, stored)| other != role && stored.name == descriptor.name);
+            let shared_with_other = weights
+                .iter()
+                .any(|(other, stored)| other != role && stored.name == descriptor.name);
+            let read_whole =
+                (role.kind == WeightKind::Embedding && read_whole_embeddings) || shared_with_other;
+            let fallback = if !shared_with_other
+                && *role
+                    == (WeightRole {
+                        scope: WeightScope::Target,
+                        kind: WeightKind::Embedding,
+                    }) {
+                streamed_embedding_fallback.as_deref_mut()
+            } else {
+                None
+            };
             push_gathered_table(
-                out, inventory, component, *role, descriptor, form, read_whole, reads,
+                out,
+                inventory,
+                component,
+                *role,
+                descriptor,
+                form,
+                read_whole,
+                reads,
+                fallback,
             )?;
         } else {
             push_weight(
@@ -4441,6 +4637,7 @@ fn push_gathered_table(
     form: ResidentForm,
     read_whole: bool,
     reads: TableReads,
+    streamed_fallback: Option<&mut Option<WeightPlan>>,
 ) -> Result<(), String> {
     if role.kind == WeightKind::NGramTable {
         return push_stored_table(out, inventory, component, role, descriptor, form);
@@ -4465,14 +4662,13 @@ fn push_gathered_table(
     let tile = streamed.resident.tile_rows();
     let slots = STREAMED_TABLE_ROWS - STREAMED_TABLE_ROWS % tile;
     let table_rows = streamed.shape[0];
-    if read_whole
-        || slots == 0
-        || slots >= table_rows
-        || table_rows % tile != 0
-        || streamed.host_prepared()
-        || streamed.placed_on_host()
-        || streamed.scale.is_some()
-    {
+    let streamable = slots > 0
+        && slots < table_rows
+        && table_rows % tile == 0
+        && !streamed.host_prepared()
+        && !streamed.placed_on_host()
+        && streamed.scale.is_none();
+    if !streamable || (read_whole && streamed_fallback.is_none()) {
         out.push(plan(form)?);
         return Ok(());
     }
@@ -4494,6 +4690,13 @@ fn push_gathered_table(
         directory: DirectoryForm::of(table_rows, slots),
         fill: TableFill::Imported(reads.flights),
     });
+    if read_whole {
+        if let Some(slot) = streamed_fallback {
+            *slot = Some(streamed);
+        }
+        out.push(plan(form)?);
+        return Ok(());
+    }
     out.push(streamed);
     Ok(())
 }
@@ -4712,13 +4915,55 @@ fn push_weight(
         (WeightKind::Vision(_), Some(dtype)) if !fixed_dense => dtype,
         _ => operators::resident_dtype_for(kind, descriptor, form.activation),
     };
-    // Roles whose kernels read dense weights only (fixed-f32 roles and vision
-    // projector weights) cannot stay packed: the host dequantizes them exactly
-    // to F32 and the device imports that dense F32 tensor into `dense_resident`
-    // (F32 for fixed-f32 roles, or the activation dtype for packed vision
-    // weights).
+    // Quantized vision linear weights stay packed in the backend's native
+    // projection layout whenever `vision_linear` admits them (`operands(W) == 0`,
+    // no second-level scale port, CUDA's 64-column / 2-row packed GEMM
+    // alignment under `Layout::Mma16`) and the packed physical footprint is
+    // strictly smaller than dense storage (preventing tile-padding inflation on
+    // tiny matrices such as 8-row Metal `Rows32` tiles). All other quantized
+    // vision roles (patch frames, position tables, norms, biases) and fixed-F32
+    // roles are host-dequantized to F32 and imported dense into `dense_resident`.
+    let packed_vision_linear = if stored_dense.is_none()
+        && matches!(
+            role.kind,
+            WeightKind::Vision(VisionWeight::Linear {
+                part: LinearPart::Weight,
+                ..
+            })
+        )
+        && crate::import_transforms::scale_tensor(descriptor).is_none()
+        && resident_activations(role.kind, descriptor) == ScaledActivations::Rounded
+        && matches!(
+            form.layout,
+            Layout::Mma16 | Layout::Rows32 | Layout::Rows16 | Layout::Rows8
+        )
+        && matches!(
+            logical.as_slice(),
+            &[n, k]
+                if n > 0
+                    && k > 0
+                    && (form.layout != Layout::Mma16
+                        || (k.is_multiple_of(64) && n.is_multiple_of(2)))
+        )
+    {
+        resident_storage(
+            source,
+            ScaledActivations::Rounded,
+            dense_resident,
+            form.layout,
+        )
+        .filter(|&packed| {
+            let dense_bytes = representation_bytes(Element::dense(dense_resident), &logical).ok();
+            let packed_bytes = representation_bytes(packed, &logical).ok();
+            matches!((packed_bytes, dense_bytes), (Some(p), Some(d)) if p < d)
+        })
+    } else {
+        None
+    };
     let (upload, resident) = if crate::import_transforms::produces_f32(descriptor) {
         (Element::f32(), Element::dense(dense_resident))
+    } else if let Some(packed) = packed_vision_linear {
+        (source, packed)
     } else if stored_dense.is_none()
         && (fixed_dense || matches!(role.kind, WeightKind::Vision(_)))
     {
@@ -4735,7 +4980,7 @@ fn push_weight(
             source,
             resident_storage(
                 source,
-                crate::import_transforms::scaled_activations(descriptor),
+                resident_activations(role.kind, descriptor),
                 dense_resident,
                 form.layout,
             )
@@ -4866,8 +5111,11 @@ fn push_weight(
     } else {
         representation_bytes(upload, &logical)?
     };
-    // The import makes the bound: a weight the host places has none.
-    let bound = if descriptor.progressive().is_none() {
+    // The import makes the bound: a weight the host places has none, and
+    // vision projections have no packing-bound port.
+    let bound = if descriptor.progressive().is_none()
+        && !matches!(role.kind, WeightKind::Vision(_))
+    {
         packing_bound(resident, &logical)
     } else {
         0
@@ -5564,6 +5812,23 @@ pub(crate) fn value_packets(source: Element) -> Option<Element> {
     )
 }
 
+/// The activation operand recipe a resident weight takes for `kind`.
+///
+/// `draft_rows` (`draft.seismic`) requires `operands(CW) == 0` because its
+/// fused join-and-GEMV path operates directly on activation rows without an
+/// operand quantization stage, so `HeadCombine` keeps its packed weight format
+/// (e.g. `mxfp8g32`) under rounded activations.
+pub(crate) fn resident_activations(
+    kind: WeightKind,
+    descriptor: &WeightDescriptor,
+) -> ScaledActivations {
+    if matches!(kind, WeightKind::HeadCombine) {
+        ScaledActivations::Rounded
+    } else {
+        crate::import_transforms::scaled_activations(descriptor)
+    }
+}
+
 /// The one map from a stored source element to resident storage: dense
 /// sources become `dense`; packed sources become what the registry's
 /// conversion of the source writes in `layout` (from the device backend)
@@ -5748,11 +6013,14 @@ mod representation_byte_tests {
 
     #[test]
     fn row_layouts_pad_rows_to_sixteen_bytes_and_mma16_rows_to_tiles() {
-        // Qwen3.5 K = 2560, q4k: codes 1280 | scales 120 -> 128 | supers 40 -> 48.
+        // Qwen3.5 K = 2560, q4k:
+        // - Rows16: codes 1280 | scales 120 -> 128 | supers 40 -> 48 = 1456 B/row.
+        // - Mma16:  codes 1280 | tile factors (12 + 4) * 10 = 160    = 1440 B/row,
+        //           with 17 rows padded to two 16-row tiles (32 rows).
         let rows16 = Element::stored("q4k", Layout::Rows16).unwrap();
         assert_eq!(representation_bytes(rows16, &[3, 2560]).unwrap(), 3 * 1456);
         let mma16 = Element::stored("q4k", Layout::Mma16).unwrap();
-        assert_eq!(representation_bytes(mma16, &[17, 2560]).unwrap(), 32 * 1456);
+        assert_eq!(representation_bytes(mma16, &[17, 2560]).unwrap(), 32 * 1440);
         // A q6k row of one group: codes 128 | 64 | scales 16 | supers 2 -> 16.
         let q6 = Element::stored("q6k", Layout::Rows16).unwrap();
         assert_eq!(representation_bytes(q6, &[1, 256]).unwrap(), 224);
@@ -5861,7 +6129,7 @@ mod stored_table_tests {
             ResidentForm { activation: DType::F16, layout: Layout::Rows16 }, false, TableReads {
                 flights: TableFlights { flights: limits.flights(), lanes: 1, fronts: false },
                 selected_rows: selected_read_rows(&definition, super::super::PlannedMethod::Plain, limits).unwrap(),
-            }).unwrap();
+            }, None).unwrap();
         load.rebuild_role_index();
         let load = load.with_record_ports(BackendName::Vulkan);
         let table = &load.target[0];
@@ -6275,8 +6543,7 @@ mod scale_grid_tests {
             .unwrap();
         let plan = plan(&artifact.directory().tensors, &descriptor, layout).unwrap();
         let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-        let (source, offset, nbytes) = stored.file_range();
-        let codes = source.read(offset, nbytes as usize).unwrap();
+        let codes = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
         let blocks = crate::import_transforms::upload_bytes(&plan, &stored, codes)?;
         let values = crate::import_transforms::dequantize(plan.source, weight.shape, &blocks).unwrap();
         let values = values.chunks_exact(4).map(|value| f32::from_le_bytes(value.try_into().unwrap())).collect();
@@ -6603,8 +6870,7 @@ mod scale_grid_tests {
         assert_eq!((planned.source, planned.upload, planned.shape.clone()), (source, source, vec![640, 256]));
         assert_eq!(Some(planned.source_bytes), source.canonical_byte_len(&[640, 256]).ok());
         let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-        let (file, offset, nbytes) = stored.file_range();
-        let codes = file.read(offset, nbytes as usize).unwrap();
+        let codes = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
         let blocks = crate::import_transforms::upload_bytes(&planned, &stored, codes).unwrap();
         let values = crate::import_transforms::dequantize(planned.source, &planned.shape, &blocks).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -6723,19 +6989,21 @@ mod scale_grid_tests {
         std::fs::write(&path, &bytes).unwrap();
         let artifact = GgufArtifact::open(&path).unwrap();
         let metadata = magnitude_family_common::Metadata::new(artifact.directory(), "arch");
+        // GGUF strips trailing GGML unit axes (`[4, 1, 8192, 1]` -> `[4, 1, 8192]`),
+        // so the opened directory reports `[8192, 1, 4]`.
+        const CANONICAL: [u64; 3] = [8192, 1, 4];
         let descriptor = magnitude_family_common::Tensors::new(&metadata)
             .unwrap()
             .bind_rows(
-                (PLANES[0], &STORED[..]),
-                &[(PLANES[1], &STORED[..]), (PLANES[2], &STORED[..])],
+                (PLANES[0], &CANONICAL[..]),
+                &[(PLANES[1], &CANONICAL[..]), (PLANES[2], &CANONICAL[..])],
                 true,
             )
             .unwrap();
         let planned = plan(&artifact.directory().tensors, &descriptor, Layout::Rows8).unwrap();
         assert_eq!((planned.source, planned.shape.clone()), (Element::bf16(), vec![3 * 8192, 4]));
         let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-        let (file, offset, nbytes) = stored.file_range();
-        let own = file.read(offset, nbytes as usize).unwrap();
+        let own = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
         let uploaded = crate::import_transforms::upload_bytes(&planned, &stored, own).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(uploaded, (0..3).flat_map(plane).collect::<Vec<_>>());
@@ -6782,8 +7050,7 @@ mod scale_grid_tests {
                 (Element::bf16(), vec![stored[0] * stored[1], stored[2]])
             );
             let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-            let (file, offset, nbytes) = stored.file_range();
-            let own = file.read(offset, nbytes as usize).unwrap();
+            let own = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
             let uploaded = crate::import_transforms::upload_bytes(&planned, &stored, own).unwrap();
             assert!(uploaded == stack(index), "{name}: the upload differs from the stored bytes");
         }
@@ -6916,6 +7183,101 @@ mod scale_grid_tests {
         }
     }
 
+    /// Quantized `VisionWeight::Linear` matrices stay packed in each native
+    /// backend's layout whenever `vision_linear` admits them and packing
+    /// strictly reduces resident memory (saving >2x VRAM on quantized
+    /// projectors such as `mmproj-Muse-Glimmer-1.5-30B-INT4`), omit unused
+    /// packing bounds (`bound == 0`), and fall back cleanly to dense storage
+    /// for CUDA's unaligned `K % 64 != 0` shapes or tiny matrices whose tile
+    /// padding exceeds dense BF16 (e.g. `[8, 256]` Q8_0 on Metal `Rows32`).
+    #[test]
+    fn quantized_vision_linear_weights_stay_packed_on_native_backends() {
+        use magnitude_family_contracts::{LinearPart, VisionLinearSite, VisionWeight};
+        let cases: &[(&str, &[u64], Encoding)] = &[
+            ("v.blk.0.attn_q.weight", &[128, 128], Encoding::Q4_1),
+            ("v.blk.0.ffn_down.weight", &[128, 256], Encoding::Q8_0),
+            ("v.blk.0.narrow.weight", &[64, 32], Encoding::Q8_0),
+            ("v.blk.0.tiny.weight", &[8, 256], Encoding::Q8_0),
+        ];
+        let inventory: Vec<TensorDescriptor> = cases
+            .iter()
+            .map(|(name, shape, encoding)| {
+                let count: u64 = shape.iter().product();
+                let nbytes = count / encoding.block_elements() * encoding.block_bytes();
+                TensorDescriptor {
+                    name: (*name).to_owned(),
+                    shape: shape.to_vec(),
+                    encoding: *encoding,
+                    offset: 0,
+                    nbytes,
+                }
+            })
+            .collect();
+        let index = TensorIndex::new(&inventory);
+        let linear_weight = WeightKind::Vision(VisionWeight::Linear {
+            site: VisionLinearSite::Query,
+            part: LinearPart::Weight,
+        });
+
+        for backend in BackendName::ALL {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let form = ResidentForm {
+                activation: DType::BF16,
+                layout,
+            };
+            for &(name, shape, encoding) in cases {
+                let descriptor = WeightDescriptor {
+                    name: name.to_owned(),
+                    shape: shape.to_vec(),
+                    transforms: Vec::new(),
+                };
+                let mut out = Vec::new();
+                push_weight(
+                    &mut out,
+                    &index,
+                    ArtifactComponent {
+                        kind: ArtifactComponentKind::Projector,
+                        identity: ArtifactIdentity([0; 32]),
+                    },
+                    WeightScope::VisionBlock(0),
+                    linear_weight,
+                    &descriptor,
+                    form,
+                )
+                .unwrap_or_else(|error| panic!("{name} ({encoding:?}, {backend:?}): {error}"));
+                let planned = out.remove(0);
+                let source = source_element(encoding, shape[1]).unwrap();
+                let expected_resident =
+                    resident_storage(source, ScaledActivations::Rounded, DType::BF16, layout)
+                        .unwrap();
+                let packed_bytes = representation_bytes(expected_resident, shape).unwrap();
+                let dense_bytes = shape.iter().product::<u64>() * 2;
+                let aligned = layout != Layout::Mma16
+                    || (shape[1].is_multiple_of(64) && shape[0].is_multiple_of(2));
+                let stays_packed = aligned && packed_bytes < dense_bytes;
+                assert_eq!(planned.bound, 0, "{name} ({backend:?}) vision weights need no packing bound");
+                if stays_packed {
+                    assert_eq!(planned.upload, source, "{name} ({backend:?})");
+                    assert_eq!(planned.resident, expected_resident, "{name} ({backend:?})");
+                    assert_eq!(planned.resident_bytes, packed_bytes, "{name} ({backend:?})");
+                    assert!(
+                        planned.resident_bytes < dense_bytes,
+                        "{name} ({backend:?}) packed bytes {} should be smaller than dense BF16 {}",
+                        planned.resident_bytes,
+                        dense_bytes
+                    );
+                } else {
+                    assert_eq!(planned.upload, Element::f32(), "{name} ({backend:?})");
+                    assert_eq!(
+                        planned.resident,
+                        Element::dense(DType::BF16),
+                        "{name} ({backend:?})"
+                    );
+                }
+            }
+        }
+    }
+
     /// Host dequantization of packed `Q8_0` fixed-f32 weights (both 2D
     /// `HyperConnectionFunction` and 1D `QueryNorm`) through `upload_bytes`
     /// yields the exact F32 values for every block.
@@ -6997,8 +7359,7 @@ mod scale_grid_tests {
             .unwrap();
             let planned = out.remove(0);
             let stored = Stored::from_gguf(&artifact, &descriptor).unwrap();
-            let (file, offset, nbytes) = stored.file_range();
-            let raw = file.read(offset, nbytes as usize).unwrap();
+            let raw = crate::programs::native_import::stored_source_bytes(&stored).unwrap();
             let uploaded = crate::import_transforms::upload_bytes(&planned, &stored, raw).unwrap();
             let decoded: Vec<f32> = uploaded
                 .chunks_exact(4)
@@ -7015,9 +7376,12 @@ mod draft_path_floor_tests {
     use super::*;
     use magnitude_family_contracts::SublayerIndex;
 
-    /// Chained MTP drafting holds untied large-vocabulary embeddings whole so
-    /// chained draft passes never incur mid-graph `landed_read` host round
-    /// trips, while plain decode keeps large embeddings streamed.
+    /// Chained MTP drafting holds untied large-vocabulary embeddings whole on
+    /// every layout so chained draft passes never incur mid-graph `landed_read`
+    /// host round trips; Metal (`Layout::Rows32`) also holds untied embeddings
+    /// whole on plain decode to avoid zero-overlap `landed_read` micro
+    /// command-buffer cuts inside `Entry`, while discrete layouts (`Mma16`,
+    /// `Rows16`) keep large untied embeddings streamed on plain decode.
     #[test]
     fn chained_mtp_holds_embedding_whole_while_plain_streams_it() {
         let mut definition = crate::planning::fixtures::with_mtp_head(
@@ -7083,7 +7447,10 @@ mod draft_path_floor_tests {
             assert_eq!(draft_output.resident.representation(), "q2g64");
             assert_eq!(draft_output.resident.layout(), layout);
 
-            // Plain decode keeps large untied embeddings streamed.
+            // Plain decode holds untied embeddings whole on Metal (`Rows32`)
+            // to eliminate zero-overlap `landed_read` micro command-buffer cuts
+            // inside `Entry`, while keeping large untied embeddings streamed on
+            // discrete layouts (`Mma16`, `Rows16`) so tight-VRAM GPUs still fit.
             let plain_load = ModelLoadPlan::derive(
                 &manifest,
                 &definition,
@@ -7106,10 +7473,56 @@ mod draft_path_floor_tests {
                         }
                 })
                 .expect("plain target embedding planned");
-            assert!(
-                plain_embedding.streamed().is_some(),
-                "plain decode keeps large untied embedding streamed on {layout:?}"
-            );
+            if layout == Layout::Rows32 {
+                assert_eq!(
+                    plain_embedding.holding,
+                    Holding::Whole,
+                    "Metal plain decode must hold embedding whole on {layout:?}"
+                );
+                assert!(
+                    plain_embedding.streamed().is_none(),
+                    "Metal plain decode embedding must not be streamed on {layout:?}"
+                );
+                assert!(
+                    !plain_embedding.lands_selected_rows(),
+                    "Metal plain decode embedding must not require landed_read on {layout:?}"
+                );
+                let plain_resident_bytes = plain_embedding.resident_bytes;
+                assert!(
+                    !mtp_load.has_streamed_embedding_fallback(),
+                    "chained MTP must never offer a streamed embedding fallback"
+                );
+                assert!(
+                    plain_load.has_streamed_embedding_fallback(),
+                    "Metal plain decode must retain a streamed embedding fallback for partial streamed banks"
+                );
+                let streamed_load = plain_load
+                    .with_streamed_embedding()
+                    .expect("Metal plain decode swaps back to streamed embedding");
+                assert!(streamed_load.has_streamed_embedding());
+                assert!(!streamed_load.has_streamed_embedding_fallback());
+                let streamed_emb = streamed_load
+                    .weights()
+                    .find(|w| {
+                        w.role
+                            == WeightRole {
+                                scope: WeightScope::Target,
+                                kind: WeightKind::Embedding,
+                            }
+                    })
+                    .expect("streamed target embedding");
+                assert!(streamed_emb.resident_bytes < plain_resident_bytes);
+                assert!(streamed_emb.lands_selected_rows());
+            } else {
+                assert!(
+                    plain_embedding.streamed().is_some(),
+                    "discrete plain decode keeps large untied embedding streamed on {layout:?}"
+                );
+                assert!(
+                    plain_embedding.lands_selected_rows(),
+                    "discrete plain decode streamed embedding lands selected rows on {layout:?}"
+                );
+            }
         }
     }
 
@@ -7407,6 +7820,7 @@ mod draft_path_floor_tests {
             readout_candidates: Vec::new(),
             readout_choices: Vec::new(),
             unplaced_output: Vec::new(),
+            streamed_embedding: None,
             bank: None,
             record_ports: None,
             recorded_routes: false,

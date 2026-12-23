@@ -24,7 +24,7 @@ import {
 import { Effect, Option, Schema } from "effect"
 import { resolveDrafterChoice } from "./hugging-face-runtime"
 import { addressableModels, readCatalog, withClient, withResolvedModelId, type CliModelsClient } from "./inference-client"
-import { formatContext } from "./inference-format"
+import { formatContext, formatContextArgument } from "./inference-format"
 import {
   absolutePath,
   ModelCommandError,
@@ -49,10 +49,10 @@ export type SetDrafterResult = typeof SetDrafterResultSchema.Type
 
 export const renderSetDrafter = (result: SetDrafterResult, requested: DrafterArgument["_tag"] = "None"): string => Option.match(result.drafter, {
   onNone: () => requested === "None"
-    ? `Turned off the drafter for ${result.modelId}.\n`
+    ? `Turned off the drafter for ${result.modelId}\n`
     : `No drafter is known to work with ${result.modelId}, so it runs without one.\n`,
   onSome: (drafter) => ensureTrailingNewline([
-    `Drafter for ${result.modelId}: ${drafter.name}.`,
+    `Drafter for ${result.modelId}: ${drafter.name}`,
     ...(result.drafterDownloadStarted
       ? ["Downloading the drafter.", `Check progress: magnitude models show ${result.modelId}`]
       : []),
@@ -134,7 +134,7 @@ export const renderContextRungs = (view: ContextRungsView): string => {
     ? Option.some(view.current.tokens)
     : view.autoRung
   const footer = firstFit !== undefined
-    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${formatContext(firstFit).toLowerCase()} | ...>`]
+    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${formatContextArgument(firstFit)} | ...>`]
     : []
   return ensureTrailingNewline([
     `Context options for ${view.modelId}`,
@@ -203,7 +203,7 @@ export const manageModelContext = (
 const ModelIdJsonSchema = Schema.Struct({ modelId: ModelIdSchema })
 const modelIdJson = jsonDocument(ModelIdJsonSchema, (modelId: ModelId) => ({ modelId }))
 
-/** Found models whose files are only in an external location; the service refuses others. */
+/** Hides any model on this computer (downloaded or found) from selection without deleting its files. */
 export const hideModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
   effect: withResolvedModelId(modelInput, (client, modelId) =>
     client.models.hideModel({ modelId }).pipe(Effect.as(modelId)),

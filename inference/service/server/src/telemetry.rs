@@ -461,6 +461,7 @@ mod tests {
             &self,
             _: String,
             _: String,
+            _: bool,
         ) -> futures_util::future::BoxFuture<'_, magnitude_service_models::SearchRecommendation> {
             Box::pin(async { magnitude_service_models::SearchRecommendation::Unknown })
         }

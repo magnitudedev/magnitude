@@ -3445,7 +3445,7 @@ fn verify_streamed_bank_ep_invariants(
         if exp.total_shared_intermediate.is_some() {
             assert_eq!(
                 exp.owns_shared,
-                r_idx == 0,
+                exp.latent_width.is_some() || r_idx == 0,
                 "{label}: rank {r_idx} owns_shared invariant mismatch"
             );
             assert_eq!(
@@ -4137,7 +4137,7 @@ fn run_moe_2gpu_p1_vs_p2(gguf_path: &std::path::Path) {
                 );
                 assert_eq!(
                     exp.owns_shared,
-                    shared_owner == Some(r_idx),
+                    exp.latent_width.is_some() || shared_owner == Some(r_idx),
                     "rank {r_idx} owns_shared mismatch"
                 );
             }
@@ -9491,4 +9491,644 @@ fn ergo_gated_post_norm_rht256_2gpu_streamed_bank_e2e() {
         true,
         None,
     );
+}
+
+/// Synthetic Ergo GGUF matching `magnitudedev/Ergo-GGUF/MXFP4`:
+/// MXFP8 (`F8E4M3` + `I8` E8M0 scales, `V1_MXFP8_UE8M0` operand recipe) on all
+/// non-routed projections, MXFP4 (`Mxfp4`, no `rht256`) on routed experts with
+/// `ReluSquared` and `ffn_exp_out_norm`, `BF16` norms/routers, `rms_norm_eps = 1e-12`,
+/// local SWA + global NoPE, and `GatedPostNorm`.
+///
+/// `up_exps_e8m0` controls the E8M0 scale byte on `ffn_up_exps.weight` (e.g.
+/// `134` = 2^7 so `up_proj(x)` easily exceeds 2885 and `ReluSquared` exceeds
+/// `127 * 65520 = 8.32e6`, exercising Metal 4 NAX INT8 scale overflow fallback
+/// as well as F32/BF16 stability across every backend).
+#[allow(clippy::too_many_arguments)]
+fn write_synthetic_ergo_mxfp4_gguf(
+    path: &std::path::Path,
+    layers: u64,
+    hidden: u64,
+    q_heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    dense_inter: u64,
+    experts: u64,
+    selected: u64,
+    expert_inter: u64,
+    shared_inter: u64,
+    vocab: u64,
+    up_exps_e8m0: u8,
+) -> std::io::Result<()> {
+    use magnitude_artifacts::gguf::Encoding;
+    use std::io::{BufWriter, Write};
+
+    assert!(layers >= 2);
+    assert_eq!(hidden % 32, 0);
+    assert_eq!(dense_inter % 32, 0);
+    assert_eq!(expert_inter % 32, 0);
+    assert_eq!(shared_inter % 32, 0);
+
+    let mxfp4_bytes = |shape: &[u64]| -> u64 {
+        let total: u64 = shape.iter().product();
+        assert_eq!(total % 32, 0);
+        (total / 32) * 17
+    };
+    let elem_bytes = |shape: &[u64], enc: Encoding| -> u64 {
+        let total: u64 = shape.iter().product();
+        match enc {
+            Encoding::Mxfp4 => mxfp4_bytes(shape),
+            Encoding::F8E4M3 | Encoding::I8 => total,
+            Encoding::BF16 => total * 2,
+            Encoding::F32 => total * 4,
+            other => panic!("unexpected encoding {other:?}"),
+        }
+    };
+
+    // Fill kind:
+    // 0 = F8E4M3 small signed bytes
+    // 1 = I8 E8M0 scale = 123 (2^-4 = 0.0625)
+    // 2 = MXFP4 small (E8M0 = 123)
+    // 3 = MXFP4 high-scale up_exps (E8M0 = up_exps_e8m0)
+    // 4 = BF16 ones
+    // 5 = BF16 small signed (router weights)
+    // 6 = F32 small signed (router biases)
+    // 7 = BF16 varied positive (~0.75..1.25)
+    // 8 = BF16 varied signed (~-0.6..0.6)
+    let mut tensors: Vec<(String, Vec<u64>, Encoding, u8, u64)> = Vec::new();
+    let mut recipe_tensors: Vec<String> = Vec::new();
+    let push_tensor = |tensors: &mut Vec<(String, Vec<u64>, Encoding, u8, u64)>,
+                       name: String,
+                       shape: Vec<u64>,
+                       enc: Encoding,
+                       kind: u8| {
+        let nbytes = elem_bytes(&shape, enc);
+        tensors.push((name, shape, enc, kind, nbytes));
+    };
+    let push_mxfp8 = |tensors: &mut Vec<(String, Vec<u64>, Encoding, u8, u64)>,
+                      recipe_tensors: &mut Vec<String>,
+                      name: String,
+                      rows: u64,
+                      cols: u64,
+                      with_recipe: bool| {
+        let scale_name = format!("{}.scale", name.strip_suffix(".weight").unwrap());
+        if with_recipe {
+            recipe_tensors.push(name.clone());
+        }
+        let nbytes_w = elem_bytes(&[rows, cols], Encoding::F8E4M3);
+        tensors.push((name, vec![rows, cols], Encoding::F8E4M3, 0, nbytes_w));
+        let nbytes_s = elem_bytes(&[rows, cols / 32], Encoding::I8);
+        tensors.push((scale_name, vec![rows, cols / 32], Encoding::I8, 1, nbytes_s));
+    };
+
+    push_mxfp8(&mut tensors, &mut recipe_tensors, "token_embd.weight".into(), vocab, hidden, false);
+    push_tensor(&mut tensors, "output_norm.weight".into(), vec![hidden], Encoding::BF16, 4);
+    push_mxfp8(&mut tensors, &mut recipe_tensors, "output.weight".into(), vocab, hidden, true);
+
+    for l in 0..layers {
+        push_tensor(&mut tensors, format!("blk.{l}.attn_norm.weight"), vec![hidden], Encoding::BF16, 4);
+        push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.attn_q.weight"), q_heads * head_dim, hidden, true);
+        push_tensor(&mut tensors, format!("blk.{l}.attn_q_norm.weight"), vec![head_dim], Encoding::BF16, 4);
+        push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.attn_k.weight"), kv_heads * head_dim, hidden, true);
+        push_tensor(&mut tensors, format!("blk.{l}.attn_k_norm.weight"), vec![head_dim], Encoding::BF16, 4);
+        push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.attn_v.weight"), kv_heads * head_dim, hidden, true);
+        push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.attn_output.weight"), hidden, q_heads * head_dim, true);
+        push_tensor(&mut tensors, format!("blk.{l}.post_attention_norm.weight"), vec![hidden], Encoding::BF16, 7);
+        push_tensor(&mut tensors, format!("blk.{l}.post_attention_res_scale.weight"), vec![hidden], Encoding::BF16, 8);
+
+        push_tensor(&mut tensors, format!("blk.{l}.ffn_norm.weight"), vec![hidden], Encoding::BF16, 4);
+        if l == 0 {
+            push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.ffn_up.weight"), dense_inter, hidden, true);
+            push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.ffn_down.weight"), hidden, dense_inter, true);
+        } else {
+            push_tensor(&mut tensors, format!("blk.{l}.ffn_gate_inp.weight"), vec![experts, hidden], Encoding::BF16, 5);
+            push_tensor(&mut tensors, format!("blk.{l}.exp_probs_b.bias"), vec![experts], Encoding::F32, 6);
+            push_tensor(
+                &mut tensors,
+                format!("blk.{l}.ffn_up_exps.weight"),
+                vec![experts, expert_inter, hidden],
+                Encoding::Mxfp4,
+                3,
+            );
+            push_tensor(
+                &mut tensors,
+                format!("blk.{l}.ffn_down_exps.weight"),
+                vec![experts, hidden, expert_inter],
+                Encoding::Mxfp4,
+                2,
+            );
+            push_tensor(
+                &mut tensors,
+                format!("blk.{l}.ffn_exp_out_norm.weight"),
+                vec![experts, hidden],
+                Encoding::BF16,
+                7,
+            );
+            push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.ffn_up_shexp.weight"), shared_inter, hidden, true);
+            push_mxfp8(&mut tensors, &mut recipe_tensors, format!("blk.{l}.ffn_down_shexp.weight"), hidden, shared_inter, true);
+            push_tensor(&mut tensors, format!("blk.{l}.ffn_shexp_out_norm.weight"), vec![hidden], Encoding::BF16, 7);
+        }
+        push_tensor(&mut tensors, format!("blk.{l}.post_ffw_norm.weight"), vec![hidden], Encoding::BF16, 7);
+        push_tensor(&mut tensors, format!("blk.{l}.post_ffw_res_scale.weight"), vec![hidden], Encoding::BF16, 8);
+    }
+
+    let push_str = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+        push_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(buf, v);
+    };
+    let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+        push_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_bool = |buf: &mut Vec<u8>, k: &str, v: bool| {
+        push_str(buf, k);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.push(u8::from(v));
+    };
+    let push_kv_bool_arr = |buf: &mut Vec<u8>, k: &str, vals: &[bool]| {
+        push_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &b in vals {
+            buf.push(u8::from(b));
+        }
+    };
+    let push_kv_str_arr = |buf: &mut Vec<u8>, k: &str, vals: &[&str]| {
+        push_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for s in vals {
+            push_str(buf, s);
+        }
+    };
+
+    let kv_count = 35u64;
+    let mut hdr = Vec::with_capacity(4 << 20);
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&kv_count.to_le_bytes());
+
+    push_kv_str(&mut hdr, "general.architecture", "ergo");
+    push_kv_str(&mut hdr, "general.name", "synthetic-ergo-mxfp4");
+    push_kv_u32(&mut hdr, "ergo.block_count", layers as u32);
+    push_kv_u32(&mut hdr, "ergo.context_length", 4096);
+    push_kv_u32(&mut hdr, "ergo.embedding_length", hidden as u32);
+    push_kv_u32(&mut hdr, "ergo.feed_forward_length", dense_inter as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.head_count", q_heads as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.head_count_kv", kv_heads as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.key_length", head_dim as u32);
+    push_kv_u32(&mut hdr, "ergo.attention.value_length", head_dim as u32);
+    push_kv_f32(&mut hdr, "ergo.attention.layer_norm_rms_epsilon", 1e-12);
+    push_kv_u32(&mut hdr, "ergo.attention.sliding_window", 512);
+    let swa_pattern: Vec<bool> = (0..layers).map(|l| (l + 1) % 4 != 0).collect();
+    push_kv_bool_arr(&mut hdr, "ergo.attention.sliding_window_pattern", &swa_pattern);
+    push_kv_f32(&mut hdr, "ergo.attention.global_scale", 1.15);
+    push_kv_f32(&mut hdr, "ergo.rope.freq_base", 10_000.0);
+    push_kv_u32(&mut hdr, "ergo.rope.dimension_count", head_dim as u32);
+    let layer_is_moe: Vec<bool> = (0..layers).map(|l| l > 0).collect();
+    push_kv_bool_arr(&mut hdr, "ergo.layer_is_moe", &layer_is_moe);
+    push_kv_u32(&mut hdr, "ergo.leading_dense_block_count", 1);
+    push_kv_u32(&mut hdr, "ergo.expert_count", experts as u32);
+    push_kv_u32(&mut hdr, "ergo.expert_used_count", selected as u32);
+    push_kv_u32(&mut hdr, "ergo.expert_feed_forward_length", expert_inter as u32);
+    push_kv_u32(&mut hdr, "ergo.expert_shared_feed_forward_length", shared_inter as u32);
+    push_kv_f32(&mut hdr, "ergo.expert_weights_scale", 1.0);
+    push_kv_bool(&mut hdr, "ergo.expert_weights_norm", true);
+    push_kv_u32(&mut hdr, "ergo.expert_gating_func", 2);
+    push_kv_u32(&mut hdr, "ergo.operand_recipe.version", 1);
+    let recipe_tensor_refs: Vec<&str> = recipe_tensors.iter().map(String::as_str).collect();
+    push_kv_str_arr(&mut hdr, "ergo.operand_recipe.tensors", &recipe_tensor_refs);
+    let recipe_id = magnitude_family_contracts::ScaledActivations::V1_MXFP8_UE8M0;
+    let recipe_ids: Vec<&str> = vec![recipe_id; recipe_tensors.len()];
+    push_kv_str_arr(&mut hdr, "ergo.operand_recipe.recipes", &recipe_ids);
+
+    // Minimal GPT-2 byte-level vocabulary
+    let mut alphabet: Vec<u8> = Vec::new();
+    for b in 33u8..=126 {
+        alphabet.push(b);
+    }
+    for b in 161u8..=172 {
+        alphabet.push(b);
+    }
+    for b in 174u8..=255 {
+        alphabet.push(b);
+    }
+    let mut codes: Vec<u32> = alphabet.iter().map(|&b| b as u32).collect();
+    let mut next_code = 256u32;
+    for b in 0u8..=255 {
+        if !alphabet.contains(&b) {
+            alphabet.push(b);
+            codes.push(next_code);
+            next_code += 1;
+        }
+    }
+    let mut byte_pieces = vec![String::new(); 256];
+    for (b, code) in alphabet.into_iter().zip(codes) {
+        byte_pieces[b as usize] = char::from_u32(code).unwrap().to_string();
+    }
+    push_kv_str(&mut hdr, "tokenizer.ggml.model", "gpt2");
+    push_kv_str(&mut hdr, "tokenizer.ggml.pre", "qwen35");
+    push_str(&mut hdr, "tokenizer.ggml.tokens");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&vocab.to_le_bytes());
+    for i in 0..vocab {
+        if (i as usize) < 256 {
+            push_str(&mut hdr, &byte_pieces[i as usize]);
+        } else if i + 1 == vocab {
+            push_str(&mut hdr, "<|eos|>");
+        } else {
+            push_str(&mut hdr, &format!("t{i}"));
+        }
+    }
+    push_str(&mut hdr, "tokenizer.ggml.token_type");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&5u32.to_le_bytes());
+    hdr.extend_from_slice(&vocab.to_le_bytes());
+    for i in 0..vocab {
+        let ty: i32 = if i + 1 == vocab { 3 } else { 1 };
+        hdr.extend_from_slice(&ty.to_le_bytes());
+    }
+    push_str(&mut hdr, "tokenizer.ggml.merges");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&0u64.to_le_bytes());
+    push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", (vocab - 1) as u32);
+    push_kv_str(&mut hdr, "tokenizer.chat_template", "{{ messages[0].content }}");
+
+    let mut offset = 0u64;
+    for (name, shape, enc, _, nbytes) in &tensors {
+        push_str(&mut hdr, name);
+        hdr.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for &dim in shape.iter().rev() {
+            hdr.extend_from_slice(&dim.to_le_bytes());
+        }
+        hdr.extend_from_slice(&(*enc as u32).to_le_bytes());
+        hdr.extend_from_slice(&offset.to_le_bytes());
+        offset = (offset + *nbytes).div_ceil(32) * 32;
+    }
+    let aligned_hdr = hdr.len().div_ceil(32) * 32;
+    hdr.resize(aligned_hdr, 0);
+
+    let file = std::fs::File::create(path)?;
+    let mut w = BufWriter::with_capacity(8 << 20, file);
+    w.write_all(&hdr)?;
+
+    let mut rng: u64 = 0x6060_e260_9e37_79b9;
+    let next_u64 = |state: &mut u64| -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *state
+    };
+    let f32_to_bf16_le = |v: f32| -> [u8; 2] { ((v.to_bits() >> 16) as u16).to_le_bytes() };
+
+    // Valid finite E4M3 codes (small magnitudes ~0.25..2.0, avoiding 0x7f/0xff NaN)
+    const E4M3_POOL: [u8; 8] = [0x28, 0x30, 0x38, 0x40, 0xa8, 0xb0, 0xb8, 0xc0];
+    let mut f8_pattern = vec![0u8; 65536];
+    for b in &mut f8_pattern {
+        *b = E4M3_POOL[(next_u64(&mut rng) >> 61) as usize];
+    }
+    let scale_small = vec![121u8; 65536]; // 2^-6
+
+    let make_mxfp4_pattern = |e8m0: u8, seed: u64| -> Vec<u8> {
+        let mut s = seed;
+        let blocks = 4096usize;
+        let mut buf = vec![0u8; blocks * 17];
+        for blk in 0..blocks {
+            let base = blk * 17;
+            buf[base] = e8m0;
+            for j in 1..17 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                buf[base + j] = (s >> 56) as u8;
+            }
+        }
+        buf
+    };
+    let mxfp4_small = make_mxfp4_pattern(121, 0x1111_2222_3333_4444);
+    let mxfp4_up = make_mxfp4_pattern(up_exps_e8m0, 0x5555_6666_7777_8888);
+
+    let bf16_ones: Vec<u8> = (0..16384).flat_map(|_| f32_to_bf16_le(1.0)).collect();
+    let mut bf16_small = Vec::with_capacity(65536 * 2);
+    let mut f32_small = Vec::with_capacity(65536 * 4);
+    let mut bf16_pos_varied = Vec::with_capacity(65536 * 2);
+    let mut bf16_signed_varied = Vec::with_capacity(65536 * 2);
+    for _ in 0..65536 {
+        let u = ((next_u64(&mut rng) >> 40) as f32) / ((1u64 << 24) as f32);
+        bf16_small.extend_from_slice(&f32_to_bf16_le((u - 0.5) * 0.2));
+        f32_small.extend_from_slice(&((u - 0.5) * 0.05).to_le_bytes());
+        bf16_pos_varied.extend_from_slice(&f32_to_bf16_le(0.75 + u * 0.5));
+        bf16_signed_varied.extend_from_slice(&f32_to_bf16_le((u - 0.5) * 1.2));
+    }
+    let pad_zeros = [0u8; 32];
+
+    for (_, _, _, kind, nbytes) in &tensors {
+        let mut remaining = *nbytes as usize;
+        let src: &[u8] = match kind {
+            0 => &f8_pattern,
+            1 => &scale_small,
+            2 => &mxfp4_small,
+            3 => &mxfp4_up,
+            4 => &bf16_ones,
+            5 => &bf16_small,
+            6 => &f32_small,
+            7 => &bf16_pos_varied,
+            _ => &bf16_signed_varied,
+        };
+        while remaining > 0 {
+            let chunk = remaining.min(src.len());
+            w.write_all(&src[..chunk])?;
+            remaining -= chunk;
+        }
+        let rem = (*nbytes % 32) as usize;
+        if rem != 0 {
+            w.write_all(&pad_zeros[..32 - rem])?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// Issue #606 regression test: single-GPU Ergo MXFP4+MXFP8 (with high-scale
+/// `ReluSquared` activations exceeding `127 * 65520 = 8.32e6`, `ffn_exp_out_norm`,
+/// `ffn_shexp_out_norm`, `GatedPostNorm`, local SWA + global NoPE, `eps = 1e-12`)
+/// across resident, streamed single-window, and streamed multi-window (`windows > 1`)
+/// plans with both Dense (BF16) and Affine (K8V4) KV caches.
+#[test]
+fn ergo_mxfp4_single_gpu_resident_and_streamed_e2e() {
+    let catalog = Devices::discover(&[]).expect("discover devices");
+    let topology = catalog.topology();
+    let Some(gpu) = topology
+        .executors()
+        .iter()
+        .find(|ex| {
+            matches!(ex.backend(), BackendName::Metal | BackendName::Cuda | BackendName::Vulkan)
+                && matches!(ex.availability(), Availability::Available)
+                && matches!(
+                    ex.kind(),
+                    ExecutorKind::DiscreteGpu | ExecutorKind::IntegratedGpu
+                )
+        })
+    else {
+        eprintln!("SKIP ergo_mxfp4_single_gpu_resident_and_streamed_e2e: no GPU available");
+        return;
+    };
+    let selector = gpu.selector();
+    let device = catalog.open(gpu.id()).expect("open GPU device");
+    let gguf_path = std::env::temp_dir().join(format!(
+        "magnitude-ergo-mxfp4-606-{}.gguf",
+        std::process::id()
+    ));
+    let _cleanup = TempGgufCleanup(Some(gguf_path.clone()));
+    // 4 layers (1 dense + 3 MoE with SWA on layers 0,1,2 and global NoPE on layer 3),
+    // 64 experts (top-8), hidden=1024, expert_inter=512, high up_exps E8M0=137 (2^10)
+    // so `up_proj(x)` reaches ~10^4 and `ReluSquared` exceeds 10^8 (> 127 * 65520).
+    let (layers, hidden, q_heads, kv_heads, head_dim, dense_inter, experts, selected, expert_inter, shared_inter, vocab) =
+        (4, 1024, 8, 2, 128, 1024, 64, 8, 512, 512, 1024);
+    write_synthetic_ergo_mxfp4_gguf(
+        &gguf_path,
+        layers,
+        hidden,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dense_inter,
+        experts,
+        selected,
+        expert_inter,
+        shared_inter,
+        vocab,
+        137,
+    )
+    .expect("write synthetic Ergo MXFP4 GGUF");
+
+    let run_case = |label: &str, kv_codec: KvCodec, weight_bound: Option<magnitude_executor::WeightBound>, prompt_len: usize, decode_steps: usize| -> (Vec<f32>, Vec<u32>, u64) {
+        let limits = ServiceLimits {
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(128),
+            decode_tokens: 32,
+            decode_share: 0.5,
+            locality_seconds: 1.0,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let resolved = EngineConfiguration {
+            package: PackageOptions::single(gguf_path.clone(), ProjectorSelection::Disabled, None),
+            model: ModelPolicy {
+                draft_policy: None,
+                method: ModelMethod::Plain,
+                mtp_proposals: None,
+                kv_codec: Some(kv_codec),
+                lookahead: false,
+                exported_logits_rows: 1,
+                numerical_profile: None,
+                weight_bound,
+                record_routes: false,
+            },
+            context_tokens: Some(512),
+            service: limits,
+            path: ExecutionPath::Native,
+            device: DeviceRequest::Selector(selector),
+            kernel_cache: resolve_test_kernel_cache(weight_bound),
+            release: ReleaseRate::of_machine(None),
+        }
+        .resolve()
+        .expect("resolve synthetic Ergo MXFP4 manifest");
+        if weight_bound.is_some() {
+            settle_mesh_load_measurements(&resolved.manifest, std::slice::from_ref(&device), label);
+        }
+        let package = Arc::new(
+            magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
+                .expect("open synthetic Ergo MXFP4 package"),
+        );
+        let (mut domain, mut bindings, plan) =
+            build_native_domain(&resolved.manifest, Arc::clone(&package))
+                .unwrap_or_else(|e| panic!("{label}: build_native_domain failed: {e}"));
+        let weight_bytes = plan.bytes().target_weights;
+        eprintln!("[ergo-mxfp4-606] {label}: kv={kv_codec:?} bound={weight_bound:?} target_weights={weight_bytes}");
+
+        let token_ids: Vec<TokenId> = (0..prompt_len)
+            .map(|i| TokenId(((i * 19 + 5) % (vocab as usize)) as u32))
+            .collect();
+        let req = RequestId(606);
+        let prep = PreparedModelInput::from_text_coordinates(
+            TokenPlan::new(
+                token_ids.clone(),
+                InputLayout::new(token_ids.len(), vec![]).unwrap(),
+            )
+            .unwrap(),
+            (0..token_ids.len()).map(|r| [r as i32; 3]).collect(),
+        )
+        .unwrap();
+        domain.install_input(req, prep).unwrap();
+        domain.open_served(&mut bindings, req, None).unwrap();
+
+        let prefill_op = Operation::Forward {
+            request: req,
+            position: 0,
+            tokens: token_ids.clone(),
+            kind: WorkKind::Prefill,
+            conditioning: None,
+            demand: Demand::SELECT | Demand::LOGITS,
+            select: vec![SelectSpec {
+                sampling: Sampling::Greedy,
+                seed: 0,
+                position: token_ids.len() - 1,
+                domain: 0,
+                mask: None,
+                shaping: Shaping::default(),
+                history: None,
+            }],
+            committed: token_ids.len(),
+            prime: None,
+            front: Vec::new(),
+            chain: None,
+        };
+        let ReservedResources::Target(res) = domain
+            .reserve(&mut bindings, std::slice::from_ref(&prefill_op))
+            .unwrap()
+            .into_resources()
+        else {
+            panic!("{label}: expected target reservation");
+        };
+        let flight = domain
+            .submit_target(bindings, std::slice::from_ref(&prefill_op), res)
+            .unwrap_or_else(|e| panic!("{label}: prefill submit failed: {:?}", e.error()));
+        let (mut done, mut bindings) = domain
+            .finish_target(flight)
+            .unwrap_or_else(|e| panic!("{label}: prefill finish failed: {e}"));
+        let pending = done.pop().expect("prefill outcome");
+        let (prefill_logits, mut next_tok) = match pending.outcome() {
+            Outcome::Forward { rows, .. } => {
+                let last = rows.last().expect("prefill row");
+                let logits = last.logits.as_ref().expect("prefill logits").read_to_host().expect("read logits");
+                let tok = match last.selected {
+                    Some(Selected::Token(t)) => t.0,
+                    other => panic!("{label}: expected Selected::Token, got {other:?}"),
+                };
+                (logits, tok)
+            }
+            other => panic!("{label}: unexpected prefill outcome {other:?}"),
+        };
+        domain
+            .reconcile(pending, PhysicalDecision::rows(token_ids.len()))
+            .unwrap();
+        assert!(
+            prefill_logits.iter().all(|v| v.is_finite()),
+            "{label}: prefill logits contain non-finite values"
+        );
+
+        let mut generated = vec![next_tok];
+        for step in 0..decode_steps {
+            let decode_op = Operation::Forward {
+                request: req,
+                position: token_ids.len() + step,
+                tokens: vec![TokenId(next_tok)],
+                kind: WorkKind::Decode,
+                conditioning: None,
+                demand: Demand::SELECT | Demand::LOGITS,
+                select: vec![SelectSpec {
+                    sampling: Sampling::Greedy,
+                    seed: 0,
+                    position: 0,
+                    domain: 0,
+                    mask: None,
+                    shaping: Shaping::default(),
+                    history: None,
+                }],
+                committed: 1,
+                prime: None,
+                front: Vec::new(),
+                chain: None,
+            };
+            let ReservedResources::Target(res) = domain
+                .reserve(&mut bindings, std::slice::from_ref(&decode_op))
+                .unwrap()
+                .into_resources()
+            else {
+                panic!("{label}: expected decode reservation");
+            };
+            let flight = domain
+                .submit_target(bindings, std::slice::from_ref(&decode_op), res)
+                .unwrap_or_else(|e| panic!("{label}: decode step {step} submit failed: {:?}", e.error()));
+            let (mut done, b) = domain
+                .finish_target(flight)
+                .unwrap_or_else(|e| panic!("{label}: decode step {step} finish failed: {e}"));
+            bindings = b;
+            let pending = done.pop().expect("decode outcome");
+            match pending.outcome() {
+                Outcome::Forward { rows, .. } => {
+                    let last = rows.last().expect("decode row");
+                    let logits = last.logits.as_ref().expect("decode logits").read_to_host().expect("read logits");
+                    assert!(
+                        logits.iter().all(|v| v.is_finite()),
+                        "{label}: decode step {step} logits contain non-finite values"
+                    );
+                    next_tok = match last.selected {
+                        Some(Selected::Token(t)) => t.0,
+                        other => panic!("{label}: decode step {step} expected token, got {other:?}"),
+                    };
+                    generated.push(next_tok);
+                }
+                other => panic!("{label}: unexpected decode outcome {other:?}"),
+            }
+            domain.reconcile(pending, PhysicalDecision::rows(1)).unwrap();
+        }
+        domain.close(req).unwrap();
+        (prefill_logits, generated, weight_bytes)
+    };
+
+    // 1. Resident reference (Dense BF16 KV and Affine K8V4 KV, M=56, M=55, M=72).
+    let (res_dense_56, res_dense_toks, res_bytes) = run_case("resident-dense-56", KvCodec::Dense, None, 56, 8);
+    let (res_dense_55, _, _) = run_case("resident-dense-55", KvCodec::Dense, None, 55, 8);
+    let (res_dense_72, _, _) = run_case("resident-dense-72", KvCodec::Dense, None, 72, 4);
+    let (res_k8v4_56, res_k8v4_toks, _) = run_case("resident-k8v4-56", KvCodec::AffineK8V4, None, 56, 8);
+    assert_eq!(res_dense_55.len(), vocab as usize);
+    assert_eq!(res_dense_72.len(), vocab as usize);
+
+    // 2. Streamed single-window (windows == 1): tight enough to stream, large enough for 1 window.
+    // Total resident weights ~132 MB; bank floor ~83 MB.
+    let (s1_logits, s1_toks, s1_bytes) = run_case(
+        "streamed-w1-dense-56",
+        KvCodec::Dense,
+        Some(magnitude_executor::WeightBound::Room(112 << 20)),
+        56,
+        8,
+    );
+    assert!(s1_bytes < res_bytes, "expected streamed bank (target_weights {s1_bytes} < resident {res_bytes})");
+    let max_diff_s1 = res_dense_56
+        .iter()
+        .zip(&s1_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("[ergo-mxfp4-606] streamed (112MiB) vs resident max_diff={max_diff_s1:.4e} toks={s1_toks:?} ref={res_dense_toks:?}");
+    assert!(max_diff_s1 < 1e-2, "streamed (112MiB) diverged from resident: max_diff={max_diff_s1}");
+    assert_eq!(s1_toks, res_dense_toks, "streamed (112MiB) tokens diverged from resident");
+
+    // 3. Streamed multi-window (windows > 1): tight room just above the bank floor forcing multiple expert pass windows!
+    let (sm_logits, sm_toks, sm_bytes) = run_case(
+        "streamed-multiwindow-k8v4-56",
+        KvCodec::AffineK8V4,
+        Some(magnitude_executor::WeightBound::Room(84 << 20)),
+        56,
+        8,
+    );
+    assert!(sm_bytes < s1_bytes, "expected tighter streamed bank ({sm_bytes} < {s1_bytes})");
+    let max_diff_sm = res_k8v4_56
+        .iter()
+        .zip(&sm_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("[ergo-mxfp4-606] streamed multi-window (84MiB) vs resident max_diff={max_diff_sm:.4e} toks={sm_toks:?} ref={res_k8v4_toks:?}");
+    assert!(max_diff_sm < 1e-2, "multi-window streamed (84MiB) diverged from resident: max_diff={max_diff_sm}");
+    assert_eq!(sm_toks, res_k8v4_toks, "multi-window streamed (84MiB) tokens diverged from resident");
 }

@@ -26,11 +26,13 @@ describe("macOS LaunchServices update handoff", () => {
       MAGNITUDE_DEV_DATA_DIR: "/tmp/mag-data",
       MAGNITUDE_DESKTOP_STATE_DIR: "  /tmp/mag-state  ",
       MAGNITUDE_DEV_PORT: "",
+      MAGNITUDE_PORT: " 10200 ",
       ELECTRON_RUN_AS_NODE: "1",
       HOME: "/Users/example",
     })).toEqual([
       "--env", "MAGNITUDE_DEV_DATA_DIR=/tmp/mag-data",
       "--env", "MAGNITUDE_DESKTOP_STATE_DIR=/tmp/mag-state",
+      "--env", "MAGNITUDE_PORT=10200",
     ])
   })
 

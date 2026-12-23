@@ -43,7 +43,6 @@ describe("authored configuration boundary", () => {
     }).pipe(Effect.provide(dependencies())))
 
     expect(loaded.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
-    expect(loaded.providers).toEqual(Option.none())
     expect(loaded.appearance).toEqual(Option.some("dark"))
   })
 
@@ -63,6 +62,23 @@ describe("authored configuration boundary", () => {
     expect(persisted.contextLimits).toEqual({ softCapRatio: 0.8, softCapMaxTokens: null })
   })
 
+  it("keeps concurrent updates from separately created config storages", async () => {
+    const paths = makeGlobalStoragePaths(root)
+
+    await Effect.runPromise(Effect.gen(function* () {
+      const settings = yield* makeConfigStorage()
+      const models = yield* makeConfigStorage()
+      yield* Effect.all([
+        settings.update((current) => ({ ...current, onboarding: Option.some("Completed" as const) })),
+        models.update((current) => ({ ...current, appearance: Option.some("dark" as const) })),
+      ], { concurrency: "unbounded" })
+    }).pipe(Effect.provide(dependencies())))
+
+    const persisted = await Bun.file(paths.configFile).json()
+    expect(persisted.onboarding).toBe("Completed")
+    expect(persisted.appearance).toBe("dark")
+  })
+
   it("decodes a valid semver pinnedVersion and recovers from malformed values", async () => {
     const paths = makeGlobalStoragePaths(root)
     await Bun.write(paths.configFile, JSON.stringify({ pinnedVersion: "0.3.16" }))
@@ -79,5 +95,24 @@ describe("authored configuration boundary", () => {
       return yield* config.load()
     }).pipe(Effect.provide(dependencies())))
     expect(recovered.pinnedVersion).toEqual(Option.none())
+  })
+
+  it("decodes modelIdleTimeoutMinutes and recovers from values the engine cannot take", async () => {
+    const paths = makeGlobalStoragePaths(root)
+    const load = () => Effect.runPromise(Effect.gen(function* () {
+      const config = yield* makeConfigStorage()
+      return yield* config.load()
+    }).pipe(Effect.provide(dependencies())))
+
+    await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: 15 }))
+    expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.some(15))
+
+    await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: null }))
+    expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.some(null))
+
+    for (const invalid of [0, -1, 1.5, 65_536, "never"]) {
+      await Bun.write(paths.configFile, JSON.stringify({ modelIdleTimeoutMinutes: invalid }))
+      expect((await load()).modelIdleTimeoutMinutes).toEqual(Option.none())
+    }
   })
 })

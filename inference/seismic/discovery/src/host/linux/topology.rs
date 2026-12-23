@@ -7,6 +7,7 @@ use super::Sys;
 use seismic_topology::{
     flat_nodes, Core, DrmMemory, Firmware, HostNode, MemoryNode, PciLocation, Processors,
 };
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The PSI files a pressure trigger watches (`crate::pressure`), the ones a
@@ -60,13 +61,19 @@ fn parse_device_node(text: &str) -> Result<HostNode, String> {
 /// whether it has memory, and its online CPUs grouped into cores by their
 /// thread siblings. A hybrid part lists its performance CPUs
 /// (`cpu_core/cpus`); where it lists none, the kernel states no core kinds
-/// and every core serves. None where any of it is absent (a sandbox's
-/// `/sys`, a kernel without CPU topology): a part of the topology is no
-/// topology.
+/// and every core serves.
+///
+/// Linux guarantees every CPU in a task's affinity mask (`allowed`) is online;
+/// if `/sys/devices/system/cpu/online` omits any allowed CPU (for instance
+/// when `lxcfs` virtualizes `online` to `0-(N-1)` for a non-contiguous
+/// container cpuset like `0,8,13,17,21,22,33,34`), `allowed` is used as the
+/// authoritative online set. None where any required sysfs topology file is
+/// absent or where the resulting nodes omit any CPU in `allowed`: a partial or
+/// mismatched sysfs topology falls back to [`flat_nodes`] over `allowed`.
 ///
 /// # Panics
 /// Where a list present does not parse.
-fn sysfs_nodes(sys: &impl Sys) -> Option<Vec<MemoryNode>> {
+fn sysfs_nodes(sys: &impl Sys, allowed: &BTreeSet<usize>) -> Option<Vec<MemoryNode>> {
     let list = |path: &str| -> Option<Vec<usize>> {
         let path = Path::new("/sys/devices").join(path);
         let text = sys.text(&path)?;
@@ -75,7 +82,12 @@ fn sysfs_nodes(sys: &impl Sys) -> Option<Vec<MemoryNode>> {
                 .unwrap_or_else(|error| panic!("invariant violated: {}: {error}", path.display())),
         )
     };
-    let online = list("system/cpu/online")?;
+    let sysfs_online: BTreeSet<usize> = list("system/cpu/online")?.into_iter().collect();
+    let online: &BTreeSet<usize> = if allowed.is_subset(&sysfs_online) {
+        &sysfs_online
+    } else {
+        allowed
+    };
     let performance = list("cpu_core/cpus");
     let nodes: Vec<(usize, bool, Vec<usize>)> = match list("system/node/online") {
         Some(indices) => {
@@ -91,9 +103,9 @@ fn sysfs_nodes(sys: &impl Sys) -> Option<Vec<MemoryNode>> {
                 })
                 .collect::<Option<_>>()?
         }
-        None => vec![(0, true, online.clone())],
+        None => vec![(0, true, online.iter().copied().collect())],
     };
-    nodes
+    let built: Vec<MemoryNode> = nodes
         .into_iter()
         .map(|(id, memory, cpus)| {
             let mut cores: Vec<Core> = Vec::new();
@@ -102,7 +114,7 @@ fn sysfs_nodes(sys: &impl Sys) -> Option<Vec<MemoryNode>> {
                     list(&format!("system/cpu/cpu{cpu}/topology/thread_siblings_list"))?;
                 threads.retain(|thread| online.contains(thread));
                 threads.sort_unstable();
-                if !cores.iter().any(|core| core.threads == threads) {
+                if !threads.is_empty() && !cores.iter().any(|core| core.threads == threads) {
                     let performance = performance
                         .as_ref()
                         .is_none_or(|performance| performance.contains(&cpu));
@@ -111,15 +123,37 @@ fn sysfs_nodes(sys: &impl Sys) -> Option<Vec<MemoryNode>> {
             }
             Some(MemoryNode { id, memory, cores })
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    let covered: BTreeSet<usize> = built
+        .iter()
+        .flat_map(|node| &node.cores)
+        .flat_map(|core| &core.threads)
+        .copied()
+        .collect();
+    if !allowed.is_subset(&covered) {
+        return None;
+    }
+    Some(built)
+}
+
+/// Allowed CPUs parsed from `/proc/self/status`'s `Cpus_allowed_list:` line,
+/// used as a fallback if `sched_getaffinity` is refused (e.g. seccomp).
+fn status_allowed_cpus(sys: &impl Sys) -> Option<BTreeSet<usize>> {
+    let status = sys.text(Path::new("/proc/self/status"))?;
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+    let cpus: BTreeSet<usize> = parse_range_list(list).ok()?.into_iter().collect();
+    (!cpus.is_empty()).then_some(cpus)
 }
 
 /// The host's processors (`crate::processors`):
 /// - its nodes: sysfs's ([`sysfs_nodes`]); where sysfs
 ///   reports none, one node holding the CPUs the process may run on
 ///   ([`flat_nodes`]);
-/// - the CPUs the process may run on: its affinity (`sched_getaffinity`);
-///   where the OS states none, as many as its quota, numbered from 0;
+/// - the CPUs the process may run on: its affinity (`sched_getaffinity`),
+///   else `/proc/self/status`'s `Cpus_allowed_list`; where the OS states none,
+///   as many as its quota, numbered from 0;
 /// - its quota ([`Sys::parallelism`], `seismic_threads::quota`): the
 ///   affinity under the cgroup's CPU quota (`cpu.max`), which a container's
 ///   `--cpus` sets apart from its affinity (20.48 CPUs of a 128-CPU
@@ -131,12 +165,18 @@ fn sysfs_nodes(sys: &impl Sys) -> Option<Vec<MemoryNode>> {
 pub(crate) fn processors(sys: &impl Sys) -> Processors {
     let parallelism = sys.parallelism();
     let allowed = resolve(
-        &[((), &|| sys.affinity())],
+        &[
+            ((), &|| sys.affinity()),
+            ((), &|| status_allowed_cpus(sys)),
+        ],
         (),
         || (0..parallelism.get()).collect(),
     )
     .0;
-    let nodes = resolve(&[((), &|| sysfs_nodes(sys))], (), || flat_nodes(&allowed)).0;
+    let nodes = resolve(&[((), &|| sysfs_nodes(sys, &allowed))], (), || {
+        flat_nodes(&allowed)
+    })
+    .0;
     Processors::new(nodes, allowed, parallelism)
         .unwrap_or_else(|error| panic!("invariant violated: the processors the OS reports: {error}"))
 }
@@ -301,7 +341,7 @@ mod tests {
             .collect::<Vec<_>>();
         files.extend(paths.iter().map(String::as_str).zip(siblings));
         let root = sysfs("numa", &files);
-        let nodes = sysfs_nodes(&root).unwrap();
+        let nodes = sysfs_nodes(&root, &BTreeSet::new()).unwrap();
         let core = |threads: &[usize]| Core {
             threads: threads.to_vec(),
             performance: true,
@@ -346,7 +386,7 @@ mod tests {
                 .zip(["0-1", "0-1", "2", "3"]),
         );
         let root = sysfs("hybrid", &files);
-        let nodes = sysfs_nodes(&root).unwrap();
+        let nodes = sysfs_nodes(&root, &BTreeSet::new()).unwrap();
         assert_eq!(
             nodes,
             vec![MemoryNode {
@@ -389,11 +429,119 @@ mod tests {
                 ("system/cpu/cpu0/topology/thread_siblings_list", "0"),
             ],
         );
-        assert_eq!(sysfs_nodes(&root), None, "CPU 1's siblings are unreported");
+        assert_eq!(sysfs_nodes(&root, &BTreeSet::new()), None, "CPU 1's siblings are unreported");
         let processors = processors(&root);
         assert_eq!(processors.nodes(), flat_nodes(processors.allowed()));
         assert_eq!(processors.performance_cores(), processors.allowed().len());
         std::fs::remove_dir_all(&root.root).unwrap();
+    }
+
+    /// Regression for issue #536: Proxmox LXC with `lxcfs` virtualizes
+    /// `/sys/devices/system/cpu/online` to `0-7` while `sched_getaffinity`
+    /// returns the container's real non-contiguous host CPU IDs
+    /// (`0, 8, 13, 17, 21, 22, 33, 34`). Discovery must preserve all 8 real
+    /// allowed OS CPU IDs rather than dropping CPUs outside `0-7` or
+    /// fabricating `0..8`.
+    #[test]
+    fn non_contiguous_cpuset_with_virtualized_lxcfs_online_preserves_allowed_cpus() {
+        let allowed = BTreeSet::from([0, 8, 13, 17, 21, 22, 33, 34]);
+        let mut sys = tree("lxcfs-non-contiguous");
+        for (path, contents) in [
+            ("system/cpu/online", "0-7"),
+            ("system/node/online", "0-1"),
+            ("system/node/has_memory", "0-1"),
+            ("system/node/node0/cpulist", "0-19"),
+            ("system/node/node1/cpulist", "20-39"),
+        ] {
+            sys.file(&format!("/sys/devices/{path}"), contents);
+        }
+        // Real host SMT siblings for the allowed CPUs (21 and 22 are separate
+        // cores; 8's sibling 48 is outside the container's cpuset).
+        for &(cpu, sibs) in &[
+            (0usize, "0,40"),
+            (8, "8,48"),
+            (13, "13,53"),
+            (17, "17,57"),
+            (21, "21,61"),
+            (22, "22,62"),
+            (33, "33,73"),
+            (34, "34,74"),
+        ] {
+            sys.file(
+                &format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"),
+                sibs,
+            );
+        }
+        sys.affinity = Some(allowed.clone());
+        sys.parallelism = quota(allowed.len());
+
+        let procs = processors(&sys);
+        assert_eq!(procs.allowed(), &allowed);
+        assert_eq!(procs.performance_cores(), 8);
+        assert_eq!(procs.cores().unwrap().get(), 8);
+        assert_eq!(
+            procs.memory_cores(),
+            vec![
+                (0, vec![vec![0], vec![8], vec![13], vec![17]]),
+                (1, vec![vec![21], vec![22], vec![33], vec![34]]),
+            ]
+        );
+        // Never fabricates disallowed intermediate CPUs such as 4.
+        let reported: BTreeSet<usize> = procs
+            .memory_cores()
+            .into_iter()
+            .flat_map(|(_, cores)| cores)
+            .flatten()
+            .collect();
+        assert_eq!(reported, allowed);
+        assert!(!reported.contains(&4));
+        std::fs::remove_dir_all(&sys.root).unwrap();
+    }
+
+    /// When a non-contiguous cpuset has no overlap with virtualized `0-7` (or
+    /// when sysfs node cpulists omit allowed CPUs), discovery falls back to
+    /// `flat_nodes(&allowed)` with the exact allowed OS CPU IDs instead of
+    /// returning 0 performance cores.
+    #[test]
+    fn non_contiguous_cpuset_disjoint_from_virtualized_sysfs_falls_back_to_allowed() {
+        let allowed = BTreeSet::from([8, 13, 17, 21, 22, 33, 34, 35]);
+        let mut sys = tree("lxcfs-disjoint");
+        sys.file("/sys/devices/system/cpu/online", "0-7");
+        sys.file("/sys/devices/system/node/online", "0");
+        sys.file("/sys/devices/system/node/has_memory", "0");
+        sys.file("/sys/devices/system/node/node0/cpulist", "0-7");
+        for cpu in 0..8 {
+            sys.file(
+                &format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"),
+                &cpu.to_string(),
+            );
+        }
+        sys.affinity = Some(allowed.clone());
+        sys.parallelism = quota(allowed.len());
+
+        let procs = processors(&sys);
+        assert_eq!(procs.allowed(), &allowed);
+        assert_eq!(procs.nodes(), flat_nodes(&allowed));
+        assert_eq!(procs.performance_cores(), 8);
+        assert_eq!(procs.cores().unwrap().get(), 8);
+        std::fs::remove_dir_all(&sys.root).unwrap();
+    }
+
+    /// If `sched_getaffinity` is refused (e.g. seccomp), discovery reads
+    /// `/proc/self/status`'s `Cpus_allowed_list` rather than fabricating `0..N`.
+    #[test]
+    fn status_cpus_allowed_list_backs_up_refused_affinity() {
+        let mut sys = tree("status-cpus-allowed");
+        sys.affinity = None;
+        sys.parallelism = quota(4);
+        sys.file(
+            "/proc/self/status",
+            "Name:\tmagnitude\nCpus_allowed_list:\t0,8,13,17\n",
+        );
+        let procs = processors(&sys);
+        assert_eq!(procs.allowed(), &BTreeSet::from([0, 8, 13, 17]));
+        assert_eq!(procs.performance_cores(), 4);
+        std::fs::remove_dir_all(&sys.root).unwrap();
     }
 
     /// Without sysfs's nodes, the processors are one node holding the CPUs

@@ -120,7 +120,7 @@ impl ModelLoadPlan {
                 let selection = (
                     is_fused(routed),
                     router.score,
-                    matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
+                    matches!(router.selection, ExpertSelection::TopK { bias: Some(_), .. }),
                     matches!(router.input, RouterInput::Residual(_)),
                 );
                 if *order.get_or_insert_with(|| selection.clone()) != selection {
@@ -210,7 +210,7 @@ impl ModelLoadPlan {
         // Each distinct granule's records pool blocks, which every charge of
         // its granules is whole blocks of: the rule a load opens them by
         // (`memory::ledger::DeviceLedgers::open_records_pools_at`).
-        let blocks = super::size_pool_blocks(structured.granules(), allocations)
+        let blocks = super::size_pool_blocks_for_structured(&structured, allocations)
             .map_err(PlanError::ResourcePlanning)?;
         for weight in self.target.iter_mut().filter(|weight| weight.stored_in_slots() && mapped_bank) {
             let heads = stored_table_heads(definition, weight.role)?;

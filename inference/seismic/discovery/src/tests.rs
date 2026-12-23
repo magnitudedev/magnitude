@@ -5,12 +5,13 @@ use crate::gather::{Gathered, Natives};
 use crate::Inventory;
 use seismic_native_target::{ArtifactStore, MemoryStore};
 use seismic_topology::fixtures::{
-    assert_consistent, executor, placement, rtx3090, rtx3090_host, rtx3090_uuid, rtx3090_volume,
-    show, strix_halo_linux, topology, uuid, volume, STRIX_HALO_LINUX_UUID,
+    adreno_x2_90_windows, assert_consistent, executor, placement, rtx3090, rtx3090_host,
+    rtx3090_uuid, rtx3090_volume, show, strix_halo_linux, topology, uuid, volume,
+    ADRENO_X2_90_WINDOWS_HEAPS, ADRENO_X2_90_WINDOWS_UUID, STRIX_HALO_LINUX_UUID,
 };
 use seismic_topology::{
-    Availability, BackendName, Contract, DeviceTopology, ExecutorSelector, PhysicalIdentity,
-    Reports, Revision, StoreKind,
+    Availability, BackendName, Contract, DeviceTopology, ExecutorSelector, GrantSource,
+    PhysicalIdentity, Reports, Revision, StoreKind,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -139,6 +140,35 @@ fn a_sample_reads_the_grants_of_its_executors_alone() {
     assert!(read(&[cuda]).is_empty());
     assert_eq!(read(&[vulkan]), sourced(vulkan));
     assert_eq!(read(&[cuda, vulkan]), sourced(vulkan));
+}
+
+/// Issue #670: Discovery on Qualcomm Adreno X2-90 must exclude protected heap 1
+/// (memory type 8 `0x0021`) and unusable heap 2 from both static grants and
+/// live `GrantSource::VulkanHeaps` budget tracking.
+#[test]
+fn adreno_x2_90_discovery_excludes_protected_heap_from_grants_and_budget_sources() {
+    let inventory = Inventory::from_gathered(Vec::new(), store(), gathered(adreno_x2_90_windows()));
+    let topology = inventory.topology();
+    assert_consistent(&topology);
+    let gpu = PhysicalIdentity::Uuid(uuid(ADRENO_X2_90_WINDOWS_UUID));
+    let vulkan = executor(&topology, BackendName::Vulkan, &gpu);
+    assert_eq!(*vulkan.availability(), Availability::Available);
+
+    let grant_total: u64 = topology
+        .grant_sources()
+        .filter(|(path, _, _)| path.executor() == vulkan.id())
+        .map(|(_, bytes, source)| {
+            assert!(
+                matches!(source, GrantSource::VulkanHeaps { heaps, .. } if heaps == &[0]),
+                "Adreno X2-90 live grant source must track only usable heap 0, got {source:?}"
+            );
+            bytes
+        })
+        .sum();
+    assert_eq!(
+        grant_total, ADRENO_X2_90_WINDOWS_HEAPS[0],
+        "discovery must not count protected heap 1 or unusable heap 2 as usable VRAM"
+    );
 }
 
 /// The machine this runs on: its reports, the topology they make, and one

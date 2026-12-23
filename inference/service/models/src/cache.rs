@@ -51,6 +51,7 @@ pub enum ModelIndexKind {
     HuggingFaceGgufHeader,
     HuggingFaceSearchShape,
     HuggingFaceWeightSample,
+    HuggingFaceSearchRecommendation,
     ModelAssessment,
     CandidateClassification,
     CandidatePresentation,
@@ -68,6 +69,7 @@ impl ModelIndexKind {
             Self::HuggingFaceGgufHeader => "sources/hugging-face/gguf-headers",
             Self::HuggingFaceSearchShape => "sources/hugging-face/search-shapes",
             Self::HuggingFaceWeightSample => "sources/hugging-face/weight-samples",
+            Self::HuggingFaceSearchRecommendation => "assessments/hugging-face-recommendations",
             Self::ModelAssessment => "assessments/model-configurations",
             Self::CandidateClassification => "inspections/candidate-classification",
             Self::CandidatePresentation => "inspections/candidate-presentation",
@@ -194,6 +196,28 @@ impl ModelCache {
 
     pub fn write_model_assessment(&self, evidence: &str, assessment: &CachedModelAssessment) {
         self.write_index(ModelIndexKind::ModelAssessment, evidence, assessment);
+    }
+
+    pub fn read_search_recommendation(
+        &self,
+        evidence: &str,
+    ) -> Option<crate::search_shape::SearchRecommendation> {
+        self.read_index(ModelIndexKind::HuggingFaceSearchRecommendation, evidence)
+    }
+
+    pub fn write_search_recommendation(
+        &self,
+        evidence: &str,
+        recommendation: &crate::search_shape::SearchRecommendation,
+    ) {
+        if matches!(recommendation, crate::search_shape::SearchRecommendation::Unknown) {
+            return;
+        }
+        self.write_index(
+            ModelIndexKind::HuggingFaceSearchRecommendation,
+            evidence,
+            recommendation,
+        );
     }
 
     /// A version's inspected identity at an immutable Hub commit. Changing the release catalog
@@ -634,5 +658,66 @@ mod tests {
             path
         };
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn search_recommendation_cache_persists_terminal_verdicts_and_skips_unknown() {
+        use crate::search_shape::SearchRecommendation;
+        use magnitude_service_contracts::HuggingFaceRecommendedVersion;
+        use magnitude_service_contracts::models::{
+            KnownUnsupportedReason, ModelAssessment, ModelAssessmentId, ModelPlacement,
+            ModelPerformance, ModelResidency, ServingProfile, UnsupportedReason,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(directory.path()).unwrap();
+
+        let version = SearchRecommendation::Version(HuggingFaceRecommendedVersion {
+            label: "Q4_K_M".to_owned(),
+            model_id: "hf:acme/demo/demo-Q4_K_M.gguf".parse().unwrap(),
+            size_bytes: 4_000_000_000,
+            download_bytes: 4_000_000_000,
+            assessment: ModelAssessment::Fits {
+                profile: ServingProfile { context_length: 65_536 },
+                served: ServingProfile { context_length: 65_536 },
+                assessment_id: ModelAssessmentId("assess-1".to_owned()),
+                memory: Vec::new(),
+                memory_breakdown: magnitude_service_contracts::models::MemoryBreakdown {
+                    weights_bytes: 4_000_000_000,
+                    context_bytes: 500_000_000,
+                    overhead_bytes: 100_000_000,
+                },
+                placement: ModelPlacement {
+                    device_bytes: 4_000_000_000,
+                    host_bytes: 0,
+                    disk_bytes: 0,
+                    lookup_disk_bytes: 0,
+                    mesh: None,
+                },
+                residency: ModelResidency::Resident {
+                    performance: ModelPerformance::Pending,
+                },
+                projector: magnitude_service_contracts::models::ProjectorVerdict::None,
+                drafter: magnitude_service_contracts::models::DrafterVerdict::None,
+            },
+        });
+        let unsupported = SearchRecommendation::Unsupported(vec![UnsupportedReason::Known(
+            KnownUnsupportedReason::Architecture {
+                architecture: "unknown_arch".to_owned(),
+            },
+        )]);
+
+        cache.write_search_recommendation("rec-version", &version);
+        cache.write_search_recommendation("rec-unsupported", &unsupported);
+        cache.write_search_recommendation("rec-unknown", &SearchRecommendation::Unknown);
+
+        // Reopen fresh cache simulating service restart: terminal verdicts hit disk with 0 network.
+        let reopened = ModelCache::new(directory.path()).unwrap();
+        assert_eq!(reopened.read_search_recommendation("rec-version"), Some(version));
+        assert_eq!(
+            reopened.read_search_recommendation("rec-unsupported"),
+            Some(unsupported)
+        );
+        assert_eq!(reopened.read_search_recommendation("rec-unknown"), None);
     }
 }

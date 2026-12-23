@@ -265,7 +265,9 @@ fn emits(scratch: &seismic_lang::checked::NativeScratch) -> bool {
 /// Argument slots an implementation binds: its bound buffers ([`bound`]),
 /// the argument words and the scalar-result slots.
 pub(crate) fn buffer_slots(schema: &CallSchema, implementation: &NativeImplementation) -> usize {
-    bound(schema, implementation).iter().filter(|bound| **bound).count() + 2
+    bound(schema, implementation).iter().filter(|bound| **bound).count()
+        + 1
+        + usize::from(scalar_word_count(schema) > 0)
 }
 
 /// Whether each of the entry's buffers, in ABI order ([`buffer_writes`]),
@@ -2216,7 +2218,7 @@ mod tests {
             [false, true, false, false]
         );
         assert_eq!(bound(logical.schema(), implementation), [false, false, true, true]);
-        assert_eq!(buffer_slots(logical.schema(), implementation), 4);
+        assert_eq!(buffer_slots(logical.schema(), implementation), 3);
         let source = render_source(
             METAL,
             &logical,
@@ -2827,11 +2829,13 @@ mod tests {
             "#define SEISMIC_READONLY_2 false\n",
             "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n",
             "layout(constant_id = 3) const uint SEISMIC_SHARED_F32 = 16384u;\n",
-            "layout(constant_id = 10) const uint SEISMIC_SHARED_UVEC4 = 4096u;\n",
+            "layout(constant_id = 9) const uint SEISMIC_SHARED_UVEC4 = 4096u;\n",
             "shared seismic_shared_uvec4_t { uvec4 seismic_shared_uvec4[SEISMIC_SHARED_UVEC4]; };\n",
         ] {
             assert!(source.contains(line), "missing {line:?}");
         }
+        assert!(!source.contains("SEISMIC_SHARED_U8"));
+        assert!(!source.contains("seismic_shared_u8"));
         assert!(!source.contains("SEISMIC_BUFFER_WORDS"));
         assert!(!source.contains("GL_KHR_cooperative_matrix"));
         assert!(source.ends_with("\n// asset\n\nvoid main() {\n    SEISMIC_KERNEL();\n}\n"));
@@ -2871,7 +2875,7 @@ mod tests {
     fn vulkan_shared_views_cover_the_region() {
         assert_eq!(
             vulkan::shared_view_lengths(10),
-            vec![3, 5, 5, 10, 5, 3, 3, 1]
+            vec![3, 5, 5, 5, 3, 3, 1]
         );
         assert_eq!(vulkan::shared_footprint(10), 16);
         assert_eq!(vulkan::shared_footprint(0), 16);

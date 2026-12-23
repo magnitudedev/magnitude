@@ -57,7 +57,7 @@ fn released_quantizations_bind_the_complete_24b_decoder() {
                     );
                     assert!(matches!(
                         f.router.selection,
-                        ExpertSelection::TopK { bias: Some(_) }
+                        ExpertSelection::TopK { bias: Some(_), .. }
                     ));
                     assert!(f.shared.is_none());
                 }

@@ -68,6 +68,7 @@ pub(super) fn qualify_bank(
     feed_forward: &AttestedFeedForward,
     rows: SublayerRows,
     requirement: Option<&seismic::NumericalRequirement>,
+    qualify_round: bool,
     cache: Option<&crate::kernel_cache::KernelCache>,
 ) -> Result<Option<crate::assessment::Priced<()>>, CatalogFailure> {
     let label = format!("{banked:?} {binding:?}");
@@ -245,41 +246,58 @@ pub(super) fn qualify_bank(
     let window = semantic_i32(charges, &[1], &[0], entry, label)?;
     let window_rounds = word(binding.window_rounds, entry, label)?;
     let mut round_list = words(&[constants::LANDING_ENTRY(binding.round_records)], &landing_list(1, 0), entry)?;
-    let gate_conveyor = gate_or_empty(&records, |fixture| &fixture.conveyor, label)?;
-    let mut scratch = records.as_ref().map(|_, fixture| fixture.scratch.clone());
-    let mut gate = scratch.gate.take().map_or_else(|| none(&scratch.up), Ok)?;
-    round
-        .call_answered(charges, routed_round::Args {
-            step: &step,
-            scratch: &mut scratch_table,
-            window: &window,
-            rounds: window_rounds,
-            round: 0,
-            landing: &mut round_list,
-            tiered: &words(&[constants::LIST_ENTRY(binding.window_slots)], &[], entry)?,
-            conveyor_gate: &gate_conveyor,
-            conveyor_up: &records.up.conveyor,
-            conveyor_down: &records.down.conveyor,
-            gate: &mut gate,
-            up: &mut scratch.up,
-            down: &mut scratch.down,
-            seeds: &seeds,
-            map: &words(&[binding.experts, MAP_WORDS], &[], entry)?,
-            // Round 0 always launches.
-            grid: &semantic_i32(charges, &[3], &[magnitude_kernels::constants::LAND_GROUPS as i32, 1, 1], entry, label)?,
-        })
-        .map_err(|error| qualification_dynamic(entry, label, error))?;
-    require_words(&scratch_table, &[(first + SLOT_REQUEST, SEQUENCE)], entry, label)?;
-    require_words(&round_list, &[(constants::LANDING_ENTRY(0) + LANDING_DONE, SEQUENCE)], entry, label)?;
-    for fixture in records.as_ref() {
-        require_bytes(
-            &fixture.scratch,
-            &fixture.converted,
-            &fixture.marker,
-            &format!("{:?} scratch", fixture.kind),
-            entry,
-            label,
-        )?;
+    if qualify_round {
+        let gate_conveyor = gate_or_empty(&records, |fixture| &fixture.conveyor, label)?;
+        let mut scratch = records.as_ref().map(|_, fixture| fixture.scratch.clone());
+        let mut gate = scratch.gate.take().map_or_else(|| none(&scratch.up), Ok)?;
+        round
+            .call_answered(charges, routed_round::Args {
+                step: &step,
+                scratch: &mut scratch_table,
+                window: &window,
+                rounds: window_rounds,
+                round: 0,
+                landing: &mut round_list,
+                tiered: &words(&[constants::LIST_ENTRY(binding.window_slots)], &[], entry)?,
+                conveyor_gate: &gate_conveyor,
+                conveyor_up: &records.up.conveyor,
+                conveyor_down: &records.down.conveyor,
+                gate: &mut gate,
+                up: &mut scratch.up,
+                down: &mut scratch.down,
+                seeds: &seeds,
+                map: &words(&[binding.experts, MAP_WORDS], &[], entry)?,
+                // Round 0 always launches.
+                grid: &semantic_i32(charges, &[3], &[magnitude_kernels::constants::LAND_GROUPS as i32, 1, 1], entry, label)?,
+            })
+            .map_err(|error| qualification_dynamic(entry, label, error))?;
+        require_words(&scratch_table, &[(first + SLOT_REQUEST, SEQUENCE)], entry, label)?;
+        require_words(&round_list, &[(constants::LANDING_ENTRY(0) + LANDING_DONE, SEQUENCE)], entry, label)?;
+        for fixture in records.as_ref() {
+            require_bytes(
+                &fixture.scratch,
+                &fixture.converted,
+                &fixture.marker,
+                &format!("{:?} scratch", fixture.kind),
+                entry,
+                label,
+            )?;
+        }
+    } else {
+        // Plans that never launch `routed_round` at runtime (e.g. discrete
+        // Vulkan `tier_copy_dma`, where `OnceStage::Fill` is replaced by host
+        // repack + async DMA and `PrefillConverter` is CUDA-only) write the
+        // fixture state the round would have left so downstream steps
+        // (`routed_scratch_grids`, seed/commit, shared routed entries) still
+        // qualify without dispatching a dead kernel (Issue #355).
+        for fixture in records.as_mut() {
+            fixture
+                .scratch
+                .write_from_host(&fixture.converted)
+                .map_err(|error| qualification_dynamic(entry, label, error))?;
+        }
+        set_words(&scratch_table, &[(first + SLOT_REQUEST, SEQUENCE)], entry, label)?;
+        set_words(&round_list, &[(constants::LANDING_ENTRY(0) + LANDING_DONE, SEQUENCE)], entry, label)?;
     }
     let entry = "routed_scratch_grids";
     let rounds = binding.window_rounds;
@@ -945,6 +963,7 @@ impl<'a> Served<'a> {
                 Self::General { binding: b, route: GeneralBankRoute::Select(kernel), .. } => {
                     let shape = b.shape;
                     let (h, e) = (shape.hidden, shape.experts);
+                    let mb = u64::from(shape.media_bias);
                     let router_norm = zeros(b.router_norm, &[h], entry)?;
                     kernel
                         .call(charges, routed_select_streamed::Args {
@@ -953,6 +972,8 @@ impl<'a> Served<'a> {
                             router_norm: &router_norm,
                             router: &zeros(b.router, &[e, h], entry)?,
                             bias: &zeros(Element::f32(), &[e], entry)?,
+                            media_bias: &zeros(Element::f32(), &[mb * e], entry)?,
+                            media_mask: &zeros(Element::i32(), &[mb], entry)?,
                             expert_scale: &unit_scale(charges, kernel, "ES", entry, label)?,
                             routes: &mut routes,
                             weights: &mut zeros(Element::f32(), &[1, selected], entry)?,
@@ -1540,6 +1561,7 @@ mod tests {
             &AttestedFeedForward::Routed(resident),
             SublayerRows::SINGLE,
             Some(&ResolvedNumericalProfile::standard().requirement_of(None)),
+            true,
             None,
         )
         .unwrap();
@@ -1589,6 +1611,7 @@ mod tests {
             ("E", EXPERTS),
             ("K", SELECTED),
             ("ES", 0),
+            ("MB", 0),
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
@@ -2078,20 +2101,25 @@ mod tests {
                 normalization_epsilon: 0,
                 scale: 1.0_f32.to_bits(),
                 bias: false,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                latent_norm_epsilon: None,
+                shortcut_norm_epsilon: None,
                 input_basis: false,
             },
             norm: bf16,
             plain_input: false,
+            shortcut_norm: None,
             router_norm: bf16,
             router: bf16,
             expert_gate: None,
             expert_up: q8,
             expert_down: q8,
             latent: None,
+            latent_norm: None,
             shared: None,
             shared_output_norm: None,
             expert_output_norm: None,
@@ -2104,6 +2132,7 @@ mod tests {
             ("E", EXPERTS),
             ("K", SELECTED),
             ("ES", 0),
+            ("MB", 0),
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
@@ -2127,6 +2156,7 @@ mod tests {
             scatter: prepare(&device, routed_scatter::native_entry_with(routed_scatter::Elements { A: bf16, R: f32 }), &statics),
             shared: None,
             latent: None,
+            latent_norm: None,
             expert_norm: None,
             rht: None,
             tail: None,
@@ -2167,6 +2197,7 @@ mod tests {
             &AttestedFeedForward::GeneralRouted(resident),
             SublayerRows::SINGLE,
             Some(requirement.unwrap_or(&ResolvedNumericalProfile::standard().requirement_of(None))),
+            true,
             None,
         )
         .unwrap();

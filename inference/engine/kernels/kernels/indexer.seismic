@@ -258,17 +258,21 @@ native rows_topk for cuda from "cuda/rows_topk.cu":
         threads_per_threadgroup (1024, 1, 1)
         shared_bytes ((256 + 32 + 4) * 4)
 
-# Vulkan: CUDA/Metal's form, a workgroup of 1024 invocations per row (8 items
-# per invocation, CHUNK = 8192); group memory holds the bins [256], the scans'
-# 32 subgroup sums, the select state [4] and one chunk of 1024 span offsets,
-# whatever R is (rows with R <= 1024 reuse the initial scan's offsets directly,
-# and rows with at most 8192 scored ordinals hold their 8 keys per invocation
-# in registers across all radix passes and emit).
+# Vulkan: CUDA/Metal's form, a workgroup of 1024 invocations per row on
+# 1024-thread devices or 512 on 512-thread-capped devices (e.g. Adreno X2-90,
+# Issue #688; 8 items per invocation, CHUNK = 8 * THREADS); group memory holds
+# the bins [256], the scans' 32 subgroup sums, the select state [4] and one
+# chunk of THREADS span offsets, whatever R is (rows with R <= THREADS reuse
+# the initial scan's offsets directly, and rows with at most CHUNK scored
+# ordinals hold their 8 keys per invocation in registers across all radix
+# passes and emit).
 native rows_topk for vulkan from "vulkan/rows_topk.comp":
+    let THREADS = 512 * (1 + min(1, device.max_group_threads / 1024))
+    where device.max_group_threads >= 512
     launch rows_topk:
         threadgroups (M, 1, 1)
-        threads_per_threadgroup (1024, 1, 1)
-        shared_bytes ((256 + 32 + 4 + 1024) * 4)
+        threads_per_threadgroup (THREADS, 1, 1)
+        shared_bytes ((256 + 32 + 4 + THREADS) * 4)
 
 # CPU: one work item per row, a partial sort of its scored ordinals.
 native rows_topk for cpu from "cpu/rows_topk.rs":

@@ -58,14 +58,18 @@ const decodeRepository = (value: string): Option.Option<HuggingFaceRepositoryId>
   Option.getRight(Schema.decodeUnknownEither(HuggingFaceRepositoryIdSchema)(value))
 
 const parseHuggingFaceUrl = (input: string): Option.Option<HuggingFaceReference> => {
-  const url = (() => {
-    try { return new URL(input) } catch { return null }
-  })()
-  if (url === null || (url.protocol !== "https:" && url.protocol !== "http:") || !HUGGING_FACE_HOSTS.has(url.hostname)) {
+  let parts: string[]
+  try {
+    const url = new URL(input)
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || !HUGGING_FACE_HOSTS.has(url.hostname)) {
+      return Option.none()
+    }
+    parts = url.pathname.split("/").filter((part) => part.length > 0).map(decodeURIComponent)
+  } catch (error) {
+    if (!(error instanceof TypeError || error instanceof URIError)) throw error
     return Option.none()
   }
-  const [owner, repo, kind, revision, ...rest] = url.pathname.split("/").filter((part) => part.length > 0)
-    .map(decodeURIComponent)
+  const [owner, repo, kind, revision, ...rest] = parts
   if (owner === undefined || repo === undefined) return Option.none()
   const file = (kind === "blob" || kind === "resolve") && rest.length > 0 ? Option.some(rest.join("/")) : Option.none()
   return Option.map(decodeRepository(`${owner}/${repo}`), (repository) => ({

@@ -33,11 +33,13 @@ use crate::{
     VisionLaunchCore, VisionProgramPlan,
 };
 use magnitude_family_contracts::{
-    VisionActivation, VisionAttentionSpan, VisionDescription, WeightKind, WeightRole, WeightScope,
+    FEATURE_LAYOUT_PAD, VisionActivation, VisionAttentionSpan, VisionDescription, VisionGridLayout,
+    WeightKind, WeightRole, WeightScope,
 };
 use magnitude_kernels::{
-    post_norm_residual, stream_join, vision_attention, vision_clamp, vision_gated_convolution,
-    vision_linear, vision_norm, vision_patch_stem, vision_pool, vision_position,
+    post_norm_residual, stream_join, vision_attention, vision_clamp, vision_frame,
+    vision_gated_convolution, vision_linear, vision_norm, vision_patch_stem, vision_pool,
+    vision_position,
 };
 #[cfg(test)]
 use seismic::NativeGraphMetadata;
@@ -104,6 +106,8 @@ struct VisionTopology<R = Argument<f64>> {
     ops: Vec<OpTopology<R>>,
     coordinates: bool,
     windows: bool,
+    gathered_merger: bool,
+    framed: bool,
     convolution: bool,
 }
 
@@ -134,6 +138,8 @@ impl<R> Numbers<R> for VisionTopology<R> {
                 .collect(),
             coordinates: self.coordinates,
             windows: self.windows,
+            gathered_merger: self.gathered_merger,
+            framed: self.framed,
             convolution: self.convolution,
         }
     }
@@ -148,6 +154,9 @@ struct VisionNumbers<D> {
     rows: D,
     /// The class's merged cells (the slices' `M` of [`CELLS`]).
     cells: D,
+    /// The class's output feature rows (`O` of `vision_frame`, or `cells`
+    /// without framing).
+    output_rows: D,
     /// Patch rows per merged cell.
     cell_rows: D,
     /// Register rows ahead of the patch rows.
@@ -170,6 +179,7 @@ impl<D> Numbers<D> for VisionNumbers<D> {
         VisionNumbers {
             rows: f(self.rows),
             cells: f(self.cells),
+            output_rows: f(self.output_rows),
             cell_rows: f(self.cell_rows),
             registers: f(self.registers),
             pixel_width: f(self.pixel_width),
@@ -210,12 +220,19 @@ fn split(
             .collect(),
         coordinates: program.coordinates,
         windows: program.windows,
+        gathered_merger: program.gathered_merger,
+        framed: program.grid_layout.is_framed(),
         convolution: program.convolution.is_some(),
     };
     let (rows, cells) = class_rows(program.registers, program.cell_rows, patches)?;
+    let output_rows = program
+        .grid_layout
+        .class_output_rows(cells)
+        .map_err(|error| GraphError::Invalid(error.to_string()))?;
     let numbers = VisionNumbers {
         rows,
         cells,
+        output_rows,
         cell_rows: program.cell_rows,
         registers: program.registers,
         pixel_width: program.pixel_width,
@@ -266,6 +283,7 @@ trait VisionBindings<G: GraphDraft> {
     -> Result<G::Binding<'_, post_norm_residual::Entry>, GraphError>;
     fn residual_add(&self, index: usize)
     -> Result<G::Binding<'_, stream_join::Entry>, GraphError>;
+    fn frame(&self, index: usize) -> Result<G::Binding<'_, vision_frame::Entry>, GraphError>;
 }
 
 /// The prepared kernels of a program's invocations.
@@ -331,6 +349,9 @@ impl VisionBindings<NativeGraph> for PreparedBindings<'_> {
     fn residual_add(&self, index: usize) -> Result<&NativeKernel<stream_join::Entry>, GraphError> {
         prepared(&self.kernels.residual_add, self.kernel(index)?)
     }
+    fn frame(&self, index: usize) -> Result<&NativeKernel<vision_frame::Entry>, GraphError> {
+        prepared(&self.kernels.frame, self.kernel(index)?)
+    }
 }
 
 impl<R> VisionTopology<R> {
@@ -372,6 +393,9 @@ impl<G: ElementBoundDraft, R> VisionBindings<G> for VisionTopology<R> {
         Ok(G::bind(self.elements(index)?))
     }
     fn residual_add(&self, index: usize) -> Result<G::Binding<'_, stream_join::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
+    }
+    fn frame(&self, index: usize) -> Result<G::Binding<'_, vision_frame::Entry>, GraphError> {
         Ok(G::bind(self.elements(index)?))
     }
 }
@@ -478,6 +502,7 @@ struct VisionGraphPorts {
     window_spans: Option<NativePort>,
     image_spans: Option<NativePort>,
     order: Option<NativePort>,
+    layout: Option<NativePort>,
     neighbors: Option<NativePort>,
     weights: Vec<(WeightRole, NativePort)>,
     constants: Vec<GraphConstant>,
@@ -493,6 +518,7 @@ struct Draft<'b, G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized
     /// Tower rows: the register rows, then the class's patch rows.
     rows: Dim,
     cells: Dim,
+    output_rows: Dim,
     values: Vec<WorkflowTensor>,
     pixels: Option<NativePort>,
     indices: Option<(NativePort, NativePort)>,
@@ -501,6 +527,7 @@ struct Draft<'b, G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized
     window_spans: Option<NativePort>,
     image_spans: Option<NativePort>,
     order: Option<NativePort>,
+    layout: Option<NativePort>,
     neighbors: Option<NativePort>,
     weights: Vec<(WeightRole, NativePort)>,
     constants: Vec<(Constant, GraphConstant)>,
@@ -1056,6 +1083,49 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                     )?
                     .value
             }
+            VisionOperands::Frame {
+                cells: cells_val,
+                start,
+                row_end,
+                end,
+            } => {
+                let (h, ns, nr, ne) = (
+                    statics("H")?,
+                    statics("NS")?,
+                    statics("NR")?,
+                    statics("NE")?,
+                );
+                let dims = [
+                    ("O", self.output_rows.clone()),
+                    ("C", self.cells.clone()),
+                    ("H", h.clone()),
+                    ("NS", ns),
+                    ("NR", nr),
+                    ("NE", ne),
+                ];
+                let binding = self.bindings.frame(index)?;
+                let layout = self.graph.input_for(binding, "layout", &dims)?;
+                let cells_view = self.value(*cells_val, &[self.cells.clone(), h.clone()])?;
+                let start_view = self.rows_of(*start, &[h.clone()])?;
+                let row_end_view = self.rows_of(*row_end, &[h.clone()])?;
+                let end_view = self.rows_of(*end, &[h])?;
+                let value = self
+                    .graph
+                    .enqueue::<vision_frame::Entry>(
+                        binding,
+                        &dims,
+                        vision_frame::WorkflowArgs {
+                            cells: (&cells_view).into(),
+                            start: (&start_view).into(),
+                            row_end: (&row_end_view).into(),
+                            end: (&end_view).into(),
+                            layout: layout.tensor().into(),
+                        },
+                    )?
+                    .value;
+                self.layout = Some(layout);
+                value
+            }
         };
         Ok(result)
     }
@@ -1109,6 +1179,7 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
 ) -> Result<(G, VisionGraphPorts), GraphError> {
     let rows = numbers.rows.clone();
     let cells = numbers.cells.clone();
+    let output_rows = numbers.output_rows.clone();
     let patches = rows
         .checked_sub(&numbers.registers)
         .ok_or("the vision class has fewer rows than registers")?;
@@ -1129,6 +1200,7 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
         numbers,
         planned,
         cells,
+        output_rows,
         rows,
         values: Vec::with_capacity(topology.ops.len()),
         pixels: None,
@@ -1138,6 +1210,7 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
         window_spans: None,
         image_spans: None,
         order: None,
+        layout: None,
         neighbors: None,
         weights: Vec::new(),
         constants,
@@ -1158,7 +1231,8 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
         .ok_or("the vision program reads no pixels or positions")?;
     if draft.coordinates.is_some() != topology.coordinates
         || draft.window_spans.is_some() != topology.windows
-        || draft.order.is_some() != topology.windows
+        || draft.order.is_some() != topology.gathered_merger
+        || draft.layout.is_some() != topology.framed
         || !draft.register_blends.is_empty() != !numbers.registers.is_zero()
         || draft.neighbors.is_some() != topology.convolution
     {
@@ -1175,6 +1249,7 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
             window_spans: draft.window_spans,
             image_spans: draft.image_spans,
             order: draft.order,
+            layout: draft.layout,
             neighbors: draft.neighbors,
             weights: draft.weights,
             constants: draft
@@ -1294,6 +1369,12 @@ enum RelativeOperands {
         residual: RelativeValue,
         branch: RelativeValue,
     },
+    Frame {
+        cells: RelativeValue,
+        has_start: bool,
+        has_row_end: bool,
+        has_end: bool,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1336,6 +1417,7 @@ fn for_each_operand_value(operands: &VisionOperands, mut f: impl FnMut(VisionVal
             f(*residual);
             f(*branch);
         }
+        VisionOperands::Frame { cells, .. } => f(*cells),
     }
 }
 
@@ -1429,6 +1511,12 @@ fn remap_operand_values(
             residual: remap(residual),
             branch: remap(branch),
         },
+        VisionOperands::Frame { cells, start, row_end, end } => VisionOperands::Frame {
+            cells: remap(cells),
+            start,
+            row_end,
+            end,
+        },
     }
 }
 
@@ -1452,7 +1540,8 @@ fn op_output_element(op: &VisionOp) -> Element {
         | VisionEntry::Pool
         | VisionEntry::Position
         | VisionEntry::PostNormResidual
-        | VisionEntry::ResidualAdd => Element::f32(),
+        | VisionEntry::ResidualAdd
+        | VisionEntry::Frame => Element::f32(),
     }
 }
 
@@ -1700,6 +1789,12 @@ fn block_signature(
                 residual: rel(*residual)?,
                 branch: rel(*branch)?,
             },
+            VisionOperands::Frame { cells, start, row_end, end } => RelativeOperands::Frame {
+                cells: rel(*cells)?,
+                has_start: start.is_some(),
+                has_row_end: row_end.is_some(),
+                has_end: end.is_some(),
+            },
         };
         let mut weight_specs = Vec::new();
         for role in op.operands.weights() {
@@ -1926,6 +2021,7 @@ fn vision_entry_node_shape(
         VisionEntry::Position => vision_position::Entry::contract_node_shape(backend),
         VisionEntry::PostNormResidual => post_norm_residual::Entry::contract_node_shape(backend),
         VisionEntry::ResidualAdd => stream_join::Entry::contract_node_shape(backend),
+        VisionEntry::Frame => vision_frame::Entry::contract_node_shape(backend),
     };
     result.map_err(|error| GraphError::Invalid(format!("vision entry {entry:?}: {error}")))
 }
@@ -2065,6 +2161,7 @@ struct VisionFamily {
     topology: VisionTopology<f64>,
     numbers: VisionNumbers<u64>,
     weights: GraphWeights<u64>,
+    grid_layout: VisionGridLayout,
     patch_rows: Vec<u64>,
 }
 
@@ -2090,7 +2187,13 @@ impl VisionFamily {
             return Err("the vision graph patch classes are invalid or duplicated".into());
         }
         let (topology, numbers, weights) = split(backend, program, load, largest)?;
-        Ok(Self { topology, numbers, weights, patch_rows: patch_rows.to_vec() })
+        Ok(Self {
+            topology,
+            numbers,
+            weights,
+            grid_layout: program.grid_layout,
+            patch_rows: patch_rows.to_vec(),
+        })
     }
 
     fn certify<L: Certified>(
@@ -2125,7 +2228,11 @@ impl VisionFamily {
     /// graph's constants.
     fn class(&self, patches: u64) -> Result<VisionNumbers<Dim>, GraphError> {
         let (rows, cells) = class_rows(self.numbers.registers, self.numbers.cell_rows, patches)?;
-        Ok(constant(VisionNumbers { rows, cells, ..self.numbers.clone() }))
+        let output_rows = self
+            .grid_layout
+            .class_output_rows(cells)
+            .map_err(|error| GraphError::Invalid(error.to_string()))?;
+        Ok(constant(VisionNumbers { rows, cells, output_rows, ..self.numbers.clone() }))
     }
 }
 
@@ -2267,19 +2374,43 @@ impl NativeVisionProgram {
             .flatten()
             .flat_map(i32::to_le_bytes)
             .collect::<Vec<_>>();
-        // Result row q of the merger reads the tower row that holds the
-        // processor's patch row q; padding rows read themselves.
-        let mut order = (0..class)
-            .map(|row| i32::try_from(row).map_err(|_| invalid("vision rows exceed i32")))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (tower_row, &source) in spatial.patch_order().iter().enumerate() {
-            order[source] =
-                i32::try_from(tower_row).map_err(|_| invalid("vision rows exceed i32"))?;
-        }
-        let order = order
+        // Result row q of the merger reads the tower row named by the
+        // single-owner `VisionGridLayout::merge_order` (-1 for zero-padded
+        // partial-cell and class-padding slots).
+        let cell_rows = usize::try_from(prepared.grid_layout.cell_rows())
+            .map_err(|_| invalid("vision merge area exceeds usize"))?;
+        let class_cells = class / cell_rows;
+        let order = prepared
+            .grid_layout
+            .merge_order(input.grid(), spatial.patch_order(), class_cells)
+            .map_err(|error| invalid(error.to_string()))?
             .into_iter()
             .flat_map(i32::to_le_bytes)
             .collect::<Vec<_>>();
+        let layout = match prepared
+            .grid_layout
+            .feature_layout(input.grid())
+            .map_err(|error| invalid(error.to_string()))?
+        {
+            Some(mut rows_layout) => {
+                let capacity = usize::try_from(
+                    prepared
+                        .grid_layout
+                        .class_output_rows(class_cells as u64)
+                        .map_err(|error| invalid(error.to_string()))?,
+                )
+                .map_err(|_| invalid("vision class output rows exceed usize"))?;
+                if rows_layout.len() > capacity {
+                    return Err(invalid("vision framed output exceeds class capacity"));
+                }
+                rows_layout.resize(capacity, FEATURE_LAYOUT_PAD);
+                rows_layout
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>()
+            }
+            None => Vec::new(),
+        };
         let neighbors = match prepared.convolution {
             Some(side) => {
                 let [_, height, width] = input.grid();
@@ -2292,12 +2423,12 @@ impl NativeVisionProgram {
             }
             None => Vec::new(),
         };
-        let pixels = input.pixels().data();
-        let pixel_row = pixels.len() / real.max(1);
-        let pixels = std::iter::repeat_n(0, registers * pixel_row)
-            .chain(pixels.iter().copied())
-            .chain(std::iter::repeat_n(0, padding * pixel_row))
-            .collect::<Vec<_>>();
+        let pixels = pack_vision_pixels(
+            input.pixels().data(),
+            spatial.patch_order(),
+            registers,
+            class,
+        );
         Ok(prepared
             .run(
                 rows,
@@ -2314,11 +2445,32 @@ impl NativeVisionProgram {
                     window_spans: &window_spans,
                     image_spans: &image_spans,
                     order: &order,
+                    layout: &layout,
                     neighbors: &neighbors,
                 },
             )?
             .features)
     }
+}
+
+/// Pack processor-ordered pixel rows into tower order (`patch_order[tower_row]`
+/// gives the processor row for `tower_row`), preceded by `registers` zero rows
+/// and padded with trailing zero rows to `class` patch rows.
+fn pack_vision_pixels(
+    raw_pixels: &[u8],
+    patch_order: &[usize],
+    registers: usize,
+    class: usize,
+) -> Vec<u8> {
+    let real = patch_order.len();
+    let pixel_row = raw_pixels.len() / real.max(1);
+    let mut pixels = vec![0u8; (registers + class) * pixel_row];
+    for (tower_row, &source_row) in patch_order.iter().enumerate() {
+        let src = source_row * pixel_row..(source_row + 1) * pixel_row;
+        let dst = (registers + tower_row) * pixel_row..(registers + tower_row + 1) * pixel_row;
+        pixels[dst].copy_from_slice(&raw_pixels[src]);
+    }
+    pixels
 }
 
 /// The tower row holding each of the `side`² taps (raster order of the
@@ -2372,6 +2524,8 @@ pub struct PreparedVisionGraphs {
     family: NativeGraphFamily,
     /// Register rows ahead of each image's patch rows.
     registers: u64,
+    /// Single-owner geometry & framing contract for merge_order / feature_layout.
+    grid_layout: VisionGridLayout,
     /// The kernel side of the tower's gated convolutions.
     convolution: Option<u64>,
 }
@@ -2393,6 +2547,7 @@ pub(crate) struct VisionGraphUploads<'a> {
     pub window_spans: &'a [u8],
     pub image_spans: &'a [u8],
     pub order: &'a [u8],
+    pub layout: &'a [u8],
     pub neighbors: &'a [u8],
 }
 
@@ -2483,6 +2638,7 @@ impl PreparedVisionGraphs {
             variants,
             family,
             registers: program.registers,
+            grid_layout: program.grid_layout,
             convolution: program.convolution,
         })
     }
@@ -2619,6 +2775,7 @@ impl PreparedVisionGraphs {
             (ports.window_spans.as_ref(), uploads.window_spans),
             (ports.image_spans.as_ref(), uploads.image_spans),
             (ports.order.as_ref(), uploads.order),
+            (ports.layout.as_ref(), uploads.layout),
             (ports.neighbors.as_ref(), uploads.neighbors),
         ] {
             if let Some(port) = port {
@@ -2730,7 +2887,7 @@ mod tests {
         use magnitude_artifacts::ArtifactIdentity;
         use magnitude_family_contracts::{
             ActivationDType, CellReduction, MergerStage, PositionSampling, VisionActivation,
-            VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
+            VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock, VisionRotary,
             VisionDescription, VisionFeedForward, VisionLinear, VisionMerger, VisionNorm,
             VisionOperator, VisionPositions, VisionPreprocessing, VisionResampling, VisionResize,
             VisionStem, VisionUp, WeightDescriptor,
@@ -2767,7 +2924,7 @@ mod tests {
                     query_norm: None,
                     key_norm: None,
                     value_norm: None,
-                    rotary_base: Some(10000.0),
+                    rotary: Some(VisionRotary::standard(10000.0)),
                     scale: VisionAttentionScale::InverseSqrtWidth,
                     span,
                     output: linear(&format!("{prefix}.o"), 128, 128),
@@ -2821,6 +2978,7 @@ mod tests {
         let base_merger = VisionMerger {
             norm: Some(layer_norm("post", 128)),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![
@@ -2837,6 +2995,7 @@ mod tests {
             ],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         };
 
         // 1. 27-layer uniform vision tower (Qwen3.5-shaped): collapses 27 -> 2 blocks.
@@ -2901,14 +3060,74 @@ mod tests {
             merger: base_merger,
         };
 
-        let patch_rows = [4u64, 8, 16];
+        // 4. 8-layer DeepSeek-V4.1-shaped tower: patch-aligned ZeroPad 3x3
+        //    interleave + learned start/row_end/end framing (`vision_frame`).
+        //    Collapses 8 -> 2 blocks and prices exact `O = class_output_rows(C)` output storage.
+        let framed_8 = VisionDescription {
+            activation_dtype: ActivationDType::BF16,
+            hidden: 128,
+            output_hidden: 128,
+            preprocessing: VisionPreprocessing {
+                resize: VisionResize::FramedTokenBudget {
+                    min_pixels: 16,
+                    max_tokens: 64,
+                },
+                resampling: VisionResampling::Bicubic,
+                mean: [0.5; 3],
+                std: [0.5; 3],
+                channels: 3,
+                patch: 2,
+                merge: 3,
+            },
+            stem: VisionStem::Patch {
+                frames: vec![stored("patch.0", &[128, 3, 2, 2])],
+                bias: Some(stored("patch.bias", &[128])),
+                positions: None,
+                norm: None,
+                registers: None,
+                register_positions: None,
+            },
+            window: None,
+            blocks: (0..8)
+                .map(|i| make_block(&format!("f{i}"), VisionAttentionSpan::Full, false, true))
+                .collect(),
+            merger: VisionMerger {
+                norm: Some(rms_norm("v.post_ln", 128)),
+                reduction: CellReduction::Interleave,
+                padding: magnitude_family_contracts::CellGridPadding::ZeroPad,
+                standardize: None,
+                projection_norm: None,
+                stages: vec![
+                    MergerStage {
+                        norm: None,
+                        linear: linear("mm.1", 128, 128 * 9),
+                        activation: Some(VisionActivation::GeluErf),
+                    },
+                    MergerStage {
+                        norm: None,
+                        linear: linear("mm.2", 128, 128),
+                        activation: None,
+                    },
+                ],
+                feed_forward: None,
+                output_norm: None,
+                framing: Some(magnitude_family_contracts::VisionFeatureFraming {
+                    start: Some(stored("v.token_embd.img_start", &[128])),
+                    row_end: Some(stored("v.image_newline", &[128])),
+                    end: Some(stored("v.token_embd.img_end", &[128])),
+                    row_end_on_last_row: false,
+                }),
+            },
+        };
+
         let cases = [
-            ("uniform_27", uniform_27, 2usize),
-            ("mixed_16", mixed_16, 6usize),
-            ("sandwich_12", sandwich_12, 2usize),
+            ("uniform_27", uniform_27, 2usize, [4u64, 8, 16]),
+            ("mixed_16", mixed_16, 6usize, [4u64, 8, 16]),
+            ("sandwich_12", sandwich_12, 2usize, [4u64, 8, 16]),
+            ("framed_8", framed_8, 2usize, [9u64, 18, 36]),
         ];
 
-        for (label, description, expected_collapsed_blocks) in cases {
+        for (label, description, expected_collapsed_blocks, patch_rows) in cases {
             description.validate().unwrap_or_else(|e| panic!("{label}: invalid fixture: {e}"));
             let component = ArtifactComponent {
                 kind: ArtifactComponentKind::Projector,
@@ -3004,5 +3223,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pack_vision_pixels_round_trips_multi_window_grid_through_merge_order() {
+        use magnitude_family_contracts::{CellGridPadding, VisionGridLayout};
+
+        // Non-square multi-window Muse Glimmer geometry: 36x40 patches, merge=2,
+        // window=32 -> 4 windows of shapes 32x32, 32x8, 4x32, and 4x8.
+        let (height, width, merge, window) = (36usize, 40usize, 2usize, 32usize);
+        let grid = [1usize, height, width];
+        let merged_h = height / merge;
+        let merged_w = width / merge;
+        let real = height * width;
+        let class = real + 16;
+
+        // Processor order is cell-major: for each 2x2 cell in raster order,
+        // its 4 patches in row-major order. Tag each patch with its (r, c).
+        let mut raw = Vec::with_capacity(real * 4);
+        for cell_r in 0..merged_h {
+            for cell_c in 0..merged_w {
+                for dr in 0..merge {
+                    for dc in 0..merge {
+                        let r = (cell_r * merge + dr) as u16;
+                        let c = (cell_c * merge + dc) as u16;
+                        raw.extend_from_slice(&r.to_le_bytes());
+                        raw.extend_from_slice(&c.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        // Window-order permutation matching Muse Glimmer's `patch_order`.
+        let mut patch_order = Vec::with_capacity(real);
+        for wr in (0..height).step_by(window) {
+            let r_end = (wr + window).min(height);
+            for wc in (0..width).step_by(window) {
+                let c_end = (wc + window).min(width);
+                for r in wr..r_end {
+                    for c in wc..c_end {
+                        let cell = (r / merge) * merged_w + (c / merge);
+                        patch_order.push(cell * merge * merge + (r % merge) * merge + (c % merge));
+                    }
+                }
+            }
+        }
+
+        let packed = super::pack_vision_pixels(&raw, &patch_order, 0, class);
+        let tower_rows: Vec<&[u8]> = packed.chunks_exact(4).collect();
+        assert_eq!(tower_rows.len(), class);
+        // Trailing class-padding rows stay zeroed.
+        for pad in &tower_rows[real..] {
+            assert_eq!(*pad, [0, 0, 0, 0]);
+        }
+
+        // Production inverse permutation used by the merger (`merge_order`).
+        let layout = VisionGridLayout {
+            merge: merge as u64,
+            padding: CellGridPadding::Exact,
+            has_start: false,
+            has_row_end: false,
+            has_end: false,
+            row_end_on_last_row: false,
+            max_tokens: None,
+        };
+        let order = layout.merge_order(grid, &patch_order, merged_h * merged_w).unwrap();
+        assert_eq!(order.len(), real);
+        for (merged_slot, &tower_row) in order.iter().enumerate() {
+            let cell = merged_slot / (merge * merge);
+            let within = merged_slot % (merge * merge);
+            let expected_r = ((cell / merged_w) * merge + within / merge) as u16;
+            let expected_c = ((cell % merged_w) * merge + within % merge) as u16;
+            let bytes = tower_rows[tower_row as usize];
+            let got_r = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let got_c = u16::from_le_bytes([bytes[2], bytes[3]]);
+            assert_eq!(
+                (got_r, got_c),
+                (expected_r, expected_c),
+                "merged slot {merged_slot} (tower row {tower_row})"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_vision_pixels_preserves_identity_order_with_register_and_class_padding() {
+        let raw: Vec<u8> = (0u8..4).flat_map(|row| [row, row + 10, row + 20, row + 30]).collect();
+        let patch_order = [0usize, 1, 2, 3];
+        let packed = super::pack_vision_pixels(&raw, &patch_order, 2, 6);
+        let rows: Vec<&[u8]> = packed.chunks_exact(4).collect();
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[0], [0, 0, 0, 0]);
+        assert_eq!(rows[1], [0, 0, 0, 0]);
+        assert_eq!(rows[2], [0, 10, 20, 30]);
+        assert_eq!(rows[3], [1, 11, 21, 31]);
+        assert_eq!(rows[4], [2, 12, 22, 32]);
+        assert_eq!(rows[5], [3, 13, 23, 33]);
+        assert_eq!(rows[6], [0, 0, 0, 0]);
+        assert_eq!(rows[7], [0, 0, 0, 0]);
     }
 }

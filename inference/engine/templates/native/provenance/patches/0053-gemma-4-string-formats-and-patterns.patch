@@ -1,0 +1,278 @@
+Enforce a Gemma 4 string argument's `format` (date, time, date-time, uuid) and `pattern` in the tool grammar.
+The dictionary syntax writes strings unescaped between <|"|> delimiters, while the pattern translation spelled
+every character as JSON text, so both keywords were dropped: `pattern` was recorded as unenforced and `format`
+was not recorded at all. The translation now takes the spelling as a parameter, and `json_schema_string_text`
+returns the GBNF of the value itself. A pattern that admits every character of the delimiter could admit the
+delimiter, and stays unenforced and recorded.
+--- a/common/json-schema-to-grammar.cpp
++++ b/common/json-schema-to-grammar.cpp
+@@ -399,6 +399,8 @@ struct BuiltinRule {
+     std::vector<std::string> deps;
+ };
+ 
++static const std::string UUID_TEXT = "[0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12}";
++
+ static std::unordered_map<std::string, BuiltinRule> PRIMITIVE_RULES = {
+     {"boolean", {"(\"true\" | \"false\")", {}}},
+     {"decimal-part", {"[0-9]{1,16}", {}}},
+@@ -408,7 +410,7 @@ static std::unordered_map<std::string, BuiltinRule> PRIMITIVE_RULES = {
+     {"value", {"object | array | string | number | boolean | null", {"object", "array", "string", "number", "boolean", "null"}}},
+     {"object", {"\"{\" space ( string \":\" space value (\",\" space string \":\" space value)* )? space \"}\"", {"string", "value"}}},
+     {"array", {"\"[\" space ( value (\",\" space value)* )? space \"]\"", {"value"}}},
+-    {"uuid", {"\"\\\"\" [0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12} \"\\\"\"", {}}},
++    {"uuid", {"\"\\\"\" " + UUID_TEXT + " \"\\\"\"", {}}},
+     {"char",   {std::string("[^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | ") + GBNF_JSON_UNICODE_ESCAPE + ")", {}}},
+     {"string", {"\"\\\"\" char* \"\\\"\"", {"char"}}},
+     {"null", {"\"null\"", {}}},
+@@ -509,6 +511,8 @@ static bool ranges_contain(const codepoint_ranges & ranges, uint32_t cp) {
+ // Characters a JSON string writes only as escape sequences.
+ static const codepoint_ranges JSON_ESCAPED = { { 0x00, 0x1F }, { 0x22, 0x22 }, { 0x5C, 0x5C } };
+ 
++static std::string utf8_text(uint32_t cp);
++
+ // The GBNF literal body matching how a JSON string writes one character.
+ static std::string json_text_literal(uint32_t cp) {
+     switch (cp) {
+@@ -526,6 +530,10 @@ static std::string json_text_literal(uint32_t cp) {
+         snprintf(buffer, sizeof(buffer), "\\\\u%04x", cp);
+         return buffer;
+     }
++    return utf8_text(cp);
++}
++
++static std::string utf8_text(uint32_t cp) {
+     std::string text;
+     if (cp < 0x80) {
+         text += (char) cp;
+@@ -861,12 +869,55 @@ private:
+         }
+     }
+ 
+-    // The JSON text of one character a pattern's `.` matches: any but a line terminator.
+-    std::string _dot_rule() {
+-        return _add_rule("dot", json_text_class(LINE_TERMINATORS, true));
+-    }
++    struct pattern_spelling {
++        std::function<std::string(uint32_t)>                       literal;
++        std::function<std::string(const codepoint_ranges &, bool)> char_class;
++        std::function<std::string()>                               dot;
++        std::function<std::string(const std::string &)>            repeated;
++    };
+ 
+     std::string _pattern_to_rule(const std::string & pattern, const std::string & name) {
++        std::unordered_map<std::string, std::string> sub_rule_ids;
++        pattern_spelling json_text;
++        json_text.literal    = json_text_literal;
++        json_text.char_class = json_text_class;
++        json_text.dot        = [&]() { return _add_rule("dot", json_text_class(LINE_TERMINATORS, true)); };
++        json_text.repeated   = [&](const std::string & sub) {
++            std::string & sub_id = sub_rule_ids[sub];
++            if (sub_id.empty()) {
++                sub_id = _add_rule(name + "-" + std::to_string(sub_rule_ids.size()), sub);
++            }
++            return sub_id;
++        };
++        auto text = _pattern_text(pattern, json_text);
++        return _add_rule(name, "\"\\\"\" " + (text.empty() ? "" : text + " ") + "\"\\\"\"");
++    }
++
++    std::optional<std::string> _raw_pattern_text(const std::string & pattern, const std::string & delimiter) {
++        static const codepoint_ranges ANY = { { 0, 0x10FFFF } };
++        codepoint_ranges admitted;
++        pattern_spelling raw_text;
++        raw_text.literal = [&](uint32_t cp) {
++            admitted.push_back({ cp, cp });
++            return cp < 0x20 || cp == '"' || cp == '\\' ? class_endpoint(cp) : utf8_text(cp);
++        };
++        raw_text.char_class = [&](const codepoint_ranges & ranges, bool negated) -> std::string {
++            auto matched = negated ? subtract_ranges(ANY, ranges) : ranges;
++            admitted.insert(admitted.end(), matched.begin(), matched.end());
++            auto items = class_items(matched);
++            return items.empty() ? "" : "[" + items + "]";
++        };
++        raw_text.dot      = [&]() { return raw_text.char_class(LINE_TERMINATORS, true); };
++        raw_text.repeated = [](const std::string & sub) { return "(" + sub + ")"; };
++
++        auto text = _pattern_text(pattern, raw_text);
++        if (std::all_of(delimiter.begin(), delimiter.end(), [&](unsigned char c) { return ranges_contain(admitted, c); })) {
++            return std::nullopt;
++        }
++        return text.empty() ? "\"\"" : text;
++    }
++
++    std::string _pattern_text(const std::string & pattern, const pattern_spelling & spelling) {
+         // A pattern matches anywhere in the string unless anchored.
+         std::string sub_pattern    = pattern;
+         const bool  anchored_start = !sub_pattern.empty() && sub_pattern.front() == '^';
+@@ -884,7 +935,6 @@ private:
+                 sub_pattern.pop_back();
+             }
+         }
+-        std::unordered_map<std::string, std::string> sub_rule_ids;
+ 
+         size_t i = 0;
+         size_t length = sub_pattern.length();
+@@ -935,7 +985,7 @@ private:
+             while (i < length) {
+                 char c = sub_pattern[i];
+                 if (c == '.') {
+-                    seq.emplace_back(_dot_rule(), false);
++                    seq.emplace_back(spelling.dot(), false);
+                     i++;
+                 } else if (c == '(') {
+                     i++;
+@@ -973,7 +1023,7 @@ private:
+                     codepoint_ranges ranges;
+                     bool             negated = false;
+                     parse_class<unsupported_pattern, invalid_pattern>(sub_pattern, i, ranges, negated);
+-                    auto expression = json_text_class(ranges, negated);
++                    auto expression = spelling.char_class(ranges, negated);
+                     if (expression.empty()) {
+                         throw unsupported_pattern("character class matches nothing");
+                     }
+@@ -1027,11 +1077,7 @@ private:
+                     auto sub_is_literal = last.second;
+ 
+                     if (!sub_is_literal) {
+-                        std::string & sub_id = sub_rule_ids[sub];
+-                        if (sub_id.empty()) {
+-                            sub_id = _add_rule(name + "-" + std::to_string(sub_rule_ids.size()), sub);
+-                        }
+-                        sub = sub_id;
++                        sub = spelling.repeated(sub);
+                     }
+                     seq.back().first = build_repetition(
+                         sub_is_literal ? "\"" + sub + "\"" : sub,
+@@ -1047,7 +1093,7 @@ private:
+                     codepoint_ranges ranges;
+                     bool             negated = false;
+                     if (class_escape(sub_pattern[i + 1], ranges, negated)) {
+-                        seq.emplace_back(json_text_class(ranges, negated), false);
++                        seq.emplace_back(spelling.char_class(ranges, negated), false);
+                         i += 2;
+                         continue;
+                     }
+@@ -1055,13 +1101,13 @@ private:
+                     if (!decode_escape(sub_pattern, i, cp)) {
+                         throw unsupported_pattern("unsupported escape: " + sub_pattern.substr(i, 2));
+                     }
+-                    seq.emplace_back(json_text_literal(cp), true);
++                    seq.emplace_back(spelling.literal(cp), true);
+                 } else if (NON_LITERAL_SET.find(c) != NON_LITERAL_SET.end()) {
+                     // a stray ']' or '}'
+                     throw unsupported_pattern(std::string("unsupported character: ") + c);
+                 } else {
+-                    // One character, as its JSON text; a following quantifier applies to it alone.
+-                    seq.emplace_back(json_text_literal(decode_utf8(sub_pattern, i)), true);
++                    // One character; a following quantifier applies to it alone.
++                    seq.emplace_back(spelling.literal(decode_utf8(sub_pattern, i)), true);
+                 }
+             }
+             return join_seq();
+@@ -1072,18 +1118,17 @@ private:
+             throw invalid_pattern("unbalanced parentheses");
+         }
+ 
+-        std::vector<std::string> parts = { "\"\\\"\"" };
++        std::vector<std::string> parts;
+         if (!anchored_start) {
+-            parts.push_back(_dot_rule() + "*");
++            parts.push_back(spelling.dot() + "*");
+         }
+         if (!rule.empty()) {
+             parts.push_back("(" + rule + ")");
+         }
+         if (!anchored_end && (anchored_start || !rule.empty())) {
+-            parts.push_back(_dot_rule() + "*");
++            parts.push_back(spelling.dot() + "*");
+         }
+-        parts.push_back("\"\\\"\"");
+-        return _add_rule(name, string_join(parts, " "));
++        return string_join(parts, " ");
+     }
+ 
+     /*
+@@ -1412,6 +1457,21 @@ public:
+         }
+     }
+ 
++    std::optional<std::string> string_text(const common_chat_schema_string & schema, const std::string & delimiter) {
++        if (!schema.pattern.empty()) {
++            return _raw_pattern_text(schema.pattern, delimiter);
++        }
++        switch (schema.format) {
++            case common_chat_schema::FORMAT_NONE: return std::nullopt;
++            case common_chat_schema::FORMAT_UUID: return UUID_TEXT;
++            case common_chat_schema::FORMAT_DATE: return STRING_FORMAT_RULES.at("date").content;
++            case common_chat_schema::FORMAT_TIME: return STRING_FORMAT_RULES.at("time").content;
++            case common_chat_schema::FORMAT_DATE_TIME:
++                return STRING_FORMAT_RULES.at("date").content + " \"T\" " + STRING_FORMAT_RULES.at("time").content;
++        }
++        throw std::logic_error("unhandled string format");
++    }
++
+     std::string format_grammar() {
+         size_t total = 0;
+         for (const auto & kv : _rules) {
+@@ -1444,6 +1504,10 @@ bool json_schema_pattern_supported(const std::string & pattern) {
+     return common_chat_schema_converter().pattern_supported(pattern);
+ }
+ 
++std::optional<std::string> json_schema_string_text(const common_chat_schema_string & schema, const std::string & delimiter) {
++    return common_chat_schema_converter().string_text(schema, delimiter);
++}
++
+ std::string json_schema_to_grammar(const common_chat_schema_document & schema) {
+     common_chat_schema_converter converter;
+     converter.visit(*schema.root, "");
+--- a/common/json-schema-to-grammar.h
++++ b/common/json-schema-to-grammar.h
+@@ -13,6 +13,8 @@ std::string json_schema_to_grammar(const common_chat_schema_document & schema);
+ // Whether a JSON Schema pattern translates to a grammar over JSON string text.
+ bool json_schema_pattern_supported(const std::string & pattern);
+ 
++std::optional<std::string> json_schema_string_text(const common_chat_schema_string & schema, const std::string & delimiter);
++
+ // The GBNF of plain decimal JSON numbers within the bounds (integers only when
+ // integral); null when no value is within them.
+ std::optional<std::string> json_schema_numeric_range(const common_chat_schema_numeric & bounds, bool integral);
+--- a/common/parsers/gemma4.cpp
++++ b/common/parsers/gemma4.cpp
+@@ -181,6 +181,9 @@ class gemma4_argument_rules {
+             }
+             case common_chat_schema::KIND_STRING: {
+                 const auto & string = static_cast<const common_chat_schema_string &>(schema);
++                if (auto text = json_schema_string_text(string, "<|\"|>")) {
++                    return quoted(p.gbnf(p.until("<|\"|>"), *text));
++                }
+                 if (!string.pattern.empty()) {
+                     unenforced(schema, "pattern");
+                 }
+@@ -251,6 +254,12 @@ class gemma4_argument_rules {
+ 
+     std::string path() { return prefix + "-" + std::to_string(next++); }
+ 
++    common_peg_parser quoted(const common_peg_parser & content) {
++        auto at = path();
++        return p.rule("gemma4-string--" + at,
++                      p.literal("<|\"|>") + p.rule("gemma4-string-content--" + at, content) + p.literal("<|\"|>"));
++    }
++
+     // The listed values (const or enum) rendered literally, or none when the
+     // list admits any value instead: a structured value is listed (those are
+     // not rendered), or every value contains the string delimiter. Strings
+@@ -278,12 +287,10 @@ class gemma4_argument_rules {
+ 
+     // A scalar rendered literally.
+     common_peg_parser constant(const json & value) {
+-        auto at = path();
+         if (value.is_string()) {
+-            const auto text = value.get<std::string>();
+-            return p.rule("gemma4-string--" + at,
+-                          p.literal("<|\"|>") + p.rule("gemma4-string-content--" + at, p.literal(text)) + p.literal("<|\"|>"));
++            return quoted(p.literal(value.get<std::string>()));
+         }
++        auto at = path();
+         if (value.is_boolean()) {
+             return p.rule("gemma4-bool--" + at, p.literal(value.get<bool>() ? "true" : "false"));
+         }

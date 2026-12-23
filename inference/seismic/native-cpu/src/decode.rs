@@ -135,16 +135,37 @@ pub fn decode_f32_bytes(
     if count == 0 {
         return Some(Vec::new());
     }
+    let byte_len = count.checked_mul(4)?;
+    let mut out = vec![0u8; byte_len];
+    decode_f32_bytes_into(source, extents, bytes, &mut out)?;
+    Some(out)
+}
+
+/// Fast SIMD host decode of canonical `source` bytes of `extents` directly
+/// into caller-owned `out` (`count * 4` little-endian `f32` bytes), avoiding
+/// intermediate heap allocations.
+pub fn decode_f32_bytes_into(
+    source: RepresentationId,
+    extents: &[u64],
+    bytes: &[u8],
+    out: &mut [u8],
+) -> Option<()> {
+    let count = validated_element_count(source, extents, bytes)?;
+    let byte_len = count.checked_mul(4)?;
+    if out.len() != byte_len {
+        return None;
+    }
+    if count == 0 {
+        return Some(());
+    }
     if matches!(
         registry::representation_info(source).kind,
         RepresentationKind::Dense(DType::F32)
     ) {
-        return Some(bytes.to_vec());
+        out.copy_from_slice(bytes);
+        return Some(());
     }
-    let byte_len = count.checked_mul(4)?;
-    let mut out = vec![0u8; byte_len];
-    decode_into(source, extents, bytes, Output::LeBytes(&mut out))?;
-    Some(out)
+    decode_into(source, extents, bytes, Output::LeBytes(out))
 }
 
 fn validated_element_count(

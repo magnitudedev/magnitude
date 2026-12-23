@@ -667,6 +667,8 @@ fn call_from_sized(
             "state_space_step"
             | "gated_delta_step"
             | "gated_delta_step_convolved"
+            | "delta_product_step"
+            | "delta_product_step_convolved"
             | "kimi_delta_step" => {
                 work.sequence_bytes = work
                     .sequence_bytes

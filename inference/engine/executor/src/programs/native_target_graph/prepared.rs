@@ -7,9 +7,10 @@ use super::{
     },
     certify::{TargetFamilyCertificate, certify_target_family},
     classes::{
-        BlockGraphEnumeration, BlockListings, BlockOutputScales, BlockServed, Holder, LaunchControlLayout,
-        Passes, ServedForm, StagedClass, binding_key, block_sealed_stages, block_stages, carried_forms, chained_once_runs, class_topology, decode_launch, enumerate_block_graphs, LaunchRuns, once_class,
-        slot_selection,
+        BlockGraphEnumeration, BlockIndexerTiling, BlockListings, BlockOutputScales, BlockServed,
+        Holder, LaunchControlLayout, Passes, ServedForm, StagedClass, binding_key,
+        block_sealed_stages, block_stages, carried_forms, chained_once_runs, decode_launch,
+        enumerate_block_graphs, LaunchRuns, once_class, slot_selection,
     },
     entry::{
         EntryTokens, PerLayerEntryGraphSource, PreparedPerLayerEntryGraph,
@@ -170,6 +171,7 @@ impl SealReport {
 struct BlockStateShape {
     bank: Option<Option<Vec<ComponentSpec>>>,
     history: Option<(usize, u32, u32, usize, CodecSpec)>,
+    pooled: Option<((usize, u32), Option<(usize, u32)>)>,
 }
 
 /// Typed equivalent of `PairedBlock::shape_key` (`block_graph_shapes`):
@@ -234,6 +236,7 @@ struct IndexerShapeKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoolShapeKey {
+    Identity,
     Mean,
     Gated(bool),
 }
@@ -395,6 +398,10 @@ pub(super) struct BlockGraphShape {
     /// How the block is served (`ServedForm::of_blocks`), which decides the
     /// stages it is sealed in and what its streamed layer's graphs build.
     served: ServedForm,
+    /// Sparse-indexer row-tiling geometry (`None` when the block has no own
+    /// sparse indexer), owned here so `FamilyOutline::tile_tag` and
+    /// `FamilyLayouts` share one authoritative tiling key.
+    tiling: Option<BlockIndexerTiling>,
     /// (sublayer, branch) of each role, its resident element, shape and
     /// accumulator-scale port extent.
     weights: Vec<((u32, Option<u32>), WeightKind, Element, WeightDims, u64)>,
@@ -418,6 +425,11 @@ impl BlockGraphShape {
     /// How the block is served (`ServedForm::of_blocks`).
     pub(super) fn served(&self) -> ServedForm {
         self.served
+    }
+
+    /// Sparse-indexer row-tiling geometry, if this block owns a sparse indexer.
+    pub(super) fn tiling(&self) -> Option<BlockIndexerTiling> {
+        self.tiling
     }
 
     /// The feed-forward-only key that governs `OnceStage::Pass` and
@@ -450,8 +462,10 @@ impl BlockGraphShape {
         (self.carries.carry_in.is_some(), self.carries.carry_out.is_some()).hash(&mut h);
         self.banked.is_some().hash(&mut h);
         self.served.hash(&mut h);
+        self.tiling.hash(&mut h);
         self.weights.hash(&mut h);
         self.state.history.hash(&mut h);
+        self.state.pooled.hash(&mut h);
         self.state.bank.as_ref().map(|b| b.as_ref().map(Vec::len)).hash(&mut h);
         std::mem::discriminant(&self.geometry.mixer).hash(&mut h);
         self.geometry.mixer_output_epsilon.hash(&mut h);
@@ -567,25 +581,23 @@ pub(super) fn trailing_run(blocks: usize, stateless: impl Fn(usize) -> bool) -> 
 
 /// Finite sliding-window bound required by an attached head/drafter (e.g.
 /// `Some(128)` for DeepSeek-V4.1 DSpark): `Some(max_rows)` when every history
-/// domain of `head_state()` is a finite `HistoryDomainKind::Window`,
-/// `Some(1)` when there is no head history, or `None` when any head layer
-/// attends unbounded full/block history (`HistoryDomainKind::Token | Block`).
+/// domain of `head_state()` is a finite `HistoryDomainKind::Window` with no
+/// recurrent state (`StateResourcePlan::head_window`), `Some(1)` when there is
+/// no head history (or only shared/empty domains), or `None` when any head
+/// layer attends unbounded full/block history or recurrent state.
 fn head_tap_window(state: &StateResourcePlan) -> Option<usize> {
     let Some(head) = state.head_state() else {
         return Some(1);
     };
-    let mut max_window: Option<usize> = None;
-    for domain in &head.domains {
-        match domain.kind {
-            magnitude_state::HistoryDomainKind::Window { rows } => {
-                max_window = Some(max_window.map_or(rows, |cur| cur.max(rows)));
-            }
-            magnitude_state::HistoryDomainKind::Shared { .. } => {}
-            magnitude_state::HistoryDomainKind::Token
-            | magnitude_state::HistoryDomainKind::Block { .. } => return None,
-        }
+    if let Some(window) = state.head_window() {
+        return Some(window);
     }
-    Some(max_window.unwrap_or(1))
+    let has_only_shared = head.recurrent_components.is_empty()
+        && head
+            .domains
+            .iter()
+            .all(|d| matches!(d.kind, magnitude_state::HistoryDomainKind::Shared { .. }));
+    has_only_shared.then_some(1)
 }
 
 /// Classification of one block for [`windowed_tail_of`].
@@ -891,6 +903,7 @@ fn token_map_digest<'a>(
 
 fn block_geometry_shape<'a>(
     paired: &PairedBlock<'a>,
+    vision: bool,
     site: Option<operators::attention::DecoderSite<'_>>,
     token_map_cache: &mut Option<(&'a [u32], [u8; 32])>,
 ) -> Result<BlockGeometryShape, String> {
@@ -909,12 +922,10 @@ fn block_geometry_shape<'a>(
                         }
                     };
                     let pool = match &read.keys.pool {
+                        Pool::Identity => PoolShapeKey::Identity,
                         Pool::Mean => PoolShapeKey::Mean,
                         Pool::SoftmaxGated { position, .. } => {
                             PoolShapeKey::Gated(position.is_some())
-                        }
-                        Pool::Identity => {
-                            unreachable!("selected_read admits pooling of two rows or more")
                         }
                     };
                     let query_norm_epsilon = match &read.indexer.query.norm {
@@ -1024,12 +1035,13 @@ fn block_geometry_shape<'a>(
                     normalization: operator.router.normalization,
                 },
                 FeedForward::GeneralRouted(routed) => FeedForwardShapeKey::GeneralRouted {
-                    shape: GeneralRoutedShape::of(0, routed).map_err(|error| error.to_string())?,
+                    shape: GeneralRoutedShape::of_with_media(0, routed, vision)
+                        .map_err(|error| error.to_string())?,
                     input_basis: routed.input_basis,
                 },
                 FeedForward::Parallel(branches) => FeedForwardShapeKey::Parallel {
                     dense: dense_shape_key(branches.dense),
-                    routed: GeneralRoutedShape::of(0, branches.routed)
+                    routed: GeneralRoutedShape::of_with_media(0, branches.routed, vision)
                         .map_err(|error| error.to_string())?,
                     input_basis: branches.routed.input_basis,
                 },
@@ -1158,9 +1170,34 @@ pub(super) fn block_graph_shapes(
                 ))
             }
         };
-        let state = BlockStateShape { bank: bank_state, history };
+        let pooled = match paired.mixer {
+            Mixer::Attention(operator) => match operators::attention::picked_source(operator)
+                .map_err(|error| error.to_string())?
+            {
+                None => None,
+                Some(picked) => {
+                    let source = picked.pooled(block_u32);
+                    let (window, plane) = state
+                        .target_state()
+                        .pooled_history(source.block, source.part)
+                        .ok_or("an index-list source has no pooled history")?;
+                    Some((
+                        (plane.rows, plane.slab_rows),
+                        window.map(|window| (window.rows, window.slab_rows)),
+                    ))
+                }
+            },
+            _ => None,
+        };
+        let state_shape = BlockStateShape {
+            bank: bank_state,
+            history,
+            pooled,
+        };
+        let tiling = BlockIndexerTiling::derive(geometry, state, index)?;
         let geometry_shape = block_geometry_shape(
             &paired,
+            load.vision().is_some(),
             Some(operators::attention::DecoderSite {
                 decoder: geometry,
                 index: SublayerIndex {
@@ -1174,7 +1211,7 @@ pub(super) fn block_graph_shapes(
         shapes.push(BlockGraphShape {
             geometry: geometry_shape,
             weights,
-            state,
+            state: state_shape,
             widens_streams: index == 0
                 && StreamsGeometry::of(geometry)
                     .map_err(|error| error.to_string())?
@@ -1186,6 +1223,7 @@ pub(super) fn block_graph_shapes(
             sets_step: bank.zip(bank_layer).is_some_and(|(bank, layer)| bank.sets_step(layer)),
             banked: banked_layer_for(bank, bank_layer)?,
             served: served[index],
+            tiling,
             carries: carries[index],
         });
     }
@@ -1283,7 +1321,7 @@ impl PreparedTargetGraphs {
     /// Unified elastic prefill workspace arena bytes required for a prompt
     /// group of `places` places beyond `covered_workspace_bytes`, or `0` when
     /// every prefill graph up to `places` fits in the covered arena.
-    pub(super) fn prefill_arena_bytes_beyond(
+    pub(crate) fn prefill_arena_bytes_beyond(
         &self,
         places: usize,
         covered_workspace_bytes: u64,
@@ -1507,6 +1545,7 @@ impl PreparedTargetGraphs {
                     units: Vec::new(),
                     // Unused on BlockAttnRes (`region_bytes: 0`): `BarStepScratch` owns control uploads.
                     max_segments: 1,
+                    media_mask: false,
                     region_bytes: 0,
                 },
                 windows: 0,
@@ -1649,7 +1688,7 @@ impl PreparedTargetGraphs {
                 true => &certificate.untapped[index],
                 false => &certificate.blocks[index],
             };
-            layouts.get(&class_topology(staged)).ok_or_else(|| {
+            layouts.get(&outline.block_topology(index, staged)).ok_or_else(|| {
                 format!("target graph class {staged:?} of block {index} (untapped: {untapped}) has no certified layout")
             })
         };
@@ -2552,23 +2591,42 @@ mod state_shape_tests {
         let base = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 256, 18, bf16)),
+            pooled: None,
         };
         let different_page_rows = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 512, 18, bf16)),
+            pooled: None,
         };
         let different_span_limit = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 256, 32, bf16)),
+            pooled: None,
         };
         let different_codec = BlockStateShape {
             bank: None,
             history: Some((4096, 1024, 256, 18, f16)),
+            pooled: None,
+        };
+        let pooled_small = BlockStateShape {
+            pooled: Some(((16_384, 1024), Some((128, 128)))),
+            ..base.clone()
+        };
+        let pooled_large = BlockStateShape {
+            pooled: Some(((131_072, 1024), Some((128, 128)))),
+            ..base.clone()
+        };
+        let pooled_no_window = BlockStateShape {
+            pooled: Some(((16_384, 1024), None)),
+            ..base.clone()
         };
         assert_eq!(base, base.clone());
         assert_ne!(base, different_page_rows);
         assert_ne!(base, different_span_limit);
         assert_ne!(base, different_codec);
+        assert_ne!(base, pooled_small);
+        assert_ne!(pooled_small, pooled_large);
+        assert_ne!(pooled_small, pooled_no_window);
     }
 }
 
@@ -2597,6 +2655,7 @@ impl PreparedTargetGraphs {
                 picked: Vec::new(),
                 units: Vec::new(),
                 max_segments: 1,
+                media_mask: false,
                 region_bytes: 0,
             },
             windows: 0,

@@ -119,6 +119,8 @@ impl EntryTuning for StateSpaceProjectTuning {
                 ("GB", None),
                 ("KB", None),
                 ("VB", None),
+                ("IQB", None),
+                ("IKB", None),
             ],
         )?);
         statics.extend(InputForm::SINGLE.dimensions(shape.hidden));
@@ -192,6 +194,8 @@ impl EntryTuning for StateSpaceProjectTuning {
             gate_bound: &case.absent,
             key_bound: &case.absent,
             value_bound: &case.absent,
+            indexer_query_bound: &case.absent,
+            indexer_key_bound: &case.absent,
         }
     }
 

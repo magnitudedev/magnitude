@@ -52,9 +52,12 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
         { COMMON_CHAT_ROLE_SYSTEM,    "<|open|>message role=\"system\""           },
     };
 
-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -92,12 +95,28 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
         // so it must be consumed or the parse stays incomplete
         auto trailer = p.optional(p.literal(MSG_END)) + p.optional(p.literal(EOM_TOKEN));
 
-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+        auto rf_reasoning    = p.eps();
+        auto response_format = p.eps();
+        if (has_response_format) {
+            auto rf_think_body = extract_reasoning
+                ? p.reasoning(p.until_one_of({ THINK_END, RESP_START, TOOLS_START }))
+                : p.content(p.until_one_of({ THINK_END, RESP_START, TOOLS_START }));
+            rf_reasoning = p.optional(p.literal(THINK_START) + rf_think_body + p.literal(THINK_END));
+            response_format = p.rule("response-format",
+                p.literal(RESP_START) + p.space() +
+                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                p.space() + p.literal(RESP_END));
+        }
+
+        if (!has_tool_calls) {
+            if (has_response_format) {
+                return start + rf_reasoning + response_format + trailer + end;
+            }
             return start + reasoning + response + trailer + end;
         }
 
         auto tool_choices = p.choice();
-        foreach_function(inputs.tools, [&](const json & tool) {
+        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
             const auto & function = tool.at("function");
             std::string  name     = function.at("name");
             const json   schema   = common_chat_tool_parameters(function);
@@ -108,6 +127,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
             auto args = p.eps();
             if (schema.contains("properties") && !schema.at("properties").empty()) {
                 auto arg_choices = p.choice();
+                size_t param_index = 0;
                 for (const auto & prop : schema.at("properties").items()) {
                     const std::string & key = prop.key();
 
@@ -121,7 +141,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
                                                     p.tool_arg_value(p.until(ARG_END));
 
                     // skip the trailing type="..." attribute: anything up to <|sep|>
-                    arg_choices |= p.rule("kimi-k3-arg-" + name + "-" + key,
+                    arg_choices |= p.rule("kimi-k3-arg-" + std::to_string(tool_index) + "-" + std::to_string(param_index++),
                                           p.tool_arg(p.tool_arg_open(p.literal(ARG_START)) +
                                                      p.tool_arg_name(p.literal(key)) + p.literal("\"") +
                                                      p.until(SEP) + p.literal(SEP) + value +
@@ -135,8 +155,14 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
                                            p.until(SEP) + p.literal(SEP)) +
                                p.tool_args(args) + p.tool_close(p.literal(CALL_END)));
 
-            tool_choices |= p.rule("kimi-k3-tool-" + name, call);
+            tool_choices |= p.rule("kimi-k3-tool-" + std::to_string(tool_index), call);
         });
+
+        if (has_response_format && !require_tools) {
+            auto tools_body = p.trigger_rule("kimi-k3-tool-call",
+                p.literal(TOOLS_START) + p.one_or_more(tool_choices) + p.literal(TOOLS_END));
+            return start + rf_reasoning + (tools_body | response_format) + trailer + end;
+        }
 
         // all calls go inside one tools section, then the message is closed. the
         // message closer is part of the trigger rule, or else the lazy grammar
@@ -146,8 +172,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template & 
                                                     p.literal(TOOLS_END) + p.optional(p.literal(MSG_END)) +
                                                     p.optional(p.literal(EOM_TOKEN)));
 
-        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tools_section :
-                                                                              p.optional(tools_section);
+        auto tools = require_tools ? tools_section : p.optional(tools_section);
 
         return start + reasoning + p.text_before_calls(response, inputs.tool_choice) + tools + trailer + end;
     });

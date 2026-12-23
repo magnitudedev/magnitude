@@ -1,0 +1,1256 @@
+diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
+index 15671242a..12edf5b68 100644
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -37,6 +37,16 @@ static common_peg_parser tool_turn(const parser_build_context & ctx,
+     auto &     p             = ctx.p;
+     const bool require_tools = ctx.inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+ 
++    if (ctx.response_format.has_value()) {
++        // AUTO tools + response_format: reasoning (closed if opened, optional otherwise)
++        // followed by either >= 1 tool calls or the JSON response format, with no
++        // free-text preamble and no unclosed reasoning.
++        auto reasoning_part = (ctx.reasoning_opened && ctx.closed_reasoning_parser)
++            ? *ctx.closed_reasoning_parser
++            : ctx.reasoning_parser;
++        return reasoning_part + p.space() + (tool_calls | *ctx.response_format) + p.end();
++    }
++
+     if (!ctx.closed_reasoning_parser) {
+         auto content = p.text_before_calls(content_parser, ctx.inputs.tool_choice);
+         return content + tool_calls + p.end();
+@@ -140,16 +150,23 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+     auto parser = autoparser.build_parser(inputs, parser_generation_prompt, &unopened_rules);
+     data.parser = parser.save();
+ 
+-    // Build grammar if tools are present
+-    bool has_tools =
+-        autoparser.tools.format.mode != tool_format::NONE && inputs.tools.is_array() && !inputs.tools.empty();
++    // Build grammar when tools or response_format are active.
++    // A required tool choice on a template without tool support must not fall back
++    // to a response_format-only grammar.
++    bool has_tool_calls =
++        autoparser.tools.format.mode != tool_format::NONE &&
++        autoparser.jinja_caps.supports_tool_calls &&
++        inputs.tools.is_array() && !inputs.tools.empty() &&
++        inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+     std::string trigger_marker = !autoparser.tools.format.section_start.empty() ? autoparser.tools.format.section_start :
+                                                                                   autoparser.tools.format.per_call_start;
+ 
+-    bool has_response_format = !inputs.json_schema.empty() && inputs.json_schema.is_object();
+-    bool include_grammar = has_response_format || (has_tools &&
+-            ((inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO && !trigger_marker.empty()) ||
+-              inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED));
++    bool require_tools       = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    bool has_response_format = has_json_schema(inputs);
++    bool include_grammar     = !(require_tools && !has_tool_calls) && (
++        has_response_format ||
++        (has_tool_calls && ((inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO && !trigger_marker.empty()) ||
++                            require_tools)));
+ 
+     if (include_grammar) {
+         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
+@@ -210,29 +227,55 @@ common_peg_arena autoparser::build_parser(const generation_params &         inpu
+         ctx.content              = &content;
+         ctx.reasoning            = &reasoning;
+ 
++        // Tools render into the prompt either way; without a tool format the reply reads as content.
++        bool has_tool_calls      = inputs.tools.is_array() && !inputs.tools.empty() &&
++                                   tools.format.mode != tool_format::NONE &&
++                                   jinja_caps.supports_tool_calls &&
++                                   inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++        bool require_tools       = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++        bool has_response_format = has_json_schema(inputs);
++        bool pure_content        = reasoning.mode == reasoning_mode::NONE || reasoning_closed_in_prefix;
++        bool is_tool_turn        = false;
++
++        ctx.trim_reasoning_end = has_response_format || (has_tool_calls && require_tools);
++
+         // Build reasoning parser
+         ctx.reasoning_parser = reasoning.build_parser(ctx);
+ 
+         auto parser = p.eps();
+ 
+-        // Tools render into the prompt either way; without a tool format the reply reads as content.
+-        bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty() && tools.format.mode != tool_format::NONE;
+-        bool has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+-        bool pure_content        = reasoning.mode == reasoning_mode::NONE || reasoning_closed_in_prefix;
+-        bool is_tool_turn        = false;
+-
+-        if (has_response_format) {
++        if (has_tool_calls) {
++            if (has_response_format && !require_tools) {
++                auto rf_value = p.rule("response-format",
++                    p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++                auto fenced_rf = p.literal("```json") + p.space() + rf_value + p.space() + p.literal("```") + p.space();
++                auto plain_rf  = rf_value + p.space();
++                const std::string trigger_marker = !tools.format.section_start.empty()
++                    ? tools.format.section_start
++                    : tools.format.per_call_start;
++                if (tools.format.mode == tool_format::JSON_NATIVE && trigger_marker.empty()) {
++                    // Bare-JSON tool calls open with '{' or '[' just like plain JSON output;
++                    // fence the response_format branch so the two branches have disjoint
++                    // prefixes in GBNF and never retract published output while streaming.
++                    ctx.response_format = fenced_rf;
++                } else if (trigger_marker.rfind("```", 0) == 0) {
++                    ctx.response_format = plain_rf;
++                } else {
++                    ctx.response_format = fenced_rf | plain_rf;
++                }
++            }
++            parser = tools.build_parser(ctx);
++            pure_content = false;
++            is_tool_turn = true;
++        } else if (has_response_format && !require_tools) {
+             auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+             auto reasoning_part  = ctx.reasoning_opened && ctx.closed_reasoning_parser
+                 ? *ctx.closed_reasoning_parser : ctx.reasoning_parser;
+             parser = reasoning_part + p.space() + p.choice({
+-                p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
+-                p.space() + response_format  + p.space()
++                p.literal("```json") + p.space() + response_format + p.space() + p.literal("```") + p.space(),
++                response_format + p.space()
+             }) + p.end();
+             pure_content = false;
+-        } else if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && jinja_caps.supports_tool_calls) {
+-            parser = tools.build_parser(ctx);
+-            pure_content = false;
+             is_tool_turn = true;
+         } else {
+             parser = content.build_parser(ctx);
+@@ -255,7 +298,9 @@ common_peg_parser analyze_reasoning::build_parser(parser_build_context & ctx) co
+ 
+     if (mode == reasoning_mode::TAG_BASED || mode == reasoning_mode::TOOLS_ONLY) {
+         if (!end.empty()) {
+-            auto text = p.reasoning(p.until(trim_whitespace(end)));
++            const std::string trimmed_end = trim_whitespace(end);
++            auto text      = p.reasoning(p.until(trimmed_end));
++            auto close_tag = ctx.trim_reasoning_end ? p.literal(trimmed_end) : p.optspace(end);
+             const std::string trimmed_start = trim_whitespace(start);
+             if (!trimmed_start.empty()) {
+                 // Keep any optional trailing whitespace from `start`, never leading
+@@ -267,13 +312,13 @@ common_peg_parser analyze_reasoning::build_parser(parser_build_context & ctx) co
+                     start_no_leading.erase(start_no_leading.begin());
+                 }
+                 auto open   = p.optspace(start_no_leading);
+-                auto closed = p.rule("reasoning-block", open + text + p.optspace(end));
++                auto closed = p.rule("reasoning-block", open + text + close_tag);
+                 ctx.closed_reasoning_parser   = closed;
+                 ctx.unclosed_reasoning_parser = open + text + p.end();
+                 return p.optional(closed);
+             }
+             // Delimiter-style (empty start)
+-            auto closed = p.rule("reasoning-block", text + p.optspace(end));
++            auto closed = p.rule("reasoning-block", text + close_tag);
+             ctx.closed_reasoning_parser   = closed;
+             ctx.unclosed_reasoning_parser = text + p.end();
+             return p.optional(closed);
+@@ -334,6 +379,7 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
+         args_field = format.function_field + "." + args_field;
+     }
+ 
++    const bool require_call = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED || ctx.response_format.has_value();
+     auto tools_parser = p.eps();
+     if (format.section_start.empty() && !format.per_call_start.empty()) {
+         auto single_tool_parser = p.standard_json_tools(
+@@ -344,12 +390,11 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
+         // one_or_more fails at EOF and accidentally requires tools for auto.
+         auto calls = inputs.parallel_tool_calls ? p.one_or_more(single_tool_parser + p.space())
+                                                 : single_tool_parser + p.space();
+-        tools_parser = p.trigger_rule("tool-calls", inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED
+-            ? calls : p.optional(calls));
++        tools_parser = p.trigger_rule("tool-calls", require_call ? calls : p.optional(calls));
+     } else {
+         tools_parser = p.standard_json_tools(
+             format.section_start, format.section_end, inputs.tools, inputs.parallel_tool_calls,
+-            inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED, name_field, args_field, format.tools_array_wrapped,
++            require_call, name_field, args_field, format.tools_array_wrapped,
+             format.fun_name_is_key, format.id_field, format.gen_id_field, format.parameter_order, format.openai_wrapper_trigger);
+     }
+ 
+@@ -486,7 +531,7 @@ common_peg_parser analyze_tools::build_tagged_turn(parser_build_context & ctx, c
+     auto &       p      = ctx.p;
+     const auto & inputs = ctx.inputs;
+ 
+-    if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++    if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED && !ctx.response_format.has_value()) {
+         tool_calls = p.optional(tool_calls);
+     }
+ 
+diff --git a/common/chat-auto-parser.h b/common/chat-auto-parser.h
+index 388fb3919..592df85ed 100644
+--- a/common/chat-auto-parser.h
++++ b/common/chat-auto-parser.h
+@@ -242,6 +242,14 @@ struct parser_build_context {
+     std::vector<unopened_text_rule> * unopened_rules       = nullptr;
+     bool                              extracting_reasoning = false;
+     bool                              reasoning_opened     = false;
++    // Omit trailing optspace on the closing reasoning delimiter when the caller
++    // places a single `p.space()` right after reasoning (e.g. response_format or
++    // required tool calls), preventing adjacent whitespace ambiguity in GBNF.
++    bool                              trim_reasoning_end   = false;
++    // When set on a tool turn (`tool_choice == AUTO` + `json_schema`), the turn
++    // ends with either >= 1 tool calls or this structured JSON response (with no
++    // free-text preamble and no unclosed reasoning).
++    std::optional<common_peg_parser>  response_format;
+     const analyze_reasoning *         reasoning            = nullptr;
+     const analyze_content *           content              = nullptr;
+ 
+diff --git a/common/chat-peg-parser.cpp b/common/chat-peg-parser.cpp
+index 223383c9d..5a7db0e07 100644
+--- a/common/chat-peg-parser.cpp
++++ b/common/chat-peg-parser.cpp
+@@ -950,8 +950,10 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
+         tool_calls = literal("[") + space() + tool_calls + space() + literal("]");
+     }
+ 
+-    auto section =
+-        trigger_rule("tool-call", literal(section_start) + space() + tool_calls + space() + literal(section_end));
++    auto section_body = section_start.empty()
++        ? tool_calls + space() + literal(section_end)
++        : literal(section_start) + space() + tool_calls + space() + literal(section_end);
++    auto section = trigger_rule("tool-call", section_body);
+ 
+     return force_tool_calls ? section : optional(section);
+ }
+diff --git a/common/parsers/cohere2moe.cpp b/common/parsers/cohere2moe.cpp
+index a0e3a92d1..1916f8298 100644
+--- a/common/parsers/cohere2moe.cpp
++++ b/common/parsers/cohere2moe.cpp
+@@ -63,7 +63,7 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
+     };
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
++    auto has_response_format = has_json_schema(inputs);
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+ 
+@@ -123,7 +123,7 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
+         // Content and tool calls are mutually exclusive in this format.
+         common_peg_parser body = require_tools ? tool_calls : p.choice({ tool_calls, text_content });
+         auto turn = reasoning + body + p.optional(p.literal(TURN_END));
+-        if (extract_reasoning && !require_tools) {
++        if (extract_reasoning && !require_tools && !has_response_format) {
+             // Reasoning that never closes ends with the output. It is read
+             // first: the turn would otherwise refuse it for want of a body.
+             auto unclosed = p.literal(THINK_START) + reasoning_text + end;
+diff --git a/common/parsers/deepseek.cpp b/common/parsers/deepseek.cpp
+index b4e6f0577..a12486fe0 100644
+--- a/common/parsers/deepseek.cpp
++++ b/common/parsers/deepseek.cpp
+@@ -86,12 +86,14 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+     }
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
++    auto has_response_format = has_json_schema(inputs);
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    bool has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    bool require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     std::optional<json> additional_context;
+-    if (is_v4 && has_response_format) {
++    if (is_v4 && has_response_format && !require_tools) {
+         additional_context = json{ { "response_format", inputs.json_schema } };
+     }
+ 
+@@ -153,8 +155,6 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         data.prompt += data.generation_prompt;
+     }
+ 
+-    bool require_tools   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+-    bool has_tool_calls = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+     const bool thinking = extract_reasoning && inputs.enable_thinking.value_or(true);
+     const bool opened   = thinking &&
+         data.generation_prompt.compare(opener.size(), THINK_START.size(), THINK_START) == 0;
+@@ -257,12 +257,24 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+                 : p.optional(p.rule("reasoning-block", p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END)));
+         }
+ 
+-        if (has_response_format) {
++        if (has_response_format && !require_tools) {
+             auto response_format = p.rule("response-format",
+                 p.literal("```json") + p.space() +
+                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                 p.space() + p.literal("```"));
+-            return generation_prompt + reasoning + response_format + end;
++            if (!has_tool_calls) {
++                auto rf_reasoning = opened
++                    ? p.rule("reasoning-block", THINK_START + thought_text + THINK_END)
++                    : reasoning;
++                return generation_prompt + rf_reasoning + p.space() + response_format + end;
++            }
++            if (opened) {
++                auto reasoning_text  = p.reasoning(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START, THINK_END }));
++                auto after_reasoning = (THINK_END + p.space() + (obligatory_tool_calls | response_format))
++                                     | (p.optional(p.literal(TC_SEPARATOR)) + obligatory_tool_calls);
++                return generation_prompt + THINK_START + reasoning_text + after_reasoning + end;
++            }
++            return generation_prompt + reasoning + p.space() + (obligatory_tool_calls | response_format) + end;
+         }
+ 
+         if (!has_tool_calls) {
+diff --git a/common/parsers/ergo.cpp b/common/parsers/ergo.cpp
+index a05cef7f1..6f22823c7 100644
+--- a/common/parsers/ergo.cpp
++++ b/common/parsers/ergo.cpp
+@@ -49,9 +49,11 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &
+     };
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+@@ -95,15 +97,18 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &
+                 return generation_prompt + thinking + body + end_turn;
+             };
+ 
++            auto response_json = p.eps();
+             if (has_response_format) {
+-                auto response = p.rule("response-format",
+-                    p.space() +
++                response_json = p.rule("response-format",
+                     p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                     p.space());
+-                return wrap_with_reasoning(response, /* allow_unclosed = */ false);
+             }
+ 
+-            if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++            if (has_response_format && !has_tool_calls) {
++                return wrap_with_reasoning(p.space() + response_json, /* allow_unclosed = */ false);
++            }
++
++            if (has_tool_calls) {
+                 auto tool_choice = p.choice();
+                 foreach_function(inputs.tools, [&](const json & tool) {
+                     const auto &      function = tool.at("function");
+@@ -124,8 +129,14 @@ common_chat_params common_chat_params_init_ergo(const common_chat_template &
+                     tool_choice |= p.rule("tool-" + name, tool_parser);
+                 });
+ 
+-                const int min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+                 const int max_calls = inputs.parallel_tool_calls ? -1 : 1;
++                if (has_response_format && !require_tools) {
++                    auto required_calls = p.trigger_rule("tool-call",
++                        p.repeat(tool_choice + p.space(), 1, max_calls));
++                    return wrap_with_reasoning(p.space() + (required_calls | response_json), /* allow_unclosed = */ false);
++                }
++
++                const int min_calls = require_tools ? 1 : 0;
+                 auto tool_calls     = p.trigger_rule("tool-call",
+                     p.repeat(tool_choice + p.space(), min_calls, max_calls));
+                 auto content        = p.rule("content-text",
+diff --git a/common/parsers/functionary-v3-2.cpp b/common/parsers/functionary-v3-2.cpp
+index 9a75f8236..509d417fb 100644
+--- a/common/parsers/functionary-v3-2.cpp
++++ b/common/parsers/functionary-v3-2.cpp
+@@ -13,8 +13,11 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
+         ">>>all",
+     };
+ 
+-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+@@ -36,8 +39,17 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
+         auto content_until_end  = p.literal("all\n") + p.content(p.rest());
+         auto generation_prompt  = p.literal("<|start_header_id|>assistant<|end_header_id|>\n\n>>>");
+ 
+-        // If no tools or tool_choice is NONE, just parse content
+-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
++        auto response_format = p.eps();
++        if (has_response_format) {
++            response_format = p.rule("response-format",
++                p.literal("all\n") + p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++        }
++
++        // If no tools or tool_choice is NONE, parse content or response_format
++        if (!has_tool_calls) {
++            if (has_response_format) {
++                return generation_prompt + response_format + p.end();
++            }
+             // When no tools, just match the prefix and capture everything after
+             return generation_prompt + content_until_end + p.end();
+         }
+@@ -59,14 +71,17 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
+         });
+ 
+         auto content_only = content_until_end;
+-        auto tools_only = p.trigger_rule("tools", p.one_or_more(tool_choice));
++        auto req_tools = p.trigger_rule("tools", inputs.parallel_tool_calls ? p.one_or_more(tool_choice) : tool_choice);
++        auto tools_only = p.trigger_rule("tools-any", p.one_or_more(tool_choice));
+         auto content_and_tools = content_until_tool + tools_only;
+ 
+         auto ret = p.eps();
+-        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++        if (require_tools) {
+             // A required call opens the turn: content before it would leave
+             // the model free to answer in text that can never end.
+-            ret = tools_only + p.end();
++            ret = req_tools + p.end();
++        } else if (has_response_format) {
++            ret = (req_tools | response_format) + p.end();
+         } else if (inputs.parallel_tool_calls) {
+             ret = p.choice({ content_and_tools, content_only, tools_only }) + p.end();
+         } else {
+diff --git a/common/parsers/gemma4.cpp b/common/parsers/gemma4.cpp
+index 8f6fc1d26..80b7c778a 100644
+--- a/common/parsers/gemma4.cpp
++++ b/common/parsers/gemma4.cpp
+@@ -420,10 +420,12 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+     }
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    auto include_grammar     = has_response_format || has_tool_calls;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto callable            = !has_response_format && has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto callable            = has_tool_calls;
+ 
+     common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
+     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+@@ -448,14 +450,15 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+         auto consume_empty_channels = p.gbnf(p.zero_or_more(p.literal("<|channel>") + p.negate(p.literal("thought"))), "");
+         auto thought = (p.peek(p.literal("<|channel>")) + consume_empty_channels + p.ref("thought")) | p.negate(p.literal("<|channel>"));
+ 
+-        if (has_response_format) {
+-            auto response_format = p.literal("```json") <<
++        if (has_response_format && !has_tool_calls) {
++            auto response_format = p.rule("response-format",
++                p.literal("```json") <<
+                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
+-                p.literal("```");
+-            return start + p.optional(thought) + response_format;
++                p.literal("```"));
++            return start + p.gbnf(p.optional(thought), "thought?") + p.space() + response_format;
+         }
+ 
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        if (has_tool_calls) {
+             // Gemma4 tool calling syntax
+             // Rules should match traversal logic in gemma4_to_json()
+             p.rule("gemma4-string-content", p.until("<|\"|>"));
+@@ -508,6 +511,34 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &
+                 })));
+             });
+ 
++            if (require_tools || has_response_format) {
++                auto tool_call = p.trigger_rule("tool-call", p.repeat(
++                    "<|tool_call>call:" + tool_choice + "<tool_call|>",
++                    /* min = */ 1,
++                    /* max = */ inputs.parallel_tool_calls ? -1 : 1
++                ));
++                auto thought_body = p.rule("thought-text", p.until_one_of({"<channel|>", "<|tool_call>"}));
++                auto after_closed = p.space() + tool_call;
++                std::string after_closed_gbnf = "space tool-call";
++                if (!require_tools) {
++                    auto response_format = p.rule("response-format",
++                        p.literal("```json") <<
++                        p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
++                        p.literal("```"));
++                    after_closed      = p.space() + (tool_call | response_format);
++                    after_closed_gbnf = "space (tool-call | response-format)";
++                }
++                auto thought_turn = extract_reasoning
++                    ? (p.literal("<|channel>thought") + p.space() + p.reasoning(thought_body) +
++                       ((p.literal("<channel|>") + after_closed) | (p.peek(p.literal("<|tool_call>")) + tool_call)))
++                    : ((p.content(p.literal("<|channel>thought") + p.space() + thought_body + p.literal("<channel|>")) + after_closed) |
++                       (p.content(p.literal("<|channel>thought") + p.space() + thought_body) + p.peek(p.literal("<|tool_call>")) + tool_call));
++                auto body = (p.peek(p.literal("<|channel>")) + consume_empty_channels + thought_turn) | after_closed;
++                return start + p.gbnf(body,
++                    "(\"<|channel>thought\" space thought-text (\"<channel|>\" " + after_closed_gbnf + " | tool-call)"
++                    " | " + after_closed_gbnf + ")");
++            }
++
+             auto tool_call = p.trigger_rule("tool-call", p.repeat(
+                 "<|tool_call>call:" + tool_choice + "<tool_call|>",
+                 /* min = */ inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0,
+diff --git a/common/parsers/gigachat-v3.cpp b/common/parsers/gigachat-v3.cpp
+index 1d6c29f94..4a459f3d4 100644
+--- a/common/parsers/gigachat-v3.cpp
++++ b/common/parsers/gigachat-v3.cpp
+@@ -22,14 +22,23 @@ common_chat_params common_chat_params_init_gigachat_v3(
+         data.prompt += data.generation_prompt;
+     }
+ 
+-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    auto include_grammar     = has_response_format || has_tool_calls;
+     const auto *tool_call_start_prefix = "<|message_sep|>\n\nfunction call<|role_sep|>\n";
+ 
+     common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
+     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
++        auto response_format = p.eps();
++        if (has_response_format) {
++            response_format = p.rule("response-format",
++                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++        }
++
+         auto ret = p.eps();
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        if (has_tool_calls) {
+             // Build a choice of all available tools
+             auto tool_choice = p.choice();
+             for (const auto & tool : inputs.tools) {
+@@ -46,12 +55,20 @@ common_chat_params common_chat_params_init_gigachat_v3(
+             }
+ 
+             // Define the tool call structure
+-            auto min_calls = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+             auto max_calls = 1; // parallel toolcalls are not supported
+             auto tool_call = p.rule("tool-call", p.literal(tool_call_start_prefix) + tool_choice);
+-            auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ min_calls, /* max = */ max_calls));
+-
+-            ret = p.text_before_calls(p.content(p.until("<|message_sep|>\n\n")), inputs.tool_choice) << tool_calls;
++            if (require_tools) {
++                auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ 1, /* max = */ max_calls));
++                ret = p.space() + tool_calls + p.end();
++            } else if (has_response_format) {
++                auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ 1, /* max = */ max_calls));
++                ret = p.space() + (tool_calls | response_format) + p.end();
++            } else {
++                auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ 0, /* max = */ max_calls));
++                ret = p.text_before_calls(p.content(p.until("<|message_sep|>\n\n")), inputs.tool_choice) << tool_calls;
++            }
++        } else if (has_response_format) {
++            ret = p.space() + response_format + p.end();
+         } else {
+             // Content only parser
+             include_grammar = false;
+diff --git a/common/parsers/gpt-oss.cpp b/common/parsers/gpt-oss.cpp
+index f6f910e91..bc6012cc7 100644
+--- a/common/parsers/gpt-oss.cpp
++++ b/common/parsers/gpt-oss.cpp
+@@ -65,8 +65,10 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+     }
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    auto include_grammar     = has_response_format || has_tool_calls;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+ 
+     common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
+@@ -98,16 +100,19 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+ 
+         auto any = p.rule("any", preamble | analysis);
+ 
++        auto response_format = p.eps();
+         if (has_response_format) {
+             auto constraint = p.optional(p.space() + p.optional(p.literal("<|constrain|>")) + constrain_type);
+-            auto response_format = p.rule("response-format",
++            response_format = p.rule("response-format",
+                 p.literal("<|channel|>final") + constraint + p.literal("<|message|>") +
+                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++        }
+ 
++        if (has_response_format && !has_tool_calls) {
+             return p.zero_or_more(start + analysis) + start + response_format;
+         }
+ 
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        if (has_tool_calls) {
+             auto tool_choice = p.choice();
+ 
+             foreach_function(inputs.tools, [&](const json & tool) {
+@@ -132,8 +137,14 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+ 
+             auto tool_call  = p.trigger_rule("tool-call", tool_choice);
+ 
+-            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-                return p.zero_or_more(start + any) + start + tool_call;
++            if (require_tools) {
++                return p.zero_or_more(start + (has_response_format ? analysis : any)) + start + tool_call;
++            }
++
++            if (has_response_format) {
++                // Exclude commentary preambles (which emit free text into content) and
++                // unclosed analysis so the turn ends with either a tool call or valid JSON.
++                return p.zero_or_more(start + analysis) + start + (tool_call | response_format);
+             }
+ 
+             if (extract_reasoning) {
+diff --git a/common/parsers/inkling2.cpp b/common/parsers/inkling2.cpp
+index bf35c92ad..b37a1c1da 100644
+--- a/common/parsers/inkling2.cpp
++++ b/common/parsers/inkling2.cpp
+@@ -30,9 +30,11 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
+     const std::string END_SAMPLING = "<|content_model_end_sampling|>";
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     // Ensure historical tool call arguments are parsed JSON objects (the
+     // template rejects strings), then let the shared image-marker renderer
+@@ -123,18 +125,22 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
+ 
+             auto unclosed_thinking = p.literal(MODEL_ROLE + THINKING) + reasoning_text + p.end();
+ 
++            auto response_text = p.eps();
+             if (has_response_format) {
+-                auto response_text = p.rule("response-format",
++                response_text = p.rule("response-format",
+                     p.literal(MODEL_ROLE + TEXT) +
+                     p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                     p.literal(END_MSG));
++            }
++
++            if (has_response_format && !has_tool_calls) {
+                 return p.zero_or_more(thinking) + response_text + end_turn;
+             }
+ 
+             auto final_msg = p.rule("final",
+                 p.literal(MODEL_ROLE + TEXT) + p.content(p.until(END_MSG)));
+ 
+-            if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++            if (has_tool_calls) {
+                 auto tool_choice = p.choice();
+                 foreach_function(inputs.tools, [&](const json & tool) {
+                     const auto &      function  = tool.at("function");
+@@ -158,10 +164,14 @@ common_chat_params common_chat_params_init_inkling2(const common_chat_template &
+                 auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+                 auto tool_calls = p.trigger_rule("tool-call", p.repeat(tool_choice, 1, max_calls));
+ 
+-                if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++                if (require_tools) {
+                     return p.zero_or_more(thinking) + tool_calls + end_turn;
+                 }
+ 
++                if (has_response_format) {
++                    return p.zero_or_more(thinking) + (tool_calls | response_text) + end_turn;
++                }
++
+                 auto text_and_opt_calls = final_msg + p.optional(p.literal(END_MSG) + p.optional(tool_calls)) + end_turn;
+                 if (extract_reasoning) {
+                     return p.zero_or_more(thinking) + ((tool_calls + end_turn) | text_and_opt_calls | unclosed_thinking);
+diff --git a/common/parsers/kimi-k2.cpp b/common/parsers/kimi-k2.cpp
+index ba25fb968..83813507f 100644
+--- a/common/parsers/kimi-k2.cpp
++++ b/common/parsers/kimi-k2.cpp
+@@ -21,9 +21,12 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+         "</think>",
+     };
+ 
+-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     const std::string SECTION_BEGIN = "<|tool_calls_section_begin|>";
+     const std::string SECTION_END   = "<|tool_calls_section_end|>";
+@@ -72,8 +75,20 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+         auto generation_prompt = p.literal(GEN_PROMPT);
+ 
+ 
+-        // Content only parser (no tools)
+-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
++        auto response_format = p.eps();
++        if (has_response_format) {
++            response_format = p.rule("response-format",
++                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++        }
++
++        // Content / response-format only parser (no callable tools)
++        if (!has_tool_calls) {
++            if (has_response_format) {
++                auto closed_reasoning = extract_reasoning
++                    ? p.optional(p.rule("reasoning-block", THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END))
++                    : p.eps();
++                return generation_prompt + closed_reasoning + p.space() + response_format + end;
++            }
+             return generation_prompt + reasoning + p.content(p.rest()) + end;
+         }
+ 
+@@ -99,9 +114,23 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+         });
+ 
+         // Tool calls section: <|tool_calls_section_begin|> tool_calls <|tool_calls_section_end|>
+-        auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+         auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+         auto section_end = p.optional(p.literal(SECTION_END));
++        if (has_response_format && !require_tools) {
++            auto required_calls = p.trigger_rule("tool-call", p.choice({
++                p.literal(SECTION_BEGIN) + p.repeat(CALL_BEGIN + tool_choice, 1, max_calls) + section_end,
++                p.repeat(CALL_BEGIN + tool_choice, 1, max_calls) + section_end,
++            }));
++            auto body = p.space() + (required_calls | response_format);
++            if (!extract_reasoning) {
++                return generation_prompt + body + end;
++            }
++            auto after_thought = (THINK_END + body) | required_calls;
++            auto thought = THINK_START + p.reasoning(p.until_one_of({ THINK_END, SECTION_BEGIN, CALL_BEGIN })) + after_thought;
++            return generation_prompt + (thought | body) + end;
++        }
++
++        auto min_calls  = require_tools ? 1 : 0;
+         // Use trigger_rule so grammar generator knows where to start generating rules
+         auto tool_calls = p.rule("tool-calls",
+             p.optional(p.literal(SECTION_BEGIN)) +
+diff --git a/common/parsers/kimi-k3.cpp b/common/parsers/kimi-k3.cpp
+index 1ad0d9e0a..69fde67fd 100644
+--- a/common/parsers/kimi-k3.cpp
++++ b/common/parsers/kimi-k3.cpp
+@@ -52,9 +52,12 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|open|>message role=\"system\""           },
+     };
+ 
+-    auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar   = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+@@ -92,7 +95,23 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+         // so it must be consumed or the parse stays incomplete
+         auto trailer = p.optional(p.literal(MSG_END)) + p.optional(p.literal(EOM_TOKEN));
+ 
+-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
++        auto rf_reasoning    = p.eps();
++        auto response_format = p.eps();
++        if (has_response_format) {
++            auto rf_think_body = extract_reasoning
++                ? p.reasoning(p.until_one_of({ THINK_END, RESP_START, TOOLS_START }))
++                : p.content(p.until_one_of({ THINK_END, RESP_START, TOOLS_START }));
++            rf_reasoning = p.optional(p.literal(THINK_START) + rf_think_body + p.literal(THINK_END));
++            response_format = p.rule("response-format",
++                p.literal(RESP_START) + p.space() +
++                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
++                p.space() + p.literal(RESP_END));
++        }
++
++        if (!has_tool_calls) {
++            if (has_response_format) {
++                return start + rf_reasoning + response_format + trailer + end;
++            }
+             return start + reasoning + response + trailer + end;
+         }
+ 
+@@ -138,6 +157,12 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+             tool_choices |= p.rule("kimi-k3-tool-" + name, call);
+         });
+ 
++        if (has_response_format && !require_tools) {
++            auto tools_body = p.trigger_rule("kimi-k3-tool-call",
++                p.literal(TOOLS_START) + p.one_or_more(tool_choices) + p.literal(TOOLS_END));
++            return start + rf_reasoning + (tools_body | response_format) + trailer + end;
++        }
++
+         // all calls go inside one tools section, then the message is closed. the
+         // message closer is part of the trigger rule, or else the lazy grammar
+         // rejects it once tool calls have started
+@@ -146,8 +171,7 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+                                                     p.literal(TOOLS_END) + p.optional(p.literal(MSG_END)) +
+                                                     p.optional(p.literal(EOM_TOKEN)));
+ 
+-        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tools_section :
+-                                                                              p.optional(tools_section);
++        auto tools = require_tools ? tools_section : p.optional(tools_section);
+ 
+         return start + reasoning + p.text_before_calls(response, inputs.tool_choice) + tools + trailer + end;
+     });
+diff --git a/common/parsers/lfm2.cpp b/common/parsers/lfm2.cpp
+index c645b59bc..28b5b965f 100644
+--- a/common/parsers/lfm2.cpp
++++ b/common/parsers/lfm2.cpp
+@@ -58,9 +58,11 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+     }
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+     auto extract_reasoning   = supports_reasoning && inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar   = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+@@ -103,10 +105,15 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+             reasoning      = p.optional(p.rule("reasoning-block", THINK_START + reasoning_text + THINK_END));
+         }
+ 
+-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
++        auto response_format = p.eps();
++        if (has_response_format) {
++            response_format = p.rule("response-format",
++                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++        }
++
++        if (!has_tool_calls) {
+             if (has_response_format) {
+-                auto response_format = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+-                return generation_prompt + reasoning + response_format + end;
++                return generation_prompt + reasoning + p.space() + response_format + end;
+             }
+             return generation_prompt + reasoning + p.content(p.rest()) + end;
+         }
+@@ -118,14 +125,18 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+             )
+         );
+ 
++        if (has_response_format && !require_tools) {
++            return generation_prompt + reasoning + p.space() + (tool_calls | response_format) + end;
++        }
++
+         // The whole completion is constrained: under auto, a turn may end without a call.
+-        if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++        if (!require_tools) {
+             tool_calls = p.optional(tool_calls);
+         }
+ 
+         auto content = p.text_before_calls(p.rule("content-text", p.content(p.until(TOOL_CALL_START))), inputs.tool_choice);
+         auto preamble = reasoning + content;
+-        if (extract_reasoning && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++        if (extract_reasoning && !require_tools) {
+             // Text beginning with <think> reads as reasoning whenever it can, so
+             // content that no reasoning precedes never begins with it.
+             preamble = p.gbnf(preamble, "(reasoning-block content-text | " + UNTHOUGHT_TEXT + ")");
+@@ -144,8 +155,7 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
+         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
+-            if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
+-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED && extract_reasoning) {
++            if (!has_response_format && has_tool_calls && !require_tools && extract_reasoning) {
+                 unopened_text_grammar(builder, UNTHOUGHT_TEXT, THINK_START, TOOL_CALL_START, false);
+             }
+         });
+diff --git a/common/parsers/minicpm5.cpp b/common/parsers/minicpm5.cpp
+index 86a1db7e9..dcd4b28af 100644
+--- a/common/parsers/minicpm5.cpp
++++ b/common/parsers/minicpm5.cpp
+@@ -35,9 +35,11 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+     };
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+@@ -61,12 +63,18 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+             reasoning      = p.optional(p.rule("reasoning-block", ("<think>" << reasoning_text << "</think>") + p.space()));
+         }
+ 
+-        // Response format parser
++        auto response_format = p.eps();
+         if (has_response_format) {
+-            return generation_prompt + reasoning + p.content(p.schema(p.json(), "response-format", inputs.json_schema));
++            response_format = p.rule("response-format-block",
++                p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
+         }
+ 
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        // Standalone response format parser
++        if (has_response_format && !has_tool_calls) {
++            return generation_prompt + reasoning + response_format + p.end();
++        }
++
++        if (has_tool_calls) {
+             // CDATA lets a value carry characters that would otherwise close the tag (e.g.
+             // </param>); capture the inner text only, excluding the CDATA markers.
+             auto string_value = p.choice({
+@@ -115,14 +123,17 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+ 
+             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+             auto tool_calls = p.trigger_rule("tool-call", p.repeat(tool_choice + p.space(), 1, max_calls));
++            if (has_response_format && !require_tools) {
++                return generation_prompt + reasoning + (tool_calls | response_format) + p.end();
++            }
+             // The whole completion is constrained: under auto, a turn may end without a call.
+-            if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++            if (!require_tools) {
+                 tool_calls = p.optional(tool_calls);
+             }
+ 
+             auto content = p.text_before_calls(p.rule("content-text", p.content(p.until("<function"))), inputs.tool_choice);
+             auto preamble = reasoning + content;
+-            if (extract_reasoning && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++            if (extract_reasoning && !require_tools) {
+                 // Text beginning with <think> reads as reasoning whenever it can, so
+                 // content that no reasoning precedes never begins with it.
+                 preamble = p.gbnf(preamble, "(reasoning-block content-text | " + MINICPM5_UNTHOUGHT_TEXT + ")");
+@@ -144,9 +155,9 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
+         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
+-            if (!has_response_format && has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++            if (has_tool_calls) {
+                 unopened_text_grammar(builder, MINICPM5_RAW_VALUE, "<![CDATA[", "</param>", true);
+-                if (extract_reasoning && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++                if (!has_response_format && extract_reasoning && !require_tools) {
+                     unopened_text_grammar(builder, MINICPM5_UNTHOUGHT_TEXT, "<think>", "<function", false);
+                 }
+             }
+diff --git a/common/parsers/minimax-m3.cpp b/common/parsers/minimax-m3.cpp
+index 893cdae41..6e1e4b313 100644
+--- a/common/parsers/minimax-m3.cpp
++++ b/common/parsers/minimax-m3.cpp
+@@ -40,9 +40,10 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+     };
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     const std::string GEN_PROMPT = data.generation_prompt;
+     const auto think_pos         = GEN_PROMPT.rfind(THINK_START);
+@@ -51,7 +52,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+         thinking &&
+         think_pos != std::string::npos &&
+         GEN_PROMPT.find(THINK_END, think_pos + THINK_START.size()) == std::string::npos;
+-    const bool require_tools     = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    const bool require_tools     = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+ 
+     using mm3 = common_chat_peg_minimax_m3_mapper;
+ 
+@@ -89,15 +90,19 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+             reasoning = p.optional(p.choice({ block, p.literal(THINK_END) }));
+         }
+ 
++        auto response_format = p.eps();
+         if (has_response_format) {
+-            auto response_format = p.rule("response-format",
++            response_format = p.rule("response-format",
+                 p.literal("```json") + p.space() +
+                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
+                 p.space() + p.literal("```"));
+-            return generation_prompt + (thinking_opened ? block : reasoning) + response_format + end;
+         }
+ 
+-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
++        if (has_response_format && !has_tool_calls) {
++            return generation_prompt + (thinking_opened ? block : reasoning) + p.space() + response_format + end;
++        }
++
++        if (!has_tool_calls) {
+             return generation_prompt + reasoning + p.content(p.rest()) + end;
+         }
+ 
+@@ -220,6 +225,10 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+                 p.literal(FC_START) + p.space() + tool_choice + p.space() + p.literal(FC_END));
+         }
+ 
++        if (has_response_format && !require_tools) {
++            return generation_prompt + (thinking_opened ? block : reasoning) + p.space() + (tool_calls | response_format) + end;
++        }
++
+         if (!require_tools) {
+             tool_calls = p.optional(tool_calls);
+         }
+@@ -256,8 +265,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
+         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
+-            if (!has_response_format && has_tools &&
+-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
++            if (!has_response_format && has_tool_calls &&
+                 !require_tools && extract_reasoning && !thinking_opened) {
+                 unopened_text_grammar(builder, MINIMAX_M3_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
+             }
+diff --git a/common/parsers/ministral3.cpp b/common/parsers/ministral3.cpp
+index 43a28331c..61898cbca 100644
+--- a/common/parsers/ministral3.cpp
++++ b/common/parsers/ministral3.cpp
+@@ -46,9 +46,11 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+     }
+ 
+     auto has_tools            = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format  = inputs.json_schema.is_object() && !inputs.json_schema.empty();
++    auto has_response_format  = has_json_schema(inputs);
++    auto has_tool_calls       = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools        = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar      = true;
++    auto include_grammar      = has_response_format || has_tool_calls;
+ 
+     data.supports_thinking  = true;
+     data.thinking_start_tag = "[THINK]";
+@@ -85,14 +87,20 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+             reasoning      = p.optional(p.rule("reasoning-block", ("[THINK]" + reasoning_text + "[/THINK]") + p.space()));
+         }
+ 
+-        // Response format parser
++        auto response_format = p.eps();
+         if (has_response_format) {
+             // Ministral wants to emit json surrounded by code fences
+-            return generation_prompt + (reasoning << "```json" << p.content(p.schema(p.json(), "response-format", inputs.json_schema)) << "```");
++            response_format = p.rule("response-format-block",
++                p.literal("```json") << p.content(p.schema(p.json(), "response-format", inputs.json_schema)) << p.literal("```"));
+         }
+ 
+-        // Tool call parser
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        // Standalone response format parser
++        if (has_response_format && !has_tool_calls) {
++            return generation_prompt + reasoning + response_format + p.end();
++        }
++
++        // Tool call parser (optionally composed with response_format under AUTO)
++        if (has_tool_calls) {
+             auto tool_choice = p.choice();
+             foreach_function(inputs.tools, [&](const json & tool) {
+                 const auto & function = tool.at("function");
+@@ -104,8 +112,13 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+                                                p.tool_args(p.schema(p.json(), "tool-" + name + "-schema", schema)));
+             });
+ 
+-            auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
+             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
++            if (has_response_format && !require_tools) {
++                auto required_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, 1, max_calls));
++                return generation_prompt + reasoning + (required_calls | response_format) + p.end();
++            }
++
++            auto min_calls  = require_tools ? 1 : 0;
+             auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
+ 
+             auto content  = p.text_before_calls(p.rule("content-text", p.content(p.until("[TOOL_CALLS]"))), inputs.tool_choice);
+@@ -133,9 +146,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+ 
+         data.grammar = build_grammar([&](const common_grammar_builder & builder) {
+             parser.build_grammar(builder, data.grammar_lazy);
+-            if (!has_response_format && has_tools &&
+-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
+-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED && extract_reasoning) {
++            if (!has_response_format && has_tool_calls && !require_tools && extract_reasoning) {
+                 unopened_text_grammar(builder, MINISTRAL3_UNTHOUGHT_TEXT, "[THINK]", "[TOOL_CALLS]", false);
+             }
+         });
+diff --git a/common/parsers/muse-glimmer.cpp b/common/parsers/muse-glimmer.cpp
+index 9332a12c0..7a3757664 100644
+--- a/common/parsers/muse-glimmer.cpp
++++ b/common/parsers/muse-glimmer.cpp
+@@ -11,9 +11,12 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+                                                                const autoparser::generation_params & inputs) {
+     common_chat_params data;
+ 
+-    auto has_tools = inputs.tools.is_array() && !inputs.tools.empty();
+-    // Constrained grammar whenever tools are offered.
+-    auto include_grammar = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++    // Constrained grammar whenever tools or JSON output are active.
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     // The template has no reasoning switch. Its two controls are the reasoning
+     // strength written into the system message and the recipient the model
+@@ -59,7 +62,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+         }
+ 
+         data.prompt += data.generation_prompt;
+-    } else if (reasoning_disabled && !include_grammar) {
++    } else if (reasoning_disabled && !has_tool_calls) {
+         const std::string recipient = " to=user<|message|>";
+         data.generation_prompt += recipient;
+         data.prompt            += recipient;
+@@ -83,7 +86,18 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+         auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
+                                               p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
+ 
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        auto response_format = p.eps();
++        if (has_response_format) {
++            response_format = p.rule("response-format",
++                recipient + p.literal("<|message|>") +
++                p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++        }
++
++        if (has_response_format && !has_tool_calls) {
++            return p.zero_or_more(start + analysis) + start + response_format + p.end();
++        }
++
++        if (has_tool_calls) {
+             auto string_value = p.ac(
+                 p.tool_arg_string_value(p.until("</atem:parameter>")) + p.tool_arg_close(p.literal("</atem:parameter>")),
+                 "</atem:parameter>");
+@@ -115,12 +129,21 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+                     args = p.zero_or_more(p.choice(arg_rules) + p.space());
+                 }
+ 
++                // The template addresses each tool call to `to=<name>` (distinct from
++                // `to=self` analysis and `to=user` answers). Keep permissive `until`
++                // in PEG parsing while spelling the exact recipient in GBNF so tool
++                // calls never overlap `to=self` or `to=user` in the grammar.
++                // Each argument owns the whitespace after it, so none precedes the
++                // close: adjacent optional spaces would read the same text many ways.
++                auto recipient_open = p.gbnf(
++                    p.literal(" to=") + p.until("<|message|>"),
++                    json(" to=" + name).dump());
+                 auto tool_parser = p.tool(
+-                    p.tool_open(p.literal(" to=") + p.until("<|message|>") +
++                    p.tool_open(recipient_open +
+                                 p.literal("<|message|><atem:function_calls>") + p.space() +
+-                                p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
+-                    << p.tool_args(args)
+-                    << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
++                                p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space()) +
++                    p.tool_args(args) +
++                    p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+ 
+                 tool_choice |= p.rule("tool-" + name, tool_parser);
+             });
+@@ -130,9 +153,12 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
+                 : p.trigger_rule("tool-call", tool_choice);
+ 
+ 
+-            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++            if (require_tools) {
+                 return p.zero_or_more(start + analysis) + start + tool_calls;
+             }
++            if (has_response_format) {
++                return p.zero_or_more(start + analysis) + start + (tool_calls | response_format) + p.end();
++            }
+             auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
+             // An analysis that never closes ends with the output; as the last
+             // alternative, nothing follows it in the grammar.
+diff --git a/common/parsers/parsers.h b/common/parsers/parsers.h
+index ae6c23024..23ea8ecdb 100644
+--- a/common/parsers/parsers.h
++++ b/common/parsers/parsers.h
+@@ -17,6 +17,12 @@
+ 
+ using json = common_json;
+ 
++// Whether a JSON Schema response format was supplied (including an empty `{}` schema,
++// which is a valid JSON Schema matching any JSON value).
++inline bool has_json_schema(const autoparser::generation_params & inputs) {
++    return inputs.json_schema.is_object();
++}
++
+ // iterate over the function tools of an OpenAI-style tools array
+ void foreach_function(const json & tools, const std::function<void(const json &)> & fn);
+ 
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index a9579bcfa..cf67d4b66 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -39,9 +39,11 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+     };
+ 
+     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
++    auto has_response_format = has_json_schema(inputs);
++    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
++    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
++    auto include_grammar     = has_response_format || has_tool_calls;
+ 
+     if (inputs.has_continuation()) {
+         const auto & msg = inputs.continue_msg;
+@@ -125,22 +127,23 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+                                    (p.literal("</think>") | p.peek(p.literal("<tool_call>")) | p.end()));
+         }
+ 
+-        // Response format parser. Without tool calls, only </think> closes
+-        // reasoning: an implicit close before a tool call has no GBNF form
+-        // here and would let reasoning run into the response.
+-        if (has_response_format) {
++        // Standalone response format parser (no callable tools). Without tool calls,
++        // only </think> closes reasoning: an implicit close before a tool call has no
++        // GBNF form here and would let reasoning run into the response.
++        if (has_response_format && !has_tool_calls) {
+             if (reasoning_closed_in_prefix) {
+                 return generation_prompt << p.content(p.schema(p.json(), "response-format", inputs.json_schema));
+             }
+             auto response_reasoning = p.eps();
+             if (parse_reasoning) {
+-                response_reasoning = p.optional("<think>" + p.space() + p.reasoning(p.until("</think>")) + "</think>");
++                auto closed_think  = "<think>" + p.space() + p.reasoning(p.until("</think>")) + "</think>";
++                response_reasoning = thinking_opened ? closed_think : p.optional(closed_think);
+             }
+             return generation_prompt + (response_reasoning << p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
+         }
+ 
+-        // Tool call parser
+-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
++        // Tool call parser (optionally composed with response_format under AUTO)
++        if (has_tool_calls) {
+             auto arg_close  = p.tool_arg_close(p.literal("\n</parameter>\n"));
+             auto arg_string = p.rule("xml-arg-string",
+                 p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
+@@ -240,6 +243,27 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+                 tool_call;
+ 
+             auto calls      = p.rule("tool-calls", inputs.parallel_tool_calls ? tool_call_first + p.zero_or_more(tool_call) : tool_call_first);
++
++            if (has_response_format && !require_tools) {
++                auto calls_root      = p.trigger_rule("tool-call-root", calls);
++                auto response_format = p.rule("response-format",
++                    p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
++                if (reasoning_closed_in_prefix || !parse_reasoning) {
++                    return generation_prompt << (calls_root | response_format);
++                }
++                auto think_body   = "<think>" + p.space() +
++                                    p.rule("reasoning-text", p.reasoning(p.until_one_of({ "</think>", "<tool_call>" })));
++                auto after_closed = p.space() + (calls_root | response_format);
++                auto thought      = think_body + ((p.literal("</think>") + after_closed) |
++                                                  (p.peek(p.literal("<tool_call>")) + calls_root));
++                auto body         = thinking_opened ? thought : (thought | after_closed);
++                std::string think             = "\"<think>\" space reasoning-text";
++                std::string after_closed_gbnf = "space (tool-call-root | response-format)";
++                std::string with_think        = think + " (\"</think>\" " + after_closed_gbnf + " | tool-call-root)";
++                std::string grammar           = thinking_opened ? with_think : "(" + with_think + " | " + after_closed_gbnf + ")";
++                return generation_prompt + p.gbnf(body, grammar);
++            }
++
+             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(calls, min_calls, 1));
+             auto content    = p.rule("content-text", p.content(p.until_one_of(tool_call_starts)));
+ 

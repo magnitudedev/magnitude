@@ -1,4 +1,6 @@
 import { ChatPage } from "./components/chat"
+import { SidePanel } from "./components/panel/side-panel"
+import { SkillsSettings } from "./components/skills-settings"
 import { ErrorBoundary } from "./components/error-boundary"
 import { ErrorNotice, NoticeAction } from "./components/error-notice"
 import { RestartNotice, reachableAt, restartReason } from "./components/restart-notice"
@@ -11,32 +13,43 @@ import { setAppearancePreference, useAppearancePreference } from "./stores/appea
 import { Button } from "./components/ui/button"
 import { Switch } from "./components/ui/switch"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select"
-import { MagnitudeMark } from "./components/magnitude-mark"
+import { usePanel } from "./components/panel/state"
+import {
+  CHAT_WIDTH_CSS,
+  MIN_SIDEBAR_WIDTH,
+  maxSidebarWidth,
+  resetWorkspaceLayout,
+  sidebarWidthFor,
+  useChatWidth,
+  useHasCustomLayout,
+  useSidebarWidth,
+  type ChatWidth,
+} from "./components/panel/widths"
 import {
   ArrowLeftIcon,
   ChatCircleIcon,
-  SidebarSimpleIcon,
+  PlusIcon,
   ArrowUpRightIcon,
   CubeIcon,
-  PlugIcon,
+  PlugsIcon,
   ChartBarIcon,
   GearSixIcon,
   HardDrivesIcon,
+  LightningIcon,
+  PaletteIcon,
   SlidersIcon,
   WifiHighIcon,
   InfoIcon,
-  XIcon,
   MonitorIcon,
   SunIcon,
   MoonIcon,
   FolderOpenIcon,
-  BookOpenIcon,
   type Icon,
 } from "@phosphor-icons/react"
 import { CopyCommand } from "./components/copy-command"
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
 import { Atom, Result, useAtomValue, useAtomSet, useAtomMount } from "@effect-atom/atom-react"
-import { Cause, Effect, Equivalence, Option } from "effect"
+import { Cause, Effect, Option } from "effect"
 import { type LocalModelsState, type ProviderModelId } from "@magnitudedev/sdk"
 import type { AppearancePreference } from "@magnitudedev/sdk/desktop-host"
 import { ServerSettingsFailed, type ModelStorageSettings, type NetworkAccessChange, type NetworkAccessSettings, type NetworkBind } from "@magnitudedev/sdk"
@@ -45,11 +58,12 @@ import { SettingsGroup, SettingsRow } from "./components/settings-row"
 import {
   activeLocalModel,
   deriveHardwareRoles,
+  formatLocalModelDisplayName,
   useAgentClient,
   type ApplicationPage,
   type MainPage,
   useLocalModels,
-  useLocalModelsSelector,
+  selectedSession,
   useLocalInferenceHardware,
   formatStorageSize,
   localModelConnectionOptions,
@@ -61,7 +75,6 @@ import { signOut, useDisconnectWarning, useRemoteAccess, viewerPlatform } from "
 import { useNarrowViewport } from "./lib/viewport"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./components/ui/alert-dialog"
 import { ConfirmDialog } from "./components/confirm-dialog"
-import { ActionTooltip } from "./components/ui/tooltip"
 import { AppModal, ModalBody } from "./components/app-modal"
 import { SettingsStatus } from "./components/settings-status"
 import { HarnessConnections, type CommandModel } from "./components/harness-connections"
@@ -69,10 +82,12 @@ import { HarnessSetupList } from "./components/harness-setup"
 import { OtherApps } from "./components/other-apps"
 import { ModelLocationsRow, ModelLocationsView } from "./components/model-locations"
 import { HuggingFaceRow } from "./components/hugging-face"
+import { ModelIdleTimeoutRow } from "./components/model-idle-timeout"
 import { HostNotices } from "./components/host-notices"
 import { ModelsScreen } from "./components/models/models-screen"
 import { MachineCard, MachineStrip } from "./components/models/parts"
-import { useMachineGpuPicker } from "./components/models/gpu-picker"
+import type { LocalInferenceHardware } from "@magnitudedev/sdk"
+import { useMachineMemoryLimits } from "./components/models/memory-limits"
 import { machineView } from "./components/models/machine"
 import { Explore, exploreFirst, PopularModelsPreloader } from "./components/models/explore"
 import { HuggingFaceLogo } from "./components/model-logo"
@@ -80,24 +95,38 @@ import { OnboardingScreen } from "./components/models/onboarding-screen"
 import { onThisComputer } from "./components/models/data"
 import { onboardingCompletedHere, recordOnboardingCompleted } from "./components/models/onboarding-record"
 import { useRecommendations } from "./components/models/recommendations"
-import { ChatModelSettings } from "./components/chat/model-settings"
-import { ChatTabStatus, SidebarChats, type SidebarServiceState } from "./components/chat/sidebar-list"
-import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
+import { ChatModelSettings, chatSettingsTarget } from "./components/chat/model-settings"
+import { SidebarChats, type SidebarServiceState } from "./components/chat/sidebar-list"
+import { SidebarUpdatePill, SidebarUpdateProvider, automaticUpdates, buildVersionChoices, compareSemver, pinnedVersionOf, updateAlertDescription, useApplicationOwner, useApplicationUpdateActions, useApplicationUpdateObservation, useSidebarUpdate, versionSwitchInstruction, type UpdateTransfer } from "./components/application-update"
 
 const ALL_INTERFACES = "all"
-const inferenceUrl = (address: string, port: number) => `http://${address}:${port}/inference/v1`
+const formatHost = (address: string) => address.includes(":") ? `[${address}]` : address
+const webAppUrl = (address: string, port: number, tls: boolean) => `${tls ? "https" : "http"}://${formatHost(address)}:${port}`
+const inferenceUrl = (address: string, port: number, tls: boolean) => `${webAppUrl(address, port, tls)}/inference/v1`
 /** The exact command that moves an existing store; the root holds only hub/, locks/ and one JSON file. */
 const moveModelsCommand = (platform: string, from: string, to: string) => platform === "win32"
   ? `robocopy "${from}" "${to}" /E /MOVE`
   : `mv "${from}/"* "${to}/"`
 
 /** The computer Magnitude runs on: its photo, name, memory and free disk. */
+function ThisMachineLocal({ hardware }: { readonly hardware: LocalInferenceHardware }) {
+  const models = useLocalModels()
+  const active = Result.isSuccess(models) ? Option.getOrUndefined(activeLocalModel(models.value)) : undefined
+  const loadedModelName = active
+    && (active.residency._tag === "Ready" || active.residency._tag === "Loading" || active.residency._tag === "Requested")
+    ? formatLocalModelDisplayName(active.model)
+    : null
+  const memoryLimits = useMachineMemoryLimits(hardware, loadedModelName)
+  return <MachineCard machine={machineView(hardware)} {...(memoryLimits ? { memoryLimits } : {})} />
+}
+
 function ThisMachine() {
+  const { remote } = useRemoteAccess()
   const hardware = useLocalInferenceHardware()
-  const gpuPicker = useMachineGpuPicker(Result.isSuccess(hardware) ? hardware.value : null)
-  return Result.isSuccess(hardware)
-    ? <MachineCard machine={machineView(hardware.value)} {...(gpuPicker ? { gpuPicker } : {})} />
-    : <MachineCardSkeleton />
+  if (!Result.isSuccess(hardware)) return <MachineCardSkeleton />
+  return remote
+    ? <MachineCard machine={machineView(hardware.value)} />
+    : <ThisMachineLocal hardware={hardware.value} />
 }
 
 /**
@@ -124,18 +153,18 @@ function ModelsPage({ observation, occluded = false }: { observation: ServiceObs
   const linkedQuery = Option.map(linked, request => request._tag === "HuggingFace" ? request.repository : request.query)
   const ownedCount = Result.isSuccess(models) ? modelsOnComputer(models.value) : null
 
-  // Lock the initial landing tab once local inventory resolves, so starting a download from Explore doesn't yank the user away.
+  // Lock the initial landing tab once visible and local inventory resolves, so starting a download from Explore doesn't yank the user away.
   // If Onboarding just started a download, land on Your models so the active download progress is visible right away.
   useEffect(() => {
-    if (initialDefault === null && ownedCount !== null) {
+    if (!occluded && initialDefault === null && ownedCount !== null) {
       setInitialDefault(ownedCount === 0 && !onboardingDownloading ? "explore" : "yours")
     }
-  }, [initialDefault, ownedCount, onboardingDownloading])
+  }, [occluded, initialDefault, ownedCount, onboardingDownloading])
 
   const activeTab: "yours" | "explore" =
     ready && Option.isSome(linkedQuery)
       ? "explore"
-      : explicitTab ?? initialDefault ?? "yours"
+      : explicitTab ?? (onboardingDownloading ? "yours" : initialDefault) ?? "yours"
 
   const openYours = () => {
     if (Option.isSome(linked)) clearLinked()
@@ -149,7 +178,7 @@ function ModelsPage({ observation, occluded = false }: { observation: ServiceObs
   }
 
   return <>
-    <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
+    <div className="workspace-page-head flex flex-wrap items-center justify-between gap-3">
       <h1 className={pageLayout.pageTitle}>Models</h1>
       {ready ? (
         <div role="tablist" aria-label="Models view" className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 dark:border-slate-750 dark:bg-slate-850">
@@ -186,15 +215,24 @@ function ModelsPage({ observation, occluded = false }: { observation: ServiceObs
       {!ready ? (
         Result.isFailure(observation.service)
           ? <ErrorNotice title="Magnitude needs your attention" description="The inference service is unavailable." />
-          : <ModelsSkeleton startingService />
+          : (() => {
+              const stopping = Result.isSuccess(observation.service) && observation.service.value._tag === "Stopping"
+              return <ModelsSkeleton startingService={!stopping} stoppingService={stopping} />
+            })()
       ) : activeTab === "explore" ? (
         <Explore
           query={Option.getOrElse(linkedQuery, () => typed)}
           memory={memory}
           recommendations={recommendations}
           first={Option.isNone(linkedQuery) && first !== null && first.query === typed ? exploreFirst(first.repository, recommendations.offered) : null}
-          owned={new Set(Result.isSuccess(models) ? models.value.models.filter(onThisComputer).map(model => String(model.modelId)) : [])}
-          setQuery={next => { if (Option.isSome(linked)) clearLinked(); setTyped(next) }}
+          owned={new Set(Result.isSuccess(models) ? [...models.value.models, ...models.value.hidden].filter(onThisComputer).map(model => String(model.modelId)) : [])}
+          setQuery={next => {
+            if (Option.isSome(linked)) {
+              setExplicitTab("explore")
+              clearLinked()
+            }
+            setTyped(next)
+          }}
           paused={occluded}
         />
       ) : (
@@ -284,14 +322,33 @@ function ThemeRow() {
         return <Button key={value} size="sm" variant={appearance === value ? "secondary" : "ghost"} aria-pressed={appearance === value} disabled={saving.waiting} onClick={() => save(value)}><Icon />{value[0]!.toUpperCase() + value.slice(1)}</Button> })}
     </div>} />
 }
+function ChatWidthRow() {
+  const [chatWidth, saveChatWidth] = useChatWidth()
+  const options: ReadonlyArray<{ readonly value: ChatWidth; readonly label: string }> = [
+    { value: "standard", label: "Standard" },
+    { value: "wide", label: "Wide" },
+    { value: "full", label: "Full" },
+  ]
+  return <SettingsRow label="Chat width" hint="Maximum width of messages and the prompt composer." control={
+    <div className="inline-flex rounded-md border border-slate-300 p-0.5 dark:border-slate-700" role="group" aria-label="Chat width">
+      {options.map(({ value, label }) =>
+        <Button key={value} size="sm" variant={chatWidth === value ? "secondary" : "ghost"} aria-pressed={chatWidth === value} onClick={() => saveChatWidth(value)}>{label}</Button>)}
+    </div>} />
+}
+function ResetLayoutRow() {
+  const hasCustom = useHasCustomLayout()
+  return <SettingsRow label="Reset layout" hint="Restore default chat width and panel sizes." control={
+    <Button size="sm" variant="outline" disabled={!hasCustom} onClick={resetWorkspaceLayout}>Reset</Button>} />
+}
 function LaunchAtLoginRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const { owner, supports } = useApplicationOwner()
   const state = Result.flatMap(owner, value => Option.match(value.loginStartup, { onNone: () => Result.initial(), onSome: login => Result.success(login) }))
   const setLaunchAtLogin = useAtomSet(client.Application.SetLaunchAtLogin)
   const set = (enabled: boolean) => setLaunchAtLogin({ enabled })
   const change = useAtomValue(client.Application.SetLaunchAtLogin)
-  if (Result.isSuccess(owner) && !supports("LaunchAtLogin")) return null
+  if (remote || (Result.isSuccess(owner) && !supports("LaunchAtLogin"))) return null
   const current = Result.isSuccess(state) ? state.value : null
   const enabled = current?._tag === "Enabled" || current?._tag === "RequiresApproval"
   const hint = current?._tag === "Unavailable" ? current.message
@@ -324,7 +381,7 @@ function ModelStorageRow() {
     <FolderPicker open={choosing} onOpenChange={setChoosing} initialPath={current ? Option.some(current.path) : Option.none()}
       title="Choose a folder for downloaded models" description="Folders on the computer running Magnitude." confirmLabel="Use this folder"
       onChoose={path => applyPath(Option.some(path))} />
-    <SettingsRow label="Model storage" alert={!busy && failure ? <ErrorNotice title="The model folder wasn’t saved" description={Option.getOrElse(refusal, () => "Check that the folder is available and writable, then try again.")} /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read the model folder setting" description="The folder used by the running service has not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title="The saved model folder can’t be used" description="Magnitude is using the default folder instead. Choose a folder the Magnitude service can write to." /> : undefined}
+    <SettingsRow label="Model storage" alert={!busy && failure ? <ErrorNotice title="The model folder wasn’t saved" description={Option.getOrElse(refusal, () => "Check that the folder is available and writable, then try again.")} /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read the model folder setting" description="The folder used by the running service has not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title={current.source === "Configured" ? "Model folder blocks application updates" : "The saved model folder can’t be used"} description={current.warning.value} /> : undefined}
       hint={current ? <span className="block truncate" title={current.path}>Current path is <span className="text-slate-700 dark:text-slate-300" data-testid="model-storage-path">{current.path}</span>{current.source === "Default" && " (default)"}</span>  : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="220px" /> : undefined}
       control={<>
         {(current?.source === "Configured" || (current && Option.isSome(current.warning))) && <Button size="sm" variant="ghost" disabled={busy} onClick={() => applyPath(Option.none())}>Use default</Button>}
@@ -378,44 +435,53 @@ function RestartRequiredBar() {
 
 function NetworkAccessRows() {
   const client = useAgentClient()
+  const { remote } = useRemoteAccess()
   const settings = useAtomValue(client.Configuration.GetNetworkAccess({})).result
   const save = useAtomSet(client.Configuration.SetNetworkAccess)
-  const update = (change: Partial<NetworkAccessChange>) => save({ enabled: Option.none(), bind: Option.none(), requireApiKey: Option.none(), ...change })
+  const update = (change: Partial<NetworkAccessChange>) => save({ enabled: Option.none(), bind: Option.none(), requireApiKey: Option.none(), remoteApp: Option.none(), ...change })
   const disconnect = useDisconnectWarning()
   const updating = useAtomValue(client.Configuration.SetNetworkAccess)
   const regenerate = useAtomSet(client.Configuration.RegenerateNetworkApiKey)
   const regenerating = useAtomValue(client.Configuration.RegenerateNetworkApiKey)
   const current = Result.isSuccess(settings) ? settings.value : null
   // A container always serves on every interface with a key, set by its environment; Settings only shows it.
+  // Remote browser sessions cannot change network access (SetNetworkAccess and RegenerateNetworkApiKey are loopback-only).
   const managed = current?.container === true
-  const busy = updating.waiting || regenerating.waiting || managed
+  const readOnly = managed || remote
+  const busy = updating.waiting || regenerating.waiting || readOnly
   const failure = firstFailure([updating, regenerating])
   const reachable = current ? Option.getOrUndefined(reachableAt(current)) : undefined
   return <>
     {disconnect.dialog}
-    <SettingsRow label="Network access" hint={current ? <>{managed ? "Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. " : "Let other devices on your network use Magnitude for inference. "}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? "Docker guide" : "Network access guide"}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
-      alert={!busy && failure ? <ErrorNotice title="Network settings weren’t saved" description="Your previous saved settings are still in use." /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read network settings" description="The running service’s network settings have not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title="The saved network address is invalid" description="All interfaces are selected. Choose an address below to save a valid setting." /> : undefined}
+    <SettingsRow label="Network access" hint={current ? <>{managed ? "Set by the container: it accepts connections on every interface with an API key. MAGNITUDE_NETWORK_KEY sets the key and MAGNITUDE_ALLOWED_HOSTS adds host names. " : remote ? "Network access settings can only be changed on the computer running Magnitude. " : "Let other devices on your network use Magnitude for inference. "}<a href={managed ? "https://docs.magnitude.dev/installation/docker" : "https://docs.magnitude.dev/api/network-access"} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 font-medium text-slate-700 hover:underline dark:text-slate-300">{managed ? "Docker guide" : "Network access guide"}<ArrowUpRightIcon aria-hidden="true" className="size-3" /></a></> : Result.isInitial(settings) ? <SkeletonLine className="h-4 text-xs" width="240px" /> : undefined}
+      alert={!busy && failure ? <ErrorNotice title="Network settings weren’t saved" description="Your previous saved settings are still in use." /> : Result.isFailure(settings) ? <ErrorNotice title="Couldn’t read network settings" description="The running service’s network settings have not been changed." /> : current && Option.isSome(current.warning) ? <ErrorNotice severity="warning" title="The saved network address couldn’t be used" description={current.warning.value} /> : undefined}
       control={current && <Switch aria-label="Network access" checked={current.enabled} disabled={busy} onCheckedChange={checked => checked ? update({ enabled: Option.some(true) }) : disconnect.warn("TurnOffNetworkAccess", () => update({ enabled: Option.some(false) }))} />}>
       {current?.pending && !managed && <div className="mt-2"><RestartRequired storage={Option.none()} network={Option.some(current)} /></div>}
     </SettingsRow>
     {current?.enabled && <>
       {!managed && <SettingsRow nested label="Address" hint={current.interfaces.length === 0 ? "No network interfaces were found." : "Which of this computer's addresses accepts connections."}
-        control={<Select items={[{ value: ALL_INTERFACES, label: "All interfaces" }, ...current.interfaces.map(entry => ({ value: entry.address, label: `${entry.address} (${entry.kind === "tailscale" ? "Tailscale" : entry.name})` }))]}
+        control={<Select disabled={busy} items={[{ value: ALL_INTERFACES, label: "All interfaces" }, ...current.interfaces.map(entry => ({ value: entry.address, label: `${entry.address} (${entry.kind === "tailscale" ? "Tailscale" : entry.name})` }))]}
           value={Option.getOrElse(current.bind, () => ALL_INTERFACES)} onValueChange={value => value === ALL_INTERFACES || value === null ? update({ bind: Option.some<NetworkBind>({ _tag: "AllInterfaces" }) }) : disconnect.warn("ChangeAddress", () => update({ bind: Option.some<NetworkBind>({ _tag: "Address", address: String(value) }) }))}>
           <SelectTrigger aria-label="Network address" className="min-w-56"><SelectValue /></SelectTrigger>
           <SelectContent>{[<SelectItem key={ALL_INTERFACES} value={ALL_INTERFACES}>All interfaces</SelectItem>, ...current.interfaces.map(entry => <SelectItem key={entry.address} value={entry.address}>{entry.address} ({entry.kind === "tailscale" ? "Tailscale" : entry.name})</SelectItem>)]}</SelectContent>
         </Select>} />}
-      <SettingsRow nested label="API key" hint={current.requireApiKey ? "Other devices must send this key as a Bearer token." : "Other devices can connect without a key. Only do this on a network you trust."}
-        control={<>{!managed && <Button size="sm" variant="ghost" disabled={busy} onClick={() => disconnect.warn("RegenerateKey", () => regenerate({}))}>Regenerate</Button>}<span className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400"><span aria-hidden="true">Require</span><Switch aria-label="Require API key" checked={current.requireApiKey} disabled={busy} onCheckedChange={checked => checked ? update({ requireApiKey: Option.some(true) }) : disconnect.warn("StopRequiringKey", () => update({ requireApiKey: Option.some(false) }))} /></span></>}>
-        {Option.isSome(current.apiKey) && current.requireApiKey && <div className="mt-2"><CopyCommand command={current.apiKey.value} label="Copy API key" /></div>}
+      <SettingsRow nested label="API key" hint={current.requireApiKey ? "Other devices must send this key as a Bearer token." : current.remoteApp ? "Inference works without a key on this network. Signing in to the remote web interface still requires this key." : "Other devices can connect without a key. Only do this on a network you trust."}
+        control={<>{!readOnly && <Button size="sm" variant="ghost" disabled={busy} onClick={() => disconnect.warn("RegenerateKey", () => regenerate({}))}>Regenerate</Button>}<span className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-400"><span aria-hidden="true">Require</span><Switch aria-label="Require API key" checked={current.requireApiKey} disabled={busy} onCheckedChange={checked => checked ? update({ requireApiKey: Option.some(true) }) : disconnect.warn("StopRequiringKey", () => update({ requireApiKey: Option.some(false) }))} /></span></>}>
+        {Option.isSome(current.apiKey) && (current.requireApiKey || current.remoteApp) && <div className="mt-2"><CopyCommand command={current.apiKey.value} label="Copy API key" /></div>}
+      </SettingsRow>
+      <SettingsRow nested label="Remote web interface"
+        hint={managed ? "Always on in a container. Anyone with the network API key can sign in to the web interface to manage models and chats." : "Let other devices open this web interface using the API key above. Anyone with the key can manage models and chats; bind to Tailscale or a private IP rather than all interfaces."}
+        control={<Switch aria-label="Remote web interface" checked={current.remoteApp} disabled={busy} onCheckedChange={checked => update({ remoteApp: Option.some(checked) })} />}>
+        {current.remoteApp && reachable && !managed && !current.pending && <div className="mt-2"><CopyCommand command={webAppUrl(reachable, current.port, current.tls)} label="Copy web interface URL" /></div>}
       </SettingsRow>
       {reachable && !managed && <SettingsRow nested label="Reachable at" hint={`Use this as the OpenAI-compatible base URL on other devices${current.requireApiKey ? ", with the API key above" : ""}. Anthropic-compatible apps use /inference/anthropic on the same address.`}>
-        <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port)} label="Copy base URL" /></div>
+        <div className="mt-2"><CopyCommand command={inferenceUrl(reachable, current.port, current.tls)} label="Copy base URL" /></div>
       </SettingsRow>}
     </>}
   </>
 }
 function AutomaticUpdatesRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const { owner, supports, observation, snapshot } = useApplicationUpdateObservation()
   const saveAutoDownload = useAtomSet(client.Application.SetApplicationAutoDownload)
@@ -423,7 +489,7 @@ function AutomaticUpdatesRow() {
   const setAutoDownload = (enabled: boolean) => saveAutoDownload({ enabled })
   const saving = useAtomValue(client.Application.SetApplicationAutoDownload)
   const unpinning = useAtomValue(client.Application.SetApplicationUpdatePin)
-  if (Result.isSuccess(owner) && !supports("Updates")) return null
+  if (remote || (Result.isSuccess(owner) && !supports("Updates"))) return null
   const status = automaticUpdates(observation)
   const pinned = status._tag === "Known" ? status.pinnedVersion : Option.none<string>()
   const closed = snapshot?.transfer._tag === "Closed"
@@ -446,12 +512,14 @@ function AutomaticUpdatesRow() {
 const failedUpdatePhrase = { verify: "couldn’t be verified", install: "failed to install", authorization: "wasn’t authorized to install", startup: "failed to start" } as const
 
 function AboutRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const health = useAtomValue(client.Connection.Health({})).result
   const runningVersion = Result.isSuccess(health) ? String(health.value.version) : undefined
   const { observation, snapshot } = useApplicationUpdateObservation()
   const { check, discard, download, restart, checking, downloading, restarting, discarding, pending, dialog } = useApplicationUpdateActions()
   const pinned = pinnedVersionOf(snapshot)
+  const canManageUpdates = !remote
   const version = runningVersion
     ? Option.match(pinned, {
       onNone: () => `Magnitude ${runningVersion}`,
@@ -481,38 +549,38 @@ function AboutRow() {
   const hasFailure = Boolean(actionFailure || checkFailed || current?._tag === "Failed" || current?._tag === "InstallationFailed")
   const busy = pending || checking.waiting || snapshot?.check._tag === "Checking"
   const actions = <>
-    {installable ? <><NoticeAction disabled={busy} onClick={() => restart()}>Retry update</NoticeAction><NoticeAction disabled={busy} onClick={() => discard()}>Discard download</NoticeAction></>
-      : current?._tag === "Available" && Option.isNone(pinned) ? <NoticeAction disabled={busy} onClick={() => download()}>Download update</NoticeAction>
+    {canManageUpdates && installable ? <><NoticeAction disabled={busy} onClick={() => restart()}>Retry update</NoticeAction><NoticeAction disabled={busy} onClick={() => discard()}>Discard download</NoticeAction></>
+      : canManageUpdates && current?._tag === "Available" && Option.isNone(pinned) ? <NoticeAction disabled={busy} onClick={() => download()}>Download update</NoticeAction>
       : current && !["Unavailable", "Closed"].includes(current._tag) ? <NoticeAction disabled={busy} onClick={() => check()}>Check for updates</NoticeAction> : null}
   </>
   const restartLabel = installable && current.explicit ? `Restart to install ${current.version}` : "Restart to update"
   return <>{dialog}<SettingsRow label={version} hint={Result.isInitial(observation) ? <SkeletonLine className="h-4 text-xs" width="160px" /> : message}
     children={current?._tag === "ImageAvailable" && <div className="mt-2"><CopyCommand command={`docker pull ${current.image}`} label="Copy pull command" /></div>}
     alert={hasFailure && !busy ? <ErrorNotice
-      title={Result.isFailure(discarding) && !discarding.waiting ? "Couldn’t discard the update" : current?._tag === "InstallationFailed" ? "The update wasn’t completed" : checkFailed ? "Couldn’t check for updates" : "The update couldn’t finish"}
-      description={installable ? "The prepared update is still available. Retry it, or discard its download."
-        : snapshot?.check._tag === "Failed" ? snapshot.check.message
-        : current?._tag === "Failed" ? current.message : "Check your connection before trying again."}
+      title={Result.isFailure(discarding) && !discarding.waiting ? "Couldn’t discard the update" : current?._tag === "InstallationFailed" ? `Update ${current.version} wasn’t completed` : checkFailed ? "Couldn’t check for updates" : "The update couldn’t finish"}
+      description={updateAlertDescription(snapshot)}
       actions={actions} /> : undefined}
     control={hasFailure ? busy ? <span className="text-xs text-slate-500">Working…</span> : null : <>
-      {installable && <Button size="sm" variant="ghost" disabled={pending} onClick={() => discard()}>Discard download</Button>}
-      {installable ? <Button size="sm" disabled={pending} onClick={() => restart()}>{restartLabel}</Button>
-        : current?._tag === "Available" && Option.isNone(pinned) ? <Button size="sm" disabled={pending} onClick={() => download()}>Download update</Button>
+      {canManageUpdates && installable && <Button size="sm" variant="ghost" disabled={pending} onClick={() => discard()}>Discard download</Button>}
+      {canManageUpdates && installable ? <Button size="sm" disabled={pending} onClick={() => restart()}>{restartLabel}</Button>
+        : canManageUpdates && current?._tag === "Available" && Option.isNone(pinned) ? <Button size="sm" disabled={pending} onClick={() => download()}>Download update</Button>
         : current && !["Unavailable", "Closed"].includes(current._tag) ? <Button size="sm" variant="outline" disabled={busy} onClick={() => check()}>{busy ? "Checking…" : "Check for updates"}</Button>
         : null}
     </>} /></>
 }
 
 function VersionRow() {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const health = useAtomValue(client.Connection.Health({})).result
   const runningVersion = Result.isSuccess(health) ? String(health.value.version) : undefined
   const { supports, snapshot } = useApplicationUpdateObservation()
   const { setPin, installVersion, refresh, settingPin, installingVersion, pending } = useApplicationUpdateActions()
   const [selectedTarget, setSelectedTarget] = useState<string | null>(null)
-  useEffect(() => { refresh() }, [client])
+  useEffect(() => { if (!remote) refresh() }, [client, remote])
   if (!snapshot) return null
   const isDocker = Option.contains(snapshot.downgradeMode ?? Option.none(), "Docker")
+  if (remote && !isDocker) return null
   if (!supports("Updates") && !isDocker) return null
   if (snapshot.transfer._tag === "Unavailable" && !isDocker) return null
   const pinned = pinnedVersionOf(snapshot)
@@ -606,10 +674,12 @@ function SignOutRow() {
     alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title="Couldn’t sign out" description="Check that this device can still reach Magnitude, then try again." /> : undefined}
     control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>Sign out</Button>} />
 }
-type SettingsTab = "general" | "chat" | "storage" | "network" | "usage" | "about"
+type SettingsTab = "general" | "appearance" | "chat" | "skills" | "storage" | "network" | "usage" | "about"
 const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly label: string; readonly icon: Icon }> = [
   { key: "general", label: "General", icon: SlidersIcon },
+  { key: "appearance", label: "Appearance", icon: PaletteIcon },
   { key: "chat", label: "Chat", icon: ChatCircleIcon },
+  { key: "skills", label: "Skills", icon: LightningIcon },
   { key: "storage", label: "Storage", icon: HardDrivesIcon },
   { key: "network", label: "Network", icon: WifiHighIcon },
   { key: "usage", label: "Usage", icon: ChartBarIcon },
@@ -627,11 +697,16 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
   const navigate = useNavigate()
   const { remote } = useRemoteAccess()
   const narrow = useNarrowViewport()
-  const [tab, setTab] = useState(initial)
+  // A model's "Chat settings" shortcut opens Settings on Chat with that model chosen; opening spends the shortcut.
+  const target = useAtomValue(chatSettingsTarget)
+  const setTarget = useAtomSet(chatSettingsTarget)
+  const [shortcut] = useState(target)
+  useEffect(() => { if (target !== null) setTarget(null) }, [target])
+  const [tab, setTab] = useState<SettingsTab>(shortcut !== null ? "chat" : initial)
   const [locations, setLocations] = useState(false)
   const refreshUpdateState = useAtomSet(client.Application.RefreshApplicationUpdateState)
-  useEffect(() => { refreshUpdateState({}) }, [client])
-  useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
+  useEffect(() => { if (!remote) refreshUpdateState({}) }, [client, remote])
+  useAtomMount(useMemo(() => Atom.make(Effect.all([Atom.refresh(client.Configuration.GetModelStorage({})), Atom.refresh(client.Configuration.GetModelIdleTimeout({})), Atom.refresh(client.Configuration.GetNetworkAccess({})), Atom.refresh(client.Models.ListModelLocations({}))], { discard: true })), [client]))
   const choose = (next: SettingsTab) => { setLocations(false); setTab(next) }
   return <AppModal title="Settings" onClose={onClose}>
     <div className={narrow ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1"}>
@@ -672,8 +747,10 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             description="Try again, or switch to another Settings section."
             actionLabel="Try again"
           >
-            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><ThemeRow /><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /></SettingsGroup></>}
-            {tab === "chat" && <ChatModelSettings onOpenModels={() => { onClose(); navigate("models") }} />}
+            {tab === "general" && <><ThisMachine /><div className="mt-4" /><SettingsStatus observation={observation} /><SettingsGroup><LaunchAtLoginRow /><AutomaticUpdatesRow /><HuggingFaceRow /><ModelIdleTimeoutRow /></SettingsGroup></>}
+            {tab === "appearance" && <><SettingsGroup label="Theme"><ThemeRow /></SettingsGroup><SettingsGroup label="Layout"><ChatWidthRow /><ResetLayoutRow /></SettingsGroup></>}
+            {tab === "chat" && <ChatModelSettings initialModel={shortcut ?? undefined} onOpenModels={() => { onClose(); navigate("models") }} />}
+            {tab === "skills" && <SkillsSettings onOpenChat={() => navigate("chat")} />}
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}
@@ -699,13 +776,13 @@ export function App() {
     : (service === null && !Result.isFailure(observation.service)) || service?._tag === "Starting" ? "starting"
     : "unavailable"
   const platform = Option.getOrUndefined(Option.map(session.clientWindow, window => window.platform))
-  return <><HostNotices /><QuitFailureDialog />{service?._tag === "Ready" && (onboarding || main !== "models") && <PopularModelsPreloader />}{onboarding && <OnboardingScreen />}<SidebarUpdateProvider><AppShell page={main} navigate={navigate} platform={platform} serviceState={sidebarServiceState} footer={<RestartRequiredBar />}>
+  return <><HostNotices /><QuitFailureDialog />{service?._tag === "Ready" && (onboarding || main !== "models") && <PopularModelsPreloader />}{onboarding && <OnboardingScreen />}<SidebarUpdateProvider><AppShell page={main} covered={onboarding || page !== main} navigate={navigate} platform={platform} serviceState={sidebarServiceState} footer={<RestartRequiredBar />}>
       {service?._tag === "Unreachable" ? <CannotReachMagnitude />
       : service?._tag === "Reconnecting" ? <ReconnectingToMagnitude />
       : service?._tag === "Failed" || service?._tag === "CleanupFailed" ? <MagnitudeCouldNotStart service={service} canRetry={observation.canRetry} onOpenStatus={() => navigate("settings")} />
       : service?._tag === "Starting" && service.retry ? <MagnitudeStartupRetrying retry={service.retry} onOpenStatus={() => navigate("settings")} />
       : main === "chat" ? <ChatPage observation={observation} />
-      : main === "connections" ? <><h1 className={`${pageLayout.pageTitle} mb-6`}>Connections</h1><Connections serviceReady={service?._tag === "Ready"} selectedModel={Option.none()} /></>
+      : main === "connections" ? <><h1 className={`${pageLayout.pageTitle} workspace-page-head mb-4`}>Connections</h1><Connections serviceReady={service?._tag === "Ready"} selectedModel={Option.none()} /></>
       : <ModelsPage key={visit} observation={observation} occluded={onboarding} />}
     </AppShell>
     {page !== main && <SettingsModal key={page} observation={observation} initial={settingsTabFor(page)} onClose={() => navigate(main)} />}
@@ -778,130 +855,140 @@ function QuitFailureDialog() {
     </AlertDialogContent>
   </AlertDialog>
 }
-export function AppShell({ page, navigate, platform, serviceState, footer, children }: { page: MainPage; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState; footer?: ReactNode; children: ReactNode }) {
-  const narrow = useNarrowViewport()
-  const [open, setOpen] = useState(false)
-  useEffect(() => { if (!narrow) setOpen(false) }, [narrow])
-  // Only the navigation chrome changes across `md`; the page stays mounted, so resizing keeps its state.
-  return <div className={narrow ? "relative flex h-screen flex-col bg-slate-50 font-sans text-slate-900 dark:bg-slate-925 dark:text-slate-200" : "relative flex h-screen bg-slate-50 font-sans text-slate-900 dark:bg-slate-925 dark:text-slate-200"}>
-    {narrow ? <NarrowBar open={open} onOpen={() => setOpen(true)} /> : <DockedSidebar page={page} navigate={navigate} platform={platform} serviceState={serviceState} />}
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={narrow && open}>
-      <main key={page} className="min-h-0 flex-1 overflow-y-auto">
-        <div data-page-content className={page === "chat" ? `mx-auto flex h-full w-full max-w-[min(100%,72rem)] flex-col px-4 pb-0 pt-5 md:px-10 ${platform === "win32" ? "md:pt-14" : "md:pt-9"}` : narrow ? "mx-auto w-full max-w-6xl px-4 pb-8 pt-5" : `mx-auto w-[calc(100vw-224px)] max-w-[min(100%,72rem)] px-10 pb-9 ${platform === "win32" ? "pt-14" : "pt-9"}`}>
-          {children}
-        </div>
-      </main>
-      {footer}
-    </div>
-    {narrow && open && <NavigationDrawer page={page} navigate={navigate} serviceState={serviceState} onClose={() => setOpen(false)} />}
-  </div>
-}
 /** Models on this computer: installed, external, or downloading. */
 const modelsOnComputer = (state: LocalModelsState) =>
   state.models.filter(model => Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled").length
-/** A page tab at the top of the sidebar, as main's sidebar drew them: icon and name, highlighted while its page shows. */
-function NavTab({ label, name, icon, current, onClick, status }: { label: string; name?: string; icon: ReactNode; current: boolean; onClick?: () => void; status?: ReactNode }) {
-  return <Button variant="ghost" disabled={!onClick} onClick={onClick} aria-label={name} aria-current={current ? "page" : undefined}
-    className={`group h-10 justify-start gap-3 rounded-lg px-3 text-left text-sm font-medium ${current ? "bg-blue-50 text-blue-700 dark:bg-slate-800 dark:text-blue-400" : "hover:bg-slate-100 dark:hover:bg-slate-800"}`}>
-    {icon}{label}
-    {status !== undefined && <span className="ml-auto inline-flex size-4 shrink-0 items-center justify-center text-blue-500">{status}</span>}
-  </Button>
+
+function subscribeResize(update: () => void) {
+  window.addEventListener("resize", update)
+  return () => window.removeEventListener("resize", update)
 }
-/** The Chat tab, with room at its end for its status; before the window reaches the service it shows none. */
-function ChatTab({ page, onClick }: { page: MainPage; onClick?: (() => void) | undefined }) {
-  return <NavTab label="Chat" icon={<ChatCircleIcon className="size-4 shrink-0" />} current={page === "chat"} {...(onClick ? { onClick } : {})}
-    status={onClick ? <ChatTabStatus page={page} /> : null} />
+
+/** The sidebar's right edge: drag it, double-click to reset, or use arrow keys to adjust the sidebar width. */
+function SidebarResizeHandle({
+  width,
+  max,
+  onResize,
+  onReset,
+  onResizingChange,
+}: {
+  width: number
+  max: number
+  onResize: (width: number) => void
+  onReset: () => void
+  onResizingChange: (resizing: boolean) => void
+}) {
+  const clamp = (next: number) => Math.min(Math.max(MIN_SIDEBAR_WIDTH, next), max)
+  return (
+    <div
+      className="workspace-sidebar-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sidebar"
+      aria-valuemin={MIN_SIDEBAR_WIDTH}
+      aria-valuemax={max}
+      aria-valuenow={Math.round(width)}
+      tabIndex={0}
+      onDoubleClick={onReset}
+      onPointerDown={(event) => {
+        event.preventDefault()
+        const startX = event.clientX
+        const startWidth = width
+        onResizingChange(true)
+        const move = (moved: PointerEvent) => onResize(clamp(startWidth + moved.clientX - startX))
+        const up = () => {
+          onResizingChange(false)
+          window.removeEventListener("pointermove", move)
+          window.removeEventListener("pointerup", up)
+          window.removeEventListener("pointercancel", up)
+        }
+        window.addEventListener("pointermove", move)
+        window.addEventListener("pointerup", up)
+        window.addEventListener("pointercancel", up)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowRight") { event.preventDefault(); onResize(clamp(width + 24)) }
+        if (event.key === "ArrowLeft") { event.preventDefault(); onResize(clamp(width - 24)) }
+      }}
+    />
+  )
 }
-/** The Models tab, with how many models are on this computer; before the window reaches the service it shows without a count and can't be opened yet. */
-function ModelsTab({ current, onClick }: { current: boolean; onClick?: () => void }) {
-  return onClick ? <CountedModelsTab current={current} onClick={onClick} /> : <ModelsTabView current={current} count={Option.none()} />
-}
-function CountedModelsTab({ current, onClick }: { current: boolean; onClick: () => void }) {
-  return <ModelsTabView current={current} count={useLocalModelsSelector(modelsOnComputer, Equivalence.number)} onClick={onClick} />
-}
-function ModelsTabView({ current, count, onClick }: { current: boolean; count: Option.Option<number>; onClick?: () => void }) {
-  return <NavTab label="Models" name={Option.match(count, { onNone: () => "Models", onSome: value => value > 0 ? `Models, ${value} on this computer` : "Models" })} current={current} onClick={onClick} icon={
-    <span className="relative inline-flex">
-      <CubeIcon className="size-4 shrink-0" />
-      {Option.isSome(count) && count.value > 0 && <span aria-hidden="true" className={`absolute -top-1.5 -right-2 min-w-4 rounded-full bg-slate-200 px-1 text-center text-[10px] leading-4 font-semibold tabular-nums text-slate-700 ring-2 dark:bg-slate-700 dark:text-slate-100 ${current ? "ring-blue-50 dark:ring-slate-800" : "ring-slate-50 group-hover:ring-slate-100 dark:ring-slate-925 dark:group-hover:ring-slate-800"}`}>{count.value}</span>}
-    </span>} />
-}
-function BarButton({ label, icon: BarIcon, onClick }: { label: string; icon: Icon; onClick?: () => void }) {
-  return <ActionTooltip label={label} trigger={
-    <button type="button" aria-label={label} disabled={!onClick} onClick={onClick}
-      className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500 disabled:opacity-50 dark:hover:bg-slate-800 dark:hover:text-slate-100">
-      <BarIcon className="size-[18px]" />
-    </button>} />
-}
-/** Docs, a plain link in the sidebar's bar: hovering changes its text's colour and underlines it. */
-function DocsLink({ onNavigate }: { onNavigate?: () => void }) {
-  return <a href="https://docs.magnitude.dev" target="_blank" rel="noreferrer" onClick={onNavigate}
-    className="group inline-flex items-center gap-2 rounded-sm px-2 text-[13px] font-medium focus-visible:outline-2 focus-visible:outline-blue-500">
-    <BookOpenIcon className="size-4 shrink-0 text-slate-500 dark:text-slate-400" />
-    <span className="inline-flex items-center gap-1 border-b border-transparent text-slate-600 group-hover:border-current group-hover:text-slate-400 dark:text-slate-300 dark:group-hover:text-slate-100">Docs<ArrowUpRightIcon aria-hidden="true" className="size-3.5" /></span>
-  </a>
-}
-/** The sidebar: the Models, Connections and Chat tabs, the recent chats, the update when there is one, then a bar with Docs and Settings. */
-function Navigation({ page, navigate, onNavigate, serviceState }: { page: MainPage; navigate?: (page: ApplicationPage) => void; onNavigate?: () => void; serviceState?: SidebarServiceState }) {
-  const open = navigate && ((target: ApplicationPage) => () => { navigate(target); onNavigate?.() })
-  return <nav id="desktop-navigation" className="flex min-h-0 flex-1 flex-col">
-    <div className="flex shrink-0 flex-col gap-2 px-4">
-      <ModelsTab current={page === "models"} onClick={open?.("models")} />
-      <NavTab label="Connections" icon={<PlugIcon className="size-4 shrink-0" />} current={page === "connections"} onClick={open?.("connections")} />
-      <ChatTab page={page} onClick={open?.("chat")} />
-    </div>
-    <div className="mt-2 flex min-h-0 flex-1 flex-col px-4">
-      <SidebarChats page={page} navigate={navigate} onNavigate={onNavigate} serviceState={serviceState ?? (navigate ? "ready" : "unavailable")} />
-    </div>
-    <div className="shrink-0 px-4 pb-2.5 empty:hidden"><SidebarUpdatePill navigate={navigate} onNavigate={onNavigate} /></div>
-    <div className="flex shrink-0 items-center justify-between gap-1 border-t border-slate-200 px-3 pt-2.5 dark:border-slate-750">
-      <DocsLink onNavigate={onNavigate} />
-      <BarButton label="Settings" icon={GearSixIcon} onClick={open?.("settings")} />
-    </div>
-  </nav>
-}
-/** Below `md`: a top bar that opens a navigation drawer over the page, closed by default. */
-function NarrowBar({ open, onOpen }: { open: boolean; onOpen: () => void }) {
-  return <header className="flex h-14 shrink-0 items-center gap-3 border-b border-slate-200 px-4 dark:border-slate-750" inert={open}>
-    <button type="button" className="inline-flex size-10 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:text-slate-300 dark:hover:bg-slate-800" aria-label="Open navigation" aria-expanded={open} aria-controls="desktop-navigation" onClick={onOpen}>
-      <SidebarSimpleIcon className="size-5" />
-    </button>
-    <span className="flex items-center gap-2 font-heading text-base font-semibold"><MagnitudeMark className="h-7 w-7 shrink-0" />Magnitude</span>
-  </header>
-}
-export function NavigationDrawer({ page, navigate, serviceState, onClose }: { page: MainPage; navigate?: (page: ApplicationPage) => void; serviceState?: SidebarServiceState; onClose: () => void }) {
-  return <div className="fixed inset-0 z-50 flex" onKeyDown={event => { if (event.key === "Escape") onClose() }}>
-    <button type="button" aria-label="Close navigation" className="absolute inset-0 cursor-default bg-black/45 dark:bg-black/70" onClick={onClose} />
-    <aside aria-label="Navigation" className="relative flex h-full w-64 max-w-[85vw] flex-col border-r border-slate-200 bg-slate-50 pb-3 pt-4 shadow-xl dark:border-slate-750 dark:bg-slate-925 motion-safe:animate-[slide-in-left_150ms_ease-out]">
-      <div className="mb-6 flex h-10 items-center justify-between px-4">
-        <span className="flex items-center gap-3 px-3 font-heading text-base font-semibold"><MagnitudeMark className="h-8 w-8 shrink-0" />Magnitude</span>
-        <button type="button" autoFocus className="inline-flex size-10 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:bg-slate-800" aria-label="Close navigation" onClick={onClose}><XIcon className="size-5" /></button>
-      </div>
-      <Navigation page={page} navigate={navigate} onNavigate={onClose} serviceState={serviceState} />
-    </aside>
-  </div>
-}
-/** From `md` up: the collapsible sidebar with the window's integrated controls and drag regions. */
-function DockedSidebar({ page, navigate, platform, serviceState }: { page: MainPage; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState }) {
+
+export function AppShell({ page, navigate, platform, serviceState, footer, children, covered = false }: { page: MainPage; covered?: boolean; navigate?: (page: ApplicationPage) => void; platform: string | undefined; serviceState?: SidebarServiceState; footer?: ReactNode; children: ReactNode }) {
+  const [panel] = usePanel()
+  const width = useSyncExternalStore(subscribeResize, () => window.innerWidth, () => 1120)
+  const narrow = width < 720 || (page === "chat" && panel.open && width < (platform === "win32" ? 980 : 925))
   const [collapsed, setCollapsed] = useState(false)
-  const updatePending = useSidebarUpdate().update._tag !== "None"
-  const integratedControls = platform === "darwin" || platform === "win32"
-  const sidebarWidth = collapsed ? 0 : 224
-  return <>
-    {integratedControls && <div aria-hidden="true" data-window-drag-region style={{ left: sidebarWidth }} className="absolute right-0 top-0 z-50 h-8 select-none transition-[left] duration-250 ease-in-out motion-reduce:transition-none [-webkit-app-region:drag]" />}
-    <div data-window-drag-region={integratedControls ? "" : undefined} style={{ width: collapsed ? (platform === "darwin" ? 128 : 64) : sidebarWidth }} className={`absolute left-0 top-0 z-50 flex h-[42px] items-center justify-end px-4 transition-[width] duration-250 ease-in-out motion-reduce:transition-none ${integratedControls ? "select-none [-webkit-app-region:drag]" : ""}`}>
-      <button type="button" className="relative inline-flex size-6 items-center justify-center rounded-sm text-slate-500 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:text-slate-100 [-webkit-app-region:no-drag]" aria-label={collapsed ? (updatePending ? "Expand sidebar, update available" : "Expand sidebar") : "Collapse sidebar"} aria-expanded={!collapsed} aria-controls="desktop-navigation" onClick={() => setCollapsed(value => !value)}>
-        <SidebarSimpleIcon className="size-5" />
-        {collapsed && updatePending && <span data-update-dot aria-hidden="true" className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-blue-500 ring-2 ring-slate-50 dark:ring-slate-925" />}
-      </button>
+  const [drawer, setDrawer] = useState(false)
+  const [preferredSidebar, saveSidebar] = useSidebarWidth()
+  const [chatWidth] = useChatWidth()
+  const [resizingSidebar, setResizingSidebar] = useState(false)
+  useEffect(() => { if (!narrow) setDrawer(false) }, [narrow])
+  const hidden = narrow ? !drawer : collapsed
+  const effectiveSidebar = sidebarWidthFor(preferredSidebar, width)
+  const sidebarMax = maxSidebarWidth(width)
+  const pending = useSidebarUpdate().update._tag !== "None"
+  const label = hidden ? (pending ? "Expand sidebar, update available" : "Expand sidebar") : "Collapse sidebar"
+  const select = useAtomSet(selectedSession)
+  const open = (target: ApplicationPage) => { setDrawer(false); navigate?.(target) }
+  const link = (target: ApplicationPage, name: string, Glyph: Icon) => (
+    <button aria-label={name} disabled={!navigate} className="workspace-destination"
+      aria-current={page === target ? "page" : undefined} onClick={() => open(target)}>
+      <Glyph size={18} weight={page === target ? "fill" : "regular"} />{name}
+    </button>
+  )
+  return <div
+    className="relative flex h-screen overflow-hidden font-sans"
+    data-resizing-sidebar={resizingSidebar || undefined}
+    style={{ "--sidebar": `${effectiveSidebar}px`, "--chat-max-width": CHAT_WIDTH_CSS[chatWidth] } as CSSProperties}
+    onKeyDown={event => {
+      if (drawer && event.key === "Escape") setDrawer(false)
+    }}>
+    {narrow && drawer && <button aria-label="Dismiss navigation" className="absolute inset-0 z-[6] bg-black/40" onClick={() => setDrawer(false)} />}
+    <nav id="workspace-sidebar" className="workspace-nav" data-drawer={narrow} aria-label="Workspace" inert={hidden} aria-hidden={hidden}>
+      <div className="workspace-strip">
+        <div className="workspace-nav-head" data-window-drag-region />
+        <button className="workspace-compose" disabled={!navigate || serviceState !== "ready"}
+          onClick={() => { select(null); open("chat") }}>
+          <PlusIcon aria-hidden="true" size={16} weight="bold" />New Chat
+        </button>
+        {link("chat", "Chat", ChatCircleIcon)}
+        {link("models", "Models", CubeIcon)}
+        {link("connections", "Connections", PlugsIcon)}
+        <SidebarChats page={page} covered={covered || drawer || (panel.open && panel.expanded)} navigate={navigate} onNavigate={() => setDrawer(false)} serviceState={serviceState ?? "unavailable"} />
+        <div className="mt-auto empty:hidden"><SidebarUpdatePill navigate={navigate} onNavigate={() => setDrawer(false)} /></div>
+        {link("settings", "Settings", GearSixIcon)}
+      </div>
+    </nav>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={narrow && drawer}>
+      <div className="relative flex min-h-0 flex-1">
+        <main key={page} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+          <div data-page-content className={page === "chat" ? "mx-auto flex h-full flex-col" : "mx-auto pb-9"}>
+            {children}
+          </div>
+        </main>
+        {page === "chat" && serviceState === "ready" && <SidePanel platform={platform} sidebarHidden={hidden || narrow} />}
+      </div>
+      {footer}
     </div>
-    <aside aria-hidden={collapsed} inert={collapsed} style={{ width: sidebarWidth }} className="shrink-0 overflow-hidden transition-[width] duration-250 ease-in-out motion-reduce:transition-none">
-      <div className={`flex h-full w-56 flex-col border-r border-slate-200 pt-10 pb-3 transition-transform duration-250 ease-in-out motion-reduce:transition-none dark:border-slate-750 ${collapsed ? "-translate-x-full" : "translate-x-0"}`}>
-      <div className="mb-8 mt-4 flex h-8 shrink-0 items-center gap-3 px-7 font-heading text-base font-semibold">
-        <MagnitudeMark className="h-8 w-8 shrink-0" />Magnitude
-      </div>
-      <Navigation page={page} navigate={navigate} serviceState={serviceState} />
-      </div>
-    </aside>
-  </>
+    {!hidden && !narrow && (
+      <SidebarResizeHandle
+        width={effectiveSidebar}
+        max={sidebarMax}
+        onResize={saveSidebar}
+        onReset={() => saveSidebar(null)}
+        onResizingChange={setResizingSidebar}
+      />
+    )}
+    {/* Electron applies drag regions in document order. Keep this hit area after both title bars. */}
+    <button className="workspace-toggle workspace-icon" title={label} aria-label={label} aria-expanded={!hidden}
+      aria-controls="workspace-sidebar" onClick={() => narrow ? setDrawer(!drawer) : setCollapsed(!collapsed)}>
+      <svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="1.75" y="3" width="16.5" height="14" rx="2.5" />
+        <path d="M7.2 3v14" />
+        <path className="workspace-toggle-arrow" d="m13.8 7.6-2.4 2.4 2.4 2.4" />
+      </svg>
+      {hidden && pending && <span data-update-dot aria-hidden="true" className="absolute right-0 top-0 size-2 rounded-full bg-blue-500" />}
+    </button>
+  </div>
 }

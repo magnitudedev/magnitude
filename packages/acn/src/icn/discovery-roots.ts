@@ -46,7 +46,7 @@ const pathFor = (platform: NodeJS.Platform) => platform === "win32" ? win32 : po
 const configured = (value: string | undefined): Option.Option<string> =>
   Option.fromNullable(value?.trim()).pipe(Option.filter((trimmed) => trimmed.length > 0))
 
-/** Expands `~` and makes the path absolute for the host platform. */
+/** Expands `~`, makes the path absolute for the host platform, and drops trailing separators except on roots. */
 export const expandPath = (environment: DiscoveryEnvironment, value: string): string => {
   const path = pathFor(environment.platform)
   const expanded = value === "~"
@@ -54,7 +54,12 @@ export const expandPath = (environment: DiscoveryEnvironment, value: string): st
     : value.startsWith("~/") || value.startsWith("~\\")
       ? path.join(environment.home, value.slice(2))
       : value
-  return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(environment.home, expanded)
+  const normalized = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(environment.home, expanded)
+  return normalized.endsWith(path.sep) && normalized !== path.parse(normalized).root
+    ? normalized.slice(0, -1)
+    : normalized
 }
 
 /** The configured directories, then the defaults, expanded, each once, in order. */

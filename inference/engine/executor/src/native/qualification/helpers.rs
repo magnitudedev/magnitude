@@ -57,7 +57,8 @@ impl SublayerRows {
         match source {
             Some(
                 source @ (crate::operators::SublayerSource::Mix(_)
-                | crate::operators::SublayerSource::Sinkhorn(_)),
+                | crate::operators::SublayerSource::Sinkhorn(_)
+                | crate::operators::SublayerSource::Static(_)),
             ) => {
                 let geometry = crate::operators::streams::StreamsGeometry::of(decoder)
                     .map_err(|error| qualification_dynamic("target", label, error))?
@@ -415,6 +416,8 @@ fn project_attention(
             gate_bound: &any_row_bound(charges, kernel, "GB", ATTENTION, label)?,
             key_bound: &any_row_bound(charges, kernel, "KB", ATTENTION, label)?,
             value_bound: &any_row_bound(charges, kernel, "VB", ATTENTION, label)?,
+            indexer_query_bound: &any_row_bound(charges, kernel, "IQB", ATTENTION, label)?,
+            indexer_key_bound: &any_row_bound(charges, kernel, "IKB", ATTENTION, label)?,
         })
         .map_err(|e| qualification_dynamic("attention_project", label, e))?;
     let per_head = |tensor: &Tensor, extents: &[u64]| {
@@ -500,6 +503,8 @@ fn project_low_rank_query(
             gate_bound: &bound("GB")?,
             key_bound: &bound("KB")?,
             value_bound: &bound("VB")?,
+            indexer_query_bound: &bound("IQB")?,
+            indexer_key_bound: &bound("IKB")?,
         })
         .map_err(|e| qualification_dynamic("attention_project", label, e))?
         .r0)

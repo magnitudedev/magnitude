@@ -165,10 +165,28 @@
         projection::gemm_part<packets::W0, TM, TN>(in, PROJECTION_PARTIALS(PARTIALS, group, SPLIT), w, m, n, k, \
             SPLIT, PROJECTION_GROUPS == 1 ? tile.z : tile.z % (SPLIT), tile.y, tile.x, shared, sg, lane)
 
-// 17..64 rows: the fixed small-row tile and split, then their sum.
+// 9..64 rows: the fixed small-row tile (16 x 64 on Metal 4 tensor ops when
+// m <= 16, else 32 x 64) and split, then their sum.
+#if SEISMIC_HAS_TENSOR_OPS
+#define PROJECTION_SINGLE_GEMM_SMALL                                                                            \
+    PROJECTION_GEMM_SHARED(shared, projection::small_tile_m, projection::small_tile_n);                         \
+    const uint group = PROJECTION_GROUP(tile.z / (projection::small_split));                                    \
+    PROJECTION_OPERANDS(group);                                                                                 \
+    if (m <= 16u)                                                                                               \
+        projection::gemm_part<packets::W0, 16u, projection::small_tile_n>(in,                                   \
+            PROJECTION_PARTIALS(small_partials, group, projection::small_split), w, m, n, k,                    \
+            projection::small_split, PROJECTION_GROUPS == 1 ? tile.z : tile.z % (projection::small_split),      \
+            tile.y, tile.x, shared, sg, lane);                                                                  \
+    else                                                                                                        \
+        projection::gemm_part<packets::W0, projection::small_tile_m, projection::small_tile_n>(in,              \
+            PROJECTION_PARTIALS(small_partials, group, projection::small_split), w, m, n, k,                    \
+            projection::small_split, PROJECTION_GROUPS == 1 ? tile.z : tile.z % (projection::small_split),      \
+            tile.y, tile.x, shared, sg, lane)
+#else
 #define PROJECTION_SINGLE_GEMM_SMALL                                                                            \
     PROJECTION_SINGLE_TILES(projection::small_tile_m, projection::small_tile_n, projection::small_split,        \
         small_partials)
+#endif
 
 #define PROJECTION_SINGLE_REDUCE_SMALL                                                                          \
     const uint group = PROJECTION_GROUP(position.z);                                                            \
@@ -220,7 +238,8 @@
         return;                                                                                                 \
     PROJECTION_OPERANDS(0u);                                                                                    \
     PROJECTION_SINGLE_INT8_SCRATCH;                                                                             \
-    projection::int8_quantize(in, scratch, m, k, index, thread_index, lane, 1.0f)
+    projection::int8_quantize<projection::int8_biased<packets::W0>()>(in, scratch, m, k, index, thread_index,   \
+        lane, 1.0f)
 
 #define PROJECTION_SINGLE_COEFFICIENTS                                                                          \
     if constexpr (!projection::int8_path<packets::W0>())                                                        \
@@ -327,8 +346,21 @@
     projection::gemm_paired<packets::W0, packets::W1, TM, TN>(in, out, w0, w1, m, n, k, tile.y, tile.x, shared, \
         sg, lane)
 
-// 17..64 rows: the fixed small-row tile.
+// 9..64 rows: the fixed small-row tile (16 x 64 on Metal 4 tensor ops when
+// m <= 16, else 32 x 64).
+#if SEISMIC_HAS_TENSOR_OPS
+#define PROJECTION_PAIRED_GEMM_SMALL                                                                            \
+    PROJECTION_GEMM_SHARED(shared, projection::small_tile_m, projection::small_tile_n);                         \
+    PROJECTION_OPERANDS;                                                                                        \
+    if (m <= 16u)                                                                                               \
+        projection::gemm_paired<packets::W0, packets::W1, 16u, projection::small_tile_n>(in, out, w0, w1, m, n, \
+            k, tile.y, tile.x, shared, sg, lane);                                                               \
+    else                                                                                                        \
+        projection::gemm_paired<packets::W0, packets::W1, projection::small_tile_m, projection::small_tile_n>(  \
+            in, out, w0, w1, m, n, k, tile.y, tile.x, shared, sg, lane)
+#else
 #define PROJECTION_PAIRED_GEMM_SMALL PROJECTION_PAIRED_TILES(projection::small_tile_m, projection::small_tile_n)
+#endif
 
 // The tuned tiles past 64 rows.
 #define PROJECTION_PAIRED_GEMM PROJECTION_PAIRED_TILES(TILE_M, TILE_N)
@@ -359,7 +391,8 @@
         return;                                                                                                 \
     PROJECTION_OPERANDS;                                                                                        \
     PROJECTION_PAIRED_INT8_SCRATCH;                                                                             \
-    projection::int8_quantize(in, scratch0, m, k, index, thread_index, lane, 1.0f)
+    projection::int8_quantize<projection::int8_biased<packets::W0, packets::W1>()>(in, scratch0, m, k, index,   \
+        thread_index, lane, 1.0f)
 
 #define PROJECTION_PAIRED_COEFFICIENTS                                                                          \
     if constexpr (!PROJECTION_PAIRED_INT8_PATH)                                                                 \
@@ -834,18 +867,36 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
             out##s, w##s, PROJECTION_PARTNER(s), m, uint(PROJECTION_N##s), k, tile.y, local, shared, sg, lane);
 #define PROJECTION_NONE(s) false
 
-// The staged tiles of the segments not SKIP, TM x TN each, THREADS threads.
-#define PROJECTION_SEGMENTED_TILES(TM, TN, THREADS, SKIP)                                                       \
-    PROJECTION_GEMM_SHARED(shared, TM, TN);                                                                     \
-    PROJECTION_OPERANDS;                                                                                        \
+// The staged tiles of the segments not SKIP, TM x TN each, THREADS threads,
+// using an existing shared-memory buffer `shared`.
+#define PROJECTION_SEGMENTED_TILES_BODY(TM, TN, THREADS, SKIP)                                                  \
     PROJECTION_SEGMENT_FIND_TILES_UNSKIPPED(tile.x, TN, SKIP);                                                  \
     PROJECTION_SEGMENTED_ZEROS(tile.y * (TM), TM, TN, THREADS);                                                 \
     PROJECTION_SEGMENT_CHAIN                                                                                    \
     PROJECTION_EACH_SEGMENT(PROJECTION_SEGMENT_TILES, TM, TN, SKIP)
 
-// 17..64 rows: the fixed small-row tile.
+// The staged tiles of the segments not SKIP, TM x TN each, THREADS threads.
+#define PROJECTION_SEGMENTED_TILES(TM, TN, THREADS, SKIP)                                                       \
+    PROJECTION_GEMM_SHARED(shared, TM, TN);                                                                     \
+    PROJECTION_OPERANDS;                                                                                        \
+    PROJECTION_SEGMENTED_TILES_BODY(TM, TN, THREADS, SKIP)
+
+// 9..64 rows: the fixed small-row tile (16 x 64 on Metal 4 tensor ops when
+// m <= 16, else 32 x 64).
+#if SEISMIC_HAS_TENSOR_OPS
+#define PROJECTION_SEGMENTED_GEMM_SMALL                                                                         \
+    PROJECTION_GEMM_SHARED(shared, projection::small_tile_m, projection::small_tile_n);                         \
+    PROJECTION_OPERANDS;                                                                                        \
+    if (m <= 16u) {                                                                                             \
+        PROJECTION_SEGMENTED_TILES_BODY(16u, projection::small_tile_n, 64u, PROJECTION_NONE)                    \
+    } else {                                                                                                    \
+        PROJECTION_SEGMENTED_TILES_BODY(projection::small_tile_m, projection::small_tile_n, 128u,               \
+            PROJECTION_NONE)                                                                                    \
+    }
+#else
 #define PROJECTION_SEGMENTED_GEMM_SMALL                                                                         \
     PROJECTION_SEGMENTED_TILES(projection::small_tile_m, projection::small_tile_n, 128u, PROJECTION_NONE)
+#endif
 
 // The tuned tiles past 64 rows.
 #define PROJECTION_SEGMENTED_GEMM                                                                               \
@@ -1050,13 +1101,19 @@ inline void segment_tall(thread const In &in, thread const Out &out, thread cons
     PROJECTION_SEGMENT_INT8_SCRATCH_AT(s, (((uint(PROJECTION_N##s) + 31u) / 32u) * 32u),                        \
         PROJECTION_DENSE_CODE_WEIGHTS_ONE(s))
 
+#define PROJECTION_INT8_BIASED_ONE(s, ...)                                                                      \
+    (PROJECTION_INT8_SERVED(s)                                                                                  \
+        && (projection::int8_biased<PROJECTION_PACKET(s)>()                                                     \
+            || (PROJECTION_PAIRED(s) && projection::int8_biased<PROJECTION_PARTNER_PACKET(s)>()))) ||
+
 #define PROJECTION_SEGMENTED_INT8_QUANTIZE                                                                      \
     PROJECTION_SEGMENTED_INT8_ADMITTED;                                                                         \
     if constexpr (SEISMIC_HAS_TENSOR_OPS) {                                                                     \
         PROJECTION_OPERANDS;                                                                                    \
         const projection::int8_scratch scratch = projection::int8_scratch_of(operand, operand_factors,          \
             operand_scales, factors, scales, 0ul, 0ul, k);                                                      \
-        projection::int8_quantize(in, scratch, m, k, index, thread_index, lane, 1.0f);                          \
+        constexpr bool BIASED = PROJECTION_EACH_SEGMENT(PROJECTION_INT8_BIASED_ONE, ) false;                    \
+        projection::int8_quantize<BIASED>(in, scratch, m, k, index, thread_index, lane, 1.0f);                  \
     }
 
 #define PROJECTION_SEGMENT_INT8_COEFFICIENTS(s, ...)                                                            \

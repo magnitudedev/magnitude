@@ -51,7 +51,7 @@ use magnitude_family_contracts::{
     checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
     Block,
     Candidates, DecayGate, Decoder, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm,
-    ExitSite, FamilyError, FamilyId, FeedForwardUp, GateFunction,
+    ExitSite, FamilyError, FamilyId, FeedForwardUp, GateFunction, GateNormOrder,
     GateProjection, GatedDelta, GluLimit, Head, HeadBlock, HeadChain, HeadComponent, HeadHistory,
     HeadInput, HeadNorm, HeadReadout, HeadWeights, HistoryReads, HistoryRows,
     HistorySource, HyperConnectionExit, HyperConnectionMixing,
@@ -258,6 +258,8 @@ impl Geometry {
             key_heads: heads,
             value_heads: heads,
             width,
+            value_width: None,
+            householder_steps: 1,
             head_mapping: RecurrentHeadMapping::Grouped,
             query_key_value: layer.parts(
                 ("attn_q.weight", &projection),
@@ -278,6 +280,7 @@ impl Geometry {
             },
             key_norm_epsilon: KDA_KEY_NORM_EPSILON,
             norm: self.rms(layer.weight("ssm_norm.weight", &[width])?),
+            gate_norm_order: GateNormOrder::NormBeforeGate,
             output_gate: RecurrentGate {
                 projection: GateProjection::LowRank(self.low_rank(layer, "ssm_g_a.weight", "ssm_g_b.weight")?),
                 function: GateFunction::Sigmoid,
@@ -362,6 +365,7 @@ impl Geometry {
             width,
             query: IndexerQuery {
                 input: IndexerInput::QueryRank,
+                pre_norm: None,
                 projection: layer.weight("indexer.attn_q_b.weight", &[product(&[heads, width])?, self.query_rank])?,
                 norm: HeadNorm::None,
                 rounding: RowRounding::None,

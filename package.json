@@ -12,14 +12,13 @@
     "packages/*"
   ],
   "scripts": {
-    "bootstrap": "bun scripts/bootstrap.ts",
+    "bootstrap": "bun install --frozen-lockfile",
     "dev": "bun run scripts/dev.ts",
     "devl": "bun run dev:version && bun run dev:client:local",
     "dev:version": "bun run packages/version/scripts/generate-version.ts --dev",
     "dev:client": "bun run cli/src/index.ts",
     "dev:client:local": "MAGNITUDE_USE_LOCAL=1 bun run cli/src/index.ts",
     "dev:pi": "bun run scripts/dev-pi.ts",
-    "acn:dash": "bun run --cwd packages/acn-dashboard dashboard",
     "build": "bun run packages/version/scripts/generate-version.ts && turbo build",
     "build:release": "bun run icn:catalog:build-bundle && bun run packages/release/scripts/build/host.ts",
     "test:release-bootstrap": "bun run packages/release/scripts/test-bootstrap.ts",
@@ -29,9 +28,8 @@
     "cache:clear:all": "bun run scripts/clear-derived-cache.ts all",
     "cache:clear:assessments": "bun run scripts/clear-derived-cache.ts assessments",
     "onboarding:reset": "bun run scripts/reset-onboarding.ts",
-    "session": "bun run --cwd evals session",
+    "session": "bun run packages/agent/scripts/session.ts",
     "tbench": "bun run evals/tbench/cli.ts",
-    "dash": "bun run --cwd packages/tracing dashboard",
     "events": "cat ~/.magnitude/logs/events.jsonl",
     "events:tail": "tail -f ~/.magnitude/logs/events.jsonl",
     "events:copy": "bun run scripts/copy-file-to-clipboard.ts ~/.magnitude/logs/events.jsonl \"Events copied to clipboard\"",
@@ -95,6 +93,9 @@
   "patchedDependencies": {
     "just-git@1.7.0": "patches/just-git@1.7.0.patch",
     "@changesets/assemble-release-plan@6.0.10": "patches/@changesets%2Fassemble-release-plan@6.0.10.patch",
-    "@effect-atom/atom@0.5.3": "patches/@effect-atom%2Fatom@0.5.3.patch"
+    "@effect-atom/atom@0.5.3": "patches/@effect-atom%2Fatom@0.5.3.patch",
+    "@betteroffice/docx@0.5.1": "patches/@betteroffice%2Fdocx@0.5.1.patch",
+    "@betteroffice/xlsx@0.5.1": "patches/@betteroffice%2Fxlsx@0.5.1.patch",
+    "@betteroffice/pptx@0.5.1": "patches/@betteroffice%2Fpptx@0.5.1.patch"
   }
 }

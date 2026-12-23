@@ -30,6 +30,7 @@ const makeQuant = (overrides: Partial<QuantView> = {}): QuantView => ({
   downloadBytes: 12 * GIB,
   drafterBytes: 0,
   drafterTarget: null,
+  assessmentStatus: overrides.fits === false ? "DoesNotFit" : "Fits",
   fits: true,
   measuring: false,
   speed: 62,

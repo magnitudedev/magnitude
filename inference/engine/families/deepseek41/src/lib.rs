@@ -57,8 +57,9 @@
 //! their trained roundings.
 
 mod family;
+mod projector;
 
-pub use family::DeepSeek41Family;
+pub use family::{DeepSeek41Family, IMAGE_PLACEHOLDER};
 
 use magnitude_artifacts::{
     gguf::{Directory, Scalar, Value},
@@ -591,6 +592,7 @@ impl Geometry {
             width: index_width,
             query: IndexerQuery {
                 input: IndexerInput::QueryRank,
+                pre_norm: None,
                 projection: weight(
                     "indexer.attn_q_b.weight",
                     &[product(&[heads, index_width])?, self.query_rank],
@@ -730,11 +732,6 @@ pub fn inspect_components(
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, FamilyError> {
     recognize(directory)?;
-    if projector.is_some() {
-        return Err(FamilyError::mismatch(format!(
-            "{FAMILY_ID}'s vision projector is not interpreted yet"
-        )));
-    }
     let m = Metadata::new(directory, FAMILY_ID);
     // Uninterpreted sibling DSpark drafter metadata carried on target GGUFs;
     // any stray drafter tensors are still rejected by `Tensors::finish`.
@@ -830,6 +827,9 @@ pub fn inspect_components(
                 .push(sublayer);
         }
     }
+    let vision = projector
+        .map(|projector| projector::describe_projector(projector, hidden))
+        .transpose()?;
     let definition = ModelDefinition {
         family: FamilyId(FAMILY_ID.into()),
         artifact_identity: identity,
@@ -866,7 +866,7 @@ pub fn inspect_components(
             },
         },
         head: None,
-        vision: None,
+        vision,
         draft: None,
     };
     m.finish()?;

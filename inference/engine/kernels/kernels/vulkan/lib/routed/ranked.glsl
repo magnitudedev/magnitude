@@ -41,59 +41,182 @@ bool selection_precedes(float value, uint candidate, float best, uint best_candi
 
 #define ROUTE_EXCLUDED uintBitsToFloat(0x7fc00000u)
 
-#define ROUTE_DEFINE_RANK_AT \
-void route_rank_at(uint64_t logits_base, uint64_t row, out float chosen[ROUTE_K], out int winners[ROUTE_K]) { \
-    const uint lane = SEISMIC_LANE; \
-    const uint held = selection_candidates(ROUTE_E, lane); \
-    float probability[ROUTE_PER_LANE]; \
-    float maximum = -uintBitsToFloat(0x7f800000u); \
-    [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
-        probability[i] = i < held \
-            ? element_f32_at(logits_base + (row * uint64_t(ROUTE_STRIDE) + uint64_t(lane + 32u * i)) * 4ul) \
-            : -uintBitsToFloat(0x7f800000u); \
-        maximum = max(maximum, probability[i]); \
-    } \
-    maximum = seismic_subgroup_max(maximum); \
-    float total = 0.0; \
-    [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
-        if (i < held) { \
-            probability[i] = exp(probability[i] - maximum); \
-            total += probability[i]; \
+// Register-only vector containers for expert ranking (up to 32 experts/lane =
+// 1024 experts, and K <= 16 selected slots). Stored as `vec4`/`ivec4` structs
+// rather than `Function`-class arrays so Windows `AMD_PROPRIETARY` LLPC
+// (`inline_calls = false`) never sees a dynamic `OpAccessChain` into a
+// `Function` array (#500, #716) and loops stay rolled and compact (#469, #473).
+#if defined(SEISMIC_STATIC_E) && ((SEISMIC_STATIC_E + 31) / 32) > 32
+#error "ranked_f32 holds at most 32 experts per lane (E <= 1024)"
+#endif
+#if defined(SEISMIC_STATIC_K) && SEISMIC_STATIC_K > 16
+#error "ranked_f16 and ranked_i16 hold at most K <= 16 selected experts"
+#endif
+struct ranked_f32 {
+    vec4 v0, v1, v2, v3;
+    vec4 v4, v5, v6, v7;
+};
+
+struct ranked_f16 {
+    vec4 v0, v1, v2, v3;
+};
+
+struct ranked_i16 {
+    ivec4 v0, v1, v2, v3;
+};
+
+ranked_f32 ranked_f32_zero() {
+    return ranked_f32(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+}
+
+ranked_f16 ranked_f16_zero() {
+    return ranked_f16(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+}
+
+ranked_i16 ranked_i16_zero() {
+    return ranked_i16(ivec4(0), ivec4(0), ivec4(0), ivec4(0));
+}
+
+float ranked_v4_get(vec4 v, uint i) {
+    return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
+}
+
+void ranked_v4_set(inout vec4 v, uint i, float x) {
+    if (i == 0u) v.x = x; else if (i == 1u) v.y = x; else if (i == 2u) v.z = x; else v.w = x;
+}
+
+int ranked_iv4_get(ivec4 v, uint i) {
+    return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
+}
+
+void ranked_iv4_set(inout ivec4 v, uint i, int x) {
+    if (i == 0u) v.x = x; else if (i == 1u) v.y = x; else if (i == 2u) v.z = x; else v.w = x;
+}
+
+float ranked_f32_get(ranked_f32 a, uint i) {
+    const uint g = i >> 2u;
+    const vec4 v = g < 4u
+        ? (g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3)))
+        : (g == 4u ? a.v4 : (g == 5u ? a.v5 : (g == 6u ? a.v6 : a.v7)));
+    return ranked_v4_get(v, i & 3u);
+}
+
+void ranked_f32_set(inout ranked_f32 a, uint i, float x) {
+    const uint g = i >> 2u;
+    const uint k = i & 3u;
+    if (g < 4u) {
+        if (g == 0u) ranked_v4_set(a.v0, k, x);
+        else if (g == 1u) ranked_v4_set(a.v1, k, x);
+        else if (g == 2u) ranked_v4_set(a.v2, k, x);
+        else ranked_v4_set(a.v3, k, x);
+    } else {
+        if (g == 4u) ranked_v4_set(a.v4, k, x);
+        else if (g == 5u) ranked_v4_set(a.v5, k, x);
+        else if (g == 6u) ranked_v4_set(a.v6, k, x);
+        else ranked_v4_set(a.v7, k, x);
+    }
+}
+
+float ranked_f16_get(ranked_f16 a, uint i) {
+    const uint g = i >> 2u;
+    const vec4 v = g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3));
+    return ranked_v4_get(v, i & 3u);
+}
+
+void ranked_f16_set(inout ranked_f16 a, uint i, float x) {
+    const uint g = i >> 2u;
+    const uint k = i & 3u;
+    if (g == 0u) ranked_v4_set(a.v0, k, x);
+    else if (g == 1u) ranked_v4_set(a.v1, k, x);
+    else if (g == 2u) ranked_v4_set(a.v2, k, x);
+    else ranked_v4_set(a.v3, k, x);
+}
+
+int ranked_i16_get(ranked_i16 a, uint i) {
+    const uint g = i >> 2u;
+    const ivec4 v = g == 0u ? a.v0 : (g == 1u ? a.v1 : (g == 2u ? a.v2 : a.v3));
+    return ranked_iv4_get(v, i & 3u);
+}
+
+void ranked_i16_set(inout ranked_i16 a, uint i, int x) {
+    const uint g = i >> 2u;
+    const uint k = i & 3u;
+    if (g == 0u) ranked_iv4_set(a.v0, k, x);
+    else if (g == 1u) ranked_iv4_set(a.v1, k, x);
+    else if (g == 2u) ranked_iv4_set(a.v2, k, x);
+    else ranked_iv4_set(a.v3, k, x);
+}
+
+#define ROUTE_RANK_AT_INLINE(LOGITS_BASE, ROW, CHOSEN, WINNERS) \
+    do { \
+        const uint64_t _rra_logits = (LOGITS_BASE); \
+        const uint64_t _rra_row = (ROW); \
+        const uint _rra_lane = SEISMIC_LANE; \
+        const uint _rra_held = selection_candidates(ROUTE_E, _rra_lane); \
+        ranked_f32 _rra_prob = ranked_f32_zero(); \
+        float _rra_max = -uintBitsToFloat(0x7f800000u); \
+        for (uint _rra_i = 0u; _rra_i < ROUTE_PER_LANE; ++_rra_i) { \
+            const float _rra_v = _rra_i < _rra_held \
+                ? element_f32_at(_rra_logits + (_rra_row * uint64_t(ROUTE_STRIDE) + uint64_t(_rra_lane + 32u * _rra_i)) * 4ul) \
+                : -uintBitsToFloat(0x7f800000u); \
+            ranked_f32_set(_rra_prob, _rra_i, _rra_v); \
+            _rra_max = max(_rra_max, _rra_v); \
         } \
-    } \
-    total = seismic_subgroup_sum_f32(total); \
-    [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) \
-        probability[i] = i < held ? selection_ranked(seismic_div_rn(probability[i], total)) : ROUTE_EXCLUDED; \
-    [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) \
-        if (i < held) \
-            SELECTION_KEY(row, lane + 32u * i, probability[i]); \
-    float best = -uintBitsToFloat(0x7f800000u); \
-    uint best_candidate = 0u; \
-    [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
-        const uint c = lane + 32u * i + 1u; \
-        if (selection_precedes(probability[i], c, best, best_candidate)) { \
-            best = probability[i]; \
-            best_candidate = c; \
+        _rra_max = seismic_subgroup_max(_rra_max); \
+        float _rra_total = 0.0; \
+        for (uint _rra_i = 0u; _rra_i < ROUTE_PER_LANE; ++_rra_i) { \
+            if (_rra_i < _rra_held) { \
+                const float _rra_e = exp(ranked_f32_get(_rra_prob, _rra_i) - _rra_max); \
+                ranked_f32_set(_rra_prob, _rra_i, _rra_e); \
+                _rra_total += _rra_e; \
+            } \
         } \
-    } \
-    [[unroll]] for (uint rank = 0u; rank < ROUTE_K; ++rank) { \
-        float winner_probability; \
-        const int winner = reduce_argmax(best, int(best_candidate) - 1, REDUCE_HIGHER_INDEX, winner_probability); \
-        const uint winner_c = uint(winner + 1); \
-        chosen[rank] = winner_probability; \
-        winners[rank] = winner; \
-        if (rank + 1u < ROUTE_K && best_candidate == winner_c) { \
-            best = -uintBitsToFloat(0x7f800000u); \
-            best_candidate = 0u; \
-            [[unroll]] for (uint i = 0u; i < ROUTE_PER_LANE; ++i) { \
-                const uint c = lane + 32u * i + 1u; \
-                if (c == winner_c) \
-                    probability[i] = ROUTE_EXCLUDED; \
-                else if (selection_precedes(probability[i], c, best, best_candidate)) { \
-                    best = probability[i]; \
-                    best_candidate = c; \
+        REDUCE_SUBGROUP_SUM_F32_INLINE(_rra_total, _rra_total); \
+        for (uint _rra_i = 0u; _rra_i < ROUTE_PER_LANE; ++_rra_i) { \
+            const float _rra_p = _rra_i < _rra_held \
+                ? selection_ranked(seismic_div_rn(ranked_f32_get(_rra_prob, _rra_i), _rra_total)) \
+                : ROUTE_EXCLUDED; \
+            ranked_f32_set(_rra_prob, _rra_i, _rra_p); \
+        } \
+        for (uint _rra_i = 0u; _rra_i < ROUTE_PER_LANE; ++_rra_i) \
+            if (_rra_i < _rra_held) \
+                SELECTION_KEY(_rra_row, _rra_lane + 32u * _rra_i, ranked_f32_get(_rra_prob, _rra_i)); \
+        float _rra_best = -uintBitsToFloat(0x7f800000u); \
+        uint _rra_best_c = 0u; \
+        for (uint _rra_i = 0u; _rra_i < ROUTE_PER_LANE; ++_rra_i) { \
+            const uint _rra_c = _rra_lane + 32u * _rra_i + 1u; \
+            const float _rra_p = ranked_f32_get(_rra_prob, _rra_i); \
+            if (selection_precedes(_rra_p, _rra_c, _rra_best, _rra_best_c)) { \
+                _rra_best = _rra_p; \
+                _rra_best_c = _rra_c; \
+            } \
+        } \
+        CHOSEN = ranked_f16_zero(); \
+        WINNERS = ranked_i16_zero(); \
+        for (uint _rra_rank = 0u; _rra_rank < ROUTE_K; ++_rra_rank) { \
+            float _rra_wp; \
+            int _rra_winner; \
+            REDUCE_ARGMAX_INLINE(_rra_best, int(_rra_best_c) - 1, REDUCE_HIGHER_INDEX, _rra_wp, _rra_winner); \
+            const uint _rra_winner_c = uint(_rra_winner + 1); \
+            ranked_f16_set(CHOSEN, _rra_rank, _rra_wp); \
+            ranked_i16_set(WINNERS, _rra_rank, _rra_winner); \
+            if (_rra_rank + 1u < ROUTE_K && _rra_best_c == _rra_winner_c) { \
+                _rra_best = -uintBitsToFloat(0x7f800000u); \
+                _rra_best_c = 0u; \
+                for (uint _rra_i = 0u; _rra_i < ROUTE_PER_LANE; ++_rra_i) { \
+                    const uint _rra_c = _rra_lane + 32u * _rra_i + 1u; \
+                    if (_rra_c == _rra_winner_c) { \
+                        ranked_f32_set(_rra_prob, _rra_i, ROUTE_EXCLUDED); \
+                    } else { \
+                        const float _rra_p = ranked_f32_get(_rra_prob, _rra_i); \
+                        if (selection_precedes(_rra_p, _rra_c, _rra_best, _rra_best_c)) { \
+                            _rra_best = _rra_p; \
+                            _rra_best_c = _rra_c; \
+                        } \
+                    } \
                 } \
             } \
         } \
-    } \
-}
+    } while (false)
+
+#define ROUTE_DEFINE_RANK_AT

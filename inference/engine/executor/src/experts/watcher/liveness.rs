@@ -5,18 +5,19 @@
 use super::core::Core;
 use super::requests::Service;
 use super::residency::Residency;
+use super::steps::Steps;
 use super::telemetry::CompletionError;
 use super::{Shared, decode, scratch};
 use magnitude_cost_model::FileLine;
 use crate::experts::ExchangeTable;
-use crate::experts::exchange::{Bound, Bounds, Kind, Probe, Progress, Trip, Watchdog, Watched, Witness};
+use crate::experts::exchange::{Bound, Bounds, FAILED, Kind, Probe, Progress, Trip, Watchdog, Watched, Witness};
 use crate::experts::yielding::Yielding;
 use magnitude_kernels::constants;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::watched::{MULTIPLE, VolumeBound};
+use crate::watched::{MULTIPLE, UNPRICED_PROGRESS, VolumeBound};
 
 /// What bounds every answer of the load's exchange, fixed as the watcher
 /// starts beside the read line, which the run measures as it goes.
@@ -102,6 +103,9 @@ pub(super) fn watch(
     }
     // The request service's rest and the parks' keeper's, as each sets it.
     let rests = [service.lock().expect("the request service is never left by a panic").rested(), shared.parks.rested()];
+    let custom_bounds = bounds.is_some();
+    let tier_copy_dma = core.extents.tier_copy_dma;
+    let scratch_tables: Vec<ExchangeTable> = core.layers.iter().map(|served| served.scratch.clone()).collect();
     let bounds = bounds.unwrap_or_else(|| {
         let shared = shared.clone();
         Box::new(move || {
@@ -169,7 +173,7 @@ pub(super) fn watch(
                 || shared.transport.decode_reactor_active()
         })
     };
-    let probes: Vec<Probe> = vec![
+    let mut probes: Vec<Probe> = vec![
         Box::new({
             let shared = shared.clone();
             move || {
@@ -180,6 +184,7 @@ pub(super) fn watch(
                 Some(Progress {
                     token: seq,
                     summary: format!("resize ask ({kind}) waiting for {:?}", at.elapsed()),
+                    min_limit: None,
                 })
             }
         }),
@@ -207,6 +212,7 @@ pub(super) fn watch(
                         "decode reactor (submitted={}, settled={}, completed={}, cursor={}, phase={})",
                         p.submitted, p.settled, p.completed, p.cursor, p.phase
                     ),
+                    min_limit: None,
                 })
             }
         }),
@@ -217,10 +223,26 @@ pub(super) fn watch(
                     return None;
                 }
                 let (token, summary) = shared.transport.prefill_wait_progress()?;
-                Some(Progress { token, summary })
+                Some(Progress { token, summary, min_limit: None })
             }
         }),
     ];
+    if !tier_copy_dma {
+        let shared = shared.clone();
+        // GPU prefill compute between Layer L's last answered round and Layer
+        // L+1's arrival (e.g. long-context attention or leading dense layers)
+        // is not priced by `Answers::longest`'s host I/O bound alone. Floor
+        // production bounds at `UNPRICED_PROGRESS` (60 s) so slow legitimate
+        // layers never false-positive while genuine GPU/queue deadlocks still
+        // trip promptly instead of hanging indefinitely.
+        let prefill_min_limit = (!custom_bounds).then_some(UNPRICED_PROGRESS);
+        probes.push(Box::new(move || {
+            if shared.life.ended().is_some() {
+                return None;
+            }
+            prefill_step_progress(&shared.steps, &scratch_tables, prefill_min_limit)
+        }));
+    }
     let parked = {
         let shared = shared.clone();
         Box::new(move || shared.parks.reached())
@@ -318,7 +340,7 @@ impl Shared {
     pub(super) fn end_serving(&self, reason: String) {
         self.transport.end_serving(reason.clone());
         self.life.end(reason);
-        self.resizing.wake();
+        self.resizing.close();
         self.events().notify();
         self.telemetry.shadow_events().notify();
     }
@@ -330,7 +352,7 @@ impl Shared {
     pub(super) fn stop_serving(&self) {
         self.life.stop();
         self.transport.end_serving("watcher stopped".into());
-        self.resizing.wake();
+        self.resizing.close();
         self.events().notify();
         self.telemetry.shadow_events().notify();
     }
@@ -359,5 +381,200 @@ impl Shared {
     pub(super) fn failed_completion(&self, error: CompletionError) {
         let CompletionError { layer, error } = error;
         self.end_serving(format!("streamed layer {layer}'s sampled block stamps: {error}"));
+    }
+}
+
+/// Lock-free liveness progress snapshot for an in-kernel (`!tier_copy_dma`)
+/// scratch-served prefill group.
+///
+/// Combines the earliest running scratch group's identity (`first`, `ended`),
+/// `steps.frontier()`, and atomic `SCRATCH_ASK` / `ROUND_LANE` request and
+/// answer counts/frontiers across all streamed layers. Any forward progress
+/// (front ask published, ask answered, round arrived, round answered, or step
+/// retired) changes the progress token; stalling between Layer `L`'s last
+/// answered round and Layer `L+1`'s `ROUND_LANE(0)` arrival (when zero lanes
+/// are unanswered) freezes the token so the watchdog trips cleanly.
+fn prefill_step_progress(
+    steps: &Steps,
+    scratch_tables: &[ExchangeTable],
+    min_limit: Option<Duration>,
+) -> Option<Progress> {
+    let (first, count, ended, frontier) = steps.active_scratch_group()?;
+    let end = first.saturating_add(count);
+    let mut ask_req_count = 0u64;
+    let mut ask_ans_count = 0u64;
+    let mut round_req_count = 0u64;
+    let mut round_ans_count = 0u64;
+    let mut highest_ask_layer: Option<usize> = None;
+    let mut highest_round_req: Option<(usize, u64, u64)> = None;
+    let mut highest_round_ans: Option<(usize, u64, u64)> = None;
+
+    for (layer, table) in scratch_tables.iter().enumerate() {
+        let shape = table.table();
+        let slots = shape.slots();
+        let lanes = shape.lanes();
+        if slots == 0 {
+            continue;
+        }
+        for step in first..end {
+            let slot = step % slots;
+            let (req, ans) = table.held(slot, constants::SCRATCH_ASK);
+            if req == step {
+                ask_req_count += 1;
+                highest_ask_layer = Some(layer);
+            }
+            if (ans & !FAILED) == step {
+                ask_ans_count += 1;
+            }
+            for lane in constants::ROUND_LANE(0)..lanes {
+                let (req, ans) = table.held(slot, lane);
+                if req == step {
+                    round_req_count += 1;
+                    highest_round_req = Some((layer, step, lane));
+                }
+                if (ans & !FAILED) == step {
+                    round_ans_count += 1;
+                    highest_round_ans = Some((layer, step, lane));
+                }
+            }
+        }
+    }
+
+    let mix = |acc: u64, v: u64| -> u64 {
+        let mut x = acc ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^ (x >> 27)
+    };
+    let mut token = 0u64;
+    token = mix(token, first);
+    token = mix(token, ended);
+    token = mix(token, frontier);
+    token = mix(token, ask_req_count);
+    token = mix(token, ask_ans_count);
+    token = mix(token, round_req_count);
+    token = mix(token, round_ans_count);
+    if let Some(layer) = highest_ask_layer {
+        token = mix(token, (layer as u64).wrapping_add(1));
+    }
+    if let Some((layer, step, lane)) = highest_round_req {
+        token = mix(token, ((layer as u64) << 32) ^ step ^ (lane << 16));
+    }
+    if let Some((layer, step, lane)) = highest_round_ans {
+        token = mix(token, ((layer as u64) << 33) ^ step ^ (lane << 17));
+    }
+
+    Some(Progress {
+        token,
+        summary: format!(
+            "in-kernel prefill step (group={first}..{end}, ended={ended}, frontier={frontier}, \
+             asks={ask_req_count}/{ask_ans_count}, rounds={round_req_count}/{round_ans_count}, \
+             last_ask_layer={highest_ask_layer:?}, last_round_req={highest_round_req:?}, last_round_ans={highest_round_ans:?})"
+        ),
+        min_limit,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FlightDepth;
+    use crate::experts::exchange::{Park, Pulse};
+    use crate::watched::Reads;
+    use magnitude_kernels::SlotTable;
+    use seismic::{BackendName, Devices, Element, Tensor};
+    use seismic_io::EngineWork;
+    use std::collections::HashMap;
+    use std::sync::mpsc;
+
+    fn scratch_table(slots: u64, rounds: u64, pulse: &Pulse) -> ExchangeTable {
+        let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let table = SlotTable::scratch(slots, rounds);
+        ExchangeTable::new(
+            Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(),
+            table,
+            pulse,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prefill_step_progress_advances_across_layer_milestones_and_trips_watchdog_on_inter_layer_stall() {
+        let steps = Arc::new(Steps::new(FlightDepth::SERIAL, 4, Pulse::new()));
+        let layer0 = scratch_table(4, 2, steps.pulse());
+        let layer1 = scratch_table(4, 2, steps.pulse());
+        let tables = vec![layer0.clone(), layer1.clone()];
+
+        // Inactive when no scratch-served group is running.
+        assert!(prefill_step_progress(&steps, &tables, None).is_none());
+
+        // Start a 2-step scratch prompt group.
+        let first = steps.begin_scratch_group(2);
+        let p0 = prefill_step_progress(&steps, &tables, None).expect("active scratch group reports progress");
+
+        // Layer 0 front publishes SCRATCH_ASK -> token advances.
+        layer0.request(first, constants::SCRATCH_ASK);
+        let p1 = prefill_step_progress(&steps, &tables, None).unwrap();
+        assert_ne!(p0.token, p1.token, "SCRATCH_ASK request must advance progress token");
+
+        // Layer 0 fill arrives at ROUND_LANE(0) -> token advances.
+        layer0.request(first, constants::ROUND_LANE(0));
+        let p2 = prefill_step_progress(&steps, &tables, None).unwrap();
+        assert_ne!(p1.token, p2.token, "ROUND_LANE(0) request must advance progress token");
+
+        // Host answers Layer 0 ROUND_LANE(0) -> token advances, and NO lane is unanswered now!
+        layer0.answer(first, constants::ROUND_LANE(0), false);
+        let p3 = prefill_step_progress(&steps, &tables, None).unwrap();
+        assert_ne!(p2.token, p3.token, "ROUND_LANE(0) answer must advance progress token");
+
+        // Now simulate the Issue #807 blind spot: Layer 0's round was answered,
+        // so zero waited lanes are unanswered, yet Layer 1 never arrives.
+        let limit = Duration::from_millis(25);
+        let (tx, rx) = mpsc::channel();
+        let steps_probe = Arc::clone(&steps);
+        let tables_probe = tables.clone();
+        let watchdog = Watchdog::start(
+            vec![
+                Watched { kind: Kind::Scratch, layer: 0, slots: layer0.clone() },
+                Watched { kind: Kind::Scratch, layer: 1, slots: layer1.clone() },
+            ],
+            Box::new(|| Park::Clear),
+            {
+                let steps = Arc::clone(&steps);
+                Box::new(move |step| steps.ended(step))
+            },
+            {
+                let steps = Arc::clone(&steps);
+                Box::new(move || steps.in_flight() > 0)
+            },
+            vec![Box::new(move || prefill_step_progress(&steps_probe, &tables_probe, None))],
+            steps.events().clone(),
+            Box::new(|| Reads {
+                outstanding: false,
+                engine: EngineWork { ended: 0, reading: Vec::new(), last_ended: HashMap::new() },
+            }),
+            Box::new(move || Bounds {
+                lane: Bound { limit, derivation: "test".into() },
+                volumes: VolumeBound(None),
+            }),
+            Vec::new(),
+            Box::new(move |report| {
+                let _ = tx.send(report);
+            }),
+        )
+        .unwrap();
+
+        let report = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watchdog must trip on inter-layer prefill stall with zero unanswered lanes");
+        assert!(report.contains("in-kernel prefill step"), "{report}");
+        assert!(report.contains("last_round_ans=Some((0, 1, 1))"), "{report}");
+        drop(watchdog);
+
+        // Once all steps of the scratch group end, the probe goes inactive again.
+        steps.end_played(first);
+        let p4 = prefill_step_progress(&steps, &tables, None).expect("one step still running");
+        assert_ne!(p3.token, p4.token, "ending a step must advance progress token");
+        steps.end_played(first + 1);
+        assert!(prefill_step_progress(&steps, &tables, None).is_none());
     }
 }

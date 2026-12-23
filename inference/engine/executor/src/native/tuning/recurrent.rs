@@ -23,9 +23,10 @@ use std::collections::BTreeMap;
 use crate::operators::gated_delta::{self, graph::CHUNKED_ROWS};
 use magnitude_family_contracts::{Operator, RecurrentHeadMapping, WeightKind, WeightScope};
 use magnitude_kernels::{
-    attention_output, attention_project, gated_delta_chunk, gated_delta_project,
-    gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved, kimi_delta_chunk,
-    kimi_delta_step,
+    attention_output, attention_project, delta_product_chunk, delta_product_project,
+    delta_product_project_convolved, delta_product_step, delta_product_step_convolved,
+    gated_delta_chunk, gated_delta_project, gated_delta_project_convolved,
+    gated_delta_step, gated_delta_step_convolved, kimi_delta_chunk, kimi_delta_step,
 };
 use seismic::{BuildError, Element, Tensor};
 
@@ -41,6 +42,10 @@ pub(crate) struct RecurrentShape {
     pub key_heads: u64,
     pub value_heads: u64,
     pub width: u64,
+    /// Value head width (`DV`): equals `width` for GDN/KDA, distinct for DeltaProduct.
+    pub value_width: u64,
+    /// Householder reflections per token (`P`): 1 for GDN/KDA, `householder_steps` for DeltaProduct.
+    pub householder_steps: u64,
     pub convolution_width: u64,
     /// Log-decays per value head and row (`GatedDelta::decay_width`).
     pub decay_width: u64,
@@ -49,11 +54,14 @@ pub(crate) struct RecurrentShape {
 
 impl RecurrentShape {
     fn channels(&self) -> u64 {
-        (2 * self.key_heads + self.value_heads) * self.width
+        (1 + self.householder_steps) * self.key_heads * self.width
+            + self.householder_steps * self.value_heads * self.value_width
     }
 
     fn projection_width(&self) -> u64 {
-        self.channels() + self.value_heads * self.width + 2 * self.value_heads
+        self.channels()
+            + self.value_heads * self.value_width
+            + (1 + self.householder_steps) * self.value_heads
     }
 
     /// `H`, `NK`, `NV`, `W`, with the hidden width read from every layer's
@@ -75,11 +83,42 @@ impl RecurrentShape {
         ])
     }
 
+    /// `H`, `PT`, `NM`, `NK`, `NV`, `DK`, `DV`, `P` for `delta_product_project`.
+    fn delta_product_projection_statics(
+        &self,
+        inputs: &ModelInputs<'_>,
+    ) -> Result<Vec<(&'static str, u64)>, String> {
+        let (_, hidden) =
+            projection_shape(inputs, &self.scopes, WeightKind::RecurrentQueryKeyValue)?;
+        let (parts, norm) = inputs.input_form(&self.scopes, hidden)?;
+        Ok(vec![
+            ("H", hidden),
+            ("PT", parts),
+            ("NM", norm),
+            ("NK", self.key_heads),
+            ("NV", self.value_heads),
+            ("DK", self.width),
+            ("DV", self.value_width),
+            ("P", self.householder_steps),
+        ])
+    }
+
     fn state_statics(&self) -> Vec<(&'static str, u64)> {
         vec![
             ("NK", self.key_heads),
             ("NV", self.value_heads),
             ("W", self.width),
+            ("C", self.convolution_width),
+        ]
+    }
+
+    fn delta_product_state_statics(&self) -> Vec<(&'static str, u64)> {
+        vec![
+            ("NK", self.key_heads),
+            ("NV", self.value_heads),
+            ("DK", self.width),
+            ("DV", self.value_width),
+            ("P", self.householder_steps),
             ("C", self.convolution_width),
         ]
     }
@@ -266,7 +305,7 @@ impl EntryTuning for RecurrentOutputTuning {
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let (hidden, columns) =
             projection_shape(inputs, &self.shape.scopes, WeightKind::RecurrentOutput)?;
-        if columns != self.shape.value_heads * self.shape.width {
+        if columns != self.shape.value_heads * self.shape.value_width {
             return Err("the recurrent output projection disagrees with the binding".into());
         }
         let (streams, inject) = inputs.join(&self.shape.scopes)?;
@@ -275,7 +314,7 @@ impl EntryTuning for RecurrentOutputTuning {
             ("SN", streams),
             ("IN", inject),
             ("Q", self.shape.value_heads),
-            ("W", self.shape.width),
+            ("W", self.shape.value_width),
             (
                 "OS",
                 scale_extent(inputs, &self.shape.scopes, WeightKind::RecurrentOutput)?,
@@ -292,7 +331,7 @@ impl EntryTuning for RecurrentOutputTuning {
     fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
         UnitWork::Dense {
             rows: statics.get("D").copied().unwrap_or(1).max(1),
-            cols: self.shape.value_heads * self.shape.width,
+            cols: self.shape.value_heads * self.shape.value_width,
             groups: 1,
             weights: vec![self.output],
         }
@@ -324,7 +363,7 @@ impl EntryTuning for RecurrentOutputTuning {
                     inject: inputs.activation(Element::f32(), &[point.rows, inject], seed + 3)?,
                     gated: inputs.activation(
                         self.activation,
-                        &[point.rows, self.shape.value_heads, self.shape.width],
+                        &[point.rows, self.shape.value_heads, self.shape.value_width],
                         seed + 2,
                     )?,
                     scale: inputs
@@ -434,7 +473,7 @@ fn delta_tape_states(
 ) -> Result<(CaseState, CaseState), BuildError> {
     let delta = inputs.activation(
         Element::f32(),
-        &[TUNING_BANKS, shape.value_heads, shape.width, shape.width],
+        &[TUNING_BANKS, shape.value_heads, shape.value_width, shape.width],
         seed + 3,
     )?;
     let tape = inputs.activation(
@@ -442,7 +481,9 @@ fn delta_tape_states(
         &[
             TUNING_BANKS,
             TUNING_TAPE_ROWS,
-            (shape.value_heads + shape.key_heads) * shape.width + shape.value_heads * shape.decay_width,
+            shape.householder_steps
+                * (shape.value_heads * shape.value_width + shape.key_heads * shape.width)
+                + shape.value_heads * shape.decay_width,
         ],
         seed + 4,
     )?;
@@ -901,7 +942,7 @@ pub(crate) struct KimiProjectCase {
     weights: [Tensor; 4],
     empty: Tensor,
     scales: [Tensor; 4],
-    bounds: [Tensor; 4],
+    bounds: [Tensor; 6],
     epsilon: f32,
 }
 
@@ -975,7 +1016,14 @@ impl EntryTuning for KimiProjectTuning {
         statics.extend(packing_statics(
             inputs,
             scopes,
-            &[("QB", query), ("GB", gate), ("KB", key), ("VB", value)],
+            &[
+                ("QB", query),
+                ("GB", gate),
+                ("KB", key),
+                ("VB", value),
+                ("IQB", None),
+                ("IKB", None),
+            ],
         )?);
         Ok(statics)
     }
@@ -1029,7 +1077,18 @@ impl EntryTuning for KimiProjectTuning {
                     weights,
                     empty,
                     scales: segment_scales(inputs, scope, KIMI_SEGMENTS.map(Some))?,
-                    bounds: segment_bounds(inputs, scope, KIMI_SEGMENTS.map(Some))?,
+                    bounds: segment_bounds(
+                        inputs,
+                        scope,
+                        [
+                            Some(KIMI_SEGMENTS[0]),
+                            Some(KIMI_SEGMENTS[1]),
+                            Some(KIMI_SEGMENTS[2]),
+                            Some(KIMI_SEGMENTS[3]),
+                            None,
+                            None,
+                        ],
+                    )?,
                     epsilon: self.epsilon,
                 })
             })
@@ -1056,6 +1115,8 @@ impl EntryTuning for KimiProjectTuning {
             gate_bound: &case.bounds[1],
             key_bound: &case.bounds[2],
             value_bound: &case.bounds[3],
+            indexer_query_bound: &case.bounds[4],
+            indexer_key_bound: &case.bounds[5],
         }
     }
 
@@ -1254,4 +1315,451 @@ macro_rules! kimi_state_entry {
 
 kimi_state_entry!(KimiStepTuning, kimi_delta_step, |rows| rows < CHUNKED_ROWS);
 kimi_state_entry!(KimiChunkTuning, kimi_delta_chunk, |rows| rows >= CHUNKED_ROWS);
+
+/// `delta_product_project`: RMS prologue, segmented qkv | z | alpha | beta
+/// for Gated DeltaProduct (Mistral 5).
+#[derive(Clone)]
+pub(crate) struct DeltaProductProjectTuning(pub RecurrentProjectTuning);
+
+pub(crate) struct DeltaProductProjectCase {
+    base: RecurrentProjectCase,
+    form: Tensor,
+}
+
+impl EntryTuning for DeltaProductProjectTuning {
+    type Entry = delta_product_project::Entry;
+    type Case = DeltaProductProjectCase;
+
+    fn launches(&self) -> usize {
+        self.0.shape.scopes.len()
+    }
+
+    fn bindings(&self) -> String {
+        self.0.bindings()
+    }
+
+    fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+        let scopes = &self.0.shape.scopes;
+        let mut statics = self.0.shape.delta_product_projection_statics(inputs)?;
+        statics.extend(packing_statics(
+            inputs,
+            scopes,
+            &[
+                ("QB", Some(WeightKind::RecurrentQueryKeyValue)),
+                ("ZB", Some(WeightKind::RecurrentGate)),
+            ],
+        )?);
+        Ok(statics)
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = &self.0.shape;
+        let k = statics.get("H").copied().unwrap_or(1).max(1);
+        UnitWork::Segments {
+            k,
+            g: 1,
+            segments: vec![
+                (shape.channels(), self.0.qkv),
+                (shape.value_heads * shape.value_width, self.0.gate),
+                (shape.value_heads, self.0.alpha),
+                (shape.householder_steps * shape.value_heads, self.0.beta),
+            ],
+        }
+    }
+
+    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+        row_points(limits)
+    }
+
+    fn rotation(
+        &self,
+        inputs: &mut TuningInputs<'_, '_>,
+        point: &PointShape,
+    ) -> Result<Vec<Self::Case>, BuildError> {
+        let shape = &self.0.shape;
+        let cases = self.0.rotation(inputs, point)?;
+        cases
+            .into_iter()
+            .map(|base| {
+                let form = inputs.i32s(&[0, shape.key_heads, shape.width, shape.householder_steps], &[])?;
+                Ok(DeltaProductProjectCase { base, form })
+            })
+            .collect()
+    }
+
+    fn args<'a>(case: &'a mut Self::Case) -> delta_product_project::Args<'a> {
+        delta_product_project::Args {
+            hidden: &case.base.hidden,
+            input_norm: &case.base.norm,
+            qkv_weight: &case.base.qkv,
+            gate_weight: &case.base.gate,
+            alpha_weight: &case.base.alpha,
+            beta_weight: &case.base.beta,
+            form: &case.form,
+            epsilon: case.base.epsilon,
+            qkv_bound: &case.base.qkv_bound,
+            gate_bound: &case.base.gate_bound,
+        }
+    }
+
+    generated_entry!(delta_product_project, this => delta_product_project::Elements {
+        NW: this.0.norm,
+        QW: this.0.qkv,
+        GW: this.0.gate,
+        AW: this.0.alpha,
+        BW: this.0.beta,
+        A: this.0.activation,
+    });
+}
+
+/// Gated DeltaProduct state tuning (`delta_product_step` / `delta_product_chunk`).
+#[derive(Clone)]
+pub(crate) struct DeltaProductState {
+    pub state: RecurrentState,
+    pub decay_min: f32,
+}
+
+#[derive(Clone)]
+pub(crate) struct DeltaProductStepTuning(pub DeltaProductState);
+
+#[derive(Clone)]
+pub(crate) struct DeltaProductChunkTuning(pub DeltaProductState);
+
+pub(crate) struct DeltaProductStateCase {
+    base: RecurrentStateCase,
+    form: Tensor,
+    decay_min: f32,
+}
+
+macro_rules! delta_product_state_entry {
+    ($tuning:ident, $module:ident, $serves:expr) => {
+        impl EntryTuning for $tuning {
+            type Entry = $module::Entry;
+            type Case = DeltaProductStateCase;
+
+            fn launches(&self) -> usize {
+                self.0.state.shape.scopes.len()
+            }
+
+            fn bindings(&self) -> String {
+                self.0.state.bindings()
+            }
+
+            fn statics(
+                &self,
+                _inputs: &ModelInputs<'_>,
+            ) -> Result<Vec<(&'static str, u64)>, String> {
+                Ok(self.0.state.shape.delta_product_state_statics())
+            }
+
+            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+                let shape = &self.0.state.shape;
+                UnitWork::MatrixState {
+                    heads: shape.value_heads,
+                    state_rows: shape.value_width,
+                    state_cols: shape.width,
+                    projection_width: shape.projection_width(),
+                }
+            }
+
+            fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+                served_row_points(limits, $serves)
+            }
+
+            fn rotation(
+                &self,
+                inputs: &mut TuningInputs<'_, '_>,
+                point: &PointShape,
+            ) -> Result<Vec<Self::Case>, BuildError> {
+                let shape = &self.0.state.shape;
+                let decay_min = self.0.decay_min;
+                self.0
+                    .state
+                    .rotation(inputs, point)?
+                    .into_iter()
+                    .map(|base| {
+                        let form = inputs.i32s(&[0, shape.key_heads, shape.householder_steps], &[])?;
+                        Ok(DeltaProductStateCase { base, form, decay_min })
+                    })
+                    .collect()
+            }
+
+            fn args<'a>(case: &'a mut Self::Case) -> $module::Args<'a> {
+                $module::Args {
+                    projection: &case.base.projection,
+                    convolution: &case.base.convolution,
+                    rate: &case.base.rate,
+                    time_bias: &case.base.time_bias,
+                    recurrent_norm: &case.base.recurrent_norm,
+                    segments: &case.base.tables.segments,
+                    stop: &case.base.tables.stop,
+                    previous_bank: &case.base.tables.previous_bank,
+                    previous_tape: &case.base.tables.previous_tape,
+                    following_bank: &case.base.tables.following_bank,
+                    window: case.base.window.tensor_mut(),
+                    delta: case.base.delta.tensor_mut(),
+                    tape: case.base.tape.tensor_mut(),
+                    form: &case.form,
+                    norm_epsilon: case.base.norm_epsilon,
+                    epsilon: case.base.epsilon,
+                    decay_min: case.decay_min,
+                    grouped: case.base.codes.grouped,
+                    gate_function: case.base.codes.gate_function,
+                    slab_banks: case.base.slab_banks,
+                }
+            }
+
+            fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
+                vec![
+                    ("window", &case.base.window),
+                    ("delta", &case.base.delta),
+                    ("tape", &case.base.tape),
+                ]
+            }
+
+            generated_entry!($module, this => $module::Elements {
+                RN: this.0.state.recurrent_norm,
+                A: this.0.state.activation,
+            });
+        }
+    };
+}
+
+delta_product_state_entry!(DeltaProductStepTuning, delta_product_step, |rows| rows < CHUNKED_ROWS);
+delta_product_state_entry!(DeltaProductChunkTuning, delta_product_chunk, |rows| rows >= CHUNKED_ROWS);
+
+/// `delta_product_project_convolved`: convolved decode projection for Gated
+/// DeltaProduct, for row classes below [`CHUNKED_ROWS`].
+#[derive(Clone)]
+pub(crate) struct DeltaProductProjectConvolvedTuning(pub RecurrentProjectTuning);
+
+pub(crate) struct DeltaProductProjectConvolvedCase {
+    project: RecurrentProjectCase,
+    convolution: Tensor,
+    tables: SlotTables,
+    window: CaseState,
+    form: Tensor,
+    slab_banks: u32,
+}
+
+impl EntryTuning for DeltaProductProjectConvolvedTuning {
+    type Entry = delta_product_project_convolved::Entry;
+    type Case = DeltaProductProjectConvolvedCase;
+
+    fn launches(&self) -> usize {
+        self.0.shape.scopes.len()
+    }
+
+    fn bindings(&self) -> String {
+        self.0.bindings()
+    }
+
+    fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+        let mut statics = self.0.shape.delta_product_projection_statics(inputs)?;
+        statics.push(("C", self.0.shape.convolution_width));
+        Ok(statics)
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        DeltaProductProjectTuning(self.0.clone()).unit_work(statics)
+    }
+
+    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+        served_row_points(limits, |rows| rows < CHUNKED_ROWS)
+    }
+
+    fn rotation(
+        &self,
+        inputs: &mut TuningInputs<'_, '_>,
+        point: &PointShape,
+    ) -> Result<Vec<Self::Case>, BuildError> {
+        let shape = &self.0.shape;
+        let projections = self.0.rotation(inputs, point)?;
+        TuningInputs::rotation_scopes(&shape.scopes, point)
+            .into_iter()
+            .zip(projections)
+            .enumerate()
+            .map(|(index, (scope, project))| {
+                Ok(DeltaProductProjectConvolvedCase {
+                    project,
+                    convolution: inputs.weight(scope, WeightKind::RecurrentConvolution)?,
+                    tables: SlotTables::new(inputs, point.rows)?,
+                    window: window_state(inputs, shape, self.0.activation, 4 * index as u64 + 2)?,
+                    form: inputs.i32s(&[0, shape.key_heads, shape.width, shape.householder_steps], &[])?,
+                    slab_banks: TUNING_BANKS as u32,
+                })
+            })
+            .collect()
+    }
+
+    fn args<'a>(case: &'a mut Self::Case) -> delta_product_project_convolved::Args<'a> {
+        delta_product_project_convolved::Args {
+            hidden: &case.project.hidden,
+            input_norm: &case.project.norm,
+            qkv_weight: &case.project.qkv,
+            gate_weight: &case.project.gate,
+            alpha_weight: &case.project.alpha,
+            beta_weight: &case.project.beta,
+            convolution: &case.convolution,
+            segments: &case.tables.segments,
+            stop: &case.tables.stop,
+            previous_bank: &case.tables.previous_bank,
+            previous_tape: &case.tables.previous_tape,
+            following_bank: &case.tables.following_bank,
+            window: case.window.tensor_mut(),
+            form: &case.form,
+            epsilon: case.project.epsilon,
+            slab_banks: case.slab_banks,
+        }
+    }
+
+    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
+        vec![("window", &case.window)]
+    }
+
+    generated_entry!(delta_product_project_convolved, this => delta_product_project_convolved::Elements {
+        NW: this.0.norm,
+        QW: this.0.qkv,
+        GW: this.0.gate,
+        AW: this.0.alpha,
+        BW: this.0.beta,
+        A: this.0.activation,
+    });
+}
+
+/// `delta_product_step_convolved`: convolved decode state advance for Gated
+/// DeltaProduct, for row classes below [`CHUNKED_ROWS`].
+#[derive(Clone)]
+pub(crate) struct DeltaProductStepConvolvedTuning(pub DeltaProductState);
+
+pub(crate) struct DeltaProductStepConvolvedCase {
+    projection: Tensor,
+    convolved: Tensor,
+    rate: Tensor,
+    time_bias: Tensor,
+    recurrent_norm: Tensor,
+    tables: SlotTables,
+    delta: CaseState,
+    tape: CaseState,
+    form: Tensor,
+    slab_banks: u32,
+    norm_epsilon: f32,
+    epsilon: f32,
+    decay_min: f32,
+    codes: RecurrentCodes,
+}
+
+impl EntryTuning for DeltaProductStepConvolvedTuning {
+    type Entry = delta_product_step_convolved::Entry;
+    type Case = DeltaProductStepConvolvedCase;
+
+    fn launches(&self) -> usize {
+        self.0.state.shape.scopes.len()
+    }
+
+    fn bindings(&self) -> String {
+        self.0.state.bindings()
+    }
+
+    fn statics(&self, _inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+        let shape = &self.0.state.shape;
+        Ok(vec![
+            ("NK", shape.key_heads),
+            ("NV", shape.value_heads),
+            ("DK", shape.width),
+            ("DV", shape.value_width),
+            ("P", shape.householder_steps),
+        ])
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = &self.0.state.shape;
+        UnitWork::MatrixState {
+            heads: shape.value_heads,
+            state_rows: shape.value_width,
+            state_cols: shape.width,
+            projection_width: shape.projection_width(),
+        }
+    }
+
+    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+        served_row_points(limits, |rows| rows < CHUNKED_ROWS)
+    }
+
+    fn rotation(
+        &self,
+        inputs: &mut TuningInputs<'_, '_>,
+        point: &PointShape,
+    ) -> Result<Vec<Self::Case>, BuildError> {
+        let state = &self.0.state;
+        let shape = &state.shape;
+        let decay_min = self.0.decay_min;
+        let codes = state.codes(inputs)?;
+        TuningInputs::rotation_scopes(&shape.scopes, point)
+            .into_iter()
+            .enumerate()
+            .map(|(index, scope)| {
+                let seed = 4 * index as u64;
+                let (delta, tape) = delta_tape_states(inputs, shape, seed)?;
+                Ok(DeltaProductStepConvolvedCase {
+                    projection: inputs.activation(
+                        state.activation,
+                        &[point.rows, shape.projection_width()],
+                        seed + 1,
+                    )?,
+                    convolved: inputs.activation(
+                        Element::f32(),
+                        &[point.rows, shape.channels()],
+                        seed + 2,
+                    )?,
+                    rate: inputs.weight(scope, WeightKind::RecurrentDecay)?,
+                    time_bias: inputs.weight(scope, WeightKind::RecurrentTimeBias)?,
+                    recurrent_norm: inputs.weight(scope, WeightKind::RecurrentNorm)?,
+                    tables: SlotTables::new(inputs, point.rows)?,
+                    delta,
+                    tape,
+                    form: inputs.i32s(&[0, shape.key_heads, shape.householder_steps], &[])?,
+                    slab_banks: TUNING_BANKS as u32,
+                    norm_epsilon: codes.key_norm_epsilon,
+                    epsilon: state.epsilon,
+                    decay_min,
+                    codes,
+                })
+            })
+            .collect()
+    }
+
+    fn args<'a>(case: &'a mut Self::Case) -> delta_product_step_convolved::Args<'a> {
+        delta_product_step_convolved::Args {
+            projection: &case.projection,
+            convolved: &case.convolved,
+            rate: &case.rate,
+            time_bias: &case.time_bias,
+            recurrent_norm: &case.recurrent_norm,
+            segments: &case.tables.segments,
+            stop: &case.tables.stop,
+            previous_bank: &case.tables.previous_bank,
+            previous_tape: &case.tables.previous_tape,
+            following_bank: &case.tables.following_bank,
+            delta: case.delta.tensor_mut(),
+            tape: case.tape.tensor_mut(),
+            form: &case.form,
+            norm_epsilon: case.norm_epsilon,
+            epsilon: case.epsilon,
+            decay_min: case.decay_min,
+            grouped: case.codes.grouped,
+            gate_function: case.codes.gate_function,
+            slab_banks: case.slab_banks,
+        }
+    }
+
+    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
+        vec![("delta", &case.delta), ("tape", &case.tape)]
+    }
+
+    generated_entry!(delta_product_step_convolved, this => delta_product_step_convolved::Elements {
+        RN: this.0.state.recurrent_norm,
+        A: this.0.state.activation,
+    });
+}
 

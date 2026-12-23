@@ -22,6 +22,7 @@ use magnitude_service_server::allocator;
 use magnitude_service_server::build_identity;
 use magnitude_service_server::configurations::LoadBounds;
 use magnitude_service_server::machine_budget::{Duty, MachineBudget};
+use magnitude_service_server::priority;
 use magnitude_service_server::residency::worker::run_inference_worker;
 use magnitude_service_server::store_runtime::{StoreRuntimeConfig, SwappableRuntime};
 use magnitude_service_server::worker_process::{self, WorkerLauncher};
@@ -43,6 +44,47 @@ use startup::open_installation_catalog;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Parsed `--model-idle-timeout-minutes` value: `1..=65535` minutes, or `0`/`never` to disable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelIdleTimeoutArg(Option<std::num::NonZeroU16>);
+
+impl ModelIdleTimeoutArg {
+    fn as_duration(self) -> Option<std::time::Duration> {
+        self.0
+            .map(|minutes| std::time::Duration::from_secs(u64::from(minutes.get()) * 60))
+    }
+}
+
+impl std::str::FromStr for ModelIdleTimeoutArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("never") || trimmed == "0" {
+            return Ok(Self(None));
+        }
+        let parsed = trimmed
+            .parse::<std::num::NonZeroU16>()
+            .map_err(|_| format!("expected 1..=65535, 0, or \"never\", got \"{raw}\""))?;
+        Ok(Self(Some(parsed)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum WorkerDutyArg {
+    Serving,
+    Background,
+}
+
+impl From<WorkerDutyArg> for Duty {
+    fn from(value: WorkerDutyArg) -> Self {
+        match value {
+            WorkerDutyArg::Serving => Duty::Serving,
+            WorkerDutyArg::Background => Duty::Background,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -73,9 +115,16 @@ enum Command {
         /// the owner replaces it at runtime via `PUT /api/v1/hardware/devices`.
         #[arg(long)]
         devices_config: Option<PathBuf>,
+        /// JSON RAM/VRAM memory limits configuration in effect at startup;
+        /// the owner replaces it at runtime via `PUT /api/v1/hardware/memory-limits`.
+        #[arg(long)]
+        memory_limits_config: Option<PathBuf>,
         /// Verified release or prepared development installation.
         #[arg(long)]
         installation: PathBuf,
+        /// Minutes a loaded model stays resident without requests before it is unloaded (`0` or `never` disables idle unloading).
+        #[arg(long, default_value = "60")]
+        model_idle_timeout_minutes: ModelIdleTimeoutArg,
         /// Evaluation: the ceiling on every load's weights.
         #[arg(long, hide = true)]
         weight_cap: Option<u64>,
@@ -91,12 +140,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The contained engine worker: load one model and serve it over standard streams.
+    /// The contained engine worker: load one model and serve it over its dedicated IPC pipe.
     #[command(hide = true)]
     InferenceWorker {
         /// The threads the worker may run at once: its share of the machine.
         #[arg(long)]
         threads: std::num::NonZeroUsize,
+        /// Scheduling duty of this worker: serving runs at normal priority; background jobs run
+        /// at reduced priority.
+        #[arg(long, value_enum, default_value_t = WorkerDutyArg::Serving)]
+        duty: WorkerDutyArg,
     },
 }
 
@@ -109,6 +162,20 @@ fn main() -> anyhow::Result<()> {
             let cli = Cli::parse();
             if uses_service_heap_policy(&cli.command) {
                 allocator::configure();
+                // Cap third-party rayon global thread pools (e.g. `tokenizers`) inside `serve`
+                // so tokenizer/header processing never wakes `nproc` threads on high-core CPUs.
+                // SAFETY: setup runs on the OS main thread before any other thread starts.
+                unsafe {
+                    std::env::set_var(
+                        "RAYON_NUM_THREADS",
+                        MachineBudget::host()
+                            .service_split()
+                            .pool_share
+                            .get()
+                            .to_string(),
+                    );
+                }
+                priority::configure_service();
             }
             cli.command
         },
@@ -127,19 +194,25 @@ fn uses_service_heap_policy(command: &Command) -> bool {
 
 fn serve(command: Command) -> anyhow::Result<()> {
     match command {
-        // The engine worker owns standard output for its protocol: it exports no telemetry and
-        // runs no async runtime of the service's. Its events go to standard error, which the
-        // service records in its log, at the level the launcher sets (`RUST_LOG`).
-        Command::InferenceWorker { threads } => {
+        // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
+        // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
+        // async runtime of the service's; diagnostics go to stderr, which the service records.
+        Command::InferenceWorker { threads, duty } => {
+            priority::configure_worker(duty.into());
             worker_process::install_parent_watchdog()?;
             telemetry::init_worker()?;
             run_inference_worker(threads)
         }
         command => {
             if uses_service_heap_policy(&command) {
+                priority::apply_current_thread_background();
                 // The service's own pools (catalog assessment, inventory scans, the engine's
                 // auxiliary pools it opens) are background work beside a serving worker.
-                seismic::threads::set_share(MachineBudget::host().share(Duty::Background).get());
+                // Use `service_split().pool_share` so concurrent blocking assessments plus
+                // `seismic-pool` helpers stay strictly within `Duty::Background`.
+                seismic::threads::set_share(
+                    MachineBudget::host().service_split().pool_share.get(),
+                );
             }
             seismic_threads_tokio::runtime()
                 .context("failed to start the service runtime")?
@@ -148,7 +221,7 @@ fn serve(command: Command) -> anyhow::Result<()> {
     }
 }
 
-const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 async fn shutdown_with_deadline(
     shutdown: impl std::future::Future<Output = ()>,
@@ -189,7 +262,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
             cache_root,
             local_models_config,
             devices_config,
+            memory_limits_config,
             installation,
+            model_idle_timeout_minutes,
             weight_cap,
             context_tokens,
             plain,
@@ -227,17 +302,38 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            let runtime = SwappableRuntime::start(
+            let initial_memory_limits = match memory_limits_config {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!(
+                            "failed to read memory limits configuration at {}",
+                            path.display()
+                        )
+                    })?;
+                    let parsed: magnitude_service_contracts::HardwareMemoryLimits =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!(
+                                "failed to parse memory limits configuration at {}",
+                                path.display()
+                            )
+                        })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let runtime = SwappableRuntime::start_with_memory_limits(
                 StoreRuntimeConfig {
                     cache_root,
                     release_catalog,
                     worker_launcher,
                     bounds,
                     instance_id: instance_id.clone(),
+                    idle_timeout: model_idle_timeout_minutes.as_duration(),
                 },
                 inventory_root,
                 initial_local_models,
                 initial_devices,
+                initial_memory_limits,
             )
             .await?;
             let native_build = build_identity::native_build();
@@ -260,7 +356,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 .with_model_assessments(Arc::new(runtime.clone()))
                 .with_hardware(Arc::new(runtime.clone()))
                 .with_hardware_devices(Arc::new(runtime.clone()))
+                .with_hardware_memory_limits(Arc::new(runtime.clone()))
                 .with_model_store(Arc::new(runtime.clone()))
+                .with_model_idle_timeout(Arc::new(runtime.clone()))
                 .with_model_controller(Arc::new(runtime.clone()));
             if let Some(auth_token) = auth_token {
                 state = state.with_authorization(auth_token);
@@ -391,6 +489,45 @@ mod tests {
     }
 
     #[test]
+    fn model_idle_timeout_defaults_to_an_hour_and_supports_never() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                env!("CARGO_BIN_NAME"),
+                "serve",
+                "--installation",
+                "/tmp/installation.json",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args).map(|cli| {
+                let Command::Serve {
+                    model_idle_timeout_minutes,
+                    ..
+                } = cli.command
+                else {
+                    panic!("expected serve command")
+                };
+                model_idle_timeout_minutes.0.map(std::num::NonZeroU16::get)
+            })
+        };
+        assert_eq!(parse(&[]).expect("default"), Some(60));
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "15"]).expect("configured"),
+            Some(15)
+        );
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "0"]).expect("zero disables"),
+            None
+        );
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "never"]).expect("never disables"),
+            None
+        );
+        assert!(parse(&["--model-idle-timeout-minutes", "65536"]).is_err());
+        assert!(parse(&["--model-idle-timeout-minutes", "-1"]).is_err());
+        assert!(parse(&["--model-idle-timeout-minutes", "invalid"]).is_err());
+    }
+
+    #[test]
     fn local_models_configuration_is_read_before_the_first_scan() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("local-models.json");
@@ -473,8 +610,32 @@ mod tests {
             "--threads",
             "8",
         ])
-        .expect("inference-worker parses");
+        .expect("inference-worker parses with default serving duty");
         assert!(!uses_service_heap_policy(&worker.command));
+        assert!(matches!(
+            worker.command,
+            Command::InferenceWorker {
+                duty: WorkerDutyArg::Serving,
+                ..
+            }
+        ));
+
+        let bg_worker = Cli::try_parse_from([
+            env!("CARGO_BIN_NAME"),
+            "inference-worker",
+            "--threads",
+            "4",
+            "--duty",
+            "background",
+        ])
+        .expect("inference-worker parses with explicit background duty");
+        assert!(matches!(
+            bg_worker.command,
+            Command::InferenceWorker {
+                duty: WorkerDutyArg::Background,
+                ..
+            }
+        ));
 
         let doctor = Cli::try_parse_from([env!("CARGO_BIN_NAME"), "doctor"]).expect("doctor parses");
         assert!(!uses_service_heap_policy(&doctor.command));
@@ -502,5 +663,304 @@ mod tests {
         .await;
         assert!(!completed);
         assert_eq!(started.elapsed(), RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_does_not_deadlock_on_inflight_model_load_or_sse() {
+        use futures_util::future::BoxFuture;
+        use futures_util::stream::BoxStream;
+        use magnitude_service_api::ModelInstanceController;
+        use magnitude_service_contracts::InventoryError;
+        use magnitude_service_contracts::models::{
+            DrafterPruning, ExploreCatalog, ExploreResponse, LocalModelRemoval, LocalModels,
+            LocalModelsConfiguration, LocalModelsResponse, ModelAssessmentDomainSnapshot,
+            ModelAssessments, ModelAssessmentsInvalidation, ModelAssessmentsSnapshot,
+            ModelDomainInvalidation, ModelDownload, ModelDownloadId, ModelDownloads,
+            ModelDownloadsInvalidation, ModelDownloadsResponse, ModelId, ModelInstance,
+            ModelInstanceId, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadPlan,
+            StartModelDownloadRequest, StartModelDownloadResponse,
+        };
+        use magnitude_serving::{
+            BoundInvocation, HostChat, LoadProgress, ModelLookup, ModelUnavailable, ServedModels,
+            Serving, ServingError,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct DropNotify(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        struct BlockingController {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<tokio::sync::Notify>,
+        }
+
+        impl ModelInstanceController for BlockingController {
+            fn preview_load(
+                &self,
+                _model_id: String,
+            ) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+
+            fn ensure_resident(
+                &self,
+                _model_id: String,
+            ) -> BoxFuture<'_, Result<ModelInstance, InventoryError>> {
+                let started = Arc::clone(&self.started);
+                let dropped = Arc::clone(&self.dropped);
+                Box::pin(async move {
+                    let _guard = DropNotify(dropped);
+                    started.notify_one();
+                    std::future::pending().await
+                })
+            }
+
+            fn stop_instance(
+                &self,
+                _instance_id: ModelInstanceId,
+            ) -> BoxFuture<'_, Result<(), InventoryError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn instances(&self) -> BoxFuture<'_, Result<ModelInstancesSnapshot, InventoryError>> {
+                Box::pin(async {
+                    Ok(ModelInstancesSnapshot {
+                        revision: 0,
+                        instances: Vec::new(),
+                    })
+                })
+            }
+
+            fn watch_instances(&self) -> BoxStream<'static, ModelInstancesInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+
+        struct NoModels;
+        impl ServedModels for NoModels {
+            fn invoke(
+                &self,
+                model: Option<&str>,
+                _progress: Option<LoadProgress>,
+            ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+                let model = model.unwrap_or_default().to_owned();
+                Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
+            }
+
+            fn host(
+                &self,
+                lookup: ModelLookup<'_>,
+            ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+                let model = match lookup {
+                    ModelLookup::Inference(model) => model.unwrap_or_default().to_owned(),
+                    ModelLookup::Exact(model) => model.to_owned(),
+                };
+                Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
+            }
+        }
+
+        struct PendingEvents;
+        impl ExploreCatalog for PendingEvents {
+            fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        impl LocalModels for PendingEvents {
+            fn configuration(
+                &self,
+            ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn configure(
+                &self,
+                _configuration: LocalModelsConfiguration,
+            ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn list_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn remove_local(
+                &self,
+                _model_id: &ModelId,
+            ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn prune_drafters(&self) -> BoxFuture<'_, Result<DrafterPruning, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+        impl ModelDownloads for PendingEvents {
+            fn start(
+                &self,
+                _request: StartModelDownloadRequest,
+            ) -> BoxFuture<'_, Result<StartModelDownloadResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn list(&self) -> BoxFuture<'_, Result<ModelDownloadsResponse, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn cancel(
+                &self,
+                _id: &ModelDownloadId,
+            ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn acknowledge_failure(
+                &self,
+                _id: &ModelDownloadId,
+            ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+                Box::pin(std::future::pending())
+            }
+            fn watch(&self) -> BoxStream<'static, ModelDownloadsInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+        impl ModelAssessments for PendingEvents {
+            fn snapshot(&self) -> BoxFuture<'_, Result<ModelAssessmentsSnapshot, InventoryError>> {
+                Box::pin(async {
+                    Ok(ModelAssessmentsSnapshot {
+                        revision: 0,
+                        environment_id:
+                            magnitude_service_contracts::models::AssessmentEnvironmentId(
+                                "test".to_owned(),
+                            ),
+                        models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+                        measurement:
+                            magnitude_service_contracts::models::MeasurementState::Measured,
+                    })
+                })
+            }
+            fn watch(&self) -> BoxStream<'static, ModelAssessmentsInvalidation> {
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let events = Arc::new(PendingEvents);
+        let state = AppState::new()
+            .with_shutdown(shutdown_rx.clone())
+            .with_model_controller(Arc::new(BlockingController {
+                started: Arc::clone(&started),
+                dropped: Arc::clone(&dropped),
+            }))
+            .with_model_domains(events.clone(), events.clone())
+            .with_model_downloads(events.clone())
+            .with_model_assessments(events);
+        let serving = Serving::new(Arc::new(NoModels)).with_shutdown(shutdown_rx);
+        let router = app(state, serving);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = signal_rx.await;
+                    shutdown_tx.send_replace(true);
+                })
+                .await
+        });
+
+        let started_wait = started.notified();
+        let dropped_wait = dropped.notified();
+
+        // Connection 1: in-flight POST /api/v1/instances blocked in ensure_resident.
+        let mut load_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect load client");
+        let payload = r#"{"modelId":"hf:test/model/model-q4_k_m.gguf"}"#;
+        let load_req = format!(
+            "POST /api/v1/instances HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        load_stream
+            .write_all(load_req.as_bytes())
+            .await
+            .expect("write load request");
+
+        // Connection 2: long-lived SSE GET /api/v1/events.
+        let mut sse_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect sse client");
+        let sse_req = format!("GET /api/v1/events HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        sse_stream
+            .write_all(sse_req.as_bytes())
+            .await
+            .expect("write sse request");
+
+        // Wait until the SSE response headers arrive and ensure_resident is in flight.
+        let mut sse_headers = vec![0_u8; 512];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sse_stream.read(&mut sse_headers),
+        )
+        .await
+        .expect("SSE headers must arrive")
+        .expect("read SSE headers");
+        assert!(
+            String::from_utf8_lossy(&sse_headers[..n]).starts_with("HTTP/1.1 200 OK"),
+            "unexpected SSE response: {}",
+            String::from_utf8_lossy(&sse_headers[..n])
+        );
+        tokio::time::timeout(std::time::Duration::from_millis(500), started_wait)
+            .await
+            .expect("ensure_resident must start");
+
+        // Trigger graceful shutdown just like SIGTERM in main().
+        signal_tx.send(()).expect("trigger shutdown");
+
+        // Both HTTP connections and axum::serve itself must complete promptly (<500ms).
+        let mut load_resp = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            load_stream.read_to_end(&mut load_resp),
+        )
+        .await
+        .expect("POST /api/v1/instances must receive 503 promptly")
+        .expect("read load response");
+        let load_text = String::from_utf8_lossy(&load_resp);
+        assert!(
+            load_text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "unexpected load response: {load_text}"
+        );
+        assert!(
+            load_text.contains("server_shutting_down"),
+            "expected server_shutting_down body: {load_text}"
+        );
+
+        let mut sse_rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sse_stream.read_to_end(&mut sse_rest),
+        )
+        .await
+        .expect("SSE stream must reach EOF promptly on shutdown")
+        .expect("read SSE tail");
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), dropped_wait)
+            .await
+            .expect("ensure_resident future must be dropped");
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), server)
+            .await
+            .expect("axum::serve graceful shutdown must finish promptly")
+            .expect("server task must not panic")
+            .expect("axum::serve must return Ok");
     }
 }

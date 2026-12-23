@@ -752,6 +752,10 @@ pub(super) struct Prefetch {
     /// Currently active decode/verify steps for `DriveEngagement`'s
     /// active-burst wall clock (excludes prompt steps and inter-request idle).
     active_decode_steps: HashSet<Step>,
+    /// In-flight idle background warm reads targeting pageable `HostOverflow`
+    /// (`(ticket, done)`), cancelled immediately when traffic is held or a
+    /// decode/prefill step begins.
+    overflow_warms: Vec<(Ticket, Arc<AtomicBool>)>,
 }
 
 /// What a read ahead is priced by, read from telemetry (under its lock) once
@@ -804,6 +808,22 @@ fn speculative_path_cost(p_eff: f64, net_benefit: f64, contended: bool) -> f64 {
     } else {
         unhidden_wire
     }
+}
+
+/// Nonnegative replacement move cost (in miss-equivalent uses) charged when a
+/// speculative carryover read evicts a resident from a full tier
+/// (`Directory::claim_carryover`).
+///
+/// Unlike route-predicted `Interest` lookahead, carryover guesses are unrouted
+/// history predictions (`p_eff` often `0.10..0.30`): evicting a resident expert
+/// from a full tier always risks an unused replacement `(1 - p_eff)` — burning
+/// SSD I/O, host CPU conversion workers (which contend directly with
+/// `cpu_site` on discrete tiers), and cache churn — even when the drive is not
+/// the whole-step bottleneck (`!drive_contended`). Free slots (`Displaced::Free`)
+/// bypass victim eviction altogether.
+#[inline]
+fn carryover_path_cost(p_eff: f64, net_benefit: f64) -> f64 {
+    speculative_path_cost(p_eff, net_benefit, true)
 }
 
 /// Shared remaining-service budget for active-decode carryover prefetch.
@@ -1067,6 +1087,7 @@ impl Prefetch {
             landed_prefetches: HashMap::new(),
             carryover_cal: OnlineCalibration::new(time),
             active_decode_steps: HashSet::new(),
+            overflow_warms: Vec::new(),
         }
     }
 
@@ -1242,7 +1263,15 @@ impl Prefetch {
         let device = core.layers[naming.layer]
             .landing
             .as_ref()
-            .map(|list| Arc::new(DeviceLanding::new(list.clone(), at, ended.clone(), shared.landings.clone())));
+            .map(|list| {
+                Arc::new(DeviceLanding::new(
+                    list.clone(),
+                    at,
+                    ended.clone(),
+                    shared.landings.clone(),
+                    shared.parks.kept(),
+                ))
+            });
         let (serving, end, done, rem, finished) = (
             shared.clone(),
             ended.clone(),
@@ -1316,7 +1345,7 @@ impl Prefetch {
                         .tensors
                         .iter()
                         .map(|t| crate::experts::landing::RawRegionSource {
-                            tensor: t.staging.hold(t.staged).tensor(),
+                            tensor: t.staging.tensor(t.staged),
                             lead: t.lead as u64,
                             bytes: t.bytes,
                         })
@@ -1617,6 +1646,22 @@ impl Prefetch {
                 ticket.cancel();
             }
         }
+        self.cancel_overflow_warms();
+    }
+
+    /// Cancel in-flight idle background warming targeting pageable `HostOverflow`
+    /// as soon as a user step begins, so idle warming never competes with active
+    /// decode/prefill NVMe or CPU conversion bandwidth.
+    pub(super) fn cancel_overflow_warms(&mut self) {
+        self.overflow_warms.retain_mut(|(ticket, done)| {
+            if done.load(Ordering::Acquire) {
+                return false;
+            }
+            if !ticket.cancelled() {
+                ticket.cancel();
+            }
+            true
+        });
     }
 
     /// Staging and what is in flight into it, for the exchange's watchdog.
@@ -1691,7 +1736,7 @@ impl Prefetch {
                     return false;
                 };
                 if let Need::Due { device: Some(device), .. } = &inbound.need {
-                    if inbound.record.is_some() && device.converted() {
+                    if inbound.record.is_some() && device.converted(past) {
                         staging.release(inbound.record.take().expect("checked above"));
                         freed = true;
                     }
@@ -1714,16 +1759,17 @@ impl Prefetch {
             let Some(landed) = inbound.ended.get() else {
                 unreachable!("staged {staged:?} was pushed to completed before Ended::set");
             };
+            let is_cover = matches!(inbound.need, Need::Ahead { ahead: Ahead::Cover, .. });
             let prefetch_kind = match &inbound.need {
                 Need::Ahead { ahead: Ahead::Interest { .. }, .. } => Some((false, false)),
                 Need::Ahead { ticket, ahead: Ahead::Carryover { .. } } => Some((true, ticket.begun())),
                 Need::Due { .. } | Need::Ahead { ahead: Ahead::Cover, .. } => None,
             };
-            ended.push((inbound.record, staged, inbound.tier, inbound.read(), landed, inbound.bytes, inbound.counted_hit, inbound.predicted_p, prefetch_kind));
+            ended.push((inbound.record, staged, inbound.tier, inbound.read(), landed, is_cover, inbound.bytes, inbound.counted_hit, inbound.predicted_p, prefetch_kind));
         }
         let settled = freed || !ended.is_empty();
         let mut newly_landed = Vec::new();
-        for (record, staged, tier, read, landed, bytes, counted_hit, predicted_p, prefetch_kind) in ended {
+        for (record, staged, tier, read, landed, is_cover, bytes, counted_hit, predicted_p, prefetch_kind) in ended {
             if landed {
                 newly_landed.push(staged);
             }
@@ -1735,19 +1781,37 @@ impl Prefetch {
                     self.carryover_cal.observe(predicted_p, false);
                 }
             }
-            self.ended(directory, ledger, record, staged, tier, read, landed);
+            self.ended(directory, ledger, record, staged, tier, read, landed, is_cover);
         }
         (settled, newly_landed)
     }
 
     /// A landing of `staged` from staging record `record` (none, freed
     /// already) into tier record `tier`, read at step `read` (none for the
-    /// cover's), ended: landed or not.
-    fn ended(&mut self, directory: &mut Directory, ledger: &mut Ledger, record: Option<u32>, staged: Staged, tier: u32, read: Option<Step>, landed: bool) {
+    /// cover's), ended: landed or not. Cover landings (`is_cover == true`) run
+    /// while idle / off the decode token clock and therefore do not count a
+    /// decode turnover move on `Time` (`Directory::landed_prompt`), preventing
+    /// thousands of zero-token warmup landings from collapsing `τ_1`.
+    #[allow(clippy::too_many_arguments)]
+    fn ended(
+        &mut self,
+        directory: &mut Directory,
+        ledger: &mut Ledger,
+        record: Option<u32>,
+        staged: Staged,
+        tier: u32,
+        read: Option<Step>,
+        landed: bool,
+        is_cover: bool,
+    ) {
         let (stack, expert) = staged;
         match landed {
             true => {
-                directory.landed(stack, HostRecord(tier), expert, read);
+                if is_cover {
+                    directory.landed_prompt(stack, HostRecord(tier), expert, read);
+                } else {
+                    directory.landed(stack, HostRecord(tier), expert, read);
+                }
                 let now = Instant::now();
                 for &visit in &self.stack_visits[stack] {
                     ledger.landed(visit, expert, now);
@@ -1761,8 +1825,10 @@ impl Prefetch {
     }
 
     /// Read changed rings (before `Residency::learn` drains `Told`).
-    pub(super) fn read_rings_raw(&mut self, core: &Core) -> Vec<RingRead> {
-        self.read_rings(core)
+    /// Does not advance `self.seen`: `resolve_rings` updates `self.seen` once
+    /// `Told` has been drained and the rings are actually resolved.
+    pub(super) fn read_rings_raw(&self, core: &Core, shared: &Shared) -> Vec<RingRead> {
+        self.read_rings(core, shared)
     }
 
     /// Resolve each live ring's step and device progress point after
@@ -1818,13 +1884,68 @@ impl Prefetch {
         }
     }
 
+    /// Whether `streamed.front[layer]` is quiescent for `sequence` on a
+    /// boundary-parked backend (`parks.kept()`, e.g. Vulkan/RADV where shader
+    /// barriers have device scope only and cross-cache-line writes to host
+    /// memory are guaranteed coherent only after `DecodeFront` finishes its
+    /// pipeline/submission boundary):
+    /// 1. `DecodeFront(layer, sequence)` has completed its visibility boundary
+    ///    (`sequence <= parks.decode_front_visible(layer)`), AND
+    /// 2. No newer step `> sequence` can yet have entered `DecodeFront(layer)`
+    ///    to overwrite the single-slot front ring concurrently: either
+    ///    `sequence` is the latest begun step, or (on the single FIFO compute
+    ///    queue, where each layer's gate opens strictly AFTER
+    ///    `decode_front_visible` advances) no newer step has completed the
+    ///    nearest earlier non-whole same-domain layer (or, for the first
+    ///    non-whole layer, `sequence` has not yet completed the last non-whole
+    ///    same-domain layer).
+    fn front_ring_quiescent(core: &Core, shared: &Shared, layer: usize, sequence: Step) -> bool {
+        if sequence > shared.parks.decode_front_visible(layer) {
+            return false;
+        }
+        if shared.steps.latest(sequence) {
+            return true;
+        }
+        let draft = core.layers[layer].draft;
+        let active = |other: usize| {
+            core.layers[other].draft == draft && !core.directory.group_whole(core.layers[other].group)
+        };
+        if let Some(prev) = (0..layer).rev().find(|&other| active(other)) {
+            shared.parks.decode_front_visible(prev) <= sequence
+        } else if let Some(later) = ((layer + 1)..core.layers.len()).rev().find(|&other| active(other)) {
+            shared.parks.decode_front_visible(later) < sequence
+        } else {
+            false
+        }
+    }
+
     /// Each layer's front ring that changed since it was read.
-    fn read_rings(&mut self, core: &Core) -> Vec<RingRead> {
+    /// On boundary-parked backends (`parks.kept()`, Vulkan), only quiescent
+    /// rings whose `DecodeFront` completion boundary is visible and not being
+    /// overwritten by a subsequent step are read.
+    fn read_rings(&self, core: &Core, shared: &Shared) -> Vec<RingRead> {
         let words = core.extents.words;
+        let boundary_parked = shared.parks.kept();
         let mut read = Vec::new();
         for (layer, streamed) in core.layers.iter().enumerate() {
+            if boundary_parked {
+                let visible = shared.parks.decode_front_visible(layer);
+                if visible == 0 || super::steps::low_word(visible) == self.seen[layer] {
+                    continue;
+                }
+                if !Self::front_ring_quiescent(core, shared, layer, visible) {
+                    continue;
+                }
+            }
             if let Some((low, guesses, entries)) = ring_entries(&streamed.front, 0, self.seen[layer], words.choices) {
-                self.seen[layer] = low;
+                if boundary_parked
+                    && !shared
+                        .steps
+                        .of_low_word(low)
+                        .is_some_and(|sequence| Self::front_ring_quiescent(core, shared, layer, sequence))
+                {
+                    continue;
+                }
                 read.push(RingRead { layer, low, guesses, entries });
             }
         }
@@ -1848,6 +1969,7 @@ impl Prefetch {
         let mut latest: Option<Point> = None;
         let layers = core.layers.len();
         for RingRead { layer, low, guesses, entries } in read {
+            self.seen[layer] = low;
             let Some(from) = shared.steps.at_low_word(low, layer, layers) else {
                 continue;
             };
@@ -2335,7 +2457,7 @@ impl Prefetch {
                 if net_benefit <= 0.0 {
                     continue;
                 }
-                let path_cost = speculative_path_cost(p_eff, net_benefit, drive_contended(p));
+                let path_cost = carryover_path_cost(p_eff, net_benefit);
                 let target_visit = self.stack_visits[cand.layer][0];
                 let want = Want::undated(p_eff);
                 let claim = AheadClaim::Carryover {
@@ -2481,7 +2603,7 @@ impl Prefetch {
             if net_benefit <= 0.0 {
                 continue;
             }
-            let path_cost = speculative_path_cost(p_eff, net_benefit, drive_contended);
+            let path_cost = carryover_path_cost(p_eff, net_benefit);
             let (target_step, target_visit) = match self.stack_visits[cand_layer].iter().copied().find(|&v| v > current_layer) {
                 Some(visit) => (step, visit),
                 None => (step.saturating_add(1), self.stack_visits[cand_layer][0]),
@@ -2557,7 +2679,8 @@ impl Prefetch {
     /// step waits for it, and a miss that arrives first takes its own read.
     /// Only a measurement waits for its end ([`Self::covering`]), so no
     /// timed span shares the drive with it.
-    pub(super) fn cover(&mut self, core: &mut Core, shared: &Arc<Shared>, carried: impl Fn(Staged) -> bool) {
+    pub(super) fn cover(&mut self, core: &mut Core, shared: &Arc<Shared>, idle: bool, carried: impl Fn(Staged) -> bool) {
+        self.overflow_warms.retain(|(_, done)| !done.load(Ordering::Acquire));
         if !core.has_tier() {
             return;
         }
@@ -2567,27 +2690,161 @@ impl Prefetch {
         if room == 0 {
             return;
         }
-        for staged in core.directory.cover_order(room, carried) {
+        // 1. Full covering tiers (`tier.covers()`): always cover as before.
+        for staged in core.directory.cover_order(room, &carried) {
             if self.staging.free() <= keep {
                 break;
             }
             match self.read_ahead(core, shared, staged, Want::undated(0.), Ahead::Cover, AheadClaim::None, 0.0, reserve) {
                 Ok(_) => {}
-                // Refused, or its group's tier holds no record for it now:
-                // the cover goes on to the next.
                 Err(Short::Refused | Short::Tier) => {}
                 Err(Short::Staging) => break,
+            }
+        }
+        if !idle || !core.overflow.active() {
+            return;
+        }
+        // 2. Pageable `HostOverflow`: when idle and `HostOverflow` holds
+        //    remaining `HostRam` capacity beyond the driver's pinned aperture
+        //    (e.g. Windows WDDM 50% `SharedSystemMemory`), warm lacked experts
+        //    round-robin across layers directly into pageable RAM without
+        //    consuming pinned `HostTier`'s empty prefill-seeding slots (#460, #377).
+        let room = self.staging.free().saturating_sub(keep);
+        if room > 0 {
+            let overflow = &core.overflow;
+            let warm_list = core.directory.overflow_idle_warm_order(
+                room,
+                |group| overflow.free_slots(group),
+                |staged| {
+                    let group = core.layers[core.stack_rep(staged.0)].group;
+                    overflow.contains(staged) || overflow.is_warming(group, staged) || carried(staged)
+                },
+            );
+            for (group, staged) in warm_list {
+                if self.staging.free() <= keep {
+                    break;
+                }
+                if !self.warm_into_overflow(core, shared, group, staged, keep) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Idle-warm `staged` directly from NVMe into pageable `HostOverflow`
+    /// without consuming a pinned `HostTier` record. Returns `false` if staging
+    /// is exhausted.
+    fn warm_into_overflow(
+        &mut self,
+        core: &Core,
+        shared: &Arc<Shared>,
+        group: usize,
+        staged: Staged,
+        keep: usize,
+    ) -> bool {
+        let (target, expert) = staged;
+        let rep = core.stack_rep(target);
+        let Some(tier_tensors) = core.groups[group].tier.as_ref() else {
+            return true;
+        };
+        let Some(record) = self.staging.take_beyond_within(keep, core.table.staging_limit(rep)) else {
+            return false;
+        };
+        if !core.overflow.claim_warm(group, staged) {
+            self.staging.release(record);
+            return true;
+        }
+        let reads = core.table.reads(rep, expert, record);
+        match post(
+            &core.table,
+            reads,
+            core.table.tensor_count(rep),
+            Want::undated(0.),
+            crate::experts::source::ReadAlignment::AllowAlignedLead,
+        ) {
+            Ok(Posting { ticket, join, .. }) => {
+                let leads = ticket.tensor_leads();
+                let specs: Vec<(crate::experts::source::Records, usize, u64, u64, crate::experts::landing::Conversion)> =
+                    core.layers[rep]
+                        .stored
+                        .iter()
+                        .zip(tier_tensors.iter())
+                        .enumerate()
+                        .map(|(idx, (stored, tt))| {
+                            (
+                                core.table.staging(stored.pool).clone(),
+                                leads.get(idx).copied().unwrap_or(0),
+                                stored.bytes(),
+                                tt.records.bytes(),
+                                tt.conversion,
+                            )
+                        })
+                        .collect();
+                let done = Arc::new(AtomicBool::new(false));
+                let done_cb = done.clone();
+                let staging_pool = self.staging.clone();
+                let overflow = core.overflow.clone();
+                let serving = shared.clone();
+                let finished = self.reads_finished.clone();
+                join.claimed(move |outcome, failed| {
+                    unpanicked(&outcome);
+                    let ok = failed.is_empty() && matches!(outcome, Outcome::Read);
+                    let payload = if ok {
+                        let mut tensors = Vec::with_capacity(specs.len());
+                        for (records, lead, stored_bytes, resident_bytes, conversion) in &specs {
+                            let held = records.hold(u64::from(record));
+                            let stored_len = usize::try_from(*stored_bytes).expect("stored bytes fit usize");
+                            let resident_len = usize::try_from(*resident_bytes).expect("resident bytes fit usize");
+                            // SAFETY: `record` is exclusively held by this warm read until
+                            // `staging_pool.release(record)` below.
+                            let src = unsafe {
+                                std::slice::from_raw_parts(held.address().as_ptr().add(*lead), stored_len)
+                            };
+                            let mut dst = vec![0u8; resident_len].into_boxed_slice();
+                            conversion.convert_into(src, &mut dst);
+                            tensors.push(dst);
+                        }
+                        Some(Arc::new(crate::experts::overflow::OverflowPayload { tensors }))
+                    } else {
+                        None
+                    };
+                    staging_pool.release(record);
+                    overflow.finish_warm(group, staged, payload);
+                    done_cb.store(true, Ordering::Release);
+                    finished.store(true, Ordering::Release);
+                    serving.events().notify();
+                });
+                self.overflow_warms.push((ticket, done));
+                true
+            }
+            Err(_) => {
+                core.overflow.finish_warm(group, staged, None);
+                self.staging.release(record);
+                true
             }
         }
     }
 
     /// Whether the cover still reads ([`Self::cover`]): a cover's read is
-    /// inbound, or a tier that covers its experts lacks one
-    /// (`Directory::cover_pending`).
+    /// inbound, or (when staging has room beyond the demand reserve) a tier
+    /// that covers its experts lacks one (`Directory::cover_pending`).
     pub(super) fn covering(&self, core: &Core) -> bool {
-        core.has_tier()
-            && (self.inbound.values().any(|inbound| matches!(inbound.need, Need::Ahead { ahead: Ahead::Cover, .. }))
-                || core.directory.cover_pending())
+        if !core.has_tier() {
+            return false;
+        }
+        if self.inbound.values().any(|inbound| matches!(inbound.need, Need::Ahead { ahead: Ahead::Cover, .. })) {
+            return true;
+        }
+        let keep = self.reserve(core, true).0;
+        if self.staging.records() <= keep {
+            return false;
+        }
+        core.directory.cover_pending_for(|group| {
+            core.groups.get(group).is_some_and(|g| g.tier.is_some())
+                && core.layers.iter().enumerate().any(|(layer_idx, layer)| {
+                    layer.group == group && core.table.staging_limit(layer_idx) > 0
+                })
+        })
     }
 
     /// Read `staged` ahead, `ahead` saying for what: into a staging record
@@ -2611,30 +2868,70 @@ impl Prefetch {
     ) -> Result<u64, Short> {
         let (target, expert) = staged;
         let rep = core.stack_rep(target);
-        if core.groups[core.layers[rep].group].tier.is_none() {
+        let group = core.layers[rep].group;
+        if core.groups[group].tier.is_none() {
             return Err(Short::Tier);
         }
-        let Some(record) = self.staging.take_beyond_within(staging, core.table.staging_limit(rep)) else {
-            return Err(Short::Staging);
-        };
-        // Beyond what its group's reserve (`HostRecords::reserve`) holds
-        // past the reads ahead's staging, whose landings it counts already;
-        // none for the cover. For speculative `Carryover` reads (and `Interest`
-        // reads on a tier with decode cache capacity beyond its reserve), pass
-        // the full `reserve()` so `HostRecords::displaced_for_mut` always
-        // evaluates the real coldest resident victim on a full tier instead of
-        // silently bypassing victim ranking via the demand reserve pool. On a
-        // pure-reserve tier (`capacity() == 0`, e.g. `Placer::Bank` where no
-        // cache residents exist above the reserve), `Interest` keeps only the
-        // demand portion (`reserve - ahead_staging`) so front-row hints can
-        // still land in the ahead staging slots.
-        let host = core.directory.host(core.layers[rep].group);
+        let host = core.directory.host(group);
         let keep = match claim_kind {
             AheadClaim::Carryover { .. } => host.reserve(),
             AheadClaim::Interest { .. } if host.capacity() > 0 => host.reserve(),
             AheadClaim::Interest { .. } | AheadClaim::None => {
                 ahead_staging.map_or(0, |ahead| host.reserve().saturating_sub(ahead))
             }
+        };
+        // Zero-SSD fast path: if already held in pageable `HostOverflow`,
+        // restore directly into a claimed `HostTier` record with 0 SSD I/O and
+        // 0 staging slot consumed (~35 µs).
+        if let Some(payload) = core.overflow.peek(staged) {
+            let claim = match claim_kind {
+                AheadClaim::Interest { step, p, path_cost } => {
+                    core.directory.claim_ahead(target, expert, keep, ahead.taking(), step, p, path_cost)
+                }
+                AheadClaim::Carryover { net_benefit, cal_factor, path_cost } => {
+                    core.directory.claim_carryover(
+                        target,
+                        expert,
+                        keep,
+                        ahead.taking(),
+                        net_benefit,
+                        cal_factor,
+                        path_cost,
+                    )
+                }
+                AheadClaim::None => core.directory.claim_cover(target, expert, keep, ahead.taking()),
+            };
+            let Claim::Taken(grant) = claim else {
+                return Err(Short::Tier);
+            };
+            let tier = grant.record();
+            let tier_tensors = core.groups[group].tier.as_ref().expect("HostTier checked above");
+            // SAFETY: `grant` exclusively owns `Host::Landing` record `tier`.
+            if !unsafe { crate::experts::overflow::HostOverflow::try_copy_to_tier(&payload, tier_tensors, tier) } {
+                core.directory.unlanded(target, HostRecord(tier));
+                return Err(Short::Tier);
+            }
+            core.overflow.finish_restore(staged, payload.bytes());
+            grant.map();
+            if matches!(ahead, Ahead::Cover) {
+                core.directory.landed_prompt(target, HostRecord(tier), expert, None);
+            } else {
+                core.directory.landed(target, HostRecord(tier), expert, None);
+            }
+            if matches!(ahead, Ahead::Carryover { .. } | Ahead::Interest { .. }) {
+                self.landed_prefetches.insert(
+                    staged,
+                    LandedPrefetch {
+                        bytes: 0,
+                        carryover: matches!(ahead, Ahead::Carryover { .. }),
+                        predicted_p,
+                    },
+                );
+            }
+            return Ok(0);
+        }
+        let Some(record) = self.staging.take_beyond_within(staging, core.table.staging_limit(rep)) else {
+            return Err(Short::Staging);
         };
         let claim = match claim_kind {
             AheadClaim::Interest { step, p, path_cost } => {
@@ -2651,7 +2948,7 @@ impl Prefetch {
                     path_cost,
                 )
             }
-            AheadClaim::None => core.directory.claim_landing(target, expert, keep, ahead.taking(), (|_, _| (), |_, _| false)),
+            AheadClaim::None => core.directory.claim_cover(target, expert, keep, ahead.taking()),
         };
         let Claim::Taken(grant) = claim else {
             self.staging.release(record);
@@ -3831,10 +4128,15 @@ mod tests {
         // Nonnegative speculative_path_cost: contended hosts charge unhidden wire
         // + unused-read burn (1 - p); uncontended idle-NVMe hosts charge only
         // nonnegative unhidden wire cost (never negative, preventing A->B->A cycles).
-        use super::speculative_path_cost;
+        use super::{carryover_path_cost, speculative_path_cost};
         assert!((speculative_path_cost(0.90, 0.88, true) - 0.12).abs() < 1e-12);
         assert!((speculative_path_cost(0.90, 0.88, false) - 0.02).abs() < 1e-12);
         assert!(speculative_path_cost(0.90, 0.90, false) >= 0.0);
+        // Carryover eviction always charges replacement risk (1 - p_eff) even
+        // when `!drive_contended` so low-p guesses (e.g. p=0.14 on #377/#460)
+        // cannot thrash a full HostTier with zero-cost evictions.
+        assert!((carryover_path_cost(0.14, 0.14) - 0.86).abs() < 1e-12);
+        assert!((carryover_path_cost(0.85, 0.85) - 0.15).abs() < 1e-12);
 
         // When queued work already saturates the remaining compute window
         // (slack == 0), FabricHorizon leaves zero slack for new speculative reads.

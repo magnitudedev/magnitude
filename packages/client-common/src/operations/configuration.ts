@@ -8,10 +8,23 @@ const GetModelStorage = query(Rpcs.getModelStorage, (client) => client.configura
 const SetModelStorage = mutation(Rpcs.setModelStorage, (client) => client.configuration.setModelStorage, {
   synchronize: () => QueryClient.invalidate(GetModelStorage.match({})),
 });
+const GetModelIdleTimeout = query(Rpcs.getModelIdleTimeout, (client) => client.configuration.getModelIdleTimeout);
+const SetModelIdleTimeout = mutation(Rpcs.setModelIdleTimeout, (client) => client.configuration.setModelIdleTimeout, {
+  synchronize: () => QueryClient.invalidate(GetModelIdleTimeout.match({})),
+});
 const GetGpuDevices = query(Rpcs.getGpuDevices, (client) => client.configuration.getGpuDevices);
 const SetGpuDevices = mutation(Rpcs.setGpuDevices, (client) => client.configuration.setGpuDevices, {
   synchronize: () => Effect.all([
     QueryClient.invalidate(GetGpuDevices.match({})),
+    QueryClient.invalidate(Models.GetLocalEnvironment.match()),
+    QueryClient.invalidate(Models.GetCatalog.match()),
+    QueryClient.invalidate(Models.GetRecommendations.match()),
+  ], { discard: true }),
+});
+const GetMemoryLimits = query(Rpcs.getMemoryLimits, (client) => client.configuration.getMemoryLimits);
+const SetMemoryLimits = mutation(Rpcs.setMemoryLimits, (client) => client.configuration.setMemoryLimits, {
+  synchronize: () => Effect.all([
+    QueryClient.invalidate(GetMemoryLimits.match({})),
     QueryClient.invalidate(Models.GetLocalEnvironment.match()),
     QueryClient.invalidate(Models.GetCatalog.match()),
     QueryClient.invalidate(Models.GetRecommendations.match()),
@@ -26,6 +39,10 @@ const RegenerateNetworkApiKey = mutation(Rpcs.regenerateNetworkApiKey, (client) 
   synchronize: () => QueryClient.invalidate(GetNetworkAccess.match({})),
 });
 const GetServerMachine = query(Rpcs.getServerMachine, (client) => client.configuration.getServerMachine);
+const GetDefaultChatMode = query(Rpcs.getDefaultChatMode, (client) => client.configuration.getDefaultChatMode);
+const SetDefaultChatMode = mutation(Rpcs.setDefaultChatMode, (client) => client.configuration.setDefaultChatMode, {
+  synchronize: () => QueryClient.invalidate(GetDefaultChatMode.match({})),
+});
 const GetOnboarding = query(Rpcs.getOnboarding, (client) => client.configuration.getOnboarding);
 const CompleteOnboarding = mutation(Rpcs.completeOnboarding, (client) => client.configuration.completeOnboarding, {
   synchronize: () => QueryClient.invalidate(GetOnboarding.match({})),
@@ -34,13 +51,19 @@ const CompleteOnboarding = mutation(Rpcs.completeOnboarding, (client) => client.
 export const Configuration = Group.make({
   GetModelStorage,
   SetModelStorage,
+  GetModelIdleTimeout,
+  SetModelIdleTimeout,
   GetGpuDevices,
   SetGpuDevices,
+  GetMemoryLimits,
+  SetMemoryLimits,
   BrowseDirectories,
   GetNetworkAccess,
   SetNetworkAccess,
   RegenerateNetworkApiKey,
   GetServerMachine,
+  GetDefaultChatMode,
+  SetDefaultChatMode,
   GetOnboarding,
   CompleteOnboarding,
 });

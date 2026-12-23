@@ -48,8 +48,9 @@ use crate::{
     operators::output::TailEntries,
     operators::routed::fused_graph::{self as routed, CheckedRoutedEntries, RoutedGraphEntries},
     operators::routed::graph::{
-        CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer, GeneralRoutedTopology,
-        RoutedSum, general_routed, split as general_split,
+        CheckedGeneralRoutedEntries, GeneralRoutedGraphEntries, GeneralRoutedLayer,
+        GeneralRoutedOptions, GeneralRoutedTopology, RoutedSum, RoutedTarget, general_routed,
+        split as general_split,
     },
     operators::routed::streamed::{BankGraph, BankGraphEntries, CheckedBankEntries, LayerBank, StepInputs},
     programs::{
@@ -1024,11 +1025,13 @@ impl<'h> HeadSplit<'h> {
         // the append and binds none of the weights after it. Its classes
         // list no history row tiles.
         let selection = match (self.selection, class.history.indexer) {
-            (Some((shape, _)), Some([window, blocks])) => Some(SelectionSite {
+            (Some((shape, _)), Some((window, blocks))) => Some(SelectionSite {
                 shape,
                 scored: class.scored(),
-                window_rows: window.rows,
-                window_slab_rows: window.slab_rows,
+                window: window.map(|window| crate::operators::attention::pooled::PickedPlane {
+                    rows: window.rows,
+                    slab_rows: window.slab_rows,
+                }),
                 block_rows: blocks.rows,
                 block_slab_rows: blocks.slab_rows,
             }),
@@ -1145,7 +1148,7 @@ fn head_graph_draft<'a, G: GraphDraft + 'a>(
         planned,
         head_sublayer(0),
         (&topology.attention, &numbers.attention),
-        (form, !inject_only),
+        (form, !inject_only, !inject_only && entries.attention.fuses_indexer_query()),
         None,
         (&mut weights, &mut constants),
     )?;
@@ -1620,7 +1623,7 @@ fn head_pass<'a, G: GraphDraft + 'a>(
         graph,
         context,
         (pass, &rows),
-        (&attended, feed_forward_site.as_ref()),
+        (&input, &attended, feed_forward_site.as_ref()),
         weights,
         constants,
         banks,
@@ -1866,7 +1869,7 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     context: &HeadPassContext<'_, 'a, G>,
     (pass, rows): (u64, &Dim),
-    (attended, site): (&WorkflowTensor, Option<&MixSite>),
+    (pre_mixer, attended, site): (&WorkflowTensor, &WorkflowTensor, Option<&MixSite>),
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
     banks: &mut Vec<(BankPort, NativePort)>,
@@ -1992,10 +1995,15 @@ fn head_feed_forward<'a, G: GraphDraft + 'a>(
                 weights,
                 constants,
                 Some(attended),
-                RoutedSum::Residual,
+                RoutedTarget::Full(RoutedSum::Residual),
                 rows,
                 epsilon,
-                None,
+                GeneralRoutedOptions {
+                    input: crate::operators::routed::graph::RoutedInput::from_shortcut(
+                        general_topology.form.shortcut_norm.is_some().then_some(pre_mixer),
+                    ),
+                    ..Default::default()
+                },
             )?;
             if let Some(inputs) = step {
                 step_inputs.push(inputs);
@@ -2323,8 +2331,14 @@ struct HeadGroupKey {
     prefix_tail: bool,
     history: HeadHistoryGeometry,
     entry_form: RowForm,
+    /// Structural sparse-indexer row-tile tag (`0` when untiled or not scoring,
+    /// `chunks > 1` when row-tiled) for the entry pass (`pass == 0`).
+    entry_indexer_tile: u64,
     certified: bool,
     slot_form: Option<RowForm>,
+    /// Structural sparse-indexer row-tile tag for chained passes (`pass > 0`,
+    /// `rows == slots`), `None` when `steps <= 1`.
+    slot_indexer_tile: Option<u64>,
 }
 
 impl HeadGroupKey {
@@ -2332,18 +2346,31 @@ impl HeadGroupKey {
         let passes = HeadPasses::of(class.launch);
         let steps = class.steps();
         let slots = class.slots();
+        let scored = class.scored();
+        let tile_tag = |rows: u64| {
+            if scored {
+                split.selection.map_or(0, |(shape, _)| {
+                    operators::attention::selection::IndexerRowTiling::of_selection(shape)
+                        .tile_tag(rows)
+                })
+            } else {
+                0
+            }
+        };
         Self {
             front: passes.front,
             steps,
             shaped: passes.shaped,
-            scored: class.scored(),
+            scored,
             device: passes.device,
             prefix: passes.prefix,
             prefix_tail: passes.prefix && class.entry_rows > 1,
             history: class.history,
             entry_form: RowForm::of(class.entry_rows),
+            entry_indexer_tile: tile_tag(class.entry_rows),
             certified: steps > 0 && split.plans.certifies(slots),
             slot_form: (steps > 1).then(|| RowForm::of(slots)),
+            slot_indexer_tile: (steps > 1).then(|| tile_tag(slots)),
         }
     }
 }
@@ -2876,9 +2903,9 @@ impl ReadControls {
 struct PassControls {
     coordinates: Vec<u8>,
     tokens: ReadControls,
-    /// A selected read's keys: the pending tokens' Window read and the
-    /// units' Block read.
-    indexer: Option<[ReadControls; 2]>,
+    /// A selected read's keys: optional pending tokens' Window read (absent at
+    /// rate 1) and the units' Block read.
+    indexer: Option<(Option<ReadControls>, ReadControls)>,
 }
 
 impl PassControls {
@@ -2909,7 +2936,12 @@ impl PassControls {
             tokens: read(geometry.tokens.read)?,
             indexer: geometry
                 .indexer
-                .map(|[window, blocks]| Ok::<_, SubmitError>([read(window.read)?, read(blocks.read)?]))
+                .map(|(window, blocks)| {
+                    Ok::<_, SubmitError>((
+                        window.map(|w| read(w.read)).transpose()?,
+                        read(blocks.read)?,
+                    ))
+                })
                 .transpose()?,
         })
     }
@@ -2917,7 +2949,7 @@ impl PassControls {
     /// Whether the pass's indexer scores: some row sees more complete units
     /// than it picks (`selection_scores`).
     fn scores(&self, top: u64) -> bool {
-        let Some([_, blocks]) = &self.indexer else { return false };
+        let Some((_, blocks)) = &self.indexer else { return false };
         selection_scores(
             blocks.seen.iter().zip(blocks.destinations.chunks_exact(4)).map(|(&seen, destination)| {
                 (seen.into(), i32::from_le_bytes(destination.try_into().expect("four bytes")) >= 0)
@@ -3012,9 +3044,12 @@ impl NativeHeadProgram {
         let planes = planes_of(geometry.tokens, LayerRef::Head(0))?;
         let keys = geometry
             .indexer
-            .map(|[window, blocks]| {
+            .map(|(window, blocks)| {
                 let layer = LayerRef::HeadIndexKeys { block: 0, part: 0 };
-                Ok::<_, SubmitError>([planes_of(window, layer)?, planes_of(blocks, layer)?])
+                Ok::<_, SubmitError>((
+                    window.map(|w| planes_of(w, layer)).transpose()?,
+                    planes_of(blocks, layer)?,
+                ))
             })
             .transpose()?;
         let segments = HeadGraphClass::segments_of(&geometry).map_err(invalid)?;
@@ -3066,16 +3101,25 @@ impl NativeHeadProgram {
         }
         for pass in &graph.passes {
             match (&pass.indexer, &keys) {
-                (Some(ports), Some([window, blocks])) => {
-                    let ([window_keys, window_coordinates], [block_keys]) = (&window[..], &blocks[..]) else {
-                        return Err(invalid("a head's indexer keys are not two pending-key planes and one unit-key plane"));
+                (Some(ports), Some((window, blocks))) => {
+                    let [block_keys] = &blocks[..] else {
+                        return Err(invalid("a head's indexer unit-key planes are not one"));
                     };
-                    for (port, plane) in [
-                        (&ports.planes.window_keys, window_keys),
-                        (&ports.planes.window_coordinates, window_coordinates),
-                        (&ports.planes.block_keys, block_keys),
-                    ] {
-                        bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
+                    bindings.set(&self.unallocating, &ports.planes.block_keys, block_keys).map_err(SubmitError::from)?;
+                    match (&ports.planes.window, window) {
+                        (Some(win_ports), Some(win_planes)) => {
+                            let [window_keys, window_coordinates] = &win_planes[..] else {
+                                return Err(invalid("a head's indexer pending-key planes are not two"));
+                            };
+                            for (port, plane) in [
+                                (&win_ports.keys, window_keys),
+                                (&win_ports.coordinates, window_coordinates),
+                            ] {
+                                bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
+                            }
+                        }
+                        (None, None) => {}
+                        _ => return Err(invalid("a head's indexer window planes differ from its graph's")),
                     }
                 }
                 (None, None) => {}
@@ -3227,10 +3271,16 @@ impl NativeHeadProgram {
                 .write_input(&ports.controls.destinations, &controls.tokens.destinations)
                 .map_err(SubmitError::from)?;
             match (&ports.indexer, &controls.indexer) {
-                (Some(ports), Some([window, blocks])) => {
+                (Some(ports), Some((window, blocks))) => {
                     let tables = &ports.tables;
-                    active.write_input(&tables.window_visible, &window.visible).map_err(SubmitError::from)?;
-                    active.write_input(&tables.window_destinations, &window.destinations).map_err(SubmitError::from)?;
+                    match (&tables.window, window) {
+                        (Some(win_tables), Some(win_ctrl)) => {
+                            active.write_input(&win_tables.visible, &win_ctrl.visible).map_err(SubmitError::from)?;
+                            active.write_input(&win_tables.destinations, &win_ctrl.destinations).map_err(SubmitError::from)?;
+                        }
+                        (None, None) => {}
+                        _ => return Err(invalid("a head pass's indexer window controls differ from its graph's")),
+                    }
                     active.write_input(&tables.block_destinations, &blocks.destinations).map_err(SubmitError::from)?;
                     // A class that scores lists each row's complete units.
                     match (&tables.index, class.scored()) {
@@ -3884,7 +3934,7 @@ mod composition_tests {
         selection.indexer.input = magnitude_family_contracts::IndexerInput::Hidden;
         selection.indexer.query = bf16;
         assert!(
-            binding.attention.fuses_selection_projections(),
+            binding.attention.fuses_indexer_query() && binding.attention.fuses_indexer_key(),
             "mixed-quant q8g32s/bf16 selected-read binding must fuse selection projections"
         );
 
@@ -3980,5 +4030,250 @@ mod composition_tests {
         assert!(!head_admits_launch(limits, proposals, true, 17, 17, 3));
         assert!(head_admits_launch(limits, proposals, true, 16, 512, 0));
         assert!(!head_admits_launch(limits, proposals, true, 16, 513, 0));
+    }
+
+    /// Regression for issue #604: a selected-read MTP head at 262K context
+    /// crosses `INDEXER_SCORE_TILE_BUDGET_BYTES` (128 MiB) within the prefill
+    /// `RowForm` (`entry_rows = 256` untiled vs `entry_rows = 512` row-tiled),
+    /// and chained passes (`steps > 1`) can likewise cross the tile budget on
+    /// `slots` within the same `slot_form`. `HeadGroupKey` must separate tiled
+    /// and untiled (and distinct chunk-count) classes on both entry and chained
+    /// passes so assessment (`SizingOutline`) and native load (`NativeGraphLayout`)
+    /// certify cleanly without port divergence.
+    #[test]
+    fn selected_mtp_head_certifies_across_indexer_row_tile_boundaries() {
+        let (mut definition, manifest) = crate::planning::fixtures::glm_slice_b_mtp_fixture();
+        // With GLM_SLICE_B_RATE = 4, context_limit = 262_144 yields
+        // words = 262_144 / 4 / 32 + 1 = 2049, units = 65_568 (262_272 B/row):
+        // entry_rows = 256 fits in 1 chunk (~67 MiB <= 128 MiB), while
+        // entry_rows = 512 crosses 128 MiB (~134.3 MiB) into 2 row-tiled chunks.
+        definition.decoder.context_limit = 262_144;
+        let method = crate::PlannedMethod::Mtp {
+            greedy_proposals: 15,
+            sampled_proposals: 15,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            max_launch_slots: 32,
+            max_selected_rows: 32,
+            max_drafting_slots: 32,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        for backend in [BackendName::Cuda, BackendName::Vulkan] {
+            let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
+            let load = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                crate::ComponentSelection { head: true, vision: false },
+                layout,
+                method,
+                limits,
+            )
+            .unwrap();
+            let state = crate::ResourcePlanner::state_plan(
+                &definition,
+                &load,
+                method,
+                magnitude_state::KvCodec::AffineK8V4,
+                limits,
+                crate::ResourceCapacity {
+                    domain_bytes: 4 * 1024 * 1024 * 1024,
+                    tensor_operations: crate::TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
+                },
+            )
+            .unwrap();
+            let plan = load
+                .program_plan(&definition, magnitude_state::KvCodec::AffineK8V4)
+                .unwrap();
+            let head = definition.head.clone().unwrap();
+            let head_block = CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
+            let geometry = state.head_state().unwrap().head_geometry().unwrap();
+            assert!(geometry.indexer.is_some(), "selected-read MTP head has indexer state");
+            let binding = plan.head().unwrap().blocks()[0];
+            let classes = head_graph_classes(
+                limits,
+                geometry,
+                method.draft_rows(),
+                load.chains_front(),
+                plan.head().unwrap().has_bank(),
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|class| class.steps() <= 1)
+            .collect::<Vec<_>>();
+            let untiled_small = HeadGraphClass {
+                entry_rows: 128,
+                history: geometry,
+                launch: HeadLaunchClass::Transaction {
+                    slots: 32,
+                    steps: 1,
+                    shaped: false,
+                    scored: true,
+                    device: false,
+                    prefix: false,
+                },
+            };
+            let untiled = HeadGraphClass {
+                entry_rows: 256,
+                ..untiled_small
+            };
+            let tiled = HeadGraphClass {
+                entry_rows: 512,
+                ..untiled_small
+            };
+            assert!(
+                classes.contains(&untiled_small)
+                    && classes.contains(&untiled)
+                    && classes.contains(&tiled)
+            );
+            assert_eq!(RowForm::of(untiled.entry_rows), RowForm::of(tiled.entry_rows));
+            let checked = CheckedHeadEntries::new(binding, backend, &load).unwrap();
+            let split = HeadSplit::of(
+                &load,
+                &definition.decoder,
+                head_block,
+                binding.feed_forward,
+                checked.bank.as_ref(),
+            )
+            .unwrap();
+            let untiled_small_key = HeadGroupKey::of(untiled_small, &split);
+            let untiled_key = HeadGroupKey::of(untiled, &split);
+            let tiled_key = HeadGroupKey::of(tiled, &split);
+            assert_eq!(untiled_small_key, untiled_key);
+            assert_eq!(untiled_key.entry_indexer_tile, 0);
+            assert_eq!(tiled_key.entry_indexer_tile, 2);
+            assert_ne!(untiled_key, tiled_key);
+
+            let (composed, _, _) = HeadFamilyComposition::evaluate(
+                backend,
+                &load,
+                &definition.decoder,
+                head_block,
+                binding,
+                &classes,
+            )
+            .unwrap_or_else(|error| panic!("{backend:?} assessment evaluation failed: {error}"));
+            assert!(composed.storage.workspace > 0, "{backend:?}");
+            verify_head_family_certificates(
+                backend,
+                &load,
+                &definition.decoder,
+                head_block,
+                binding,
+                &[untiled_small, untiled, tiled],
+            )
+            .unwrap_or_else(|error| panic!("{backend:?} native certificate failed: {error}"));
+        }
+
+        // Chained pass (`steps = 2`) slot-tiling boundary: at 2M context with
+        // rate = 4 (words = 16_385, units = 524_320, align_rows = 64,
+        // chunk_m = 64), `slots = 64` is untiled (1 chunk, tag 0) while
+        // `slots = 128` is row-tiled (2 chunks, tag 2), even though both share
+        // `RowForm::of(64) == RowForm::of(128)` and the same `entry_rows = 128`.
+        definition.decoder.context_limit = 2_097_152;
+        let chained_method = crate::PlannedMethod::Mtp {
+            greedy_proposals: 2,
+            sampled_proposals: 2,
+            widths: crate::DraftWidths::Adaptive,
+        };
+        let chained_limits = ResourceLimits {
+            max_launch_rows: 128,
+            max_prefill_rows: 128,
+            max_launch_slots: 128,
+            max_selected_rows: 128,
+            max_drafting_slots: 128,
+            ..limits
+        };
+        let backend = BackendName::Cuda;
+        let layout = crate::resident_layout(crate::ExecutionPath::Native, backend);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            crate::ComponentSelection { head: true, vision: false },
+            layout,
+            chained_method,
+            chained_limits,
+        )
+        .unwrap();
+        let plan = load
+            .program_plan(&definition, magnitude_state::KvCodec::AffineK8V4)
+            .unwrap();
+        let head = definition.head.clone().unwrap();
+        let head_block = CausalHeadBlock::of(&head, &head.blocks[0]).unwrap();
+        let binding = plan.head().unwrap().blocks()[0];
+        let geometry = HeadHistoryGeometry {
+            tokens: DomainRows { read: 0, rows: 16_384, slab_rows: 1024 },
+            indexer: Some((
+                Some(DomainRows { read: 1, rows: 65_536, slab_rows: 1024 }),
+                DomainRows { read: 2, rows: 16_384, slab_rows: 1024 },
+            )),
+            span_limit: 8,
+        };
+        let chained_classes = vec![
+            HeadGraphClass {
+                entry_rows: 128,
+                history: geometry,
+                launch: HeadLaunchClass::Transaction {
+                    slots: 64,
+                    steps: 2,
+                    shaped: false,
+                    scored: true,
+                    device: false,
+                    prefix: false,
+                },
+            },
+            HeadGraphClass {
+                entry_rows: 128,
+                history: geometry,
+                launch: HeadLaunchClass::Transaction {
+                    slots: 128,
+                    steps: 2,
+                    shaped: false,
+                    scored: true,
+                    device: false,
+                    prefix: false,
+                },
+            },
+        ];
+        assert_eq!(RowForm::of(64), RowForm::of(128));
+        let checked = CheckedHeadEntries::new(binding, backend, &load).unwrap();
+        let split = HeadSplit::of(
+            &load,
+            &definition.decoder,
+            head_block,
+            binding.feed_forward,
+            checked.bank.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(HeadGroupKey::of(chained_classes[0], &split).entry_indexer_tile, 2);
+        assert_eq!(HeadGroupKey::of(chained_classes[1], &split).entry_indexer_tile, 2);
+        assert_eq!(HeadGroupKey::of(chained_classes[0], &split).slot_indexer_tile, Some(0));
+        assert_eq!(HeadGroupKey::of(chained_classes[1], &split).slot_indexer_tile, Some(2));
+        HeadFamilyComposition::evaluate(
+            backend,
+            &load,
+            &definition.decoder,
+            head_block,
+            binding,
+            &chained_classes,
+        )
+        .unwrap_or_else(|error| panic!("chained slot-tiling assessment failed: {error}"));
+        verify_head_family_certificates(
+            backend,
+            &load,
+            &definition.decoder,
+            head_block,
+            binding,
+            &chained_classes,
+        )
+        .unwrap_or_else(|error| panic!("chained slot-tiling certificate failed: {error}"));
     }
 }

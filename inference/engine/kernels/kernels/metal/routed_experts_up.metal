@@ -290,7 +290,7 @@ kernel void routed_experts_up_int8_rows(EXPERTS_UP_ARGUMENTS, PROJECTION_THREADG
     EXPERTS_UP_BLOCK(index / uint(SEISMIC_DIM_T));
     (void)source;
     const routed::Grouped in = EXPERTS_UP_ROWS(0);
-    projection::int8_quantize(in,
+    projection::int8_quantize<projection::int8_biased<packets::W0>()>(in,
         EXPERTS_UP_INT8_OPERAND(uint(SEISMIC_DIM_H)), uint(SEISMIC_DIM_B) * uint(SEISMIC_DIM_T), uint(SEISMIC_DIM_H),
         index, thread_index, lane, 1.0f);
 }
@@ -413,18 +413,18 @@ kernel void routed_experts_up_unpacked(EXPERTS_UP_ARGUMENTS, PROJECTION_TILE_ARG
 
 #ifdef SEISMIC_FORMING_ROUTED_EXPERTS_UP_RHT
 kernel void routed_experts_up_rht(EXPERTS_UP_ARGUMENTS,
-    uint2 group [[threadgroup_position_in_grid]],
+    uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    const ulong item = ulong(group.y);
-    const ulong block = item / SEISMIC_DIM_T;
+    const ulong block = ulong(group.y);
     const int used_blocks = used[0];
     if (used_blocks <= 0 || block >= ulong(used_blocks))
         return;
-    const ulong tile_row = item % SEISMIC_DIM_T;
+    const ulong tile_row = ulong(group.z);
     if (order[block * SEISMIC_ORDER_STRIDE_0 + tile_row * SEISMIC_ORDER_STRIDE_1] < 0)
         return;
     if (routed_expert_slot(map, step, blocks[block * SEISMIC_BLOCKS_STRIDE_0], seismic_words) == -1)
         return;
+    const ulong item = block * SEISMIC_DIM_T + tile_row;
     const ulong f_block = ulong(group.x);
     const ulong col = f_block * 256ul + ulong(lane) * 8ul;
     device routed::Act::storage *row_ptr =
@@ -575,7 +575,7 @@ kernel void routed_experts_up_down_int8_rows(EXPERTS_UP_ARGUMENTS, PROJECTION_TH
     EXPERTS_UP_BLOCK(index / uint(SEISMIC_DIM_T));
     (void)source;
     const routed::GroupedProducts in = EXPERTS_UP_PRODUCT_ROWS;
-    projection::int8_quantize(in,
+    projection::int8_quantize<projection::int8_biased<packets::W1>()>(in,
         EXPERTS_UP_INT8_OPERAND(uint(SEISMIC_DIM_F)), uint(SEISMIC_DIM_B) * uint(SEISMIC_DIM_T), uint(SEISMIC_DIM_F),
         index, thread_index, lane, 1.0f);
 }

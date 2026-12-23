@@ -404,9 +404,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let (core, _, _) = launch.into_submission_parts();
                 self.restore_head_state(&metadata, core.into_state());
                 return Err(match error {
-                    crate::SubmitError::Capacity(capacity) => {
-                        SubmitFailure::Refused(DomainError::Capacity(capacity), bindings)
-                    }
+                    crate::SubmitError::Capacity(capacity) => SubmitFailure::Refused(
+                        DomainError::Capacity(
+                            capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                        ),
+                        bindings,
+                    ),
                     other => SubmitFailure::Failed(other.into()),
                 });
             }

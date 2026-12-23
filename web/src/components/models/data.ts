@@ -1,5 +1,5 @@
 import { Option } from "effect"
-import { localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
+import { comparisonTokensPerSecond, localModelResidency, type DrafterTarget, type LocalModel, type LocalModelAssessment, type LocalModelDeveloper, type LocalModelFamily, type ModelResidency, type ModelTransferProgress, type RecommendedModel, type SpeculativeMethod, type UnsupportedLocalModel } from "@magnitudedev/sdk"
 import { describeModelLoadFailure, fitPlacementPhrase, modelDownloadFailureMessage, modelFailureLabel, formatStorageSize, ladderBitWidths, localModelQuantName, localModelSizeBytes, quantBitWidth, unsupportedReasonMessages, type LocalModelCommandStatus, type ServingMemory } from "@magnitudedev/client-common"
 import { labForDeveloper } from "../model-logo"
 import { modelCommandNotice } from "../model-error"
@@ -7,7 +7,7 @@ import type { DiscoveredModel } from "./onboarding"
 import type { OfferedModel } from "./expanding-model"
 import type { RunnableFamily } from "./explore-view"
 import type { OwnedModel, UnrunnableFile } from "./your-models"
-import type { GpuSplitSlice, PlacementPhrase, PlacementTier, QuantView } from "./view"
+import type { GpuSplitSlice, PlacementPhrase, PlacementTier, QuantAssessmentStatus, QuantView } from "./view"
 import { interconnectLabel } from "./parts"
 
 export const methodName: Record<SpeculativeMethod["_tag"], string> = { Mtp: "MTP", DFlash: "DFlash", DFlash2: "DFlash 2", DSpark: "DSpark", LiLiCorr: "LiLiCorr" }
@@ -47,12 +47,8 @@ const tiersOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>, me
   placementTiers(assessment.placement, memory)
 
 /** The estimate at the context the speed figure stands for: the sample nearest min(50K, served). */
-const speedOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): number | null => {
-  const performance = assessment.residency.performance
-  if (performance._tag !== "Estimated" || performance.samples.length === 0) return null
-  const target = Math.min(50_000, assessment.served.contextLength)
-  return performance.samples.reduce((best, sample) => Math.abs(sample.contextTokens - target) < Math.abs(best.contextTokens - target) ? sample : best).estimatedTokensPerSecond
-}
+const speedOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): number | null =>
+  Option.getOrNull(comparisonTokensPerSecond(assessment.residency.performance, assessment.served.contextLength))
 
 const meshSplitsOf = (assessment: Extract<LocalModelAssessment, { _tag: "Fits" }>): readonly GpuSplitSlice[] => {
   const mesh = assessment.placement.mesh
@@ -92,6 +88,7 @@ export const quantView = (
   memory: ServingMemory,
   measuring = false,
 ): QuantView => {
+  const assessmentStatus: QuantAssessmentStatus = assessment?._tag ?? "Unassessed"
   const fits = assessment?._tag === "Fits" ? assessment : null
   const mesh = fits?.placement.mesh
   const gpuSplits = fits ? meshSplitsOf(fits) : []
@@ -114,6 +111,7 @@ export const quantView = (
     downloadBytes: quant.downloadBytes,
     drafterBytes: quant.drafterBytes ?? 0,
     drafterTarget: quant.drafterTarget ?? null,
+    assessmentStatus,
     fits: fits !== null,
     measuring: measuring || (fits !== null && fits.residency.performance._tag === "Pending"),
     speed: fits ? speedOf(fits) : null,

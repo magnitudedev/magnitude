@@ -35,6 +35,7 @@
 // (uvec4). The merge columns [SIMDS][W] (floats) alias them: every subgroup
 // has finished its walk before the publication's first barrier.
 #define ATTENTION_HEADS (uint(SEISMIC_DIM_G) / uint(SEISMIC_TUNE_SLICES))
+#define ATTENTION_STATIC_HEADS (SEISMIC_STATIC_G / SEISMIC_TUNE_SLICES)
 #define ATTENTION_I uint(SEISMIC_DIM_I)
 #define ATTENTION_U uint(SEISMIC_DIM_U)
 #define ATTENTION_FRESH (SEISMIC_DIM_F != 0)
@@ -64,18 +65,19 @@
 // matrices.
 #define PREFILL_DECODE
 #define PREFILL_ROWS (16u * uint(SEISMIC_TUNE_SIMDS))
+#define PREFILL_STATIC_ROWS (16 * SEISMIC_TUNE_SIMDS)
 #define PREFILL_PARTS uint(SEISMIC_TUNE_PARTS)
 #define PREFILL_SPAN SEISMIC_TUNE_SPAN
 #include "lib/attention/prefill.glsl"
 
 void attention_decode_k8v4_partial() {
-    prefill_attend(attention_affine_history(SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_KEY_CODES),
+    PREFILL_ATTEND_INLINE(attention_affine_history(SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_KEY_CODES),
         SEISMIC_OUT_HISTORY_KEY_COEFFICIENTS, SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_VALUE_CODES),
         SEISMIC_OUT_HISTORY_VALUE_COEFFICIENTS),
         prefill_scratch(0ul, 0ul, 0ul, 0ul, 0ul, 0ul));
 }
 
-void attention_decode_k8v4_merge() { prefill_decode_merge(); }
+void attention_decode_k8v4_merge() { PREFILL_DECODE_MERGE_INLINE(); }
 
 #else
 
@@ -86,14 +88,13 @@ void attention_decode_k8v4_merge() { prefill_decode_merge(); }
 
 #define DECODE_KEYWISE (SEISMIC_TUNE_KEYWISE != 0)
 
-// That row as history holds it: this lane's codes and its group's (scale,
-// zero) pair (`history_quantize`, as `history_hold` encodes the row it appends).
-void decode_fresh_codes(const bool is_key, uint64_t token, uint kv_head, out uint w[HISTORY_LANE_WORDS],
-    out vec2 sz) {
-    float x[ATTENTION_E];
-    history_fresh_row(is_key, token, kv_head, SEISMIC_LANE, x);
-    history_quantize(is_key ? HISTORY_KEY_BITS : HISTORY_VALUE_BITS, x, w, sz);
-}
+#define DECODE_FRESH_CODES_INLINE(IS_KEY, TOKEN, KV_HEAD, OUT_W, OUT_SZ)      \
+    do {                                                                      \
+        const bool _dfc_ik = (IS_KEY);                                        \
+        attn_lv _dfc_x;                                                       \
+        HISTORY_FRESH_ROW_INLINE(_dfc_ik, (TOKEN), (KV_HEAD), SEISMIC_LANE, _dfc_x); \
+        HISTORY_QUANTIZE_INLINE(_dfc_ik ? HISTORY_KEY_BITS : HISTORY_VALUE_BITS, _dfc_x, (OUT_W), (OUT_SZ)); \
+    } while (false)
 
 // A key group's planes: its cursor's slab's key and value code rows and
 // (scale, zero) pair rows, from the cursor's kv head.
@@ -104,20 +105,11 @@ struct decode_planes {
     Stored value_pairs;
 };
 
-// Moves `c` onto historical key `position` (< fresh_first) of `row`'s
-// sequence, updating `p` when its slab changes, sets `first` to that key's
-// four plane sources for `kv_head`, and returns how many consecutive keys
-// from `position` up to `end` lie in the same span and slab (`decode_step`).
-// The whole hardware subgroup calls it; where not `live` the cursor and
-// planes stay as they are, and it returns 0.
-uint decode_historical_run(inout attention_cursor c, inout decode_planes p, attention_history h, uint64_t row,
-    uint kv_head, uint position, uint end, const bool live, out history_source first) {
+uint decode_historical_run_finish(attention_cursor c, inout decode_planes p, attention_history h, uint kv_head,
+    uint position, uint end, const bool live, const bool moved, uint64_t index, out history_source first) {
     const uint64_t key_bytes = uint64_t(history_row_words(HISTORY_KEY_BITS)) * 4ul;
     const uint64_t value_bytes = uint64_t(history_row_words(HISTORY_VALUE_BITS)) * 4ul;
     const uint64_t pair_elements = 2ul * uint64_t(HISTORY_PAIRS);
-    bool moved;
-    const uint64_t index = attention_cursor_seek(c, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
-        SEISMIC_PTR(SEISMIC_BUFFER_FRESH), row, SEISMIC_DIM_R, 0u, h.slab_rows, position, live, moved);
     if (moved)
         p = decode_planes(slab_region(h.key_codes, c.slab) + uint64_t(kv_head) * key_bytes,
             slab_region(h.value_codes, c.slab) + uint64_t(kv_head) * value_bytes,
@@ -134,6 +126,18 @@ uint decode_historical_run(inout attention_cursor c, inout decode_planes p, atte
     return uint(min(uint64_t(span_run), c.slab_hi - index));
 }
 
+#define DECODE_HISTORICAL_RUN_INLINE(C, P, H, ROW, KV_HEAD, POS, END, LIVE, OUT_FIRST, OUT_RUN) \
+    do {                                                                      \
+        const attention_history _dhr_h = (H);                                 \
+        const uint _dhr_pos = (POS);                                          \
+        const bool _dhr_live = (LIVE);                                        \
+        bool _dhr_moved;                                                      \
+        uint64_t _dhr_idx;                                                    \
+        ATTENTION_CURSOR_SEEK_INLINE((C), SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE), \
+            SEISMIC_PTR(SEISMIC_BUFFER_FRESH), (ROW), SEISMIC_DIM_R, 0u, _dhr_h.slab_rows, _dhr_pos, _dhr_live, _dhr_moved, _dhr_idx); \
+        (OUT_RUN) = decode_historical_run_finish((C), (P), _dhr_h, (KV_HEAD), _dhr_pos, (END), _dhr_live, _dhr_moved, _dhr_idx, (OUT_FIRST)); \
+    } while (false)
+
 history_source decode_step(history_source s, uint i) {
     const uint64_t vectors = uint64_t(i) * ATTENTION_KV;
     const uint64_t key_bytes = uint64_t(history_row_words(HISTORY_KEY_BITS)) * 4ul;
@@ -143,82 +147,81 @@ history_source decode_step(history_source s, uint i) {
         s.value_row + vectors * value_bytes, stored_offset(s.value_pairs, vectors * pair_elements));
 }
 
-// Resolves `hist_n` historical keys [position, position + hist_n) for a
-// keywise subgroup (`fallback` when `hist_n` is 0): true when all lie in one
-// span and slab from `first`, else lane t's key (repeating the last) in
-// `own_source`. The whole hardware subgroup calls it; `hist_n` may differ
-// between its logical subgroups, so each run is resolved where any still
-// has keys left, and only there.
-bool decode_keywise_history(inout attention_cursor c, inout decode_planes p, inout history_source fallback,
-    attention_history h, uint64_t row, uint kv_head, uint position, uint hist_n, out history_source first,
-    out history_source own_source) {
-    first = fallback;
-    own_source = fallback;
-    bool live;
-    if (!seismic_steer(live, hist_n != 0u))
-        return true;
-    history_source resolved;
-    const uint run = decode_historical_run(c, p, h, row, kv_head, position, position + hist_n, live, resolved);
-    if (live) {
-        fallback = resolved;
-        first = resolved;
-        own_source = resolved;
-    }
-    const bool contiguous = run == hist_n;
-    const uint own = position + min(SEISMIC_LANE, max(hist_n, 1u) - 1u);
-    if (!contiguous && own < position + run)
-        own_source = decode_step(first, own - position);
-    bool more;
-    for (uint at = position + run; seismic_steer(more, !contiguous && at < position + hist_n);) {
-        history_source next_part;
-        const uint next_run = decode_historical_run(c, p, h, row, kv_head, at, position + hist_n, more, next_part);
-        if (more && own >= at && own < at + next_run)
-            own_source = decode_step(next_part, own - at);
-        at += next_run;
-    }
-    return contiguous;
+#define DECODE_KEYWISE_HISTORY_INLINE(C, P, FALLBACK, H, ROW, KV_HEAD, POS, HIST_N, OUT_FIRST, OUT_OWN, OUT_CONT) \
+    do {                                                                      \
+        const uint _dkh_pos = (POS);                                          \
+        const uint _dkh_hn = (HIST_N);                                        \
+        (OUT_FIRST) = (FALLBACK);                                             \
+        (OUT_OWN) = (FALLBACK);                                               \
+        bool _dkh_live;                                                       \
+        if (seismic_steer(_dkh_live, _dkh_hn != 0u)) {                        \
+            history_source _dkh_res;                                          \
+            uint _dkh_run;                                                    \
+            DECODE_HISTORICAL_RUN_INLINE((C), (P), (H), (ROW), (KV_HEAD), _dkh_pos, _dkh_pos + _dkh_hn, _dkh_live, _dkh_res, _dkh_run); \
+            if (_dkh_live) {                                                  \
+                (FALLBACK) = _dkh_res;                                        \
+                (OUT_FIRST) = _dkh_res;                                       \
+                (OUT_OWN) = _dkh_res;                                         \
+            }                                                                 \
+            const bool _dkh_cont = _dkh_run == _dkh_hn;                       \
+            const uint _dkh_own = _dkh_pos + min(SEISMIC_LANE, max(_dkh_hn, 1u) - 1u); \
+            if (!_dkh_cont && _dkh_own < _dkh_pos + _dkh_run)                 \
+                (OUT_OWN) = decode_step((OUT_FIRST), _dkh_own - _dkh_pos);    \
+            bool _dkh_more;                                                   \
+            for (uint _dkh_at = _dkh_pos + _dkh_run; seismic_steer(_dkh_more, !_dkh_cont && _dkh_at < _dkh_pos + _dkh_hn); ) { \
+                history_source _dkh_np;                                       \
+                uint _dkh_nrun;                                               \
+                DECODE_HISTORICAL_RUN_INLINE((C), (P), (H), (ROW), (KV_HEAD), _dkh_at, _dkh_pos + _dkh_hn, _dkh_more, _dkh_np, _dkh_nrun); \
+                if (_dkh_more && _dkh_own >= _dkh_at && _dkh_own < _dkh_at + _dkh_nrun) \
+                    (OUT_OWN) = decode_step(_dkh_np, _dkh_own - _dkh_at);     \
+                _dkh_at += _dkh_nrun;                                         \
+            }                                                                 \
+            (OUT_CONT) = _dkh_cont;                                           \
+        } else {                                                              \
+            (OUT_CONT) = true;                                                \
+        }                                                                     \
+    } while (false)
+
+void decode_read_codes_hist(attention_cursor c, inout decode_planes p, attention_history h, uint kv_head,
+    bool moved, uint64_t index, out uvec4 k, out vec2 kc, out uvec4 v, out vec2 vc) {
+    const uint64_t key_bytes = uint64_t(history_row_words(HISTORY_KEY_BITS)) * 4ul;
+    const uint64_t value_bytes = uint64_t(history_row_words(HISTORY_VALUE_BITS)) * 4ul;
+    const uint64_t pair_elements = 2ul * uint64_t(HISTORY_PAIRS);
+    if (moved)
+        p = decode_planes(slab_region(h.key_codes, c.slab) + uint64_t(kv_head) * key_bytes,
+            slab_region(h.value_codes, c.slab) + uint64_t(kv_head) * value_bytes,
+            out_stored(slab_out_region(h.key_coefficients, c.slab), uint64_t(kv_head) * pair_elements),
+            out_stored(slab_out_region(h.value_coefficients, c.slab), uint64_t(kv_head) * pair_elements));
+    const uint64_t step = (index - c.slab_lo) * uint64_t(ATTENTION_KV);
+    const uint64_t pair = 2ul * (step * uint64_t(HISTORY_PAIRS) + uint64_t(SEISMIC_LANE / HISTORY_PAIR_LANES));
+    k = history_lane_load(HISTORY_KEY_BITS, p.key_rows + step * key_bytes, SEISMIC_LANE);
+    v = history_lane_load(HISTORY_VALUE_BITS, p.value_rows + step * value_bytes, SEISMIC_LANE);
+    kc = stored_at2(p.key_pairs, pair);
+    vc = stored_at2(p.value_pairs, pair);
 }
 
-// Key `position` of `row`'s sequence (at or past the cursor's,
-// `attention_cursor`) for `kv_head`, as this lane's codes and its group's
-// (scale, zero) pair: a history row as stored, from the cursor's slab's
-// planes `p` (resolved again only when the cursor's slab moves), or a fresh
-// row as its append encodes it (`decode_fresh_codes`). The whole hardware
-// subgroup calls it; where not `live` the cursor stays where it is and the
-// codes are no key's, and a fresh row is encoded where any lane reads one.
-void decode_read_codes(inout attention_cursor c, inout decode_planes p, attention_history h, uint64_t row,
-    uint kv_head, uint position, const bool live, out uint k[HISTORY_LANE_WORDS], out vec2 kc,
-    out uint v[HISTORY_LANE_WORDS], out vec2 vc) {
-    bool moved;
-    const uint64_t index = attention_cursor_seek(c, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
-        SEISMIC_PTR(SEISMIC_BUFFER_FRESH), row, SEISMIC_DIM_R, 0u, h.slab_rows, position, live, moved);
-    bool fresh_key;
-    if (seismic_steer(fresh_key, live && c.span >= SEISMIC_DIM_R)) {
-        // A logical subgroup reading no fresh key encodes its own batch row,
-        // which exists, then reads its history row, if any.
-        const uint64_t token = fresh_key ? index : row;
-        decode_fresh_codes(true, token, kv_head, k, kc);
-        decode_fresh_codes(false, token, kv_head, v, vc);
-        if (fresh_key)
-            return;
-    }
-    if (live) {
-        const uint64_t key_bytes = uint64_t(history_row_words(HISTORY_KEY_BITS)) * 4ul;
-        const uint64_t value_bytes = uint64_t(history_row_words(HISTORY_VALUE_BITS)) * 4ul;
-        const uint64_t pair_elements = 2ul * uint64_t(HISTORY_PAIRS);
-        if (moved)
-            p = decode_planes(slab_region(h.key_codes, c.slab) + uint64_t(kv_head) * key_bytes,
-                slab_region(h.value_codes, c.slab) + uint64_t(kv_head) * value_bytes,
-                out_stored(slab_out_region(h.key_coefficients, c.slab), uint64_t(kv_head) * pair_elements),
-                out_stored(slab_out_region(h.value_coefficients, c.slab), uint64_t(kv_head) * pair_elements));
-        const uint64_t step = (index - c.slab_lo) * uint64_t(ATTENTION_KV);
-        const uint64_t pair = 2ul * (step * uint64_t(HISTORY_PAIRS) + uint64_t(SEISMIC_LANE / HISTORY_PAIR_LANES));
-        history_lane_load(HISTORY_KEY_BITS, p.key_rows + step * key_bytes, SEISMIC_LANE, k);
-        history_lane_load(HISTORY_VALUE_BITS, p.value_rows + step * value_bytes, SEISMIC_LANE, v);
-        kc = stored_at2(p.key_pairs, pair);
-        vc = stored_at2(p.value_pairs, pair);
-    }
-}
+#define DECODE_READ_CODES_INLINE(C, P, H, ROW, KV_HEAD, POS, LIVE, OUT_K, OUT_KC, OUT_V, OUT_VC) \
+    do {                                                                      \
+        const attention_history _drc_h = (H);                                 \
+        const uint64_t _drc_row = (ROW);                                      \
+        const uint _drc_kv = (KV_HEAD);                                       \
+        const bool _drc_live = (LIVE);                                        \
+        bool _drc_moved;                                                      \
+        uint64_t _drc_idx;                                                    \
+        ATTENTION_CURSOR_SEEK_INLINE((C), SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE), \
+            SEISMIC_PTR(SEISMIC_BUFFER_FRESH), _drc_row, SEISMIC_DIM_R, 0u, _drc_h.slab_rows, (POS), _drc_live, _drc_moved, _drc_idx); \
+        bool _drc_done = false;                                               \
+        bool _drc_fk;                                                         \
+        if (seismic_steer(_drc_fk, _drc_live && (C).span >= SEISMIC_DIM_R)) { \
+            const uint64_t _drc_tok = _drc_fk ? _drc_idx : _drc_row;          \
+            DECODE_FRESH_CODES_INLINE(true, _drc_tok, _drc_kv, (OUT_K), (OUT_KC)); \
+            DECODE_FRESH_CODES_INLINE(false, _drc_tok, _drc_kv, (OUT_V), (OUT_VC)); \
+            if (_drc_fk)                                                      \
+                _drc_done = true;                                             \
+        }                                                                     \
+        if (_drc_live && !_drc_done)                                          \
+            decode_read_codes_hist((C), (P), _drc_h, _drc_kv, _drc_moved, _drc_idx, (OUT_K), (OUT_KC), (OUT_V), (OUT_VC)); \
+    } while (false)
 
 void attention_decode_k8v4_partial() {
     const uint64_t amplitudes = ATTENTION_AMPLITUDE_BUFFER;
@@ -251,14 +254,15 @@ void attention_decode_k8v4_partial() {
         if (part == 0u) {
             const int destination = element_i32_at(destinations + row * 4ul);
             if (destination >= 0 && SEISMIC_HARDWARE_SUBGROUP < 2u) {
-                float x[ATTENTION_E];
-                history_fresh_row(sg == 0u, row, kv_head, lane, x);
-                history_hold(h, sg == 0u, destination, kv_head, lane, false, x);
+                attn_lv x;
+                HISTORY_FRESH_ROW_INLINE(sg == 0u, row, kv_head, lane, x);
+                HISTORY_HOLD_INLINE(h, sg == 0u, destination, kv_head, lane, false, x);
             }
         }
     }
 
-    const uint total = attention_visible_total(visible, fresh, row, spans);
+    uint total;
+    ATTENTION_VISIBLE_TOTAL_INLINE(visible, fresh, row, spans, total);
     const uint span_keys = attention_partition_span(total, SEISMIC_TUNE_SPAN, SEISMIC_TUNE_PARTS);
     const uint partition_lo = part * span_keys;
     if (partition_lo >= total)
@@ -281,23 +285,24 @@ void attention_decode_k8v4_partial() {
         bool held;
         for (uint slot = sg; seismic_steer(held, slot < G); slot += simds) {
             const uint head = held ? slot : G - 1u;
-            float x[ATTENTION_E];
-            attention_prepare(ATTENTION_QUERY_BUFFER + ((row * KV * G + kv_head * G + head)
+            attn_lv x;
+            ATTN_PREPARE_INLINE(ATTENTION_QUERY_BUFFER + ((row * KV * G + kv_head * G + head)
                 * ATTENTION_QUERY_STRIDE) * act_bytes, ATTENTION_QUERY_NORM, query_norm,
                 row_coordinates, components, frequencies, amplitudes, epsilon, lane, rounding_none(), x);
             float sum = 0.0;
-            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-                const float q = element_round(ACTIVATION_A, x[i]) * query_scale;
+            for (uint i = 0u; i < ATTENTION_E; ++i) {
+                const float qv = element_round(ACTIVATION_A, attn_lv_get(x, i)) * query_scale;
                 if (held)
-                    seismic_shared_f32[prepared + head * W + lane * E + i] = q;
-                sum += q;
+                    ATTENTION_SH_F32_STORE(prepared + head * W + lane * E + i, qv);
+                sum += qv;
             }
-            // The group's HISTORY_PAIR_LANES neighbouring lanes.
-            [[unroll]] for (uint offset = 1u; offset < 32u; offset *= 2u)
-                if (offset < HISTORY_PAIR_LANES)
-                    sum += subgroupShuffleXor(sum, offset);
+            if (1u < HISTORY_PAIR_LANES)  sum += subgroupShuffleXor(sum, 1u);
+            if (2u < HISTORY_PAIR_LANES)  sum += subgroupShuffleXor(sum, 2u);
+            if (4u < HISTORY_PAIR_LANES)  sum += subgroupShuffleXor(sum, 4u);
+            if (8u < HISTORY_PAIR_LANES)  sum += subgroupShuffleXor(sum, 8u);
+            if (16u < HISTORY_PAIR_LANES) sum += subgroupShuffleXor(sum, 16u);
             if (held && lane % HISTORY_PAIR_LANES == 0u)
-                seismic_shared_f32[sums + head * HISTORY_PAIRS + lane / HISTORY_PAIR_LANES] = sum;
+                ATTENTION_SH_F32_STORE(sums + head * HISTORY_PAIRS + lane / HISTORY_PAIR_LANES, sum);
         }
     } else {
         // Head pair p's prepared queries share words: head 2p in the low
@@ -307,60 +312,51 @@ void attention_decode_k8v4_partial() {
         bool held;
         for (uint slot = sg; seismic_steer(held, slot < pairs); slot += simds) {
             const uint pair = held ? slot : pairs - 1u;
-            float low[ATTENTION_E];
-            float high[ATTENTION_E];
-            attention_prepare(ATTENTION_QUERY_BUFFER + ((row * KV * G + kv_head * G + 2u * pair)
+            attn_lv low;
+            attn_lv high = attn_lv_zero();
+            ATTN_PREPARE_INLINE(ATTENTION_QUERY_BUFFER + ((row * KV * G + kv_head * G + 2u * pair)
                 * ATTENTION_QUERY_STRIDE) * act_bytes, ATTENTION_QUERY_NORM, query_norm,
                 row_coordinates, components, frequencies, amplitudes, epsilon, lane, rounding_none(), low);
-            [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                high[i] = 0.0;
             bool paired;
             if (seismic_steer(paired, 2u * pair + 1u < G)) {
-                float other[ATTENTION_E];
-                attention_prepare(ATTENTION_QUERY_BUFFER + ((row * KV * G + kv_head * G + 2u * pair + (paired ? 1u : 0u))
+                attn_lv other;
+                ATTN_PREPARE_INLINE(ATTENTION_QUERY_BUFFER + ((row * KV * G + kv_head * G + 2u * pair + (paired ? 1u : 0u))
                     * ATTENTION_QUERY_STRIDE) * act_bytes, ATTENTION_QUERY_NORM, query_norm,
                     row_coordinates, components, frequencies, amplitudes, epsilon, lane, rounding_none(), other);
                 if (paired)
                     high = other;
             }
             if (held)
-                [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-                    seismic_shared_u32[prepared + pair * W + lane * E + i] =
-                        element_store(ACTIVATION_A, low[i]) | (element_store(ACTIVATION_A, high[i]) << 16u);
+                for (uint i = 0u; i < ATTENTION_E; ++i)
+                    ATTENTION_SH_U32_STORE(prepared + pair * W + lane * E + i,
+                        element_store(ACTIVATION_A, attn_lv_get(low, i))
+                        | (element_store(ACTIVATION_A, attn_lv_get(high, i)) << 16u));
         }
     }
     barrier();
     const uint head0 = attention_slice(sg) * ATTENTION_HEADS;
-    // The vector form holds the queries in registers throughout.
-    float q[ATTENTION_HEADS][ATTENTION_E];
-    float qsum[ATTENTION_HEADS];
-    float maximum[ATTENTION_HEADS];
-    float denominator[ATTENTION_HEADS];
-    float result[ATTENTION_HEADS][ATTENTION_E];
-    float bias[ATTENTION_HEADS];
-    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
-        const uint head = head0 + g;
-        float sum = 0.0;
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) {
-            if (!DECODE_KEYWISE) {
-                const uint word = seismic_shared_u32[prepared + (head / 2u) * W + lane * E + i];
-                q[g][i] = element_load(ACTIVATION_A, (word >> (16u * (head % 2u))) & 0xffffu) * query_scale;
-                sum += q[g][i];
+    attn_hlv q = attn_hlv_zero();
+    attn_hf qsum = attn_hf_splat(0.0);
+    attn_hf maximum = attn_hf_splat(-ATTENTION_INF);
+    attn_hf denominator = attn_hf_splat(0.0);
+    attn_hlv result = attn_hlv_zero();
+    attn_hf bias = attn_hf_splat(0.0);
+    if (!DECODE_KEYWISE) {
+        for (uint g = 0u; g < ATTENTION_HEADS; ++g) {
+            const uint head = head0 + g;
+            float sum = 0.0;
+            attn_lv qg = attn_lv_zero();
+            for (uint i = 0u; i < ATTENTION_E; ++i) {
+                const uint word = ATTENTION_SH_U32_LOAD(prepared + (head / 2u) * W + lane * E + i);
+                const float v = element_load(ACTIVATION_A, (word >> (16u * (head % 2u))) & 0xffffu) * query_scale;
+                attn_lv_set(qg, i, v);
+                sum += v;
             }
-            result[g][i] = 0.0;
+            attn_hlv_set(q, g, qg);
+            attn_hf_set(qsum, g, sum);
         }
-        qsum[g] = sum;
-        maximum[g] = -ATTENTION_INF;
-        denominator[g] = 0.0;
-        bias[g] = 0.0;
     }
 
-    // Each key group walks its contiguous sub-range of the partition in
-    // batches at fixed positions from its first key: every subgroup in a
-    // keywise workgroup runs the busiest group's batch count and the same
-    // workgroup-uniform fresh-step count so all subgroups pass identical
-    // subgroup barriers (NVIDIA 570 miscompiles subgroup-divergent barrier
-    // counts).
     const uvec2 range = attention_key_range(partition_lo, partition_hi, attention_key_group(sg));
     if (DECODE_KEYWISE) {
         int fresh_lo, fresh_hi;
@@ -374,17 +370,16 @@ void attention_decode_k8v4_partial() {
         }
         const uint hist_end = min(range.y, fresh_first);
         const bool sg_has_history = range.x < hist_end;
-        attention_cursor c =
-            attention_cursor_at(visible, fresh, row, spans, 0u, sg_has_history ? range.x : partition_lo);
+        attention_cursor c;
+        ATTENTION_CURSOR_AT_INLINE(visible, fresh, row, spans, 0u, sg_has_history ? range.x : partition_lo, c);
         const Stored empty_pairs = stored_at_buffer(ELEMENT_F16, 0ul);
         decode_planes planes = decode_planes(0ul, 0ul, empty_pairs, empty_pairs);
         history_source fallback = history_source(0ul, empty_pairs, 0ul, empty_pairs);
-        // A group with no history key of its own still holds the
-        // partition's first history planes, for its fresh batches.
         bool seeded;
         if (seismic_steer(seeded, has_history && !sg_has_history)) {
             history_source seed;
-            decode_historical_run(c, planes, h, row, kv_head, partition_lo, partition_lo + 1u, seeded, seed);
+            uint _seed_run;
+            DECODE_HISTORICAL_RUN_INLINE(c, planes, h, row, kv_head, partition_lo, partition_lo + 1u, seeded, seed, _seed_run);
             if (seeded)
                 fallback = seed;
         }
@@ -410,9 +405,9 @@ void attention_decode_k8v4_partial() {
                 }
                 if (batch_fresh_steps == 0u) {
                     history_source first, own_source;
-                    const bool contiguous =
-                        decode_keywise_history(c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source);
-                    history_keywise_absorb(n, contiguous, own_source, first.key_row, first.key_pairs, key_stride,
+                    bool contiguous;
+                    DECODE_KEYWISE_HISTORY_INLINE(c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source, contiguous);
+                    HISTORY_KEYWISE_ABSORB_INLINE(n, contiguous, own_source, first.key_row, first.key_pairs, key_stride,
                         first.value_row, first.value_pairs, value_stride, pair_stride, staging, prepared, sums, head0,
                         weights, maximum, denominator, result);
                 } else {
@@ -422,13 +417,10 @@ void attention_decode_k8v4_partial() {
                     const uint hist_last = max(hist_n, 1u) - 1u;
                     history_source first = fallback, own_source = fallback;
                     bool contiguous = true;
-                    float score[ATTENTION_HEADS];
-                    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g)
-                        score[g] = 0.0;
+                    attn_hf score = attn_hf_splat(0.0);
                     if (has_history) {
-                        contiguous = decode_keywise_history(
-                            c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source);
-                        history_keywise_score(hist_last, contiguous, own_source, first.key_row, key_stride,
+                        DECODE_KEYWISE_HISTORY_INLINE(c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source, contiguous);
+                        HISTORY_KEYWISE_SCORE_INLINE(hist_last, contiguous, own_source, first.key_row, key_stride,
                             stored_offset(first.key_pairs, uint64_t(min(lane, hist_last)) * pair_stride), staging,
                             prepared, sums, head0, score);
                     }
@@ -436,86 +428,82 @@ void attention_decode_k8v4_partial() {
                         const uint step_base = step * HISTORY_FRESH_KEYS;
                         const uint step_n = fresh_n > step_base ? min(HISTORY_FRESH_KEYS, fresh_n - step_base) : 0u;
                         subgroupBarrier();
-                        // The hardware subgroup encodes the most keys any of
-                        // its logical subgroups has; one past its own encodes
-                        // its batch row, which exists, and stores nothing.
                         bool live;
                         for (uint j = 0u; seismic_steer(live, j < step_n); ++j) {
-                            uint w[HISTORY_LANE_WORDS];
+                            uvec4 w;
                             vec2 sz;
-                            decode_fresh_codes(true, live ? fresh_row0 + step_base + j : row, kv_head, w, sz);
-                            history_keywise_fresh_key(j, w, sz, staging, live);
+                            DECODE_FRESH_CODES_INLINE(true, live ? fresh_row0 + step_base + j : row, kv_head, w, sz);
+                            HISTORY_KEYWISE_FRESH_KEY_INLINE(j, w, sz, staging, live);
                         }
                         subgroupMemoryBarrierShared();
                         subgroupBarrier();
                         if (lane >= hist_n + step_base && lane < hist_n + step_base + step_n)
-                            history_keywise_fresh_score(lane - hist_n - step_base, staging, prepared, sums, head0, score);
+                            history_keywise_fresh_score_hf(lane - hist_n - step_base, staging, prepared, sums, head0, score);
                     }
-                    attention_keywise_softmax(n, score, weights, maximum, denominator, result);
+                    ATTENTION_KEYWISE_SOFTMAX_INLINE(n, score, weights, maximum, denominator, result);
                     if (has_history) {
-                        if (ATTENTION_W < 512u) {
-                            uvec4 codes[HISTORY_VALUE_PIECES];
-                            uint coefficients[HISTORY_PAIRS];
-                            history_keywise_value_load(hist_last, contiguous, own_source, first.value_row, value_stride,
-                                first.value_pairs, pair_stride, codes, coefficients);
-                            history_keywise_value_store(contiguous, codes, coefficients, staging);
-                        } else {
-                            history_keywise_value_stage(hist_last, contiguous, own_source, first.value_row, value_stride,
-                                first.value_pairs, pair_stride, staging);
-                        }
+#if !defined(HISTORY_STATIC_W) || HISTORY_STATIC_W <= 256
+                        history_uvec4_8 codes;
+                        history_u32_8 coefficients;
+                        HISTORY_KEYWISE_VALUE_LOAD_INLINE(hist_last, contiguous, own_source, first.value_row, value_stride,
+                            first.value_pairs, pair_stride, codes, coefficients);
+                        HISTORY_KEYWISE_VALUE_STORE_INLINE(contiguous, codes, coefficients, staging);
+#else
+                        HISTORY_KEYWISE_VALUE_STAGE_INLINE(hist_last, contiguous, own_source, first.value_row, value_stride,
+                            first.value_pairs, pair_stride, staging);
+#endif
                     }
                     bool live;
                     for (uint j = 0u; seismic_steer(live, j < fresh_n); ++j) {
-                        uint w[HISTORY_LANE_WORDS];
+                        uvec4 w;
                         vec2 sz;
-                        decode_fresh_codes(false, live ? fresh_row0 + j : row, kv_head, w, sz);
-                        history_keywise_fresh_value(hist_n + j, w, sz, staging, live);
+                        DECODE_FRESH_CODES_INLINE(false, live ? fresh_row0 + j : row, kv_head, w, sz);
+                        HISTORY_KEYWISE_FRESH_VALUE_INLINE(hist_n + j, w, sz, staging, live);
                     }
                     subgroupMemoryBarrierShared();
                     subgroupBarrier();
-                    history_keywise_values(n, staging, weights, result);
+                    HISTORY_KEYWISE_VALUES_INLINE(n, staging, weights, result);
                 }
             } else {
                 history_source first, own_source;
-                const bool contiguous =
-                    decode_keywise_history(c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source);
-                history_keywise_absorb(n, contiguous, own_source, first.key_row, first.key_pairs, key_stride,
+                bool contiguous;
+                DECODE_KEYWISE_HISTORY_INLINE(c, planes, fallback, h, row, kv_head, position, hist_n, first, own_source, contiguous);
+                HISTORY_KEYWISE_ABSORB_INLINE(n, contiguous, own_source, first.key_row, first.key_pairs, key_stride,
                     first.value_row, first.value_pairs, value_stride, pair_stride, staging, prepared, sums, head0,
                     weights, maximum, denominator, result);
             }
         }
     } else {
-        // The vector form takes the group's keys in batches of HISTORY_BATCH
-        // at fixed positions range.x + i * HISTORY_BATCH of the row's
-        // sequence (the last batch the rest), each read through its cursor:
-        // history rows as stored, fresh rows as their append encodes them, so
-        // a row's reduction order is set by its keys' positions alone.
-        attention_cursor c = attention_cursor_at(visible, fresh, row, spans, 0u, range.x);
+        attention_cursor c;
+        ATTENTION_CURSOR_AT_INLINE(visible, fresh, row, spans, 0u, range.x, c);
         const Stored empty_pairs = stored_at_buffer(ELEMENT_F16, 0ul);
         decode_planes planes = decode_planes(0ul, 0ul, empty_pairs, empty_pairs);
-        // The hardware subgroup walks while any of its logical subgroups has
-        // keys left; one that has none reads and absorbs nothing.
         bool live;
         for (uint position = range.x; seismic_steer(live, position < range.y);) {
             const uint n = live ? min(HISTORY_BATCH, range.y - position) : 0u;
-            uint k[HISTORY_BATCH][HISTORY_LANE_WORDS];
-            uint v[HISTORY_BATCH][HISTORY_LANE_WORDS];
-            vec2 kc[HISTORY_BATCH];
-            vec2 vc[HISTORY_BATCH];
-            [[unroll]] for (uint j = 0u; j < HISTORY_BATCH; ++j) {
+            history_uvec4_8 k = history_uvec4_8_zero();
+            history_uvec4_8 v = history_uvec4_8_zero();
+            history_vec2_8 kc = history_vec2_8_zero();
+            history_vec2_8 vc = history_vec2_8_zero();
+            for (uint j = 0u; j < HISTORY_BATCH; ++j) {
                 bool reading;
-                if (seismic_steer(reading, j < n))
-                    decode_read_codes(c, planes, h, row, kv_head, position + j, reading, k[j], kc[j], v[j], vc[j]);
+                if (seismic_steer(reading, j < n)) {
+                    uvec4 kj = uvec4(0u), vj = uvec4(0u);
+                    vec2 kcj = vec2(0.0), vcj = vec2(0.0);
+                    DECODE_READ_CODES_INLINE(c, planes, h, row, kv_head, position + j, reading, kj, kcj, vj, vcj);
+                    history_uvec4_8_set(k, j, kj);
+                    history_uvec4_8_set(v, j, vj);
+                    history_vec2_8_set(kc, j, kcj);
+                    history_vec2_8_set(vc, j, vcj);
+                }
             }
-            history_absorb_affine(n, live, q, qsum, k, kc, v, vc, maximum, denominator, result, bias);
+            HISTORY_ABSORB_AFFINE_INLINE(n, live, q, qsum, k, kc, v, vc, maximum, denominator, result, bias);
             position += n;
         }
     }
-    [[unroll]] for (uint g = 0u; g < ATTENTION_HEADS; ++g)
-        [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i)
-            result[g][i] += bias[g];
+    attn_hlv_add_bias(result, bias);
 
-    attention_publish(maximum, denominator, result, states, columns, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS),
+    ATTENTION_PUBLISH_INLINE(maximum, denominator, result, states, columns, SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS),
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS), (row * KV + kv_head) * G * SEISMIC_TUNE_PARTS + part,
         SEISMIC_TUNE_PARTS);
 }
@@ -525,7 +513,7 @@ void attention_decode_k8v4_partial() {
 // and the output gate.
 void attention_decode_k8v4_merge() {
     const uvec2 place = attention_merge_place();
-    attention_decode_gate(ATTENTION_QUERY_BUFFER, ATTENTION_GATE_BUFFER, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
+    ATTENTION_DECODE_GATE_INLINE(ATTENTION_QUERY_BUFFER, ATTENTION_GATE_BUFFER, SEISMIC_PTR(SEISMIC_BUFFER_VISIBLE),
         SEISMIC_PTR(SEISMIC_BUFFER_FRESH), SEISMIC_RESULT_0_OUT,
         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_PARTIALS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_STATISTICS), SEISMIC_DIM_R,
         0u, place.x, gl_WorkGroupID.y, place.y, SEISMIC_TUNE_SPAN, SEISMIC_TUNE_PARTS);

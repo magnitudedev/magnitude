@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use utoipa::ToSchema;
+use utoipa::openapi::Ref;
+use utoipa::openapi::schema::AnyOfBuilder;
+use utoipa::{PartialSchema, ToSchema};
 
 use crate::chat::{ReasoningEffortRequest, admitted, collect, ended_without_outcome};
 use crate::error::{ApiError, ServingError, insert_retry_after};
@@ -33,10 +35,10 @@ use crate::{Serving, media, or_shutdown, shutdown_triggered, until_shutdown, wir
 const LOCAL_THINKING_SIGNATURE: &str = "magnitude-local-v1";
 
 pub use schema::{
-    AnthropicToolChoice, Content, ContentBlock, CountTokensRequest, CountTokensResponse, ErrorBody,
-    ErrorEnvelope, ImageSource, Message, MessageResponse, MessagesRequest, OutputConfig,
-    ResponseContentBlock, Role, SystemBlock, SystemPrompt, Thinking, Tool, ToolResultBlock,
-    ToolResultContent, UsageResponse,
+    AnthropicToolChoice, Content, ContentBlock, CountTokensRequest, CountTokensResponse,
+    CustomTool, CustomToolType, ErrorBody, ErrorEnvelope, ImageSource, Message, MessageResponse,
+    MessagesRequest, OutputConfig, ResponseContentBlock, Role, SystemBlock, SystemPrompt, Thinking,
+    ToolResultBlock, ToolResultContent, UsageResponse,
 };
 
 /// The Anthropic Messages wire types, in a module of their own for the lint
@@ -226,8 +228,17 @@ mod schema {
         },
     }
 
+    #[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CustomToolType {
+        Custom,
+    }
+
     #[derive(Debug, Deserialize, ToSchema)]
-    pub struct Tool {
+    pub struct CustomTool {
+        #[serde(default)]
+        #[schema(nullable = false)]
+        pub r#type: Option<CustomToolType>,
         pub name: String,
         pub description: Option<String>,
         pub input_schema: Map<String, Value>,
@@ -320,6 +331,39 @@ mod schema {
     }
 }
 
+// Custom tool declarations are the executable semantic core and stay strictly
+// typed. Every other declaration (Anthropic server tools such as web_search_*,
+// web_fetch_*, code_execution_*, and versioned built-in tools without an
+// input_schema) is opaque by policy: never locally executable, skipped during
+// adaptation so new Anthropic tool types require no adapter change.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Tool {
+    Custom(CustomTool),
+    Other(Value),
+}
+
+impl PartialSchema for Tool {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        AnyOfBuilder::new()
+            .item(Ref::from_schema_name(CustomTool::name()))
+            .item(utoipa::openapi::schema::ObjectBuilder::new())
+            .into()
+    }
+}
+
+impl ToSchema for Tool {
+    fn schemas(
+        schemas: &mut Vec<(
+            String,
+            utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+        )>,
+    ) {
+        schemas.push((CustomTool::name().into_owned(), CustomTool::schema()));
+        CustomTool::schemas(schemas);
+    }
+}
+
 pub struct AdaptedRequest {
     pub model: Option<String>,
     pub request: GenerationRequest,
@@ -379,6 +423,7 @@ pub fn adapt(request: MessagesRequest) -> Result<AdaptedRequest, ApiError> {
                 stops: request.stop_sequences,
                 end_of_generation: EndOfGeneration::Stop,
                 reasoning_budget: adapted.reasoning_budget,
+                suppressed_tokens: BTreeSet::new(),
                 prompt_cache: PromptCache::Allowed { partition },
             },
         },
@@ -392,17 +437,57 @@ fn adapt_input(request: CountTokensRequest) -> Result<AdaptedInput, ApiError> {
         return Err(ApiError::invalid("messages must not be empty"));
     }
     let conversation = context(request.system, request.messages)?;
-    let definitions = request
-        .tools
-        .into_iter()
-        .map(|tool| {
-            Ok(ToolDefinition {
-                name: tool.name,
-                description: tool.description,
-                parameters: JsonSchema::new(tool.input_schema).map_err(invalid)?,
-            })
-        })
-        .collect::<Result<_, ApiError>>()?;
+    let mut definitions = Vec::new();
+    for tool in request.tools {
+        match tool {
+            Tool::Custom(tool) => {
+                let parameters = JsonSchema::new(tool.input_schema).map_err(|error| {
+                    ApiError::invalid(format!("tool `{}`: {error}", tool.name))
+                })?;
+                definitions.push(ToolDefinition {
+                    name: tool.name,
+                    description: tool.description,
+                    parameters,
+                });
+            }
+            // Non-custom declarations (Anthropic server tools like web_search_*,
+            // web_fetch_*, code_execution_* and versioned built-in tools without
+            // input_schema) cannot execute locally and are skipped. Malformed
+            // custom declarations (omitted/null/`"custom"` type that failed strict
+            // parsing) stay a request error, never silently dropped.
+            Tool::Other(value) => {
+                let Some(object) = value.as_object() else {
+                    return Err(ApiError::invalid("tool declaration must be an object"));
+                };
+                match object.get("type") {
+                    None | Some(Value::Null) => {
+                        return Err(ApiError::invalid("malformed custom tool declaration"));
+                    }
+                    Some(Value::String(kind)) if kind == "custom" => {
+                        return Err(ApiError::invalid("malformed custom tool declaration"));
+                    }
+                    Some(Value::String(kind)) if kind.is_empty() => {
+                        return Err(ApiError::invalid(
+                            "tool declaration type must not be empty",
+                        ));
+                    }
+                    Some(Value::String(kind)) => {
+                        let tool_name = object.get("name").and_then(Value::as_str).unwrap_or("");
+                        tracing::debug!(
+                            tool.r#type = kind.as_str(),
+                            tool.name = tool_name,
+                            "skipping non-custom Anthropic tool declaration"
+                        );
+                    }
+                    Some(_) => {
+                        return Err(ApiError::invalid(
+                            "tool declaration type must be a string",
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let (choice, parallel) = match request.tool_choice {
         None => (ToolChoice::Auto, true),
         Some(AnthropicToolChoice::Auto {
@@ -1147,7 +1232,7 @@ impl StreamProjector {
                 "error",
                 &StreamEvent::Error {
                     error: StreamError {
-                        r#type: anthropic_error_type(error.status),
+                        r#type: anthropic_error_type(&error),
                         message: error.body.message,
                     },
                     request_id: self.request_id.clone(),
@@ -1208,23 +1293,57 @@ fn with_anthropic_request_id(mut response: Response, request_id: &str) -> Respon
     response
 }
 
+/// Anthropic's overloaded refusal: HTTP 529 with `error.type = overloaded_error`.
+/// See https://platform.claude.com/docs/en/api/errors.
+fn anthropic_overloaded_status() -> StatusCode {
+    StatusCode::from_u16(529).expect("529 is a valid HTTP status")
+}
+
 /// The Anthropic error type for a classified failure, before or during a stream. Claude Code
 /// retries `overloaded_error` wherever it appears, including before a stream's first content.
-fn anthropic_error_type(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::BAD_REQUEST => "invalid_request_error",
-        StatusCode::NOT_FOUND => "not_found_error",
-        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-        StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
+fn anthropic_error_type(error: &ApiError) -> &'static str {
+    if error.is_transient_unavailable() {
+        return "overloaded_error";
+    }
+    match error.status.as_u16() {
+        400 => "invalid_request_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        529 => "overloaded_error",
         _ => "api_error",
     }
 }
 
 fn anthropic_error_response(request_id: String, error: ApiError) -> Response {
-    let error_type = anthropic_error_type(error.status);
+    let error_type = anthropic_error_type(&error);
     let transient = error.is_transient_unavailable();
+    // Anthropic publishes overloaded_error as HTTP 529, not 503.
+    // Non-retryable 503s (such as server shutdown) remain HTTP 503 `api_error`.
+    let status = if error_type == "overloaded_error" {
+        anthropic_overloaded_status()
+    } else {
+        error.status
+    };
+    if status.is_client_error() {
+        tracing::warn!(
+            request_id = %request_id,
+            status = status.as_u16(),
+            error_type,
+            message = %error.body.message,
+            "anthropic request rejected"
+        );
+    } else if status.is_server_error() {
+        tracing::error!(
+            request_id = %request_id,
+            status = status.as_u16(),
+            error_type,
+            message = %error.body.message,
+            "anthropic request failed"
+        );
+    }
     let mut response = (
-        error.status,
+        status,
         Json(ErrorEnvelope {
             r#type: "error",
             error: ErrorBody {
@@ -1239,6 +1358,11 @@ fn anthropic_error_response(request_id: String, error: ApiError) -> Response {
         insert_retry_after(&mut response);
     }
     with_anthropic_request_id(response, &request_id)
+}
+
+/// Admission shed on an Anthropic route: same envelope handlers use, with HTTP 529.
+pub(crate) fn admission_overloaded() -> Response {
+    anthropic_error_response(crate::error::next_http_request_id(), ApiError::overloaded())
 }
 
 #[utoipa::path(
@@ -1262,7 +1386,7 @@ pub async fn anthropic_count_tokens(
 ) -> Response {
     let request_id = state.next_id("req_icn_");
     let result = async {
-        let Json(request) = payload.map_err(|error| ApiError::invalid(error.body_text()))?;
+        let Json(request) = payload.map_err(ApiError::from_json_rejection)?;
         let adapted = adapt_input(request)?;
         let host = state
             .models
@@ -1299,7 +1423,7 @@ pub async fn anthropic_count_tokens(
         (status = 404, description = "Requested model is unavailable", body = ErrorEnvelope),
         (status = 409, description = "Model unavailable", body = ErrorEnvelope),
         (status = 500, description = "Inference failed", body = ErrorEnvelope),
-        (status = 503, description = "Memory or request capacity is temporarily unavailable", body = ErrorEnvelope)
+        (status = 529, description = "Server is temporarily overloaded", body = ErrorEnvelope)
     )
 )]
 pub async fn anthropic_messages(
@@ -1311,7 +1435,7 @@ pub async fn anthropic_messages(
     let request = match payload {
         Ok(Json(request)) => request,
         Err(error) => {
-            return anthropic_error_response(request_id, ApiError::invalid(error.body_text()));
+            return anthropic_error_response(request_id, ApiError::from_json_rejection(error));
         }
     };
     match messages(state, headers, request, request_id.clone()).await {

@@ -28,7 +28,7 @@ use magnitude_family_contracts::{
     InputNorm, InputSemantics, MediaRowAttention, ModelDefinition,
     ProjectedRows, RowProducer, RowRounding, TokenDomain,
     Operator, OutputForm, OutputProjection, QueryKeys, QueryProjection, ResidualForm, RmsNorm,
-    Rotary, RouteNormalization, RoutedFfn, Router,
+    Rotary, RouteNormalization, RoutedFfn, Router, RouterBiasSpace,
     RouterInput, ScoreFunction, ShortConv, Sublayer, ValueNorm, ValueSource,
     WeightDescriptor,
 };
@@ -229,6 +229,7 @@ impl Layers<'_> {
                     score: e.score,
                     selection: ExpertSelection::TopK {
                         bias: Some(weight("exp_probs_b.bias", &[e.count])?),
+                        bias_space: RouterBiasSpace::Score,
                     },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(1e-6),
@@ -246,6 +247,7 @@ impl Layers<'_> {
                 input_basis: None,
                 latent: None,
                 shared: None,
+                routed_input: None,
             })),
             _ => {
                 let intermediate = dense_intermediate.ok_or_else(|| {

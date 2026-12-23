@@ -13,7 +13,7 @@ export interface ReleasePublicationStore {
 export const ReleasePublicationStore = Context.GenericTag<ReleasePublicationStore>("release/ReleasePublicationStore")
 
 export const ReleasePublicationBatch = Schema.Array(UpdateManifest).pipe(
-  Schema.minItems(1), Schema.maxItems(16),
+  Schema.minItems(1), Schema.maxItems(32),
   Schema.filter(batch => {
     const first = batch[0]!
     const targets = new Set<string>(), ids = new Set<string>()

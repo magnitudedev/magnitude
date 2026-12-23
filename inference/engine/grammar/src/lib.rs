@@ -22,7 +22,7 @@ mod terminal;
 mod vocabulary;
 
 pub use cache::CompileCache;
-pub use constraint::GrammarConstraint;
+pub use constraint::{GrammarConstraint, MatchStats};
 pub use magnitude_generation::TokenId;
 pub use vocabulary::{CacheLimits, TokenTable, Vocabulary};
 

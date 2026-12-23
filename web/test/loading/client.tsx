@@ -68,6 +68,7 @@ export const service: any = {
  mainPage:Atom.keepAlive(Atom.make(mainPageOf(page))),
  visit:Atom.keepAlive(Atom.make(0)),
  onboardingPending:Atom.keepAlive(Atom.make(Option.some(false))),
+ onboardingDownload:Atom.keepAlive(Atom.make(Option.none())),
  navigate:(value:string)=>Effect.sync(()=>{page=value;registry.set(service.page,value);if(value==='chat'||value==='models'||value==='connections') registry.set(service.mainPage,value)}),
  completeOnboarding:action(),addModelRequest:Atom.keepAlive(Atom.make(Option.none())),clearAddModelRequest:Effect.void,
  notices:Atom.keepAlive(Atom.make([])),dismissNotice:()=>Effect.void,quitFailed:Atom.keepAlive(Atom.make(false)),resolveQuitFailure:action(),retryService:action(),
@@ -115,8 +116,8 @@ export function setPhase(value:string) {
  registry.set(sources.modelStorage,{result:settingsResult({active:'/models',path:errorPhase === 'restart-error' ? '/new-models' : '/models',source:'Default',defaultPath:'/models',warning:Option.none()})})
  const remoteViewer=new URLSearchParams(location.search).get("remote")==="1"
  registry.set(sources.networkAccess,{result:settingsResult(remoteViewer
-  ?{enabled:true,bind:Option.none(),requireApiKey:true,apiKey:Option.some("mag-fixture-key-0000000000000000"),interfaces:[{name:"en0",address:"192.168.1.20",kind:"lan"}],port:10100,reachableAddresses:["192.168.1.20"],pending:false,warning:Option.none()}
-  :{enabled:false,bind:Option.none(),requireApiKey:true,apiKey:Option.none(),interfaces:[],port:10100,reachableAddresses:[],pending:false,warning:Option.none()})})
+  ?{enabled:true,bind:Option.none(),requireApiKey:true,apiKey:Option.some("mag-fixture-key-0000000000000000"),interfaces:[{name:"en0",address:"192.168.1.20",kind:"lan"}],port:10100,tls:false,reachableAddresses:["192.168.1.20"],pending:false,warning:Option.none()}
+  :{enabled:false,bind:Option.none(),requireApiKey:true,apiKey:Option.none(),interfaces:[],port:10100,tls:false,reachableAddresses:[],pending:false,warning:Option.none()})})
  registry.set(sources.servableModels,{result:result(servableModels)})
  registry.set(sources.chats,{result:result(fixtureChats)})
  registry.set(sources.chatDefaults,{result:result({})})

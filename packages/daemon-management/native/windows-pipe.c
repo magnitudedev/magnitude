@@ -22,7 +22,7 @@ DWORD magnitude_pipe_create(const WCHAR *name, BOOL first, magnitude_private_pip
   *result = NULL;
   if (!name || wcsncmp(name, prefix, (sizeof(prefix) / sizeof(WCHAR)) - 1) || wcslen(name) > 240)
     return ERROR_INVALID_NAME;
-  DWORD error = magnitude_private_descriptor(FALSE, &descriptor);
+  DWORD error = magnitude_private_pipe_descriptor(&descriptor);
   if (error) return error;
   SECURITY_ATTRIBUTES attributes = { (DWORD)sizeof(attributes), descriptor, FALSE };
   HANDLE handle = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |

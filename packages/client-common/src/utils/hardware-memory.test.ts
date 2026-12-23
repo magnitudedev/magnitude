@@ -1,7 +1,17 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import { LocalInferenceHardwareSchema, ModelInstanceAllocationSchema } from "@magnitudedev/sdk"
-import { deriveHardwareMemoryView, deriveHardwareRoles, memoryDomainBarLayout, participatingMemoryDomains } from "./hardware-memory"
+import {
+  deriveHardwareMemoryView,
+  deriveHardwareRoles,
+  memoryDomainBarLayout,
+  memoryDomainLabels,
+  orderedHardwareDevices,
+  orderedPhysicalMemoryDomains,
+  participatingMemoryDomains,
+  resolveDiscreteGpuPhysicalDeviceId,
+  resolveHardwareDevice,
+} from "./hardware-memory"
 
 const GiB = 1024 ** 3
 const hardware = (available: number | null = 8 * GiB, discrete = false, bothBackends = false) => Schema.decodeUnknownSync(LocalInferenceHardwareSchema)({
@@ -190,5 +200,123 @@ describe("hardware roles", () => {
       ["gpu0", { _tag: "InUse", backend: "cuda" }],
       ["gpu1", { _tag: "InUse", backend: "cuda" }],
     ])
+  })
+  it("projects configured memory limit overlay without inflating Other apps", () => {
+    const limited = Schema.decodeUnknownSync(LocalInferenceHardwareSchema)({
+      platform: "MacOS",
+      architecture: "Arm64",
+      productName: "MacBook Pro",
+      processor: "Apple M3 Max",
+      identity: { _tag: "Unavailable", formFactor: "Portable" },
+      chipCores: 16,
+      logicalCpus: 16,
+      cpuPoolCores: 12,
+      totalSystemMemoryBytes: 64 * GiB,
+      accelerators: [
+        { acceleratorId: "gpu0", name: "Apple M3 Max", executors: [{ deviceId: "metal:0", backend: "metal", memoryDomainIds: ["unified"] }] },
+      ],
+      activeDeviceId: "metal:0",
+      memoryDomains: [
+        {
+          memoryDomainId: "unified",
+          kind: "UnifiedMemory",
+          totalBytes: 64 * GiB,
+          availableBytes: 54 * GiB,
+          allocationCapacityBytes: 44 * GiB,
+          configuredLimit: { maxBytes: 44 * GiB },
+        },
+      ],
+    })
+    const view = deriveHardwareMemoryView(limited, Option.none())
+    const domain = view.domains[0]!
+    expect(domain.totalBytes).toBe(64 * GiB)
+    expect(domain.systemAndAppsBytes).toBe(10 * GiB)
+    expect(domain.freeBytes).toBe(54 * GiB)
+    expect(domain.limitOverlay).not.toBeNull()
+    expect(domain.limitOverlay!.limitBytes).toBe(44 * GiB)
+    expect(domain.limitOverlay!.tickLeftPct).toBeCloseTo((44 / 64) * 100, 4)
+    expect(domain.limitOverlay!.shadedWidthPct).toBeCloseTo((20 / 64) * 100, 4)
+  })
+
+  it("orders and resolves discrete GPUs consistently when the second raw GPU is active (#588)", () => {
+    const dualReversed = Schema.decodeUnknownSync(LocalInferenceHardwareSchema)({
+      platform: "Linux",
+      architecture: "X64",
+      productName: "Dual AMD Box",
+      processor: "AMD Ryzen 9 9950X",
+      identity: { _tag: "Unavailable", formFactor: "Desktop" },
+      chipCores: 16,
+      logicalCpus: 32,
+      cpuPoolCores: 16,
+      totalSystemMemoryBytes: 64 * GiB,
+      accelerators: [
+        {
+          acceleratorId: "igpu",
+          name: "AMD Radeon Graphics",
+          executors: [{ deviceId: "vulkan:igpu", backend: "vulkan", memoryDomainIds: ["system"] }],
+        },
+        {
+          acceleratorId: "uuid:gpu-a",
+          name: "AMD Radeon RX 7900 XTX",
+          executors: [{ deviceId: "vulkan:0", backend: "vulkan", memoryDomainIds: ["vram-a"] }],
+        },
+        {
+          acceleratorId: "uuid:gpu-b",
+          name: "AMD Radeon RX 7900 XTX",
+          executors: [{ deviceId: "vulkan:1", backend: "vulkan", memoryDomainIds: ["vram-b"] }],
+        },
+      ],
+      activeDeviceId: "vulkan:1",
+      activeDeviceIds: ["vulkan:1"],
+      deviceSelectionMode: "custom",
+      memoryDomains: [
+        { memoryDomainId: "system", kind: "System", totalBytes: 64 * GiB, availableBytes: 48 * GiB },
+        { memoryDomainId: "vram-a", kind: "PhysicalDevice", totalBytes: 24 * GiB, availableBytes: 24 * GiB, physicalDeviceId: "uuid:gpu-a" },
+        { memoryDomainId: "vram-b", kind: "PhysicalDevice", totalBytes: 24 * GiB, availableBytes: 22 * GiB, physicalDeviceId: "uuid:gpu-b" },
+      ],
+    })
+
+    const ordered = orderedHardwareDevices(dualReversed)
+    expect(ordered.map((d) => ({
+      index: d.index,
+      deviceId: d.deviceId,
+      physicalDeviceId: d.physicalDeviceId,
+      active: d.active,
+    }))).toEqual([
+      { index: 1, deviceId: "vulkan:1", physicalDeviceId: "uuid:gpu-b", active: true },
+      { index: 2, deviceId: "vulkan:0", physicalDeviceId: "uuid:gpu-a", active: false },
+    ])
+
+    // Every resolver maps 1 -> active GPU B, 2 -> inactive GPU A, plus direct IDs.
+    expect(Option.map(resolveHardwareDevice(dualReversed, "1"), (d) => d.deviceId)).toEqual(Option.some("vulkan:1"))
+    expect(Option.map(resolveHardwareDevice(dualReversed, "2"), (d) => d.deviceId)).toEqual(Option.some("vulkan:0"))
+    expect(Option.map(resolveHardwareDevice(dualReversed, "uuid:gpu-a"), (d) => d.deviceId)).toEqual(Option.some("vulkan:0"))
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "1")).toEqual(Option.some("uuid:gpu-b"))
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "2")).toEqual(Option.some("uuid:gpu-a"))
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "uuid:gpu-b")).toEqual(Option.some("uuid:gpu-b"))
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "uuid:gpu-a")).toEqual(Option.some("uuid:gpu-a"))
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "vulkan:1")).toEqual(Option.some("uuid:gpu-b"))
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "0")).toEqual(Option.none())
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "3")).toEqual(Option.none())
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "1.5")).toEqual(Option.none())
+    expect(resolveDiscreteGpuPhysicalDeviceId(dualReversed, "")).toEqual(Option.none())
+
+    // Physical domains, domain labels, and memory view follow the exact same canonical order.
+    expect(orderedPhysicalMemoryDomains(dualReversed).map((d) => [d.index, d.domain.memoryDomainId, d.physicalDeviceId])).toEqual([
+      [1, "vram-b", "uuid:gpu-b"],
+      [2, "vram-a", "uuid:gpu-a"],
+    ])
+    const labels = memoryDomainLabels(dualReversed)
+    expect(labels.get("vram-b" as never)).toBe("AMD Radeon RX 7900 XTX · GPU 1")
+    expect(labels.get("vram-a" as never)).toBe("AMD Radeon RX 7900 XTX · GPU 2")
+    const view = deriveHardwareMemoryView(dualReversed, Option.none())
+    expect(view.domains.map((d) => [d.id, d.label])).toEqual([
+      ["system", "System memory"],
+      ["vram-b", "AMD Radeon RX 7900 XTX · GPU 1"],
+      ["vram-a", "AMD Radeon RX 7900 XTX · GPU 2"],
+    ])
+
+    // Unified memory machine has no discrete GPU targets.
+    expect(resolveDiscreteGpuPhysicalDeviceId(hardware(), "1")).toEqual(Option.none())
   })
 })

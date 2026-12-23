@@ -77,6 +77,7 @@ pub(super) struct Look {
     table: Arc<ReadTable>,
     staging: Arc<StagingPool>,
     inbound: Arc<InboundTable>,
+    overflow: Arc<crate::experts::overflow::HostOverflow>,
     /// Per layer, the last request taken.
     served: Vec<Step>,
 }
@@ -129,6 +130,7 @@ impl Look {
             table: core.table.clone(),
             staging,
             inbound: core.directory.inbound(),
+            overflow: core.overflow.clone(),
             served: vec![0; core.layers.len()],
         }
     }
@@ -234,6 +236,11 @@ impl Look {
         for &expert in &absent {
             if free.is_empty() {
                 break;
+            }
+            // Already resident in pageable `HostOverflow`: skip NVMe disk read
+            // and let `Decode::resume` restore directly into `HostTier` (~35 µs).
+            if self.overflow.contains((watched.stack, expert)) {
+                continue;
             }
             if !self.inbound.claim((watched.stack, expert)) {
                 continue;
@@ -580,6 +587,54 @@ impl Decode {
                     shared.landings.waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             };
+            // Fast path: already converted in pageable `HostOverflow` RAM ->
+            // restore directly into a claimed `HostTier` record with zero NVMe
+            // I/O, zero staging slot, and zero CPU format conversion (~35 µs).
+            if let Some(payload) = core.overflow.peek((stack, expert)) {
+                let park = shared.steps.park(waits.at.point, core.layers.len());
+                let grant = match demand_claim(core, shared, staged, Demand::Lacked, &park) {
+                    Some(Claim::Taken(grant)) => grant,
+                    None => {
+                        waiting.remove(index);
+                        progressed = true;
+                        continue;
+                    }
+                    Some(_) => {
+                        short(&mut waiting);
+                        break;
+                    }
+                };
+                let tier = grant.record();
+                let group = core.layers[layer].group;
+                let tier_tensors = core.groups[group]
+                    .tier
+                    .as_ref()
+                    .expect("HostOverflow restore requires a HostTier");
+                // SAFETY: `grant` exclusively owns `Host::Landing` record `tier`
+                // (unmapped, no concurrent GPU or CPU reader/writer).
+                if unsafe { crate::experts::overflow::HostOverflow::try_copy_to_tier(&payload, tier_tensors, tier) } {
+                    // Remove from `HostOverflow` after restoring into `HostTier` so
+                    // `VRAM ⊥ HostTier ⊥ HostOverflow` stays strictly disjoint (1-for-1
+                    // lossless swap with the cold victim captured in `refill_tier`).
+                    core.overflow.finish_restore((stack, expert), payload.bytes());
+                    grant.map();
+                    core.directory.landed(stack, HostRecord(tier), expert, Some(waits.at.point.sequence));
+                    core.directory.answer(stack, HostRecord(tier), waits.at.point);
+                    let waits = waiting.remove(index);
+                    if waits.record {
+                        crate::experts::landing::LandingAccount::add(&shared.landings.waited, waits.named.elapsed());
+                    }
+                    waits.answer.publish(Some(tier));
+                    progressed = true;
+                    continue;
+                }
+                // `tier`'s slab still has an unsettled `AdoptFence` from a
+                // concurrent `HostTier` shrink. Release the claim and fall
+                // through to the asynchronous landing path whose worker thread
+                // safely awaits `AdoptFence` outside `NoBlockingAllocationGuard`.
+                core.directory.unlanded(stack, HostRecord(tier));
+                core.overflow.remove((stack, expert));
+            }
             let Some(record) = prefetch.staging.take_beyond_within(0, core.table.staging_limit(layer)) else {
                 short(&mut waiting);
                 break;
@@ -727,10 +782,16 @@ impl Decode {
                             (Plan::Unread(Unread::Reading), Some(Anticipation::Demand))
                         }
                     },
-                    // The look read nothing of it: it waits for records.
+                    // The look read nothing of it: if held in pageable
+                    // `HostOverflow`, `Decode::resume` restores it directly
+                    // from RAM with 0 SSD bytes; else it waits for SSD records.
                     Located::Lacked => {
-                        shared.telemetry.engagement().record_exposed(record_bytes);
-                        (Plan::Unread(Unread::Waits), Some(Anticipation::Demand))
+                        if core.overflow.contains(staged) {
+                            (Plan::Unread(Unread::Waits), None)
+                        } else {
+                            shared.telemetry.engagement().record_exposed(record_bytes);
+                            (Plan::Unread(Unread::Waits), Some(Anticipation::Demand))
+                        }
                     }
                 },
             };

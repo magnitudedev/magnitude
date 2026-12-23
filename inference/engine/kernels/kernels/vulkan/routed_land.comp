@@ -26,53 +26,47 @@ void routed_land() {
     const uint tid = gl_LocalInvocationIndex;
     const uint64_t q = streaming_step(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0);
     const uint64_t file = SEISMIC_PTR(SEISMIC_BUFFER_FILE);
+    const uint group_id = gl_WorkGroupID.x;
     if (SEISMIC_DIM_V > 0) {
         const uint64_t grid_ptr = SEISMIC_PTR(SEISMIC_BUFFER_GRID);
         const uint gx = uint(streaming_load(STREAMING_AT(grid_ptr, 0ul * SEISMIC_GRID_STRIDE_0)));
-        const uint gy = uint(streaming_load(STREAMING_AT(grid_ptr, 1ul * SEISMIC_GRID_STRIDE_0)));
-        const uint gz = uint(streaming_load(STREAMING_AT(grid_ptr, 2ul * SEISMIC_GRID_STRIDE_0)));
-        const uint group_id = (gl_WorkGroupID.z * gy + gl_WorkGroupID.y) * gx + gl_WorkGroupID.x;
-        const uint groups = max(gx * gy * gz, 1u);
+        const uint groups = max(gx, 1u);
         streaming_land(STREAMING_LAND_WINDOW, SEISMIC_PTR(SEISMIC_BUFFER_LANDING), SEISMIC_LANDING_STRIDE_0,
             STREAMING_AT(file, streaming_modulo(q, uint64_t(SEISMIC_DIM_FLIGHT)) * SEISMIC_FILE_STRIDE_0), SEISMIC_FILE_STRIDE_1, q,
-            SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_COUNTERS), SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_ENTRIES), uint(SEISMIC_DIM_L),
-            group_id, groups, 0u, tid);
+            uint(SEISMIC_DIM_L), group_id, groups, tid);
     }
-    if (gl_WorkGroupID.x == 0u) {
-        streaming_tier_wait(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0, file, SEISMIC_FILE_STRIDE_0,
-            SEISMIC_FILE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,
-            SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, 0u, tid, gl_WorkGroupSize.x);
-        if (SEISMIC_DIM_SF > 0ul) {
-            streaming_device_barrier();
-            const uint choices = uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K);
-            if (tid == 0u)
-                seismic_shared_i32[0] = streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES),
-                    SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, choices)
-                    ? 1
-                    : 0;
-            streaming_barrier();
-            const bool has_site = seismic_shared_i32[0] != 0;
-            const uint64_t slot = streaming_modulo(q, SEISMIC_DIM_SF);
-            if (has_site) {
-                const uint64_t rows = SEISMIC_DIM_M, columns = SEISMIC_DIM_H;
-                for (seismic_walk at = seismic_walk_begin(tid, gl_WorkGroupSize.x, rows * columns,
-                            u64vec3(1ul, 1ul, columns));
-                        at.index < rows * columns; seismic_walk_next(at)) {
-                    const uint64_t m = at.axes.x, n = at.axes.w;
-                    out_put(SEISMIC_OUT_SITE_ROWS, slot * SEISMIC_SITE_ROWS_STRIDE_0
-                            + m * SEISMIC_SITE_ROWS_STRIDE_1 + n * SEISMIC_SITE_ROWS_STRIDE_2,
-                        element_at(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
-                            m * SEISMIC_NORMALIZED_STRIDE_0 + n * SEISMIC_NORMALIZED_STRIDE_1));
+    if (group_id == 0u) {
+        if (SEISMIC_DIM_SF == 0ul) {
+            streaming_tier_wait(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0, file, SEISMIC_FILE_STRIDE_0,
+                SEISMIC_FILE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,
+                SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, tid, uint(SEISMIC_CONST_WINDOW_THREADS));
+        } else if (tid == 0u) {
+            if (streaming_tier_wait(SEISMIC_PTR(SEISMIC_BUFFER_STEP), SEISMIC_STEP_STRIDE_0, file, SEISMIC_FILE_STRIDE_0,
+                    SEISMIC_FILE_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,
+                    SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, 0u, 1u)) {
+                const uint choices = uint(SEISMIC_DIM_M) * uint(SEISMIC_DIM_K);
+                if (streaming_site_any(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES),
+                        SEISMIC_SOURCES_STRIDE_0, SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, choices)) {
+                    const uint64_t slot = streaming_modulo(q, SEISMIC_DIM_SF);
+                    const uint64_t rows = SEISMIC_DIM_M, columns = SEISMIC_DIM_H;
+                    for (uint64_t m = 0ul; m < rows; ++m) {
+                        for (uint64_t n = 0ul; n < columns; ++n) {
+                            out_put(SEISMIC_OUT_SITE_ROWS, slot * SEISMIC_SITE_ROWS_STRIDE_0
+                                    + m * SEISMIC_SITE_ROWS_STRIDE_1 + n * SEISMIC_SITE_ROWS_STRIDE_2,
+                                element_at(ACTIVATION_A, SEISMIC_PTR(SEISMIC_BUFFER_NORMALIZED),
+                                    m * SEISMIC_NORMALIZED_STRIDE_0 + n * SEISMIC_NORMALIZED_STRIDE_1));
+                        }
+                    }
+                    // Flush non-coherent `SEISMIC_OUT_SITE_ROWS` writes to the
+                    // system/host domain before publishing `SITE` (matching
+                    // `routed_route_streamed.comp`).
+                    streaming_system_fence();
+                    streaming_site_publish(q, SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0,
+                        SEISMIC_ROUTES_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_WEIGHTS), SEISMIC_WEIGHTS_STRIDE_0,
+                        SEISMIC_WEIGHTS_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,
+                        SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, choices,
+                        SEISMIC_PTR(SEISMIC_BUFFER_SITE) + slot * SEISMIC_SITE_STRIDE_0 * 4ul, SEISMIC_SITE_STRIDE_1);
                 }
-            }
-            streaming_publish_barrier();
-            if (has_site && tid == 0u) {
-                streaming_system_fence();
-                streaming_site_publish(q, SEISMIC_PTR(SEISMIC_BUFFER_ROUTES), SEISMIC_ROUTES_STRIDE_0,
-                    SEISMIC_ROUTES_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_WEIGHTS), SEISMIC_WEIGHTS_STRIDE_0,
-                    SEISMIC_WEIGHTS_STRIDE_1, SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), SEISMIC_SOURCES_STRIDE_0,
-                    SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, choices,
-                    SEISMIC_PTR(SEISMIC_BUFFER_SITE) + slot * SEISMIC_SITE_STRIDE_0 * 4ul, SEISMIC_SITE_STRIDE_1);
             }
         }
     }

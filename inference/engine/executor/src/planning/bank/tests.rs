@@ -1871,6 +1871,89 @@ fn vram_stage_aligned_budget_respects_exact_alignment_boundary() {
     assert_eq!(super::layout::largest_aligned_stage_records(18, 49_151, &carriers), None);
 }
 
+/// Issue #413 Bug #1: `vram_stage_half_bytes()` must admit CE DMA H2D staging
+/// on streamed discrete CUDA banks (`!whole() && !resident`) even when
+/// `may_hold_homes()` is true (including deferred-open `slots = 0, host_slots = 256`
+/// and partial `slots < max_slots`), while keeping 0 B (`None`) on truly whole
+/// resident banks (`whole() || resident`), and `storage_demand_at()` must match
+/// `storage_demand()` bit-for-bit across both regimes.
+#[test]
+fn vram_stage_admitted_for_elastic_streamed_and_omitted_for_whole_resident() {
+    use magnitude_cost_model::ReadLine;
+
+    // Exact RTX 4080 SUPER WDDM measured rates from Issue #413:
+    // h2d = 28.80 GB/s, sm_pull = 11.01 GB/s, vram = 628.6 GB/s, stall = 6%.
+    let rtx4080s = PrefillStageRates {
+        h2d: ReadLine::new(0.0, 1.0 / 28.80e9).unwrap(),
+        sm_pull: ReadLine::new(0.0, 1.0 / 11.01e9).unwrap(),
+        vram: ReadLine::new(0.0, 1.0 / 628.6e9).unwrap(),
+        stall_share: StallShare::new(0.06),
+        sm_stage: None,
+        step_round_trip: None,
+    };
+
+    let mut elastic = ExpertBankPlan {
+        places: 4,
+        backend: seismic::BackendName::Cuda,
+        prefill_stage: Some(rtx4080s),
+        ..beside(bank(&[3, 1], 64), HostTier::Linked)
+    };
+    let max_slots = elastic.max_slots();
+    elastic.ceiling = max_slots;
+    elastic.host_slots = elastic.widest().get();
+    elastic.resident = false;
+    assert!(elastic.may_hold_homes(), "setup: ceiling == max_slots makes may_hold_homes() true");
+    assert!(!elastic.whole(), "setup: partial slots < max_slots");
+
+    // Partial elastic bank (`slots = 64 < max_slots`, `may_hold_homes() == true`)
+    // must admit `vram_stage` within one slot.
+    let (stage_records, halves) = elastic
+        .vram_stage_half_bytes()
+        .unwrap()
+        .expect("partial elastic CUDA bank with may_hold_homes() must admit vram_stage");
+    assert!(stage_records >= 1);
+    let total_stage_bytes: u64 = halves.iter().map(|(_, &h)| 2 * h).sum();
+    assert!(total_stage_bytes <= elastic.slot_bytes().unwrap());
+    assert!(elastic.layout().unwrap().vram_stage.is_some());
+    assert_eq!(
+        elastic
+            .storage_demand_at(elastic.slots, elastic.places, elastic.paths)
+            .unwrap(),
+        elastic.storage_demand().unwrap(),
+        "storage_demand_at must match storage_demand with vram_stage admitted"
+    );
+
+    // Deferred-open elastic bank (`slots = floor`, `host_slots = widest`,
+    // `ceiling = max_slots`, `resident = false`) must also admit `vram_stage`.
+    let mut deferred_open = elastic.clone();
+    deferred_open.slots = deferred_open.floor();
+    assert!(deferred_open.may_hold_homes() && !deferred_open.whole());
+    assert!(
+        deferred_open.vram_stage_half_bytes().unwrap().is_some(),
+        "deferred-open streamed bank at floor slots must admit vram_stage"
+    );
+
+    // Truly whole-resident bank (`slots = max_slots`, `resident = true`) must
+    // omit `vram_stage` (0 B VRAM), and `storage_demand_at` from partial -> whole
+    // must match `whole.storage_demand()` bit-for-bit.
+    let mut whole = elastic.clone();
+    whole.slots = max_slots;
+    whole.resident = true;
+    assert!(whole.whole() && whole.resident);
+    assert!(
+        whole.vram_stage_half_bytes().unwrap().is_none(),
+        "whole-resident bank must omit vram_stage (0 B)"
+    );
+    assert!(whole.layout().unwrap().vram_stage.is_none());
+    assert_eq!(
+        elastic
+            .storage_demand_at(max_slots, elastic.places, elastic.paths)
+            .unwrap(),
+        whole.storage_demand().unwrap(),
+        "storage_demand_at(max_slots) must match whole bank storage_demand without vram_stage"
+    );
+}
+
 /// Layers routing over different expert counts (Nemotron 3.5 Bolt's) and
 /// up-only records take one rule: each layer's homes, slots and words
 /// are its own experts', and what every layer shares in turn (the
@@ -3973,4 +4056,114 @@ fn radeon_780m_3heap_unmapped_carveout_uses_device_only_bank_and_upload_conveyor
     assert_eq!(bank.bank_contract(), seismic::Contract::DeviceOnly);
     assert_eq!(bank.lent_contract(BankTier::Bank), seismic::Contract::Upload);
     assert!(bank.tables.is_empty());
+}
+
+/// Regression for Issue #355: single-owner `ExpertBankPlan::launches_routed_round`
+/// and `prefill_gpu_rounds` must match runtime dispatch:
+/// - Discrete Vulkan with `tier_copy_dma` never launches `routed_round` (host
+///   repacks into `HostTier` + async DMA; `OnceStage::Fill` is skipped).
+/// - Discrete CUDA with `tier_copy_dma` launches non-spinning GPU `routed_round`
+///   (`PrefillConverter`) while `!whole()`.
+/// - Whole banks never launch `routed_round`.
+/// - Non-`tier_copy_dma` streamed banks (unified / single-queue) launch
+///   `routed_round` via `OnceStage::Fill` (`prefill_gpu_rounds == false`).
+#[test]
+fn launches_routed_round_matches_runtime_dispatch_single_owner() {
+    use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
+    let definition = qwen4exp_fixture_definition();
+    let manifest = streamed_experts_manifest(&definition);
+    let selection = crate::ComponentSelection { head: false, vision: false };
+    let resident = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        selection,
+        Layout::Rows32,
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+
+    let discrete_vulkan = resident
+        .clone()
+        .with_expert_bank_at_floor(
+            &definition,
+            BankSubstrate {
+                backend: seismic::BackendName::Vulkan,
+                allocations: seismic::NativeAllocations::EXACT,
+                host: HostTier::Linked,
+                has_side_queue: true,
+                wddm: true,
+                site_workers: 1,
+                mapped_bank: false,
+            },
+        )
+        .unwrap();
+    let bank = discrete_vulkan.expert_bank().unwrap();
+    assert!(bank.tier_copy_dma() && !bank.whole());
+    assert!(!bank.launches_routed_round(), "discrete Vulkan tier_copy_dma must never launch routed_round");
+    assert!(!bank.prefill_gpu_rounds());
+
+    let discrete_cuda = resident
+        .clone()
+        .with_expert_bank_at_floor(
+            &definition,
+            BankSubstrate {
+                backend: seismic::BackendName::Cuda,
+                allocations: seismic::NativeAllocations::EXACT,
+                host: HostTier::Linked,
+                has_side_queue: true,
+                wddm: false,
+                site_workers: 1,
+                mapped_bank: false,
+            },
+        )
+        .unwrap();
+    let bank = discrete_cuda.expert_bank().unwrap();
+    assert!(bank.tier_copy_dma() && !bank.whole());
+    assert!(bank.launches_routed_round(), "discrete CUDA tier_copy_dma must launch routed_round");
+    assert!(bank.prefill_gpu_rounds());
+
+    let whole_slots = bank.layers()[0].experts;
+    let whole_cuda = resident
+        .clone()
+        .with_expert_bank(
+            &definition,
+            whole_slots,
+            None,
+            1,
+            FlightDepth::PIPELINED,
+            BankSubstrate {
+                backend: seismic::BackendName::Cuda,
+                allocations: seismic::NativeAllocations::EXACT,
+                host: HostTier::Linked,
+                has_side_queue: true,
+                wddm: false,
+                site_workers: 1,
+                mapped_bank: false,
+            },
+        )
+        .unwrap();
+    let bank = whole_cuda.expert_bank().unwrap();
+    assert!(bank.whole());
+    assert!(!bank.launches_routed_round(), "whole bank must never launch routed_round");
+    assert!(!bank.prefill_gpu_rounds());
+
+    let single_queue_vulkan = resident
+        .with_expert_bank_at_floor(
+            &definition,
+            BankSubstrate {
+                backend: seismic::BackendName::Vulkan,
+                allocations: seismic::NativeAllocations::EXACT,
+                host: HostTier::Linked,
+                has_side_queue: false,
+                wddm: true,
+                site_workers: 1,
+                mapped_bank: false,
+            },
+        )
+        .unwrap();
+    let bank = single_queue_vulkan.expert_bank().unwrap();
+    assert!(!bank.tier_copy_dma() && !bank.whole());
+    assert!(bank.launches_routed_round(), "non-tier_copy_dma streamed bank launches OnceStage::Fill routed_round");
+    assert!(!bank.prefill_gpu_rounds());
 }

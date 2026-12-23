@@ -268,6 +268,20 @@ impl SlabTensor {
         self.store.permute_slots(moves, scratch_slot, charges.inner())
     }
 
+    /// Preemptible variant of [`Self::permute_slots`]: polls `stop` between
+    /// bounded copy waves and returns the exact `(from_slot, to_slot)` moves
+    /// physically completed on the device.
+    pub fn permute_slots_until(
+        &self,
+        moves: &[(usize, usize)],
+        scratch_slot: Option<usize>,
+        charges: &Charges,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<(usize, usize)>, TensorError> {
+        self.store
+            .permute_slots_until(moves, scratch_slot, charges.inner(), stop)
+    }
+
     /// Free slot `index`: its table entries name the pool's zero slab from
     /// now, and its granule returns to the pool once no view of it remains
     /// and the device work submitted by then completes, so work in flight
@@ -275,6 +289,17 @@ impl SlabTensor {
     /// refused for a lent one.
     pub fn free_slab(&self, index: usize) -> Result<bool, TensorError> {
         self.store.free_slab(index)
+    }
+
+    /// Free every backed slot in `indices` in one batched table repoint: each
+    /// slot's entries name the pool's zero slab and its granule returns to the
+    /// pool once no view of it remains and the device work submitted by then
+    /// completes. Never fails due to transient device/driver refusal (defers
+    /// absent-table repoint until the next repoint or compute submission while
+    /// releasing the granules immediately). Refused (`SlabLayout`) if any
+    /// index is a lent slot.
+    pub fn free_slabs(&self, indices: &[usize]) -> Result<usize, TensorError> {
+        self.store.free_slabs(indices)
     }
 
     /// Region `region`'s address table: `[capacity, 2]` u32, entry `i` the
@@ -316,6 +341,14 @@ impl SlabTensor {
     /// added, freed and moved.
     pub fn logical_region(&self, region: usize) -> Result<Tensor, TensorError> {
         self.store.logical_region(region).map(Tensor::of_inner)
+    }
+
+    /// Attach an unsettled `AdoptFence` to backed `slot` so downstream tests
+    /// can deterministically exercise the window between `Slots::adopt` and
+    /// copy settlement on any backend.
+    #[cfg(feature = "fixtures")]
+    pub fn attach_pending_adopt_for_test(&self, slot: usize) -> seismic_runtime::pool::PendingAdoptGate {
+        self.store.attach_pending_adopt_for_test(slot)
     }
 }
 

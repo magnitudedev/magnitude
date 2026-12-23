@@ -17,6 +17,21 @@ describe("release build and consumer matrices", () => {
     })
   })
 
+  it("cross-compiles windows-arm64-msvc on Blacksmith x64 Windows and validates it on native windows-11-arm", () => {
+    const matrices = buildReleaseMatrices()
+    const winArm64Build = matrices.windowsBuildHosts.include.find((entry) => entry.id === "windows-arm64-msvc")
+    const winArm64Consumer = matrices.windowsHosts.include.find((entry) => entry.id === "windows-arm64-msvc")
+    expect(winArm64Build).toEqual({
+      id: "windows-arm64-msvc",
+      runner: "blacksmith-16vcpu-windows-2025",
+      rustTarget: "aarch64-pc-windows-msvc",
+    })
+    expect(winArm64Consumer).toEqual({
+      id: "windows-arm64-msvc",
+      runner: "windows-11-arm",
+    })
+  })
+
   it("partitions all hosts cleanly across OS-scoped build and consumer matrices", () => {
     const matrices = buildReleaseMatrices()
     const splitBuildIds = [

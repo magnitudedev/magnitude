@@ -53,7 +53,6 @@ const int element_detail_float[1] = int[1](0);
 // one driver and loses words on another (GB10's `candidate_rows`).
 
 layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer element_detail_ro_u8 { uint8_t v; };
-layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer element_detail_ro_i8 { int8_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer element_detail_ro_u16 { uint16_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer element_detail_ro_u32 { uint v; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer element_detail_ro_u64 { uint64_t v; };
@@ -63,7 +62,6 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ele
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer element_detail_ro_vec4 { vec4 v; };
 
 uint element_u8_at(uint64_t address) { return uint(element_detail_ro_u8(address).v); }
-int element_i8_at(uint64_t address) { return int(element_detail_ro_i8(address).v); }
 uint element_u16_at(uint64_t address) { return uint(element_detail_ro_u16(address).v); }
 uint element_u32_at(uint64_t address) { return element_detail_ro_u32(address).v; }
 int element_i32_at(uint64_t address) { return int(element_detail_ro_u32(address).v); }

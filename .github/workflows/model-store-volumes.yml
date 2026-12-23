@@ -1,0 +1,237 @@
+# Model store on every kind of volume a model folder can live on.
+#
+# The model store (`inference/seismic/io/src/store.rs`) and its Hugging Face snapshots
+# (`inference/service/models/src/{download,snapshot_blobs,inventory,store_fs}.rs`) depend on
+# what the volume under the model folder supports:
+#
+# | Volume            | Replace/unlink open files | Links for snapshot entries |
+# |-------------------|---------------------------|----------------------------|
+# | NTFS, ext4, APFS  | atomic (POSIX semantics)  | hard link / symlink        |
+# | exFAT, FAT32      | Windows: set aside first  | none: blob moved into entry|
+# | SMB share (Win)   | set aside first           | hard link                  |
+#
+# Each job creates real exFAT and FAT32 volumes (Linux: loop devices, macOS: disk images,
+# Windows: VHDX, plus a local SMB share on Windows) and runs the store and snapshot tests with
+# the temporary directory on each, so every file the tests write lives on that volume. The
+# crash tests run a test in a child process that aborts (`std::process::abort`) at a named point
+# (`crash_point`, compiled into test builds only), or is killed mid-download, and check what the
+# next process finds.
+#
+# Run one volume locally: point the temporary directory at it and run the same commands, e.g.
+#   TMPDIR=/Volumes/EXFAT cargo test --locked -p seismic-io --lib store
+name: Model store volumes
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - inference/seismic/io/src/store.rs
+      - inference/service/models/src/download.rs
+      - inference/service/models/src/snapshot_blobs.rs
+      - inference/service/models/src/inventory.rs
+      - inference/service/models/src/store_fs.rs
+      - .github/workflows/model-store-volumes.yml
+
+concurrency:
+  group: model-store-volumes-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.91.1"
+  CARGO_TERM_COLOR: never
+  # The store and snapshot tests, the crash tests that end child processes, and the volume's
+  # largest file (FAT32's 4 GiB), which each step checks against what its volume is.
+  STORE_TESTS: "store volume::"
+  SNAPSHOT_TESTS: >-
+    crash without_links killed snapshot_blobs a_fat32 download::tests::publishing
+    store_fs:: download::tests::set_aside download::tests::resume download::tests::partial_without
+    download::tests::completed_blob download::tests::recover_ download::tests::persist_integrity
+  # On exFAT and FAT32 six existing tests check what the file system cannot store, not what this
+  # change does: Unix permission bits (FAT keeps none; macOS reports 0700 for every file), and
+  # fixtures that themselves create hard links or symlinks (refused there: ERROR_INVALID_FUNCTION
+  # on Windows, EPERM on Linux), the very refusal this change handles. They run on every other
+  # volume.
+  # A fifth gives a blocked lock waiter a fixed 50 ms to let go of the store lock, which a disk
+  # image or loop device under exFAT/FAT32 sometimes misses; it runs on the native volume and SMB.
+  FAT_SKIPS: >-
+    --skip store::tests::contended_record_lock_does_not_hold_store_lock
+    --skip store::tests::a_publication_replaces_whole_or_leaves_the_target
+    --skip snapshot_blobs::tests::resolves_symlinked_and_hard_linked_entries_to_their_blob
+    --skip snapshot_blobs::tests::resolves_entries_whose_blob_links_into_the_shared_hub_store
+    --skip snapshot_blobs::tests::rejects_blob_links_that_leave_the_hub
+    --skip download::tests::recover_partial_quarantines_foreign_directory_and_broken_checkpoint_symlink
+    --skip store_fs::tests::owned_layout_replaces_invalid_child_nodes_without_touching_their_targets
+
+jobs:
+  volumes:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: inference
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Install Linux tools (build, exFAT, FAT)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes build-essential cmake clang pkg-config libssl-dev exfatprogs dosfstools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: inference
+          key: model-store-volumes
+
+      - name: Build the tests
+        run: cargo test --locked -p seismic-io -p magnitude-service-models --lib --no-run
+
+      # Volumes ---------------------------------------------------------------------------------
+
+      - name: Create exFAT and FAT32 volumes (Linux loop devices)
+        if: runner.os == 'Linux'
+        working-directory: ${{ runner.temp }}
+        run: |
+          truncate -s 2G exfat.img fat32.img
+          exfat_device="$(sudo losetup --find --show exfat.img)"
+          fat32_device="$(sudo losetup --find --show fat32.img)"
+          sudo mkfs.exfat -L EXFAT "$exfat_device"
+          sudo mkfs.fat -F 32 -n FAT32 "$fat32_device"
+          sudo mkdir -p /mnt/exfat /mnt/fat32
+          sudo mount -t exfat -o uid="$(id -u)",gid="$(id -g)" "$exfat_device" /mnt/exfat
+          sudo mount -t vfat -o uid="$(id -u)",gid="$(id -g)" "$fat32_device" /mnt/fat32
+          mkdir -p /mnt/exfat/tmp /mnt/fat32/tmp
+          {
+            echo "EXFAT_TMP=/mnt/exfat/tmp"
+            echo "FAT32_TMP=/mnt/fat32/tmp"
+          } >> "$GITHUB_ENV"
+          findmnt --target /mnt/exfat
+          findmnt --target /mnt/fat32
+
+      - name: Create exFAT and FAT32 volumes (macOS disk images)
+        if: runner.os == 'macOS'
+        working-directory: ${{ runner.temp }}
+        run: |
+          hdiutil create -size 2g -fs ExFAT -volname EXFAT exfat.dmg
+          hdiutil create -size 2g -fs "MS-DOS FAT32" -volname FAT32 fat32.dmg
+          hdiutil attach exfat.dmg
+          hdiutil attach fat32.dmg
+          mkdir -p /Volumes/EXFAT/tmp /Volumes/FAT32/tmp
+          {
+            echo "EXFAT_TMP=/Volumes/EXFAT/tmp"
+            echo "FAT32_TMP=/Volumes/FAT32/tmp"
+          } >> "$GITHUB_ENV"
+          diskutil info /Volumes/EXFAT | grep -E "File System Personality|Mount Point"
+          diskutil info /Volumes/FAT32 | grep -E "File System Personality|Mount Point"
+
+      - name: Create exFAT and FAT32 volumes and an SMB share (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $volumes = @(
+            @{ Letter = 'X'; FileSystem = 'exfat'; Label = 'EXFAT' },
+            @{ Letter = 'Y'; FileSystem = 'fat32'; Label = 'FAT32' }
+          )
+          foreach ($volume in $volumes) {
+            $file = Join-Path $env:RUNNER_TEMP "$($volume.Label).vhdx"
+            @(
+              "create vdisk file=`"$file`" maximum=2048 type=expandable",
+              "select vdisk file=`"$file`"",
+              "attach vdisk",
+              "create partition primary",
+              "format fs=$($volume.FileSystem) label=$($volume.Label) quick",
+              "assign letter=$($volume.Letter)"
+            ) | Set-Content -Encoding ascii "$file.txt"
+            diskpart /s "$file.txt"
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed for $($volume.Label)" }
+            New-Item -ItemType Directory "$($volume.Letter):\tmp" | Out-Null
+          }
+          $share = Join-Path $env:RUNNER_TEMP 'smb-share'
+          New-Item -ItemType Directory $share | Out-Null
+          New-SmbShare -Name modelstore -Path $share -FullAccess Everyone | Out-Null
+          net use S: \\localhost\modelstore /persistent:no
+          if ($LASTEXITCODE -ne 0) { throw 'mapping the SMB share failed' }
+          New-Item -ItemType Directory 'S:\tmp' | Out-Null
+          "EXFAT_TMP=X:\tmp" >> $env:GITHUB_ENV
+          "FAT32_TMP=Y:\tmp" >> $env:GITHUB_ENV
+          "SMB_TMP=S:\tmp" >> $env:GITHUB_ENV
+          Get-Volume -DriveLetter X, Y | Format-Table DriveLetter, FileSystem, FileSystemLabel, Size
+          Get-SmbMapping | Format-Table LocalPath, RemotePath, Status
+
+      # Tests -----------------------------------------------------------------------------------
+
+      # Of seismic-io only the store module is this change's: the rest is the read scheduler,
+      # whose timing tests depend on the runner (one fails on Windows on unchanged main, one
+      # depends on the page cache on macOS). Every test of the models crate runs.
+      - name: Native volume, store module and every models test
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: none
+        run: |
+          set -o pipefail
+          cargo test --locked -p seismic-io --lib -- $STORE_TESTS | tee "$RUNNER_TEMP/native-seismic-io.log"
+          cargo test --locked -p magnitude-service-models --lib | tee "$RUNNER_TEMP/native-models.log"
+
+      - name: exFAT, store and snapshot tests
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: none
+        run: |
+          set -o pipefail
+          export TMPDIR="$EXFAT_TMP" TMP="$EXFAT_TMP" TEMP="$EXFAT_TMP"
+          cargo test --locked -p seismic-io --lib -- $STORE_TESTS $FAT_SKIPS | tee "$RUNNER_TEMP/exfat-seismic-io.log"
+          cargo test --locked -p magnitude-service-models --lib -- $SNAPSHOT_TESTS $FAT_SKIPS | tee "$RUNNER_TEMP/exfat-models.log"
+
+      - name: FAT32, store and snapshot tests
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: "4294967295"
+        run: |
+          set -o pipefail
+          export TMPDIR="$FAT32_TMP" TMP="$FAT32_TMP" TEMP="$FAT32_TMP"
+          cargo test --locked -p seismic-io --lib -- $STORE_TESTS $FAT_SKIPS | tee "$RUNNER_TEMP/fat32-seismic-io.log"
+          cargo test --locked -p magnitude-service-models --lib -- $SNAPSHOT_TESTS $FAT_SKIPS | tee "$RUNNER_TEMP/fat32-models.log"
+
+      - name: SMB share, store and snapshot tests
+        if: runner.os == 'Windows'
+        env:
+          MAGNITUDE_EXPECT_LARGEST_FILE: none
+        run: |
+          set -o pipefail
+          export TMP="$SMB_TMP" TEMP="$SMB_TMP"
+          cargo test --locked -p seismic-io --lib -- $STORE_TESTS | tee "$RUNNER_TEMP/smb-seismic-io.log"
+          cargo test --locked -p magnitude-service-models --lib -- $SNAPSHOT_TESTS | tee "$RUNNER_TEMP/smb-models.log"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Model store volumes on ${{ matrix.os }}"
+            echo
+            echo "| Volume | Crate | Result |"
+            echo "|---|---|---|"
+            for log in "$RUNNER_TEMP"/*-seismic-io.log "$RUNNER_TEMP"/*-models.log; do
+              [ -f "$log" ] || continue
+              name="$(basename "$log" .log)"
+              result="$(grep -E '^test result:' "$log" | tail -n 1)"
+              echo "| ${name%%-*} | ${name#*-} | ${result:-no result} |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: model-store-volumes-${{ matrix.os }}
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore

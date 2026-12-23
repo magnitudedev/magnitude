@@ -993,6 +993,12 @@ struct Costs {
     /// pass's routes are lagged against ([`lagged`]). A pass of several
     /// sequences' rows, or a prompt, begins them again.
     recent: std::collections::VecDeque<Vec<Vec<usize>>>,
+    /// True immediately after a `LaunchWork::Prompt` step churned the bank:
+    /// the next target decode step warms the decode working set and still
+    /// executes / advances `Stands` / feeds `Shadows::log`, but is excluded
+    /// from `Passes::sums` and `Shadows::verify_delta` so a 3x cold-bank
+    /// post-prefill spike never poisons regime pricing.
+    after_prompt: bool,
     /// Each volume's counts (`Routing::volumes`) as the last step's end
     /// saw it, from none: the first step counts what each read since the
     /// process began.
@@ -1307,6 +1313,7 @@ struct ExecutedStep {
     verifies: bool,
     depth: usize,
     real: f64,
+    verify_delta_epoch: u64,
 }
 
 /// Short-locked bridge between `magnitude-main` and `Shadows` on
@@ -1314,14 +1321,24 @@ struct ExecutedStep {
 /// and `measured` never block behind shadow stepping.
 struct ShadowState {
     pending_executed: Vec<ExecutedStep>,
+    /// Monotonic epoch incremented synchronously by `complete_step` whenever a
+    /// verify re-probe clears stale verify measurements. `expert-shadows`
+    /// resets `Shadows::verify_delta` when its applied epoch lags this and
+    /// discards older queued verify observations; while an in-flight batch's
+    /// epoch lags `verify_delta_epoch`, published `gaps[1]` deltas are kept
+    /// `Delta::Unmeasured` synchronously.
+    verify_delta_epoch: u64,
     gaps: [[Option<Gap>; DEPTHS]; 2],
+    front_delta: Option<(RegimeEpoch, f64)>,
 }
 
 impl Default for ShadowState {
     fn default() -> Self {
         Self {
             pending_executed: Vec::new(),
+            verify_delta_epoch: 0,
             gaps: [[None; DEPTHS]; 2],
+            front_delta: None,
         }
     }
 }
@@ -2495,6 +2512,10 @@ pub(super) struct Telemetry {
     /// ([`Residency::publish_policy`](super::residency::Residency::publish_policy),
     /// while no step runs).
     whole: Arc<[AtomicBool]>,
+    /// Per layer, whether `POLICY_RESOLVED` is published (`whole` or group's
+    /// host tier settled outside `0..lent`), updated atomically beside
+    /// `whole` in [`Residency::publish_policy`].
+    resolved: Arc<[AtomicBool]>,
     /// The first step whose group has not ended: the reads of every group
     /// before it are ready to feed ([`Self::ended`], [`Self::feed`]). A
     /// step's end only raises it, so the thread ending steps never waits
@@ -2776,6 +2797,7 @@ impl Telemetry {
                     staged_link: (0., 0.),
                     passes: Passes::new(horizon.clone()),
                     recent: std::collections::VecDeque::new(),
+                    after_prompt: false,
                     looked,
                     running: BTreeMap::new(),
                     completed: None,
@@ -2818,6 +2840,7 @@ impl Telemetry {
             shadow_state,
             shadow_events: Arc::new(crate::experts::events::Events::default()),
             whole: Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>()),
+            resolved: Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>()),
             feedable: AtomicU64::new(0),
             resize_generation: AtomicU64::new(0),
             storage_baseline,
@@ -3186,6 +3209,17 @@ impl Telemetry {
     /// `layer` is now `whole`, or not.
     pub(super) fn whole(&self, layer: usize, whole: bool) {
         self.whole[layer].store(whole, Ordering::Release);
+    }
+
+    /// `layer` is now `resolved` (`POLICY_RESOLVED`), or not.
+    pub(super) fn set_resolved(&self, layer: usize, resolved: bool) {
+        self.resolved[layer].store(resolved, Ordering::Release);
+    }
+
+    /// Whether `layer` currently has `POLICY_RESOLVED == 1` published on the
+    /// device, read lock-free.
+    pub(super) fn is_resolved(&self, layer: usize) -> bool {
+        self.resolved.get(layer).is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Shared live per-layer `POLICY_WHOLE` flags, updated atomically whenever
@@ -3610,6 +3644,7 @@ impl Telemetry {
                 }
                 let line = self.line();
                 let (used, used_bytes) = std::mem::take(&mut costs.used_ahead);
+                let post_prompt_cold = !is_draft_decode && std::mem::take(&mut costs.after_prompt);
                 if let Some(launch) = decoded.as_ref().and_then(|decoded| decoded.0.0.launch) {
                     let decoded = decoded.as_ref().expect("a launch's step is decoded");
                     let absent = &decoded.4;
@@ -3660,12 +3695,14 @@ impl Telemetry {
                     let missed_total = (absent.iter().sum::<u64>() + tier + landed) as f64;
                     let depth = launch.depth();
                     let pass_rows = u32::try_from(launch.rows).expect("a launch's rows fit u32");
-                    // A pass whose wall time spanned a bank resize or was
-                    // `Timed::Untimed` (cold prep, graph recording, or cover
-                    // transition) is not steady-state resident compute: do not
-                    // let it poison `Passes` (`resident[depth]`).
-                    if !resized && pass_timed {
-                        costs.passes.timed(Pass {
+                    // A pass whose wall time spanned a bank resize, was
+                    // `Timed::Untimed` (cold prep, graph recording, cover
+                    // transition, or `FrontEntry::Verify` re-anchor), or was
+                    // the first decode step immediately after `LaunchWork::Prompt`
+                    // (when prefill churned the bank) is not steady-state:
+                    // exclude it from both `Passes` and `Shadows::executed`.
+                    if !resized && pass_timed && !post_prompt_cold {
+                        let cleared_verify = costs.passes.timed(Pass {
                             rows: pass_rows,
                             depth,
                             verifies: launch.verifies(),
@@ -3686,27 +3723,45 @@ impl Telemetry {
                             served,
                             routed,
                         });
-                    }
-                    if depth < DEPTHS && pass_rows > 0 && self.shadows_needed.load(Ordering::Acquire) {
-                        let verifies = launch.verifies();
-                        // Front/plain passes emit 1.0 token per step (`missed_total`);
-                        // verify passes run `1 + depth` rows, so per-row misses
-                        // `missed_total / (1 + depth)` calibrate the shared verify
-                        // baseline without baking in noisy single-step rejection
-                        // spikes (`Regime::verify_pass_and_emitted` accounts for
-                        // discarded rows analytically via `shadow_verify_misses` and
-                        // live `Stands`).
-                        let real = if verifies {
-                            missed_total / verify_miss_scale(&routed, depth)
-                        } else {
-                            missed_total
-                        };
-                        self.shadow_state.lock().expect("watcher telemetry shadow state").pending_executed.push(ExecutedStep {
-                            verifies,
-                            depth,
-                            real,
-                        });
-                        self.shadow_events.notify();
+                        let push_shadow = depth < DEPTHS
+                            && pass_rows > 0
+                            && self.shadows_needed.load(Ordering::Acquire);
+                        if cleared_verify || push_shadow {
+                            let mut state = self.shadow_state.lock().expect("watcher telemetry shadow state");
+                            if cleared_verify {
+                                state.verify_delta_epoch = state.verify_delta_epoch.saturating_add(1);
+                                state.pending_executed.retain(|ev| !ev.verifies);
+                                for gap in state.gaps[1].iter_mut().flatten() {
+                                    gap.delta = crate::experts::reuse::Delta::Unmeasured;
+                                }
+                            }
+                            if push_shadow {
+                                let verifies = launch.verifies();
+                                // Front/plain passes emit 1.0 token per step (`missed_total`);
+                                // verify passes run `1 + depth` rows, so per-row misses
+                                // `missed_total / (1 + depth)` calibrate the shared verify
+                                // baseline without baking in noisy single-step rejection
+                                // spikes (`Regime::verify_pass_and_emitted` accounts for
+                                // discarded rows analytically via `shadow_verify_misses` and
+                                // live `Stands`).
+                                let real = if verifies {
+                                    missed_total / verify_miss_scale(&routed, depth)
+                                } else {
+                                    missed_total
+                                };
+                                let verify_delta_epoch = state.verify_delta_epoch;
+                                state.pending_executed.push(ExecutedStep {
+                                    verifies,
+                                    depth,
+                                    real,
+                                    verify_delta_epoch,
+                                });
+                            }
+                            drop(state);
+                            if self.shadows_needed.load(Ordering::Acquire) {
+                                self.shadow_events.notify();
+                            }
+                        }
                     }
                     if launch.front() != 0 {
                         costs.front.passes += 1;
@@ -3719,6 +3774,7 @@ impl Telemetry {
                 costs.moved = (0., 0.);
                 costs.staged_link = (0., 0.);
                 costs.recent.clear();
+                costs.after_prompt = true;
             }
         }
         let chose = decoded.map(|((decoded, keys), routed, _, chose, _, _, guesses, row_experts, physical_rows)| {
@@ -4190,18 +4246,26 @@ impl Telemetry {
         self.lock().costs.passes.terms()
     }
 
+    /// Enable shadow logging and wake `expert-shadows` (idempotent).
+    pub(super) fn enable_shadows(&self) {
+        if !self.shadows_needed.swap(true, Ordering::AcqRel) {
+            crate::experts::reuse::Reuse::of(&self.ranking).enable_shadows();
+            self.shadow_events.notify();
+        }
+    }
+
     /// What the regime is decided on, as the measured passes say
     /// ([`Passes::measured`]), beside the ranking's misses at each depth of
     /// foresight as its shadows last read them ([`Self::shadow`]), and the
     /// guesses' stand rates as their one owner holds them; none before a
     /// decode pass is timed.
     pub(super) fn measured(&self) -> Option<Measured> {
-        if !self.shadows_needed.swap(true, Ordering::AcqRel) {
-            crate::experts::reuse::Reuse::of(&self.ranking).enable_shadows();
-            self.shadow_events.notify();
-        }
+        self.enable_shadows();
         let current_regime = self.horizon.lock().regime_epoch();
-        let gaps = self.shadow_state.lock().expect("watcher telemetry shadow state").gaps;
+        let (gaps, live_front_delta) = {
+            let state = self.shadow_state.lock().expect("watcher telemetry shadow state");
+            (state.gaps, state.front_delta)
+        };
         // If live execution in the current physical regime beats the shadow
         // (`Δ = U_real − U_shadow < 0`), carry that negative baseline offset
         // onto unmeasured depths' shadow bounds so they are compared
@@ -4217,12 +4281,23 @@ impl Telemetry {
                 }
             })
             .fold(0.0_f64, f64::min);
+        // Every front depth is calibrated by the single shared live front
+        // baseline `Δ_front` in the current regime (mirroring `Δ_verify`
+        // below) so single-step `n = 1` noise at `depth >= 1` can never freeze
+        // out `Front(0)` with a hallucinated miss advantage.
+        let shared_front_offset = match live_front_delta {
+            Some((regime, delta)) if regime == current_regime => delta,
+            _ => min_negative_delta,
+        };
         let front = std::array::from_fn(|depth| {
-            gaps[0][depth].map(|gap| match gap.delta {
-                crate::experts::reuse::Delta::Measured { regime, .. } if regime == current_regime => {
-                    magnitude_cost_model::Needed::Executed(gap.needed())
+            gaps[0][depth].map(|gap| {
+                let misses = (gap.shadow + shared_front_offset).max(0.0);
+                match gap.delta {
+                    crate::experts::reuse::Delta::Measured { regime, .. } if regime == current_regime => {
+                        magnitude_cost_model::Needed::Executed(misses)
+                    }
+                    _ => magnitude_cost_model::Needed::Shadow(misses),
                 }
-                _ => magnitude_cost_model::Needed::Shadow((gap.shadow + min_negative_delta).max(0.0)),
             })
         });
         // Every verify depth is priced via `Needed::Shadow(u_row)` calibrated
@@ -4302,8 +4377,17 @@ impl Telemetry {
                 }
                 reuse.take_shadowed()
             };
-            let executed = std::mem::take(&mut self.shadow_state.lock().expect("watcher telemetry shadow state").pending_executed);
-            if fed.is_empty() && executed.is_empty() {
+            let (executed, target_verify_epoch) = {
+                let mut state = self.shadow_state.lock().expect("watcher telemetry shadow state");
+                (
+                    std::mem::take(&mut state.pending_executed),
+                    state.verify_delta_epoch,
+                )
+            };
+            let need_reset = guard
+                .as_ref()
+                .is_some_and(|shadows| shadows.verify_delta_epoch() < target_verify_epoch);
+            if fed.is_empty() && executed.is_empty() && !need_reset {
                 return;
             }
             let shadows = guard.as_mut().expect("shadows initialized");
@@ -4311,16 +4395,30 @@ impl Telemetry {
             if !keep_going() {
                 return;
             }
+            if shadows.verify_delta_epoch() < target_verify_epoch {
+                shadows.reset_verify_delta(target_verify_epoch);
+            }
             let (regime, epoch, now) = {
                 let times = self.horizon.lock();
                 (times.regime_epoch(), times.bank_epoch(), times.clock.through_latest())
             };
             for ev in executed {
+                if ev.verifies && ev.verify_delta_epoch < shadows.verify_delta_epoch() {
+                    continue;
+                }
                 shadows.executed(ev.verifies, ev.depth, ev.real, regime, epoch, now);
             }
             let reentries = shadows.take_reentries();
-            let gaps = shadows.gaps(regime, epoch, now);
-            self.shadow_state.lock().expect("watcher telemetry shadow state").gaps = gaps;
+            let mut gaps = shadows.gaps(regime, epoch, now);
+            let front_delta = shadows.live_front_delta(regime, epoch).map(|delta| (regime, delta));
+            let mut state = self.shadow_state.lock().expect("watcher telemetry shadow state");
+            if state.verify_delta_epoch != target_verify_epoch {
+                for gap in gaps[1].iter_mut().flatten() {
+                    gap.delta = crate::experts::reuse::Delta::Unmeasured;
+                }
+            }
+            state.gaps = gaps;
+            state.front_delta = front_delta;
             reentries
         };
         for reentry in reentries {

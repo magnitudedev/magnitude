@@ -255,6 +255,10 @@ impl<'a> QualificationView<'a> {
         let banks = std::time::Instant::now();
         let mut qualified = std::collections::HashMap::<_, Option<crate::assessment::Priced<()>>>::new();
         let mut admitted = Vec::new();
+        let qualify_round = self
+            .load
+            .expert_bank()
+            .is_some_and(crate::planning::ExpertBankPlan::launches_routed_round);
         for (index, ((slot, attested), block)) in self
             .plan
             .target()
@@ -283,7 +287,17 @@ impl<'a> QualificationView<'a> {
                         bank.site.as_ref().and_then(|site| site.form.activation.dtype()),
                         weights,
                     );
-                    let admission = super::bank::qualify_bank(charges, banked, binding, bank, feed_forward, rows, requirement.as_ref(), self.cache)?;
+                    let admission = super::bank::qualify_bank(
+                        charges,
+                        banked,
+                        binding,
+                        bank,
+                        feed_forward,
+                        rows,
+                        requirement.as_ref(),
+                        qualify_round,
+                        self.cache,
+                    )?;
                     vacant.insert(admission).clone()
                 }
             };
@@ -706,9 +720,11 @@ impl RecurrentFixture {
         label: &str,
     ) -> Result<Self, CatalogFailure> {
         let w = binding.width;
+        let dv = binding.value_width();
+        let p = binding.householder_steps();
         let (key_heads, value_heads) = (binding.key_heads, binding.value_heads);
         let taps = binding.convolution_width;
-        let channels = (2 * key_heads + value_heads) * w;
+        let channels = binding.channels();
         let entry = "target_recurrent";
         let norm = rows.norm(charges, binding.norm, hidden, entry, label)?;
         let input = rows.input(charges, 1, hidden, entry, label)?;
@@ -722,11 +738,16 @@ impl RecurrentFixture {
         )?;
         let zeros = |element, extents: &[u64]| semantic_zeros(charges, element, extents, entry, label);
         let qkv = zeros(binding.qkv, &[channels, hidden])?;
-        let beta = zeros(binding.beta, &[value_heads, hidden])?;
+        let beta = zeros(binding.beta, &[p * value_heads, hidden])?;
         let convolution = zeros(Element::f32(), &[channels, taps])?;
         let rate = zeros(Element::f32(), &[value_heads])?;
-        let recurrent_norm = zeros(binding.recurrent_norm, &[w])?;
-        let output = zeros(binding.output, &[hidden, value_heads * w])?;
+        let recurrent_norm_len = if binding.is_delta_product() {
+            value_heads * dv
+        } else {
+            dv
+        };
+        let recurrent_norm = zeros(binding.recurrent_norm, &[recurrent_norm_len])?;
+        let output = zeros(binding.output, &[hidden, value_heads * dv])?;
         let segments = semantic_i32(charges, &[2, 2], &[0, 1, 1, 1], entry, label)?;
         let stop = semantic_i32(charges, &[1], &[1], entry, label)?;
         let previous_bank = semantic_i32(charges, &[1], &[0], entry, label)?;
@@ -743,11 +764,11 @@ impl RecurrentFixture {
                 },
                 seismic::SlabRegion {
                     element: Element::f32(),
-                    row_shape: vec![value_heads, w, w],
+                    row_shape: vec![value_heads, dv, w],
                 },
                 seismic::SlabRegion {
                     element: Element::f32(),
-                    row_shape: vec![1, (value_heads + key_heads) * w + decays],
+                    row_shape: vec![1, p * (value_heads * dv + key_heads * w) + decays],
                 },
             ],
             entry,
@@ -796,6 +817,11 @@ fn qualify_recurrent(
             step,
             chunk,
         } => recurrent_gated(charges, project, step, chunk, binding, &mut fixture, label)?,
+        RecurrentFormKernels::DeltaProduct {
+            project,
+            step,
+            chunk,
+        } => recurrent_delta_product(charges, project, step, chunk, binding, &mut fixture, label)?,
         RecurrentFormKernels::Kimi(kimi) => recurrent_kimi(charges, kimi, binding, &mut fixture, label)?,
     };
     let result = kernels
@@ -945,6 +971,154 @@ fn recurrent_gated(
     Ok(gated)
 }
 
+/// A Gated DeltaProduct layer's projection, step and chunk over `fixture`:
+/// the step's gated rows.
+fn recurrent_delta_product(
+    charges: &seismic::Charges,
+    project: &RangedKernels<delta_product_project::Entry>,
+    step: &DeltaProductStepKernels,
+    chunk: &NativeKernel<delta_product_chunk::Entry>,
+    binding: RecurrentBinding,
+    fixture: &mut RecurrentFixture,
+    label: &str,
+) -> Result<Tensor, CatalogFailure> {
+    let RecurrentForm::DeltaProduct { value_width: dv, householder_steps: p, decay_min } =
+        binding.form
+    else {
+        unreachable!("preparation gives a DeltaProduct layer the DeltaProduct entries")
+    };
+    let (hidden, dk, key_heads, value_heads) = (
+        fixture.hidden,
+        binding.width,
+        binding.key_heads,
+        binding.value_heads,
+    );
+    let (norm_epsilon, gate_function) = (f32::from_bits(binding.key_norm_epsilon), binding.gate_function);
+    let decay_min = f32::from_bits(decay_min);
+    let zeros = |element, extents: &[u64]| semantic_zeros(charges, element, extents, "target_recurrent", label);
+    let gate = zeros(binding.gate, &[value_heads * dv, hidden])?;
+    let alpha = zeros(binding.alpha, &[value_heads, hidden])?;
+    let time_bias = zeros(Element::f32(), &[value_heads])?;
+    let project_form = zeros(Element::i32(), &[0, key_heads, dk, p])?;
+    let state_form = zeros(Element::i32(), &[0, key_heads, p])?;
+    let project = project.first();
+    let projection = project
+        .call(charges, delta_product_project::Args {
+            hidden: &fixture.input,
+            input_norm: &fixture.norm,
+            qkv_weight: &fixture.qkv,
+            gate_weight: &gate,
+            alpha_weight: &alpha,
+            beta_weight: &fixture.beta,
+            form: &project_form,
+            epsilon: 1.0e-5,
+            qkv_bound: &any_row_bound(charges, project, "QB", "delta_product_project", label)?,
+            gate_bound: &any_row_bound(charges, project, "ZB", "delta_product_project", label)?,
+        })
+        .map_err(|error| qualification_dynamic("delta_product_project", label, error))?
+        .value;
+    let gated = match step {
+        DeltaProductStepKernels::Step(step) => step
+            .call(charges, delta_product_step::Args {
+                projection: &projection,
+                convolution: &fixture.convolution,
+                rate: &fixture.rate,
+                time_bias: &time_bias,
+                recurrent_norm: &fixture.recurrent_norm,
+                segments: &fixture.segments,
+                stop: &fixture.stop,
+                previous_bank: &fixture.previous_bank,
+                previous_tape: &fixture.previous_tape,
+                following_bank: &fixture.following_bank,
+                window: &mut fixture.window,
+                delta: &mut fixture.delta,
+                tape: &mut fixture.tape,
+                form: &state_form,
+                norm_epsilon,
+                epsilon: 1.0e-5,
+                decay_min,
+                grouped: true,
+                gate_function,
+                slab_banks: 2,
+            })
+            .map_err(|error| qualification_dynamic("delta_product_step", label, error))?
+            .value,
+        DeltaProductStepKernels::Convolved { project, step } => {
+            let projected = project
+                .first()
+                .call(charges, delta_product_project_convolved::Args {
+                    hidden: &fixture.input,
+                    input_norm: &fixture.norm,
+                    qkv_weight: &fixture.qkv,
+                    gate_weight: &gate,
+                    alpha_weight: &alpha,
+                    beta_weight: &fixture.beta,
+                    convolution: &fixture.convolution,
+                    segments: &fixture.segments,
+                    stop: &fixture.stop,
+                    previous_bank: &fixture.previous_bank,
+                    previous_tape: &fixture.previous_tape,
+                    following_bank: &fixture.following_bank,
+                    window: &mut fixture.window,
+                    form: &project_form,
+                    epsilon: 1.0e-5,
+                    slab_banks: 2,
+                })
+                .map_err(|error| {
+                    qualification_dynamic("delta_product_project_convolved", label, error)
+                })?;
+            step.call(charges, delta_product_step_convolved::Args {
+                projection: &projected.r0,
+                convolved: &projected.r1,
+                rate: &fixture.rate,
+                time_bias: &time_bias,
+                recurrent_norm: &fixture.recurrent_norm,
+                segments: &fixture.segments,
+                stop: &fixture.stop,
+                previous_bank: &fixture.previous_bank,
+                previous_tape: &fixture.previous_tape,
+                following_bank: &fixture.following_bank,
+                delta: &mut fixture.delta,
+                tape: &mut fixture.tape,
+                form: &state_form,
+                norm_epsilon,
+                epsilon: 1.0e-5,
+                decay_min,
+                grouped: true,
+                gate_function,
+                slab_banks: 2,
+            })
+            .map_err(|error| qualification_dynamic("delta_product_step_convolved", label, error))?
+            .value
+        }
+    };
+    chunk
+        .call(charges, delta_product_chunk::Args {
+            projection: &projection,
+            convolution: &fixture.convolution,
+            rate: &fixture.rate,
+            time_bias: &time_bias,
+            recurrent_norm: &fixture.recurrent_norm,
+            segments: &fixture.segments,
+            stop: &fixture.stop,
+            previous_bank: &fixture.previous_bank,
+            previous_tape: &fixture.previous_tape,
+            following_bank: &fixture.following_bank,
+            window: &mut fixture.window,
+            delta: &mut fixture.delta,
+            tape: &mut fixture.tape,
+            form: &state_form,
+            norm_epsilon,
+            epsilon: 1.0e-5,
+            decay_min,
+            grouped: true,
+            gate_function,
+            slab_banks: 2,
+        })
+        .map_err(|error| qualification_dynamic("delta_product_chunk", label, error))?;
+    Ok(gated)
+}
+
 /// A Kimi Delta Attention layer's projection, its gate's and decay's up
 /// projections, and its step and chunk over `fixture`: the step's gated
 /// rows.
@@ -990,6 +1164,8 @@ fn recurrent_kimi(
             gate_bound: &bound("GB")?,
             key_bound: &bound("KB")?,
             value_bound: &bound("VB")?,
+            indexer_query_bound: &bound("IQB")?,
+            indexer_key_bound: &bound("IKB")?,
         })
         .map_err(|error| qualification_dynamic("attention_project", label, error))?;
     // The gate and decay inputs: the down products through
@@ -1527,6 +1703,10 @@ pub(super) fn qualify_general_routed(
         };
     }
     let norm = zeros(binding.norm, &[h])?;
+    let select_norm = match binding.shortcut_norm {
+        Some(shortcut_norm) => zeros(shortcut_norm, &[h])?,
+        None => norm.clone(),
+    };
     let router_norm = zeros(binding.router_norm, &[h])?;
     let router = zeros(binding.router, &[e, h])?;
     let bias = zeros(Element::f32(), &[e])?;
@@ -1642,24 +1822,29 @@ pub(super) fn qualify_general_routed(
         let mut routes = zeros(Element::i32(), &[rows, k])?;
         let mut weights = zeros(Element::f32(), &[rows, k])?;
         let normalized = match &kernels.select {
-            GeneralRoutedSelectKernel::Select(select) => select
-                .call(charges, routed_select::Args {
-                    residual: &residual,
-                    norm: &norm,
-                    router_norm: &router_norm,
-                    router: &router,
-                    bias: &bias,
-                    expert_scale: &unit_scale(charges, select, "ES", "routed_select", &label)?,
-                    routes: &mut routes,
-                    weights: &mut weights,
-                    epsilon: 1.0e-5,
-                    score: shape.score,
-                    normalization: shape.normalization,
-                    normalization_epsilon: f32::from_bits(shape.normalization_epsilon),
-                    scale: f32::from_bits(shape.scale),
-                })
-                .map_err(failed!("routed_select"))?
-                .value,
+            GeneralRoutedSelectKernel::Select(select) => {
+                let mb = u64::from(shape.media_bias);
+                select
+                    .call(charges, routed_select::Args {
+                        residual: &residual,
+                        norm: &select_norm,
+                        router_norm: &router_norm,
+                        router: &router,
+                        bias: &bias,
+                        media_bias: &zeros(Element::f32(), &[mb * e])?,
+                        media_mask: &zeros(Element::i32(), &[mb * rows])?,
+                        expert_scale: &unit_scale(charges, select, "ES", "routed_select", &label)?,
+                        routes: &mut routes,
+                        weights: &mut weights,
+                        epsilon: 1.0e-5,
+                        score: shape.score,
+                        normalization: shape.normalization,
+                        normalization_epsilon: f32::from_bits(shape.normalization_epsilon),
+                        scale: f32::from_bits(shape.scale),
+                    })
+                    .map_err(failed!("routed_select"))?
+                    .value
+            }
             GeneralRoutedSelectKernel::PlainRoute(route) => route
                 .call(charges, routed_route::Args {
                     residual: &residual,
@@ -1898,6 +2083,8 @@ pub(super) fn qualify_general_routed(
                             experts: &block_experts,
                             used: &used,
                             norm: &expert_norm_w,
+                            map,
+                            step,
                             epsilon: 1.0e-5,
                             result: &mut normed,
                         })
@@ -1926,13 +2113,38 @@ pub(super) fn qualify_general_routed(
         };
         let result = match (&kernels.latent, binding.latent) {
             (Some((_, up_kernel)), Some((_, up))) => {
+                let product = match (&kernels.latent_norm, binding.latent_norm) {
+                    (Some(norm_kernel), Some(norm_elem)) => {
+                        let latent_norm_w = zeros(norm_elem, &[x])?;
+                        let reshaped = routed
+                            .reshape(&[rows, 1, x])
+                            .map_err(failed!("readout_features_rows"))?;
+                        norm_kernel
+                            .call(charges, readout_features_rows::Args {
+                                hidden: &reshaped,
+                                norm: &latent_norm_w,
+                                out_rows: &out_rows,
+                                epsilon: 1.0e-5,
+                            })
+                            .map_err(failed!("readout_features_rows"))?
+                            .value
+                    }
+                    (None, None) => routed,
+                    _ => {
+                        return Err(qualification_dynamic(
+                            "readout_features_rows",
+                            &label,
+                            "latent norm entries disagree with the binding",
+                        ));
+                    }
+                };
                 let up_kernel = up_kernel.for_rows(&at);
                 let inject = zeros(Element::f32(), &[rows, 0])?;
                 up_kernel
                     .call(charges, dense_output::Args {
                         residual: &base,
                         inject: &inject,
-                        product: &routed,
+                        product: &product,
                         down_weight: &zeros(up, &[h, x])?,
                         out_rows: &out_rows,
                         down_scale: &scale(scales.latent.1)?,
@@ -2184,6 +2396,8 @@ fn qualify_state_space(
             gate_bound: &any_row_bound(charges, kernels.project.first(), "GB", "attention_project", &label)?,
             key_bound: &any_row_bound(charges, kernels.project.first(), "KB", "attention_project", &label)?,
             value_bound: &any_row_bound(charges, kernels.project.first(), "VB", "attention_project", &label)?,
+            indexer_query_bound: &any_row_bound(charges, kernels.project.first(), "IQB", "attention_project", &label)?,
+            indexer_key_bound: &any_row_bound(charges, kernels.project.first(), "IKB", "attention_project", &label)?,
         })
         .map_err(|error| qualification_dynamic("attention_project", &label, error))?
         .r0;
@@ -2609,6 +2823,7 @@ mod tests {
             ("RHT", 0),
             ("SN", 1),
             ("IN", 0),
+            ("MB", 0),
         ];
 
         // General routed up-only with `routed_up` in GATHERED=1 form.
@@ -2628,20 +2843,25 @@ mod tests {
                 normalization_epsilon: 0,
                 scale: 1.0_f32.to_bits(),
                 bias: false,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                latent_norm_epsilon: None,
+                shortcut_norm_epsilon: None,
                 input_basis: false,
             },
             norm: bf16,
             plain_input: false,
+            shortcut_norm: None,
             router_norm: bf16,
             router: bf16,
             expert_gate: None,
             expert_up: bf16,
             expert_down: bf16,
             latent: None,
+            latent_norm: None,
             shared: None,
             shared_output_norm: None,
             expert_output_norm: None,
@@ -2670,6 +2890,7 @@ mod tests {
             scatter: prepare(&device, routed_scatter::native_entry_with(routed_scatter::Elements { A: bf16, R: f32 }), &statics, &[]),
             shared: None,
             latent: None,
+            latent_norm: None,
             expert_norm: None,
             rht: None,
             tail: None,
@@ -2784,6 +3005,7 @@ mod tests {
             ("CD", 1),
             ("SN", 1),
             ("IN", 0),
+            ("MB", 0),
         ];
         let binding = crate::GeneralRoutedBinding {
             shape: GeneralRoutedShape {
@@ -2801,20 +3023,25 @@ mod tests {
                 normalization_epsilon: 507_307_272,
                 scale: 1_075_838_976,
                 bias: true,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                latent_norm_epsilon: None,
+                shortcut_norm_epsilon: None,
                 input_basis: false,
             },
             norm: bf16,
             plain_input: false,
+            shortcut_norm: None,
             router_norm: bf16,
             router: bf16,
             expert_gate: Some(iq2xxs),
             expert_up: iq2xxs,
             expert_down: iq3xxs,
             latent: None,
+            latent_norm: None,
             shared: Some((Some(q5k), q5k, q6k)),
             shared_output_norm: None,
             expert_output_norm: None,
@@ -2894,6 +3121,7 @@ mod tests {
                 ))),
             )),
             latent: None,
+            latent_norm: None,
             expert_norm: None,
             rht: None,
             tail: None,

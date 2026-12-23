@@ -15,6 +15,7 @@ export {
   projectInferenceInterconnect,
   projectInferenceLoadDevice,
   projectInferenceLoadPlan,
+  projectInferenceMemoryAssessments,
   projectInferenceMeshPlacement,
   projectInferencePlacement,
   projectInferenceResidency,

@@ -5,7 +5,7 @@ import {
   formatMemoryCapacity,
 } from "@magnitudedev/client-common"
 
-export { formatContext } from "@magnitudedev/client-common"
+export { formatContext, formatContextArgument } from "@magnitudedev/client-common"
 import type { LocalInferenceHardware } from "@magnitudedev/sdk"
 
 export interface LocalHardwarePresentation {
@@ -53,8 +53,12 @@ export const describeLocalHardware = (
         `${hardware.platform === "MacOS" ? "macOS" : hardware.platform} · ${hardware.architecture === "Arm64" ? "ARM64" : "x86-64"} · CPU inference on ${count(hardware.cpuPoolCores, "core")}, ${count(hardware.logicalCpus, "logical CPU")}`,
         `${memoryLabel}${unifiedGpu === undefined ? "" : ` · ${formatLocalInferenceBackend(unifiedGpu.backend)} GPU acceleration · in use`}`,
         ...(poolLine !== null ? [poolLine] : []),
-        ...(hardware.gpuUnusedReason !== undefined && !roles.devices.some(({ role }) => role._tag === "InUse")
-          ? [`GPU unavailable: ${hardware.gpuUnusedReason}`]
+        ...(hardware.gpuUnusedReason !== undefined
+          ? [
+              roles.devices.some(({ role }) => role._tag === "InUse")
+                ? `Preferred backend unavailable: ${hardware.gpuUnusedReason}`
+                : `GPU unavailable: ${hardware.gpuUnusedReason}`,
+            ]
           : []),
       ],
     },

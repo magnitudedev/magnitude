@@ -65,6 +65,7 @@ pub(crate) fn drafted_with_vision(
     use magnitude_family_contracts::{
         ActivationDType, CellReduction, MergerStage, PositionSampling, VisionActivation,
         VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock, VisionDescription,
+        VisionRotary,
         VisionFeedForward, VisionLinear, VisionMerger, VisionNorm, VisionOperator, VisionPositions,
         VisionPreprocessing, VisionResampling, VisionResize, VisionStem, VisionUp,
         WeightDescriptor,
@@ -124,7 +125,7 @@ pub(crate) fn drafted_with_vision(
                 query_norm: None,
                 key_norm: None,
                 value_norm: None,
-                rotary_base: Some(10000.0),
+                rotary: Some(VisionRotary::standard(10000.0)),
                 scale: VisionAttentionScale::InverseSqrtWidth,
                 span: VisionAttentionSpan::Full,
                 output: linear("o", 128, 128),
@@ -143,6 +144,7 @@ pub(crate) fn drafted_with_vision(
         merger: VisionMerger {
             norm: Some(layer_norm("post", 128)),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![
@@ -159,6 +161,7 @@ pub(crate) fn drafted_with_vision(
             ],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     };
     let mut named = std::collections::HashSet::new();
@@ -229,8 +232,7 @@ pub(crate) fn drafted_with_vision(
 /// [`drafted`] with lookahead and prompt chaining enabled at `context` rows
 /// and `chain_capacity`, so real primed prompt chains (including closing
 /// front head launches) execute end-to-end with an enabled head component.
-#[cfg(test)]
-pub(crate) fn drafted_chaining(
+pub fn drafted_chaining(
     test: &str,
     context: u64,
     chain_capacity: usize,
@@ -1057,7 +1059,7 @@ fn bind_domain(
             programs.clone(),
             (*execution).clone(),
             identity,
-            ledgers.changes().clone(),
+            &ledgers,
             pools.clone(),
         )
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
@@ -1085,14 +1087,14 @@ fn bind_domain(
             programs.clone(),
             (*execution).clone(),
             ResourceDomainId::new("loaded-vision").unwrap(),
-            resources.ledgers().changes().clone(),
+            resources.ledgers(),
             pools.clone(),
         )
         .unwrap();
         crate::ComponentLoader::vision(store, definition.clone(), package.clone())
             .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
     });
-    let (domain, bindings) = ExecutorDomain::new(
+    let (mut domain, bindings) = ExecutorDomain::new(
         execution,
         definition.clone(),
         reader,
@@ -1109,6 +1111,9 @@ fn bind_domain(
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain.seal_load(crate::LoadComplete::sealed());
+    domain
+        .settle_bank_after_startup()
+        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain
         .begin_host_backing()
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));

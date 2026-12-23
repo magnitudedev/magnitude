@@ -118,6 +118,7 @@ pub(crate) fn run_worker_with_tokenizer(
 /// worker on a `Load`'s manifest, only prepare a `Prepare`'s, or only
 /// measure the machine for a `Measure`.
 pub fn serve_worker(transport: impl WorkerTransport) -> Served {
+    register_abort_quiescence();
     let (mut receiver, mut sender) = transport.split();
     let worker = EngineBuild::current();
     let host = match receiver.receive() {
@@ -192,13 +193,42 @@ impl Served {
     }
 }
 
+/// Abort any in-flight streamed-MoE host waits and quiesce active GPU command
+/// queues so neither `libc::_exit` nor a fatal panic/watchdog abort leaves a
+/// committed Metal command buffer running on Apple Silicon (AGX).
+fn quiesce_for_process_exit() {
+    magnitude_executor::abort_for_process_exit();
+    seismic::quiesce_for_process_exit();
+}
+
+/// Register [`quiesce_for_process_exit`] as the process's single bounded
+/// before-abort hook so fatal host-thread panics and watchdog trips drain AGX
+/// cleanly before `std::process::abort()`.
+fn register_abort_quiescence() {
+    seismic::threads::set_before_abort(quiesce_for_process_exit);
+}
+
 /// End this process with `code` at once, without dropping the device it
-/// held: once the programs the device compiled are stored (in the
-/// process's one store, `seismic::ProgramStore::user`), what it holds is
-/// released by the process's end, as by a kill, with no teardown of its
-/// own, which on CUDA takes longer than the kernel's.
+/// held: every durable effect (including `seismic::ProgramStore::user().settle()`)
+/// is settled before `Unloaded` is announced, so what the process still holds
+/// is released by the OS on exit with no userspace device teardown.
+///
+/// Before invoking `libc::_exit`, abort any in-flight streamed-MoE host waits
+/// (`magnitude_executor::abort_for_process_exit`) and quiesce any active GPU
+/// command queues (`seismic::quiesce_for_process_exit`): on macOS Apple
+/// Silicon (AGX), exiting while a committed Metal command buffer is actively
+/// executing can wedge the GPU driver and leak wired memory until reboot.
 pub(crate) fn end_at_once(code: i32) -> ! {
-    seismic::ProgramStore::user().settle();
+    let started = std::time::Instant::now();
+    magnitude_executor::abort_for_process_exit();
+    let aborted_ms = started.elapsed().as_millis() as u64;
+    seismic::quiesce_for_process_exit();
+    tracing::info!(
+        code,
+        aborted_ms,
+        quiesce_ms = started.elapsed().as_millis() as u64,
+        "worker quiesced GPU for process exit"
+    );
     magnitude_service_utils::process::end(code)
 }
 
@@ -228,8 +258,11 @@ fn prepare_only(
             ))
         })
         .and_then(|package| {
-            let catalog =
-                seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?;
+            let catalog = seismic::Devices::discover_with_limits(
+                &[],
+                manifest.memory_limits.clone(),
+            )
+            .map_err(|error| internal(error.to_string()))?;
             crate::execution::search(
                 Rc::new(catalog),
                 &manifest,
@@ -265,6 +298,7 @@ fn serve(
     sender: Box<dyn MessageSender<WorkerMessage>>,
     shared_tokenizer: Option<Arc<ByteBpeTokenizer>>,
 ) -> Served {
+    register_abort_quiescence();
     let outbound: Outbound = Arc::new(Mutex::new(sender));
     let hello = WorkerMessage::Hello {
         build: EngineBuild::current(),
@@ -347,11 +381,13 @@ fn build_single_execution_owner(
     pricing: crate::execution::LoadPricing,
     wakes: WorkerWakeHandle<UnloadCause>,
     owner_census: Arc<execution::CensusWatch>,
+    owner_statuses: Arc<execution::StatusTable>,
 ) -> Result<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady), LoadError> {
     let prepared_method = domain.execution_method();
     let model = manifest.model.capped_to_execution_method(prepared_method);
     let max_entry_rows = Some(domain.execution_limits().max_launch_rows);
     let defer_prefill_priming = domain.parks_drafter_for_prefill();
+    let head_window = domain.head_window();
     let method = model
         .factory_for_domain(
             &manifest.package.identity.to_string(),
@@ -359,6 +395,7 @@ fn build_single_execution_owner(
             prepared_method.draft_rows(),
             max_entry_rows,
             defer_prefill_priming,
+            head_window,
         )
         .map_err(internal)?;
     if domain.execution_path() != manifest.path {
@@ -395,8 +432,13 @@ fn build_single_execution_owner(
         census,
     };
     Ok((
-        Box::new(ExecutionOwner::new(owner, method, pricing, owner_census))
-            as Box<dyn Driven<Stopped = UnloadCause>>,
+        Box::new(ExecutionOwner::new(
+            owner,
+            method,
+            pricing,
+            owner_census,
+            owner_statuses,
+        )) as Box<dyn Driven<Stopped = UnloadCause>>,
         ready,
     ))
 }
@@ -411,6 +453,7 @@ fn load_mesh_worker(
     unprepared: UnpreparedUnits,
     wakes: WorkerWakeHandle<UnloadCause>,
     owner_census: Arc<execution::CensusWatch>,
+    owner_statuses: Arc<execution::StatusTable>,
 ) -> Result<Option<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady)>, LoadError> {
     let loaded = match crate::execution::load_mesh_domain_in(
         catalog,
@@ -450,6 +493,7 @@ fn load_mesh_worker(
                 pricing,
                 wakes,
                 owner_census,
+                owner_statuses,
             )?))
         }
         crate::execution::MeshRuntime::Sharded(sharded) => {
@@ -470,6 +514,7 @@ fn load_mesh_worker(
                     prepared_method.draft_rows(),
                     max_entry_rows,
                     defer_prefill_priming,
+                    None,
                 )
                 .map_err(internal)?;
             let service = manifest.service.clone();
@@ -507,8 +552,8 @@ fn load_mesh_worker(
             let census = AllocationCensus {
                 stores: sharded.store_allocations(),
                 serving: magnitude_scheduler::serving::ServingCensus {
-                    group_places: std::num::NonZeroUsize::MIN,
-                    group_capacity: service.conversations,
+                    group_places: sharded.group_places(),
+                    group_capacity: sharded.group_capacity().max(service.conversations),
                     experts: None,
                 },
             };
@@ -534,6 +579,7 @@ fn load_mesh_worker(
                 Arc::new(wakes) as Arc<dyn Wakes>,
                 state_bytes,
                 retention_entries,
+                owner_statuses,
             )
             .with_pricings(loaded.sharded_pricings);
             Ok(Some((
@@ -584,12 +630,15 @@ fn load(
     let progress_outbound = outbound.clone();
     let census = Arc::new(execution::CensusWatch::default());
     let owner_census = census.clone();
+    let statuses = Arc::new(execution::StatusTable::default());
+    let owner_statuses = statuses.clone();
     let factory = move |wakes: WorkerWakeHandle<UnloadCause>| -> Result<
         (Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady),
         Stopped,
     > {
         let catalog = Rc::new(
-            seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?,
+            seismic::Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+                .map_err(|error| internal(error.to_string()))?,
         );
         let selected_single = match &manifest.device_selection {
             crate::options::DeviceSelection::Single(_) => None,
@@ -605,6 +654,7 @@ fn load(
                         unprepared,
                         wakes,
                         owner_census,
+                        owner_statuses,
                     )? {
                         Some(loaded) => Ok(loaded),
                         None => Err(Stopped::Unprepared),
@@ -653,6 +703,7 @@ fn load(
             built.pricing,
             wakes,
             owner_census,
+            owner_statuses,
         )?)
     };
     let host = move || -> Result<(GenerationBinding, ChatIdentity), Stopped> {
@@ -732,6 +783,7 @@ fn load(
             binding,
             definition: session_definition,
             census,
+            statuses,
         },
         ready,
     ))))

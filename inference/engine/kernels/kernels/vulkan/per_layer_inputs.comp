@@ -35,7 +35,8 @@ void per_layer_inputs() {
         ? element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_PROJECTED)
             + (row * SEISMIC_PROJECTED_STRIDE_0 + uint64_t(column) * SEISMIC_PROJECTED_STRIDE_1) * 4ul) * projected_scale
         : 0.0;
-    const float total = reduce_group_sum(p * p, 0u);
+    float total;
+    REDUCE_GROUP_SUM_INLINE(p * p, 0u, total);
     bool live;
     if (!seismic_steer(live, held))
         return;

@@ -33,13 +33,44 @@ impl Ledger {
     /// # Panics
     /// Where `slot` is not this store's request slot.
     pub fn reserve(&self, claiming: &Claiming, slot: &Claim, sequence: RequestId, rows: u64) -> Result<Reservation, Short> {
+        self.reserve_resuming(claiming, slot, sequence, rows, (0, 0))
+    }
+
+    /// Like [`Self::reserve`], crediting `prefix_transfer` (`(history, recurrent)`
+    /// bytes of already-resident `CacheKind::Prefix` slabs in the request's
+    /// state pools that transfer in place to this reservation within the same
+    /// open change) so resuming a cached prefix never double-counts `0..position`
+    /// slabs against free room.
+    pub fn reserve_resuming(
+        &self,
+        claiming: &Claiming,
+        slot: &Claim,
+        sequence: RequestId,
+        rows: u64,
+        prefix_transfer: (u64, u64),
+    ) -> Result<Reservation, Short> {
         claiming.of_scope(&self.store.changes);
         self.check_slot(slot);
         let kind = CommittedKind::Request(sequence);
         let bytes = size(&self.shape, &Need::Request { sequence, rows });
         let recurrent = self.shape.separate_recurrent_state_bytes(rows).min(bytes);
-        let id = self.reclaim_and_draw(slot.id(), None, kind, bytes, recurrent)?;
+        let id = self.reclaim_and_draw(slot.id(), None, kind, bytes, recurrent, prefix_transfer)?;
         Ok(Reservation { claim: Claim::held(self.clone(), id, kind), rows, through: 0 })
+    }
+
+    /// Net device-ledger bytes beyond `slot` that [`Self::extend`] will need
+    /// to reach `rows` from `reservation` (`0` when `rows <= reservation.rows`
+    /// or `slot` already covers the delta).
+    pub(crate) fn extend_demand_bytes(&self, slot: &Claim, reservation: &Reservation, rows: u64) -> u64 {
+        if rows <= reservation.rows {
+            return 0;
+        }
+        let CommittedKind::Request(sequence) = reservation.claim.kind() else {
+            unreachable!("a reservation holds a request's state")
+        };
+        let bytes = size(&self.shape, &Need::Request { sequence, rows });
+        let more = bytes.saturating_sub(reservation.bytes());
+        more.saturating_sub(slot.bytes())
     }
 
     /// Extend `reservation` to `rows` rows, ahead of the rows its next step
@@ -62,7 +93,7 @@ impl Ledger {
         let more_rec = recurrent
             .checked_sub(reservation.recurrent_bytes())
             .expect("invariant violated: a request's recurrent state shrinks as its rows grow");
-        self.reclaim_and_draw(slot.id(), Some(reservation.claim.id()), reservation.claim.kind(), more, more_rec)?;
+        self.reclaim_and_draw(slot.id(), Some(reservation.claim.id()), reservation.claim.kind(), more, more_rec, (0, 0))?;
         reservation.rows = rows;
         Ok(())
     }

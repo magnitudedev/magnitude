@@ -36,7 +36,7 @@ use crate::operators::{
     },
     routed::{
         fused_graph as routed_graph,
-        graph::{general_routed, split as general_split, RoutedSum},
+        graph::{general_routed, split as general_split, GeneralRoutedOptions, RoutedSum, RoutedTarget},
         streamed::{BankGraph, BankGraphEntries, CheckedBankEntries, LayerBank, StepInputs},
         GeneralRoutedShape,
     },
@@ -722,10 +722,10 @@ impl<'a> DraftGraphEntries<'a, NativeGraph> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedDraftEntries {
     layers: Vec<(
-        CheckedAttentionEntries,
-        CheckedAttentionEntries,
-        CheckedFeedForwardEntries,
-        Option<CheckedBankEntries>,
+        Box<CheckedAttentionEntries>,
+        Box<CheckedAttentionEntries>,
+        Box<CheckedFeedForwardEntries>,
+        Option<Box<CheckedBankEntries>>,
     )>,
     streams: bool,
     embedding: Assignments<2>,
@@ -1122,13 +1122,13 @@ impl CheckedDraftEntries {
                 .iter()
                 .map(|block| {
                     Ok((
-                        CheckedAttentionEntries::new(block.attention, backend, false)?,
-                        CheckedAttentionEntries::new(block.injection, backend, false)?,
-                        CheckedFeedForwardEntries::new(block.feed_forward, backend)?,
+                        Box::new(CheckedAttentionEntries::new(block.attention, backend, false)?),
+                        Box::new(CheckedAttentionEntries::new(block.injection, backend, false)?),
+                        Box::new(CheckedFeedForwardEntries::new(block.feed_forward, backend)?),
                         block
                             .bank()
                             .map(|(feed_forward, bank)| {
-                                CheckedBankEntries::new(feed_forward, bank, backend)
+                                CheckedBankEntries::new(feed_forward, bank, backend).map(Box::new)
                             })
                             .transpose()?,
                     ))
@@ -1165,7 +1165,7 @@ impl CheckedDraftEntries {
                         attention: attention.entries()?,
                         injection: injection.entries()?,
                         feed_forward: feed_forward.entries(),
-                        bank: bank.as_ref().map(CheckedBankEntries::entries::<G>),
+                        bank: bank.as_deref().map(CheckedBankEntries::entries::<G>),
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?,
@@ -2404,7 +2404,12 @@ fn draft_graph<'a, G: GraphDraft + 'a>(
                         planned,
                         draft_sublayer(index, 0)?,
                         (&pass.topology, &pass.numbers),
-                        (InputForm::SINGLE, class.block_form.is_some()),
+                        (
+                            InputForm::SINGLE,
+                            class.block_form.is_some(),
+                            !pass.topology.inject_only
+                                && entries.layers[index].injection.fuses_indexer_query(),
+                        ),
                         Some(&fusion_norm),
                         (&mut weights, &mut constants),
                     )?;
@@ -2508,7 +2513,12 @@ fn draft_conditioning<'a, G: GraphDraft + 'a>(
                 .key_value_dimensions(&first_pass.topology.form, first_pass.numbers.rows.clone())
                 .as_slice(),
             first_weights.project_dimensions(true).as_slice(),
-            &[("IQ", Dim::from(0)), ("IK", Dim::from(0))],
+            &[
+                ("IQ", Dim::from(0)),
+                ("IK", Dim::from(0)),
+                ("IQB", Dim::from(0)),
+                ("IKB", Dim::from(0)),
+            ],
             &InputForm::SINGLE.dimensions(first_pass.numbers.widths.hidden.clone()),
         ]
         .concat(),
@@ -3121,10 +3131,10 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             weights,
                             constants,
                             Some(&site.input),
-                            RoutedSum::Branch,
+                            RoutedTarget::Full(RoutedSum::Branch),
                             &Dim::from(rows),
                             epsilon,
-                            None,
+                            GeneralRoutedOptions::default(),
                         )?;
                         if let Some(inputs) = step {
                             *step_inputs = Some(inputs);
@@ -3161,10 +3171,10 @@ impl<'r, 'a, G: GraphDraft + 'a> BlockPass<'r, 'a, G> {
                             weights,
                             constants,
                             Some(&carry.rows),
-                            RoutedSum::Residual,
+                            RoutedTarget::Full(RoutedSum::Residual),
                             &Dim::from(rows),
                             epsilon,
-                            None,
+                            GeneralRoutedOptions::default(),
                         )?;
                         if let Some(inputs) = step {
                             *step_inputs = Some(inputs);
@@ -6572,6 +6582,7 @@ mod composition_tests {
                 experts,
                 selected,
                 intermediate: inter,
+                routed_input: None,
                 router: Router {
                     weight: WeightDescriptor::stored(
                         format!("{prefix}ffn_gate_inp.weight"),
@@ -6584,6 +6595,7 @@ mod composition_tests {
                             format!("{prefix}exp_probs_b.bias"),
                             &[experts],
                         )),
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
                     },
                     media_bias: media_bias.then(|| {
                         WeightDescriptor::stored(

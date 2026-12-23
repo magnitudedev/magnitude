@@ -5,7 +5,19 @@ import { spawn } from "node:child_process"
 import { PassThrough, Writable } from "node:stream"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { UpdateRelease } from "@magnitudedev/release/hosted-update"
-import { completeWindowsUpdateHandoff, startWindowsUpdateHandoff, WindowsUpdateHandoffRequest, relaunchWindowsAfterUpdate } from "./windows-update-handoff"
+import {
+  completeWindowsUpdateHandoff,
+  readLastWindowsInstallerDetail,
+  startWindowsUpdateHandoff,
+  WindowsUpdateHandoffRequest,
+  relaunchWindowsAfterUpdate,
+  WINDOWS_INSTALLER_EXIT_ACCESS_DENIED,
+  WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION,
+  WINDOWS_INSTALLER_EXIT_FILES_IN_USE,
+  WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH,
+  WINDOWS_INSTALLER_EXIT_PATH_CONFLICT,
+  WINDOWS_INSTALLER_EXIT_DISK_FULL,
+} from "./windows-update-handoff"
 
 import { PreparedUpdate } from "./prepared-update"
 import { BunContext } from "@effect/platform-bun"
@@ -34,8 +46,13 @@ describe("Windows update handoff", () => {
     { helperDirectory: request.helperDirectory + "\\..\\other" },
     { applicationPath: "\\\\server\\share\\Magnitude.exe" },
     { applicationPath: "C:\\Windows\\cmd.exe" },
+    { ownerPid: 0 },
+    { ownerPid: -1 },
   ])("rejects an unrelated or redirected handoff path", change => {
     expect(Schema.decodeUnknownEither(WindowsUpdateHandoffRequest)({ ...request, ...change })._tag).toBe("Left")
+  })
+  it("accepts an optional positive ownerPid for OS process-exit synchronization", () => {
+    expect(Schema.decodeUnknownEither(WindowsUpdateHandoffRequest)({ ...request, ownerPid: 4242 })._tag).toBe("Right")
   })
   it("waits for helper readiness while keeping the owner's lifetime pipe open", async () => {
     const stdout = new PassThrough()
@@ -67,7 +84,16 @@ describe("Windows update handoff", () => {
     expect(stdin.destroyed).toBe(true)
     expect(stdout.destroyed).toBe(true)
   })
-  it.each([0, 1])("records installer exit %s before relaunch and leaves helper cleanup to the new desktop", async code => {
+  it.each([
+    { code: 0, expectedReason: undefined },
+    { code: 1, expectedReason: "The application update installer could not finish. Check for updates to retry." },
+    { code: WINDOWS_INSTALLER_EXIT_DISK_FULL, expectedReason: "Not enough free disk space to install the application update. Free up disk space and try again." },
+    { code: WINDOWS_INSTALLER_EXIT_FILES_IN_USE, expectedReason: "Could not replace the existing Magnitude files because another program is using them. Close Magnitude and try again." },
+    { code: WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION, expectedReason: "Could not update Magnitude because the installation folder contains unexpected or modified files. Move any personal files or models out of the installation folder, or reinstall Magnitude." },
+    { code: WINDOWS_INSTALLER_EXIT_ACCESS_DENIED, expectedReason: "Could not update Magnitude because access to the installation folder or registration was denied. Check folder permissions or reinstall Magnitude." },
+    { code: WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH, expectedReason: "This update installer does not match your Windows device architecture. Download the matching installer from magnitude.dev/download." },
+    { code: WINDOWS_INSTALLER_EXIT_PATH_CONFLICT, expectedReason: "Could not install Magnitude because the destination folder or shortcut conflicts with an existing installation. Uninstall the previous copy or reinstall Magnitude." },
+  ])("records installer exit $code before relaunch and leaves helper cleanup to the new desktop", async ({ code, expectedReason }) => {
     const directory = await mkdtemp(join(tmpdir(), "windows-update-result-"))
     const attempt = { ...request, dataDirectory: directory }
     await mkdir(join(directory, "updates"))
@@ -94,8 +120,41 @@ describe("Windows update handoff", () => {
     expect(events).toEqual(["installer exited"])
     const saved = Schema.decodeUnknownSync(Schema.parseJson(PreparedUpdate))(await readFile(join(directory, "updates", "update.json"), "utf8"))
     expect(saved.installation._tag).toBe(code === 0 ? "Attempted" : "Failed")
+    if (saved.installation._tag === "Failed") {
+      expect(saved.installation.kind).toBe("install")
+      expect(saved.installation.reason).toBe(expectedReason)
+    }
+    const updateLog = await readFile(join(directory, "logs", "update.log"), "utf8")
+    expect(updateLog).toContain(`installer exited version=${request.release.version} code=${code}`)
     await rm(directory, { recursive: true, force: true })
     await Effect.runPromise(relaunchWindowsAfterUpdate(request))
     expect(vi.mocked(spawn).mock.calls[0]?.slice(0, 2)).toEqual([request.applicationPath, ["--background"]])
+    expect(vi.mocked(spawn).mock.calls[0]?.[2]?.cwd).toBe(tmpdir())
+  })
+
+  it("enriches silent installer failure reason with the latest installer detail from update.log", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "windows-update-detail-"))
+    const attempt = { ...request, dataDirectory: directory }
+    await mkdir(join(directory, "updates"))
+    await writeFile(join(directory, "updates", "update.json"), Schema.encodeSync(Schema.parseJson(PreparedUpdate))({ release: request.release, from: Option.none(), installation: { _tag: "Attempted" } }))
+    vi.stubGlobal("process", { ...process, platform: "win32", execPath: `${request.helperDirectory}\\magnitude.exe` })
+    const executor = CommandExecutor.makeExecutor(() => Effect.die("Unexpected process"))
+    await Effect.runPromise(completeWindowsUpdateHandoff(attempt).pipe(
+      Effect.provideService(CommandExecutor.CommandExecutor, { ...executor, exitCode: () => Effect.promise(async () => {
+        const logPath = join(directory, "logs", "update.log")
+        const prior = await readFile(logPath, "utf8")
+        await writeFile(logPath, `${prior}2026-12-21T11:28:37.387Z [installer] version=${request.release.version} instdir="D:\\Magnitude" step=ValidateOwnedInstallation code=13 detail="unexpected directory: models"\r\n`, "utf8")
+        return CommandExecutor.ExitCode(WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION)
+      }) }),
+      Effect.provide(unixPrivateFilePermissions.pipe(Layer.provideMerge(BunContext.layer))),
+    ))
+    const detail = await Effect.runPromise(readLastWindowsInstallerDetail(directory, request.release.version))
+    expect(detail).toEqual(Option.some("unexpected directory: models"))
+    const saved = Schema.decodeUnknownSync(Schema.parseJson(PreparedUpdate))(await readFile(join(directory, "updates", "update.json"), "utf8"))
+    expect(saved.installation._tag).toBe("Failed")
+    if (saved.installation._tag === "Failed") {
+      expect(saved.installation.reason).toContain("unexpected directory: models")
+    }
+    await rm(directory, { recursive: true, force: true })
   })
 })

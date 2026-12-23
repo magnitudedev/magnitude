@@ -112,7 +112,7 @@ describe("Magnitude service definitions", () => {
       startsAutomaticallyOnLogin: Option.none(), activeModel: { _tag: "Observed", model: Option.none() },
       owner: Option.some({ _tag: "Headless", service: false }),
       reach: Option.some({ endpoint: "http://127.0.0.1:10100", configPath: "/var/lib/magnitude/config.json", service: true, kubernetes: false,
-        network: Option.some({ enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, interfaces: [{ name: "eth0", address: "10.0.0.4", kind: "lan" }] }) }),
+        network: Option.some({ enabled: true, bind: Option.none(), port: 10100, pending: false, container: false, remoteApp: false, interfaces: [{ name: "eth0", address: "10.0.0.4", kind: "lan" }] }) }),
       retrying: Option.none(), imageNotice: Option.none(), elsewhere: Option.none(),
     })
     expect(output).toContain("Address         *:10100 (all interfaces)")

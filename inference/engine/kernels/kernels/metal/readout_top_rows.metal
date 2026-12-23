@@ -87,7 +87,7 @@ struct early<BoundOut> {
     SEISMIC_RESULT_1_PARAM(threshold),                                                  \
     SEISMIC_RESULT_2_PARAM(features),                                                   \
     SEISMIC_RESULT_3_PARAM(lengths),                                                    \
-    device atomic_uint *bounds [[buffer(SEISMIC_BUFFER_SCRATCH_BOUNDS)]],               \
+    coherent(device) device atomic_uint *bounds [[buffer(SEISMIC_BUFFER_SCRATCH_BOUNDS)]],               \
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]]
 
 // The rows' lengths as `stage` publishes them.
@@ -202,11 +202,11 @@ kernel void readout_top_rows_gemv_rows(PROJECTION_ARGUMENTS, PROJECTION_ROW_ARGU
 kernel void readout_top_rows_publish(PROJECTION_ARGUMENTS, uint tid [[thread_index_in_threadgroup]]) {
     if (tid >= uint(SEISMIC_DIM_O))
         return;
-    const uint key = atomic_load_explicit(&bounds[tid], memory_order_relaxed);
+    const uint key = atomic_fetch_add_explicit(&bounds[tid], 0u, memory_order_relaxed);
     const float raised = key == 0u ? -INFINITY : order::value(key);
     const float length = TOP_ROWS_LENGTHS[ulong(tid) * SEISMIC_RESULT_3_STRIDE_0];
     element::Out<element::F32>(threshold).put(ulong(tid) * SEISMIC_RESULT_1_STRIDE_0,
         metal::isfinite(length) ? raised : -INFINITY);
-    atomic_store_explicit(&bounds[tid], 0u, memory_order_relaxed);
+    atomic_exchange_explicit(&bounds[tid], 0u, memory_order_relaxed);
 }
 #endif

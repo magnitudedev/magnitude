@@ -226,6 +226,7 @@ fn contract_progress(progress: EngineMeasurementProgress) -> MeasurementProgress
 /// What a job's reader passes on, in order: its opening of the device, then each point it
 /// attempts and each record it stores, then the outcome.
 pub enum JobFrame {
+    Probed,
     Opened,
     Progress(EngineMeasurementProgress),
     Attempting(PointKey),
@@ -358,6 +359,7 @@ impl MeasuredMachine for ServiceMachine {
             let outcome = measure_worker(transport, request, |event| {
                 let _ = frames.blocking_send(match event {
                     MeasureEvent::Attempting(key) => JobFrame::Attempting(key),
+                    MeasureEvent::Probed => JobFrame::Probed,
                     MeasureEvent::Opened => JobFrame::Opened,
                     MeasureEvent::Progress(progress) => JobFrame::Progress(progress),
                     MeasureEvent::Recorded(key, record) => JobFrame::Recorded(key, record),
@@ -510,10 +512,12 @@ async fn run<M: MeasuredMachine>(
             }
             // A pool that is gone has no work left on the device.
             tokio::select! {
+                biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 _ = settled.wait_for(|settled| *settled) => {}
             }
             let mut held = tokio::select! {
+                biased;
                 () = wait_shutdown(&mut shutdown) => return,
                 held = device.measurement() => held,
             };
@@ -543,6 +547,7 @@ async fn run<M: MeasuredMachine>(
                         let mut preemption = held.preemption();
                         drop(held);
                         tokio::select! {
+                            biased;
                             () = wait_shutdown(&mut shutdown) => return,
                             () = preemption.preempted() => {}
                         }
@@ -627,7 +632,7 @@ async fn run<M: MeasuredMachine>(
             }
             // The room was the model's again as the hold ended, and what the job stored prices its
             // experts, read from what is stored, measuring nothing.
-            let JobEnd { outcome, recorded, opened } = end;
+            let JobEnd { outcome, recorded, probed, opened } = end;
             if let (Some(resident), true) = (&beside, recorded > 0) {
                 resident.reprice();
             }
@@ -704,7 +709,7 @@ async fn run<M: MeasuredMachine>(
                     true
                 }
             };
-            let progressed = recorded > 0 && !failed;
+            let progressed = (recorded > 0 || probed > 0) && !failed;
             let prev_stage = stage;
             let stored = read_stored(&machine).await;
             stage = stored.stage();
@@ -728,9 +733,13 @@ async fn run<M: MeasuredMachine>(
         // The last state stands for as long as anything reads it, what is stored read again after
         // each change of the device: a load's requests leave it unsettled, and the jobs resume.
         tokio::select! {
-            () = status.closed() => return,
+            biased;
             () = wait_shutdown(&mut shutdown) => return,
+            () = status.closed() => return,
             () = changes.changed() => {}
+        }
+        if *shutdown.borrow() {
+            return;
         }
         let stored = read_stored(&machine).await;
         stage = stored.stage();
@@ -758,6 +767,7 @@ async fn retry<S: StoredRecords>(
     let delay = (*backoff).max(ran.saturating_mul(2)).min(LAST_RETRY);
     retrying(status, delay);
     tokio::select! {
+        biased;
         () = wait_shutdown(shutdown) => return false,
         () = requests.requested() => {
             *backoff = FIRST_RETRY;
@@ -788,6 +798,7 @@ fn retrying<S: StoredRecords>(status: &watch::Sender<MeasurementStatus<S>>, dela
 struct JobEnd {
     outcome: JobOutcome,
     recorded: usize,
+    probed: usize,
     opened: bool,
 }
 
@@ -850,23 +861,42 @@ async fn make_room<M: MeasuredMachine>(
     job: &mut DeviceJob,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Room {
+    if *shutdown.borrow() {
+        return Room::Shutdown;
+    }
+    if job.check_preempted() {
+        return Room::Preempted;
+    }
     let room = {
         let machine = Arc::clone(machine);
-        magnitude_service_utils::blocking::run(move || machine.room()).await
+        let sizing = magnitude_service_utils::blocking::run(move || machine.room());
+        tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => return Room::Shutdown,
+            () = job.preempted() => return Room::Preempted,
+            room = sizing => room,
+        }
     };
     let bytes = match room {
         Ok(bytes) => bytes,
         Err(error) => return Room::Unsized(format!("{error:#}")),
     };
+    if *shutdown.borrow() {
+        return Room::Shutdown;
+    }
+    if job.check_preempted() {
+        return Room::Preempted;
+    }
     tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => Room::Shutdown,
+        () = job.preempted() => Room::Preempted,
         answer = resident.claim(bytes) => match answer {
             Ok(RoomAnswer::Made) => Room::Made,
             Ok(RoomAnswer::Refused(refusal)) => Room::Unmade(Unmade::Refused(refusal)),
             Ok(RoomAnswer::Released) => unreachable!("the job's room is released only by the end of its hold"),
             Err(error) => Room::Unmade(Unmade::Unanswered(error)),
         },
-        () = job.preempted() => Room::Preempted,
-        () = wait_shutdown(shutdown) => Room::Shutdown,
     }
 }
 
@@ -921,6 +951,19 @@ async fn run_job<M: MeasuredMachine>(
             JobEnd {
                 outcome: JobOutcome::Shutdown,
                 recorded: 0,
+                probed: 0,
+                opened: false,
+            },
+            None,
+            None,
+        );
+    }
+    if exclusive.check_preempted() {
+        return (
+            JobEnd {
+                outcome: JobOutcome::Preempted,
+                recorded: 0,
+                probed: 0,
                 opened: false,
             },
             None,
@@ -940,7 +983,7 @@ async fn run_job<M: MeasuredMachine>(
         Ok(started) => started,
         Err(error) => {
             let outcome = JobOutcome::Unstarted(format!("{error:#}"));
-            return (JobEnd { outcome, recorded: 0, opened: false }, None, None);
+            return (JobEnd { outcome, recorded: 0, probed: 0, opened: false }, None, None);
         }
     };
     // Beside an idle resident model, the room it made is credited by the job's footprint.
@@ -956,8 +999,13 @@ async fn run_job<M: MeasuredMachine>(
     let mut opened = false;
     // The records the job reported storing.
     let mut recorded = 0;
+    // Device-property probe completions reported by the job.
+    let mut probed = 0;
     let outcome = loop {
         tokio::select! {
+            biased;
+            () = wait_shutdown(shutdown) => break Err(Killed::Shutdown),
+            () = exclusive.preempted() => break Err(Killed::Preempted),
             frame = frames.recv() => {
                 match frame {
                     Some(JobFrame::Attempting(key)) => {
@@ -970,6 +1018,9 @@ async fn run_job<M: MeasuredMachine>(
                         );
                         active_point = Some(key.clone());
                         attempted.push(key);
+                    }
+                    Some(JobFrame::Probed) => {
+                        probed += 1;
                     }
                     Some(JobFrame::Opened) => {
                         tracing::info!(
@@ -994,8 +1045,6 @@ async fn run_job<M: MeasuredMachine>(
             }
             // Each frame ends the silence: a job is hung only once silent past its limit.
             () = tokio::time::sleep(hang_silence(opened)) => break Err(Killed::Hung),
-            () = exclusive.preempted() => break Err(Killed::Preempted),
-            () = wait_shutdown(shutdown) => break Err(Killed::Shutdown),
         }
     };
     let hung_diagnostics = matches!(outcome, Err(Killed::Hung)).then(|| process.diagnostics());
@@ -1031,7 +1080,7 @@ async fn run_job<M: MeasuredMachine>(
         Ok(Err(_)) | Err(Killed::Hung | Killed::Shutdown) => true,
         Err(Killed::Preempted) => false,
     };
-    if recorded > 0 && !job_failed {
+    if (recorded > 0 || probed > 0) && !job_failed {
         exclusive.progressed();
     }
     let mut retiring = (process, exclusive);
@@ -1081,6 +1130,7 @@ async fn run_job<M: MeasuredMachine>(
                 JobEnd {
                     outcome: JobOutcome::Ended(outcome),
                     recorded,
+                    probed,
                     opened,
                 },
                 None,
@@ -1097,6 +1147,7 @@ async fn run_job<M: MeasuredMachine>(
                 active_point = Some(key.clone());
                 attempted.push(key);
             }
+            JobFrame::Probed => probed += 1,
             JobFrame::Opened => opened = true,
             JobFrame::Recorded(key, record) => {
                 recorded += 1;
@@ -1142,6 +1193,7 @@ async fn run_job<M: MeasuredMachine>(
         JobEnd {
             outcome,
             recorded,
+            probed,
             opened,
         },
         released.then_some((job, attempted)),
@@ -1223,6 +1275,9 @@ mod tests {
         refusals: AtomicUsize,
         /// Each job's start and what a resident model beside it was asked, in order.
         log: Arc<Mutex<Vec<String>>>,
+        /// Optional gate that pauses `MeasuredMachine::room()` until released, signaling
+        /// entry on the first channel and blocking on the second.
+        room_gate: Mutex<Option<(tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
 
     impl ScriptedMachine {
@@ -1237,6 +1292,7 @@ mod tests {
                 recorded_failures: Mutex::new(Vec::new()),
                 refusals: AtomicUsize::new(0),
                 log: Arc::default(),
+                room_gate: Mutex::new(None),
             })
         }
 
@@ -1317,6 +1373,10 @@ mod tests {
         }
 
         fn room(&self) -> anyhow::Result<u64> {
+            if let Some((entered, release)) = self.room_gate.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             Ok(SCRATCH)
         }
     }
@@ -2501,5 +2561,185 @@ mod tests {
         );
         assert!(gc_rx.has_changed().unwrap());
         assert_eq!(gc_rx.borrow_and_update().measurements.version, 3);
+    }
+
+    /// On a probe-revision upgrade (`records/` already cached, only backend probes
+    /// unrun), a job that emits `JobFrame::Probed` with zero `Recorded` points
+    /// counts as progress: a partial probe job advances to the next job immediately
+    /// without retry backoff, and once all probes are stored the loop settles cleanly.
+    #[tokio::test(start_paused = true)]
+    async fn probe_only_upgrade_job_progresses_without_backoff() {
+        let (partial, _, _p1) = job(vec![
+            JobFrame::Probed,
+            JobFrame::Finished(Ok(vec![MeasureFailure::Probe {
+                reason: "probe `wide_accumulators` was not started before the job's deadline".into(),
+            }])),
+        ]);
+        let (final_probe, _, _p2) = job(vec![
+            JobFrame::Probed,
+            JobFrame::Finished(Ok(Vec::new())),
+        ]);
+        // Start in `Refining` (cached costs + unrun probes), stay `Refining` after
+        // the partial probe job, then become `COMPLETE` (`Settled`) after the second job.
+        let machine = ScriptedMachine::new(
+            vec![partial, final_probe],
+            vec![REFINING, COMPLETE],
+        );
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (mut status, owner) = start(
+            machine.clone(),
+            REFINING,
+            DeviceLock::default(),
+            settled(),
+            shutdown,
+        );
+        let began = tokio::time::Instant::now();
+        status
+            .wait_for(|status| status.measurements.stage() == Stage::Settled)
+            .await
+            .unwrap();
+        assert_eq!(machine.started.load(Ordering::SeqCst), 2);
+        assert!(
+            began.elapsed() < FIRST_RETRY,
+            "partial probe-only job must progress without retry backoff, elapsed={:?}",
+            began.elapsed()
+        );
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+    }
+
+    /// Regression for the 18-35s beside-idle admission stall and spurious `IdleClass` eviction:
+    /// when a request arrives while `make_room()` is blocked inside `machine.room()`, `make_room()`
+    /// must preempt immediately, release the beside-idle `DeviceJob` so `admit_request()` unblocks
+    /// at once, and never call `resident.claim()` or `machine.start()`.
+    #[tokio::test(start_paused = true)]
+    async fn preemption_during_machine_room_admits_request_immediately_without_claiming_room() {
+        let machine = ScriptedMachine::new(Vec::new(), vec![PENDING]);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *machine.room_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        let idle = room(&machine, RoomAnswer::Made);
+        device.resident_idle(Some(idle));
+
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (_status, owner) = start(
+            machine.clone(),
+            PENDING,
+            device.clone(),
+            settled(),
+            shutdown,
+        );
+
+        // Wait until `measurement::run` has acquired the beside-idle hold and entered `machine.room()`.
+        entered_rx
+            .await
+            .expect("measurement loop entered machine.room()");
+
+        // A request arrives while `machine.room()` is STILL blocked on `release_rx`!
+        device.resident_leased();
+        // `admit_request()` MUST unblock immediately without waiting for `machine.room()`.
+        let admit = tokio::spawn({
+            let device = device.clone();
+            async move { device.admit_request().await }
+        });
+        for _ in 0..64 {
+            if admit.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            admit.is_finished(),
+            "admit_request must unblock immediately when preemption arrives during machine.room()"
+        );
+        admit.await.unwrap();
+        assert_eq!(
+            machine.log(),
+            vec!["release".to_owned()],
+            "preempted make_room must never call resident.claim() or machine.start()"
+        );
+        assert_eq!(machine.started.load(Ordering::SeqCst), 0);
+
+        // Shut down cleanly and unblock the detached blocking thread.
+        shutdown_tx.send_replace(true);
+        owner.ended().await;
+        let _ = release_tx.send(());
+    }
+
+    /// An already-preempted `DeviceJob` entering `make_room()` or `run_job()` must return
+    /// `Preempted` immediately without calling `resident.claim()` or `machine.start()`.
+    #[tokio::test(start_paused = true)]
+    async fn already_preempted_job_never_claims_room_or_spawns_worker() {
+        let (unused, _, _open) = job(Vec::new());
+        let machine = ScriptedMachine::new(vec![unused], vec![PENDING]);
+        let device = DeviceLock::default();
+        let _resident = device.try_share().unwrap();
+        let idle = room(&machine, RoomAnswer::Made);
+        device.resident_idle(Some(idle.clone()));
+        let mut held = device.measurement().await;
+        // Request arrives and preempts `held` BEFORE `make_room` or `run_job` starts.
+        device.resident_leased();
+        let (_shutdown_tx, mut shutdown) = watch::channel(false);
+        let room_outcome = make_room(&machine, idle.room.as_ref(), &mut held, &mut shutdown).await;
+        assert!(matches!(room_outcome, Room::Preempted));
+        assert!(
+            machine.log().is_empty(),
+            "already-preempted make_room must not call resident.claim(): {:?}",
+            machine.log()
+        );
+        drop(held);
+        drop(_resident);
+
+        // Same guarantee for `run_job`: an already-preempted exclusive hold must not call `machine.start()`.
+        let exclusive = device.try_job().expect("device is free");
+        let waiting_share = tokio::spawn({
+            let device = device.clone();
+            async move { device.share().await }
+        });
+        settle().await;
+        let (end, released, failed) = run_job(&machine, exclusive, &mut shutdown, |_| {}).await;
+        assert!(matches!(end.outcome, JobOutcome::Preempted));
+        assert!(released.is_none());
+        assert!(failed.is_none());
+        assert_eq!(machine.started.load(Ordering::SeqCst), 0);
+        drop(waiting_share.await.unwrap());
+    }
+
+    /// Regression for shutdown hanging when worker retirement releases `DeviceLock` and notifies
+    /// `changes` right as service shutdown begins: once `shutdown` is signaled, `measurement::run`
+    /// must exit immediately without waking on `changes.changed()` into a blocking `stored()` scan.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_device_change_skips_read_stored() {
+        let machine = ScriptedMachine::new(Vec::new(), vec![COMPLETE]);
+        let device = DeviceLock::default();
+        let resident = device.try_share().expect("acquire resident share");
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (_status, owner) = start(
+            machine.clone(),
+            COMPLETE,
+            device.clone(),
+            settled(),
+            shutdown,
+        );
+        settle().await;
+        assert_eq!(
+            machine.reads.lock().unwrap().len(),
+            1,
+            "settled measurement loop should park without calling stored()"
+        );
+
+        // Signal shutdown before retiring the resident share (matching StoreRuntime::shutdown_compute).
+        shutdown_tx.send_replace(true);
+        drop(resident);
+        owner.ended().await;
+
+        assert_eq!(
+            machine.reads.lock().unwrap().len(),
+            1,
+            "shutdown must win over changes.changed() and never invoke stored()"
+        );
     }
 }

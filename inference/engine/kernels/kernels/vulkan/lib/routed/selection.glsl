@@ -11,33 +11,48 @@
 #include "select.glsl"
 SELECT_RANKING
 
-// Row `row`'s selection; a subgroup not `live` ranks it without storing
-// (its 64-lane partner's row is live).
-void select_select_row(uint64_t logits_base, uint64_t row, bool live) {
-    const uint lane = SEISMIC_LANE;
-    float chosen[SELECT_K];
-    int winners[SELECT_K];
-    select_rank_at(logits_base, SEISMIC_PTR(SEISMIC_BUFFER_BIAS), SEISMIC_BIAS_STRIDE_0,
-        int(SEISMIC_PARAM_SCORE), row, chosen, winners);
-    float denominator = 0.0;
-    for (uint slot = 0u; slot < SELECT_K; ++slot)
-        denominator += chosen[slot];
-    if (live && lane == 0u) {
-        const int normalization = int(SEISMIC_PARAM_NORMALIZATION);
-        const float scale = element_word_f32(SEISMIC_PARAM_SCALE);
-        const float epsilon = element_word_f32(SEISMIC_PARAM_NORMALIZATION_EPSILON);
-        for (uint slot = 0u; slot < SELECT_K; ++slot) {
-            float weight = select_normalized(normalization, chosen[slot], denominator, epsilon) * scale;
-            if (SEISMIC_DIM_ES != 0ul)
-                weight = weight * element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_SCALE)
-                    + uint64_t(winners[slot]) * SEISMIC_EXPERT_SCALE_STRIDE_0 * 4ul);
-            element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES)
-                + (row * SEISMIC_ROUTES_STRIDE_0 + uint64_t(slot) * SEISMIC_ROUTES_STRIDE_1) * 4ul, winners[slot]);
+// Row `ROW`'s selection; a subgroup not `LIVE` ranks it without storing
+// (its 64-lane partner's row is live). Expanded via macro directly inside
+// entry functions so all subgroup ops and `chosen`/`winners` accesses stay
+// statically indexed inside the entry body on drivers with
+// `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issues #500, #716).
 #ifdef STREAMING_ROUTES_GROUPED
-            routed_group_route(row, slot, winners[slot]);
+#define SELECT_MAYBE_GROUP_ROUTE(ROW_V, SLOT_V, WINNER_V) routed_group_route((ROW_V), (SLOT_V), (WINNER_V))
+#else
+#define SELECT_MAYBE_GROUP_ROUTE(ROW_V, SLOT_V, WINNER_V)
 #endif
-            out_put(SEISMIC_OUT_WEIGHTS,
-                row * SEISMIC_WEIGHTS_STRIDE_0 + uint64_t(slot) * SEISMIC_WEIGHTS_STRIDE_1, weight);
-        }
-    }
-}
+
+#define SELECT_SELECT_ROW(LOGITS_BASE, ROW, LIVE) \
+    do { \
+        const uint64_t _ssr_logits = (LOGITS_BASE); \
+        const uint64_t _ssr_row = (ROW); \
+        const bool _ssr_live = (LIVE); \
+        const uint _ssr_lane = SEISMIC_LANE; \
+        ranked_f16 _sra_chosen; \
+        ranked_i16 _sra_winners; \
+        const bool _ssr_media = (SEISMIC_DIM_MB != 0ul) \
+            && (element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_MASK) + _ssr_row * SEISMIC_MEDIA_MASK_STRIDE_0 * 4ul) != 0); \
+        const uint64_t _ssr_bias = _ssr_media ? SEISMIC_PTR(SEISMIC_BUFFER_MEDIA_BIAS) : SEISMIC_PTR(SEISMIC_BUFFER_BIAS); \
+        const uint64_t _ssr_bias_s = _ssr_media ? SEISMIC_MEDIA_BIAS_STRIDE_0 : SEISMIC_BIAS_STRIDE_0; \
+        SELECT_RANK_AT_INLINE(_ssr_logits, _ssr_bias, _ssr_bias_s, int(SEISMIC_PARAM_SCORE), _ssr_row); \
+        float _ssr_denom = 0.0; \
+        for (uint _ssr_slot = 0u; _ssr_slot < SELECT_K; ++_ssr_slot) \
+            _ssr_denom += ranked_f16_get(_sra_chosen, _ssr_slot); \
+        if (_ssr_live && _ssr_lane == 0u) { \
+            const int _ssr_norm = int(SEISMIC_PARAM_NORMALIZATION); \
+            const float _ssr_scale = element_word_f32(SEISMIC_PARAM_SCALE); \
+            const float _ssr_eps = element_word_f32(SEISMIC_PARAM_NORMALIZATION_EPSILON); \
+            for (uint _ssr_slot = 0u; _ssr_slot < SELECT_K; ++_ssr_slot) { \
+                const int _ssr_w = ranked_i16_get(_sra_winners, _ssr_slot); \
+                float _ssr_weight = select_normalized(_ssr_norm, ranked_f16_get(_sra_chosen, _ssr_slot), _ssr_denom, _ssr_eps) * _ssr_scale; \
+                if (SEISMIC_DIM_ES != 0ul) \
+                    _ssr_weight = _ssr_weight * element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_SCALE) \
+                        + uint64_t(_ssr_w) * SEISMIC_EXPERT_SCALE_STRIDE_0 * 4ul); \
+                element_i32_put(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES) \
+                    + (_ssr_row * SEISMIC_ROUTES_STRIDE_0 + uint64_t(_ssr_slot) * SEISMIC_ROUTES_STRIDE_1) * 4ul, _ssr_w); \
+                SELECT_MAYBE_GROUP_ROUTE(_ssr_row, _ssr_slot, _ssr_w); \
+                out_put(SEISMIC_OUT_WEIGHTS, \
+                    _ssr_row * SEISMIC_WEIGHTS_STRIDE_0 + uint64_t(_ssr_slot) * SEISMIC_WEIGHTS_STRIDE_1, _ssr_weight); \
+            } \
+        } \
+    } while (false)

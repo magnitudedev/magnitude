@@ -18,7 +18,7 @@
 #include "lib/routed/down.glsl"
 
 void routed_down_project_summed() { routed_down_publish(); }
-void routed_down_project_gather() { routed_down_gather_worklist(); }
-void routed_down_project_gathered2() { routed_down_gathered_bounded(2u); }
-void routed_down_project_gathered4() { routed_down_gathered_bounded(4u); }
-void routed_down_project_gathered8() { routed_down_gathered_bounded(8u); }
+void routed_down_project_gather() { ROUTED_DOWN_GATHER_WORKLIST(); }
+void routed_down_project_gathered2() { ROUTED_DOWN_GATHERED_BOUNDED(2u); }
+void routed_down_project_gathered4() { ROUTED_DOWN_GATHERED_BOUNDED(4u); }
+void routed_down_project_gathered8() { ROUTED_DOWN_GATHERED_BOUNDED(8u); }

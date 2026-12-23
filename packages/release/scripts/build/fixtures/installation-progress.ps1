@@ -4,6 +4,13 @@ $parseErrors = $null
 $tokens = $null
 $tree = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
+# Match `irm ... | iex` / `[scriptblock]::Create((irm ...))`: UTF8.GetString preserves a leading BOM,
+# which must NOT be present or PowerShell throws `Unexpected attribute 'CmdletBinding'`.
+$rawBytes = [IO.File]::ReadAllBytes($Installer)
+if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
+  throw 'install.ps1 must not start with a UTF-8 BOM.'
+}
+[void][scriptblock]::Create([Text.Encoding]::UTF8.GetString($rawBytes))
 $source = [IO.File]::ReadAllText($Installer)
 $start = $source.IndexOf('# Keep status off the success stream.')
 $end = $source.IndexOf('function Assert-Publisher', $start)
@@ -11,6 +18,51 @@ Invoke-Expression $source.Substring($start, $end - $start)
 $openStart = $source.IndexOf('function Open-InstalledDesktop(')
 $openEnd = $source.IndexOf("`ntry {", $openStart)
 Invoke-Expression $source.Substring($openStart, $openEnd - $openStart)
+# The real bootstrap functions are loaded without executing downloads or touching HKCU.
+foreach ($name in 'Get-DesktopInstallDirectory', 'Install-MagnitudeCli', 'Install-MagnitudeDesktop') {
+  $function = $tree.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
+  Invoke-Expression $function.Extent.Text
+}
+& {
+  $isWindowsHost = $env:OS -eq 'Windows_NT'
+  $drive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
+  $script:FixtureLocation = $drive + '\Apps\Custom Magnitude\'
+  # [IO.Path]::GetFullPath treats drive-letter paths as relative on POSIX pwsh hosts.
+  $script:FixtureInstall = if ($isWindowsHost) {
+    $drive + '\Apps\Custom Magnitude'
+  } else {
+    [IO.Path]::GetFullPath($script:FixtureLocation).TrimEnd('\', '/')
+  }
+  $script:FixtureExecutable = Join-Path $script:FixtureInstall 'Magnitude.exe'
+  function Get-ItemProperty {
+    param($LiteralPath, $ErrorAction)
+    if ($LiteralPath -notlike '*\Uninstall\MagnitudeDesktop') { throw "Unexpected registry key: $LiteralPath" }
+    [pscustomobject]@{InstallLocation=$script:FixtureLocation}
+  }
+  function Test-Path {
+    param($LiteralPath, $PathType)
+    if ($LiteralPath -ne $script:FixtureExecutable -or $PathType -ne 'Leaf') {
+      throw "CLI conflict check did not use the registered desktop executable: $LiteralPath"
+    }
+    return $true
+  }
+  function Get-Process {
+    [pscustomobject]@{Path=($script:FixtureInstall + '\resources\magnitude-service.exe')}
+  }
+  if ((Get-DesktopInstallDirectory) -ne $script:FixtureInstall) { throw 'Custom desktop path did not resolve.' }
+  if ((Install-MagnitudeCli) -notlike '*desktop app is installed*') { throw 'CLI install missed the existing desktop.' }
+  try {
+    Install-MagnitudeDesktop
+    throw 'Desktop installer failed to detect the running custom installation.'
+  } catch {
+    if ($_.Exception.Message -notlike 'Magnitude is running.*') { throw }
+  }
+  $script:FixtureLocation = $null
+  if ((Get-DesktopInstallDirectory) -ne (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Magnitude')) {
+    throw 'Desktop path did not fall back when no registration exists.'
+  }
+  Write-Output 'Windows custom desktop registration checks passed'
+}
 # Launch selection is checked with fake process/CLI calls; no desktop is actually started.
 & {
   $script:LaunchCalls = 0

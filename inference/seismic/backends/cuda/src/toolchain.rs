@@ -39,16 +39,10 @@ impl CudaToolchain {
         let formation = nvrtc::formation(architecture)
             .map_err(formation_error)
             .and_then(|formation| {
-                let required = formation.minimum_driver_api();
-                if driver_api < required {
-                    Err(NativeCompilationError::ToolchainFailure(format!(
-                        "driver API {driver_api} is below {required}: \
-                         forward-compatible PTX from NVRTC {}.{} for sm_{architecture} requires a CUDA {required} driver",
-                        formation.release.0, formation.release.1
-                    )))
-                } else {
-                    Ok(formation)
-                }
+                formation
+                    .check_driver_api(driver_api)
+                    .map(|()| formation)
+                    .map_err(NativeCompilationError::ToolchainFailure)
             });
         let material = match &formation {
             Ok(formation) => match formation.target {

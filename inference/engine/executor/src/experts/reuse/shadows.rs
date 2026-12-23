@@ -154,12 +154,13 @@ impl Logged {
 }
 
 /// A step of the log the shadows have yet to read: its sequence, its clock
-/// position (`Tokens::ZERO` for prompt-only steps), and its reads in the order
-/// logged.
+/// position (`Tokens::ZERO` for prompt-only steps), its reads in the order
+/// logged, and whether `Shadows::history`/`layers` have already calibrated it.
 struct Behind {
     sequence: Step,
     clock: Tokens,
     reads: Vec<Logged>,
+    calibrated: bool,
 }
 
 impl Behind {
@@ -228,11 +229,13 @@ impl DeltaTally {
 }
 
 /// One depth's shadow state: its pools, its own per-group and bank-wide
-/// turnovers (`horizon::Time`), and its decode-miss window (`U_shadow`).
+/// turnovers (`horizon::Time`), its decode-miss window (`U_shadow`), and its
+/// next unread step index in [`Shadows::log`].
 struct DepthShadow {
     pools: Pools,
     time: horizon::Time,
     missed: horizon::Window<Missed>,
+    cursor: usize,
 }
 
 impl DepthShadow {
@@ -246,6 +249,7 @@ impl DepthShadow {
             pools,
             time: horizon::Time::new(&tiers, 2),
             missed: horizon::Window::new(0),
+            cursor: 0,
         }
     }
 }
@@ -285,6 +289,11 @@ pub(crate) struct Shadows {
     /// Any physical regime transition makes prior-regime deltas inapplicable
     /// by construction.
     deltas: Vec<RegimeAged<DeltaTally>>,
+    /// Single shared live front-pass delta `Δ_front = U_real − U_shadow(k)`
+    /// across all front depths in the current physical [`RegimeEpoch`], mirror
+    /// of [`Self::verify_delta`]: eliminates per-depth `n = 1` winner's-curse
+    /// freezing where single-step noise at depth `k >= 1` locks out `Front(0)`.
+    front_delta: RegimeWindow<DeltaTally>,
     /// Single shared live verify-pass per-row delta
     /// `Δ_verify = (missed_total / (1 + k)) − U_shadow(k)` across all verify
     /// depths in the current physical [`RegimeEpoch`]. Aggregating across every
@@ -292,6 +301,9 @@ pub(crate) struct Shadows {
     /// `U_shadow(k)` + `shadow_verify_misses` + live `Stands` capture the
     /// exact depth-dependent foresight, sharing, and rejection costs.
     verify_delta: RegimeWindow<DeltaTally>,
+    /// Last applied epoch from `Telemetry`'s synchronous verify-delta
+    /// invalidation on `plain_reprobe` improvement.
+    verify_delta_epoch: u64,
     /// The `(regime, depth)` executed on the previous front [`Self::executed`]
     /// call, for within-regime A9 re-entry detection.
     last_executed: Option<(RegimeEpoch, usize)>,
@@ -338,7 +350,9 @@ impl Shadows {
             log: VecDeque::new(),
             depths: (0..max_depths).map(|_| DepthShadow::with_pools(pools.clone())).collect(),
             deltas: (0..max_depths).map(|_| RegimeAged::new(RegimeEpoch::ZERO, 0)).collect(),
+            front_delta: RegimeWindow::new(RegimeEpoch::ZERO, 0),
             verify_delta: RegimeWindow::new(RegimeEpoch::ZERO, 0),
+            verify_delta_epoch: 0,
             last_executed: None,
             pending_reentry: vec![None; max_depths],
             reentries: vec![None; max_depths],
@@ -431,7 +445,16 @@ impl Shadows {
         if let Some(pending) = &mut self.pending_reentry[depth] {
             pending.fresh.add(diff);
         }
+        self.front_delta.count(regime, epoch).add(diff);
         self.deltas[depth].count(regime, epoch, now).add(diff);
+    }
+
+    /// Single shared live front-pass delta `Δ_front` in physical `regime` at
+    /// bank-wide `epoch`, eliminating per-depth `n = 1` winner's-curse freezing.
+    pub(crate) fn live_front_delta(&mut self, regime: RegimeEpoch, epoch: u64) -> Option<f64> {
+        self.front_delta
+            .read(regime, epoch)
+            .map(|(previous, current)| DeltaTally::mean(previous, current))
     }
 
     /// Every `(form, depth)`'s `(U_shadow, Δ, age)` (`0 = front`, `1 = verify`)
@@ -522,101 +545,187 @@ impl Shadows {
         // count are invalid after a resize; clearing them returns unexecuted
         // depths to `Needed::Shadow(U_shadow(k))` priced at the new bank size.
         self.deltas = (0..self.max_depths).map(|_| RegimeAged::new(RegimeEpoch::ZERO, 0)).collect();
+        self.front_delta = RegimeWindow::new(RegimeEpoch::ZERO, 0);
         self.verify_delta = RegimeWindow::new(RegimeEpoch::ZERO, 0);
         self.pending_reentry.fill(None);
         self.last_executed = None;
     }
 
+    /// Last applied verify-delta invalidation epoch.
+    pub(crate) fn verify_delta_epoch(&self) -> u64 {
+        self.verify_delta_epoch
+    }
+
+    /// Reset stale `verify_delta` on a verify re-probe improvement and advance
+    /// the applied epoch so older queued verify observations are ignored.
+    pub(crate) fn reset_verify_delta(&mut self, epoch: u64) {
+        if epoch > self.verify_delta_epoch {
+            self.verify_delta = RegimeWindow::new(RegimeEpoch::ZERO, 0);
+            self.verify_delta_epoch = epoch;
+        }
+    }
+
     /// Log `logged` as the ranking logged it, its step at `clock`: a read of a
-    /// new step completes the one before, and every ready step at the front of
-    /// the buffer is stepped while `keep_going()` remains true.
+    /// new step completes the one before, and every depth whose foresight is
+    /// ready steps progressively while `keep_going()` remains true.
     fn log_while(&mut self, logged: Logged, clock: Tokens, keep_going: &impl Fn() -> bool) {
         let sequence = logged.read.sequence;
-        if self.log.back().is_none_or(|step| step.sequence != sequence) {
+        let new_step = self.log.back().is_none_or(|step| step.sequence != sequence);
+        if new_step {
             assert!(
                 self.log.back().is_none_or(|step| step.sequence < sequence),
                 "the ranking logs steps in order: {sequence} after {:?}",
                 self.log.back().map(|step| step.sequence),
             );
-            self.log.push_back(Behind { sequence, clock, reads: Vec::new() });
-            while self.ready() && keep_going() {
-                self.step();
-            }
+            self.log.push_back(Behind {
+                sequence,
+                clock,
+                reads: Vec::new(),
+                calibrated: false,
+            });
         }
         self.log.back_mut().expect("the step logging").reads.push(logged);
+        if new_step {
+            self.step_ready(keep_going);
+        }
     }
 
-    /// Whether the front step of `self.log` is complete and has [`BEHIND`]
-    /// complete decode steps ahead of it (or is a prompt-only step, which needs
-    /// none). The back entry is still logging.
-    fn ready(&self) -> bool {
+    /// Advance every depth progressively by available foresight (`depth 0` needs
+    /// `1` decode step ahead for `next_clock`, `depth d >= 1` needs `d`
+    /// complete decode steps ahead for true routes `1..=d`), popping front
+    /// entries from `self.log` once every depth has consumed them.
+    fn step_ready(&mut self, keep_going: &impl Fn() -> bool) {
+        let mut ready_depths = Vec::with_capacity(self.max_depths);
+        while keep_going() {
+            let Some(step_idx) = self.next_ready_group(&mut ready_depths) else {
+                break;
+            };
+            self.step_at(step_idx, &ready_depths);
+            while self.depths.iter().all(|shadow| shadow.cursor > 0) {
+                self.log.pop_front();
+                for shadow in &mut self.depths {
+                    shadow.cursor -= 1;
+                }
+            }
+        }
+    }
+
+    /// Find the lowest complete step index `idx < self.log.len() - 1` that has
+    /// at least one depth at `cursor == idx` with enough foresight to step it,
+    /// populating `ready_depths` with all such depths in ascending order.
+    fn next_ready_group(&self, ready_depths: &mut Vec<usize>) -> Option<usize> {
+        ready_depths.clear();
         if self.log.len() < 2 {
-            return false;
+            return None;
         }
-        let front = self.log.front().expect("at least two steps");
-        if !front.is_decode() {
-            return true;
+        let complete_len = self.log.len() - 1;
+        // Depths maintain non-increasing cursors (`cursor[0] >= ... >= cursor[max_depths - 1]`),
+        // so scanning from deepest to shallowest visits unique cursor positions ascending.
+        let mut prev_idx: Option<usize> = None;
+        for d in (0..self.max_depths).rev() {
+            let idx = self.depths[d].cursor;
+            if idx >= complete_len || prev_idx == Some(idx) {
+                continue;
+            }
+            prev_idx = Some(idx);
+            let step = &self.log[idx];
+            if !step.is_decode() {
+                for (depth, shadow) in self.depths.iter().enumerate() {
+                    if shadow.cursor == idx {
+                        ready_depths.push(depth);
+                    }
+                }
+                if !ready_depths.is_empty() {
+                    return Some(idx);
+                }
+                continue;
+            }
+            let complete_decode_ahead = self
+                .log
+                .iter()
+                .skip(idx + 1)
+                .take(complete_len - (idx + 1))
+                .filter(|behind| behind.is_decode())
+                .count();
+            let any_decode_ahead =
+                complete_decode_ahead > 0 || self.log.back().is_some_and(Behind::is_decode);
+            for (depth, shadow) in self.depths.iter().enumerate() {
+                if shadow.cursor != idx {
+                    continue;
+                }
+                let ready = if depth == 0 {
+                    any_decode_ahead
+                } else {
+                    complete_decode_ahead >= depth
+                };
+                if ready {
+                    ready_depths.push(depth);
+                }
+            }
+            if !ready_depths.is_empty() {
+                return Some(idx);
+            }
         }
-        let complete_decode_ahead = self
-            .log
-            .iter()
-            .skip(1)
-            .take(self.log.len() - 2)
-            .filter(|step| step.is_decode())
-            .count();
-        // `step()` always needs at least one decode step ahead of `front` to
-        // read `next_clock` and compute `emitted = next_clock.since(step.clock)`.
-        complete_decode_ahead >= self.max_depths.saturating_sub(1).max(1)
+        None
     }
 
-    /// Step the front of `self.log` across all depths on true routes.
-    fn step(&mut self) {
-        let step = self.log.pop_front().expect("a ready step");
-        if !step.is_decode() {
-            self.step_prompt(&step);
+    /// Step `self.log[step_idx]` for `ready_depths` on true routes, calibrating
+    /// `self.history` and `self.layers` once on the first visit.
+    fn step_at(&mut self, step_idx: usize, ready_depths: &[usize]) {
+        let calibrate = !self.log[step_idx].calibrated;
+        self.log[step_idx].calibrated = true;
+        if !self.log[step_idx].is_decode() {
+            self.step_prompt_at(step_idx, ready_depths, calibrate);
+            for &depth in ready_depths {
+                self.depths[depth].cursor += 1;
+            }
             return;
         }
 
-        // Collect (first_token, span, Option<log_index>) for this decode step
-        // and the decode steps ahead of it in `self.log`.
-        let decode_indices: Vec<usize> = self
-            .log
-            .iter()
-            .enumerate()
-            .filter(|(_, behind)| behind.is_decode())
-            .map(|(index, _)| index)
+        let complete_len = self.log.len() - 1;
+        let max_d = ready_depths.iter().copied().max().unwrap_or(0);
+        let decode_indices: Vec<usize> = ((step_idx + 1)..self.log.len())
+            .filter(|&index| self.log[index].is_decode())
             .collect();
+        let step_clock = self.log[step_idx].clock;
+        let step_sequence = self.log[step_idx].sequence;
         let next_clock = self.log[decode_indices[0]].clock;
-        let emitted = next_clock.since(step.clock);
+        let emitted = next_clock.since(step_clock);
         assert!(
             emitted.whole() >= 1,
             "decode step {} emitted {emitted:?}, below one token",
-            step.sequence,
+            step_sequence,
         );
 
-        let mut clocks: Vec<(Tokens, Option<usize>)> = Vec::with_capacity(1 + decode_indices.len());
-        clocks.push((step.clock, None));
-        for idx in decode_indices {
-            clocks.push((self.log[idx].clock, Some(idx)));
-        }
-        let spans: Vec<(u64, u64, Option<usize>)> = (0..clocks.len())
-            .map(|i| {
-                let first = clocks[i].0.whole();
-                let span = clocks
-                    .get(i + 1)
-                    .map_or(1, |&(next, _)| next.whole().saturating_sub(first).max(1));
-                (first, span, clocks[i].1)
-            })
-            .collect();
-        let at = spans[0].0;
+        let spans: Vec<(u64, u64, usize)> = if max_d > 0 {
+            let mut clocks: Vec<(Tokens, usize)> = Vec::with_capacity(1 + decode_indices.len());
+            clocks.push((step_clock, step_idx));
+            for idx in decode_indices {
+                clocks.push((self.log[idx].clock, idx));
+            }
+            (0..clocks.len())
+                .map(|i| {
+                    let first = clocks[i].0.whole();
+                    let span = clocks
+                        .get(i + 1)
+                        .map_or(1, |&(next, _)| next.whole().saturating_sub(first).max(1));
+                    (first, span, clocks[i].1)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let at = step_clock.whole();
 
-        // Register the decode step on every depth shadow's clock & turnovers,
-        // and snapshot each depth's (τ, ā) per group once for the step (§3.2).
+        // Register the decode step on every stepped depth shadow's clock &
+        // turnovers, and snapshot each stepped depth's (τ, ā) per group once
+        // for the step (§3.2).
         let group_count = self.depths[0].pools.records.len();
-        let mut step_params: Vec<Vec<(Horizon, f64)>> = Vec::with_capacity(self.max_depths);
-        for shadow in &mut self.depths {
+        let mut step_params: Vec<Vec<(Horizon, f64)>> = Vec::with_capacity(ready_depths.len());
+        for &depth in ready_depths {
+            let shadow = &mut self.depths[depth];
             let mut times = shadow.time.lock();
-            times.register(step.sequence, Advance::Known(emitted));
+            times.register(step_sequence, Advance::Known(emitted));
             let params = (0..group_count)
                 .map(|group| {
                     if shadow.pools.records[group] == 0 {
@@ -636,55 +745,68 @@ impl Shadows {
         }
 
         let mut step_misses = [0u64; DEPTHS];
-        for logged in &step.reads {
+        for logged in &self.log[step_idx].reads {
             let layer = logged.read.layer;
             let group = self.groups[layer];
             let cal_epoch = self.depths[0].time.lock().group_epoch(group);
-            if logged.evidence == Evidence::Decode {
-                let cap = self.depths[0].pools.records[group];
-                let slots = if cap == 0 {
-                    0
-                } else {
-                    self.depths[0].pools.layer_held(layer).max(self.layers[layer].active()).min(cap)
-                };
-                if let Some(rows) = logged.rows.as_deref().filter(|r| r.verifies() && r.row_count() > 1) {
-                    for row in 0..rows.row_count() {
-                        let row_experts = rows.row_experts(row);
-                        self.history.read_decode(layer, logged.read.sequence, &row_experts, slots);
+            if calibrate {
+                if logged.evidence == Evidence::Decode {
+                    let cap = self.depths[0].pools.records[group];
+                    let slots = if cap == 0 {
+                        0
+                    } else {
+                        self.depths[0].pools.layer_held(layer).max(self.layers[layer].active()).min(cap)
+                    };
+                    if let Some(rows) = logged.rows.as_deref().filter(|r| r.verifies() && r.row_count() > 1) {
+                        for row in 0..rows.row_count() {
+                            let row_experts = rows.row_experts(row);
+                            self.history.read_decode(layer, logged.read.sequence, &row_experts, slots);
+                        }
+                    } else {
+                        self.history.read_decode(layer, logged.read.sequence, &logged.read.experts, slots);
                     }
-                } else {
-                    self.history.read_decode(layer, logged.read.sequence, &logged.read.experts, slots);
                 }
+                self.layers[layer].read_shadow(
+                    logged.read.sequence,
+                    &logged.read.experts,
+                    logged.rows.as_deref(),
+                    logged.evidence,
+                    cal_epoch,
+                    &self.history,
+                    layer,
+                );
             }
-            self.layers[layer].read_shadow(
-                logged.read.sequence,
-                &logged.read.experts,
-                logged.rows.as_deref(),
-                logged.evidence,
-                cal_epoch,
-                &self.history,
-                layer,
-            );
 
-            // True routes for tokens `at + 1 .. at + max_depths` at this layer.
-            let truths: Vec<TrueRoute<'_>> = (1..self.max_depths)
+            // True routes for tokens `at + 1 ..= at + max_d` at this layer.
+            let truths: Vec<TrueRoute<'_>> = (1..=max_d)
                 .map_while(|ahead| {
                     let token = at + ahead as u64;
                     let &(first, _, log_idx) = spans
                         .iter()
                         .find(|&&(first, span, _)| token >= first && token < first + span)?;
                     let row_depth = u8::try_from(token - first).expect("row depth fits u8");
-                    let target = match log_idx {
-                        None => logged,
-                        Some(idx) => self.log[idx].reads.iter().find(|r| r.read.layer == layer)?,
+                    let target = if log_idx == step_idx {
+                        logged
+                    } else if log_idx < complete_len {
+                        self.log[log_idx].reads.iter().find(|r| r.read.layer == layer)?
+                    } else {
+                        return None;
                     };
                     target.true_route(row_depth)
                 })
                 .collect();
 
-            let prepared = self.layers[layer].prepare_shadow(&mut self.scratch, &truths, cal_epoch, &self.history, layer);
-            for (depth, shadow) in self.depths.iter_mut().enumerate() {
-                let (horizon, a_bar) = step_params[depth][group];
+            let prepared = self.layers[layer].prepare_shadow(
+                &mut self.scratch,
+                &truths,
+                ready_depths,
+                cal_epoch,
+                &self.history,
+                layer,
+            );
+            for (slot, &depth) in ready_depths.iter().enumerate() {
+                let shadow = &mut self.depths[depth];
+                let (horizon, a_bar) = step_params[slot][group];
                 let lacked = if shadow.pools.records[group] == 0 {
                     logged.read.experts.len() as u64
                 } else {
@@ -704,32 +826,45 @@ impl Shadows {
             }
         }
 
-        for (depth, shadow) in self.depths.iter_mut().enumerate() {
+        for &depth in ready_depths {
+            let shadow = &mut self.depths[depth];
             let epoch = shadow.time.lock().bank_epoch();
             let tally = shadow.missed.count(epoch);
             tally.misses += step_misses[depth];
             tally.tokens += emitted.get();
+            shadow.cursor += 1;
         }
     }
 
-    /// Feed a prompt-only step's reads to calibration and warm pools without
-    /// advancing decode clocks, turnovers, or miss windows (§3.2, §4).
-    fn step_prompt(&mut self, step: &Behind) {
-        for logged in &step.reads {
+    /// Feed a prompt-only step's reads to calibration (once) and warm the
+    /// stepped depths' pools without advancing decode clocks, turnovers, or
+    /// miss windows (§3.2, §4).
+    fn step_prompt_at(&mut self, step_idx: usize, ready_depths: &[usize], calibrate: bool) {
+        for logged in &self.log[step_idx].reads {
             let layer = logged.read.layer;
             let group = self.groups[layer];
             let cal_epoch = self.depths[0].time.lock().group_epoch(group);
-            self.layers[layer].read_shadow(
-                logged.read.sequence,
-                &logged.read.experts,
-                logged.rows.as_deref(),
-                logged.evidence,
+            if calibrate {
+                self.layers[layer].read_shadow(
+                    logged.read.sequence,
+                    &logged.read.experts,
+                    logged.rows.as_deref(),
+                    logged.evidence,
+                    cal_epoch,
+                    &self.history,
+                    layer,
+                );
+            }
+            let prepared = self.layers[layer].prepare_shadow(
+                &mut self.scratch,
+                &[],
+                ready_depths,
                 cal_epoch,
                 &self.history,
                 layer,
             );
-            let prepared = self.layers[layer].prepare_shadow(&mut self.scratch, &[], cal_epoch, &self.history, layer);
-            for (depth, shadow) in self.depths.iter_mut().enumerate() {
+            for &depth in ready_depths {
+                let shadow = &mut self.depths[depth];
                 if shadow.pools.records[group] == 0 {
                     continue;
                 }
@@ -792,9 +927,9 @@ mod tests {
         let r0 = RegimeEpoch::ZERO;
         assert_eq!(shadows.gaps(r0, 0, Tokens::ZERO), [[None; DEPTHS]; 2], "no decode step read yet");
 
-        // Feed a 3-expert cyclic trace on depth 0 alone; shadows run on true
-        // routes at every depth 0..DEPTHS.
-        feed_cycle(&mut shadows, 1..=20, 3, 8);
+        // Feed a 2-expert cyclic trace (fits in the 2-slot pool -> low U_shadow)
+        // on depth 0 alone; shadows run on true routes at every depth 0..DEPTHS.
+        feed_cycle(&mut shadows, 1..=20, 2, 8);
         let initial = shadows.gaps(r0, 0, Tokens::new(10.0));
         assert!(initial[0].iter().all(Option::is_some), "every depth measured: {initial:?}");
         for (depth, gap) in initial[0].iter().enumerate() {
@@ -945,9 +1080,10 @@ mod tests {
         assert_eq!(gaps_r0[1][1].unwrap().delta, gaps_r0[1][4].unwrap().delta);
         assert!(matches!(gaps_r0[1][4].unwrap().delta, Delta::Measured { regime, .. } if regime == r0));
 
-        // Front depth 2 also recorded a delta in r0.
+        // Front depth 2 also recorded a delta in r0, updating shared live_front_delta.
         shadows.executed(false, 2, u4 + 1.0, r0, 0, Tokens::new(10.0));
         assert!(matches!(shadows.gaps(r0, 0, Tokens::new(10.0))[0][2].unwrap().delta, Delta::Measured { .. }));
+        assert!(shadows.live_front_delta(r0, 0).is_some());
 
         // Advancing RegimeEpoch (e.g. tier_complete / policy / link_staging)
         // makes ALL r0 deltas Delta::Unmeasured by construction — no reset needed.
@@ -955,6 +1091,7 @@ mod tests {
         assert_eq!(gaps_r1[1][1].unwrap().delta, Delta::Unmeasured);
         assert_eq!(gaps_r1[1][4].unwrap().delta, Delta::Unmeasured);
         assert_eq!(gaps_r1[0][2].unwrap().delta, Delta::Unmeasured);
+        assert_eq!(shadows.live_front_delta(r1, 0), None);
     }
 
     /// Seeding `Shadows` with the live bank's warm `Pools` (`new_with_pools`)
@@ -1048,5 +1185,63 @@ mod tests {
             .collect();
         shadows.read_log(fed);
         assert!(shadows.misses()[0].is_some());
+    }
+
+    /// Bug 2 regression: shadows step progressively by available foresight
+    /// instead of gating all depths behind `BEHIND = max_depths - 1` (15)
+    /// decode steps. After 2 decode steps (`step 1` complete, `step 2` started)
+    /// `depth 0` is already populated (`shadow_depths >= 1`); each subsequent
+    /// decode step unlocks the next deeper foresight depth until all depths
+    /// have stepped and front log entries pop cleanly.
+    #[test]
+    fn progressive_stepping_populates_depth_zero_after_two_decode_steps() {
+        let mut shadows = Shadows::new(&[8], &[0], &[2]);
+        assert!(shadows.misses().iter().all(Option::is_none));
+
+        // Step 1 alone: still waiting for next decode clock.
+        feed_cycle(&mut shadows, 1..=1, 4, 8);
+        assert!(shadows.misses().iter().all(Option::is_none));
+
+        // Step 2 starts: Step 1 is complete and Step 2 gives `next_clock`, so
+        // `depth 0` steps immediately (`shadow_depths == 1`).
+        feed_cycle(&mut shadows, 2..=2, 4, 8);
+        assert!(shadows.misses()[0].is_some(), "depth 0 must populate after 2 decode steps");
+        assert!(shadows.misses()[1].is_none(), "depth 1 still needs Step 2 complete");
+
+        // Step 3 starts: Step 2 is complete -> `depth 1` steps Step 1 (`shadow_depths == 2`).
+        feed_cycle(&mut shadows, 3..=3, 4, 8);
+        assert!(shadows.misses()[0].is_some());
+        assert!(shadows.misses()[1].is_some(), "depth 1 must populate after 3 decode steps");
+        assert!(shadows.misses()[2].is_none());
+
+        // Step 4 starts -> `depth 2` steps Step 1 (`shadow_depths == 3`).
+        feed_cycle(&mut shadows, 4..=4, 4, 8);
+        assert!(shadows.misses()[2].is_some(), "depth 2 must populate after 4 decode steps");
+
+        // Feed through `DEPTHS + 1`: all depths populated and front steps popped.
+        feed_cycle(&mut shadows, 5..=(DEPTHS as u64 + 2), 4, 8);
+        assert!(shadows.misses().iter().all(Option::is_some), "all depths populated");
+        assert!(shadows.log.len() <= DEPTHS + 1, "log stays bounded: {}", shadows.log.len());
+    }
+
+    /// `reset_verify_delta` clears stale `verify_delta` and advances the
+    /// epoch monotonically without disturbing front deltas.
+    #[test]
+    fn reset_verify_delta_clears_stale_verify_gap_and_advances_epoch() {
+        let mut shadows = Shadows::new(&[8], &[0], &[2]);
+        let r0 = RegimeEpoch::ZERO;
+        feed_cycle(&mut shadows, 1..=5, 4, 8);
+        let u0 = shadows.misses()[0].expect("depth 0");
+        let u1 = shadows.misses()[1].expect("depth 1");
+        shadows.executed(false, 0, u0 + 1.5, r0, 0, Tokens::new(3.0));
+        shadows.executed(true, 1, u1 + 12.0, r0, 0, Tokens::new(3.0));
+        assert!(matches!(shadows.gaps(r0, 0, Tokens::new(3.0))[1][1].unwrap().delta, Delta::Measured { .. }));
+        assert_eq!(shadows.verify_delta_epoch(), 0);
+
+        shadows.reset_verify_delta(1);
+        assert_eq!(shadows.verify_delta_epoch(), 1);
+        let gaps = shadows.gaps(r0, 0, Tokens::new(3.0));
+        assert_eq!(gaps[1][1].unwrap().delta, Delta::Unmeasured, "verify_delta must reset cleanly");
+        assert!(matches!(gaps[0][0].unwrap().delta, Delta::Measured { .. }), "front_delta preserved");
     }
 }

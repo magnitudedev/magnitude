@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises"
+import { access, copyFile, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises"
 import { basename, resolve } from "node:path"
 import { IcnInstallationDeclaration } from "@magnitudedev/icn-protocol"
 import { INFERENCE_PLANNER_BUNDLE, inferenceExecutablePath } from "@magnitudedev/release"
@@ -34,6 +34,7 @@ export interface BuildLocalInferenceOptions {
   readonly diagnostics?: "all" | "errors"
   /** The incremental debug build, or the optimized build a release ships. */
   readonly profile?: InferenceBuildProfile
+  readonly catalogBundle?: string
 }
 
 /**
@@ -44,9 +45,14 @@ export interface BuildLocalInferenceOptions {
 export const buildLocalInference = async ({
   diagnostics = "all",
   profile = "development",
+  catalogBundle,
 }: BuildLocalInferenceOptions = {}): Promise<{ readonly installationPath: string }> => {
   const host = hostById(currentHost())
-  await run(["bun", "run", "catalog:build-bundle"], diagnostics)
+  if (catalogBundle === undefined) {
+    await run(["bun", "run", "catalog:build-bundle"], diagnostics)
+  } else {
+    await access(catalogBundle)
+  }
   console.log(`[dev] Building the ${profile} inference service for ${host.id}...`)
   const build = await buildInferenceBinary({ host, profile, diagnostics })
   const target = resolve(INFERENCE_ROOT, "target")
@@ -56,11 +62,14 @@ export const buildLocalInference = async ({
       await mkdir(resolve(staging, directory), { recursive: true, mode: 0o700 })
     }
     await copyFile(build.binary, resolve(staging, inferenceExecutablePath(host)))
+    for (const source of build.executableLibraries) {
+      await copyFile(source, resolve(staging, "bin", basename(source)))
+    }
     for (const source of [...build.runtimeLibraries, ...build.runtimeNotices]) {
       await copyFile(source, resolve(staging, "runtime", basename(source)))
     }
     await copyFile(
-      resolve(CATALOG_INPUTS, "model-planner-inputs.bundle"),
+      catalogBundle ?? resolve(CATALOG_INPUTS, "model-planner-inputs.bundle"),
       resolve(staging, INFERENCE_PLANNER_BUNDLE),
     )
     await writeFile(
@@ -80,14 +89,27 @@ export const buildLocalInference = async ({
 }
 
 if (import.meta.main) {
-  const result = await buildLocalInference({ profile: process.argv.includes("--release") ? "release" : "development" })
-  if (process.argv.includes("--serve")) {
+  const argumentsAfter = process.argv.slice(2)
+  const catalogBundleAt = argumentsAfter.indexOf("--catalog-bundle")
+  const catalogBundle = catalogBundleAt === -1 ? undefined : argumentsAfter[catalogBundleAt + 1]
+  if (catalogBundleAt !== -1 && (!catalogBundle || catalogBundle.startsWith("-"))) {
+    throw new Error("--catalog-bundle needs the path of a planner bundle")
+  }
+  const result = await buildLocalInference({
+    profile: argumentsAfter.includes("--release") ? "release" : "development",
+    ...(catalogBundle !== undefined ? { catalogBundle: resolve(catalogBundle) } : {}),
+  })
+  if (argumentsAfter.includes("--serve")) {
     const child = Bun.spawn([
       resolve(DEVELOPMENT_INSTALLATION, inferenceExecutablePath(hostById(currentHost()))),
       "serve",
       "--installation",
       result.installationPath,
-      ...process.argv.slice(2).filter((argument) => argument !== "--serve" && argument !== "--release"),
+      ...argumentsAfter.filter((argument, index) =>
+        argument !== "--serve" &&
+        argument !== "--release" &&
+        (catalogBundleAt === -1 || (index !== catalogBundleAt && index !== catalogBundleAt + 1))
+      ),
     ], {
       cwd: INFERENCE_ROOT,
       env: installationEnvironment(DEVELOPMENT_INSTALLATION),

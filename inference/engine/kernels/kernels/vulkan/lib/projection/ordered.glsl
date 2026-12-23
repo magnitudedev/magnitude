@@ -21,23 +21,27 @@
 #endif
 
 #ifdef PROJECTION_SINGLE
-void projection_single_ordered_gemv() {
-    packets_stage_tables();
-    const uint g = PROJECTION_GROUP(gl_WorkGroupID.z);
-    projection_ordered_gemv(PACKETS_W0, PROJECTION_ORDERED_PUBLISH, uint(SEISMIC_CONST_VERIFY_ROWS), projected_input(g), projected_output(g),
-        projected_weight(g), PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,
-        gl_WorkGroupID.x == 0u, PROJECTION_M, PROJECTION_N, PROJECTION_K, gl_WorkGroupID.x);
-    if (gl_WorkGroupID.x == 0u) {
-        PROJECTION_ORDERED_FIRST_TILE()
-    }
-}
+#define projection_single_ordered_gemv()                                                                \
+    do {                                                                                                \
+        packets_stage_tables();                                                                         \
+        const uint _psog_g = PROJECTION_GROUP(gl_WorkGroupID.z);                                        \
+        projection_ordered_gemv(PACKETS_W0, PROJECTION_ORDERED_PUBLISH, uint(SEISMIC_CONST_VERIFY_ROWS),\
+            projected_input(_psog_g), projected_output(_psog_g), projected_weight(_psog_g),             \
+            PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,           \
+            gl_WorkGroupID.x == 0u, PROJECTION_M, PROJECTION_N, PROJECTION_K, gl_WorkGroupID.x);        \
+        if (gl_WorkGroupID.x == 0u) {                                                                   \
+            PROJECTION_ORDERED_FIRST_TILE()                                                             \
+        }                                                                                               \
+    } while (false)
 
-void projection_single_ordered_gemm() {
-    packets_stage_tables();
-    const uint g = PROJECTION_GROUP(gl_WorkGroupID.z);
-    projection_ordered_gemm(PACKETS_W0, projected_rows(g), projected_output(g), projected_weight(g), PROJECTION_M,
-        PROJECTION_N, PROJECTION_K, gl_WorkGroupID.y, gl_WorkGroupID.x);
-}
+#define projection_single_ordered_gemm()                                                                \
+    do {                                                                                                \
+        packets_stage_tables();                                                                         \
+        const uint _psom_g = PROJECTION_GROUP(gl_WorkGroupID.z);                                        \
+        projection_ordered_gemm(PACKETS_W0, projected_rows(_psom_g), projected_output(_psom_g),         \
+            projected_weight(_psom_g), PROJECTION_M, PROJECTION_N, PROJECTION_K,                        \
+            gl_WorkGroupID.y, gl_WorkGroupID.x);                                                        \
+    } while (false)
 #endif
 
 #if SEISMIC_PROJECTION_SEGMENTS
@@ -48,108 +52,227 @@ void projection_single_ordered_gemm() {
 #endif
 
 #define PROJECTION_ORDERED_SEG_GEMV_ALL_STEP(s)                                                         \
-    {                                                                                                   \
-        const uint tiles = (uint(PROJECTION_N##s) + ord_per - 1u) / ord_per;                            \
-        if (tile < tiles) {                                                                             \
-            if (PROJECTION_ZEROED(s))                                                                   \
-                projection_zero_tile(PROJECTION_OUTPUT##s, m, uint(PROJECTION_N##s), 0u, m,             \
-                    tile * ord_per, ord_per);                                                           \
-            else                                                                                        \
-                projection_ordered_gemv(PROJECTION_KIND##s, PROJECTION_ORDERED_PUBLISH, uint(SEISMIC_CONST_VERIFY_ROWS), \
-                    PROJECTION_SEGMENT_INPUT(s), PROJECTION_OUTPUT##s, PROJECTION_WEIGHT##s,            \
-                    PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,   \
-                    gl_WorkGroupID.x == 0u, m, uint(PROJECTION_N##s), PROJECTION_K, tile);              \
-            if (gl_WorkGroupID.x == 0u) { PROJECTION_ORDERED_FIRST_TILE() }                             \
-            return;                                                                                     \
+    if (!_posga_done) {                                                                                 \
+        const uint _posga_tiles = (uint(PROJECTION_N##s) + _posga_ord_per - 1u) / _posga_ord_per;       \
+        if (_posga_tile < _posga_tiles) {                                                               \
+            if (PROJECTION_ZEROED(s)) {                                                                 \
+                projection_zero_tile(PROJECTION_OUTPUT##s, _posga_m, uint(PROJECTION_N##s), 0u,         \
+                    _posga_m, _posga_tile * _posga_ord_per, _posga_ord_per);                            \
+            } else {                                                                                    \
+                _posga_found = true;                                                                    \
+                _posga_kind = PROJECTION_KIND##s;                                                       \
+                _posga_in = PROJECTION_SEGMENT_INPUT(s);                                                \
+                _posga_out = PROJECTION_OUTPUT##s;                                                      \
+                _posga_w = PROJECTION_WEIGHT##s;                                                        \
+                _posga_rows = uint(PROJECTION_N##s);                                                    \
+            }                                                                                           \
+            _posga_done = true;                                                                         \
+        } else {                                                                                        \
+            _posga_tile -= _posga_tiles;                                                                \
         }                                                                                               \
-        tile -= tiles;                                                                                  \
     }
 
-void projection_segmented_ordered_gemv_all() {
-    packets_stage_tables();
-    const uint ord_per = 4u * SEISMIC_TUNE_SIMDGROUPS;
-    const uint m = PROJECTION_M;
-    uint tile = gl_WorkGroupID.x;
-    PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMV_ALL_STEP)
-}
+#define projection_segmented_ordered_gemv_all()                                                         \
+    do {                                                                                                \
+        packets_stage_tables();                                                                         \
+        const uint _posga_ord_per = 4u * SEISMIC_TUNE_SIMDGROUPS;                                       \
+        const uint _posga_m = PROJECTION_M;                                                             \
+        uint _posga_tile = gl_WorkGroupID.x;                                                            \
+        bool _posga_done = false;                                                                       \
+        bool _posga_found = false;                                                                      \
+        int _posga_kind = PROJECTION_KIND0;                                                             \
+        projection_prologue _posga_in;                                                                  \
+        projection_epilogue _posga_out;                                                                 \
+        projection_weights _posga_w;                                                                    \
+        uint _posga_rows = 0u;                                                                          \
+        PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMV_ALL_STEP)                                   \
+        if (_posga_found) {                                                                             \
+            projection_ordered_gemv(_posga_kind, PROJECTION_ORDERED_PUBLISH,                            \
+                uint(SEISMIC_CONST_VERIFY_ROWS), _posga_in, _posga_out, _posga_w,                       \
+                PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,       \
+                gl_WorkGroupID.x == 0u, _posga_m, _posga_rows, PROJECTION_K, _posga_tile);              \
+        }                                                                                               \
+        if (_posga_done && gl_WorkGroupID.x == 0u) {                                                    \
+            PROJECTION_ORDERED_FIRST_TILE()                                                             \
+        }                                                                                               \
+    } while (false)
+
+#if PROJECTION_ANY_ORDERED
+#define PROJECTION_ORDERED_SEG_SET_ORD(s)                                                               \
+            } else if (SEISMIC_SEGMENT_ORDERED_##s != 0) {                                              \
+                _posgm_ord_found = true;                                                                \
+                _posgm_kind = PROJECTION_KIND##s;                                                       \
+                _posgm_in = PROJECTION_SEGMENT_INPUT(s);                                                \
+                _posgm_out = PROJECTION_OUTPUT##s;                                                      \
+                _posgm_w = PROJECTION_WEIGHT##s;                                                        \
+                _posgm_rows = uint(PROJECTION_N##s);
+#else
+#define PROJECTION_ORDERED_SEG_SET_ORD(s)
+#endif
+
+#if PROJECTION_ANY_UNORD_PAIRED
+#define PROJECTION_ORDERED_SEG_SET_PAIRED(s)                                                            \
+            } else if (PROJECTION_PAIRED##s) {                                                          \
+                _posgm_unord_paired = true;                                                             \
+                _posgm_kind = PROJECTION_KIND##s;                                                       \
+                _posgm_partner_kind = PROJECTION_PARTNER_KIND##s;                                       \
+                _posgm_in = PROJECTION_SEGMENT_INPUT(s);                                                \
+                _posgm_out = PROJECTION_OUTPUT##s;                                                      \
+                _posgm_w = PROJECTION_WEIGHT##s;                                                        \
+                _posgm_partner = PROJECTION_PARTNER##s;                                                 \
+                _posgm_rows = uint(PROJECTION_N##s);
+#else
+#define PROJECTION_ORDERED_SEG_SET_PAIRED(s)
+#endif
+
+#if PROJECTION_ANY_UNORD_UNPAIRED
+#define PROJECTION_ORDERED_SEG_SET_UNORD(s)                                                             \
+            } else {                                                                                    \
+                _posgm_unord_found = true;                                                              \
+                _posgm_kind = PROJECTION_KIND##s;                                                       \
+                _posgm_in = PROJECTION_SEGMENT_INPUT(s);                                                \
+                _posgm_out = PROJECTION_OUTPUT##s;                                                      \
+                _posgm_w = PROJECTION_WEIGHT##s;                                                        \
+                _posgm_rows = uint(PROJECTION_N##s);
+#else
+#define PROJECTION_ORDERED_SEG_SET_UNORD(s)
+#endif
 
 #define PROJECTION_ORDERED_SEG_GEMV_MIXED_STEP(s)                                                       \
-    {                                                                                                   \
-        const uint per_s = SEISMIC_SEGMENT_ORDERED_##s != 0 ? ord_per : unord_per;                      \
-        const uint tiles = (uint(PROJECTION_N##s) + per_s - 1u) / per_s;                                \
-        if (tile < tiles) {                                                                             \
+    if (!_posgm_done) {                                                                                 \
+        const uint _posgm_per_s = SEISMIC_SEGMENT_ORDERED_##s != 0 ? _posgm_ord_per : _posgm_unord_per; \
+        const uint _posgm_tiles = (uint(PROJECTION_N##s) + _posgm_per_s - 1u) / _posgm_per_s;           \
+        if (_posgm_tile < _posgm_tiles) {                                                               \
             if (PROJECTION_ZEROED(s)) {                                                                 \
-                projection_zero_tile(PROJECTION_OUTPUT##s, m, uint(PROJECTION_N##s), 0u, m,             \
-                    tile * per_s, per_s);                                                               \
-            } else if (SEISMIC_SEGMENT_ORDERED_##s != 0) {                                              \
-                projection_ordered_gemv(PROJECTION_KIND##s, PROJECTION_ORDERED_PUBLISH,                 \
-                    maxm == 8u ? uint(SEISMIC_CONST_VERIFY_ROWS) : maxm,                                \
-                    PROJECTION_SEGMENT_INPUT(s), PROJECTION_OUTPUT##s, PROJECTION_WEIGHT##s,            \
-                    PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,   \
-                    gl_WorkGroupID.x == 0u, m, uint(PROJECTION_N##s), PROJECTION_K, tile);              \
-            } else {                                                                                    \
-                for (uint row_base = 0u; row_base < m; row_base += maxm) {                              \
-                    const uint slice_m = min(maxm, m - row_base);                                       \
-                    projection_prologue seg_in = PROJECTION_SEGMENT_INPUT(s);                           \
-                    projection_epilogue seg_out = PROJECTION_OUTPUT##s;                                 \
-                    if (row_base != 0u) {                                                               \
-                        seg_in.x = stored_offset(seg_in.x, uint64_t(row_base) * seg_in.x0);             \
-                        seg_out.y = out_offset(seg_out.y, uint64_t(row_base) * seg_out.y0);             \
-                        seg_out.y_f32 = out_offset(seg_out.y_f32, uint64_t(row_base) * seg_out.y0);     \
-                    }                                                                                   \
-                    projection_gemv(PROJECTION_KIND##s, PROJECTION_PARTNER_KIND##s, PROJECTION_PAIRED##s, \
-                        rows, lanes, maxm, SEISMIC_TUNE_STAGE == 1, SEISMIC_TUNE_DECODE == 1,           \
-                        PROJECTION_NORM, seg_in, seg_out, PROJECTION_WEIGHT##s,                         \
-                        PROJECTION_PARTNER##s, slice_m, uint(PROJECTION_N##s), PROJECTION_K, tile);     \
-                    if (row_base + maxm < m)                                                            \
-                        barrier();                                                                      \
-                }                                                                                       \
+                projection_zero_tile(PROJECTION_OUTPUT##s, _posgm_m, uint(PROJECTION_N##s), 0u,         \
+                    _posgm_m, _posgm_tile * _posgm_per_s, _posgm_per_s);                                \
+            PROJECTION_ORDERED_SEG_SET_ORD(s)                                                           \
+            PROJECTION_ORDERED_SEG_SET_PAIRED(s)                                                        \
+            PROJECTION_ORDERED_SEG_SET_UNORD(s)                                                         \
             }                                                                                           \
-            if (gl_WorkGroupID.x == 0u) { PROJECTION_ORDERED_FIRST_TILE() }                             \
-            return;                                                                                     \
+            _posgm_done = true;                                                                         \
+        } else {                                                                                        \
+            _posgm_tile -= _posgm_tiles;                                                                \
         }                                                                                               \
-        tile -= tiles;                                                                                  \
     }
 
-void projection_segmented_ordered_gemv_mixed(const uint maxm, const uint rows, const uint lanes) {
-    packets_stage_tables();
-    const uint ord_per = 4u * SEISMIC_TUNE_SIMDGROUPS;
-    const uint unord_per = projection_gemv_rows(SEISMIC_TUNE_SIMDGROUPS, rows, lanes);
-    const uint m = PROJECTION_M;
-    uint tile = gl_WorkGroupID.x;
-    PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMV_MIXED_STEP)
-}
+#define PROJECTION_ORDERED_SEG_RUN_UNORD(PAIRED_LIT, MAXM_ARG, ROWS_ARG, LANES_ARG)                     \
+    for (uint _posgm_rb = 0u; _posgm_rb < _posgm_m; _posgm_rb += (MAXM_ARG)) {                          \
+        const uint _posgm_sm = min((MAXM_ARG), _posgm_m - _posgm_rb);                                   \
+        projection_prologue _posgm_si = _posgm_in;                                                      \
+        projection_epilogue _posgm_so = _posgm_out;                                                     \
+        if (_posgm_rb != 0u) {                                                                          \
+            _posgm_si.x = stored_offset(_posgm_si.x, uint64_t(_posgm_rb) * _posgm_si.x0);               \
+            _posgm_so.y = out_offset(_posgm_so.y, uint64_t(_posgm_rb) * _posgm_so.y0);                  \
+            _posgm_so.y_f32 = out_offset(_posgm_so.y_f32, uint64_t(_posgm_rb) * _posgm_so.y0);          \
+        }                                                                                               \
+        projection_gemv(_posgm_kind, (PAIRED_LIT) ? _posgm_partner_kind : _posgm_kind, (PAIRED_LIT),    \
+            (ROWS_ARG), (LANES_ARG), (MAXM_ARG), SEISMIC_TUNE_STAGE == 1,                               \
+            SEISMIC_TUNE_DECODE == 1, PROJECTION_NORM, _posgm_si, _posgm_so,                            \
+            _posgm_w, (PAIRED_LIT) ? _posgm_partner : _posgm_w, _posgm_sm, _posgm_rows,                 \
+            PROJECTION_K, _posgm_tile);                                                                 \
+        if (_posgm_rb + (MAXM_ARG) < _posgm_m)                                                          \
+            barrier();                                                                                  \
+    }
+
+#if PROJECTION_ANY_ORDERED
+#define PROJECTION_ORDERED_SEG_DECL_ORD() bool _posgm_ord_found = false;
+#define PROJECTION_ORDERED_SEG_RUN_ORD(MAXM_ARG)                                                        \
+        if (_posgm_ord_found) {                                                                         \
+            projection_ordered_gemv(_posgm_kind, PROJECTION_ORDERED_PUBLISH,                            \
+                ((MAXM_ARG) == 8u ? uint(SEISMIC_CONST_VERIFY_ROWS) : (MAXM_ARG)),                      \
+                _posgm_in, _posgm_out, _posgm_w,                                                        \
+                PROJECTION_ORDERED_PUB_OUT, PROJECTION_ORDERED_PUB_S0, PROJECTION_ORDERED_PUB_S1,       \
+                gl_WorkGroupID.x == 0u, _posgm_m, _posgm_rows, PROJECTION_K, _posgm_tile);              \
+        }
+#else
+#define PROJECTION_ORDERED_SEG_DECL_ORD()
+#define PROJECTION_ORDERED_SEG_RUN_ORD(MAXM_ARG)
+#endif
+
+#if PROJECTION_ANY_UNORD_UNPAIRED
+#define PROJECTION_ORDERED_SEG_DECL_UNORD() bool _posgm_unord_found = false;
+#define PROJECTION_ORDERED_SEG_RUN_UNORD_UNPAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)                        \
+        if (_posgm_unord_found) {                                                                       \
+            PROJECTION_ORDERED_SEG_RUN_UNORD(false, MAXM_ARG, ROWS_ARG, LANES_ARG)                      \
+        }
+#else
+#define PROJECTION_ORDERED_SEG_DECL_UNORD()
+#define PROJECTION_ORDERED_SEG_RUN_UNORD_UNPAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)
+#endif
+
+#if PROJECTION_ANY_UNORD_PAIRED
+#define PROJECTION_ORDERED_SEG_DECL_PAIRED()                                                            \
+        bool _posgm_unord_paired = false;                                                               \
+        int _posgm_partner_kind = PROJECTION_KIND0;                                                     \
+        projection_weights _posgm_partner;
+#define PROJECTION_ORDERED_SEG_RUN_PAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)                                \
+        if (_posgm_unord_paired) { PROJECTION_ORDERED_SEG_RUN_UNORD(true, MAXM_ARG, ROWS_ARG, LANES_ARG) }
+#else
+#define PROJECTION_ORDERED_SEG_DECL_PAIRED()
+#define PROJECTION_ORDERED_SEG_RUN_PAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)
+#endif
+
+#define projection_segmented_ordered_gemv_mixed(MAXM_ARG, ROWS_ARG, LANES_ARG)                          \
+    do {                                                                                                \
+        packets_stage_tables();                                                                         \
+        const uint _posgm_ord_per = 4u * SEISMIC_TUNE_SIMDGROUPS;                                       \
+        const uint _posgm_unord_per = projection_gemv_rows(SEISMIC_TUNE_SIMDGROUPS, (ROWS_ARG), (LANES_ARG));\
+        const uint _posgm_m = PROJECTION_M;                                                             \
+        uint _posgm_tile = gl_WorkGroupID.x;                                                            \
+        bool _posgm_done = false;                                                                       \
+        PROJECTION_ORDERED_SEG_DECL_ORD()                                                               \
+        PROJECTION_ORDERED_SEG_DECL_UNORD()                                                             \
+        PROJECTION_ORDERED_SEG_DECL_PAIRED()                                                            \
+        int _posgm_kind = PROJECTION_KIND0;                                                             \
+        projection_prologue _posgm_in;                                                                  \
+        projection_epilogue _posgm_out;                                                                 \
+        projection_weights _posgm_w;                                                                    \
+        uint _posgm_rows = 0u;                                                                          \
+        PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMV_MIXED_STEP)                                 \
+        PROJECTION_ORDERED_SEG_RUN_ORD(MAXM_ARG)                                                        \
+        PROJECTION_ORDERED_SEG_RUN_UNORD_UNPAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)                        \
+        PROJECTION_ORDERED_SEG_RUN_PAIRED(MAXM_ARG, ROWS_ARG, LANES_ARG)                                \
+        if (_posgm_done && gl_WorkGroupID.x == 0u) {                                                    \
+            PROJECTION_ORDERED_FIRST_TILE()                                                             \
+        }                                                                                               \
+    } while (false)
 
 #define PROJECTION_ORDERED_SEG_GEMM_STEP(s)                                                             \
-    if (!found) {                                                                                       \
-        const uint tiles = (uint(PROJECTION_N##s) + 31u) / 32u;                                         \
-        if (tile < tiles) {                                                                             \
+    if (!_posg_done) {                                                                                  \
+        const uint _posg_tiles = (uint(PROJECTION_N##s) + 31u) / 32u;                                   \
+        if (_posg_tile < _posg_tiles) {                                                                 \
             if (PROJECTION_ZEROED(s)) {                                                                 \
-                projection_zero_tile(PROJECTION_OUTPUT##s, m, uint(PROJECTION_N##s),                    \
-                    gl_WorkGroupID.y * 64u, 64u, tile * 32u, 32u);                                      \
-                return;                                                                                 \
+                projection_zero_tile(PROJECTION_OUTPUT##s, _posg_m, uint(PROJECTION_N##s),              \
+                    gl_WorkGroupID.y * 64u, 64u, _posg_tile * 32u, 32u);                                \
+            } else {                                                                                    \
+                _posg_found = true;                                                                     \
+                _posg_kind = PROJECTION_KIND##s;                                                        \
+                _posg_w = PROJECTION_WEIGHT##s;                                                         \
+                _posg_out = PROJECTION_OUTPUT##s;                                                       \
+                _posg_rows = uint(PROJECTION_N##s);                                                     \
             }                                                                                           \
-            found = true;                                                                               \
-            kind = PROJECTION_KIND##s;                                                                  \
-            w = PROJECTION_WEIGHT##s;                                                                   \
-            out_ = PROJECTION_OUTPUT##s;                                                                \
-            rows = uint(PROJECTION_N##s);                                                               \
+            _posg_done = true;                                                                          \
         } else {                                                                                        \
-            tile -= tiles;                                                                              \
+            _posg_tile -= _posg_tiles;                                                                  \
         }                                                                                               \
     }
 
-void projection_segmented_ordered_gemm() {
-    packets_stage_tables();
-    const uint m = PROJECTION_M;
-    const projection_prologue x = projected_rows(0u);
-    uint tile = gl_WorkGroupID.x;
-    bool found = false;
-    int kind = PROJECTION_KIND0;
-    projection_weights w;
-    projection_epilogue out_;
-    uint rows = 0u;
-    PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMM_STEP)
-    projection_ordered_gemm(kind, x, out_, w, m, rows, PROJECTION_K, gl_WorkGroupID.y, tile);
-}
+#define projection_segmented_ordered_gemm()                                                             \
+    do {                                                                                                \
+        packets_stage_tables();                                                                         \
+        const uint _posg_m = PROJECTION_M;                                                              \
+        const projection_prologue _posg_x = projected_rows(0u);                                         \
+        uint _posg_tile = gl_WorkGroupID.x;                                                             \
+        bool _posg_done = false;                                                                        \
+        bool _posg_found = false;                                                                       \
+        int _posg_kind = PROJECTION_KIND0;                                                              \
+        projection_weights _posg_w;                                                                     \
+        projection_epilogue _posg_out;                                                                  \
+        uint _posg_rows = 0u;                                                                           \
+        PROJECTION_EACH_SEGMENT(PROJECTION_ORDERED_SEG_GEMM_STEP)                                       \
+        if (_posg_found)                                                                                \
+            projection_ordered_gemm(_posg_kind, _posg_x, _posg_out, _posg_w, _posg_m, _posg_rows,       \
+                PROJECTION_K, gl_WorkGroupID.y, _posg_tile);                                            \
+    } while (false)
 #endif

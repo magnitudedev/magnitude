@@ -9,8 +9,7 @@
 #include "lib/projection/operator.h"
 #if defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV) || defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV_ROWS) \
     || defined(SEISMIC_FORMING_STREAM_MIX_UP_GEMV_PAIR) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED) \
-    || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_ROWS) \
-    || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_BATCH)
+    || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR)
 #include "lib/projection/gemv.h"
 #endif
 
@@ -170,8 +169,7 @@ kernel void stream_mix_up_unpacked(PROJECTION_ARGUMENTS, PROJECTION_TILE_ARGUMEN
 }
 #endif
 
-#if defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR) \
-    || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_ROWS) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_BATCH)
+#if defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED) || defined(SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_PAIR)
 #define MIX_UP_COLLAPSED_PORTS                                                  \
     device const uchar *low [[buffer(SEISMIC_BUFFER_LOW)]],                     \
     device const uchar *up_weight [[buffer(SEISMIC_BUFFER_UP_WEIGHT)]],         \
@@ -307,30 +305,9 @@ kernel void stream_mix_up_collapsed_pair(MIX_UP_COLLAPSED_PORTS) {
     mix_up_collapsed<2u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
 }
 #endif
-#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_ROWS
-template <uint MATRIX_FROM>
-kernel void stream_mix_up_collapsed_rows(MIX_UP_COLLAPSED_PORTS) {
-    if (SEISMIC_DIM_M <= 4ul)
-        mix_up_collapsed<4u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
-    else
-        mix_up_collapsed<8u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
-}
-#endif
-#ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSED_BATCH
-template <uint MATRIX_FROM>
-kernel void stream_mix_up_collapsed_batch(MIX_UP_COLLAPSED_PORTS) {
-    if (SEISMIC_DIM_M <= 1ul)
-        mix_up_collapsed<1u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
-    else if (SEISMIC_DIM_M <= 2ul)
-        mix_up_collapsed<2u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
-    else if (SEISMIC_DIM_M <= 4ul)
-        mix_up_collapsed<4u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
-    else
-        mix_up_collapsed<8u>(low, up_weight, hidden, inverse, norm, result_cells, seismic_words, shared, group, sg, lane);
-}
-#endif
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_UP_COLLAPSE
+template <uint MATRIX_FROM>
 kernel void stream_mix_up_collapse(
     device const float *per_stream [[buffer(SEISMIC_BUFFER_SCRATCH_PER_STREAM)]],
     SEISMIC_RESULT_0_PARAM(result_cells),

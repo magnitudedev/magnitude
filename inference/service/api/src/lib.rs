@@ -39,11 +39,11 @@ use magnitude_service_contracts::models::{
 };
 use magnitude_service_contracts::{
     DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
-    HardwareInterconnect, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
-    HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
+    HardwareInterconnect, HardwareMemoryLimits, HardwareMemoryLimitsController, HardwareProvider,
+    HardwareSnapshot, HardwareStoreMemoryLimit, HuggingFaceCredential, HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
     HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
-    HuggingFaceRepositorySnapshot, InventoryError, ModelStoreController, ModelStoreLocation,
-    SetHardwareDevicesRequest, SetModelStoreRequest,
+    HuggingFaceRepositorySnapshot, InventoryError, ModelIdleTimeout, ModelIdleTimeoutController,
+    ModelStoreController, ModelStoreLocation, SetHardwareDevicesRequest, SetModelStoreRequest,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::extensions::Extensions;
@@ -91,7 +91,9 @@ pub struct AppState {
     model_candidates: Option<Arc<dyn ModelCandidates>>,
     hardware: Option<Arc<dyn HardwareProvider>>,
     hardware_devices: Option<Arc<dyn HardwareDeviceController>>,
+    hardware_memory_limits: Option<Arc<dyn HardwareMemoryLimitsController>>,
     model_store: Option<Arc<dyn ModelStoreController>>,
+    model_idle_timeout: Option<Arc<dyn ModelIdleTimeoutController>>,
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
     model_controller: Option<Arc<dyn ModelInstanceController>>,
     identity: ServerIdentity,
@@ -219,7 +221,9 @@ impl AppState {
             model_candidates: None,
             hardware: None,
             hardware_devices: None,
+            hardware_memory_limits: None,
             model_store: None,
+            model_idle_timeout: None,
             hugging_face_catalog: None,
             model_controller: None,
             identity: ServerIdentity::default(),
@@ -266,8 +270,24 @@ impl AppState {
         self
     }
 
+    pub fn with_hardware_memory_limits(
+        mut self,
+        hardware_memory_limits: Arc<dyn HardwareMemoryLimitsController>,
+    ) -> Self {
+        self.hardware_memory_limits = Some(hardware_memory_limits);
+        self
+    }
+
     pub fn with_model_store(mut self, model_store: Arc<dyn ModelStoreController>) -> Self {
         self.model_store = Some(model_store);
+        self
+    }
+
+    pub fn with_model_idle_timeout(
+        mut self,
+        model_idle_timeout: Arc<dyn ModelIdleTimeoutController>,
+    ) -> Self {
+        self.model_idle_timeout = Some(model_idle_timeout);
         self
     }
 
@@ -299,15 +319,23 @@ impl AppState {
 /// The service router: management routes plus the engine's protocol routes
 /// (`magnitude_serving`), both behind the owner capability.
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
-    let mut protected = Router::new()
+    let mut management = Router::new()
         .route("/api/v1/hardware", get(hardware))
         .route(
             "/api/v1/hardware/devices",
             get(get_hardware_devices).put(set_hardware_devices),
         )
         .route(
+            "/api/v1/hardware/memory-limits",
+            get(get_hardware_memory_limits).put(set_hardware_memory_limits),
+        )
+        .route(
             "/api/v1/model-store",
             get(get_model_store).put(set_model_store),
+        )
+        .route(
+            "/api/v1/residency/idle-timeout",
+            get(get_model_idle_timeout).put(set_model_idle_timeout),
         )
         .route("/api/v1/explore", get(get_explore))
         .route(
@@ -380,8 +408,14 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         )
         .route("/v1/models", get(standard_models))
         .route("/openapi.json", get(serve_openapi))
-        .with_state(state.clone())
-        .merge(magnitude_serving::router(serving));
+        .with_state(state.clone());
+    if let Some(shutdown) = state.shutdown.clone() {
+        management = management.route_layer(middleware::from_fn_with_state(
+            shutdown,
+            abort_on_shutdown,
+        ));
+    }
+    let mut protected = management.merge(magnitude_serving::router(serving));
     if let Some(capability) = state.authorization.clone() {
         protected = protected.route_layer(middleware::from_fn_with_state(capability, authorize));
     }
@@ -394,22 +428,26 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         ))
 }
 
-async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
+/// Whether `headers` present `capability` as their bearer credential, compared without
+/// short-circuiting on the first differing byte.
+fn carries_capability(capability: &str, headers: &axum::http::HeaderMap) -> bool {
     let expected = format!("Bearer {capability}");
-    let supplied = request
-        .headers()
+    let supplied = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let matches = supplied.len() == expected.len()
+    supplied.len() == expected.len()
         && supplied
             .bytes()
             .zip(expected.bytes())
             .fold(0_u8, |difference, (left, right)| {
                 difference | (left ^ right)
             })
-            == 0;
-    if matches {
+            == 0
+}
+
+async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
+    if carries_capability(&capability, request.headers()) {
         next.run(request).await
     } else {
         (
@@ -438,12 +476,31 @@ async fn serve_openapi() -> Result<Response, ApiError> {
         .into_response())
 }
 
+async fn wait_for_shutdown(receiver: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|shutdown| *shutdown).await;
+}
+
 async fn shutdown_triggered(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     match shutdown {
-        Some(receiver) => {
-            let _ = receiver.wait_for(|shutdown| *shutdown).await;
-        }
+        Some(receiver) => wait_for_shutdown(receiver).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Abort any in-flight management handler as soon as service shutdown begins so
+/// `axum::serve(...).with_graceful_shutdown(...)` never blocks waiting on a long-running
+/// load, preview, scan, inspection, or network request before `runtime.shutdown()` can run.
+/// SSE handlers additionally wrap their response streams in [`until_shutdown`] so already-open
+/// streams close cleanly once response headers have been sent.
+async fn abort_on_shutdown(
+    State(mut shutdown): State<tokio::sync::watch::Receiver<bool>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown) => ApiError::shutting_down().into_response(),
+        response = next.run(request) => response,
     }
 }
 
@@ -470,10 +527,21 @@ fn until_shutdown<S: futures_util::Stream + Send + 'static>(
 pub struct HealthResponse {
     status: &'static str,
     ready: bool,
-    version: &'static str,
-    api_version: u32,
-    instance_id: String,
-    native_build: String,
+    // The fields below identify the build and instance. They are absent from
+    // an answer that did not carry the owner capability: a peer on the LAN
+    // sees only that the service is up (see `health`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    version: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    api_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    native_build: Option<String>,
 }
 
 pub trait ModelInstanceController: Send + Sync + 'static {
@@ -525,6 +593,21 @@ impl ApiError {
                     param: None,
                     code: "backend_error".to_owned(),
                     retryable: true,
+                },
+            },
+        }
+    }
+
+    fn shutting_down() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: ErrorResponse {
+                error: ApiErrorBody {
+                    message: "server is shutting down".to_owned(),
+                    r#type: "server_error",
+                    param: None,
+                    code: "server_shutting_down".to_owned(),
+                    retryable: false,
                 },
             },
         }
@@ -642,14 +725,25 @@ impl IntoResponse for ApiError {
 #[utoipa::path(get, path = "/health", operation_id = "health", tag = "system", responses(
     (status = 200, description = "ICN is running", body = HealthResponse)
 ))]
-async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+async fn health(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<HealthResponse> {
+    // Liveness is public; who is running is not. Without the owner capability
+    // (when one is configured) the answer carries no build or instance identity,
+    // so a peer on the LAN cannot fingerprint the service. With no capability
+    // configured every route is open and there is no boundary to withhold past.
+    let identified = state
+        .authorization
+        .as_deref()
+        .is_none_or(|capability| carries_capability(capability, &headers));
     Json(HealthResponse {
         status: "ok",
         ready: true,
-        version: env!("CARGO_PKG_VERSION"),
-        api_version: state.identity.api_version,
-        instance_id: state.identity.instance_id,
-        native_build: state.identity.native_build,
+        version: identified.then_some(env!("CARGO_PKG_VERSION")),
+        api_version: identified.then_some(state.identity.api_version),
+        instance_id: identified.then(|| state.identity.instance_id.clone()),
+        native_build: identified.then(|| state.identity.native_build.clone()),
     })
 }
 
@@ -941,6 +1035,50 @@ async fn set_hardware_devices(
         .map_err(ApiError::from_inventory)
 }
 
+#[utoipa::path(get, path = "/api/v1/hardware/memory-limits", operation_id = "getHardwareMemoryLimits", tag = "system", responses(
+    (status = 200, description = "Active RAM and VRAM memory limits on the inference host", body = HardwareMemoryLimits),
+    (status = 500, description = "Memory limits control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.hardware.memory_limits.get", skip_all, err(Debug))]
+async fn get_hardware_memory_limits(
+    State(state): State<AppState>,
+) -> Result<Json<HardwareMemoryLimits>, ApiError> {
+    let controller = state
+        .hardware_memory_limits
+        .as_ref()
+        .ok_or_else(|| ApiError::server("memory limits control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/hardware/memory-limits", operation_id = "setHardwareMemoryLimits", tag = "system",
+    request_body = HardwareMemoryLimits,
+    responses(
+        (status = 200, description = "Updated RAM and VRAM memory limits without restarting", body = HardwareMemoryLimits),
+        (status = 400, description = "Invalid memory limits", body = ErrorResponse),
+        (status = 409, description = "Cannot update memory limits right now", body = ErrorResponse),
+        (status = 500, description = "Failed to update memory limits", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.hardware.memory_limits.set", skip_all, err(Debug))]
+async fn set_hardware_memory_limits(
+    State(state): State<AppState>,
+    Json(request): Json<HardwareMemoryLimits>,
+) -> Result<Json<HardwareMemoryLimits>, ApiError> {
+    let controller = state
+        .hardware_memory_limits
+        .as_ref()
+        .ok_or_else(|| ApiError::server("memory limits control is not configured"))?;
+    controller
+        .set_memory_limits(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
 #[utoipa::path(get, path = "/api/v1/model-store", operation_id = "getModelStore", tag = "system", responses(
     (status = 200, description = "Active Magnitude-owned model store root", body = ModelStoreLocation),
     (status = 500, description = "Model store control unavailable", body = ErrorResponse)
@@ -980,6 +1118,49 @@ async fn set_model_store(
         .ok_or_else(|| ApiError::server("model store control is not configured"))?;
     controller
         .set_root(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/residency/idle-timeout", operation_id = "getModelIdleTimeout", tag = "system", responses(
+    (status = 200, description = "Active idle-unload timeout for resident models", body = ModelIdleTimeout),
+    (status = 500, description = "Idle-unload timeout control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.residency.idle_timeout.get", skip_all, err(Debug))]
+async fn get_model_idle_timeout(
+    State(state): State<AppState>,
+) -> Result<Json<ModelIdleTimeout>, ApiError> {
+    let controller = state
+        .model_idle_timeout
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model idle timeout control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/residency/idle-timeout", operation_id = "setModelIdleTimeout", tag = "system",
+    request_body = ModelIdleTimeout,
+    responses(
+        (status = 200, description = "Updated idle-unload timeout for resident models without restarting", body = ModelIdleTimeout),
+        (status = 400, description = "Invalid idle-unload timeout", body = ErrorResponse),
+        (status = 500, description = "Failed to update idle-unload timeout", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.residency.idle_timeout.set", skip_all, err(Debug))]
+async fn set_model_idle_timeout(
+    State(state): State<AppState>,
+    Json(request): Json<ModelIdleTimeout>,
+) -> Result<Json<ModelIdleTimeout>, ApiError> {
+    let controller = state
+        .model_idle_timeout
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model idle timeout control is not configured"))?;
+    controller
+        .set_idle_timeout(request)
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -1295,7 +1476,7 @@ async fn stream_model_candidate_inspection(
     // the response's own status, as the request/response inspection reports it.
     let stage = tokio::select! {
         biased;
-        () = shutdown_triggered(&mut shutdown) => InspectionStage::Done,
+        () = shutdown_triggered(&mut shutdown) => return Err(ApiError::shutting_down()),
         Some(progress) = receiver.recv() => InspectionStage::Running { first: Some(progress), receiver, inspection },
         result = &mut inspection => match receiver.try_recv() {
             Ok(progress) => InspectionStage::Draining { first: Some(progress), receiver, result },
@@ -1776,8 +1957,12 @@ mod document {
             hardware,
             get_hardware_devices,
             set_hardware_devices,
+            get_hardware_memory_limits,
+            set_hardware_memory_limits,
             get_model_store,
             set_model_store,
+            get_model_idle_timeout,
+            set_model_idle_timeout,
             get_explore,
             local_models_configuration,
             configure_local_models,
@@ -1918,8 +2103,11 @@ mod document {
             DeviceSelectionMode,
             HardwareDeviceSelection,
             SetHardwareDevicesRequest,
+            HardwareMemoryLimits,
+            HardwareStoreMemoryLimit,
             ModelStoreLocation,
-            SetModelStoreRequest
+            SetModelStoreRequest,
+            ModelIdleTimeout
         ))
     )]
     pub(super) struct IcnOpenApi;
@@ -2136,6 +2324,7 @@ fn preserve_typed_request_client_contract(document: &mut OpenApiDocument) {
         "ChatToolCallRequest",
         "ChatToolRequest",
         "CountTokensRequest",
+        "CustomTool",
         "FunctionDefinitionRequest",
         "FunctionNameRequest",
         "FunctionToolChoiceRequest",
@@ -2153,7 +2342,6 @@ fn preserve_typed_request_client_contract(document: &mut OpenApiDocument) {
         "ResponseReasoningInput",
         "ResponseText",
         "StreamOptions",
-        "Tool",
     ];
     let Some(components) = document.components.as_mut() else {
         return;
@@ -2867,12 +3055,39 @@ mod tests {
                 .with_model_controller(Arc::new(StubModelInstanceController))
                 .with_authorization("private-capability"),
         );
-        let health = service
+        // Health stays reachable without the capability, but answers only
+        // liveness: no version, build or instance identity.
+        let public_health = service
             .clone()
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(public_health.status(), StatusCode::OK);
+        let public: Value =
+            serde_json::from_slice(&public_health.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(public, json!({ "status": "ok", "ready": true }));
+
+        // The owner's capability still reads the identity readiness checks compare.
+        let owned_health = service
+            .clone()
+            .oneshot(
+                Request::get("/health")
+                    .header("authorization", "Bearer private-capability")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owned_health.status(), StatusCode::OK);
+        let owned: Value =
+            serde_json::from_slice(&owned_health.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(owned["status"], "ok");
+        assert_eq!(owned["ready"], true);
+        assert_eq!(owned["apiVersion"], API_VERSION);
+        assert_eq!(owned["instanceId"], "embedded");
+        assert_eq!(owned["nativeBuild"], "unknown");
 
         for (method, path) in [
             ("GET", "/api/v1/instances"),
@@ -2922,6 +3137,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The body limit is the router's, not a handler's: a payload one byte past
+    /// [`magnitude_serving::MAX_HTTP_BODY_BYTES`] is refused with `413` before the
+    /// protocol handler decodes it, while a payload of exactly the limit still
+    /// reaches one. Nothing mounts a CORS layer, so no response (or preflight)
+    /// carries its headers.
+    #[tokio::test]
+    async fn oversized_bodies_are_refused_and_no_cors_layer_is_mounted() {
+        let service = test_app(
+            AppState::new().with_model_controller(Arc::new(StubModelInstanceController)),
+        );
+        let post = |body: Vec<u8>| {
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // Exactly the limit reaches the handler, which answers for itself.
+        let mut at_limit = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"padding\":\"".to_vec();
+        at_limit.resize(magnitude_serving::MAX_HTTP_BODY_BYTES - 2, b' ');
+        at_limit.extend_from_slice(b"\"}");
+        assert_eq!(at_limit.len(), magnitude_serving::MAX_HTTP_BODY_BYTES);
+        let reached = service.clone().oneshot(post(at_limit)).await.unwrap();
+        assert_ne!(reached.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // One byte more is refused, as a payload too large rather than as
+        // malformed JSON: the body is a valid request that only the limit rejects.
+        let mut oversized = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"padding\":\"".to_vec();
+        oversized.resize(magnitude_serving::MAX_HTTP_BODY_BYTES - 1, b' ');
+        oversized.extend_from_slice(b"\"}");
+        assert_eq!(oversized.len(), magnitude_serving::MAX_HTTP_BODY_BYTES + 1);
+        let refused = service.clone().oneshot(post(oversized.clone())).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_refused = service
+            .clone()
+            .oneshot(
+                Request::post("/anthropic/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anthropic_refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_body: Value = serde_json::from_slice(
+            &anthropic_refused.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(anthropic_body["error"]["type"], "request_too_large");
+
+        let plain = service
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            plain
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        let preflight = service
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/instances")
+                    .header("origin", "https://example.invalid")
+                    .header("access-control-request-method", "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            preflight
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
     }
 
     use magnitude_service_contracts::models::{
@@ -4037,6 +4331,8 @@ mod tests {
     fn exported_document_declares_every_custom_model_operation() {
         let value = serde_json::to_value(openapi().unwrap()).unwrap();
         for (path, method) in [
+            ("/api/v1/residency/idle-timeout", "get"),
+            ("/api/v1/residency/idle-timeout", "put"),
             ("/api/v1/local-models/configuration", "get"),
             ("/api/v1/local-models/configuration", "put"),
             ("/api/v1/local-models", "get"),
@@ -4072,11 +4368,524 @@ mod tests {
             "CandidateInspection",
             "DrafterCandidate",
             "DrafterWithheldReason",
+            "ModelIdleTimeout",
         ] {
             assert!(
                 schemas[schema].is_object(),
                 "schema {schema} is not exported"
             );
         }
+    }
+
+    struct StubModelIdleTimeout {
+        current: std::sync::Mutex<ModelIdleTimeout>,
+    }
+
+    impl ModelIdleTimeoutController for StubModelIdleTimeout {
+        fn current(&self) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+            let value = *self.current.lock().unwrap();
+            Box::pin(async move { Ok(value) })
+        }
+
+        fn set_idle_timeout(
+            &self,
+            timeout: ModelIdleTimeout,
+        ) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+            *self.current.lock().unwrap() = timeout;
+            Box::pin(async move { Ok(timeout) })
+        }
+    }
+
+    #[tokio::test]
+    async fn model_idle_timeout_endpoints_read_update_and_reject_zero() {
+        let controller = Arc::new(StubModelIdleTimeout {
+            current: std::sync::Mutex::new(ModelIdleTimeout {
+                minutes: std::num::NonZeroU16::new(60),
+            }),
+        });
+        let state = AppState::new()
+            .with_model_idle_timeout(controller)
+            .with_authorization("secret-token");
+
+        let unauth = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/residency/idle-timeout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let initial = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body: Value =
+            serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(initial_body, json!({ "minutes": 60 }));
+
+        let updated = test_app(state.clone())
+            .oneshot(
+                Request::put("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "minutes": null }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated_body: Value =
+            serde_json::from_slice(&updated.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(updated_body, json!({ "minutes": null }));
+
+        let zero = test_app(state)
+            .oneshot(
+                Request::put("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "minutes": 0 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    struct DropSignal(Arc<tokio::sync::Notify>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    struct BlockingModelInstanceController {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    impl ModelInstanceController for BlockingModelInstanceController {
+        fn preview_load(
+            &self,
+            _model_id: String,
+        ) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn ensure_resident(
+            &self,
+            _model_id: String,
+        ) -> BoxFuture<'_, Result<ModelInstance, InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn stop_instance(
+            &self,
+            _instance_id: ModelInstanceId,
+        ) -> BoxFuture<'_, Result<(), InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn instances(&self) -> BoxFuture<'_, Result<ModelInstancesSnapshot, InventoryError>> {
+            Box::pin(async {
+                Ok(ModelInstancesSnapshot {
+                    revision: 0,
+                    instances: Vec::new(),
+                })
+            })
+        }
+
+        fn watch_instances(&self) -> BoxStream<'static, ModelInstancesInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct PendingLocalModels;
+
+    impl LocalModels for PendingLocalModels {
+        fn configuration(&self) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+            Box::pin(async { Ok(LocalModelsConfiguration::default()) })
+        }
+
+        fn configure(
+            &self,
+            configuration: LocalModelsConfiguration,
+        ) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
+            Box::pin(async move { Ok(configuration) })
+        }
+
+        fn list_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+            Box::pin(async {
+                Ok(LocalModelsResponse {
+                    revision: 0,
+                    reconciliation_complete: true,
+                    models: Vec::new(),
+                    hidden: Vec::new(),
+                    unsupported: Vec::new(),
+                })
+            })
+        }
+
+        fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
+            self.list_local()
+        }
+
+        fn remove_local(
+            &self,
+            model_id: &ModelId,
+        ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>> {
+            let model_id = model_id.clone();
+            Box::pin(async move {
+                Ok(LocalModelRemoval {
+                    model_id,
+                    removed: false,
+                    freed_bytes: 0,
+                })
+            })
+        }
+
+        fn prune_drafters(&self) -> BoxFuture<'_, Result<DrafterPruning, InventoryError>> {
+            Box::pin(async {
+                Ok(DrafterPruning {
+                    removed: Vec::new(),
+                    freed_bytes: 0,
+                })
+            })
+        }
+
+        fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct PendingModelDownloads;
+
+    impl ModelDownloads for PendingModelDownloads {
+        fn start(
+            &self,
+            _request: StartModelDownloadRequest,
+        ) -> BoxFuture<'_, Result<StartModelDownloadResponse, InventoryError>> {
+            Box::pin(async { Ok(StartModelDownloadResponse { download: None }) })
+        }
+
+        fn list(&self) -> BoxFuture<'_, Result<ModelDownloadsResponse, InventoryError>> {
+            Box::pin(async {
+                Ok(ModelDownloadsResponse {
+                    downloads: Vec::new(),
+                })
+            })
+        }
+
+        fn cancel(
+            &self,
+            id: &ModelDownloadId,
+        ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+            let id = id.0.clone();
+            Box::pin(async move { Err(InventoryError::NotFound(id)) })
+        }
+
+        fn acknowledge_failure(
+            &self,
+            id: &ModelDownloadId,
+        ) -> BoxFuture<'_, Result<ModelDownload, InventoryError>> {
+            let id = id.0.clone();
+            Box::pin(async move { Err(InventoryError::NotFound(id)) })
+        }
+
+        fn watch(&self) -> BoxStream<'static, ModelDownloadsInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct PendingModelAssessments;
+
+    impl ModelAssessments for PendingModelAssessments {
+        fn snapshot(&self) -> BoxFuture<'_, Result<ModelAssessmentsSnapshot, InventoryError>> {
+            Box::pin(async {
+                Ok(ModelAssessmentsSnapshot {
+                    revision: 0,
+                    environment_id: magnitude_service_contracts::models::AssessmentEnvironmentId(
+                        "test".to_owned(),
+                    ),
+                    models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+                    measurement: magnitude_service_contracts::models::MeasurementState::Measured,
+                })
+            })
+        }
+
+        fn watch(&self) -> BoxStream<'static, ModelAssessmentsInvalidation> {
+            Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct BlockingModelCandidates {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    impl ModelCandidates for BlockingModelCandidates {
+        fn inspect_with_progress(
+            &self,
+            _request: CandidateInspectionRequest,
+            progress: CandidateInspectionProgressSink,
+        ) -> BoxFuture<'_, Result<CandidateInspection, InventoryError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropSignal(dropped);
+                progress.report(CandidateInspectionProgress {
+                    phase: magnitude_service_contracts::models::CandidateInspectionPhase::ReadingHeaders {
+                        completed: 0,
+                        total: 1,
+                    },
+                    versions: Vec::new(),
+                });
+                started.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn drafters(
+            &self,
+            _request: DrafterCandidatesRequest,
+        ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn contexts(
+            &self,
+            _request: ContextCandidatesRequest,
+        ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn assess_candidate(
+            &self,
+            _candidate: ModelCandidate,
+        ) -> BoxFuture<'_, Result<ModelAssessment, InventoryError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_model_instance_aborts_with_503_and_drops_future_on_shutdown() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let controller = Arc::new(BlockingModelInstanceController {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+        let state = AppState::new()
+            .with_shutdown(shutdown_rx)
+            .with_model_controller(controller);
+        let router = test_app(state);
+
+        let started_wait = started.notified();
+        let dropped_wait = dropped.notified();
+        let task = tokio::spawn({
+            let router = router.clone();
+            async move {
+                send(
+                    router,
+                    json_request(
+                        "POST",
+                        "/api/v1/instances",
+                        json!({ "modelId": "hf:test/model/model-q4_k_m.gguf" }),
+                    ),
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), started_wait)
+            .await
+            .expect("ensure_resident must enter before shutdown");
+        shutdown_tx.send_replace(true);
+
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_millis(500), task)
+            .await
+            .expect("in-flight POST /api/v1/instances must abort promptly on shutdown")
+            .expect("handler task must not panic");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "server_shutting_down");
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "server is shutting down");
+        assert!(!ApiError::shutting_down().body.error.retryable);
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), dropped_wait)
+            .await
+            .expect("ensure_resident future must be dropped on shutdown");
+
+        // A request arriving after shutdown is already active must fail immediately with 503
+        // without even entering the controller.
+        let (status, body) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            send(
+                router,
+                json_request(
+                    "POST",
+                    "/api/v1/instances",
+                    json!({ "modelId": "hf:test/model/model-q4_k_m.gguf" }),
+                ),
+            ),
+        )
+        .await
+        .expect("post-shutdown request must return immediately");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "server_shutting_down");
+    }
+
+    #[tokio::test]
+    async fn blocking_management_handlers_abort_with_503_and_drop_futures_on_shutdown() {
+        for request in [
+            Request::post("/api/v1/models/hf:test%2Fmodel%2Fmodel-q4_k_m.gguf/load-plan")
+                .body(Body::empty())
+                .unwrap(),
+            Request::post("/api/v1/instances/instance-1/stop")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let started = Arc::new(tokio::sync::Notify::new());
+            let dropped = Arc::new(tokio::sync::Notify::new());
+            let controller = Arc::new(BlockingModelInstanceController {
+                started: Arc::clone(&started),
+                dropped: Arc::clone(&dropped),
+            });
+            let router = test_app(
+                AppState::new()
+                    .with_shutdown(shutdown_rx)
+                    .with_model_controller(controller),
+            );
+
+            let started_wait = started.notified();
+            let dropped_wait = dropped.notified();
+            let task = tokio::spawn(send(router, request));
+
+            tokio::time::timeout(std::time::Duration::from_millis(500), started_wait)
+                .await
+                .expect("handler must enter before shutdown");
+            shutdown_tx.send_replace(true);
+
+            let (status, body) = tokio::time::timeout(std::time::Duration::from_millis(500), task)
+                .await
+                .expect("blocking handler must abort promptly on shutdown")
+                .expect("handler task must not panic");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["code"], "server_shutting_down");
+
+            tokio::time::timeout(std::time::Duration::from_millis(500), dropped_wait)
+                .await
+                .expect("pending future must be dropped on shutdown");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_streams_terminate_cleanly_on_shutdown() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let controller = Arc::new(BlockingModelInstanceController {
+            started: Arc::new(tokio::sync::Notify::new()),
+            dropped: Arc::new(tokio::sync::Notify::new()),
+        });
+        let inspect_started = Arc::new(tokio::sync::Notify::new());
+        let inspect_dropped = Arc::new(tokio::sync::Notify::new());
+        let candidates = Arc::new(BlockingModelCandidates {
+            started: Arc::clone(&inspect_started),
+            dropped: Arc::clone(&inspect_dropped),
+        });
+        let router = test_app(
+            AppState::new()
+                .with_shutdown(shutdown_rx)
+                .with_model_controller(controller)
+                .with_model_domains(Arc::new(EmptyExplore), Arc::new(PendingLocalModels))
+                .with_model_downloads(Arc::new(PendingModelDownloads))
+                .with_model_assessments(Arc::new(PendingModelAssessments))
+                .with_model_candidates(candidates),
+        );
+
+        let events_response = router
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(events_response.status(), StatusCode::OK);
+        let events_body = tokio::spawn(async move {
+            events_response
+                .into_body()
+                .collect()
+                .await
+                .expect("events SSE stream must close cleanly")
+        });
+
+        let inspect_dropped_wait = inspect_dropped.notified();
+        let inspect_response = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/v1/candidates/inspect/stream",
+                json!({ "_tag": "Local", "path": "/model.gguf" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(inspect_response.status(), StatusCode::OK);
+        let inspect_body = tokio::spawn(async move {
+            inspect_response
+                .into_body()
+                .collect()
+                .await
+                .expect("inspect SSE stream must close cleanly")
+        });
+
+        // Give both SSE tasks a tick to begin polling their underlying streams.
+        tokio::task::yield_now().await;
+        shutdown_tx.send_replace(true);
+
+        tokio::time::timeout(std::time::Duration::from_millis(500), events_body)
+            .await
+            .expect("/api/v1/events SSE stream must terminate promptly on shutdown")
+            .expect("events task must not panic");
+        let inspect_collected =
+            tokio::time::timeout(std::time::Duration::from_millis(500), inspect_body)
+                .await
+                .expect("/api/v1/candidates/inspect/stream must terminate promptly on shutdown")
+                .expect("inspect task must not panic");
+        let inspect_text = String::from_utf8(inspect_collected.to_bytes().to_vec()).unwrap();
+        assert!(inspect_text.contains("ReadingHeaders"));
+        tokio::time::timeout(std::time::Duration::from_millis(500), inspect_dropped_wait)
+            .await
+            .expect("in-flight inspection future must be dropped on shutdown");
     }
 }

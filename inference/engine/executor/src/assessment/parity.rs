@@ -135,6 +135,7 @@ fn unopened(topology: &DeviceTopology) -> Status {
             volumes: Vec::new(),
             executors: topology.executors().iter().map(|executor| executor.id()).collect(),
             grants: Vec::new(),
+            memory_limits: seismic::MemoryLimits::default(),
         },
         runtime: Default::default(),
     }
@@ -1327,6 +1328,7 @@ fn vulkan_and_metal_repeat_prefill_parity_between_sizing_outline_and_native_grap
 
     let make_vulkan = |amd_units, nv_units, fallback_units, shared_bytes| {
         let mut probed = vulkan::Probed::default();
+        let _ = probed.record("float16_arithmetic", seismic::device::ProbeResult::Answer(1));
         let _ = probed.record("cooperative_matrix_f16", seismic::device::ProbeResult::Answer(1));
         DeviceProperties::Vulkan(
             vulkan::describe(
@@ -1545,6 +1547,7 @@ fn vulkan_w7800_radv_deepseek41_and_glm5_next_prefill_arena_fits_allocation_limi
     }
 
     let mut probed = vulkan::Probed::default();
+    let _ = probed.record("float16_arithmetic", seismic::device::ProbeResult::Answer(1));
     let _ = probed.record("cooperative_matrix_f16", seismic::device::ProbeResult::Answer(1));
     let w7800 = DeviceProperties::Vulkan(vulkan::describe(&W7800Radv, &probed).unwrap());
 

@@ -55,8 +55,9 @@ void draft_convolve_residual_norm() {
             squares = seismic_fma_rn(v, v, squares);
         }
     }
-    const float total = reduce_group_sum(squares, 0u);
-    const float inverse = inversesqrt(total / float(width32) + epsilon);
+    float total;
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, total);
+    const float inverse = inversesqrt(seismic_div_rn(total, float(width32)) + epsilon);
     const Stored next_view = out_stored(next_out, next_row_off);
     for (uint col_base = 0u; col_base < width32; col_base += gl_WorkGroupSize.x) {
         const uint col32 = col_base + thread;

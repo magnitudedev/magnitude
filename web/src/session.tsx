@@ -23,6 +23,19 @@ export const useNavigate = () => {
 /** The OS of the machine running Magnitude, for commands the user runs there; `linux` until it is known. */
 export const useServerPlatform = (): string => {
   const client = useAgentClient()
-  const machine = useAtomValue(client.Configuration.GetServerMachine({})).result
+  const query = client.Configuration?.GetServerMachine
+  const machine = useAtomValue(query ? query({}) : unknownMachine).result
   return Result.isSuccess(machine) ? machine.value.platform : "linux"
 }
+
+/** The home folder of the machine running Magnitude, or undefined until known. */
+export const useServerHomeDirectory = (): string | undefined => {
+  const client = useAgentClient()
+  const query = client.Configuration?.GetServerMachine
+  const machine = useAtomValue(query ? query({}) : unknownMachine).result
+  return Result.isSuccess(machine) ? machine.value.homeDirectory : undefined
+}
+
+const unknownMachine: Atom.Atom<{ readonly result: Result.Result<{ readonly platform: string; readonly homeDirectory: string }, unknown> }> = Atom.make({
+  result: Result.initial<{ readonly platform: string; readonly homeDirectory: string }, unknown>(),
+})

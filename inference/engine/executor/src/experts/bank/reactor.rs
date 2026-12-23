@@ -15,12 +15,13 @@
 //!      `DecodeReactor` signals the flight's gates via `FlightMode::signal_zero_dma`
 //!      (propagating any gate-signal failure as a terminal flight error).
 //! 2. On the residual `HOST_WORK` path (`flags != 0`), `routed_stage_host`
-//!    mirrors `front_sources` to `front_sources_host` (ordered before
-//!    `__threadfence_system()` + `st.release.sys`) and publishes
-//!    `ready_ring[slot].ready_gen = g_L`. `DecodeReactor` services Wave 1
-//!    (`land_gate`), waits on `host_done` when bounded multi-wave reuse is
-//!    needed, services Wave 2 (`file_gate`), and retires pending landings ONLY
-//!    after `completed_gen` proves the GPU's final reader has finished.
+//!    mirrors `front_sources` to `front_sources_host` when `FILE_PENDING | CE_DMA`
+//!    is set, writes `READY_RING_STAGE_COUNT` and `READY_RING_FLAGS`, and
+//!    publishes `ready_ring[slot].ready_gen = g_L` after `__threadfence_system()`.
+//!    `DecodeReactor` services Wave 1 (`land_gate`), waits on `host_done` when
+//!    bounded multi-wave reuse is needed, services Wave 2 (`file_gate`), and
+//!    retires pending landings ONLY after `completed_gen` proves the GPU's final
+//!    reader has finished.
 //! 3. On any error, `DecodeReactor` records the error strictly for `g_L`,
 //!    wakes waiters, best-effort unblocks `land_gate` + `file_gate` so the GPU
 //!    compute stream never deadlocks, and keeps affected staging leased until
@@ -35,7 +36,7 @@ use magnitude_kernels::constants::{
     READY_FLAG_CE_DMA, READY_FLAG_CPU_SITED, READY_FLAG_FILE_PENDING, READY_RING_FILE_GATE_ADDR,
     READY_RING_FLAGS, READY_RING_GATE_ADDR, READY_RING_GEN, READY_RING_LAYER, READY_RING_MASK_HITS,
     READY_RING_READY_GEN, READY_RING_ROWS, READY_RING_SEQUENCE, READY_RING_SLOT,
-    READY_RING_STAGE_BASE,
+    READY_RING_STAGE_BASE, READY_RING_STAGE_COUNT,
 };
 use seismic::Device;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -265,6 +266,10 @@ impl DecodeReactor {
     /// Start a persistent zero-switch decode DMA reactor for `device`.
     pub(crate) fn start(device: &Device, transport: Arc<ExpertTransport>) -> Result<Self, String> {
         let gates = FlightGates::new(device)?;
+        Self::start_with_gates(gates, transport)
+    }
+
+    fn start_with_gates(gates: FlightGates, transport: Arc<ExpertTransport>) -> Result<Self, String> {
         let slot_count = transport.decode_source_slot_count().max(1);
         let shared = Arc::new(ReactorShared {
             ring: FlightSlotRing::new(slot_count),
@@ -302,6 +307,7 @@ impl DecodeReactor {
         let worker_shared = Arc::clone(&shared);
         let worker_gates = gates.clone();
         let worker = match seismic::threads::spawn("decode-dma-reactor", move || {
+            seismic_io::waited_on();
             reactor_loop(worker_shared, worker_gates);
         }) {
             Ok(worker) => worker,
@@ -379,25 +385,26 @@ impl DecodeReactor {
         rows: u64,
         mask_hits_back: bool,
         direct_tier: bool,
+        layer_resolved: bool,
     ) -> Result<UnifiedDecodeFlight, String> {
         let stage_base = self.shared.transport.stage_base(group)?;
         if self.shared.closed.load(Ordering::Acquire) {
             return Err("decode reactor closed after terminal fault".to_string());
         }
         // On device-addressable backends (CUDA, `land_gate_dev_addr != 0`),
-        // never queue a new host-gated layer graph with concurrent pre-wait
-        // DAG forks while the previous submitted layer still has an unresolved
-        // `WAIT_VALUE_32` gate on `compute_stream`. Waiting for the previous
-        // flight's final gate (`file_gate` for SplitWave, `land_gate` for
-        // SingleWave) guarantees at most one parked host-gated graph on the
-        // compute stream at a time (making CUDA Hyper-Q auxiliary-queue
-        // deadlock against `dma.transfer` mathematically impossible), while
-        // still launching layer `L+1` while layer `L`'s `DecodeBack` executes
-        // on the GPU (zero inter-layer GPU bubble).
+        // never queue a new layer graph while the previous submitted layer may
+        // still have a host-gated `WAIT_VALUE_32` parked on `dma.transfer` on
+        // `compute_stream` (`prev_needs_pace == true`, i.e. `!direct_tier` CE
+        // DMA or `!layer_resolved` where file misses can occur). When the prior
+        // flight is guaranteed self-gated (`direct_tier && layer_resolved` ->
+        // `!prev_needs_pace`), it never invokes `dma.transfer` and cannot
+        // Hyper-Q deadlock, so layers pipeline freely into the CUDA pushbuffer
+        // without per-layer CPU-GPU synchronization stalls.
+        let needs_pace = !direct_tier || !layer_resolved;
         if self.gates.land_gate_dev_addr != 0 {
-            let (prev_submitted, prev_mask_hits) =
-                self.shared.ring.submitted_with_mask_hits(Ordering::Acquire);
-            if prev_submitted > 0 {
+            let (prev_submitted, prev_mask_hits, prev_needs_pace) =
+                self.shared.ring.submitted_with_flags(Ordering::Acquire);
+            if prev_submitted > 0 && prev_needs_pace {
                 let prev_done = self
                     .gates
                     .completed_gen
@@ -463,7 +470,7 @@ impl DecodeReactor {
                                     let _ = self
                                         .shared
                                         .cv
-                                        .wait_timeout(guard, Duration::from_micros(500))
+                                        .wait_timeout(guard, self.shared.poll_quantum())
                                         .expect("decode reactor state");
                                 }
                             }
@@ -564,7 +571,7 @@ impl DecodeReactor {
                             let _ = self
                                 .shared
                                 .cv
-                                .wait_timeout(guard, Duration::from_micros(500))
+                                .wait_timeout(guard, self.shared.poll_quantum())
                                 .expect("decode reactor state");
                         }
                     }
@@ -582,13 +589,16 @@ impl DecodeReactor {
             .transport
             .mark_unified_decode_sequence(layer, sequence)?;
 
-        self.shared.ring.publish_slot(slot, gen, direct_tier, mask_hits_back);
+        self.shared
+            .ring
+            .publish_slot(slot, gen, direct_tier, mask_hits_back, needs_pace);
         ready_words.store_u64(READY_RING_READY_GEN as usize, 0);
         ready_words.store_u64(READY_RING_GEN as usize, gen);
         ready_words.store(READY_RING_LAYER as usize, layer as i32);
         ready_words.store(READY_RING_ROWS as usize, rows as i32);
         ready_words.store_u64(READY_RING_SEQUENCE as usize, sequence);
         ready_words.store(READY_RING_FLAGS as usize, 0);
+        ready_words.store(READY_RING_STAGE_COUNT as usize, 0);
         ready_words.store(READY_RING_SLOT as usize, slot as i32);
         ready_words.store_u64(READY_RING_GATE_ADDR as usize, self.gates.land_gate_dev_addr);
         ready_words.store_u64(
@@ -609,6 +619,7 @@ impl DecodeReactor {
             back_sources,
             file_sources,
             ready_slot,
+            front_done: self.gates.front_done.clone(),
             land_gate: self.gates.land_gate.clone(),
             host_done: self.gates.host_done.clone(),
             file_gate: self.gates.file_gate.clone(),
@@ -969,6 +980,15 @@ fn retire_completed_landings(shared: &ReactorShared, retired: Vec<DecodeLanding>
     retire_landings(shared, retired, true);
 }
 
+fn query_front_done(gates: &FlightGates, gen: u64) -> Result<bool, String> {
+    match &gates.front_done {
+        Some(front_done) => front_done
+            .reached(gen)
+            .map_err(|err| format!("front_done timeline query failed for gen {gen}: {err}")),
+        None => Ok(true),
+    }
+}
+
 fn reactor_loop(shared: Arc<ReactorShared>, gates: FlightGates) {
     reactor_loop_with(
         shared,
@@ -1176,6 +1196,18 @@ fn reactor_loop_with_retire(
             shared.cv.notify_all();
             continue;
         }
+        // On boundary-parked backends (Vulkan, `gates.front_done.is_some()`),
+        // `routed_stage_host`'s `gl_ScopeDevice` barrier does NOT flush GPU L2
+        // to host RAM; only `DecodeFront`'s trailing `SHADER_WRITE -> HOST_READ`
+        // barrier + `front_done` timeline signal proves `ready_slot`,
+        // `front_sources_host`, and `file` are host-visible (#663).
+        let front_ready = match query_front_done(&gates, cursor) {
+            Ok(ready) => ready,
+            Err(err) => {
+                record_terminal_progress_fault(&shared, &gates, cursor, submitted_now, err);
+                break;
+            }
+        };
         let slot = ((cursor - 1) as usize) % slot_count;
         let ready_words = match shared.transport.decode_ready_slot_words(slot) {
             Ok(w) => w,
@@ -1184,10 +1216,15 @@ fn reactor_loop_with_retire(
                 break;
             }
         };
-        let ready_gen = ready_words.load_u64(READY_RING_READY_GEN as usize);
-        std::sync::atomic::fence(Ordering::Acquire);
+        let ready_gen = if front_ready {
+            let gen = ready_words.load_u64(READY_RING_READY_GEN as usize);
+            std::sync::atomic::fence(Ordering::Acquire);
+            gen
+        } else {
+            0
+        };
 
-        if ready_gen == cursor {
+        if front_ready && ready_gen == cursor {
             if let Some(started) = wait_started.take() {
                 shared.observe_layer_compute(started.elapsed());
             }
@@ -1198,18 +1235,32 @@ fn reactor_loop_with_retire(
             let mask_hits_back = ready_words.load(READY_RING_MASK_HITS as usize) != 0;
             let mode = FlightMode::from_mask_hits_back(mask_hits_back);
             let flags = ready_words.load(READY_RING_FLAGS as usize);
+            let direct_tier = shared.ring.slot_direct_tier(slot);
+            let stage_count = ready_words.load(READY_RING_STAGE_COUNT as usize);
             let needs_dma_or_file = (flags
                 & ((READY_FLAG_FILE_PENDING | READY_FLAG_CE_DMA) as i32))
                 != 0;
             if !needs_dma_or_file {
+                let staged_n = validate_sm_stage_count(stage_count, direct_tier, layer);
                 // Fast path when `routed_stage_host` already classified all
-                // GPU-executed misses as VRAM hits or SM-staged: wake the CPU
-                // site noticer if inline CPU-sited experts were emitted, then
-                // open this mode's gate(s) with zero DMA — propagating any
-                // gate signal error as a terminal flight error.
-                if (flags & (READY_FLAG_CPU_SITED as i32)) != 0 {
+                // GPU-executed misses as VRAM hits, direct-tier zero-copy
+                // reads, or SM-staged: wake the CPU site noticer if inline
+                // CPU-sited experts were emitted, expose the completed
+                // `DecodeFront` boundary on boundary-parked backends (Vulkan,
+                // `land_gate_dev_addr == 0`) BEFORE releasing `land_gate` so
+                // `Prefetch::read_rings` observes `decode_front_visible`
+                // strictly before any subsequent layer can enter, then open
+                // this mode's gate(s) with zero DMA — propagating any gate
+                // signal error as a terminal flight error.
+                let cpu_sited = (flags & (READY_FLAG_CPU_SITED as i32)) != 0;
+                if cpu_sited || gates.land_gate_dev_addr == 0 {
                     if let Some(bank) = shared.bank.get().and_then(Weak::upgrade) {
-                        bank.wake_site_noticer();
+                        if cpu_sited {
+                            bank.wake_site_noticer();
+                        }
+                        if gates.land_gate_dev_addr == 0 {
+                            bank.mark_decode_front_visible_if_kept(layer, sequence);
+                        }
                     }
                 }
                 if let Err(err) = mode.signal_zero_dma(&gates, cursor) {
@@ -1226,14 +1277,7 @@ fn reactor_loop_with_retire(
                 }
                 let now = Instant::now();
                 add_tl(8, 1);
-                // Only `s_flags != 0` guarantees `routed_stage_host` mirrored
-                // `front_sources` to `front_sources_host` on this slot; on
-                // `flags == 0` (e.g. Vulkan empty-stage path), `front_sources_host`
-                // holds the previous flight's words.
-                if flags != 0 {
-                    let staged_n = shared.transport.count_unique_host_ram_front(slot, layer, rows);
-                    add_tl(9, staged_n);
-                }
+                add_tl(9, staged_n);
                 self_gated_start_at = if layer == 0 {
                     if let Some(t_comp) = prev_completed_at {
                         let gap_ns = now.saturating_duration_since(t_comp).as_nanos().min(u64::MAX as u128) as u64;
@@ -1256,6 +1300,10 @@ fn reactor_loop_with_retire(
                 shared.cv.notify_all();
                 continue;
             }
+            assert_eq!(
+                stage_count, 0,
+                "HOST_WORK flight (flags={flags:#x}) published non-zero SM stage_count ({stage_count}) on layer {layer}"
+            );
             let had_file = (flags & (READY_FLAG_FILE_PENDING as i32)) != 0;
             if let Some(t_comp) = prev_completed_at {
                 let gap_ns = wait_start.saturating_duration_since(t_comp).as_nanos().min(u64::MAX as u128) as u64;
@@ -1293,7 +1341,6 @@ fn reactor_loop_with_retire(
                     shared.take_completed_landings_locked(&mut state, done_now)
                 };
                 shared.phase.store(3, Ordering::Release);
-                let direct_tier = shared.ring.slot_direct_tier(slot);
                 let landing = bank.land_decode_misses_unified(
                     layer,
                     sequence,
@@ -1448,6 +1495,25 @@ fn reactor_loop_with_retire(
     }
 }
 
+/// Validate `READY_RING_STAGE_COUNT` published by `routed_stage_host` on a
+/// zero-DMA flight:
+/// - Under `direct_tier`, host-RAM misses are read zero-copy directly from
+///   mapped `tier_*`, so `stage_count` must be `0`.
+/// - Under SM staging (`!direct_tier`), `stage_count` must lie within
+///   `0..=DECODE_STAGE_SLOTS_MAX`.
+fn validate_sm_stage_count(stage_count: i32, direct_tier: bool, layer: usize) -> u64 {
+    const CAP: i32 = magnitude_cost_model::DECODE_STAGE_SLOTS_MAX as i32;
+    assert!(
+        !direct_tier || stage_count == 0,
+        "direct-tier flight published non-zero SM stage_count ({stage_count}) on layer {layer}"
+    );
+    assert!(
+        (0..=CAP).contains(&stage_count),
+        "SM host-RAM stage_count ({stage_count}) out of bounds 0..={CAP} on layer {layer}"
+    );
+    stage_count as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1520,7 +1586,7 @@ mod tests {
 
         // Reserve gen 1, then cancel it (simulating bind/attach/flush failure).
         let (gen1, slot1) = reactor.shared.ring.allocate_generation();
-        reactor.shared.ring.publish_slot(slot1, gen1, false, false);
+        reactor.shared.ring.publish_slot(slot1, gen1, false, false, true);
         reactor.cancel_flight(gen1);
         assert_eq!(reactor.shared.ring.prev_gen_in_slot(0), 0);
         assert_eq!(reactor.shared.ring.submitted(Ordering::Acquire), 0);
@@ -1632,7 +1698,7 @@ mod tests {
         );
 
         // `stage_base(0)` fails before allocating a generation.
-        assert!(reactor.prepare_flight(0, 0, 1, 1, false, false).is_err());
+        assert!(reactor.prepare_flight(0, 0, 1, 1, false, false, false).is_err());
         assert_eq!(reactor.shared.ring.next_gen_peek(), 1);
         assert_eq!(reactor.shared.ring.prev_gen_in_slot(0), 0);
         assert_eq!(reactor.shared.ring.submitted(Ordering::Acquire), 0);
@@ -1873,7 +1939,7 @@ mod tests {
             "late commit_flight after terminal fault must signal file_gate through gen3"
         );
         assert!(
-            reactor.prepare_flight(0, 0, 1, 1, false, false).is_err(),
+            reactor.prepare_flight(0, 0, 1, 1, false, false, false).is_err(),
             "faulted reactor must reject new flights"
         );
     }
@@ -2733,16 +2799,39 @@ mod tests {
         };
 
         // Explicit `direct_tier = false` is preserved even when `!mask_hits_back`.
-        let f1 = reactor.prepare_flight(0, 0, 1, 1, false, false).unwrap();
+        let f1 = reactor.prepare_flight(0, 0, 1, 1, false, false, false).unwrap();
         assert_eq!(f1.gen, 1);
         assert!(!reactor.shared.ring.slot_direct_tier(0));
         reactor.cancel_flight(f1.gen);
 
         // Explicit `direct_tier = true` is preserved even when `mask_hits_back = true`.
-        let f2 = reactor.prepare_flight(0, 0, 2, 1, true, true).unwrap();
+        let f2 = reactor.prepare_flight(0, 0, 2, 1, true, true, true).unwrap();
         assert_eq!(f2.gen, 2);
         assert!(reactor.shared.ring.slot_direct_tier(1));
         reactor.cancel_flight(f2.gen);
+
+        // Self-gated direct-tier resolved flights (`direct_tier = true, layer_resolved = true`)
+        // set `needs_pace = false` so the next layer pipelines without blocking on `prev_gate`,
+        // even on a device-addressable backend (`land_gate_dev_addr != 0`).
+        let mut device_gates = reactor.gates.clone();
+        device_gates.land_gate_dev_addr = 0x1000;
+        let device_reactor = DecodeReactor {
+            gates: device_gates,
+            shared: Arc::clone(&reactor.shared),
+            worker: None,
+            release_worker: None,
+        };
+        let f3 = device_reactor
+            .prepare_flight(0, 0, 3, 1, false, true, true)
+            .expect("self-gated layer 0");
+        device_reactor.commit_flight(f3.gen);
+        // Without signalling `land_gate(f3.gen)`, preparing the next layer MUST
+        // return immediately because `f3` had `needs_pace == false`.
+        let f4 = device_reactor
+            .prepare_flight(0, 0, 3, 1, false, true, true)
+            .expect("self-gated layer 1 must pipeline without blocking on prior land_gate");
+        assert_eq!(f4.gen, f3.gen + 1);
+        device_reactor.cancel_flight(f4.gen);
     }
 
     #[test]
@@ -3056,7 +3145,7 @@ mod tests {
             "unprepared sequence must not authorize gpu_repack"
         );
         let flight1 = reactor
-            .prepare_flight(0, 0, 10, 1, false, false)
+            .prepare_flight(0, 0, 10, 1, false, false, false)
             .expect("prepare_flight seq 10");
         assert!(
             transport.has_gpu_repack(0, 0, 10),
@@ -3069,7 +3158,7 @@ mod tests {
         );
 
         let flight2 = reactor
-            .prepare_flight(0, 0, 11, 1, false, false)
+            .prepare_flight(0, 0, 11, 1, false, false, false)
             .expect("prepare_flight seq 11");
         assert!(transport.has_gpu_repack(0, 0, 11));
         reactor.fail_flights(flight2.gen, "injected terminal fault");
@@ -3078,7 +3167,7 @@ mod tests {
             "terminal close must revoke all unified decode authorizations"
         );
         assert!(
-            reactor.prepare_flight(0, 0, 12, 1, false, false).is_err(),
+            reactor.prepare_flight(0, 0, 12, 1, false, false, false).is_err(),
             "prepare_flight after terminal close must fail"
         );
     }
@@ -3224,5 +3313,161 @@ mod tests {
                 "cycle {cycle}: host_stores must drop so Records(0) pool closes"
             );
         }
+    }
+
+    #[test]
+    fn validate_sm_stage_count_enforces_direct_tier_and_abi_cap() {
+        let cap = magnitude_cost_model::DECODE_STAGE_SLOTS_MAX as i32;
+        assert_eq!(validate_sm_stage_count(0, true, 0), 0);
+        assert_eq!(validate_sm_stage_count(0, false, 0), 0);
+        assert_eq!(validate_sm_stage_count(cap, false, 0), cap as u64);
+
+        assert!(
+            std::panic::catch_unwind(|| validate_sm_stage_count(1, true, 0)).is_err(),
+            "direct_tier flight must reject non-zero SM stage_count"
+        );
+        assert!(
+            std::panic::catch_unwind(|| validate_sm_stage_count(cap + 1, false, 0)).is_err(),
+            "SM stage_count exceeding DECODE_STAGE_SLOTS_MAX must panic"
+        );
+        assert!(
+            std::panic::catch_unwind(|| validate_sm_stage_count(-1, false, 0)).is_err(),
+            "negative SM stage_count must panic"
+        );
+    }
+
+    /// Regression test for live RTX 3060 `qwen3.8-flash-next` crash:
+    /// a multi-row verify pass (`rows = 9, K = 10` -> 90 choices) on a
+    /// `direct_tier = true` layer with `> DECODE_STAGE_SLOTS_MAX (64)` unique
+    /// host-RAM misses and inline CPU-sited work (`READY_FLAG_CPU_SITED`,
+    /// `READY_RING_STAGE_COUNT = 0`) must settle cleanly through `DecodeReactor`
+    /// without panicking or misattributing direct-tier reads as SM-staged, and
+    /// a non-direct SM-stage flight with `READY_RING_STAGE_COUNT = 5` must also
+    /// settle cleanly.
+    #[test]
+    fn direct_tier_cpu_sited_flight_with_over_64_unique_host_ram_misses_settles_without_panic() {
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            seismic::BackendName::Cpu,
+        )
+        .unwrap();
+        let (transport, _file, _events) = crate::experts::transport::make_decode_dma_transport(10, 9);
+        let reactor = DecodeReactor::start(&device, Arc::clone(&transport)).expect("start reactor");
+
+        // Flight 1: `direct_tier = true`, `rows = 9, K = 10`, 75 unique host-RAM
+        // records (`-2 ..= -76` > DECODE_STAGE_SLOTS_MAX = 64), CPU-sited, no file miss.
+        let f1 = reactor
+            .prepare_flight(0, 0, 1, 9, false, true, false)
+            .expect("prepare direct_tier flight");
+        let slot1 = reactor.shared.ring.slot_for(f1.gen);
+        let front1 = transport.front_sources_words(slot1);
+        for c in 0..90usize {
+            let word = if c < 75 { -2 - (c as i32) } else { (c - 75) as i32 };
+            front1.store(c, word);
+        }
+        let ready1 = transport.decode_ready_slot_words(slot1).expect("ready1");
+        ready1.store(READY_RING_FLAGS as usize, READY_FLAG_CPU_SITED as i32);
+        ready1.store(READY_RING_STAGE_COUNT as usize, 0);
+        std::sync::atomic::fence(Ordering::Release);
+        ready1.store_u64(READY_RING_READY_GEN as usize, f1.gen);
+        reactor.commit_flight(f1.gen);
+
+        reactor
+            .drain_through(f1.gen)
+            .expect("direct_tier flight with >64 unique host-RAM records must settle cleanly");
+        assert!(
+            f1.land_gate.signalled(f1.gen).expect("land_gate query"),
+            "zero-DMA SingleWave direct_tier CPU-sited flight must signal land_gate"
+        );
+        f1.completed_gen.reach(f1.gen).expect("reach f1");
+
+        // Flight 2: `direct_tier = false`, SplitWave SM-staged zero-DMA flight with
+        // `flags = 0` (Vulkan zero-flag path) and `stage_count = 5`.
+        let f2 = reactor
+            .prepare_flight(0, 0, 2, 2, true, false, false)
+            .expect("prepare SM-stage flight");
+        let slot2 = reactor.shared.ring.slot_for(f2.gen);
+        let ready2 = transport.decode_ready_slot_words(slot2).expect("ready2");
+        ready2.store(READY_RING_FLAGS as usize, 0);
+        ready2.store(READY_RING_STAGE_COUNT as usize, 5);
+        std::sync::atomic::fence(Ordering::Release);
+        ready2.store_u64(READY_RING_READY_GEN as usize, f2.gen);
+        reactor.commit_flight(f2.gen);
+
+        reactor
+            .drain_through(f2.gen)
+            .expect("non-direct SM-stage flight with stage_count=5 must settle cleanly");
+        assert!(f2.land_gate.signalled(f2.gen).expect("land_gate query"));
+        assert!(
+            f2.file_gate.signalled(f2.gen).expect("file_gate query"),
+            "zero-DMA SplitWave SM-stage flight must signal file_gate"
+        );
+        f2.completed_gen.reach(f2.gen).expect("reach f2");
+    }
+
+    /// Regression test for Issue #663 (AMD Vulkan discrete unified decode):
+    /// on boundary-parked backends (`gates.front_done.is_some()`), `DecodeReactor`
+    /// MUST NOT consume `ready_slot` or signal `land_gate` while `front_done`
+    /// has not yet reached `cursor`, even if `READY_RING_READY_GEN` has already
+    /// landed in host memory ahead of unflushed GPU L2 lines (`front_sources_host`,
+    /// `READY_RING_FLAGS`, `READY_RING_STAGE_COUNT`, `file`). Only once
+    /// `front_done` reaches `cursor` (after `DecodeFront`'s trailing
+    /// `SHADER_WRITE -> HOST_READ` barrier) may the flight settle.
+    #[test]
+    fn boundary_parked_front_done_gates_ready_slot_until_decode_front_completes() {
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).unwrap(),
+            seismic::BackendName::Cpu,
+        )
+        .unwrap();
+        let (transport, _file, _events) = crate::experts::transport::make_decode_dma_transport(8, 2);
+        let gates = FlightGates::with_front_done(&device).expect("boundary-parked gates");
+        let reactor = DecodeReactor::start_with_gates(gates, Arc::clone(&transport))
+            .expect("start boundary-parked reactor");
+
+        let f1 = reactor
+            .prepare_flight(0, 0, 1, 2, true, false, false)
+            .expect("prepare flight");
+        let front_done = f1
+            .front_done
+            .as_ref()
+            .expect("boundary-parked flight carries front_done")
+            .clone();
+        let slot1 = reactor.shared.ring.slot_for(f1.gen);
+        let ready1 = transport.decode_ready_slot_words(slot1).expect("ready1");
+
+        // Simulate AMD RDNA2 PCIe reordering: `READY_RING_READY_GEN` lands in
+        // host memory BEFORE `front_done` signals (while `READY_RING_STAGE_COUNT`
+        // still carries an out-of-range/stale value in unflushed GPU L2).
+        ready1.store(READY_RING_FLAGS as usize, 0);
+        ready1.store(READY_RING_STAGE_COUNT as usize, -999);
+        std::sync::atomic::fence(Ordering::Release);
+        ready1.store_u64(READY_RING_READY_GEN as usize, f1.gen);
+        reactor.commit_flight(f1.gen);
+
+        // Give the reactor thread multiple poll cycles; it must remain gated on
+        // `front_done` and neither panic on stale `stage_count` nor signal gates.
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !f1.land_gate.signalled(f1.gen).expect("land_gate query"),
+            "DecodeReactor must not observe ready_slot or open land_gate before front_done reaches gen"
+        );
+        assert!(
+            !f1.file_gate.signalled(f1.gen).expect("file_gate query"),
+            "DecodeReactor must not open file_gate before front_done reaches gen"
+        );
+
+        // Now flush the coherent descriptor words and signal `front_done` as
+        // `DecodeFront`'s `vkQueueSubmit2` does after `SHADER_WRITE -> HOST_READ`.
+        ready1.store(READY_RING_STAGE_COUNT as usize, 3);
+        std::sync::atomic::fence(Ordering::Release);
+        front_done.reach(f1.gen).expect("signal front_done");
+
+        reactor
+            .drain_through(f1.gen)
+            .expect("flight must settle cleanly once front_done reaches gen");
+        assert!(f1.land_gate.signalled(f1.gen).expect("land_gate query"));
+        assert!(f1.file_gate.signalled(f1.gen).expect("file_gate query"));
+        f1.completed_gen.reach(f1.gen).expect("reach f1");
     }
 }

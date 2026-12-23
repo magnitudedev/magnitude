@@ -1368,10 +1368,9 @@ mod tests {
         // If no range is tunable and legality never differs, all cuts collapse to a single range.
         assert!(prune_untunable_cuts(&ranges, &[false, false, false, false, false], &same).is_empty());
 
-        // Real kernel: CUDA bf16 dense_expand with OPERAND fixed to 0 has
-        // INT8=0 forced by bf16, leaving O=17..65 with <= 1 configuration.
-        // row_cuts merges 17..65 into 65.. instead of splitting out a dead
-        // Census-only unit.
+        // Real kernel: CUDA bf16 dense_expand admits per-32 W8A8 s8 IMMA
+        // (`INT8 in [0, 1]` via `dense_bytes(W) == 2`), so with only
+        // `OPERAND=0` fixed `O=17..65` remains tunable and keeps the cut at 65.
         let bf16 = Element::bf16();
         let expand = magnitude_kernels::dense_expand::native_entry_with(
             magnitude_kernels::dense_expand::Elements {
@@ -1395,10 +1394,41 @@ mod tests {
             .with_static("US", 0)
             .with_static("LB", 0)
             .with_param("OPERAND", 0);
-        let cuts = row_cuts(&cuda_expand, &cuda_statics, "O", &EVERY_ROW, &points(512));
+        let tunable_cuts = row_cuts(&cuda_expand, &cuda_statics, "O", &EVERY_ROW, &points(512));
+        assert_eq!(tunable_cuts, vec![2, 9, 17, 65]);
+
+        // Once `INT8=0` is also fixed (or when the weight format itself forces
+        // `INT8=0`, such as F32 weights where `dense_bytes(W) == 4` alongside
+        // `OPERAND=0`), `O=17..65` has <= 1 configuration and `row_cuts` merges
+        // `17..65` into `65..` instead of splitting out a dead Census-only unit.
+        let fixed_int8_statics = cuda_statics.clone().with_param("INT8", 0);
+        let cuts = row_cuts(&cuda_expand, &fixed_int8_statics, "O", &EVERY_ROW, &points(512));
         assert_eq!(cuts, vec![2, 9, 17]);
         assert_eq!(
             row_ranges(EVERY_ROW, &cuts, &points(512)),
+            vec![1..2, 2..9, 9..17, 17..u64::MAX]
+        );
+
+        let f32_expand = magnitude_kernels::dense_expand::native_entry_with(
+            magnitude_kernels::dense_expand::Elements {
+                NW: bf16,
+                GW: Element::f32(),
+                UW: Element::f32(),
+                A: bf16,
+            },
+        );
+        let cuda_f32_expand =
+            seismic::generated::native_implementation_at::<magnitude_kernels::dense_expand::Entry>(
+                seismic::BackendName::Cuda,
+                f32_expand.elements(),
+            )
+            .unwrap()
+            .unwrap()
+            .at_device(&seismic::device::BackendFloor(seismic::BackendName::Cuda));
+        let f32_cuts = row_cuts(&cuda_f32_expand, &cuda_statics, "O", &EVERY_ROW, &points(512));
+        assert_eq!(f32_cuts, vec![2, 9, 17]);
+        assert_eq!(
+            row_ranges(EVERY_ROW, &f32_cuts, &points(512)),
             vec![1..2, 2..9, 9..17, 17..u64::MAX]
         );
     }

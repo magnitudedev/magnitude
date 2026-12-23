@@ -31,8 +31,8 @@ use seismic::Argument;
 use crate::{DenseScales, RoutedBinding, ScalableWeight, SublayerTail};
 use magnitude_family_contracts::{
     ActivationFunction, Decoder, ExpertSelection, FeedForwardUp, GluLimit, Operator, OutputForm,
-    RouteNormalization, RoutedFfn, RouterInput, ScoreFunction, SharedExpert, SharedExpertGate,
-    WeightKind,
+    RouteNormalization, RoutedFfn, RouterBiasSpace, RouterInput, ScoreFunction, SharedExpert,
+    SharedExpertGate, WeightKind,
 };
 use seismic::{Dim, Element};
 
@@ -218,6 +218,9 @@ pub struct GeneralRoutedShape {
     pub scale: u32,
     /// Whether the router ranks on a stored selection bias.
     pub bias: bool,
+    /// Whether the router ranks media rows on a separate selection bias
+    /// (`Router::media_bias`, active when the load has a vision component).
+    pub media_bias: bool,
     /// Whether per-expert output scales multiply the combine weights.
     pub expert_scale: bool,
     /// Whether the router reads its own normalization of the residual.
@@ -226,6 +229,12 @@ pub struct GeneralRoutedShape {
     pub shared_output_norm_epsilon: Option<u32>,
     /// Per-expert output RMSNorm epsilon as F32 bits, when present.
     pub expert_output_norm_epsilon: Option<u32>,
+    /// Post-sum latent RMSNorm epsilon as F32 bits (`LatentExperts::norm`), when present.
+    pub latent_norm_epsilon: Option<u32>,
+    /// Pre-mixer shortcut input RMSNorm epsilon as F32 bits (`RoutedFfn::routed_input`),
+    /// when routed experts read a pre-mixer shortcut row while `shared` reads the
+    /// post-mixer sublayer input.
+    pub shortcut_norm_epsilon: Option<u32>,
     /// Whether routed expert weights are stored in the `rht256` rotated input
     /// basis. The per-layer `(seed, layer)` parameters are runtime arguments
     /// supplied at graph-build / site-open time so all layers with the same
@@ -234,8 +243,19 @@ pub struct GeneralRoutedShape {
 }
 
 impl GeneralRoutedShape {
-    /// The shape of an admitted general routed operator.
+    /// The shape of an admitted general routed operator (without a media-row
+    /// selection bias; use [`Self::of_with_media`] on vision-capable targets).
     pub(crate) fn of(hidden: u64, routed: &RoutedFfn) -> Result<Self, PlanError> {
+        Self::of_with_media(hidden, routed, false)
+    }
+
+    /// The shape of an admitted general routed operator; `media_bias` is
+    /// enabled when `vision` is true and the router declares one.
+    pub(crate) fn of_with_media(
+        hidden: u64,
+        routed: &RoutedFfn,
+        vision: bool,
+    ) -> Result<Self, PlanError> {
         admit(routed)?;
         let router = &routed.router;
         let (normalization, epsilon) = match router.normalization {
@@ -257,15 +277,23 @@ impl GeneralRoutedShape {
                 .shared
                 .as_ref()
                 .map(|shared| (shared.intermediate, Expansion::of(&shared.up))),
-            score: match router.score {
-                ScoreFunction::Softmax => 0,
-                ScoreFunction::Sigmoid => 1,
-                ScoreFunction::SqrtSoftplus => 2,
+            score: match (router.score, &router.selection) {
+                (ScoreFunction::Softmax, _) => 0,
+                (
+                    ScoreFunction::Sigmoid,
+                    ExpertSelection::TopK {
+                        bias_space: RouterBiasSpace::Logit,
+                        ..
+                    },
+                ) => 3,
+                (ScoreFunction::Sigmoid, _) => 1,
+                (ScoreFunction::SqrtSoftplus, _) => 2,
             },
             normalization,
             normalization_epsilon: (epsilon as f32).to_bits(),
             scale: (router.scale as f32).to_bits(),
-            bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_) }),
+            bias: matches!(router.selection, ExpertSelection::TopK { bias: Some(_), .. }),
+            media_bias: vision && router.media_bias.is_some(),
             expert_scale: routed.expert_scale.is_some(),
             router_norm: matches!(router.input, RouterInput::Residual(_)),
             shared_output_norm_epsilon: routed
@@ -277,6 +305,15 @@ impl GeneralRoutedShape {
                 .expert_output_norm
                 .as_ref()
                 .map(|norm| (norm.epsilon as f32).to_bits()),
+            latent_norm_epsilon: routed
+                .latent
+                .as_ref()
+                .and_then(|latent| latent.norm.as_ref())
+                .map(|norm| (norm.epsilon as f32).to_bits()),
+            shortcut_norm_epsilon: routed
+                .routed_input
+                .as_ref()
+                .map(|shortcut| (shortcut.norm.epsilon as f32).to_bits()),
             input_basis: routed.input_basis.is_some(),
         })
     }
@@ -306,6 +343,7 @@ impl GeneralRoutedShape {
                 normalization_epsilon: f64::from(f32::from_bits(self.normalization_epsilon)),
                 scale: f64::from(f32::from_bits(self.scale)),
                 bias: self.bias,
+                media_bias: self.media_bias,
                 expert_scale: self.expert_scale,
                 router_norm: self.router_norm,
                 shared_output_norm: self
@@ -313,6 +351,12 @@ impl GeneralRoutedShape {
                     .map(|bits| f64::from(f32::from_bits(bits))),
                 expert_output_norm: self
                     .expert_output_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                latent_norm: self
+                    .latent_norm_epsilon
+                    .map(|bits| f64::from(f32::from_bits(bits))),
+                shortcut_norm: self
+                    .shortcut_norm_epsilon
                     .map(|bits| f64::from(f32::from_bits(bits))),
                 input_basis: self.input_basis,
             },
@@ -365,12 +409,17 @@ pub(crate) struct GeneralRoutedForm<R = Argument<f64>> {
     pub normalization_epsilon: R,
     pub scale: R,
     pub bias: bool,
+    pub media_bias: bool,
     pub expert_scale: bool,
     pub router_norm: bool,
     /// Shared expert output RMSNorm epsilon, when present.
     pub shared_output_norm: Option<R>,
     /// Per-expert output RMSNorm epsilon, when present.
     pub expert_output_norm: Option<R>,
+    /// Post-sum latent RMSNorm epsilon (`LatentExperts::norm`), when present.
+    pub latent_norm: Option<R>,
+    /// Pre-mixer shortcut input RMSNorm epsilon (`RoutedFfn::routed_input`), when present.
+    pub shortcut_norm: Option<R>,
     /// Whether online `rht256` input-basis rotation is active on routed experts.
     pub input_basis: bool,
 }
@@ -385,10 +434,13 @@ impl<R> Numbers<R> for GeneralRoutedForm<R> {
             normalization_epsilon: f(self.normalization_epsilon),
             scale: f(self.scale),
             bias: self.bias,
+            media_bias: self.media_bias,
             expert_scale: self.expert_scale,
             router_norm: self.router_norm,
             shared_output_norm: self.shared_output_norm.map(&mut *f),
-            expert_output_norm: self.expert_output_norm.map(f),
+            expert_output_norm: self.expert_output_norm.map(&mut *f),
+            latent_norm: self.latent_norm.map(&mut *f),
+            shortcut_norm: self.shortcut_norm.map(f),
             input_basis: self.input_basis,
         }
     }
@@ -497,6 +549,10 @@ pub struct GeneralRoutedBinding {
     pub expert_down: Element,
     /// `(down, up)` of a latent operator.
     pub latent: Option<(Element, Element)>,
+    /// Post-sum latent RMSNorm weight element (`LatentExperts::norm`), when present.
+    pub latent_norm: Option<Element>,
+    /// Pre-mixer shortcut input RMSNorm weight element (`RoutedFfn::routed_input`), when present.
+    pub shortcut_norm: Option<Element>,
     /// `(gate, up, down)` of the shared expert; `gate` absent for up-only.
     pub shared: Option<(Option<Element>, Element, Element)>,
     /// Shared expert output RMSNorm weight element, when present.
@@ -565,7 +621,7 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
     };
     router.input == RouterInput::Operator
         && router.score == ScoreFunction::Softmax
-        && router.selection == (ExpertSelection::TopK { bias: None })
+        && matches!(router.selection, ExpertSelection::TopK { bias: None, .. })
         && matches!(
             router.normalization,
             RouteNormalization::None | RouteNormalization::Sum
@@ -575,6 +631,7 @@ pub(crate) fn is_fused(routed: &RoutedFfn) -> bool {
         && routed.expert_scale.is_none()
         && routed.expert_output_norm.is_none()
         && routed.latent.is_none()
+        && routed.routed_input.is_none()
         && routed.shared.as_ref().is_some_and(|shared| {
             silu_gated(&shared.up)
                 && matches!(shared.gate, SharedExpertGate::Sigmoid(_))
@@ -604,17 +661,17 @@ pub(crate) fn admit(routed: &RoutedFfn) -> Result<(), PlanError> {
 }
 
 /// Media rows of a decoder whose routers rank them on their own selection
-/// bias (`Router::media_bias`): no selection reads that bias yet, so a
-/// decoder with a vision component and one is refused, rather than ranking
-/// its media rows on the text bias. Without a vision component there are no
-/// media rows, and text rows never read it.
+/// bias (`Router::media_bias`): supported on the general routed path
+/// (`routed_select` / `routed_select_streamed`), refused only if declared on a
+/// fused router that does not read a selection bias.
 pub(crate) fn admit_media(decoder: &Decoder, vision: bool) -> Result<(), PlanError> {
-    let media_biased = decoder.sublayers().any(|(_, sublayer)| {
-        routed_ffn(&sublayer.op).is_some_and(|routed| routed.router.media_bias.is_some())
+    let unsupported_fused = decoder.sublayers().any(|(_, sublayer)| {
+        routed_ffn(&sublayer.op)
+            .is_some_and(|routed| is_fused(routed) && routed.router.media_bias.is_some())
     });
-    match vision && media_biased {
+    match vision && unsupported_fused {
         true => Err(PlanError::Unsupported(
-            "media rows ranked on their own expert selection bias",
+            "media rows ranked on their own expert selection bias in a fused router",
         )),
         false => Ok(()),
     }
@@ -627,8 +684,11 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     if let RouterInput::Residual(norm) = &router.input {
         push(WeightKind::RouterInputNorm, &norm.weight);
     }
-    if let ExpertSelection::TopK { bias: Some(bias) } = &router.selection {
+    if let ExpertSelection::TopK { bias: Some(bias), .. } = &router.selection {
         push(WeightKind::RouterSelectionBias, bias);
+    }
+    if let Some(bias) = &router.media_bias {
+        push(WeightKind::RouterMediaSelectionBias, bias);
     }
     if let Some(SharedExpert {
         gate: SharedExpertGate::Sigmoid(gate),
@@ -648,8 +708,17 @@ pub(super) fn weights<'a>(routed: &'a RoutedFfn, push: &mut super::WeightPush<'_
     if let Some(norm) = &routed.expert_output_norm {
         push(WeightKind::ExpertOutputNorm, &norm.weight);
     }
+    if let Some(shortcut) = &routed.routed_input {
+        if let Some(read) = &shortcut.stream_read {
+            push(WeightKind::ShortcutStreamRead, read);
+        }
+        push(WeightKind::ShortcutInputNorm, &shortcut.norm.weight);
+    }
     if let Some(latent) = &routed.latent {
         push(WeightKind::LatentDown, &latent.down);
+        if let Some(norm) = &latent.norm {
+            push(WeightKind::LatentNorm, &norm.weight);
+        }
         push(WeightKind::LatentUp, &latent.up);
     }
     if let Some(shared) = &routed.shared {
@@ -748,8 +817,9 @@ pub(super) fn binding(
     lookup: impl Fn(WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
+    vision: bool,
 ) -> Result<GeneralRoutedBinding, PlanError> {
-    let shape = GeneralRoutedShape::of(hidden, routed)?;
+    let shape = GeneralRoutedShape::of_with_media(hidden, routed, vision)?;
     let norm = if plain_input {
         Element::f32()
     } else {
@@ -804,6 +874,14 @@ pub(super) fn binding(
         }
         None => None,
     };
+    let latent_norm = shape
+        .latent_norm_epsilon
+        .map(|_| lookup(WeightKind::LatentNorm))
+        .transpose()?;
+    let shortcut_norm = shape
+        .shortcut_norm_epsilon
+        .map(|_| lookup(WeightKind::ShortcutInputNorm))
+        .transpose()?;
     let shared_output_norm = shape
         .shared_output_norm_epsilon
         .map(|_| lookup(WeightKind::SharedOutputNorm))
@@ -820,13 +898,15 @@ pub(super) fn binding(
         router_norm: if shape.router_norm {
             lookup(WeightKind::RouterInputNorm)?
         } else {
-            norm
+            shortcut_norm.unwrap_or(norm)
         },
         router: lookup(WeightKind::Router)?,
         expert_gate,
         expert_up,
         expert_down: expert_down.element,
         latent,
+        latent_norm,
+        shortcut_norm,
         shared,
         shared_output_norm,
         expert_output_norm,
@@ -866,6 +946,7 @@ mod tests {
                 score: ScoreFunction::SqrtSoftplus,
                 selection: ExpertSelection::TopK {
                     bias: Some(descriptor("exp_probs_b", &[EXPERTS])),
+                    bias_space: RouterBiasSpace::Score,
                 },
                 media_bias: None,
                 normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -880,6 +961,7 @@ mod tests {
             expert_output_norm: None,
             input_basis: None,
             latent: None,
+            routed_input: None,
             shared: Some(SharedExpert {
                 intermediate: FEATURES,
                 up: silu(
@@ -893,11 +975,10 @@ mod tests {
         }
     }
 
-    /// Until a selection reads it, a router's media-row bias admits a
-    /// text-only decoder (its text rows never read it) and refuses one with
-    /// a vision component by name: no media row is ranked on the text bias.
+    /// A general router's media-row bias is admitted both with and without
+    /// vision (active when vision is attached, ignored otherwise).
     #[test]
-    fn a_media_row_bias_is_refused_beside_vision_and_ignored_without_it() {
+    fn a_media_row_bias_is_admitted_on_general_routers() {
         let mut definition = crate::planning::fixtures::sinkhorn_fixture_definition(1);
         let decoder = &mut definition.decoder;
         assert_eq!(admit_media(decoder, true), Ok(()));
@@ -906,12 +987,7 @@ mod tests {
         };
         routed.router.media_bias = Some(descriptor("exp_probs_b_vl", &[routed.experts]));
         assert_eq!(admit_media(decoder, false), Ok(()));
-        assert_eq!(
-            admit_media(decoder, true),
-            Err(PlanError::Unsupported(
-                "media rows ranked on their own expert selection bias"
-            ))
-        );
+        assert_eq!(admit_media(decoder, true), Ok(()));
     }
 
     #[test]
@@ -940,10 +1016,13 @@ mod tests {
                 normalization_epsilon: 1e-20_f32.to_bits(),
                 scale: 1.5_f32.to_bits(),
                 bias: true,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,
                 expert_output_norm_epsilon: None,
+                latent_norm_epsilon: None,
+                shortcut_norm_epsilon: None,
                 input_basis: false,
             }
         );

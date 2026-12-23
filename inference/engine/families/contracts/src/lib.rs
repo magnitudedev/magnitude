@@ -26,20 +26,20 @@ pub use decoder::{
     BlockTransition, Branch, BranchOutput, Candidates, CausalShortConv, CrossPassInput,
     CrossPassMessage, DecayGate, Decoder, DeferredForm, DenseFfn, DynamicConvTap, EmbeddingScale,
     EntryForm, EntryNorm, ExitForm, ExitNorm, ExitSite, ExpertSelection, FeedForwardUp,
-    GateFunction, GateGranularity, GateProjection, GatedDelta, GluCap, GluLimit, HeadNorm,
-    HeadWeights, HistoryDomain, HistoryReads, HistoryRows, HistorySource, HyperConnectionExit,
-    HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights, HyperConnections,
-    Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, LatentExperts, LayerNorm,
-    LogScale, LowRank, LowRankGatedSite, MediaRowAttention, MessageController, NGramConvolution,
-    NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputProjection,
-    OutputRotary, PerLayerEntry, PerLayerInput, Pool, PoolNorm, PooledRows, ProjectedRows,
-    QueryKeys, QueryProjection, RecurrentDecay, RecurrentGate, RecurrentHeadMapping, RelativeBias,
-    ResidualForm, RmsNorm, Rotary, RotaryDivisors, RotaryLayout, RotaryPair, RotaryPairing,
-    RotaryPlacement, RouteNormalization, RoutedFfn, RoutedInputBasis, Router, RouterInput,
-    RowProducer, RowRounding,
-    ScoreFunction, Selection, SharedExpert, SharedExpertGate, ShortConv, SinkhornInput,
-    SinkhornSite, StateSpace, Sublayer, SublayerIndex, TokenDomain, UnweightedRms, ValueNorm,
-    ValueSource, grouped_output_columns,
+    GateFunction, GateGranularity, GateNormOrder, GateProjection, GatedDelta, GluCap, GluLimit,
+    HeadNorm, HeadWeights, HistoryDomain, HistoryReads, HistoryRows, HistorySource,
+    HyperConnectionExit, HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights,
+    HyperConnections, Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, LatentExperts,
+    LayerNorm, LogScale, LowRank, LowRankGatedSite, MediaRowAttention, MessageController,
+    NGramConvolution, NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm,
+    OutputProjection, OutputRotary, PerLayerEntry, PerLayerInput, Pool, PoolNorm, PooledRows,
+    ProjectedRows, QueryKeys, QueryProjection, RecurrentDecay, RecurrentGate,
+    RecurrentHeadMapping, RelativeBias, ResidualForm, RmsNorm, Rotary, RotaryDivisors,
+    RotaryLayout, RotaryPair, RotaryPairing, RotaryPlacement, RouteNormalization, RoutedFfn,
+    RoutedInputBasis, Router, RouterBiasSpace, RouterInput, RowProducer, RowRounding,
+    ScoreFunction, Selection, SharedExpert, SharedExpertGate, ShortConv, ShortcutInput,
+    SinkhornInput, SinkhornSite, StateSpace, StaticSite, Sublayer, SublayerIndex, TokenDomain,
+    UnweightedRms, ValueNorm, ValueSource, grouped_output_columns,
 };
 pub use draft::{
     Affine, AffinePart, BlockAttention, BlockConvolutions, BlockLayout, CORRECTOR_FEATURES,
@@ -51,18 +51,20 @@ pub use draft::{
 pub use family::{FamilyError, FamilyInputAdapter, MarkerTokens, ModelFamily};
 pub use images::{
     ImageCrop, ImageMarkers, SequentialImageInput, SpatialControls, cell_raster_controls,
-    image_crop_identity, image_crops,
+    image_crop_identity, image_crops, patch_raster_controls,
 };
 pub use inputs::{
     InputPreparationError, ModelInputAdapter, PreparedModelInput, PreparedVisionInput, TokenPlan,
     VisionPositionBlend, VisionSpatialControls,
 };
 pub use vision::{
-    CellReduction, LinearClamp, LinearPart, MergerStage, NormPart, PositionSampling, Standardize,
-    VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
-    VisionDescription, VisionFeedForward, VisionGatedConvolution, VisionLinear, VisionLinearSite,
-    VisionMerger, VisionNorm, VisionNormSite, VisionOperator, VisionPositions, VisionPreprocessing,
-    VisionResampling, VisionResize, VisionStem, VisionUp, VisionWeight,
+    CellGridPadding, CellReduction, FEATURE_LAYOUT_END, FEATURE_LAYOUT_PAD,
+    FEATURE_LAYOUT_ROW_END, FEATURE_LAYOUT_START, LinearClamp, LinearPart, MergerStage, NormPart,
+    PositionSampling, Standardize, VisionActivation, VisionAttention, VisionAttentionScale,
+    VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeatureFraming, VisionFeedForward,
+    VisionGatedConvolution, VisionGridLayout, VisionLinear, VisionLinearSite, VisionMerger,
+    VisionNorm, VisionNormSite, VisionOperator, VisionPositions, VisionPreprocessing, VisionResampling,
+    VisionResize, VisionRotary, VisionStem, VisionUp, VisionWeight,
 };
 
 /// Stable identity selected by a family adapter after artifact recognition.
@@ -392,6 +394,41 @@ impl WeightDescriptor {
                         )));
                     }
                 }
+                ImportTransform::SigmoidScale { scale } => {
+                    if shape.len() != 1 {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid scale of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    }
+                    if !scale.is_finite() || *scale <= 0.0 {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid scale of {:?} must be finite and positive, not {scale}",
+                            self.name
+                        )));
+                    }
+                }
+                ImportTransform::DiagonalRetention { max_forget } => {
+                    let [streams] = shape[..] else {
+                        return Err(DefinitionError::new(format!(
+                            "diagonal retention of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    };
+                    if streams == 0 {
+                        return Err(DefinitionError::new(format!(
+                            "diagonal retention of {:?} requires at least one stream",
+                            self.name
+                        )));
+                    }
+                    if !max_forget.is_finite() || !(0.0..=1.0).contains(max_forget) {
+                        return Err(DefinitionError::new(format!(
+                            "diagonal retention max_forget of {:?} must be in [0, 1], not {max_forget}",
+                            self.name
+                        )));
+                    }
+                    shape = vec![streams, streams];
+                }
             }
         }
         Ok(shape)
@@ -497,6 +534,14 @@ pub enum ImportTransform {
     /// F32, so the spherical branch gate is folded into the post-norm weight
     /// once at import time.
     MultiplyBySigmoid { tensor: String },
+    /// Map each element `x` of a 1D dense vector to `scale * sigmoid(x)` in
+    /// F64, rounded to F32, turning stored wide-residual read/write logits
+    /// into pre-activated static weights once at import time.
+    SigmoidScale { scale: f64 },
+    /// Map a 1D dense vector `[s]` of wide-residual retention logits to the
+    /// `[s, s]` diagonal F32 matrix `diag(1 - max_forget * sigmoid(-x))` in
+    /// F64, rounded to F32, once at import time.
+    DiagonalRetention { max_forget: f64 },
 }
 
 impl ImportTransform {
@@ -530,11 +575,15 @@ impl ImportTransform {
     /// `[matrices, rows, columns]` stack, the same tile for every matrix)
     /// dividing it exactly.
     pub fn grid_tile(shape: &[u64], grid: &[u64]) -> Option<[u64; 2]> {
-        let (Some(([rows, columns], stack)), Some(([grid_rows, grid_columns], grid_stack))) =
-            (Self::matrices(shape), Self::matrices(grid))
-        else {
-            return None;
-        };
+        let ([rows, columns], stack) = Self::matrices(shape)?;
+        let ([grid_rows, grid_columns], grid_stack) = Self::matrices(grid).or_else(|| {
+            // A `[1, grid_columns]` scale grid loses its leading unit axis
+            // when GGML's trailing unit dimensions are canonicalized.
+            let [grid_columns] = *grid else {
+                return None;
+            };
+            (stack.is_none() && grid_columns > 1).then_some(([1, grid_columns], None))
+        })?;
         if stack != grid_stack
             || grid_rows == 0
             || grid_columns == 0
@@ -770,6 +819,11 @@ impl std::hash::Hash for ImportTransform {
             }
             Self::Shortlist | Self::DraftQ4_0 | Self::DraftQ8_0 | Self::SphericalResidualSkip => {}
             Self::MultiplyBySigmoid { tensor } => tensor.hash(state),
+            Self::SigmoidScale { scale } => scale.to_bits().hash(state),
+            Self::DiagonalRetention { max_forget } => {
+                let normalized = if *max_forget == 0.0 { 0.0 } else { *max_forget };
+                normalized.to_bits().hash(state);
+            }
         }
     }
 }
@@ -857,6 +911,14 @@ pub enum WeightKind {
     HyperConnectionFunction,
     HyperConnectionBase,
     HyperConnectionScale,
+    /// A static hyper-connection site's read, write and mix weights (sublayer
+    /// scope, or target scope for `ExitSite::Static`).
+    HyperConnectionRead,
+    HyperConnectionWrite,
+    HyperConnectionMix,
+    /// Shortcut MoE pre-mixer stream read and input RMSNorm (sublayer scope).
+    ShortcutStreamRead,
+    ShortcutInputNorm,
     /// A block-attention residual query (sublayer scope, or `Shared` in
     /// target scope for the exit query).
     BlockAttentionQuery(BlockAttentionStream),
@@ -910,6 +972,10 @@ pub enum WeightKind {
     PooledNorm,
     PooledNormBias,
     IndexerQuery,
+    /// Centered LayerNorm weight and bias applied to the indexer query input
+    /// before `IndexerQuery` (`IndexerQuery::pre_norm`).
+    IndexerQueryPreNorm,
+    IndexerQueryPreNormBias,
     /// An indexer's key projection: its pooled keys' projection, or its
     /// latent keys' (`IndexerKeys`).
     IndexerKey,
@@ -953,6 +1019,7 @@ pub enum WeightKind {
     Router,
     RouterInputNorm,
     RouterSelectionBias,
+    RouterMediaSelectionBias,
     SharedRouter,
     ExpertGate,
     ExpertUp,
@@ -961,6 +1028,9 @@ pub enum WeightKind {
     /// Per-expert output RMSNorm scale (`[experts, expert_hidden]`).
     ExpertOutputNorm,
     LatentDown,
+    /// Optional RMSNorm applied to the routed expert sum in latent space
+    /// before `LatentUp` (`LatentExperts::norm`).
+    LatentNorm,
     LatentUp,
     SharedGate,
     SharedUp,
@@ -2012,6 +2082,7 @@ mod tests {
             width: 2,
             query: IndexerQuery {
                 input: IndexerInput::QueryRank,
+                pre_norm: None,
                 projection: weight(&format!("{name}.indexer.q_b"), &[4, 3]),
                 norm: HeadNorm::None,
                 rounding: RowRounding::None,
@@ -2292,6 +2363,7 @@ mod tests {
             width: 2,
             query: IndexerQuery {
                 input: IndexerInput::Hidden,
+                pre_norm: None,
                 projection: weight("a.indexer.q", &[4, 4]),
                 norm: HeadNorm::Rms(rms("a.indexer.q_norm", 2)),
                 rounding: RowRounding::None,
@@ -2329,6 +2401,7 @@ mod tests {
                 width: 2,
                 query: IndexerQuery {
                     input: IndexerInput::Hidden,
+                    pre_norm: None,
                     projection: weight("a.indexer.q", &[4, 4]),
                     norm: HeadNorm::None,
                     rounding: RowRounding::None,
@@ -2796,6 +2869,7 @@ mod tests {
         assert_eq!(ImportTransform::grid_tile(&[64, 256], &[2, 8]), Some([32, 32]));
         assert_eq!(ImportTransform::grid_tile(&[64, 256], &[64, 8]), Some([1, 32]));
         assert_eq!(ImportTransform::grid_tile(&[64, 256], &[1, 2]), Some([64, 128]));
+        assert_eq!(ImportTransform::grid_tile(&[64, 256], &[2]), Some([64, 128]));
         for (shape, grid) in [
             ([300, 4096], [10, 128]),
             ([192, 256], [2, 8]),
@@ -3126,6 +3200,7 @@ mod tests {
                     score: ScoreFunction::Sigmoid,
                     selection: ExpertSelection::TopK {
                         bias: Some(weight(&format!("{name}.bias"), &[4])),
+                        bias_space: RouterBiasSpace::Score,
                     },
                     media_bias: None,
                     normalization: RouteNormalization::SumPlusEpsilon(1e-20),
@@ -3143,6 +3218,7 @@ mod tests {
                 input_basis: None,
                 latent: None,
                 shared: None,
+                routed_input: None,
             })),
             post_conv: Some(short_conv(&format!("{name}.mlp_sconv"), HIDDEN, None)),
             output: OutputForm::Residual,

@@ -275,6 +275,13 @@ impl GraphBudget {
 }
 
 impl NativeState {
+    #[cfg(test)]
+    pub(crate) fn lock_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.order
+            .lock()
+            .expect("native submission order lock is never poisoned")
+    }
+
     /// What the device's graphs cost its submissions so far: graphs
     /// recorded (a submission during which one was paid its recording, not
     /// only its launches) and replays that updated their graph's parameters.
@@ -4334,6 +4341,41 @@ fn submit_after_transfers_inner(
             lease.push(stamp.stamps.clone());
         }
     }
+    let first = list.dispatch(0, &mut Vec::new()).kernel;
+    // Flush any deferred absent-slab address-table repoints before acquiring
+    // allocation permits or submission order so no kernel can execute while a
+    // freed slot's table entry still holds a stale granule address.
+    first
+        .public_device
+        .pending_slab_repairs
+        .flush()
+        .map_err(CallError::Execution)?;
+    let queue = queue.on_compute(first.public_device.info().backend());
+    if queue == NativeQueue::Compute {
+        if let OpenedKind::Cuda(opened) = &first.public_device.kind {
+            // Yield outside allocation permits and `device.native.order` whenever
+            // a background CUDA memory operation (`changing_memory()`) is waiting
+            // or active, preserving writer priority without holding `native.order`
+            // (which `NativeQueue::Fill` / `submit_fill_copies` may need to answer
+            // an already-active host-gated flight).
+            if opened.service().has_changing_memory_pending()
+                && (list.has_timelines()
+                    || list.has_cuda_external_ops()
+                    || list.runs().is_some_and(|runs| {
+                        runs.iter().any(|run| {
+                            run.timelines.iter().any(|&(_, node)| {
+                                matches!(
+                                    node,
+                                    timeline::TimelineNode::Wait | timeline::TimelineNode::Park
+                                )
+                            })
+                        })
+                    }))
+            {
+                opened.service().wait_for_changing_memory();
+            }
+        }
+    }
     // Owns retirement until the submission takes it. Declared after `lease`
     // and before the submission's permits and order lock so that unwinding
     // releases permits before retiring work, and retires work before dropping
@@ -4349,7 +4391,6 @@ fn submit_after_transfers_inner(
         }
         permits.push(allocation.acquire_for_device(*write));
     }
-    let first = list.dispatch(0, &mut Vec::new()).kernel;
     for sync in after_transfers {
         sync.validate_for_device(&first.public_device)
             .map_err(CallError::Execution)?;
@@ -4362,7 +4403,6 @@ fn submit_after_transfers_inner(
         .order
         .lock()
         .expect("native submission order lock is never poisoned");
-    let queue = queue.on_compute(first.public_device.info().backend());
     // Each fence once: work touching several allocations another queue's
     // submission used waits for it once.
     let mut after: Vec<Arc<dyn DeviceCompletion>> = Vec::new();
@@ -4877,13 +4917,19 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
             for sync in after_transfers {
                 if let Some((event, value)) = sync.metal_wait() {
                     batch
-                        .wait_event(event, value)
+                        .wait_device_event(event, value)
                         .map_err(CallError::Execution)
                         .map_err(EncodeFailure::uncommitted)?;
                 }
             }
             let mut typed = Vec::new();
+            let first_wait_boundary = (0..=list.count()).find(|&b| {
+                list.timelines(b)
+                    .iter()
+                    .any(|op| op.action == timeline::TimelineAction::Wait)
+            });
             let timelines = |batch: &mut seismic_metal::DirectBatch, boundary: usize| {
+                let mut boundary_has_signal = false;
                 for operation in list.timelines(boundary) {
                     let timeline::TimelineKind::Metal(timeline) = operation.timeline.kind() else {
                         unreachable!("a run binds timelines of its own device");
@@ -4893,9 +4939,22 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                             .wait_event(&timeline.gate, operation.value)
                             .map_err(CallError::Execution)?,
                         timeline::TimelineAction::Signal => {
-                            batch.signal_event(&timeline.reached, operation.value)
+                            boundary_has_signal = true;
+                            batch.signal_event(&timeline.reached, operation.value);
                         }
                     }
+                }
+                // On Apple Silicon Metal, `encodeSignalEvent` inside a command
+                // buffer is not delivered to the host until that command buffer
+                // finishes. When a batch signals the host strictly before its
+                // first host gate (e.g. `selection_notice` -> `Signal(notice)`
+                // followed by `Block 0` and `Wait(stored.gate)`), flush the
+                // command buffer now so the host wakes immediately and overlaps
+                // `Block 0` instead of stalling behind it.
+                if boundary_has_signal
+                    && first_wait_boundary.is_some_and(|wait_boundary| boundary < wait_boundary)
+                {
+                    batch.flush().map_err(CallError::Execution)?;
                 }
                 Ok::<(), CallError>(())
             };
@@ -5219,7 +5278,7 @@ mod tests {
     #[test]
     #[ignore = "requires Metal device"]
     fn metal_preparation_rejects_implementations_beyond_the_buffer_table() {
-        let parameters = (0..29)
+        let parameters = (0..30)
             .map(|index| format!("x{index}: &tensor[N] f32"))
             .collect::<Vec<_>>()
             .join(", ");

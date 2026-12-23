@@ -58,8 +58,8 @@ pub(crate) fn filled_import(
     charges: &seismic::Charges,
 ) -> Result<Tensor, crate::WeightImportError> {
     // SAFETY: filled here, before any entry binds it.
-    let mut upload =
-        unsafe { import_upload(weight, charges) }.map_err(crate::WeightImportError::Allocation)?;
+    let mut upload = unsafe { import_upload(weight, charges) }
+        .map_err(|error| crate::WeightImportError::of_allocation(seismic::Contract::Upload, error))?;
     crate::programs::native_import::fill_staged_source(stored, weight, &mut upload)
         .map_err(crate::WeightImportError::Submit)?;
     Ok(upload)

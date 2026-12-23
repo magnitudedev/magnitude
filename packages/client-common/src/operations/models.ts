@@ -1,7 +1,7 @@
 import { Effect, Schedule } from "effect";
 import { Models as Rpcs } from "@magnitudedev/sdk";
-import { Group, Mutation, QueryClient } from "@magnitudedev/effect-query";
-import { type CandidateInspectionUpdate, type SlotId } from "@magnitudedev/sdk";
+import { Group, Key, Mutation, QueryClient } from "@magnitudedev/effect-query";
+import { type CandidateInspectionUpdate } from "@magnitudedev/sdk";
 import { mutation, query, streamQuery } from "./bind";
 
 const GetServingUsage = query(Rpcs.getServingUsage, client => client.models.getServingUsage, {
@@ -26,59 +26,13 @@ const GetRecommendations = query(
   { staleTime: Infinity, gcTime: Infinity }
 );
 
-const GetSlots = query(Rpcs.getSlots, (client) => client.models.getSlots, {
-  staleTime: Infinity,
-  gcTime: Infinity,
-});
-
 const GetLocalEnvironment = query(
   Rpcs.getLocalEnvironment,
   (client) => client.models.getLocalEnvironment,
   { staleTime: Infinity, gcTime: Infinity }
 );
 
-const RefreshCatalog = mutation(
-  Rpcs.refreshCatalog,
-  (client) => client.models.refreshCatalog,
-  { synchronize: () => QueryClient.refetch(GetCatalog.match()) }
-);
-
-const slotScope = (slotId: SlotId) =>
-  Mutation.MutationScope(`model-slot:${slotId}`);
-
 const synchronizeCatalog = QueryClient.refetch(GetCatalog.match());
-
-const synchronizeSlots = QueryClient.refetch(GetSlots.match());
-
-const AssignSlot = mutation(
-  Rpcs.assignSlot,
-  (client) => client.models.assignSlot,
-  {
-    scope: ({ slotId }) => slotScope(slotId),
-    synchronize: () => synchronizeSlots,
-  }
-);
-
-const ClearSlot = mutation(
-  Rpcs.clearSlot,
-  (client) => client.models.clearSlot,
-  {
-    scope: ({ slotId }) => slotScope(slotId),
-    synchronize: () => synchronizeSlots,
-  }
-);
-
-const SetFavorite = mutation(
-  Rpcs.setFavorite,
-  (client) => client.models.setFavorite,
-  {
-    scope: ({ model }) =>
-      Mutation.MutationScope(
-        `model-favorite:${model.providerId}:${model.providerModelId}`
-      ),
-    synchronize: () => synchronizeSlots,
-  }
-);
 
 const SyncLocalModel = mutation(
   Rpcs.syncLocalModel,
@@ -146,34 +100,25 @@ const StopLocalModel = mutation(Rpcs.stopModel, (client) => client.models.stopMo
   synchronize: () => synchronizeCatalog,
 });
 
-const LoadSlot = mutation(Rpcs.loadSlot, (client) => client.models.loadSlot, {
-  scope: ({ slotId }) =>
-    Mutation.MutationScope(`model-slot-instance:${slotId}`),
-  synchronize: () => synchronizeSlots,
-});
-
-const StopSlot = mutation(Rpcs.stopSlot, (client) => client.models.stopSlot, {
-  scope: ({ slotId }) =>
-    Mutation.MutationScope(`model-slot-instance:${slotId}`),
-  synchronize: () => synchronizeSlots,
-});
-
-const PreviewSlotLoad = query(
-  Rpcs.previewSlotLoad,
-  (client) => client.models.previewSlotLoad
-);
-
 const SearchHuggingFaceModels = query(
   Rpcs.searchHuggingFaceModels,
   (client) => client.models.searchHuggingFaceModels,
   { staleTime: "5 minutes", gcTime: "10 minutes" }
 );
 
-/** A listed repository's check, kept while its commit is the one listed: a commit's files never change. */
+/**
+ * A listed repository's check, kept while its commit is the one listed: a commit's files never change.
+ * Keyed without `background` so idle drip prewarming and foreground Explore hit the exact same cache entry.
+ */
 const CheckHuggingFaceRepository = query(
   Rpcs.checkHuggingFaceRepository,
   (client) => client.models.checkHuggingFaceRepository,
-  { staleTime: "10 minutes", gcTime: "15 minutes" }
+  {
+    staleTime: "10 minutes",
+    gcTime: "15 minutes",
+    key: ({ repository, commit, architecture, restricted }) =>
+      Key.canonical({ repository, commit, architecture, restricted }),
+  }
 );
 
 /**
@@ -285,9 +230,7 @@ export const Models = Group.make({
   ListServableModels,
   GetCatalog,
   GetRecommendations,
-  GetSlots,
   GetLocalEnvironment,
-  PreviewSlotLoad,
   SearchHuggingFaceModels,
   CheckHuggingFaceRepository,
   StreamModelCandidateInspection,
@@ -295,10 +238,6 @@ export const Models = Group.make({
   ListDrafterCandidates,
   ListContextRungs,
   ListModelLocations,
-  RefreshCatalog,
-  AssignSlot,
-  ClearSlot,
-  SetFavorite,
   SyncLocalModel,
   DownloadModelPart,
   CancelLocalModelSync,
@@ -307,8 +246,6 @@ export const Models = Group.make({
   LoadLocalModel,
   StopActiveLocalModel,
   StopLocalModel,
-  LoadSlot,
-  StopSlot,
   AddHuggingFaceModel,
   SetModelDrafter,
   SetModelContext,

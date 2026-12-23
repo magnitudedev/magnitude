@@ -9,7 +9,7 @@ use crate::types::DType;
 
 fn evaluate(op: ScalarOp, args: &[ReferenceScalar]) -> Result<ReferenceScalar, ScalarFailure> {
     let types: Vec<_> = args.iter().map(|v| v.dtype()).collect();
-    evaluate_recipe(&scalar_recipe(op, &types), args)
+    evaluate_recipe(scalar_recipe(op, &types), args)
 }
 pub(super) fn binary(
     op: BinaryOp,

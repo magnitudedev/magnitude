@@ -691,23 +691,38 @@ impl GridCodes {
     /// lane `j` at `i * lanes + j`. Built once per grid, for code generators
     /// that read a table.
     pub fn point_values(&'static self) -> &'static [i32] {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        static TABLES: OnceLock<Mutex<HashMap<usize, &'static [i32]>>> = OnceLock::new();
-        let mut tables = TABLES
-            .get_or_init(Default::default)
-            .lock()
-            .expect("grid tables lock");
-        tables
-            .entry(self as *const Self as usize)
-            .or_insert_with(|| {
-                (0..self.points().len())
-                    .flat_map(|point| {
-                        (0..self.lanes()).map(move |lane| self.point_value(point, lane))
-                    })
-                    .collect::<Vec<_>>()
-                    .leak()
-            })
+        use std::sync::OnceLock;
+        type GridTable = (&'static GridCodes, OnceLock<Box<[i32]>>);
+        static TABLES: OnceLock<Vec<GridTable>> = OnceLock::new();
+        let tables = TABLES.get_or_init(|| {
+            let mut grids: Vec<&'static GridCodes> = Vec::new();
+            for repr in REPRS {
+                if let CodeStorage::Grid(grid) = repr.coding.codes() {
+                    if !grids.iter().any(|existing| std::ptr::eq(*existing, grid)) {
+                        grids.push(grid);
+                    }
+                }
+            }
+            grids
+                .into_iter()
+                .map(|grid| (grid, OnceLock::new()))
+                .collect()
+        });
+        let build = || {
+            (0..self.points().len())
+                .flat_map(|point| {
+                    (0..self.lanes()).map(move |lane| self.point_value(point, lane))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        };
+        if let Some((_, slot)) = tables
+            .iter()
+            .find(|(grid, _)| std::ptr::eq(*grid, self) || *grid == self)
+        {
+            return slot.get_or_init(build);
+        }
+        Box::leak(build())
     }
 
     /// Every code the grid gives, ascending.
@@ -2253,7 +2268,7 @@ impl CodeInterpretation {
     pub(crate) fn decode(&self, raw: u32, bits: u32) -> i32 {
         let recipe = crate::reference_math::code_recipe(self, bits);
         let value = crate::reference_math::evaluate(
-            &recipe,
+            recipe,
             &[crate::reference_math::ReferenceScalar::U32(raw)],
         )
         .expect("registry code interpretation is total");

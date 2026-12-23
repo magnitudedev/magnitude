@@ -2,15 +2,30 @@ import { describe, expect, it } from "vitest"
 import { Atom, Registry, Result } from "@effect-atom/atom-react"
 import { Option } from "effect"
 import type { AgentClient } from "@magnitudedev/client-common"
-import type { HuggingFaceRepositoryCheck, HuggingFaceSearchResult } from "@magnitudedev/sdk"
-import { dedupeResults, exploreFirst, inspectReference, listedFirst, matchingRecommendations, quickState, searchSchedule } from "./explore"
+import type { HuggingFaceRepositoryCheck, HuggingFaceSearchResult, LocalModelsState } from "@magnitudedev/sdk"
+import {
+  IDLE_DRIP_DELAY_MS,
+  POPULAR_DRIP_BATCH,
+  POPULAR_PRELOAD_QUICK_CHECKS,
+  dedupeResults,
+  exploreFirst,
+  inspectReference,
+  listedFirst,
+  matchingRecommendations,
+  popularFeedEnabled,
+  popularPreloadDelayMs,
+  quickState,
+  searchSchedule,
+  shouldPreloadPopularModels,
+} from "./explore"
 import type { OfferedModel } from "./expanding-model"
-import type { OfferedRecommendation } from "./recommendations"
+import type { OfferedRecommendation, RecommendationsView } from "./recommendations"
 
 type CheckState = { readonly result: Result.Result<HuggingFaceRepositoryCheck, unknown>; readonly isStale: boolean }
 
 const unsupported = () => ({ _tag: "Model", unsupported: Option.some("qwen3"), recommended: Option.none() }) as unknown as HuggingFaceRepositoryCheck
-const runnable = (id: string) => ({ _tag: "Model", unsupported: Option.none(), recommended: Option.some({ modelId: id }) }) as unknown as HuggingFaceRepositoryCheck
+const runnable = (id: string) => ({ _tag: "Model", unsupported: Option.none(), recommended: Option.some({ modelId: id, assessment: { _tag: "Fits" } }) }) as unknown as HuggingFaceRepositoryCheck
+const tooLarge = (id: string) => ({ _tag: "Model", unsupported: Option.none(), recommended: Option.some({ modelId: id, assessment: { _tag: "DoesNotFit" } }) }) as unknown as HuggingFaceRepositoryCheck
 const incomplete = () => ({ _tag: "Model", unsupported: Option.none(), recommended: Option.none() }) as unknown as HuggingFaceRepositoryCheck
 
 const repositories = ["owner/a", "owner/b", "owner/c", "owner/d"]
@@ -21,16 +36,24 @@ const listed = makeResults(repositories)
 const setup = (
   initialTarget = 10,
   initialListed: readonly HuggingFaceSearchResult[] = listed,
-  scheduleOptions: { readonly skipFullPrefetch?: boolean; readonly hideUnchecked?: boolean } = {},
+  scheduleOptions: {
+    readonly skipFullPrefetch?: boolean
+    readonly hideUnchecked?: boolean
+    readonly maxQuickChecks?: number
+    readonly partitionTooLarge?: boolean
+    readonly background?: boolean
+  } = {},
 ) => {
   const checks = new Map<string, Atom.Writable<CheckState>>(initialListed.map(item => [item.repository, Atom.make<CheckState>({ result: Result.initial(true), isStale: false })]))
   const inspected = new Map<string, Atom.Writable<{ readonly result: Result.Result<unknown, unknown> }>>(initialListed.map(item => [inspectReference(item.repository, item.commit), Atom.make({ result: Result.initial() as Result.Result<unknown, unknown> })]))
   const inspectedRefs: string[] = []
+  const checkInputs: Array<{ readonly repository: string; readonly background?: boolean }> = []
   const client = {
     Models: {
-      CheckHuggingFaceRepository: ({ repository }: { readonly repository: string }) => {
-        if (!checks.has(repository)) checks.set(repository, Atom.make<CheckState>({ result: Result.initial(true), isStale: false }))
-        return checks.get(repository)!
+      CheckHuggingFaceRepository: (input: { readonly repository: string; readonly background?: boolean }) => {
+        checkInputs.push(input)
+        if (!checks.has(input.repository)) checks.set(input.repository, Atom.make<CheckState>({ result: Result.initial(true), isStale: false }))
+        return checks.get(input.repository)!
       },
       InspectModelCandidate: ({ reference }: { readonly reference: string }) => {
         inspectedRefs.push(reference)
@@ -48,7 +71,7 @@ const setup = (
   const schedule = searchSchedule(client, listedAtom, targetAtom, { releasedFrontier, opened: openedAtom, hovered: hoveredAtom, ...scheduleOptions })
   const passes: unknown[] = []
   registry.subscribe(schedule, value => passes.push(value), { immediate: true })
-  return { registry, checks, inspected, inspectedRefs, listedAtom, targetAtom, releasedFrontier, openedAtom, hoveredAtom, schedule, passes }
+  return { registry, checks, checkInputs, inspected, inspectedRefs, listedAtom, targetAtom, releasedFrontier, openedAtom, hoveredAtom, schedule, passes }
 }
 
 describe("Explore's search schedule", () => {
@@ -166,6 +189,215 @@ describe("Explore's search schedule", () => {
     const before = registry.get(schedule)
     registry.set(checks.get("owner/a")!, { result: Result.success(unsupported()), isStale: false })
     expect(registry.get(schedule)).not.toBe(before)
+  })
+
+  it("bounds concurrent quick checks to maxQuickChecks=1 and tags background=true during gentle idle drip preloading", () => {
+    const { registry, checkInputs, schedule } = setup(POPULAR_DRIP_BATCH, listed, {
+      skipFullPrefetch: true,
+      hideUnchecked: true,
+      maxQuickChecks: POPULAR_PRELOAD_QUICK_CHECKS,
+      background: true,
+    })
+    const initial = registry.get(schedule)
+    expect(POPULAR_DRIP_BATCH).toBe(5)
+    expect(POPULAR_PRELOAD_QUICK_CHECKS).toBe(1)
+    expect([...initial.checks.keys()]).toEqual(["owner/a"])
+    expect(checkInputs[0]).toMatchObject({ repository: "owner/a", background: true })
+  })
+
+  it("partitions TooLarge repos into revealedTooLarge on browse tabs without jumping, while keeping them inline in explicit Search", () => {
+    const browse = setup(2, listed, { hideUnchecked: true, partitionTooLarge: true })
+    browse.registry.set(browse.checks.get("owner/a")!, { result: Result.success(tooLarge("a")), isStale: false })
+    browse.registry.set(browse.checks.get("owner/b")!, { result: Result.success(runnable("b")), isStale: false })
+    browse.registry.set(browse.checks.get("owner/c")!, { result: Result.success(tooLarge("c")), isStale: false })
+    browse.registry.set(browse.checks.get("owner/d")!, { result: Result.success(runnable("d")), isStale: false })
+    const settledBrowse = browse.registry.get(browse.schedule)
+    expect(settledBrowse.revealed).toEqual(["owner/b", "owner/d"])
+    expect(settledBrowse.revealedTooLarge).toEqual(["owner/a", "owner/c"])
+
+    // Explicit Search keeps TooLarge inline in `revealed` and leaves `revealedTooLarge` empty.
+    const search = setup(2, listed, { partitionTooLarge: false })
+    search.registry.set(search.checks.get("owner/a")!, { result: Result.success(tooLarge("a")), isStale: false })
+    search.registry.set(search.checks.get("owner/b")!, { result: Result.success(runnable("b")), isStale: false })
+    const settledSearch = search.registry.get(search.schedule)
+    expect(settledSearch.revealed).toEqual(["owner/a", "owner/b"])
+    expect(settledSearch.revealedTooLarge).toEqual([])
+  })
+})
+
+describe("popularPreloadDelayMs / shouldPreloadPopularModels", () => {
+  const makeModels = (
+    options: {
+      readonly models?: readonly unknown[]
+      readonly hidden?: readonly unknown[]
+      readonly discovered?: boolean
+      readonly measured?: boolean
+      readonly assessed?: boolean
+    } = {},
+  ): Result.Result<LocalModelsState, unknown> =>
+    Result.success({
+      models: options.models ?? [],
+      hidden: options.hidden ?? [],
+      preparation: {
+        discovery: { complete: options.discovered ?? true },
+        measurement: (options.measured ?? true) ? { _tag: "Measured" } : { _tag: "Measuring" },
+        assessment: { complete: options.assessed ?? true },
+      },
+    } as unknown as LocalModelsState)
+
+  const estimatedServing = {
+    _tag: "Assessed",
+    assessment: { _tag: "Fits", residency: { _tag: "Resident", performance: { _tag: "Estimated" } } },
+  }
+  const pendingServing = {
+    _tag: "Assessed",
+    assessment: { _tag: "Fits", residency: { _tag: "Resident", performance: { _tag: "Pending" } } },
+  }
+
+  const installedModel = (residencyTag: "Unloaded" | "Loading" | "Ready" | "Stopping") => ({
+    modelId: "hf:test/m/m.gguf",
+    servingState: estimatedServing,
+    acquisitionState: {
+      _tag: "Installed",
+      residencyState: residencyTag === "Loading"
+        ? { _tag: "Loading", stage: "loading", fraction: 0.5 }
+        : { _tag: residencyTag },
+    },
+  })
+
+  it("starts immediately (0ms) for first-time users once discovery, measurement, and catalog assessment complete", () => {
+    const hw = Result.success({})
+    const notInstalledCatalog = {
+      modelId: "hf:catalog/m/m.gguf",
+      servingState: estimatedServing,
+      acquisitionState: { _tag: "NotInstalled" },
+    }
+    const pendingRefinishCatalog = {
+      modelId: "hf:catalog/pending/m.gguf",
+      servingState: pendingServing,
+      acquisitionState: { _tag: "NotInstalled" },
+    }
+    expect(popularPreloadDelayMs(hw, makeModels())).toBe(0)
+    expect(popularPreloadDelayMs(hw, makeModels({ models: [notInstalledCatalog] }))).toBe(0)
+    expect(shouldPreloadPopularModels(hw, makeModels())).toBe(true)
+    expect(popularPreloadDelayMs(hw, makeModels({ discovered: false }))).toBeNull()
+    expect(popularPreloadDelayMs(hw, makeModels({ measured: false }))).toBeNull()
+    expect(popularPreloadDelayMs(hw, makeModels({ assessed: false }))).toBeNull()
+    expect(popularPreloadDelayMs(hw, makeModels({ models: [pendingRefinishCatalog] }))).toBeNull()
+  })
+
+  it("waits IDLE_DRIP_DELAY_MS (20s) for returning users when idle, and pauses whenever a model is active or installing", () => {
+    const hw = Result.success({})
+    expect(IDLE_DRIP_DELAY_MS).toBe(20_000)
+    // Returning users with idle local / external / hidden models wait 20s before dripping.
+    expect(popularPreloadDelayMs(hw, makeModels({ models: [installedModel("Unloaded")] }))).toBe(IDLE_DRIP_DELAY_MS)
+    expect(shouldPreloadPopularModels(hw, makeModels({ models: [installedModel("Unloaded")] }))).toBe(true)
+    expect(popularPreloadDelayMs(hw, makeModels({
+      models: [{ modelId: "local:found/m.gguf", servingState: estimatedServing, acquisitionState: { _tag: "External", residencyState: { _tag: "Unloaded" } } }],
+    }))).toBe(IDLE_DRIP_DELAY_MS)
+    expect(popularPreloadDelayMs(hw, makeModels({ hidden: [installedModel("Unloaded")] }))).toBe(IDLE_DRIP_DELAY_MS)
+
+    // Any active model (Loading / Ready / Stopping) or active download immediately disables/resets the drip.
+    expect(popularPreloadDelayMs(hw, makeModels({ models: [installedModel("Loading")] }))).toBeNull()
+    expect(popularPreloadDelayMs(hw, makeModels({ models: [installedModel("Ready")] }))).toBeNull()
+    expect(popularPreloadDelayMs(hw, makeModels({ models: [installedModel("Stopping")] }))).toBeNull()
+    expect(popularPreloadDelayMs(hw, makeModels({
+      models: [{ modelId: "hf:test/m/m.gguf", servingState: estimatedServing, acquisitionState: { _tag: "Installing" } }],
+    }))).toBeNull()
+  })
+})
+
+describe("popularFeedEnabled", () => {
+  const makeRecommendations = (
+    overrides: Partial<RecommendationsView> = {},
+  ): RecommendationsView => ({
+    ready: true,
+    benchmark: null,
+    offered: [],
+    roomShortfall: null,
+    families: [],
+    ...overrides,
+  })
+
+  const activeBenchmark: NonNullable<RecommendationsView["benchmark"]> = {
+    title: "Benchmarking your hardware",
+    subtitle: "Ranking models for your machine · 4 / 24",
+    percent: 17,
+    fraction: 4 / 24,
+    failed: false,
+  }
+
+  const failedBenchmark: NonNullable<RecommendationsView["benchmark"]> = {
+    title: "Benchmarking your hardware",
+    subtitle: "Could not benchmark hardware · retrying at 10:00 AM",
+    percent: null,
+    fraction: null,
+    failed: true,
+  }
+
+  it("defers ambient Popular while recommendations are still settling so CatalogFrontier is never starved", () => {
+    const emptyExplicit = new Set<"popular" | "uncensored" | "finetunes">()
+    const loading = makeRecommendations({ ready: false, benchmark: null })
+    const ranking = makeRecommendations({ ready: true, benchmark: activeBenchmark })
+
+    for (const recommendations of [loading, ranking]) {
+      expect(popularFeedEnabled({ tab: "popular", paused: false, searching: false, recommendations, explicitTabs: emptyExplicit })).toBe(false)
+      expect(popularFeedEnabled({ tab: "uncensored", paused: false, searching: false, recommendations, explicitTabs: emptyExplicit })).toBe(false)
+      expect(popularFeedEnabled({ tab: "finetunes", paused: false, searching: false, recommendations, explicitTabs: emptyExplicit })).toBe(false)
+    }
+  })
+
+  it("activates ambient Popular immediately once picksComplete settles while keeping unvisited tabs dormant", () => {
+    const emptyExplicit = new Set<"popular" | "uncensored" | "finetunes">()
+    const settled = makeRecommendations({ ready: true, benchmark: null })
+
+    expect(popularFeedEnabled({ tab: "popular", paused: false, searching: false, recommendations: settled, explicitTabs: emptyExplicit })).toBe(true)
+    expect(popularFeedEnabled({ tab: "uncensored", paused: false, searching: false, recommendations: settled, explicitTabs: emptyExplicit })).toBe(false)
+    expect(popularFeedEnabled({ tab: "finetunes", paused: false, searching: false, recommendations: settled, explicitTabs: emptyExplicit })).toBe(false)
+  })
+
+  it("allows explicitly selected tabs immediately even while recommendations are still settling, and unblocks Popular when benchmark failed", () => {
+    const ranking = makeRecommendations({ ready: true, benchmark: activeBenchmark })
+    const failed = makeRecommendations({ ready: true, benchmark: failedBenchmark })
+
+    expect(popularFeedEnabled({
+      tab: "uncensored",
+      paused: false,
+      searching: false,
+      recommendations: ranking,
+      explicitTabs: new Set(["uncensored"]),
+    })).toBe(true)
+    expect(popularFeedEnabled({
+      tab: "popular",
+      paused: false,
+      searching: false,
+      recommendations: ranking,
+      explicitTabs: new Set(["uncensored"]),
+    })).toBe(false)
+    expect(popularFeedEnabled({
+      tab: "popular",
+      paused: false,
+      searching: false,
+      recommendations: ranking,
+      explicitTabs: new Set(["uncensored", "popular"]),
+    })).toBe(true)
+    expect(popularFeedEnabled({
+      tab: "popular",
+      paused: false,
+      searching: false,
+      recommendations: failed,
+      explicitTabs: new Set(),
+    })).toBe(true)
+  })
+
+  it("suppresses all browse tabs while Explore is paused or an explicit search query is active", () => {
+    const settled = makeRecommendations({ ready: true, benchmark: null })
+    const allExplicit = new Set<"popular" | "uncensored" | "finetunes">(["popular", "uncensored", "finetunes"])
+
+    for (const tab of ["popular", "uncensored", "finetunes"] as const) {
+      expect(popularFeedEnabled({ tab, paused: true, searching: false, recommendations: settled, explicitTabs: allExplicit })).toBe(false)
+      expect(popularFeedEnabled({ tab, paused: false, searching: true, recommendations: settled, explicitTabs: allExplicit })).toBe(false)
+    }
   })
 })
 

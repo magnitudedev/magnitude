@@ -238,13 +238,96 @@ pub fn clamped_host_slots(
     host_estimate: &Estimate,
     plan: &crate::planning::ExpertBankPlan,
 ) -> u64 {
-    if plan.host_slots == 0 || !plan.tiered() {
+    clamped_host_slots_for_share(host_estimate, plan, 1, 0)
+}
+
+/// Single-owner host-slot sizing within live `HostRam` pinned import room up to
+/// `ceiling` host slots, partitioning evenly across `shared_host_ranks`
+/// concurrent ranks in one process while withholding `extra_host_reserve`
+/// (e.g. unbound lazy drafter/vision host upload staging) and one host-slot
+/// margin per concurrent peer.
+fn host_slots_for_share_up_to(
+    host_estimate: &Estimate,
+    plan: &crate::planning::ExpertBankPlan,
+    ceiling: u64,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
+    if ceiling == 0 || !plan.tiered() {
         return 0;
     }
-    let shape = BankShape::new(plan.tier_block_bytes(BankTier::Host), 0, plan.host_slots, plan.host_slots);
-    let charge = |slots| plan.host_charge(slots).expect("invariant violated: a bank plan charges every host size within its ceiling");
-    let reserve = host_estimate.unallocated_prefill_reserve(plan.prefill_idle_host_bytes);
-    target_slots(host_estimate.pinned_import_room().saturating_sub(reserve), &shape, &charge)
+    let shape = BankShape::new(plan.tier_block_bytes(BankTier::Host), 0, ceiling, ceiling);
+    let charge = |slots| {
+        plan.host_charge(slots)
+            .expect("invariant violated: a bank plan charges every host size within its ceiling")
+    };
+    let share = shared_host_import_room(
+        host_estimate,
+        plan.prefill_idle_host_bytes,
+        plan.host_charge(1).unwrap_or(0),
+        shared_host_ranks,
+        extra_host_reserve,
+    );
+    target_slots(share, &shape, &charge)
+}
+
+/// Like [`clamped_host_slots`], partitioning live `HostRam` pinned import room
+/// evenly across `shared_host_ranks` concurrent ranks in one process while
+/// withholding `extra_host_reserve` (e.g. unbound lazy drafter/vision host
+/// upload staging) and one host-slot margin per concurrent peer so `P >= 2`
+/// parallel host-backing threads never oversubscribe cgroup / physical RAM.
+pub fn clamped_host_slots_for_share(
+    host_estimate: &Estimate,
+    plan: &crate::planning::ExpertBankPlan,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
+    host_slots_for_share_up_to(
+        host_estimate,
+        plan,
+        plan.host_slots,
+        shared_host_ranks,
+        extra_host_reserve,
+    )
+}
+
+/// Total host coverage slots (`pinned HostTier + pageable HostOverflow`) in
+/// `[0, plan.host_ceiling()]` admitted by live `HostRam` headroom (excluding
+/// driver-imposed pinned host apertures like Linux Vulkan 50% GTT or Windows
+/// WDDM 50% `SharedSystemMemory`, which already bounded `plan.host_slots`
+/// during `MemoryBudget::live_ledger`).
+pub fn overflow_host_slots_for_share(
+    host_estimate: &Estimate,
+    plan: &crate::planning::ExpertBankPlan,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
+    host_slots_for_share_up_to(
+        host_estimate,
+        plan,
+        plan.host_ceiling().unwrap_or(0),
+        shared_host_ranks,
+        extra_host_reserve,
+    )
+}
+
+pub(crate) fn shared_host_import_room(
+    host_estimate: &Estimate,
+    prefill_idle_host_bytes: u64,
+    slot_bytes: u64,
+    shared_host_ranks: usize,
+    extra_host_reserve: u64,
+) -> u64 {
+    let reserve = host_estimate
+        .unallocated_prefill_reserve(prefill_idle_host_bytes)
+        .saturating_add(extra_host_reserve);
+    let room = host_estimate.pinned_import_room().saturating_sub(reserve);
+    if shared_host_ranks > 1 {
+        let concurrent_margin = slot_bytes.saturating_mul((shared_host_ranks - 1) as u64);
+        room.saturating_sub(concurrent_margin) / shared_host_ranks as u64
+    } else {
+        room
+    }
 }
 
 /// The experts' target a load's import holds, `beside` the bytes the
@@ -282,6 +365,20 @@ pub fn held_target_with_pressure(
     shape: &BankShape,
     charge: &dyn Fn(u64) -> u64,
 ) -> u64 {
+    held_target_with_pressure_gated(hold_room, grow_room, at, owed, external_over, true, shape, charge)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn held_target_with_pressure_gated(
+    hold_room: u64,
+    grow_room: u64,
+    at: u64,
+    owed: u64,
+    external_over: u64,
+    allow_grow: bool,
+    shape: &BankShape,
+    charge: &dyn Fn(u64) -> u64,
+) -> u64 {
     let block = shape.block_bytes.max(1);
     let floor_charge = charge(shape.floor_slots);
     let above_floor = charge(at).saturating_sub(floor_charge);
@@ -290,7 +387,7 @@ pub fn held_target_with_pressure(
     let pressure_shrink = external_over > 0 && fits_hold < at && above_floor.saturating_sub(hold_room) >= block;
     let should_shrink = at > shape.saturation_slots || pressure_shrink;
     let gain = charge(fits_grow).saturating_sub(charge(at));
-    let should_grow = owed == 0 && external_over == 0 && !should_shrink && fits_grow > at && gain >= block;
+    let should_grow = allow_grow && owed == 0 && external_over == 0 && !should_shrink && fits_grow > at && gain >= block;
     let held = if at > shape.saturation_slots {
         shape.saturation_slots.min(if pressure_shrink { fits_hold } else { shape.saturation_slots })
     } else if pressure_shrink {
@@ -340,11 +437,22 @@ pub fn shared_targets_with_pressure(
     external_over: u64,
     holdings: &[(BankShape, u64, u64, &dyn Fn(u64) -> u64)],
 ) -> Vec<u64> {
+    shared_targets_with_pressure_gated(hold_room, grow_room, external_over, true, holdings)
+}
+
+fn shared_targets_with_pressure_gated(
+    hold_room: u64,
+    grow_room: u64,
+    external_over: u64,
+    allow_grow: bool,
+    holdings: &[(BankShape, u64, u64, &dyn Fn(u64) -> u64)],
+) -> Vec<u64> {
     let (mut left_hold, mut left_grow) = (hold_room, grow_room);
     holdings
         .iter()
         .map(|(shape, at, owed, charge)| {
-            let target = held_target_with_pressure(left_hold, left_grow, *at, *owed, external_over, shape, *charge);
+            let target =
+                held_target_with_pressure_gated(left_hold, left_grow, *at, *owed, external_over, allow_grow, shape, *charge);
             let used = charge(target) - charge(shape.floor_slots);
             left_hold = left_hold.saturating_sub(used);
             left_grow = left_grow.saturating_sub(used);
@@ -381,6 +489,78 @@ pub struct HoldingTarget<'a> {
     pub device_headroom: Option<seismic::HostTierHeadroom>,
     pub shape: BankShape,
     pub charge: Box<dyn Fn(u64) -> u64 + 'a>,
+}
+
+/// Single-owner live physical headroom and reserve-excess guard for
+/// `BankTier::Bank` holdings (`HoldingTarget::device_headroom`):
+/// - Returns `None` while `records_releasing` is `true` (fenced async drops
+///   are already returning `bank_spare` blocks to the OS, Issue #614) so
+///   transient returning blocks never trigger a cascading shrink.
+/// - Computes `excess` as the maximum of ledger physical reserve overshoot
+///   (`estimate.bank_reserve_excess()`) and any live WDDM DXGI reserve
+///   deficit (`wddm_local_cache_reserve(live.budget) - live.left`).
+/// - When `excess > 0`, returns `available = 0, excess` so growth is strictly
+///   forbidden while live physical residency breaches the store's reserve
+///   ceiling and `derive_with_device_reserve` shrinks the bank by `excess`
+///   (respecting the standard `block_bytes` hysteresis).
+/// - When `excess == 0` and non-releasing `bank_spare > 0` (or a live WDDM
+///   DXGI reading is available), bounds `available` by genuine physical
+///   headroom plus immediately reclaimable yielding cache
+///   (`limit - physical_resident - rise + yielding_cache + releasable_spare`),
+///   preventing post-shrink multi-pool `bank_spare` fragmentation from
+///   oscillating back into doomed growth attempts.
+pub fn bank_physical_headroom(
+    estimate: &Estimate,
+    records_releasing: bool,
+    live_device_local: Option<seismic::DeviceLocalHeadroom>,
+) -> Option<seismic::HostTierHeadroom> {
+    if records_releasing {
+        return None;
+    }
+    let ceiling = estimate.bank_hold_ceiling();
+    let limit = estimate.cap().map_or(ceiling, |cap| ceiling.min(cap));
+    let ledger_excess = estimate.bank_reserve_excess();
+    let live_wddm = if estimate.is_wddm_local() {
+        live_device_local.map(|live| {
+            let reserve = crate::memory::supply::wddm_local_cache_reserve(live.budget);
+            (live.left, reserve)
+        })
+    } else {
+        None
+    };
+    let live_excess = live_wddm.map_or(0, |(left, reserve)| reserve.saturating_sub(left));
+    let excess = ledger_excess.max(live_excess);
+    if excess > 0 {
+        return Some(seismic::HostTierHeadroom {
+            available: 0,
+            excess,
+        });
+    }
+    if estimate.bank_spare() == 0 && live_wddm.is_none() {
+        return None;
+    }
+    let rise = estimate.guarantee().max(estimate.peak_guarantee());
+    let reclaimable = estimate
+        .yielding_cache()
+        .saturating_add(estimate.releasable_spare());
+    let ledger_avail = limit
+        .saturating_sub(estimate.physical_resident())
+        .saturating_sub(rise)
+        .saturating_add(reclaimable);
+    let available = match live_wddm {
+        Some((left, reserve)) => {
+            let live_avail = left
+                .saturating_sub(reserve)
+                .saturating_sub(rise)
+                .saturating_add(reclaimable);
+            ledger_avail.min(live_avail)
+        }
+        None => ledger_avail,
+    };
+    Some(seismic::HostTierHeadroom {
+        available,
+        excess: 0,
+    })
 }
 
 /// Each of `targets` with its derived target, read from `ledgers` now: in
@@ -441,17 +621,27 @@ pub fn derive_with_device_reserve<'t>(
                 }
                 (hold_room, grow_room, external_over)
             } else {
-                let budget = estimate.bank_budget();
-                let limit = estimate.cap().map_or(budget, |cap| budget.min(cap));
-                let grow_room = if estimate.is_unwired_unified_host() {
+                let hold_ceiling = estimate.bank_hold_ceiling();
+                let limit = estimate.cap().map_or(hold_ceiling, |cap| hold_ceiling.min(cap));
+                let mut hold_room = estimate.hold_room();
+                let mut grow_room = if estimate.is_unwired_unified_host() {
                     let planned = members.iter().map(|target| target.prefill_reserve).max().unwrap_or(0);
                     estimate.unwired_uma_grow_room(planned, 0)
                 } else {
                     estimate.grow_room()
                 }
                 .saturating_sub(device_growth_reserve);
-                let external_over = estimate.held_non_yielding().saturating_sub(limit);
-                (estimate.hold_room(), grow_room, external_over)
+                let mut external_over = estimate.held_non_yielding().saturating_sub(limit);
+                if let Some(device_room) = members.iter().find_map(|target| target.device_headroom) {
+                    let device_grow = total_above_floor.saturating_add(device_room.available);
+                    grow_room = grow_room.min(device_grow);
+                    if device_room.excess > 0 {
+                        let device_hold = total_above_floor.saturating_sub(device_room.excess);
+                        hold_room = hold_room.min(device_hold);
+                        external_over = external_over.max(device_room.excess);
+                    }
+                }
+                (hold_room, grow_room, external_over)
             };
             // A sub-block deficit (`0 < deficit < block`) sheds a whole block
             // only when the store's physical bank holdings actually exceed
@@ -467,7 +657,13 @@ pub fn derive_with_device_reserve<'t>(
                     (target.shape, target.at, owed, &*target.charge)
                 })
                 .collect();
-            let slots = shared_targets_with_pressure(hold_room, grow_room, external_over, &shapes);
+            let slots = shared_targets_with_pressure_gated(
+                hold_room,
+                grow_room,
+                external_over,
+                estimate.admits_growth(),
+                &shapes,
+            );
             members.into_iter().zip(slots).collect::<Vec<_>>()
         })
         .collect()

@@ -95,6 +95,14 @@ struct WideTpw2Witness {
     struct Super { unsigned int w[24]; }; // 96 B: fits unpaired at TPW=1 (<=176 B), exceeds at TPW=2 (>176 B)
     struct Block { unsigned int w[2]; };  // 8 B
 };
+struct Nvfp4Witness {
+    static constexpr bool DENSE = false;
+    static constexpr bool NVFP4_OPERANDS = true;
+    struct Raw { unsigned int w[4]; };        // 16 B
+    struct Super { unsigned int w[16]; };     // 64 B == 4 * sizeof(Raw) -> can_kblock_pipe
+    struct Block { unsigned int w[8]; };      // 32 B
+    struct SuperBlock { unsigned int w[2]; }; // 8 B -> Stage <= 176 B
+};
 static_assert(projection::gemv_stage_mode<NarrowMmaWitness, NarrowMmaWitness, 1, false, 1>()
                   == projection::GemvStageMode::KBlockPipe,
               "NB=1 paired narrow can_kblock_pipe MMA (q2g64) must select KBlockPipe");
@@ -123,6 +131,16 @@ static_assert(decode_min_blocks_tpw<1, 1, NonPipeMmaWitness, NonPipeMmaWitness>(
               "paired non-k-block-pipelined MMA weights must stay at 1 block/SM");
 static_assert(decode_min_blocks_tpw<1, 2, WideKStagePairedWitness, WideKStagePairedWitness>() == 1,
               "paired TPW=2 with KStage > 96 B must stay at 1 block/SM");
+static_assert(projection::gemv_stage_mode<Nvfp4Witness, projection::NoWeight, 1, false, 1>() ==
+                  (projection::FP4_MMA ? projection::GemvStageMode::DoubleSuper
+                                       : projection::GemvStageMode::KBlockPipe),
+              "NB=1 unpaired NVFP4 must use DoubleSuper on SM120 FP4_MMA and KBlockPipe on SM86/89");
+static_assert(projection::gemv_stage_mode<Nvfp4Witness, projection::NoWeight, 1, false, 2>() ==
+                  (projection::FP4_MMA ? projection::GemvStageMode::DoubleSuper
+                                       : projection::GemvStageMode::KBlockPipe),
+              "NB=2 unpaired NVFP4 must use DoubleSuper on SM120 FP4_MMA and KBlockPipe on SM86/89");
+static_assert(decode_min_blocks_tpw<1, 1, Nvfp4Witness>() == 4,
+              "NB=1 TPW=1 unpaired NVFP4 must admit 4 blocks/SM on both SM120 and SM86/89");
 } // namespace detail
 constexpr int DECODE_BATCHES = (SEISMIC_CONST_VERIFY_ROWS + 7) / 8;
 static_assert(DECODE_BATCHES * 8 >= SEISMIC_CONST_VERIFY_ROWS, "DecodeGatheredShape must cover VERIFY_ROWS");

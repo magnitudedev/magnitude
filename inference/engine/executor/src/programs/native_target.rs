@@ -666,6 +666,27 @@ impl<'p> StepSubmitter<'p> {
         Ok(())
     }
 
+    /// Non-blockingly poll the `Compute` submission at `epoch` (`cuEventQuery`
+    /// on CUDA/WDDM). Returns `Ok(true)` once `epoch` has retired cleanly (and
+    /// advances `self.waited_epoch`), `Ok(false)` while still running, or `Err`
+    /// immediately if `epoch` faulted asynchronously on the GPU.
+    fn poll_epoch(&mut self, epoch: std::num::NonZeroU64) -> Result<bool, SubmitError> {
+        let epoch = epoch.get();
+        if self.waited_epoch >= epoch {
+            return Ok(true);
+        }
+        let Some(pos) = self.completions.iter().position(|(e, _)| *e == epoch) else {
+            return Ok(true);
+        };
+        if !self.completions[pos].1.is_complete() {
+            return Ok(false);
+        }
+        let (_, completion) = self.completions.remove(pos);
+        self.wait_completion(Some(completion))?;
+        self.waited_epoch = self.waited_epoch.max(epoch);
+        Ok(true)
+    }
+
     /// Wait on the host condvar for `Copies` async-DMA `PrefillFill` sync
     /// handles covering `(block, set, window)` and attach a cross-stream
     /// `cuStreamWaitEvent` (`follow_transfer`) before `Pass` runs on
@@ -725,11 +746,18 @@ impl<'p> StepSubmitter<'p> {
         }
         let mut tracked: Option<TrackedPrefillPass> = None;
         for pending in matching {
+            let front_epoch = pending.front_epoch;
             let ready = pending
                 .bank
                 .transport()
-                .take_prefill_sync(pending.layer, pending.sequence, pending.window)
-                .map_err(SubmitError::execution)?;
+                .take_prefill_sync_while(
+                    pending.layer,
+                    pending.sequence,
+                    pending.window,
+                    std::time::Duration::from_millis(2),
+                    || self.poll_epoch(front_epoch).map(|_| ()),
+                    SubmitError::execution,
+                )?;
             match &tracked {
                 Some(existing) => {
                     debug_assert_eq!(
@@ -1516,16 +1544,17 @@ impl RowState<'_> {
                 .collect(),
         ))
     }
-    /// Target block `block`'s indexer histories: its raw keys' and its
-    /// block keys' reads, each with its planes in descriptor order.
-    fn indexer(&self, block: u32) -> Result<[(usize, Vec<&Tensor>); 2], SubmitError> {
+    /// Target block `block`'s indexer histories: its optional raw keys' Window
+    /// (absent at rate 1) and its block keys' reads, each with its planes in
+    /// descriptor order.
+    fn indexer(
+        &self,
+        block: u32,
+    ) -> Result<(Option<(usize, Vec<&Tensor>)>, (usize, Vec<&Tensor>)), SubmitError> {
         let store = self.0.store();
-        let (Some(window), blocks) = store
+        let (window, blocks) = store
             .produced_domains(LayerRef::IndexKeys { block, part: 0 })
-            .ok_or_else(|| invalid("a selected attention layer has no indexer history"))?
-        else {
-            return Err(invalid("a selected attention layer's indexer keeps no raw keys"));
-        };
+            .ok_or_else(|| invalid("a selected attention layer has no indexer history"))?;
         let planes = self
             .0
             .slot(0)
@@ -1542,7 +1571,7 @@ impl RowState<'_> {
                     .collect(),
             )
         };
-        Ok([of(window), of(blocks)])
+        Ok((window.map(of), of(blocks)))
     }
     /// Target block `block`'s pooled source `part`
     /// (`StateStore::produced_domains`): its Window read with its pending
@@ -2108,21 +2137,37 @@ impl NativeTargetProgram {
             .into_iter()
             .find_map(|(block, hash)| (block == index).then(|| hash.clone()))
             .ok_or_else(|| invalid("a stored table's block has no row rule"))?;
+        let blocking = self.graphs.prepared.controls().media_mask
+            && hash.media == magnitude_family_contracts::NGramMedia::Blocking;
         match state.tokens() {
             TargetTokens::Host(host_slots) => {
                 let mut rows = Vec::new();
                 for (slot, host) in host_slots.iter().enumerate() {
                     let [start, end] = batch.segments[slot];
-                    let tokens = usize::try_from(start)
+                    let raw = usize::try_from(start)
                         .ok()
                         .zip(usize::try_from(end).ok())
                         .and_then(|(start, end)| batch.tokens.get(start..end))
-                        .ok_or_else(|| invalid("a slot's segment lies outside the batch"))?
+                        .ok_or_else(|| invalid("a slot's segment lies outside the batch"))?;
+                    let tokens = raw
                         .iter()
-                        .map(|token| u64::try_from(*token))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|_| invalid("a host token is negative"))?;
-                    rows.push(hash.rows(&host.slot.preceding, &tokens));
+                        .enumerate()
+                        .map(|(offset, token)| {
+                            let is_media = blocking
+                                && host.conditioning_slices.iter().any(|slice| {
+                                    offset >= slice.destination
+                                        && offset < slice.destination + slice.source.features.rows()
+                                });
+                            if is_media {
+                                Ok(None)
+                            } else {
+                                u64::try_from(*token)
+                                    .map(Some)
+                                    .map_err(|_| invalid("a host token is negative"))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows.push(hash.rows_with_media(&host.slot.preceding, &tokens));
                 }
                 Ok(StepRows::Known(rows))
             }
@@ -2130,7 +2175,8 @@ impl NativeTargetProgram {
                 let notice = notice
                     .cloned()
                     .ok_or_else(|| invalid("selected tokens without their notice"))?;
-                let preceding: Vec<Vec<u64>> = slots.iter().map(|slot| slot.preceding.clone()).collect();
+                let preceding: Vec<Vec<Option<u64>>> =
+                    slots.iter().map(|slot| slot.preceding.clone()).collect();
                 let segments = batch.segments[..preceding.len()].to_vec();
                 Ok(StepRows::Selected(Box::new(move || {
                     // A slot's rows are its segment's selection rows (a
@@ -2142,13 +2188,23 @@ impl NativeTargetProgram {
                         .iter()
                         .zip(&segments)
                         .map(|(preceding, &[start, end])| {
-                            let rows = usize::try_from(start).ok().zip(usize::try_from(end).ok()).and_then(|(start, end)| selected.get(start..end));
+                            let rows = usize::try_from(start)
+                                .ok()
+                                .zip(usize::try_from(end).ok())
+                                .and_then(|(start, end)| selected.get(start..end));
                             let tokens = rows.and_then(|rows| {
                                 rows.iter()
-                                    .map(|&[token, status]| u64::try_from(token).ok().filter(|_| status == 0))
+                                    .map(|&[token, status]| {
+                                        u64::try_from(token)
+                                            .ok()
+                                            .filter(|_| status == 0)
+                                            .map(Some)
+                                    })
                                     .collect::<Option<Vec<_>>>()
                             });
-                            tokens.map_or_else(Vec::new, |tokens| hash.rows(preceding, &tokens))
+                            tokens.map_or_else(Vec::new, |tokens| {
+                                hash.rows_with_media(preceding, &tokens)
+                            })
                         })
                         .collect())
                 })))
@@ -3077,11 +3133,21 @@ impl NativeTargetProgram {
                                 "nested BeginDmaPassSet before EndDmaPassSet"
                             );
                             let mut tracked: Option<TrackedPrefillPass> = None;
+                            let front_epoch = std::num::NonZeroU64::new(submitter.flush_epoch);
                             for sequence in sequences {
                                 let dma_ready = bank
                                     .transport()
-                                    .take_prefill_sync(layer, sequence, window)
-                                    .map_err(|e| e.to_string())?;
+                                    .take_prefill_sync_while(
+                                        layer,
+                                        sequence,
+                                        window,
+                                        std::time::Duration::from_millis(2),
+                                        || match front_epoch {
+                                            Some(epoch) => submitter.poll_epoch(epoch).map(|_| ()).map_err(|e| e.to_string()),
+                                            None => Ok(()),
+                                        },
+                                        |e| e,
+                                    )?;
                                 match &tracked {
                                     Some(existing) => {
                                         debug_assert_eq!(
@@ -3297,8 +3363,14 @@ impl NativeTargetProgram {
             .ok_or_else(|| invalid("batch has no terminal segment row"))?;
         let slots = u64::try_from(slots)
             .map_err(|_| invalid("request slot class exceeds u64"))?;
+        let conditioning = self.conditioning_sources(state, batch)?;
+        let media_rows = conditioning
+            .iter()
+            .map(|(_, start, end)| *start..*end)
+            .collect::<Vec<_>>();
         let controls = GraphControls::new(
             batch,
+            &media_rows,
             self.graphs.prepared.controls(),
             graph_workspace.slot_mut(),
         )?;
@@ -3306,11 +3378,6 @@ impl NativeTargetProgram {
             .outputs(entry_at)
             .exported(&entry.hidden)
             .ok_or_else(|| invalid("target embedding hidden was not exported"))?;
-        let conditioning = self.conditioning_sources(state, batch)?;
-        let media_rows = conditioning
-            .iter()
-            .map(|(_, start, end)| *start..*end)
-            .collect::<Vec<_>>();
         for (source, start, end) in conditioning {
             let overlay = self.overlay((end - start) as u64)?;
             let destination = hidden
@@ -3476,7 +3543,7 @@ impl NativeTargetProgram {
         let scored = match self.graphs.prepared.selection(index) {
             None => false,
             Some(selection) => {
-                let [_, (block_read, _)] = state.indexer(index as u32)?;
+                let (_, (block_read, _)) = state.indexer(index as u32)?;
                 let blocks = controls
                     .histories
                     .get(block_read)
@@ -3977,6 +4044,11 @@ impl NativeTargetProgram {
                     return Err(invalid("a per-layer block graph has no per-layer rows"));
                 }
             }
+            if let Some(port) = &graph.media_mask {
+                bindings
+                    .set(&self.unallocating(), port, controls.bound(LaunchControl::MediaMask)?)
+                    .map_err(SubmitError::from)?;
+            }
             // An n-gram input reads the step's token rows: the host's, as
             // the entry kept them, or the previous step's selection.
             if let Some(ports) = &graph.ngram {
@@ -4151,22 +4223,33 @@ impl NativeTargetProgram {
                 // their Block read, and where its class scores, its
                 // indexer's spans, complete units and unit lists there.
                 if let Some(IndexerHistoryPorts { planes, tables }) = indexer {
-                    let [(window_read, window), (block_read, blocks)] =
-                        state.indexer(index as u32)?;
-                    let [window_keys, window_coordinates] = window.as_slice() else {
-                        return Err(invalid("a selected read's pending-key planes are not two"));
-                    };
+                    let (window, (block_read, blocks)) = state.indexer(index as u32)?;
                     let [block_keys] = blocks.as_slice() else {
                         return Err(invalid("a selected read's unit-key planes are not one"));
                     };
-                    for (port, plane) in [
-                        (&planes.window_keys, window_keys),
-                        (&planes.window_coordinates, window_coordinates),
-                        (&planes.block_keys, block_keys),
-                    ] {
-                        bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
-                    }
+                    bindings.set(&self.unallocating(), &planes.block_keys, block_keys).map_err(SubmitError::from)?;
                     let read = |read| LaunchControl::Visible { read };
+                    match (&planes.window, &tables.window, window) {
+                        (Some(win_planes), Some(win_tables), Some((window_read, win_bufs))) => {
+                            let [window_keys, window_coordinates] = win_bufs.as_slice() else {
+                                return Err(invalid("a selected read's pending-key planes are not two"));
+                            };
+                            for (port, plane) in [
+                                (&win_planes.keys, window_keys),
+                                (&win_planes.coordinates, window_coordinates),
+                            ] {
+                                bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
+                            }
+                            for (port, control) in [
+                                (&win_tables.visible, read(window_read)),
+                                (&win_tables.destinations, LaunchControl::Destinations { read: window_read }),
+                            ] {
+                                bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
+                            }
+                        }
+                        (None, None, None) => {}
+                        _ => return Err(invalid("a selected read's window ports disagree with its state")),
+                    }
                     let index_tables = tables.index.iter().flat_map(|index| {
                         [
                             Some((&index.block_visible, read(block_read))),
@@ -4179,12 +4262,10 @@ impl NativeTargetProgram {
                         .into_iter()
                         .flatten()
                     });
-                    for (port, control) in [
-                        (&tables.window_visible, read(window_read)),
-                        (&tables.window_destinations, LaunchControl::Destinations { read: window_read }),
-                        (&tables.block_destinations, LaunchControl::Destinations { read: block_read }),
-                    ]
-                    .into_iter()
+                    for (port, control) in std::iter::once((
+                        &tables.block_destinations,
+                        LaunchControl::Destinations { read: block_read },
+                    ))
                     .chain(index_tables)
                     {
                         bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
@@ -4468,6 +4549,7 @@ impl GraphControls {
     /// launch's graph workspace `slot` as `layout` places them.
     fn new(
         batch: &TargetBatchUpload<'_>,
+        media_rows: &[std::ops::Range<usize>],
         layout: &LaunchControlLayout,
         slot: &mut seismic::NativeGraphFamilySlot,
     ) -> Result<Self, SubmitError> {
@@ -4538,6 +4620,15 @@ impl GraphControls {
                     Ok(match *control {
                         LaunchControl::Coordinates => {
                             Cow::Owned(i32_bytes(batch.coordinates.as_flattened()))
+                        }
+                        LaunchControl::MediaMask => {
+                            let mask = (0..rows)
+                                .map(|row| {
+                                    let row = row as usize;
+                                    i32::from(media_rows.iter().any(|r| r.contains(&row)))
+                                })
+                                .collect::<Vec<_>>();
+                            Cow::Owned(i32_bytes(&mask))
                         }
                         LaunchControl::Visible { read: at } => {
                             Cow::Borrowed(read(at)?.1.visible.as_slice())

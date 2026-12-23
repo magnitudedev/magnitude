@@ -71,7 +71,7 @@ struct Decode<'d, 'a, 'i> {
 impl Decode<'_, '_, '_> {
     fn scalar(&mut self, op: ScalarOp, dtypes: &[DType], inputs: &[Term]) -> Result<Term> {
         self.analysis
-            .total_recipe(&reference::scalar_recipe(op, dtypes), inputs)
+            .total_recipe(reference::scalar_recipe(op, dtypes), inputs)
     }
 }
 
@@ -97,12 +97,12 @@ impl registry::DecodeDomain for Decode<'_, '_, '_> {
         interpretation: &registry::CodeInterpretation,
     ) -> Result<Term> {
         self.analysis
-            .total_recipe(&reference::code_recipe(interpretation, bits), &[*raw])
+            .total_recipe(reference::code_recipe(interpretation, bits), &[*raw])
     }
 
     fn signed_code(&mut self, code: &Term, raw: &Term, bit: u32) -> Result<Term> {
         self.analysis
-            .total_recipe(&reference::signed_code_recipe(bit), &[*code, *raw])
+            .total_recipe(reference::signed_code_recipe(bit), &[*code, *raw])
     }
 
     fn interpret_grid_code(
@@ -112,12 +112,12 @@ impl registry::DecodeDomain for Decode<'_, '_, '_> {
         grid: &'static registry::GridCodes,
     ) -> Result<Term> {
         self.analysis
-            .total_recipe(&reference::grid_code_recipe(grid), &[*raw, *lane])
+            .total_recipe(reference::grid_code_recipe(grid), &[*raw, *lane])
     }
 
     fn decode_float_code(&mut self, raw: &Term, format: registry::FloatCodeFormat) -> Result<Term> {
         self.analysis
-            .total_recipe(&reference::float_code_recipe(format), &[*raw])
+            .total_recipe(reference::float_code_recipe(format), &[*raw])
     }
 
     fn convert_to_f32(&mut self, from: &Term, from_dtype: DType) -> Result<Term> {

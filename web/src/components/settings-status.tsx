@@ -52,10 +52,13 @@ export function SettingsStatus({ observation }: { observation: ServiceObservatio
     : residency?._tag === "Stopping" ? "Stopping model" : null
   const fraction = residency?._tag === "Loading" && isMeasuredModelLoadStage(residency.stage) ? residency.fraction : null
   const indicator = serviceIndicator({ ready, unavailable, modelActive: active !== undefined })
+  const serviceStopping = service?._tag === "Stopping"
   const serviceLabel = ready ? "Magnitude service running" : unavailable ? "Magnitude service unavailable"
+    : serviceStopping ? "Magnitude service stopping"
     : service?._tag === "Reconnecting" ? "Reconnecting to Magnitude" : "Magnitude service starting"
   const title = active ? formatLocalModelDisplayName(active.model)
     : unavailable ? "Magnitude is unavailable"
+    : serviceStopping ? "Stopping Magnitude"
     : service?._tag === "Reconnecting" ? "Reconnecting to Magnitude"
     : !ready ? "Starting Magnitude"
     : Result.isFailure(models) ? "Model status unavailable"

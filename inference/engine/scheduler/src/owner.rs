@@ -1907,18 +1907,20 @@ impl<F: ProgramFamily> Owner<F> {
         self.service.terminate_request(id, release);
     }
 
+    fn member_snapshot(member: &Member) -> RequestSnapshot {
+        snapshot(
+            member.state.generation(),
+            match member.state.generation().finish_reason() {
+                Some(finish) if ended(member.state.generation()) => Status::Terminal(finish),
+                _ => Status::AwaitingCompletion,
+            },
+        )
+    }
+
     pub fn snapshot(&self, request: RequestId) -> Option<RequestSnapshot> {
         if let Pipeline::InFlight(round, _) = &self.pipeline {
             if let Some(member) = round.members.get(&request) {
-                return Some(snapshot(
-                    member.state.generation(),
-                    match member.state.generation().finish_reason() {
-                        Some(finish) if ended(member.state.generation()) => {
-                            Status::Terminal(finish)
-                        }
-                        _ => Status::AwaitingCompletion,
-                    },
-                ));
+                return Some(Self::member_snapshot(member));
             }
         }
         let request = self.service.requests.get(&request)?;
@@ -1926,6 +1928,31 @@ impl<F: ProgramFamily> Owner<F> {
             request.state.generation(),
             self.service.status(request),
         ))
+    }
+
+    /// Snapshot every live request in this owner (both queued and in-flight)
+    /// so the worker's IPC session thread can answer `HostMessage::Status`
+    /// without queuing behind `Owner::run`.
+    pub fn snapshots(&self) -> std::collections::HashMap<RequestId, RequestSnapshot> {
+        let in_flight = match &self.pipeline {
+            Pipeline::InFlight(round, _) => round.members.len(),
+            Pipeline::Idle(_) => 0,
+        };
+        let mut out = std::collections::HashMap::with_capacity(
+            self.service.requests.len() + in_flight,
+        );
+        for (&id, request) in &self.service.requests {
+            out.insert(
+                id,
+                snapshot(request.state.generation(), self.service.status(request)),
+            );
+        }
+        if let Pipeline::InFlight(round, _) = &self.pipeline {
+            for (&id, member) in &round.members {
+                out.insert(id, Self::member_snapshot(member));
+            }
+        }
+        out
     }
 
     /// A fresh reading of every memory domain, then what each store's

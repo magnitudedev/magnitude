@@ -28,7 +28,22 @@ export * from "./serving-turn"
 export { installLinuxApplicationUpdate, guardLinuxInstallerParent, parseLinuxUpdateInstallation } from "./linux-update-maintenance"
 export { LinuxPackageUpdate, linuxPackageUpdateExitCode, linuxUpdateFailureReason } from "./linux-update-package"
 export { relaunchLinuxAfterUpdate, LinuxUpdateHandoffRequest, startLinuxUpdateHandoff, completeLinuxUpdateHandoff } from "./linux-update-handoff"
-export { relaunchWindowsAfterUpdate, WindowsUpdateHandoffRequest, startWindowsUpdateHandoff, completeWindowsUpdateHandoff } from "./windows-update-handoff"
+export {
+  relaunchWindowsAfterUpdate,
+  WindowsUpdateHandoffRequest,
+  startWindowsUpdateHandoff,
+  completeWindowsUpdateHandoff,
+  appendWindowsUpdateLog,
+  readLastWindowsInstallerDetail,
+  WINDOWS_INSTALLER_EXIT_ACCESS_DENIED,
+  WINDOWS_INSTALLER_EXIT_INVALID_INSTALLATION,
+  WINDOWS_INSTALLER_EXIT_FILES_IN_USE,
+  WINDOWS_INSTALLER_EXIT_UNSUPPORTED_ARCH,
+  WINDOWS_INSTALLER_EXIT_PATH_CONFLICT,
+  WINDOWS_INSTALLER_EXIT_DISK_FULL,
+  windowsInstallerFailureMessage,
+} from "./windows-update-handoff"
+export { WindowsProcessObserver, nativeWindowsProcessObserverLayer } from "./windows-process-observer"
 export { PreparedUpdate, UpdateInstallation, UnattendedHold, PreparedUpdateStore, PreparedUpdateFailed, makePreparedUpdateStore, recordPreparedUpdateFailure } from "./prepared-update"
 export { acquireUpdateInstallationLease, isUpdateInstallationActive } from "./update-installation-lease"
 export { UpdatePreferences, UpdatePreferencesFailed, makeUpdatePreferences } from "./update-preferences"
@@ -39,6 +54,13 @@ export { previousInstallationUpgrade } from "./previous-installation-live"
 export { AppearancePreferences, AppearancePreferencesFailed, makeAppearancePreferences } from "./appearance-preferences"
 
 export { recoverWindowsUpdateDirectory, WindowsUpdateDirectoryFailed } from "./windows-update-directory"
+export {
+  DEFAULT_WINDOWS_FS_RETRY_DELAYS,
+  fsErrorCode,
+  isWindowsFsLockError,
+  retryWindowsFsEffect,
+  type WindowsFsOperation,
+} from "./windows-fs"
 
 export { ApplicationRuntime, InstallationLayout, standaloneInstallationRoot, ApplicationProfile, ApplicationRuntimeUnavailable, resolveInstalledApplicationRuntime, resolveApplicationProfile, applicationNativeHostPath, applicationServiceCommand, makeApplicationService } from "./application-bootstrap"
 export {

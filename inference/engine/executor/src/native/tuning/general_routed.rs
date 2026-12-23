@@ -62,6 +62,8 @@ pub(crate) struct RoutedSelectCase {
     router_norm: Tensor,
     router: Tensor,
     bias: Tensor,
+    media_bias: Tensor,
+    media_mask: Tensor,
     expert_scale: Tensor,
     routes: CaseState,
     weights: CaseState,
@@ -92,7 +94,14 @@ impl EntryTuning for RoutedSelectTuning {
         let shape = self.binding.shape;
         let [_, statics @ ..] = shape.select_dimensions(0);
         let down = scale_extent(inputs, &self.scopes, WeightKind::ExpertDown)?;
-        Ok([statics.as_slice(), &[("ES", shape.expert_scale_extent(down))]].concat())
+        Ok([
+            statics.as_slice(),
+            &[
+                ("ES", shape.expert_scale_extent(down)),
+                ("MB", u64::from(shape.media_bias)),
+            ],
+        ]
+        .concat())
     }
 
     fn routed_work(&self) -> Option<RoutedWork> {
@@ -130,7 +139,12 @@ impl EntryTuning for RoutedSelectTuning {
             .map(|(index, scope)| {
                 let routes = inputs.scratch(Element::i32(), &[rows, shape.selected])?;
                 let weights = inputs.scratch(Element::f32(), &[rows, shape.selected])?;
-                let norm = inputs.weight(scope, WeightKind::InputNorm)?;
+                let norm_kind = if shape.shortcut_norm_epsilon.is_some() {
+                    WeightKind::ShortcutInputNorm
+                } else {
+                    WeightKind::InputNorm
+                };
+                let norm = inputs.weight(scope, norm_kind)?;
                 Ok(RoutedSelectCase {
                     residual: inputs.activation(
                         Element::f32(),
@@ -148,6 +162,16 @@ impl EntryTuning for RoutedSelectTuning {
                         inputs.weight(scope, WeightKind::RouterSelectionBias)?
                     } else {
                         inputs.f32s(&[shape.experts], &vec![0.0; experts])?
+                    },
+                    media_bias: if shape.media_bias {
+                        inputs.weight(scope, WeightKind::RouterMediaSelectionBias)?
+                    } else {
+                        inputs.f32s(&[0], &[])?
+                    },
+                    media_mask: if shape.media_bias {
+                        inputs.i32s(&[rows], &vec![0; rows as usize])?
+                    } else {
+                        inputs.i32s(&[0], &[])?
                     },
                     expert_scale: if shape.expert_scale {
                         inputs.weight(scope, WeightKind::ExpertScale)?
@@ -170,6 +194,8 @@ impl EntryTuning for RoutedSelectTuning {
             router_norm: &case.router_norm,
             router: &case.router,
             bias: &case.bias,
+            media_bias: &case.media_bias,
+            media_mask: &case.media_mask,
             expert_scale: &case.expert_scale,
             routes: case.routes.tensor_mut(),
             weights: case.weights.tensor_mut(),
@@ -186,7 +212,7 @@ impl EntryTuning for RoutedSelectTuning {
     }
 
     generated_entry!(routed_select, this => routed_select::Elements {
-        NW: this.binding.norm,
+        NW: this.binding.shortcut_norm.unwrap_or(this.binding.norm),
         RNW: this.binding.router_norm,
         RW: this.binding.router,
         A: this.binding.activation,
@@ -222,7 +248,7 @@ impl RoutedSelectStreamedTuning {
     fn elements(&self) -> routed_select_streamed::Elements {
         let b = self.resident.binding;
         routed_select_streamed::Elements {
-            NW: b.norm,
+            NW: b.shortcut_norm.unwrap_or(b.norm),
             RNW: b.router_norm,
             RW: b.router,
             A: b.activation,
@@ -286,6 +312,8 @@ impl EntryTuning for RoutedSelectStreamedTuning {
             router_norm: &select.router_norm,
             router: &select.router,
             bias: &select.bias,
+            media_bias: &select.media_bias,
+            media_mask: &select.media_mask,
             expert_scale: &select.expert_scale,
             routes: select.routes.tensor_mut(),
             weights: select.weights.tensor_mut(),

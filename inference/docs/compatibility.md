@@ -26,9 +26,9 @@ The CPU backend serves hosts with no GPU above any backend's floor.
 | Backend | Platforms | Hardware floor | Driver / OS floor |
 | --- | --- | --- | --- |
 | Metal | macOS arm64 | Any Apple silicon Mac running macOS 15 | macOS 15 |
-| CUDA | Linux x64/arm64, Windows x64 | Compute capability 8.0 (Ampere) | NVIDIA R525 (CUDA 12.0) |
-| Vulkan | Linux x64/arm64, Windows x64 | Vulkan 1.3 device meeting the Vulkan floor (below) | Current vendor driver reporting Vulkan 1.3 |
-| CPU | All hosts | x86-64-v2 or AArch64 | glibc 2.35 (Linux), macOS 15 |
+| CUDA | Linux x64/arm64, Windows x64/arm64 | Compute capability 8.0 (Ampere) | NVIDIA R525 (CUDA 12.0); CUDA 13.0+ (NVRTC 13.5) on Windows arm64 (RTX Spark N1X) |
+| Vulkan | Linux x64/arm64, Windows x64/arm64 | Vulkan 1.3 device meeting the Vulkan floor (below) | Current vendor driver reporting Vulkan 1.3 |
+| CPU | Linux x64/arm64, Windows x64/arm64, macOS arm64 | x86-64-v2 or AArch64 | glibc 2.35 (Linux), macOS 15 |
 
 ## Metal
 
@@ -55,29 +55,34 @@ The CPU backend serves hosts with no GPU above any backend's floor.
   | 10.0 / 10.3 | B200, B300 |
   | 11.0 | Jetson AGX Thor (via forward-compatible `compute_100` PTX + driver JIT) |
   | 12.0 | RTX 50 series |
-  | 12.1 | GB10 (DGX Spark) |
+  | 12.1 | GB10 (DGX Spark), RTX Spark N1X |
 
   The floor exists because the kernels rely on bf16 tensor-core MMA and asynchronous
   global-to-shared copies (`cp.async`), both introduced with sm_80.
 - **Excluded architectures:** Turing (RTX 20, GTX 16, T4) and Volta (V100) are excluded from
   CUDA and served by Vulkan. Pascal and older are not served by CUDA.
 - **Two compilation routes:**
-  - Model kernels are CUDA C++ compiled on the user's machine by the bundled **NVRTC 12.9**:
+  - Model kernels are CUDA C++ compiled on the user's machine by the bundled **NVRTC 12.9**
+    (Linux and Windows x64) or **NVRTC 13.5** (Windows arm64, e.g. RTX Spark N1X, `sm_121`):
     - For architectures natively in NVRTC's target set (`sm_80`–`sm_121`), NVRTC compiles
       directly into a CUBIN for the device's exact architecture (`sm_<arch>` / `sm_<arch>a`).
     - For newer architectures outside NVRTC's native target set (such as Jetson AGX Thor
-      `sm_110` or future architectures like Rubin), NVRTC compiles to forward-compatible
-      baseline PTX (e.g. `compute_100`) and the CUDA driver's JIT links it once into a native
-      CUBIN cached on disk alongside the driver version.
+      `sm_110` under NVRTC 12.9 or future architectures like Rubin), NVRTC compiles to
+      forward-compatible baseline PTX (e.g. `compute_100`) and the CUDA driver's JIT links it
+      once into a native CUBIN cached on disk alongside the driver version.
   - Compiler-generated kernels are PTX 7.1, compiled by the driver's JIT.
 
   Customer machines never need a CUDA toolkit. `libcuda` / `nvcuda.dll` comes from the
   driver.
-- **Driver floor: R525 (CUDA 12.0).**
+- **Driver floor: R525 (CUDA 12.0) on Linux and Windows x64; CUDA 13.0+ on Windows arm64.**
   - NVRTC 12.x CUBIN is guaranteed to load on any driver from the 12.x series (CUDA minor
     version compatibility).
+  - NVIDIA first shipped Windows arm64 CUDA in the 13.x series, so Windows arm64 bundles
+    **NVRTC 13.5** (`nvrtc64_130_0.dll` + `nvrtc-builtins64_135.dll`) and requires a CUDA 13.0+
+    driver (R580+), targeting unified-memory Blackwell (`sm_121`, RTX Spark N1X) and newer.
   - Forward-compatible PTX emitted by NVRTC `M.m` requires a driver at least as new as CUDA
-    `M.m` (CUDA 12.9 / R575+ for NVRTC 12.9) so the driver JIT accepts the emitted PTX ISA.
+    `M.m` (CUDA 12.9 / R575+ for NVRTC 12.9; CUDA 13.5+ for NVRTC 13.5) so the driver JIT
+    accepts the emitted PTX ISA.
   - Discovery checks both the driver floor and NVRTC readiness (availability, target
     resolution, and PTX driver floor) before admitting a CUDA device, rejecting unformable
     devices with a typed reason so automatic selection falls back cleanly to Vulkan.
@@ -85,9 +90,9 @@ The CPU backend serves hosts with no GPU above any backend's floor.
   - Driver 12.1+: 32 KiB kernel parameter space.
   - Driver 12.9+ on the Blackwell 10.x family: the `sm_100f` target with tcgen05 and tensor
     memory.
-  - Architecture-specific native CUBINs for `sm_110+` (such as `sm_110a` instructions) will
-    automatically activate once an NVRTC 13 tier is bundled alongside R580+ drivers, while
-    older GPUs keep the R525 floor.
+  - Architecture-specific native CUBINs for `sm_110+` (such as `sm_110a` instructions) on
+    Linux and Windows x64 will automatically activate once an NVRTC 13 tier is bundled
+    alongside R580+ drivers, while older GPUs keep the R525 floor.
 
 ## Vulkan
 
@@ -109,7 +114,7 @@ The CPU backend serves hosts with no GPU above any backend's floor.
     operations in compute
   - a subgroup width that can be 32, or a fixed width of 64 (see below)
 - **Extensions:**
-  - `VK_KHR_workgroup_memory_explicit_layout`, with 8-bit, 16-bit, and scalar layouts
+  - `VK_KHR_workgroup_memory_explicit_layout`, with 16-bit and scalar layouts
   - `VK_EXT_memory_budget`
 - **Numerics:**
   - fp32 round-to-nearest-even, declared as `RoundingModeRTE 32` only once the measurement job's
@@ -359,7 +364,7 @@ avoid, and formation refuses that shape where it can be recognised.
 | NVIDIA | Maxwell and newer on the proprietary driver (Windows, Linux). Turing and newer on NVK. | Kepler and older |
 | AMD | GCN4 (Polaris) and newer on Windows and RADV, including Vega-based Ryzen APUs. RDNA1 and newer run natively 32-wide. | Pre-Polaris GCN |
 | Intel | Gen9 (Skylake) and newer on Linux (ANV). On Windows: Gen9/9.5, and Xe-LP/Arc on drivers from 101.4499 (mid-2023) onward. | On Windows only: Ice Lake, Gemini Lake, and DG1 (the driver does not expose 64-bit integers). These run on CPU. |
-| Qualcomm | — | Adreno X (Snapdragon X): subgroup width 64/128 and no 8-bit workgroup-memory layout |
+| Qualcomm | — | Adreno X1 (Snapdragon X): subgroup width 64/128 (Adreno X2 satisfies the explicit-layout floor without 8-bit workgroup access) |
 
 Apple GPUs are served by Metal. MoltenVK is not a target.
 
@@ -390,7 +395,7 @@ Apple GPUs are served by Metal. MoltenVK is not a target.
   - AArch64: SME2 (Apple M4) and FP16 arithmetic
 - **Operating systems:**
   - Linux: glibc 2.35 (Ubuntu 22.04-compatible userspace)
-  - Windows x64
+  - Windows x64/arm64
   - macOS 15
 
 ## Pending conformance

@@ -22,7 +22,8 @@ use magnitude_artifacts::{
 };
 use magnitude_family_contracts::{WeightDescriptor, WeightRole};
 use seismic::{
-    DType, Device, Element, GgufScales, Grid, NativeTensorBatch, Tensor, TraceDetail, TracedSubmission,
+    DType, Device, Element, GgufScales, Grid, NativeTensorBatch, Tensor, TraceDetail,
+    TracedSubmission, memory::TransientBuffer,
 };
 use std::{
     cell::RefCell,
@@ -174,10 +175,13 @@ pub struct StoredTensor {
 }
 
 impl StoredTensor {
-    pub fn read(&self) -> Result<Vec<u8>, WeightImportError> {
+    pub fn read(&self) -> Result<TransientBuffer, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("tensor exceeds the host address range"))?;
-        self.source.read(self.offset, length).map_err(Into::into)
+        let mut data = TransientBuffer::zeroed(length)
+            .map_err(|error| invalid(format!("stored tensor buffer of {length} bytes: {error}")))?;
+        self.source.read_into(self.offset, &mut data)?;
+        Ok(data)
     }
 }
 
@@ -192,10 +196,13 @@ pub struct StoredGrid {
 }
 
 impl StoredGrid {
-    pub fn read(&self) -> Result<Vec<u8>, WeightImportError> {
+    pub fn read(&self) -> Result<TransientBuffer, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("scale grid exceeds the host address range"))?;
-        self.source.read(self.offset, length).map_err(Into::into)
+        let mut data = TransientBuffer::zeroed(length)
+            .map_err(|error| invalid(format!("scale grid buffer of {length} bytes: {error}")))?;
+        self.source.read_into(self.offset, &mut data)?;
+        Ok(data)
     }
 
     fn slice_experts(&self, start: u64, count: u64, experts: u64) -> Option<Self> {
@@ -224,8 +231,11 @@ impl StoredPart {
     pub(crate) fn read(&self) -> Result<crate::import_transforms::PartBytes, WeightImportError> {
         let length = usize::try_from(self.nbytes)
             .map_err(|_| invalid("stored part exceeds the host address range"))?;
+        let mut bytes = TransientBuffer::zeroed(length)
+            .map_err(|error| invalid(format!("stored part buffer of {length} bytes: {error}")))?;
+        self.source.read_into(self.offset, &mut bytes)?;
         Ok(crate::import_transforms::PartBytes {
-            bytes: self.source.read(self.offset, length)?,
+            bytes,
             grid: self.grid.as_ref().map(StoredGrid::read).transpose()?,
         })
     }
@@ -726,24 +736,40 @@ impl TileSource for TileImport {
             .collect::<Vec<_>>();
         let tile = staging.extents()[0] / tiles.len() as u64;
         let tile_bytes = tile as usize * self.table.row_bytes();
-        let mut bytes = vec![0; tiles.len() * tile_bytes];
-        // Tiles that follow one another in the table are read together.
-        let mut at = 0;
-        while at < tiles.len() {
-            let run = (at..tiles.len())
-                .take_while(|next| tiles[*next] == tiles[at] + (*next - at) as u64 * tile)
-                .count();
-            self.table
-                .gather_run(
-                    tiles[at],
-                    &mut bytes[at * tile_bytes..(at + run) * tile_bytes],
-                )
+        let total_bytes = tiles.len() * tile_bytes;
+        let gather_all = |out: &mut [u8]| -> Result<(), String> {
+            // Tiles that follow one another in the table are read together.
+            let mut at = 0;
+            while at < tiles.len() {
+                let run = (at..tiles.len())
+                    .take_while(|next| tiles[*next] == tiles[at] + (*next - at) as u64 * tile)
+                    .count();
+                self.table
+                    .gather_run(
+                        tiles[at],
+                        &mut out[at * tile_bytes..(at + run) * tile_bytes],
+                    )
+                    .map_err(|error| failed(&error))?;
+                at += run;
+            }
+            Ok(())
+        };
+        if let Some(base) = staging
+            .shared_address()
+            .filter(|_| staging.byte_len() == total_bytes as u64)
+        {
+            // SAFETY: `staging` is owned exclusively here until submitted below.
+            let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), total_bytes) };
+            gather_all(dst)?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        } else {
+            let mut bytes = TransientBuffer::zeroed(total_bytes)
                 .map_err(|error| failed(&error))?;
-            at += run;
+            gather_all(&mut bytes)?;
+            staging
+                .write_from_host(&bytes)
+                .map_err(|error| failed(&error))?;
         }
-        staging
-            .write_from_host(&bytes)
-            .map_err(|error| failed(&error))?;
         // Every run's conversion is queued in one batch.
         let mut batch = NativeTensorBatch::new(&self.unallocating);
         let mut staged = 0;
@@ -1097,14 +1123,11 @@ pub struct ResidencyStore {
     kept_table_rows: Option<std::path::PathBuf>,
     /// What the job stored of the bank's CPU sites.
     cpu_site: crate::assessment::StoredCpuSite,
-    /// The changes of the load's ledgers' scope, which the expert bank
-    /// holds each memory change of with its record from its open
-    /// (`memory::ledger::Changing`).
-    changes: std::sync::Arc<crate::memory::ledger::Changes>,
-    /// The device ledgers captured for target bank creation so callers like
-    /// `ShardedMeshExecutor` can start deferred/planned host-tier backing on
-    /// the rank's `ExpertBank` without re-opening ledgers.
-    ledgers: Option<crate::memory::ledger::DeviceLedgers>,
+    /// The device ledgers of this store's load scope: single source of truth
+    /// for both the scope's [`crate::memory::ledger::Changes`] coordinator and
+    /// post-load operations (thread ownership, deferred host-tier backing,
+    /// bank settling/reclaim, reconciled memory observation).
+    ledgers: crate::memory::ledger::DeviceLedgers,
     /// The claim to a linked host tier's load-time slots, which the bank
     /// allocates as each backs from its open: held exactly where the plan's
     /// bank has host slots ([`crate::memory::ledger::DeviceLedgers::host_backing`]),
@@ -1151,18 +1174,16 @@ impl ResidencyStore {
             programs,
             execution,
             domain,
-            ledgers.changes().clone(),
-            Some(ledgers.clone()),
+            ledgers.clone(),
             None,
             pools,
         )
     }
 
-    /// Construct a target residency store for the two-phase streamed-bank
-    /// import (`load_target_without_bank` -> `release_upload` ->
-    /// `prepare_target_bank` -> `open_target_bank`): `weights` holds only
-    /// non-banked target weights beside the transient upload window, so bank
-    /// record and host-tier splits happen later on the bank's own `Held` claim.
+    /// Construct a target residency store for a target without an open expert
+    /// bank (either whole-resident non-banked targets or the first phase of a
+    /// two-phase streamed-bank import: `load_target_without_bank` ->
+    /// `release_upload` -> `prepare_target_bank` -> `open_target_bank`).
     pub fn for_target_without_bank(
         device: Rc<Device>,
         programs: Rc<crate::native::AttestedPrograms>,
@@ -1176,8 +1197,7 @@ impl ResidencyStore {
             programs,
             execution,
             domain,
-            ledgers.changes().clone(),
-            Some(ledgers.clone()),
+            ledgers.clone(),
             None,
             pools,
         )
@@ -1195,18 +1215,63 @@ impl ResidencyStore {
         drop(self.upload.get_mut().take());
     }
 
-    /// The store of a component that opens no expert bank (the vision
-    /// tower's): its plan holds none, so no bank opens through it, with or
-    /// without a host tier's backing.
+    /// Split an already-claimed expert bank's record claims out of `weights`
+    /// after staged front-weight preloading and remaining target weight claim.
+    pub fn split_bank_records(
+        &self,
+        weights: &mut crate::memory::ledger::Held,
+    ) -> Result<(), WeightImportError> {
+        self.ledgers
+            .split_records(weights, self.execution.load())
+            .map_err(invalid)
+    }
+
+    /// Pre-import one whole-device target weight ahead of the main sequential
+    /// import pass using its own transient `upload` window, releasing `upload`
+    /// immediately before returning.
+    pub fn preload_target_weight(
+        &mut self,
+        charges: &seismic::Charges,
+        upload: crate::memory::ledger::Held,
+        definition: &magnitude_family_contracts::ModelDefinition,
+        package: &magnitude_artifacts::Package,
+        weight: &WeightPlan,
+    ) -> Result<(), crate::ResidencyError> {
+        let artifact = match weight.component.kind {
+            crate::ArtifactComponentKind::Target => package.target(),
+            crate::ArtifactComponentKind::Draft => package
+                .draft()
+                .ok_or_else(|| invalid("draft weight planned without the draft component"))
+                .map_err(crate::ResidencyError::from)?,
+            crate::ArtifactComponentKind::Projector => {
+                return Err(crate::ResidencyError::from(invalid(
+                    "a target load plans a projector weight",
+                )));
+            }
+        };
+        let activation = crate::resident_weights::activation_dtype(definition.decoder.activation_dtype);
+        let target = weight.resident.dtype().unwrap_or(activation);
+        self.with_upload(upload);
+        let result = self
+            .import_gguf(charges, artifact, &weight.descriptor, target)
+            .map(|_| ())
+            .map_err(crate::ResidencyError::from);
+        self.release_upload();
+        result
+    }
+
+    /// The store of an optional component that opens no expert bank (e.g., the
+    /// vision tower): its plan strips any expert bank, while retaining
+    /// `ledgers` so every store and component loader shares one ledger scope.
     pub fn for_component(
         device: Rc<Device>,
         programs: Rc<crate::native::AttestedPrograms>,
         execution: ExecutionPlan,
         domain: ResourceDomainId,
-        changes: std::sync::Arc<crate::memory::ledger::Changes>,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
-        Self::make(device, programs, execution.without_expert_bank(), domain, changes, None, None, pools)
+        Self::make(device, programs, execution.without_expert_bank(), domain, ledgers.clone(), None, pools)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1215,8 +1280,7 @@ impl ResidencyStore {
         programs: Rc<crate::native::AttestedPrograms>,
         execution: ExecutionPlan,
         domain: ResourceDomainId,
-        changes: std::sync::Arc<crate::memory::ledger::Changes>,
-        ledgers: Option<crate::memory::ledger::DeviceLedgers>,
+        ledgers: crate::memory::ledger::DeviceLedgers,
         host_backing: Option<crate::memory::ledger::Claim>,
         pools: crate::experts::LoadPools,
     ) -> Result<Self, WeightImportError> {
@@ -1239,7 +1303,6 @@ impl ResidencyStore {
             import_progress: None,
             kept_table_rows: None,
             cpu_site: Default::default(),
-            changes,
             ledgers,
             host_backing,
             upload: RefCell::new(None),
@@ -1290,9 +1353,14 @@ impl ResidencyStore {
         self.resident.clone()
     }
 
-    /// Device ledgers captured when this store was opened for a target bank.
-    pub(crate) fn ledgers(&self) -> Option<&crate::memory::ledger::DeviceLedgers> {
-        self.ledgers.as_ref()
+    /// Device ledgers of this store's load scope.
+    pub(crate) fn ledgers(&self) -> &crate::memory::ledger::DeviceLedgers {
+        &self.ledgers
+    }
+
+    /// Changes coordinator of this store's ledgers' scope.
+    pub(crate) fn changes(&self) -> &std::sync::Arc<crate::memory::ledger::Changes> {
+        self.ledgers.changes()
     }
 
     pub fn import_report(&self) -> ImportReport {
@@ -1550,7 +1618,7 @@ impl ResidencyStore {
         };
         // The bank allocates its plan's layout, which the plan charges.
         let sites = self.programs.expert_bank_sites(plan).map_err(invalid)?;
-        let rounds = if plan.tier_copy_dma() && charges.device().backend() == seismic::BackendName::Cuda && !plan.whole() {
+        let rounds = if plan.prefill_gpu_rounds() {
             Some(self.programs.expert_bank_rounds(plan).map_err(invalid)?)
         } else {
             None
@@ -1572,16 +1640,13 @@ impl ResidencyStore {
                     scope,
                     kind: magnitude_family_contracts::WeightKind::ExpertOutputNorm,
                 };
-                let is_draft = plan.layers()[index].is_draft();
                 let weight = load
                     .weights()
                     .find(|weight| weight.role == role)
                     .ok_or_else(|| invalid(format!("streamed layer {index}'s CPU site has expert_output_norm without a planned weight")))?;
-                let source_artifact = if is_draft {
-                    draft.ok_or_else(|| invalid("a banked draft layer has no draft artifact"))?
-                } else {
-                    artifact
-                };
+                let source_artifact =
+                    crate::planning::banked_weight_artifact(weight, artifact, draft)
+                        .map_err(invalid)?;
                 read_expert_output_norm(source_artifact, weight).map(Some)
             })
             .collect::<Result<Vec<_>, WeightImportError>>()?;
@@ -1604,12 +1669,9 @@ impl ResidencyStore {
                         .programs
                         .import_entry(weight)
                         .map_err(|error| invalid(error.to_string()))?;
-                    let source_artifact = match weight.role.scope {
-                        magnitude_family_contracts::WeightScope::DraftSublayer(_) => {
-                            draft.ok_or_else(|| invalid("a banked draft layer has no draft artifact"))?
-                        }
-                        _ => artifact,
-                    };
+                    let source_artifact =
+                        crate::planning::banked_weight_artifact(weight, artifact, draft)
+                            .map_err(invalid)?;
                     let stored = Stored::from_gguf(source_artifact, &weight.descriptor)
                         .map_err(|error| invalid(error.to_string()))?;
                     regions.push(crate::experts::HomeRegionImport {
@@ -1641,7 +1703,7 @@ impl ResidencyStore {
             lines,
             &self.cpu_site,
             self.pools.clone(),
-            (self.changes.clone(), self.host_backing.take()),
+            (self.changes().clone(), self.host_backing.take()),
             place_process,
             home_importer,
         )?;
@@ -1650,43 +1712,65 @@ impl ResidencyStore {
         // elastic bank that grew whole after `release_upload()` (`!plan.resident`),
         // import in bounded chunks so temporary upload memory stays small.
         if plan.whole() {
-            bank.import_whole(&mut |weight, records, record_at| {
-                let entry = self.programs.import_entry(weight).map_err(|error| error.to_string())?;
-                let source_artifact = match weight.role.scope {
-                    magnitude_family_contracts::WeightScope::DraftSublayer(_) => {
-                        draft.ok_or_else(|| "a banked draft layer has no draft artifact".to_owned())?
-                    }
-                    _ => artifact,
-                };
-                let stored = Stored::from_gguf(source_artifact, &weight.descriptor).map_err(|error| error.to_string())?;
-                if plan.resident {
-                    let source = crate::resources::filled_import(weight, &stored, charges)
-                        .map_err(|error| error.to_string())?;
-                    if entry.writes_records() {
-                        crate::programs::native_import::import_into(&entry, charges, &source, records, None)
-                            .map_err(|error| error.to_string())
+            let upload_store = self
+                .ledgers
+                .of_contract(&self.device, seismic::Contract::Upload)
+                .store();
+            bank.import_whole(&mut |weight, records, record_at| -> Result<(), WeightImportError> {
+                let entry = self
+                    .programs
+                    .import_entry(weight)
+                    .map_err(|error| invalid(error.to_string()))?;
+                let source_artifact =
+                    crate::planning::banked_weight_artifact(weight, artifact, draft)
+                        .map_err(invalid)?;
+                let stored = Stored::from_gguf(source_artifact, &weight.descriptor)?;
+                let upload_bytes = weight.source_bytes.max(stored.source_bytes());
+                let import_with = |upload_charges: &seismic::Charges,
+                                   upload_cap: Option<u64>|
+                 -> Result<(), WeightImportError> {
+                    if plan.resident && upload_cap.is_none_or(|cap| upload_bytes <= cap) {
+                        let source = crate::resources::filled_import(weight, &stored, upload_charges)?;
+                        if entry.writes_records() {
+                            crate::programs::native_import::import_into(
+                                &entry,
+                                upload_charges,
+                                &source,
+                                records,
+                                None,
+                            )
+                            .map_err(WeightImportError::Submit)
+                        } else {
+                            crate::programs::native_import::import_records(
+                                &entry,
+                                upload_charges,
+                                &source,
+                                records.extents(),
+                                record_at,
+                            )
+                            .map_err(WeightImportError::Submit)
+                        }
                     } else {
-                        crate::programs::native_import::import_records(
+                        crate::programs::native_import::import_whole_bounded(
                             &entry,
-                            charges,
-                            &source,
-                            records.extents(),
+                            upload_charges,
+                            weight,
+                            &stored,
+                            records,
                             record_at,
                         )
-                        .map_err(|error| error.to_string())
                     }
-                } else {
-                    crate::programs::native_import::import_whole_bounded(
-                        &entry,
-                        charges,
-                        weight,
-                        &stored,
-                        records,
-                        record_at,
-                    )
+                };
+                match self.upload.borrow_mut().as_mut() {
+                    Some(upload) => {
+                        let upload_cap = upload.bytes_in(&upload_store);
+                        upload.allocate(&self.device, |upload_charges| {
+                            import_with(upload_charges, Some(upload_cap))
+                        })
+                    }
+                    None => import_with(charges, None),
                 }
-            })
-            .map_err(invalid)?;
+            })?;
         }
         self.imported(plan.bytes().map_err(invalid)?)?;
         Ok(Some(bank))
@@ -1752,27 +1836,30 @@ impl ResidencyStore {
         Ok(weight)
     }
 
-    /// Imports a dense weight into the element its admitted plan chose.
+    /// Imports a weight into the element its admitted plan chose (dense or
+    /// packed).
     pub(crate) fn import_gguf_planned(
         &mut self,
         charges: &seismic::Charges,
         artifact: &GgufArtifact,
         descriptor: &WeightDescriptor,
     ) -> Result<ResidentWeight, WeightImportError> {
-        let target = self
+        let planned = self
             .execution
             .weights()
             .find(|weight| {
                 weight.component.identity == artifact.identity()
                     && matches_planned_descriptor(weight, descriptor)
             })
-            .and_then(|weight| weight.resident.dtype())
             .ok_or_else(|| {
                 invalid(format!(
-                    "weight {:?} has no dense element in the admitted WeightPlan",
+                    "weight {:?} is absent from the admitted WeightPlan",
                     descriptor.name
                 ))
             })?;
+        // Packed resident elements ignore the dense `target` dtype in
+        // `prepare_gguf`; `DType::F32` satisfies `validate_request`.
+        let target = planned.resident.dtype().unwrap_or(DType::F32);
         self.import_gguf(charges, artifact, descriptor, target)
     }
 
@@ -1906,7 +1993,7 @@ impl ResidencyStore {
                     actual_source,
                     crate::planning::resident_storage(
                         actual_source,
-                        crate::import_transforms::scaled_activations(descriptor),
+                        crate::planning::resident_activations(planned.role.kind, descriptor),
                         target,
                         layout,
                     )
@@ -2265,9 +2352,23 @@ impl ResidencyStore {
             .chain([bank])
             .sum::<Result<u64, String>>()
             .map_err(crate::ResidencyError::Invalid)?;
-        observer(0, total);
+        let mut completed = 0u64;
+        let mut seen_completed = HashSet::new();
+        for weight in &weights {
+            if seen_completed.insert(weight.storage_identity())
+                && self
+                    .resident
+                    .get(&ResidencyKey::for_plan(weight, false))
+                    .is_some()
+            {
+                completed = completed.saturating_add(
+                    weight.storage_bytes().map_err(crate::ResidencyError::Invalid)?,
+                );
+            }
+        }
+        observer(completed, total);
         self.import_progress = Some(ImportProgress {
-            completed: 0,
+            completed,
             total,
             observer,
         });
@@ -2330,7 +2431,7 @@ impl ResidencyStore {
                 .split_bank_growth_records(bank_claim, execution.load())
                 .map_err(crate::ResidencyError::Invalid)?;
         }
-        self.ledgers = Some(ledgers.clone());
+        self.ledgers = ledgers.clone();
         self.execution = execution;
         Ok(())
     }
@@ -2346,6 +2447,7 @@ impl ResidencyStore {
         target.bank = self
             .open_expert_bank(charges, package.target(), package.draft())
             .map_err(crate::ResidencyError::from)?;
+        target.ledgers = self.ledgers.clone();
         Ok(())
     }
 
@@ -2509,14 +2611,32 @@ fn read_expert_output_norm(
     let bytes = stored.read()?;
     let f32_bytes = match stored.dtype {
         DType::F32 => bytes,
-        dtype => Element::f32()
-            .repack_host(Element::dense(dtype), &stored.shape, &bytes)
-            .ok_or_else(|| {
+        dtype => {
+            let out_len = crate::planning::elements(&stored.shape)
+                .and_then(|count| usize::try_from(count).ok())
+                .and_then(|count| count.checked_mul(4))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "expert output norm {:?} byte length overflows",
+                        weight.descriptor.name
+                    ))
+                })?;
+            let mut out = TransientBuffer::zeroed(out_len).map_err(|error| {
                 invalid(format!(
-                    "expert output norm {:?} has unsupported dtype {dtype:?}",
+                    "expert output norm {:?} decode buffer: {error}",
                     weight.descriptor.name
                 ))
-            })?,
+            })?;
+            Element::dense(dtype)
+                .decode_f32_bytes_into_host(&stored.shape, &bytes, &mut out)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "expert output norm {:?} has unsupported dtype {dtype:?}",
+                        weight.descriptor.name
+                    ))
+                })?;
+            out
+        }
     };
     if f32_bytes.len() % 4 != 0 {
         return Err(invalid(format!(
@@ -2608,6 +2728,11 @@ impl<T: Clone> ComponentLoader<T> {
         store.resident.bytes(store.importer)
     }
 
+    /// The ledger `Changes` coordinator of this component's residency store.
+    pub(crate) fn changes(&self) -> std::sync::Arc<crate::memory::ledger::Changes> {
+        self.store.borrow().changes().clone()
+    }
+
     /// Drop the imports the component brought into its cache; another
     /// component's it found there stay resident with their storage identity.
     pub fn unload(&self) {
@@ -2616,7 +2741,7 @@ impl<T: Clone> ComponentLoader<T> {
         }
         let store = self.store.borrow();
         // The import's free and its claims' release are one change.
-        store.changes.clone().change(|_| {
+        store.changes().clone().change(|_| {
             store.resident.release(store.importer);
             self.claims.borrow_mut().clear();
         });
@@ -2641,7 +2766,7 @@ impl<T: Clone> ComponentLoader<T> {
         };
         *self.cached.borrow_mut() = None;
         let store = self.store.borrow();
-        store.changes.clone().change(|_| {
+        store.changes().clone().change(|_| {
             store.resident.release(store.importer);
             self.claims.borrow_mut().clear();
         });
@@ -2706,7 +2831,7 @@ impl<T: Clone> ComponentLoader<T> {
             Err(error) => {
                 *self.cached.borrow_mut() = None;
                 let store = self.store.borrow();
-                store.changes.clone().change(|_| {
+                store.changes().clone().change(|_| {
                     store.resident.release(importer);
                 });
                 Err((error, parked))
@@ -2816,7 +2941,7 @@ impl<T: Clone> ComponentLoader<T> {
                 // never poison `self.cached` on transient allocation, capacity,
                 // or submit refusals so a retry after VRAM reclaim can succeed.
                 let store = self.store.borrow();
-                store.changes.clone().change(|_| {
+                store.changes().clone().change(|_| {
                     store.resident.release(store.importer);
                 });
                 let transient = matches!(
@@ -3578,5 +3703,120 @@ mod tests {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         assert_eq!(down_decoded, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// `filled_import` maps ledger capacity refusals into typed
+    /// `WeightImportError::Refused { contract: Contract::Upload, .. }` (never
+    /// flattening to `Invalid` or `Allocation`), and routing the same import
+    /// through an active `CommittedKind::Upload` window succeeds even when the
+    /// `CommittedKind::Load` claim has zero unclaimed room left.
+    #[test]
+    fn filled_import_uses_upload_window_and_preserves_capacity_refusal() {
+        use crate::memory::ledger::{CommittedKind, DeviceLedgers, Ledgers, LoadShape};
+        use crate::planning::{ArtifactComponent, ArtifactComponentKind, Holding};
+        use magnitude_family_contracts::{SublayerIndex, WeightKind, WeightRole, WeightScope};
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "magnitude-residency-upload-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("expert.bin");
+        let elements = 256u64 * 1024; // 1 MiB f32
+        let byte_len = elements * 4;
+        std::fs::write(&path, vec![0u8; byte_len as usize]).unwrap();
+        let file = Arc::new(FileSource::open(&path).unwrap());
+        let stored = Stored::dense(StoredTensor {
+            source: file,
+            offset: 0,
+            nbytes: byte_len,
+            dtype: DType::F32,
+            shape: vec![elements],
+        });
+        let weight = WeightPlan {
+            role: WeightRole {
+                scope: WeightScope::TargetSublayer(SublayerIndex { block: 0, sublayer: 1 }),
+                kind: WeightKind::ExpertUp,
+            },
+            component: ArtifactComponent {
+                kind: ArtifactComponentKind::Target,
+                identity: magnitude_family_contracts::ArtifactIdentity([0; 32]),
+            },
+            source: Element::f32(),
+            upload: Element::f32(),
+            resident: Element::f32(),
+            shape: vec![elements],
+            descriptor: WeightDescriptor::stored("blk.0.ffn_up_exps.weight", vec![elements]),
+            source_bytes: byte_len,
+            resident_bytes: byte_len,
+            scale: None,
+            bound: 0,
+            holding: Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
+        };
+
+        // Store has room ONLY for `upload_window` (1 MiB) + `weights` (1 MiB),
+        // with 0 B unclaimed headroom left once both are claimed.
+        let store_room = byte_len * 2;
+        let reading = crate::memory::supply::Reading::device(
+            store_room,
+            store_room,
+            crate::domain::fixtures::NO_LAG,
+        );
+        let (ledgers, _) = DeviceLedgers::open_in(
+            &Ledgers::new(),
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        )
+        .read_scripted(reading);
+        let demand =
+            crate::memory::ClaimDemand { device: byte_len, ..crate::memory::ClaimDemand::default() };
+        let mut weights = ledgers
+            .changes()
+            .change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Load, demand))
+            .expect("weights claim fits");
+        let mut upload = ledgers
+            .changes()
+            .change(|keeping| ledgers.claim(&keeping.claims(), &device, CommittedKind::Upload, demand))
+            .expect("upload window claim fits");
+
+        // Consume 100% of `weights` (matching `ExpertBank::open_with_placement`).
+        let resident_tensor = weights
+            .allocate(&device, |charges| Tensor::zeros(charges, Element::f32(), &[elements]))
+            .expect("resident weight fits in weights claim");
+
+        // Allocating staging against exhausted `weights` fails with typed
+        // `WeightImportError::Refused { contract: Contract::Upload, .. }`.
+        let err = weights
+            .allocate(&device, |charges| crate::resources::filled_import(&weight, &stored, charges))
+            .expect_err("double-charging staging against exhausted weights claim must refuse");
+        assert!(
+            matches!(
+                err,
+                WeightImportError::Refused {
+                    contract: seismic::Contract::Upload,
+                    required,
+                    available: 0,
+                    ..
+                } if required >= byte_len
+            ),
+            "expected typed Upload capacity refusal, got {err:?}"
+        );
+
+        // Allocating staging against `upload` (`CommittedKind::Upload`) succeeds
+        // cleanly with 0 extra ledger room required.
+        let staged = upload
+            .allocate(&device, |upload_charges| {
+                crate::resources::filled_import(&weight, &stored, upload_charges)
+            })
+            .expect("staging inside upload window must succeed with zero unclaimed room");
+        assert_eq!(staged.byte_len(), byte_len);
+
+        drop(staged);
+        drop(resident_tensor);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

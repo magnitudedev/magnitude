@@ -1924,22 +1924,22 @@ pub(crate) fn catalog_components_present(
         let blob = repository_root
             .join("blobs")
             .join(blob_key(&component.content));
-        let Ok(canonical_blob) = blob.canonicalize() else {
-            return false;
-        };
-        if !canonical_blob.starts_with(&canonical_blobs)
-            || !blob
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
+        let destination = snapshot.join(&component.path);
+        if !destination
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
         {
             return false;
         }
-        let destination = snapshot.join(&component.path);
-        destination.metadata().is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata.len() == component.size_bytes
+        let linked = blob.canonicalize().is_ok_and(|canonical_blob| {
+            canonical_blob.starts_with(&canonical_blobs)
+                && blob
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() == component.size_bytes)
                 && same_file::is_same_file(&destination, &canonical_blob).unwrap_or(false)
-        })
+        });
+        // On a volume without hard links the blob's bytes were moved into the entry.
+        linked || crate::snapshot_blobs::publishes(repository_root, &blob, &destination)
     })
 }
 
@@ -2262,14 +2262,21 @@ pub(crate) fn build_model(
     let metadata_evidence = model_metadata_evidence(&content_id, primary_name)?;
     let cached_metadata = cache
         .read_index::<CachedModelMetadata>(ModelIndexKind::InventoryMetadata, &metadata_evidence);
+    let ephemeral = matches!(
+        &location,
+        ModelLocation::Directory { source_id, .. } if source_id == "remote_preview"
+    );
+    let inspect_file = |path: &Path| -> Result<gguf::GgufInspection, gguf::GgufError> {
+        if ephemeral {
+            gguf::read_local(path)?.gguf.complete()
+        } else {
+            let metadata = path.metadata().map_err(gguf::GgufError::from)?;
+            local_gguf_of(cache, path, &metadata, |_| {})?.complete()
+        }
+    };
     let inspected = match cached_metadata {
         Some(inspection) => inspection,
-        None => match primary
-            .metadata()
-            .map_err(gguf::GgufError::from)
-            .and_then(|metadata| local_gguf_of(cache, primary, &metadata, |_| {}))
-            .and_then(gguf::LocalGguf::complete)
-        {
+        None => match inspect_file(primary) {
             Ok(inspection) => {
                 let sibling_shards = sibling_weight_shard_paths(&location, primary);
                 let (quantization, quantization_name) = if sibling_shards.is_empty() {
@@ -2281,14 +2288,7 @@ pub(crate) fn build_model(
                     let mut all_shards = Vec::with_capacity(1 + sibling_shards.len());
                     all_shards.push(inspection.clone());
                     for shard_path in sibling_shards {
-                        if let Ok(shard) = shard_path
-                            .metadata()
-                            .map_err(gguf::GgufError::from)
-                            .and_then(|metadata| {
-                                local_gguf_of(cache, &shard_path, &metadata, |_| {})
-                            })
-                            .and_then(gguf::LocalGguf::complete)
-                        {
+                        if let Ok(shard) = inspect_file(&shard_path) {
                             all_shards.push(shard);
                         }
                     }

@@ -30,6 +30,7 @@ use crate::programs::native_target_graph::WeightOperands;
 use crate::planning::RoundingArguments;
 use magnitude_kernels::{
     attention_project, candidate_blocks, candidate_rows, indexer_keys, indexer_score, rows_topk,
+    vision_norm,
 };
 use magnitude_family_contracts::IndexerInput;
 use seismic::{Argument, Dim, Element, NativePort, WorkflowTensor, WorkflowTensorView};
@@ -45,6 +46,9 @@ pub(crate) struct IndexerElements {
     pub indexer: crate::IndexerBinding,
     /// The `qr` rows' width for a query over them; none over `x`.
     pub query_rank: Option<u64>,
+    /// Optional `(input_norm, pre_norm_weight, pre_norm_bias)` elements when
+    /// `IndexerQuery::pre_norm` is present.
+    pub pre_norm: Option<(Element, Element, Element)>,
     /// Separate query projection elements; `None` when fused into the main
     /// 6-segment `attention_project`.
     pub query_project: Option<[(&'static str, Element); 10]>,
@@ -71,11 +75,20 @@ impl IndexerElements {
                 (Some(low_rank.rank), low_rank.norm)
             }
         };
+        let pre_norm = indexer
+            .pre_norm
+            .map(|(weight, bias)| (query_norm, weight, bias));
+        let query_project_norm = if pre_norm.is_some() {
+            Element::f32()
+        } else {
+            query_norm
+        };
         Self {
             indexer,
             query_rank,
+            pre_norm,
             query_project: (!query_fused)
-                .then(|| segment(activation, query_norm, indexer.query, activation)),
+                .then(|| segment(activation, query_project_norm, indexer.query, activation)),
             weights_project: indexer
                 .head_weights
                 .map(|weights| segment(activation, binding.norm, weights, activation)),
@@ -111,8 +124,24 @@ pub(crate) fn segment(
     ]
 }
 
+/// Entries applying an indexer query's input RMSNorm (when the input arrives
+/// un-normalized) followed by its centered LayerNorm (`IndexerQuery::pre_norm`).
+pub(crate) struct IndexerPreNormEntries<'a, G: GraphDraft + 'a> {
+    pub input_norm: G::Binding<'a, vision_norm::Entry>,
+    pub pre_norm: G::Binding<'a, vision_norm::Entry>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for IndexerPreNormEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for IndexerPreNormEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// The indexer's entries at one graph class.
 pub(crate) struct IndexerEntries<'a, G: GraphDraft + 'a> {
+    /// Optional pre-projection norms (`IndexerQuery::pre_norm`).
+    pub query_pre_norm: Option<IndexerPreNormEntries<'a, G>>,
     /// Its projections, each bound to its own weight's and input norm's
     /// elements and by row range: the query's (`None` when fused into the
     /// main 6-segment `attention_project`) and, for projected head weights,
@@ -189,6 +218,8 @@ pub(crate) struct IndexerInputs<'v, 'a, G: GraphDraft + 'a> {
     /// `IndexerInput` names) and its projection under the query's norm.
     pub query_input: ProjectionInput<'v>,
     pub query: Projection<'v>,
+    /// Optional `(weight, bias)` for `IndexerQuery::pre_norm`.
+    pub query_pre_norm: Option<(&'v WorkflowTensor, &'v WorkflowTensor)>,
     /// Pre-projected query rows `[rows, heads * width]` in A when fused into
     /// the main 6-segment `attention_project`.
     pub preprojected_query: Option<WorkflowTensor>,
@@ -267,6 +298,126 @@ impl IndexerClass<'_> {
     }
 }
 
+/// Target workspace budget for the sparse indexer's `[chunk_m, N]` F32 score
+/// table. Chosen from problem geometry alone (no device-specific branches):
+/// decode/verify (`M <= 16`) and short contexts (`<= 64K`) fit in 1 chunk
+/// (`M * N * 4 <= INDEXER_SCORE_TILE_BUDGET_BYTES`) and emit the exact untiled
+/// graph; long-context prefill tiles `0..M` in steps of `chunk_m` so every
+/// chunk's score and candidate-block workspace aliases onto the same ~144 MiB
+/// slice.
+const INDEXER_SCORE_TILE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Smallest leading-row quantum whose byte stride is a multiple of
+/// `seismic::sizing::BUFFER_ALIGNMENT` given a guaranteed byte divisor of one
+/// row (`row_bytes_divisor > 0`).
+const fn aligned_row_step(row_bytes_divisor: u64) -> u64 {
+    let align = seismic::sizing::BUFFER_ALIGNMENT;
+    align / gcd_u64(align, if row_bytes_divisor == 0 { 1 } else { row_bytes_divisor })
+}
+
+/// Minimum aligned row step for a pooled indexer's `store_slice` outputs:
+/// `picks` (`[M, top]` i32) and, when producing a candidate pool, `pool`
+/// (`[M, blocks + R, 2]` i32, whose row bytes are always a multiple of 8
+/// regardless of `R`).
+const fn pooled_align_rows(top: u64, produces: bool) -> u64 {
+    let picks = aligned_row_step(top.saturating_mul(4));
+    if produces {
+        let pool = aligned_row_step(8);
+        if picks > pool { picks } else { pool }
+    } else {
+        picks
+    }
+}
+
+/// Minimum aligned row step for a selected token read's `store_slice` outputs:
+/// `bitmap` (`[M, words]` u32) and `segments` (`[M, ..., 2]` i32).
+const fn selected_align_rows(words: u64) -> u64 {
+    let bitmap = aligned_row_step(words.saturating_mul(4));
+    let segments = aligned_row_step(8);
+    if bitmap > segments { bitmap } else { segments }
+}
+
+/// Row-tile step `chunk_m` for scoring `rows` query rows over `scores`
+/// candidates per row, rounded to a power of two and aligned to `align_rows`
+/// (itself a power-of-two divisor of `BUFFER_ALIGNMENT`).
+fn indexer_row_tile(rows: u64, scores: u64, align_rows: u64) -> u64 {
+    let align_rows = align_rows.max(1);
+    let score_row_bytes = scores.saturating_mul(4);
+    if rows == 0
+        || score_row_bytes == 0
+        || rows.saturating_mul(score_row_bytes) <= INDEXER_SCORE_TILE_BUDGET_BYTES
+    {
+        return rows;
+    }
+    let raw = INDEXER_SCORE_TILE_BUDGET_BYTES / score_row_bytes;
+    let floored = if raw == 0 {
+        1
+    } else {
+        1u64 << (63 - raw.leading_zeros())
+    };
+    floored.max(align_rows).next_multiple_of(align_rows).min(rows)
+}
+
+/// Row-tiling geometry for a sparse indexer (`scores` candidates per row and
+/// minimum `BUFFER_ALIGNMENT`-aligned row step `align_rows`).
+///
+/// Single owner shared by graph builders (`attention::{graph, pooled}`) and
+/// certified-group partitioners (`native_target_graph`, `native_head`) so
+/// emitted tile loops and certification topology keys cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct IndexerRowTiling {
+    scores: u64,
+    align_rows: u64,
+}
+
+impl IndexerRowTiling {
+    /// Row-tiling geometry for a pooled index-list source (`attention::pooled`).
+    pub(crate) const fn pooled(scores: u64, top: u64, produces: bool) -> Self {
+        Self {
+            scores,
+            align_rows: pooled_align_rows(top, produces),
+        }
+    }
+
+    /// Row-tiling geometry for a selected token read (`attention::graph::select`).
+    pub(crate) const fn selected(words: u64, scores: u64) -> Self {
+        Self {
+            scores,
+            align_rows: selected_align_rows(words),
+        }
+    }
+
+    /// Row-tiling geometry for a selected read's [`crate::SelectionShape`].
+    pub(crate) fn of_selection(shape: crate::SelectionShape) -> Self {
+        Self::selected(shape.words, shape.units())
+    }
+
+    /// Row-tile step `chunk_m` emitted by the graph builder for `rows` query rows.
+    pub(crate) fn row_tile(self, rows: u64) -> u64 {
+        indexer_row_tile(rows, self.scores, self.align_rows)
+    }
+
+    /// Structural tile tag for certified-group partitioning: `0` when untiled
+    /// (`chunks <= 1`), or `chunks` (`> 1`) when row-tiled.
+    pub(crate) fn tile_tag(self, rows: u64) -> u64 {
+        if rows == 0 {
+            return 0;
+        }
+        let step = self.row_tile(rows);
+        let chunks = rows.div_ceil(step);
+        if chunks > 1 { chunks } else { 0 }
+    }
+}
+
 /// What the indexer of one class computes: each row's scores over its list
 /// (`[rows, N]` F32), and its picks (`[rows, top]` i32).
 pub(crate) struct Indexed {
@@ -274,63 +425,39 @@ pub(crate) struct Indexed {
     pub picks: WorkflowTensor,
 }
 
-/// One projection of `input` through `attention_project`'s query segment:
-/// `[rows, out]` in the activation element.
-fn project<'a, G: GraphDraft + 'a>(
-    graph: &mut G,
-    entry: G::Ranged<'a, attention_project::Entry>,
-    rows: &Dim,
-    out: Dim,
-    input: &ProjectionInput<'_>,
-    projection: &Projection<'_>,
-    constants: &mut Vec<GraphConstant>,
-) -> Result<WorkflowTensor, GraphError> {
-    let empty = projection.weight.slice_leading(0, 0);
-    let absent = GraphConstant::absent(graph, constants)?.tensor().clone();
-    let operands = projection.operands;
-    Ok(graph
-        .enqueue(
-            G::pick(entry, rows),
-            &[
-                query_projection_dimensions(rows.clone(), input.width.clone(), out).as_slice(),
-                query_operand_dimensions(operands).as_slice(),
-                &input.form.dimensions(input.width.clone()),
-            ]
-            .concat(),
-            attention_project::WorkflowArgs {
-                hidden: input.rows.into(),
-                input_norm: projection.norm.into(),
-                query_weight: projection.weight.into(),
-                gate_weight: (&empty).into(),
-                key_weight: (&empty).into(),
-                value_weight: (&empty).into(),
-                indexer_query_weight: (&empty).into(),
-                indexer_key_weight: (&empty).into(),
-                epsilon: projection.epsilon,
-                project_mode: 0.into(),
-                query_scale: (&operands.scale.tensor).into(),
-                gate_scale: (&absent).into(),
-                key_scale: (&absent).into(),
-                value_scale: (&absent).into(),
-                query_bound: (&operands.bound.tensor).into(),
-                gate_bound: (&absent).into(),
-                key_bound: (&absent).into(),
-                value_bound: (&absent).into(),
-            },
-        )?
-        .r0)
+/// Full-batch projections and rotary/rounding inputs prepared once for a class,
+/// ready to score either the whole batch (`0..M`) or aligned row chunks
+/// (`start..end`) whose temporary score and candidate-block buffers alias in
+/// Seismic's workspace arena.
+pub(crate) struct PreparedScore<'s, 'v> {
+    class: IndexerClass<'s>,
+    query: WorkflowTensorView,
+    has_head_weights: bool,
+    head_weights: WorkflowTensorView,
+    query_norm: WorkflowTensorView,
+    query_epsilon: Argument<f32>,
+    rotary: [&'v WorkflowTensor; 3],
+    rotary_adjacent: bool,
+    rotary_trailing: bool,
+    coordinates: &'v WorkflowTensorView,
+    keys: NativePort,
+    spans: &'v WorkflowTensorView,
+    complete: &'v WorkflowTensorView,
+    form: WorkflowTensorView,
+    none: WorkflowTensorView,
+    query_rounding: RoundingArguments,
+    slab_rows: Argument<u32>,
 }
 
-/// Writes the keys of the rows the producer completes (an indexer keeping its
-/// own) and scores each row's list (`indexer_score`), returning `[rows, N]`
-/// F32 scores.
-pub(crate) fn score<'a, G: GraphDraft + 'a>(
+/// Writes the keys of the rows the producer completes (once for all `M` rows)
+/// and projects the query and optional head weights once for all `M` rows.
+pub(crate) fn prepare_score<'s, 'v, 'a, G: GraphDraft + 'a>(
     graph: &mut G,
-    class: &IndexerClass<'_>,
+    class: &IndexerClass<'s>,
     entries: IndexerEntries<'a, G>,
-    inputs: IndexerInputs<'_, 'a, G>,
+    inputs: IndexerInputs<'v, 'a, G>,
     constants: &mut Vec<GraphConstant>,
-) -> Result<WorkflowTensor, GraphError> {
+) -> Result<PreparedScore<'s, 'v>, GraphError> {
     let indexed = class.indexed;
     let source = indexed.source;
     let (rows, heads, width) = (&class.rows, &source.heads, &source.width);
@@ -403,10 +530,119 @@ pub(crate) fn score<'a, G: GraphDraft + 'a>(
             let entry = entries
                 .query_project
                 .ok_or("an indexer without its query projection or preprojected query")?;
-            project(graph, entry, rows, heads * width, &inputs.query_input, &inputs.query, constants)?
+            match (entries.query_pre_norm, inputs.query_pre_norm, indexed.query_pre_norm) {
+                (Some(pre_entries), Some((pn_weight, pn_bias)), Some(pn_eps)) => {
+                    if inputs.query_input.form.parts != 1 {
+                        return Err("indexer query pre_norm over multi-part mix partials is unsupported".into());
+                    }
+                    let in_width = &inputs.query_input.width;
+                    let empty_order = GraphConstant::empty_of(
+                        graph,
+                        Element::i32(),
+                        &[Dim::from(0u64), rows.clone()],
+                        constants,
+                    )?;
+                    let normed_input = if inputs.query_input.form.normalized {
+                        let empty_bias = GraphConstant::empty_of(
+                            graph,
+                            Element::f32(),
+                            &[Dim::from(0u64), in_width.clone()],
+                            constants,
+                        )?;
+                        let src = inputs
+                            .query_input
+                            .rows
+                            .reshape(&[rows.clone(), Dim::from(1u64), in_width.clone()]);
+                        let w = inputs.query.norm.reshape(&[Dim::from(1u64), in_width.clone()]);
+                        graph
+                            .enqueue(
+                                pre_entries.input_norm,
+                                &[
+                                    ("C", rows.clone()),
+                                    ("G", Dim::from(1u64)),
+                                    ("H", in_width.clone()),
+                                    ("NW", Dim::from(1u64)),
+                                    ("NB", Dim::from(0u64)),
+                                    ("NO", Dim::from(0u64)),
+                                ],
+                                vision_norm::WorkflowArgs {
+                                    source: (&src).into(),
+                                    weight: (&w).into(),
+                                    bias: (&empty_bias).into(),
+                                    order: (&empty_order).into(),
+                                    epsilon: inputs.query.epsilon,
+                                    centered: 0i32.into(),
+                                    interleave: 0i32.into(),
+                                    activation: 0i32.into(),
+                                },
+                            )?
+                            .value
+                            .reshape(&[rows.clone(), Dim::from(1u64), in_width.clone()])
+                    } else {
+                        inputs
+                            .query_input
+                            .rows
+                            .reshape(&[rows.clone(), Dim::from(1u64), in_width.clone()])
+                    };
+                    let pre_normed = graph
+                        .enqueue(
+                            pre_entries.pre_norm,
+                            &[
+                                ("C", rows.clone()),
+                                ("G", Dim::from(1u64)),
+                                ("H", in_width.clone()),
+                                ("NW", Dim::from(1u64)),
+                                ("NB", Dim::from(1u64)),
+                                ("NO", Dim::from(0u64)),
+                            ],
+                            vision_norm::WorkflowArgs {
+                                source: (&normed_input).into(),
+                                weight: (&pn_weight.reshape(&[Dim::from(1u64), in_width.clone()])).into(),
+                                bias: (&pn_bias.reshape(&[Dim::from(1u64), in_width.clone()])).into(),
+                                order: (&empty_order).into(),
+                                epsilon: pn_eps.f32(),
+                                centered: 1i32.into(),
+                                interleave: 0i32.into(),
+                                activation: 0i32.into(),
+                            },
+                        )?
+                        .value;
+                    let empty_norm = GraphConstant::empty_of(
+                        graph,
+                        Element::f32(),
+                        &[Dim::from(0u64)],
+                        constants,
+                    )?;
+                    let pre_normed_view = pre_normed.reshape(&[rows.clone(), in_width.clone()]);
+                    let empty_norm_view = empty_norm.reshape(&[Dim::from(0u64)]);
+                    project(
+                        graph,
+                        entry,
+                        rows,
+                        heads * width,
+                        &ProjectionInput {
+                            rows: &pre_normed_view,
+                            width: in_width.clone(),
+                            form: InputForm::PLAIN,
+                        },
+                        &Projection {
+                            weight: inputs.query.weight,
+                            operands: inputs.query.operands,
+                            norm: &empty_norm_view,
+                            epsilon: Argument::from(0.0_f32),
+                        },
+                        constants,
+                    )?
+                }
+                (None, None, None) => {
+                    project(graph, entry, rows, heads * width, &inputs.query_input, &inputs.query, constants)?
+                }
+                _ => return Err("an indexer's query pre_norm entries and weights disagree".into()),
+            }
         }
     }
     .reshape(&[rows.clone(), heads.clone(), width.clone()]);
+    let has_head_weights = inputs.head_weights.is_some();
     let head_weights = match (&inputs.head_weights, entries.weights_project) {
         (Some((input, projection)), Some(entry)) => {
             project(graph, entry, rows, heads.clone(), input, projection, constants)?
@@ -418,40 +654,273 @@ pub(crate) fn score<'a, G: GraphDraft + 'a>(
         _ => return Err("an indexer's head-weight projection and its inputs disagree".into()),
     };
     let query_rounding = RoundingArguments::of(indexed.query_rounding)?;
-    let scores = &class.scores;
-    let score_slots = none.reshape(&[Dim::from(0), scores.clone()]);
-    let score = graph
+    Ok(PreparedScore {
+        class: class.clone(),
+        query,
+        has_head_weights,
+        head_weights,
+        query_norm,
+        query_epsilon,
+        rotary: inputs.rotary,
+        rotary_adjacent: inputs.rotary_adjacent,
+        rotary_trailing: inputs.rotary_trailing,
+        coordinates: inputs.coordinates,
+        keys: inputs.keys.clone(),
+        spans: inputs.spans,
+        complete: inputs.complete,
+        form,
+        none,
+        query_rounding,
+        slab_rows,
+    })
+}
+
+impl<'s, 'v> PreparedScore<'s, 'v> {
+    fn chunk_class(&self, chunk_rows: u64) -> IndexerClass<'s> {
+        IndexerClass {
+            rows: Dim::from(chunk_rows),
+            ..self.class.clone()
+        }
+    }
+
+    /// Scores `[start..end)` rows over their visible/pool lists (`[end - start, N]` F32).
+    pub(crate) fn score_chunk<'a, G: GraphDraft + 'a>(
+        &self,
+        graph: &mut G,
+        entries: IndexerEntries<'a, G>,
+        start: u64,
+        end: u64,
+    ) -> Result<WorkflowTensor, GraphError> {
+        let total_rows = self.class.rows.fixed();
+        let chunk_rows = end - start;
+        let full = start == 0 && end == total_rows;
+        let chunk_class = if full {
+            self.class.clone()
+        } else {
+            self.chunk_class(chunk_rows)
+        };
+        let query = if full {
+            self.query.clone()
+        } else {
+            self.query.slice_leading(start, end)
+        };
+        let head_weights = if full {
+            self.head_weights.clone()
+        } else if self.has_head_weights {
+            self.head_weights.slice_leading(start, end)
+        } else {
+            self.query
+                .slice_leading(0, 0)
+                .reshape(&[Dim::from(chunk_rows), Dim::from(0)])
+        };
+        let coordinates = if full {
+            self.coordinates.clone()
+        } else {
+            self.coordinates.slice_leading(start, end)
+        };
+        let spans = if full {
+            self.spans.clone()
+        } else {
+            self.spans.slice_leading(start, end)
+        };
+        let [components, frequencies, amplitudes] = self.rotary;
+        let score_slots = self.none.reshape(&[Dim::from(0), self.class.scores.clone()]);
+        Ok(graph
+            .enqueue(
+                entries.score,
+                &chunk_class.score_dimensions(
+                    self.class.indexed.query_norm.is_some(),
+                    self.has_head_weights,
+                    self.rotary_adjacent,
+                    self.rotary_trailing,
+                ),
+                indexer_score::WorkflowArgs {
+                    query: (&query).into(),
+                    query_norm: (&self.query_norm).into(),
+                    head_weights: (&head_weights).into(),
+                    rotary_components: components.into(),
+                    rotary_frequencies: frequencies.into(),
+                    rotary_amplitudes: amplitudes.into(),
+                    coordinates: (&coordinates).into(),
+                    keys: self.keys.tensor().into(),
+                    spans: (&spans).into(),
+                    score_slots: (&score_slots).into(),
+                    form: (&self.form).into(),
+                    scale: self.class.indexed.scale.f32(),
+                    epsilon: self.query_epsilon,
+                    block: self.query_rounding.block,
+                    element: self.query_rounding.element,
+                    rounding_scale: self.query_rounding.scale,
+                    amax_floor: self.query_rounding.amax_floor,
+                    slab_rows: self.slab_rows,
+                },
+            )?
+            .value)
+    }
+
+    /// Picks top-k for `[start..end)` from `scores` (`[end - start, top]` i32).
+    pub(crate) fn topk_chunk<'a, G: GraphDraft + 'a>(
+        &self,
+        graph: &mut G,
+        entries: IndexerEntries<'a, G>,
+        scores: &WorkflowTensor,
+        picks: Picks<'_>,
+        start: u64,
+        end: u64,
+    ) -> Result<WorkflowTensor, GraphError> {
+        let total_rows = self.class.rows.fixed();
+        let chunk_rows = end - start;
+        let full = start == 0 && end == total_rows;
+        let source = self.class.indexed.source;
+        let complete = if full {
+            self.complete.clone()
+        } else {
+            self.complete.slice_leading(start, end)
+        };
+        let (list, list_spans) = match picks {
+            Picks::Rows => {
+                let spans = if full {
+                    self.spans.clone()
+                } else {
+                    self.spans.slice_leading(start, end)
+                };
+                (spans, self.class.spans.clone())
+            }
+            Picks::Units(units) => {
+                let units = if full {
+                    units.clone()
+                } else {
+                    units.slice_leading(start, end)
+                };
+                (units, Dim::from(1))
+            }
+        };
+        let top_slots = self.none.reshape(&[Dim::from(0), source.top.clone()]);
+        Ok(graph
+            .enqueue(
+                entries.topk,
+                &[
+                    ("M", Dim::from(chunk_rows)),
+                    ("N", self.class.scores.clone()),
+                    ("R", list_spans),
+                    ("K", source.top.clone()),
+                ],
+                rows_topk::WorkflowArgs {
+                    scores: scores.into(),
+                    complete: (&complete).into(),
+                    spans: (&list).into(),
+                    top_slots: (&top_slots).into(),
+                },
+            )?
+            .value)
+    }
+
+    /// Builds the candidate pool for `[start..end)` from `scores`
+    /// (`[end - start, blocks + R, 2]` i32).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn candidate_pool_chunk<'a, G: GraphDraft + 'a>(
+        &self,
+        graph: &mut G,
+        pool: &CandidatePool<Dim>,
+        topk: G::Binding<'a, rows_topk::Entry>,
+        entries: CandidateEntries<'a, G>,
+        scores: &WorkflowTensor,
+        start: u64,
+        end: u64,
+    ) -> Result<WorkflowTensor, GraphError> {
+        let total_rows = self.class.rows.fixed();
+        let chunk_rows = end - start;
+        let full = start == 0 && end == total_rows;
+        let chunk_class = if full {
+            self.class.clone()
+        } else {
+            self.chunk_class(chunk_rows)
+        };
+        let spans = if full {
+            self.spans.clone()
+        } else {
+            self.spans.slice_leading(start, end)
+        };
+        let complete = if full {
+            self.complete.clone()
+        } else {
+            self.complete.slice_leading(start, end)
+        };
+        candidate_pool(
+            graph,
+            &chunk_class,
+            pool,
+            topk,
+            entries,
+            scores,
+            &spans,
+            &complete,
+        )
+    }
+}
+
+/// One projection of `input` through `attention_project`'s query segment:
+/// `[rows, out]` in the activation element.
+fn project<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    entry: G::Ranged<'a, attention_project::Entry>,
+    rows: &Dim,
+    out: Dim,
+    input: &ProjectionInput<'_>,
+    projection: &Projection<'_>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<WorkflowTensor, GraphError> {
+    let empty = projection.weight.slice_leading(0, 0);
+    let absent = GraphConstant::absent(graph, constants)?.tensor().clone();
+    let operands = projection.operands;
+    Ok(graph
         .enqueue(
-            entries.score,
-            &class.score_dimensions(
-                indexed.query_norm.is_some(),
-                inputs.head_weights.is_some(),
-                inputs.rotary_adjacent,
-                inputs.rotary_trailing,
-            ),
-            indexer_score::WorkflowArgs {
-                query: (&query).into(),
-                query_norm: (&query_norm).into(),
-                head_weights: (&head_weights).into(),
-                rotary_components: components.into(),
-                rotary_frequencies: frequencies.into(),
-                rotary_amplitudes: amplitudes.into(),
-                coordinates: inputs.coordinates.into(),
-                keys: inputs.keys.tensor().into(),
-                spans: inputs.spans.into(),
-                score_slots: (&score_slots).into(),
-                form: (&form).into(),
-                scale: indexed.scale.f32(),
-                epsilon: query_epsilon,
-                block: query_rounding.block,
-                element: query_rounding.element,
-                rounding_scale: query_rounding.scale,
-                amax_floor: query_rounding.amax_floor,
-                slab_rows,
+            G::pick(entry, rows),
+            &[
+                query_projection_dimensions(rows.clone(), input.width.clone(), out).as_slice(),
+                query_operand_dimensions(operands).as_slice(),
+                &input.form.dimensions(input.width.clone()),
+            ]
+            .concat(),
+            attention_project::WorkflowArgs {
+                hidden: input.rows.into(),
+                input_norm: projection.norm.into(),
+                query_weight: projection.weight.into(),
+                gate_weight: (&empty).into(),
+                key_weight: (&empty).into(),
+                value_weight: (&empty).into(),
+                indexer_query_weight: (&empty).into(),
+                indexer_key_weight: (&empty).into(),
+                epsilon: projection.epsilon,
+                project_mode: 0.into(),
+                query_scale: (&operands.scale.tensor).into(),
+                gate_scale: (&absent).into(),
+                key_scale: (&absent).into(),
+                value_scale: (&absent).into(),
+                query_bound: (&operands.bound.tensor).into(),
+                gate_bound: (&absent).into(),
+                key_bound: (&absent).into(),
+                value_bound: (&absent).into(),
+                indexer_query_bound: (&absent).into(),
+                indexer_key_bound: (&absent).into(),
             },
         )?
-        .value;
-    Ok(score)
+        .r0)
+}
+
+/// Writes the keys of the rows the producer completes (an indexer keeping its
+/// own) and scores each row's list (`indexer_score`), returning `[rows, N]`
+/// F32 scores.
+pub(crate) fn score<'a, G: GraphDraft + 'a>(
+    graph: &mut G,
+    class: &IndexerClass<'_>,
+    entries: IndexerEntries<'a, G>,
+    inputs: IndexerInputs<'_, 'a, G>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<WorkflowTensor, GraphError> {
+    let total_rows = class.rows.fixed();
+    let prepared = prepare_score(graph, class, entries, inputs, constants)?;
+    prepared.score_chunk(graph, entries, 0, total_rows)
 }
 
 /// The indexer `index` of one class: writes the keys of the rows the
@@ -466,35 +935,11 @@ pub(crate) fn indexer<'a, G: GraphDraft + 'a>(
     picks: Picks<'_>,
     constants: &mut Vec<GraphConstant>,
 ) -> Result<Indexed, GraphError> {
-    let source = class.indexed.source;
-    let (rows, scores) = (&class.rows, &class.scores);
-    let complete = inputs.complete;
-    let spans = inputs.spans;
-    let score = score(graph, class, entries, inputs, constants)?;
-    let none = complete.slice_leading(0, 0);
-    let top_slots = none.reshape(&[Dim::from(0), source.top.clone()]);
-    let (list, list_spans) = match picks {
-        Picks::Rows => (spans, class.spans.clone()),
-        Picks::Units(units) => (units, Dim::from(1)),
-    };
-    let picks = graph
-        .enqueue(
-            entries.topk,
-            &[
-                ("M", rows.clone()),
-                ("N", scores.clone()),
-                ("R", list_spans),
-                ("K", source.top.clone()),
-            ],
-            rows_topk::WorkflowArgs {
-                scores: (&score).into(),
-                complete: complete.into(),
-                spans: list.into(),
-                top_slots: (&top_slots).into(),
-            },
-        )?
-        .value;
-    Ok(Indexed { scores: score, picks })
+    let total_rows = class.rows.fixed();
+    let prepared = prepare_score(graph, class, entries, inputs, constants)?;
+    let scores = prepared.score_chunk(graph, entries, 0, total_rows)?;
+    let picks = prepared.topk_chunk(graph, entries, &scores, picks, 0, total_rows)?;
+    Ok(Indexed { scores, picks })
 }
 
 /// The candidate pool of a producing indexer's class from its `scores`

@@ -1413,15 +1413,17 @@ impl QueueBatch {
 
 /// Encode ordered moves (`super::moves`) as one queue submission of
 /// copies and word writes (`DirectBatch::transfer`), which the queue runs
-/// after every earlier submission and any fill copies in `after`: refused,
+/// after every earlier submission and any fill copies in `after`, with
+/// explicit host-gate handling ([`super::moves::MoveSubmitMode`]): refused,
 /// nothing submitted, where a step is refused or the submission fails.
-pub(super) fn encode_moves(
+pub(super) fn encode_moves_with(
     device: &seismic_vulkan::Device,
     device_id: u64,
     after: &[Arc<dyn crate::completion::DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
-) -> Result<Committed, ExecutionError> {
-    use super::moves::MoveStep;
+    mode: super::moves::MoveSubmitMode,
+) -> Result<Option<Committed>, ExecutionError> {
+    use super::moves::{MoveStep, MoveSubmitMode};
     use crate::backends::vulkan_transfer_end;
     let (mut copies, mut words) = (Vec::new(), Vec::new());
     for step in steps {
@@ -1433,7 +1435,14 @@ pub(super) fn encode_moves(
         }
     }
     let device_waits = collect_device_waits(device_id, after, &[])?;
-    let mut batch = DirectBatch::unmeasured(device)?;
+    let mut batch = match mode {
+        MoveSubmitMode::Normal => DirectBatch::unmeasured(device)?,
+        MoveSubmitMode::IfUnheld => match DirectBatch::unmeasured_if_unheld(device)? {
+            Some(batch) => batch,
+            None => return Ok(None),
+        },
+        MoveSubmitMode::NoHeldWait => DirectBatch::unmeasured_without_held_wait(device)?,
+    };
     for wait in device_waits {
         match wait.owner {
             Some(owner) => batch.wait_device_semaphore_owned(wait.semaphore, wait.value, owner),
@@ -1441,8 +1450,14 @@ pub(super) fn encode_moves(
         }
     }
     batch.transfer(&copies, &words)?;
-    let submission = QueueSubmission::Unmeasured(batch.commit()?);
-    Ok(Committed::Vulkan(VulkanSubmission::new(vec![submission], None)))
+    let submission = match mode {
+        MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => QueueSubmission::Unmeasured(batch.commit()?),
+        MoveSubmitMode::IfUnheld => match batch.commit_if_unheld()? {
+            Some(submission) => QueueSubmission::Unmeasured(submission),
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(Committed::Vulkan(VulkanSubmission::new(vec![submission], None))))
 }
 
 /// Encode a batch of byte copies on Vulkan: on `side_family` via
@@ -1558,6 +1573,23 @@ pub(super) fn encode_fill_copies(
     )))
 }
 
+/// Record measured device durations for completed submissions into launch cost
+/// feedback, skipping unmeasured submissions (`None`) and propagating any
+/// execution error (notably `ExecutionError::DeviceLost` from post-completion
+/// timestamp queries) instead of swallowing it.
+fn observe_submissions<S, K>(
+    entries: impl IntoIterator<Item = (S, K)>,
+    mut measure: impl FnMut(S) -> Option<Result<f64, ExecutionError>>,
+    mut record: impl FnMut(K, f64),
+) -> Result<(), ExecutionError> {
+    for (submission, kinds) in entries {
+        if let Some(seconds) = measure(submission) {
+            record(kinds, seconds?);
+        }
+    }
+    Ok(())
+}
+
 impl VulkanSubmission {
     fn new(submissions: Vec<QueueSubmission>, feedback: Option<Feedback>) -> Self {
         assert!(
@@ -1617,28 +1649,30 @@ impl VulkanSubmission {
         }
     }
 
-    /// Teach the launch costs once, after completion.
-    fn observe(&self) {
+    /// Teach the launch costs once, after completion, propagating any execution
+    /// error (notably `ExecutionError::DeviceLost` from post-completion
+    /// timestamp queries) so a hung submission fails immediately instead of
+    /// misattributing the device loss to a subsequent op or transfer.
+    fn observe(&self) -> Result<(), ExecutionError> {
         let VulkanSubmissionKind::Compute { submissions, feedback } = &self.kind else {
-            return;
+            return Ok(());
         };
         let Some(feedback) = feedback
             .lock()
             .expect("submission feedback lock is never poisoned")
             .take()
         else {
-            return;
+            return Ok(());
         };
-        for (submission, kinds) in submissions.iter().zip(&feedback.kinds) {
-            let seconds = match submission {
-                QueueSubmission::Measured(submission) => submission.device_seconds().ok(),
-                QueueSubmission::Timed(submission) => submission.device_seconds().ok(),
+        observe_submissions(
+            submissions.iter().zip(&feedback.kinds),
+            |submission| match submission {
+                QueueSubmission::Measured(submission) => Some(submission.device_seconds()),
+                QueueSubmission::Timed(submission) => Some(submission.device_seconds()),
                 QueueSubmission::Unmeasured(_) => None,
-            };
-            if let Some(seconds) = seconds {
-                feedback.costs.observe(kinds, seconds);
-            }
-        }
+            },
+            |kinds, seconds| feedback.costs.observe(kinds, seconds),
+        )
     }
 
     /// Whether every queue submission completed, without waiting: the last
@@ -1652,7 +1686,7 @@ impl VulkanSubmission {
                     .expect("a Vulkan submission has a queue submission")
                     .completed()?;
                 if complete {
-                    self.observe();
+                    self.observe()?;
                 }
                 Ok(complete)
             }
@@ -1666,7 +1700,7 @@ impl VulkanSubmission {
                 for submission in submissions {
                     submission.finish()?;
                 }
-                self.observe();
+                self.observe()?;
                 Ok(())
             }
             VulkanSubmissionKind::Fill { queue, value, .. } => {
@@ -2175,5 +2209,51 @@ mod tests {
         assert_eq!(costs.estimate_one(single), Some(0.002));
         assert_eq!(costs.estimate_one(repeating), None);
         assert!(!fits_submission_within(Some(0.002), costs.estimate_one(repeating), Some(0.1)));
+    }
+
+    /// Issue #571 regression: `observe_submissions` records measured durations,
+    /// cleanly skips unmeasured submissions, and propagates `DeviceLost` (or
+    /// any execution error) instead of swallowing it via `.ok()`.
+    #[test]
+    fn observe_submissions_propagates_device_lost_and_skips_unmeasured() {
+        let costs = LaunchCosts::<u32>::default();
+
+        // Healthy measured + unmeasured entries succeed and record only measured entries.
+        let entries = [
+            (Some(Ok(0.015)), vec![(1u32, 1u32)]),
+            (None, vec![(2, 1)]),
+            (Some(Ok(0.030)), vec![(3, 1)]),
+        ];
+        observe_submissions(entries, |reading| reading, |kinds, secs| {
+            costs.observe(&kinds, secs);
+        })
+        .expect("healthy and unmeasured submissions succeed");
+        assert_eq!(costs.estimate_one(1), Some(0.015));
+        assert_eq!(costs.estimate_one(2), None);
+        assert_eq!(costs.estimate_one(3), Some(0.030));
+
+        // DeviceLost from a post-completion timestamp read propagates immediately
+        // instead of being swallowed and attributed to a later submission.
+        let mut recorded = Vec::new();
+        let entries = [
+            (Some(Ok(0.01)), 10u32),
+            (
+                Some(Err(ExecutionError::DeviceLost(
+                    "vkGetQueryPoolResults: VK_NOT_READY".into(),
+                ))),
+                11,
+            ),
+            (Some(Ok(0.02)), 12),
+        ];
+        let err = observe_submissions(entries, |reading| reading, |kind, secs| {
+            recorded.push((kind, secs));
+        })
+        .expect_err("DeviceLost must propagate out of observe");
+        assert!(matches!(err, ExecutionError::DeviceLost(_)), "{err:?}");
+        assert_eq!(
+            recorded,
+            vec![(10, 0.01)],
+            "must stop observing immediately on DeviceLost"
+        );
     }
 }

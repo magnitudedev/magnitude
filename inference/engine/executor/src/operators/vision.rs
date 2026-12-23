@@ -11,10 +11,11 @@
 
 use crate::error::PlanError;
 use magnitude_family_contracts::{
-    CellReduction, LinearPart, NormPart, VisionActivation, VisionAttentionScale,
+    CellGridPadding, CellReduction, LinearPart, NormPart, VisionActivation, VisionAttentionScale,
     VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeedForward,
-    VisionGatedConvolution, VisionLinear, VisionLinearSite, VisionNorm, VisionNormSite,
-    VisionOperator, VisionStem, VisionUp, VisionWeight, WeightKind, WeightRole, WeightScope,
+    VisionGatedConvolution, VisionGridLayout, VisionLinear, VisionLinearSite, VisionNorm,
+    VisionNormSite, VisionOperator, VisionStem, VisionUp, VisionWeight, WeightKind, WeightRole,
+    WeightScope,
 };
 use crate::programs::graph::facts::Numbers;
 use seismic::Element;
@@ -35,6 +36,9 @@ pub enum VisionEntry {
     /// F32 residual add (`stream_join` with `SN = 1, IN = 0`), used after
     /// LayerScale (`ls1` / `ls2`).
     ResidualAdd,
+    /// Assemble framed F32 feature rows from projected cells and learned
+    /// boundary vectors (`vision_frame`).
+    Frame,
 }
 
 /// One specialization of a vision entry: its element bindings and the static
@@ -280,6 +284,14 @@ pub enum VisionOperands<R = f32> {
         residual: VisionValue,
         branch: VisionValue,
     },
+    /// Assemble framed F32 feature rows from projected cells and optional
+    /// learned start / row-end / end vectors (`vision_frame`).
+    Frame {
+        cells: VisionValue,
+        start: Option<WeightRole>,
+        row_end: Option<WeightRole>,
+        end: Option<WeightRole>,
+    },
 }
 
 impl<R> Numbers<R> for VisionOperands<R> {
@@ -343,6 +355,9 @@ impl<R> Numbers<R> for VisionOperands<R> {
             Self::ResidualAdd { residual, branch } => {
                 VisionOperands::ResidualAdd { residual, branch }
             }
+            Self::Frame { cells, start, row_end, end } => {
+                VisionOperands::Frame { cells, start, row_end, end }
+            }
         }
     }
 }
@@ -374,6 +389,9 @@ impl<R> VisionOperands<R> {
             Self::Position { table, .. } | Self::Registers { table, .. } => vec![*table],
             Self::PostNormResidual { norm, .. } => vec![*norm],
             Self::ResidualAdd { .. } => Vec::new(),
+            Self::Frame { start, row_end, end, .. } => {
+                start.iter().chain(row_end).chain(end).copied().collect()
+            }
         }
     }
 
@@ -414,10 +432,12 @@ pub struct VisionProgram {
     pub registers: u64,
     /// The width of one prepared patch row.
     pub pixel_width: u64,
-    /// Whether the graph reads rotary coordinates, window spans and the
-    /// merge order.
+    /// Whether the graph reads rotary coordinates, window spans, the merge
+    /// order, and the feature framing layout.
     pub coordinates: bool,
     pub windows: bool,
+    pub gathered_merger: bool,
+    pub grid_layout: VisionGridLayout,
     /// The kernel side of the tower's gated convolutions, whose neighbour
     /// table the graph reads.
     pub convolution: Option<u64>,
@@ -963,7 +983,10 @@ impl Builder<'_> {
                         key_norm,
                         value_norm: attention.value_norm.is_some(),
                         span: attention.span,
-                        log_base: attention.rotary_base.map_or(0.0, f64::ln) as f32,
+                        log_base: attention.rotary.map_or(0.0, |rotary| {
+                            let lb = rotary.base.ln() as f32;
+                            if rotary.interleaved_axes { -lb } else { lb }
+                        }),
                         // Unread without head norms.
                         epsilon: epsilon.unwrap_or(0.0) as f32,
                         unit_scale: attention.scale == VisionAttentionScale::Unit,
@@ -1298,11 +1321,16 @@ pub(crate) fn vision_program(
     let merger = &description.merger;
     let cell_rows = description.cell_rows();
     let windows = description.window.is_some();
+    let pad_cells = merger.padding == CellGridPadding::ZeroPad;
+    let gathered_merger = windows || pad_cells;
     if merger.standardize.is_some() && !matches!(merger.reduction, CellReduction::Average { .. }) {
         return Err(unsupported("vision standardization without a cell average"));
     }
-    if registers > 0 && windows {
-        return Err(unsupported("vision register rows with windowed attention"));
+    if registers > 0 && gathered_merger {
+        return Err(unsupported("vision register rows with gathered merger"));
+    }
+    if pad_cells && matches!(merger.reduction, CellReduction::Average { .. }) {
+        return Err(unsupported("zero-padded cell grids with average cell reduction"));
     }
     // Every gated convolution reads one neighbour table over the image's
     // patch rows.
@@ -1330,7 +1358,7 @@ pub(crate) fn vision_program(
     let mut x = match merger.reduction {
         CellReduction::Concatenate | CellReduction::Interleave => {
             let interleave = merger.reduction == CellReduction::Interleave;
-            let contiguous = !windows && !interleave;
+            let contiguous = !gathered_merger && !interleave;
             match (&merger.norm, &merger.projection_norm) {
                 // A tower post-norm precedes concatenation; the projector's
                 // norm then sees the complete cell. Keep the first result in
@@ -1392,7 +1420,7 @@ pub(crate) fn vision_program(
                     vision,
                     VisionNormSite::Merger,
                     activation,
-                    windows,
+                    gathered_merger,
                     interleave,
                     None,
                 )?,
@@ -1405,7 +1433,7 @@ pub(crate) fn vision_program(
                     vision,
                     VisionNormSite::MergerProjection,
                     activation,
-                    windows,
+                    gathered_merger,
                     interleave,
                     None,
                 )?,
@@ -1415,7 +1443,7 @@ pub(crate) fn vision_program(
                     cell_rows,
                     hidden,
                     activation,
-                    windows,
+                    gathered_merger,
                     interleave,
                 )?,
                 _ => {
@@ -1546,7 +1574,7 @@ pub(crate) fn vision_program(
         width = feed_forward.down.outputs();
     }
     if let Some(norm) = &merger.output_norm {
-        b.norm(
+        x = b.norm(
             x,
             VisionRows::Cells,
             1,
@@ -1560,6 +1588,37 @@ pub(crate) fn vision_program(
             None,
         )?;
     }
+    if let Some(framing) = &merger.framing {
+        let start = framing
+            .start
+            .as_ref()
+            .map(|_| role(vision, VisionWeight::FeatureStart));
+        let row_end = framing
+            .row_end
+            .as_ref()
+            .map(|_| role(vision, VisionWeight::FeatureRowEnd));
+        let end = framing
+            .end
+            .as_ref()
+            .map(|_| role(vision, VisionWeight::FeatureEnd));
+        b.push(
+            VisionEntry::Frame,
+            Vec::new(),
+            vec![
+                ("H", width),
+                ("NS", u64::from(start.is_some())),
+                ("NR", u64::from(row_end.is_some())),
+                ("NE", u64::from(end.is_some())),
+            ],
+            width,
+            VisionOperands::Frame {
+                cells: x,
+                start,
+                row_end,
+                end,
+            },
+        );
+    }
     Ok(VisionProgram {
         ops: b.ops,
         cell_rows,
@@ -1570,6 +1629,8 @@ pub(crate) fn vision_program(
             .iter()
             .any(|block| matches!(block.operator, VisionOperator::Attention(_))),
         windows,
+        gathered_merger,
+        grid_layout: description.grid_layout(),
         convolution,
     })
 }

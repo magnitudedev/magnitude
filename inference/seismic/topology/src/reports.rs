@@ -18,7 +18,7 @@ use crate::model::{
     InterconnectKind, Limits, NativeAllocations, OwnKind, OwnPath, PhysicalDeviceId,
     PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
-use crate::placement::{is_window, place, Contract, WINDOW_BYTES};
+use crate::placement::{is_usable_unified_heap, is_window, place, Contract};
 use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
 use crate::system::SystemIdentity;
@@ -200,6 +200,26 @@ pub struct VulkanReport {
     pub has_side_queue: bool,
 }
 
+impl VulkanReport {
+    /// The persistent executor [`crate::Identity`] that [`build`] assigns to this
+    /// Vulkan report (`PhysicalIdentity::Host` for software CPU devices,
+    /// `PhysicalIdentity::Uuid` for GPUs).
+    pub fn executor_identity(&self, host_identity: &str) -> crate::Identity {
+        let physical = if self.kind == ExecutorKind::Cpu {
+            PhysicalIdentity::Host {
+                machine: host_identity.to_owned(),
+            }
+        } else {
+            PhysicalIdentity::Uuid(self.uuid)
+        };
+        crate::Identity {
+            physical,
+            backend: crate::BackendName::Vulkan,
+            driver: self.driver.clone(),
+        }
+    }
+}
+
 /// A Vulkan device's memory as the backend reports it.
 #[derive(Debug)]
 pub struct VulkanMemory {
@@ -354,10 +374,18 @@ fn undecided(reports: &Reports, uuid: [u8; 16]) -> String {
     }
 }
 
+impl Reports {
+    /// The persistent machine identity [`build`] assigns to
+    /// [`PhysicalIdentity::Host`].
+    pub fn host_identity(&self) -> String {
+        format!("{};ram={}", self.cpu.identity, self.host.value)
+    }
+}
+
 /// The revision `revision` of the machine `reports` describe.
 pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
     let host_info = Host {
-        identity: format!("{};ram={}", reports.cpu.identity, reports.host.value),
+        identity: reports.host_identity(),
         cpu_model: reports.cpu_model.clone(),
         os_build: reports.os_build.clone(),
         page_bytes: reports.page,
@@ -766,22 +794,8 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
         // imported host pages.
         let alike = match decided {
             Decided::Host => {
-                let has_large_local = heaps
-                    .heaps
-                    .iter()
-                    .any(|heap| heap.device_local && heap.bytes > WINDOW_BYTES);
                 let included = (0..heaps.heaps.len())
-                    .filter(|&index| {
-                        let heap = &heaps.heaps[index];
-                        let secondary_bar = has_large_local
-                            && heap.device_local
-                            && heap.bytes <= WINDOW_BYTES
-                            && vulkan.kinds.iter().all(|kind| {
-                                !matches!(kind.memory, KindMemory::Heap { index: kind_heap, .. } if kind_heap == index)
-                                    || is_window(kind)
-                            });
-                        !secondary_bar
-                    })
+                    .filter(|&index| is_usable_unified_heap(&vulkan.kinds, index))
                     .collect::<Vec<_>>();
                 let raw_total = included
                     .iter()
@@ -1258,5 +1272,127 @@ mod tests {
             assert_eq!(path.store(), host_ram, "BAR window kind routes to host_ram for {contract:?}");
             assert!(path.grant().is_none(), "host_ram fallback path is ungranted");
         }
+    }
+
+    /// Issue #670: Qualcomm Adreno X2-90 exposes a protected-only `DEVICE_LOCAL`
+    /// heap (`heap[1]`, type 8 `0x0021 = DEVICE_LOCAL | PROTECTED`) alongside
+    /// its main unified heap (`heap[0]`). Heaps with no reported usable kinds
+    /// must be excluded from both static `VulkanHeaps` capacity and live
+    /// `GrantSource::VulkanHeaps` sampling, and must never be placed for any
+    /// buffer contract.
+    #[test]
+    fn vulkan_unified_protected_only_heap_excluded_from_capacity_and_budget() {
+        let reports = crate::fixtures::adreno_x2_90_windows();
+        let topology = build(Revision::next(), &reports);
+        crate::fixtures::assert_consistent(&topology);
+        let uuid = crate::fixtures::uuid(crate::fixtures::ADRENO_X2_90_WINDOWS_UUID);
+        let executor = topology
+            .resolve(ExecutorSelector::Vulkan { uuid })
+            .expect("Adreno X2-90 Vulkan executor should be present");
+        assert_eq!(executor.availability(), &Availability::Available);
+
+        // No protected or lazily-allocated memory type (e.g. type 8 on heap 1,
+        // types 9..=10 on heap 2) may appear in any contract's placement.
+        let placed_kinds: Vec<_> = topology
+            .kinds()
+            .iter()
+            .filter(|kind| kind.executor() == executor.id())
+            .collect();
+        assert!(!placed_kinds.is_empty(), "Adreno X2-90 must place usable kinds");
+        for kind in placed_kinds {
+            assert_ne!(kind.native().id, 8, "protected memory type 8 must never be placed");
+            assert!(
+                matches!(kind.memory(), KindMemory::Heap { index: 0, .. }),
+                "Adreno X2-90 must place only on usable heap 0, got {:?}",
+                kind.memory()
+            );
+        }
+
+        // Static VulkanHeaps grant sums ONLY usable heap 0, never protected heap 1 or heap 2.
+        let heap0_bytes = crate::fixtures::ADRENO_X2_90_WINDOWS_HEAPS[0];
+        let total_granted: u64 = topology
+            .grant_sources()
+            .filter(|(path, _, _)| path.executor() == executor.id())
+            .map(|(_, bytes, source)| {
+                match source {
+                    GrantSource::VulkanHeaps { heaps, .. } => {
+                        assert_eq!(
+                            heaps,
+                            &[0],
+                            "live VulkanHeaps budget must track only usable heap 0, excluding protected heap 1 and unusable heap 2"
+                        );
+                    }
+                    other => panic!("unexpected grant source on unified Vulkan device: {other:?}"),
+                }
+                bytes
+            })
+            .sum();
+        assert_eq!(
+            total_granted, heap0_bytes,
+            "static grant must equal heap 0 alone (not heap 0 + protected heap 1 + heap 2)"
+        );
+    }
+
+    #[test]
+    fn vulkan_discrete_protected_only_heap_excluded_from_vram_capacity() {
+        let mut reports = crate::fixtures::rtx3090_host();
+        let uuid = [0x44; 16];
+        let vram_bytes = 16 * crate::fixtures::GB;
+        let protected_bytes = 2 * crate::fixtures::GB;
+        let host_bytes = 32 * crate::fixtures::GB;
+        reports.vulkan.push(VulkanReport {
+            uuid,
+            kind: ExecutorKind::DiscreteGpu,
+            memory_is_host: Some(false),
+            name: "Discrete GPU with protected heap".into(),
+            floor: Ok(()),
+            driver: "vulkan driver 1".into(),
+            max_allocation: vram_bytes,
+            least_object: Ok(4096),
+            host_node: HostNode::Any,
+            memory: VulkanMemory {
+                luid: None,
+                heaps: vec![
+                    VulkanHeap { bytes: vram_bytes, device_local: true },
+                    VulkanHeap { bytes: protected_bytes, device_local: true },
+                    VulkanHeap { bytes: host_bytes, device_local: false },
+                ],
+                drm: None,
+            },
+            // Only usable kinds are reported by seismic-vulkan (protected heap 1 has no kinds).
+            kinds: vec![
+                KindReport {
+                    id: 0,
+                    name: "memory type 0".into(),
+                    reach: Reach::Device,
+                    memory: KindMemory::Heap { index: 0, device_local: true, bytes: vram_bytes },
+                },
+                KindReport {
+                    id: 2,
+                    name: "memory type 2".into(),
+                    reach: Reach::Mapped { reads: HostReads::Cached },
+                    memory: KindMemory::Heap { index: 2, device_local: false, bytes: host_bytes },
+                },
+            ],
+            properties: None,
+            has_side_queue: false,
+        });
+
+        let topology = build(Revision::next(), &reports);
+        crate::fixtures::assert_consistent(&topology);
+        let executor = topology
+            .resolve(ExecutorSelector::Vulkan { uuid })
+            .expect("discrete Vulkan executor should be present");
+        assert_eq!(executor.availability(), &Availability::Available);
+        let own_store = topology
+            .stores()
+            .iter()
+            .find(|s| matches!(s.kind(), StoreKind::DeviceMemory(id) if *id == executor.physical()))
+            .expect("discrete GPU must have a DeviceMemory store");
+        assert_eq!(
+            own_store.capacity().value,
+            vram_bytes,
+            "discrete VRAM capacity must exclude protected-only heap 1"
+        );
     }
 }

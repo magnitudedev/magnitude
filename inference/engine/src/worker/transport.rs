@@ -260,11 +260,35 @@ where
     }
 }
 
-/// A worker process's end over its own stdin and stdout. Diagnostics go to
-/// stderr; nothing else may write to stdout.
-pub fn stdio_worker_transport(
-) -> FramedTransport<io::Stdin, io::Stdout, HostMessage, WorkerMessage> {
-    FramedTransport::new(io::stdin(), io::stdout())
+/// A worker process's framed end over its stdin and dedicated IPC write pipe.
+pub type ProcessWorkerTransport =
+    FramedTransport<io::Stdin, std::fs::File, HostMessage, WorkerMessage>;
+
+/// Open a contained worker process's transport over stdin and its dedicated inherited
+/// IPC write pipe (`MAGNITUDE_WORKER_IPC_WRITE`). Fails if the host did not provide a
+/// dedicated IPC pipe so binary framing can never silently fall back to stdout.
+pub fn inherited_worker_transport() -> io::Result<ProcessWorkerTransport> {
+    let writer = magnitude_service_utils::worker_ipc::take_inherited_ipc_writer()?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "missing dedicated worker IPC pipe ({})",
+                    magnitude_service_utils::worker_ipc::WORKER_IPC_WRITE_ENV
+                ),
+            )
+        })?;
+    Ok(FramedTransport::new(io::stdin(), writer))
+}
+
+/// Open a worker process's transport over stdin and its dedicated inherited IPC write pipe
+/// when launched by a Magnitude host (`MAGNITUDE_WORKER_IPC_WRITE`). If invoked directly
+/// without a dedicated pipe, duplicates stdout onto a private non-inheritable handle and
+/// redirects stdout to stderr before returning so foreign writes to stdout cannot corrupt
+/// binary framing.
+pub fn worker_process_transport() -> io::Result<ProcessWorkerTransport> {
+    let writer = magnitude_service_utils::worker_ipc::take_or_detach_stdout_ipc_writer()?;
+    Ok(FramedTransport::new(io::stdin(), writer))
 }
 
 #[cfg(test)]

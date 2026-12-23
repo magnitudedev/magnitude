@@ -23,6 +23,15 @@ use spirv_tools::val::Validator;
 /// The GLSL compiler this crate links (pinned in its manifest).
 pub const GLSLANG_RELEASE: &str = "glslang 0.8.1+275822a";
 
+/// Opt-in environment variable that enables `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR`
+/// on Vulkan compute pipelines (used by tuning/evaluation spill checks).
+///
+/// Pipeline statistics are never read during model loading, assessment, or
+/// inference, and enabling `CAPTURE_STATISTICS_KHR` unconditionally triggers
+/// an AMDVLK/LLPC access violation (`0xC0000005`) inside `vkCreateComputePipelines`
+/// on large packed compute modules (Issue #355).
+pub const PIPELINE_STATISTICS_ENV: &str = "MAGNITUDE_PIPELINE_STATISTICS";
+
 /// Everything besides the source that determines a formed module: the
 /// compiler, target, seal passes and the device info they and the driver
 /// consume (§7.5), and what every pipeline on the device is created with
@@ -36,17 +45,33 @@ pub(crate) fn formation(device: &Device) -> String {
     )
 }
 
-/// What every pipeline on `device` is created with besides what its
-/// operation adds: statistics capture, where the device reports statistics.
-/// A driver may key a pipeline's cache data by it, so a load creates its
-/// pipelines with it as their compile did, and it is part of the formation
-/// identity, so no load meets data created without it.
-fn created_with(device: &Device) -> vk::PipelineCreateFlags {
-    if device.inner.executables.is_some() {
+/// Whether pipeline statistics capture was opted into via
+/// [`PIPELINE_STATISTICS_ENV`].
+fn capture_statistics_requested() -> bool {
+    std::env::var_os(PIPELINE_STATISTICS_ENV).is_some()
+}
+
+/// Pipeline creation flags derived from device capability (`has_executables`)
+/// and explicit capture opt-in (`capture_statistics`).
+fn pipeline_create_flags(has_executables: bool, capture_statistics: bool) -> vk::PipelineCreateFlags {
+    if has_executables && capture_statistics {
         vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
     } else {
         vk::PipelineCreateFlags::empty()
     }
+}
+
+/// What every pipeline on `device` is created with besides what its
+/// operation adds: statistics capture only when explicitly requested via
+/// [`PIPELINE_STATISTICS_ENV`] and supported by the device. A driver may key a
+/// pipeline's cache data by it, so a load creates its pipelines with it as
+/// their compile did, and it is part of the formation identity, so no load
+/// meets data created without it.
+fn created_with(device: &Device) -> vk::PipelineCreateFlags {
+    pipeline_create_flags(
+        device.inner.executables.is_some(),
+        capture_statistics_requested(),
+    )
 }
 
 /// The part of every formation identity the compiler determines: glslang,
@@ -188,8 +213,13 @@ fn compiled(
     .map_err(malformed)?;
     validate(&sealed).map_err(NativeCompilationError::MalformedToolchainOutput)?;
     let reads_subgroups = !joins.is_empty() || uniformity::reads_subgroups(&sealed).map_err(malformed)?;
-    let merges_returns =
-        findings.relies_on_maximal_reconvergence && environment.merge_maximal_reconvergence_returns;
+    // When the environment requests return merging (`AMD_PROPRIETARY` LLPC,
+    // `QUALCOMM_PROPRIETARY`), prune dead branches, merge early returns, and
+    // drop unreachable helpers across every module (not only those declaring
+    // `MaximallyReconvergesKHR`) so statically-false macro branches (e.g.
+    // `MAXM`/`ROWS`/`PAIRED` in GEMV shaders under `inline_calls = false`) do
+    // not ship hundreds of dead subgroup ops and multi-return helpers (#716).
+    let merges_returns = environment.merge_maximal_reconvergence_returns;
     let inline_calls = environment.inline_calls || requests_inline_calls(source);
     Ok((
         shipped(sealed, &joins, merges_returns, inline_calls)?,
@@ -273,17 +303,33 @@ pub fn validate(module: &[u32]) -> Result<(), String> {
 
 /// Dead-code cleanup only: the driver compiler does all optimization, and
 /// the performance passes would rewrite float math.
+///
+/// `DeadBranchElim` runs first so statically-dead branches (e.g. `if (false)`,
+/// `if (MAXM > 4u)`, `if (PAIRED)`) are folded away before dead-code,
+/// dead-variable, and dead-function elimination rather than surviving into
+/// shipped SPIR-V on targets that neither merge returns nor inline calls
+/// (such as GCN/Vega `AMD_PROPRIETARY` LLPC without `maximal_reconvergence`,
+/// Issue #832). `preserve_spec_constants` keeps every specialization-constant
+/// branch intact.
+///
+/// `RemoveUnusedInterfaceVariables` runs before `DeadVariableElimination` so
+/// unused `Workgroup` shared-memory views declared by the ABI prefix are
+/// dropped from `OpEntryPoint` and deleted rather than surviving into
+/// downstream passes (#688).
 fn clean(module: &[u32]) -> Result<Vec<u32>, NativeCompilationError> {
     use spirv_tools::opt::Passes;
-    optimized(
+    let cleaned = optimized(
         module,
         &[
+            Passes::DeadBranchElim,
             Passes::AggressiveDCE,
-            Passes::DeadVariableElimination,
             Passes::RemoveUnusedInterfaceVariables,
+            Passes::DeadVariableElimination,
             Passes::EliminateDeadFunctions,
+            Passes::EliminateDeadConstant,
         ],
-    )
+    )?;
+    prune_dead_types(&cleaned).map_err(malformed)
 }
 
 /// The analysed copies of a cleaned module ([`analysed`]).
@@ -1234,6 +1280,7 @@ fn shipped(
         shipped[1..3].copy_from_slice(&module[1..3]);
         shipped
     };
+    let mut stripped = false;
     let merge_for_inline = inline_calls && (merges_returns || has_called_early_return_helper(&shipped)?);
     if merge_for_inline {
         shipped = optimized(
@@ -1245,8 +1292,12 @@ fn shipped(
                 spirv_tools::opt::Passes::EliminateDeadFunctions,
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::AggressiveDCE,
+                spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
+                spirv_tools::opt::Passes::DeadVariableElimination,
+                spirv_tools::opt::Passes::EliminateDeadConstant,
             ],
         )?;
+        stripped = true;
     } else if merges_returns {
         shipped = optimized(
             &shipped,
@@ -1255,8 +1306,12 @@ fn shipped(
                 spirv_tools::opt::Passes::MergeReturn,
                 spirv_tools::opt::Passes::EliminateDeadFunctions,
                 spirv_tools::opt::Passes::AggressiveDCE,
+                spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
+                spirv_tools::opt::Passes::DeadVariableElimination,
+                spirv_tools::opt::Passes::EliminateDeadConstant,
             ],
         )?;
+        stripped = true;
     } else if inline_calls {
         shipped = optimized(
             &shipped,
@@ -1265,12 +1320,427 @@ fn shipped(
                 spirv_tools::opt::Passes::EliminateDeadFunctions,
                 spirv_tools::opt::Passes::DeadBranchElim,
                 spirv_tools::opt::Passes::AggressiveDCE,
+                spirv_tools::opt::Passes::RemoveUnusedInterfaceVariables,
+                spirv_tools::opt::Passes::DeadVariableElimination,
+                spirv_tools::opt::Passes::EliminateDeadConstant,
             ],
         )?;
+        stripped = true;
     } else if !joins.is_empty() {
         validate(&shipped).map_err(NativeCompilationError::MalformedToolchainOutput)?;
     }
+    let mut rewritten = false;
+    let lowered = lower_unaliased_workgroup_blocks(&shipped).map_err(malformed)?;
+    if lowered != shipped {
+        shipped = lowered;
+        rewritten = true;
+    }
+    if stripped || rewritten {
+        let pruned = prune_dead_types(&shipped).map_err(malformed)?;
+        if pruned.len() != shipped.len() {
+            shipped = pruned;
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        validate(&shipped).map_err(NativeCompilationError::MalformedToolchainOutput)?;
+    }
     Ok(shipped)
+}
+
+/// Eliminate `WorkgroupMemoryExplicitLayoutKHR` from shipped SPIR-V whenever
+/// no multi-block workgroup aliasing remains:
+///
+/// - If 0 `Workgroup` variables remain (e.g. `repack_weight` after dead
+///   interface variable removal), drop `WorkgroupMemoryExplicitLayout*`
+///   capabilities and `"SPV_KHR_workgroup_memory_explicit_layout"`.
+/// - If 1 `Workgroup` variable remains and it is a single-member `Block`
+///   struct wrapping an `OpTypeArray` of `>= 32`-bit scalar/vector elements
+///   whose uses are all `OpAccessChain`/`OpInBoundsAccessChain` indexing member
+///   `0`, lower it to a plain `Workgroup` `OpTypeArray` variable (exact same
+///   SPIR-V as `shared T a[N];`) and drop `WorkgroupMemoryExplicitLayout*` and
+///   `"SPV_KHR_workgroup_memory_explicit_layout"`.
+///
+/// Qualcomm Adreno X2-90 QGLC (`E17.52.12.00`, driver `32.0.181.0`) rejects
+/// single `shared` interface blocks (`WorkgroupMemoryExplicitLayoutKHR`) with
+/// `VK_ERROR_UNKNOWN` while compiling plain spec-constant-sized `shared T a[N]`
+/// cleanly (#688), and eliminating explicit-layout blocks on single-view and
+/// shared-free shaders also prevents multi-block LDS aliasing hazards on AMD
+/// RADV/AMDVLK (#716, #717, #757).
+fn lower_unaliased_workgroup_blocks(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_NAME: u32 = 5;
+    const OP_MEMBER_NAME: u32 = 6;
+    const OP_EXTENSION: u32 = 10;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_NULL: u32 = 46;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+
+    const DEC_BLOCK: u32 = 2;
+    const DEC_ARRAY_STRIDE: u32 = 6;
+    const DEC_ALIASED: u32 = 20;
+    const STORAGE_WORKGROUP: u32 = 4;
+    const CAP_WMEL: u32 = 4428;
+    const CAP_WMEL_8BIT: u32 = 4429;
+    const CAP_WMEL_16BIT: u32 = 4430;
+    const EXT_WMEL: &str = "SPV_KHR_workgroup_memory_explicit_layout";
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    let has_wmel = instructions.iter().any(|i| {
+        let w = words_of(i);
+        (i.opcode == OP_CAPABILITY && w.len() >= 2 && matches!(w[1], CAP_WMEL | CAP_WMEL_8BIT | CAP_WMEL_16BIT))
+            || (i.opcode == OP_EXTENSION && w.len() >= 2 && seal::literal_string(&w[1..]) == EXT_WMEL)
+    });
+    if !has_wmel {
+        return Ok(module.to_vec());
+    }
+
+    let mut int_widths = HashMap::<u32, u32>::new();
+    let mut float_widths = HashMap::<u32, u32>::new();
+    let mut vectors = HashMap::<u32, u32>::new();
+    let mut arrays = HashMap::<u32, (u32, u32)>::new();
+    let mut structs = HashMap::<u32, Vec<u32>>::new();
+    let mut pointers = HashMap::<u32, (u32, u32)>::new();
+    let mut zero_ints = std::collections::HashSet::<u32>::new();
+    let mut block_types = std::collections::HashSet::<u32>::new();
+    let mut wg_vars = Vec::<(u32, u32)>::new();
+
+    for i in &instructions {
+        let w = words_of(i);
+        match i.opcode {
+            OP_TYPE_INT if w.len() >= 4 => {
+                int_widths.insert(w[1], w[2]);
+            }
+            OP_TYPE_FLOAT if w.len() >= 3 => {
+                float_widths.insert(w[1], w[2]);
+            }
+            OP_TYPE_VECTOR if w.len() >= 4 => {
+                vectors.insert(w[1], w[2]);
+            }
+            OP_TYPE_ARRAY if w.len() >= 4 => {
+                arrays.insert(w[1], (w[2], w[3]));
+            }
+            OP_TYPE_STRUCT if w.len() >= 2 => {
+                structs.insert(w[1], w[2..].to_vec());
+            }
+            OP_TYPE_POINTER if w.len() >= 4 => {
+                pointers.insert(w[1], (w[2], w[3]));
+            }
+            OP_CONSTANT if w.len() >= 4 && int_widths.contains_key(&w[1]) && w[3..].iter().all(|&v| v == 0) => {
+                zero_ints.insert(w[2]);
+            }
+            OP_CONSTANT_NULL if w.len() >= 3 && int_widths.contains_key(&w[1]) => {
+                zero_ints.insert(w[2]);
+            }
+            OP_DECORATE if w.len() >= 3 && w[2] == DEC_BLOCK => {
+                block_types.insert(w[1]);
+            }
+            OP_VARIABLE if w.len() >= 4 && w[3] == STORAGE_WORKGROUP => {
+                wg_vars.push((w[2], w[1]));
+            }
+            _ => {}
+        }
+    }
+
+    if wg_vars.len() > 1 {
+        return Ok(module.to_vec());
+    }
+
+    // If 1 Workgroup variable survives, verify it is a single-member Block
+    // struct wrapping an array of >= 32-bit scalar/vector elements and that
+    // every use is an access chain indexing member 0.
+    let single = if let [(var_id, ptr_ty)] = wg_vars.as_slice() {
+        let Some(&(STORAGE_WORKGROUP, struct_ty)) = pointers.get(ptr_ty) else {
+            return Ok(module.to_vec());
+        };
+        if !block_types.contains(&struct_ty) {
+            // Already a plain Workgroup variable; just strip unused WMEL cap/ext below.
+            None
+        } else {
+            let Some(members) = structs.get(&struct_ty) else {
+                return Ok(module.to_vec());
+            };
+            if members.len() != 1 {
+                return Ok(module.to_vec());
+            }
+            let arr_ty = members[0];
+            let Some(&(elem_ty, _)) = arrays.get(&arr_ty) else {
+                return Ok(module.to_vec());
+            };
+            let scalar_ty = vectors.get(&elem_ty).copied().unwrap_or(elem_ty);
+            let elem_bits = int_widths
+                .get(&scalar_ty)
+                .or_else(|| float_widths.get(&scalar_ty))
+                .copied()
+                .unwrap_or(0);
+            if elem_bits < 32 {
+                // Plain 16-bit Workgroup arrays need Int16/Float16 instead of
+                // WorkgroupMemoryExplicitLayout16BitAccessKHR; leave as-is.
+                return Ok(module.to_vec());
+            }
+            // Ensure `ptr_ty`, `struct_ty`, and `arr_ty` are not shared with
+            // any other declaration, and every in-function use of `var_id` is
+            // an access chain starting with constant member index 0.
+            let mut in_fn = false;
+            for i in &instructions {
+                let w = words_of(i);
+                match i.opcode {
+                    OP_FUNCTION => in_fn = true,
+                    OP_FUNCTION_END => in_fn = false,
+                    OP_TYPE_STRUCT if w[1] != struct_ty && w[2..].contains(&arr_ty) => {
+                        return Ok(module.to_vec());
+                    }
+                    OP_TYPE_POINTER if w[1] != *ptr_ty && (w[3] == struct_ty || w[3] == arr_ty) => {
+                        return Ok(module.to_vec());
+                    }
+                    OP_VARIABLE if w[2] != *var_id && w[1] == *ptr_ty => {
+                        return Ok(module.to_vec());
+                    }
+                    OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if in_fn && w.len() >= 4 && w[3] == *var_id => {
+                        if w.len() < 6 || !zero_ints.contains(&w[4]) {
+                            return Ok(module.to_vec());
+                        }
+                    }
+                    _ if in_fn => {
+                        // Conservative check: reject if `var_id` or `ptr_ty` is
+                        // referenced by any other in-function instruction.
+                        if w[1..].iter().any(|&id| id == *var_id || id == *ptr_ty || id == struct_ty) {
+                            return Ok(module.to_vec());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some((*var_id, *ptr_ty, struct_ty, arr_ty))
+        }
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(module.len());
+    out.extend_from_slice(&module[..5]);
+    for i in &instructions {
+        let w = words_of(i);
+        let drop = match i.opcode {
+            OP_CAPABILITY if w.len() >= 2 => matches!(w[1], CAP_WMEL | CAP_WMEL_8BIT | CAP_WMEL_16BIT),
+            OP_EXTENSION if w.len() >= 2 => seal::literal_string(&w[1..]) == EXT_WMEL,
+            OP_TYPE_STRUCT | OP_NAME | OP_MEMBER_NAME | OP_MEMBER_DECORATE | OP_MEMBER_DECORATE_STRING
+                if w.len() >= 2 =>
+            {
+                single.is_some_and(|(_, _, struct_ty, _)| w[1] == struct_ty)
+            }
+            OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING if w.len() >= 3 => {
+                single.is_some_and(|(var_id, _, struct_ty, arr_ty)| {
+                    w[1] == struct_ty
+                        || (w[1] == var_id && w[2] == DEC_ALIASED)
+                        || (w[1] == arr_ty && w[2] == DEC_ARRAY_STRIDE)
+                })
+            }
+            _ => false,
+        };
+        if drop {
+            continue;
+        }
+        if let Some((var_id, ptr_ty, _, arr_ty)) = single {
+            if i.opcode == OP_TYPE_POINTER && w.len() >= 4 && w[1] == ptr_ty {
+                out.extend([(4 << 16) | OP_TYPE_POINTER, ptr_ty, STORAGE_WORKGROUP, arr_ty]);
+                continue;
+            }
+            if matches!(i.opcode, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)
+                && w.len() >= 6
+                && w[3] == var_id
+            {
+                let new_len = (w.len() - 1) as u32;
+                out.push((new_len << 16) | i.opcode);
+                out.extend_from_slice(&w[1..4]);
+                out.extend_from_slice(&w[5..]);
+                continue;
+            }
+        }
+        out.extend_from_slice(w);
+    }
+    Ok(out)
+}
+
+/// Remove unreferenced type declarations (`OpType*`, `OpTypeForwardPointer`,
+/// and any debug/annotation instructions naming them) left behind by
+/// `EliminateDeadFunctions`, `DeadVariableElimination`, or
+/// `lower_unaliased_workgroup_blocks` (#688).
+fn prune_dead_types(module: &[u32]) -> Result<Vec<u32>, seal::MalformedModule> {
+    const OP_NAME: u32 = 5;
+    const OP_MEMBER_NAME: u32 = 6;
+    const OP_TYPE_VOID: u32 = 19;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_MATRIX: u32 = 24;
+    const OP_TYPE_IMAGE: u32 = 25;
+    const OP_TYPE_SAMPLER: u32 = 26;
+    const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_OPAQUE: u32 = 31;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_TYPE_FUNCTION: u32 = 33;
+    const OP_TYPE_FORWARD_POINTER: u32 = 39;
+    const OP_FUNCTION: u32 = 54;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const OP_DECORATE_ID: u32 = 332;
+    const OP_DECORATE_STRING: u32 = 5632;
+    const OP_MEMBER_DECORATE_STRING: u32 = 5633;
+    const OP_TYPE_COOP_MAT_KHR: u32 = 4456;
+
+    let is_type_def = |op: u32| matches!(op, OP_TYPE_VOID..=OP_TYPE_FUNCTION | OP_TYPE_COOP_MAT_KHR);
+    let is_annotation_or_debug = |op: u32| {
+        matches!(
+            op,
+            OP_NAME
+                | OP_MEMBER_NAME
+                | OP_DECORATE
+                | OP_MEMBER_DECORATE
+                | OP_DECORATE_ID
+                | OP_DECORATE_STRING
+                | OP_MEMBER_DECORATE_STRING
+        )
+    };
+    let type_operands = |op: u32, w: &[u32]| -> Vec<u32> {
+        match op {
+            OP_TYPE_VOID | OP_TYPE_BOOL | OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_SAMPLER | OP_TYPE_OPAQUE => Vec::new(),
+            OP_TYPE_VECTOR | OP_TYPE_MATRIX | OP_TYPE_IMAGE | OP_TYPE_SAMPLED_IMAGE | OP_TYPE_RUNTIME_ARRAY => {
+                w.get(2).copied().into_iter().collect()
+            }
+            OP_TYPE_ARRAY => w.get(2).copied().into_iter().collect(),
+            OP_TYPE_STRUCT | OP_TYPE_FUNCTION => w[2..].to_vec(),
+            OP_TYPE_POINTER => w.get(3).copied().into_iter().collect(),
+            OP_TYPE_COOP_MAT_KHR => w.get(2).copied().into_iter().collect(),
+            _ => Vec::new(),
+        }
+    };
+
+    let instructions = seal::instructions(module)?;
+    let words_of = |i: &seal::Instruction| &module[i.start..i.start + i.words];
+
+    let mut type_defs = HashMap::<u32, Vec<u32>>::new();
+    let mut function_types = std::collections::HashSet::<u32>::new();
+    for i in &instructions {
+        let w = words_of(i);
+        if is_type_def(i.opcode) && w.len() >= 2 {
+            type_defs.insert(w[1], type_operands(i.opcode, w));
+            if i.opcode == OP_TYPE_FUNCTION {
+                function_types.insert(w[1]);
+            }
+        }
+    }
+    if type_defs.is_empty() {
+        return Ok(module.to_vec());
+    }
+
+    // Opcodes that do NOT carry a result type in `words[1]` (header, control
+    // flow, stores, barriers, debug, annotations). Skipping them avoids
+    // colliding literal operands (e.g. capability numbers or source versions)
+    // with type IDs.
+    let untyped_word1 = |op: u32| {
+        matches!(
+            op,
+            2..=8
+                | 10
+                | 11
+                | 14..=17
+                | 56
+                | 62..=64
+                | 224
+                | 225
+                | 228
+                | 246..=255
+                | 317
+                | 330
+                | 331
+                | 4458
+        )
+    };
+
+    // Seed live types from every non-type, non-annotation/debug instruction.
+    // Every typed SPIR-V instruction carries its result type in `words[1]`
+    // (never an `OpTypeFunction`), and `OpFunction` carries its `OpTypeFunction`
+    // in `words[4]`.
+    let mut live = std::collections::HashSet::<u32>::new();
+    let mut stack = Vec::<u32>::new();
+    for i in &instructions {
+        if is_type_def(i.opcode)
+            || i.opcode == OP_TYPE_FORWARD_POINTER
+            || is_annotation_or_debug(i.opcode)
+            || untyped_word1(i.opcode)
+        {
+            continue;
+        }
+        let w = words_of(i);
+        if w.len() >= 2
+            && type_defs.contains_key(&w[1])
+            && !function_types.contains(&w[1])
+            && live.insert(w[1])
+        {
+            stack.push(w[1]);
+        }
+        if i.opcode == OP_FUNCTION
+            && w.len() >= 5
+            && function_types.contains(&w[4])
+            && live.insert(w[4])
+        {
+            stack.push(w[4]);
+        }
+    }
+    while let Some(ty) = stack.pop() {
+        if let Some(deps) = type_defs.get(&ty) {
+            for &dep in deps {
+                if type_defs.contains_key(&dep) && live.insert(dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+    }
+
+    let dead: std::collections::HashSet<u32> = type_defs
+        .keys()
+        .copied()
+        .filter(|id| !live.contains(id))
+        .collect();
+    if dead.is_empty() {
+        return Ok(module.to_vec());
+    }
+    let mut out = Vec::with_capacity(module.len());
+    out.extend_from_slice(&module[..5]);
+    for i in &instructions {
+        let w = words_of(i);
+        let drop = (is_type_def(i.opcode)
+            || i.opcode == OP_TYPE_FORWARD_POINTER
+            || is_annotation_or_debug(i.opcode))
+            && w.len() >= 2
+            && dead.contains(&w[1]);
+        if !drop {
+            out.extend_from_slice(w);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `module` contains any inlinable function targeted by an
@@ -1400,6 +1870,189 @@ fn launch_size(entry: &ProgramEntry, reads_subgroups: bool) -> Result<[u32; 3], 
     Ok(threads)
 }
 
+/// Threshold above which a completed Vulkan shader formation or
+/// `vkCreateComputePipelines` call logs a slow-compilation warning.
+const SLOW_COMPILE_WARN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Initial delay before logging an in-flight Vulkan shader compile that has
+/// not yet returned (pinpoints driver hangs / OOMs inside `vkCreateComputePipelines`
+/// or `formation::form` in `inference.log`, Issue #832).
+const IN_FLIGHT_WARN_INITIAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Repeat interval for still-in-flight Vulkan shader compile warnings.
+const IN_FLIGHT_WARN_REPEAT: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct InFlightEntry {
+    id: u64,
+    phase: &'static str,
+    symbol: String,
+    words: Option<usize>,
+    group_size: Option<[u32; 3]>,
+    constants: Vec<u32>,
+    started: std::time::Instant,
+    next_warn: std::time::Instant,
+}
+
+struct InFlightMonitor {
+    state: std::sync::Mutex<(u64, Vec<InFlightEntry>)>,
+    wake: std::sync::Condvar,
+}
+
+impl InFlightMonitor {
+    fn global() -> &'static Self {
+        static MONITOR: std::sync::OnceLock<InFlightMonitor> = std::sync::OnceLock::new();
+        MONITOR.get_or_init(|| {
+            let monitor = Self {
+                state: std::sync::Mutex::new((0, Vec::new())),
+                wake: std::sync::Condvar::new(),
+            };
+            let _ = seismic_threads::spawn("vulkan-compile-watchdog", || Self::run(MONITOR.wait()));
+            monitor
+        })
+    }
+
+    fn run(monitor: &'static Self) {
+        let mut guard = monitor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            while guard.1.is_empty() {
+                guard = monitor
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            let now = std::time::Instant::now();
+            let mut soonest = None::<std::time::Instant>;
+            for item in &mut guard.1 {
+                if now >= item.next_warn {
+                    let elapsed = now.duration_since(item.started).as_secs_f64();
+                    tracing::warn!(
+                        entry = %item.symbol,
+                        phase = item.phase,
+                        words = item.words,
+                        group_size = ?item.group_size,
+                        constants = ?item.constants,
+                        elapsed_s = format_args!("{elapsed:.1}"),
+                        "vulkan shader compilation still in flight"
+                    );
+                    item.next_warn = now + IN_FLIGHT_WARN_REPEAT;
+                }
+                soonest = Some(match soonest {
+                    Some(prev) => prev.min(item.next_warn),
+                    None => item.next_warn,
+                });
+            }
+            let wait = soonest
+                .and_then(|t| t.checked_duration_since(std::time::Instant::now()))
+                .unwrap_or(std::time::Duration::from_millis(250));
+            let (next_guard, _) = monitor
+                .wake
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+    }
+}
+
+/// RAII diagnostic guard for one Vulkan shader `form` or
+/// `vkCreateComputePipelines` call. Logs start/done at `debug`, warns on
+/// completion if slower than [`SLOW_COMPILE_WARN`], and emits periodic `warn`
+/// heartbeats while still in flight past [`IN_FLIGHT_WARN_INITIAL`] so driver
+/// hangs or OOMs immediately pinpoint the exact entry and phase.
+pub(crate) struct InFlightCompile {
+    id: u64,
+    phase: &'static str,
+    symbol: String,
+    words: Option<usize>,
+    started: std::time::Instant,
+}
+
+impl InFlightCompile {
+    pub(crate) fn begin(
+        phase: &'static str,
+        symbol: &str,
+        words: Option<usize>,
+        group_size: Option<[u32; 3]>,
+        constants: &[u32],
+    ) -> Self {
+        let started = std::time::Instant::now();
+        tracing::debug!(
+            entry = %symbol,
+            phase,
+            words,
+            group_size = ?group_size,
+            constants = ?constants,
+            "vulkan shader compile start"
+        );
+        let monitor = InFlightMonitor::global();
+        let mut guard = monitor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        let id = guard.0;
+        let was_empty = guard.1.is_empty();
+        guard.1.push(InFlightEntry {
+            id,
+            phase,
+            symbol: symbol.to_owned(),
+            words,
+            group_size,
+            constants: constants.to_vec(),
+            started,
+            next_warn: started + IN_FLIGHT_WARN_INITIAL,
+        });
+        if was_empty {
+            monitor.wake.notify_one();
+        }
+        Self {
+            id,
+            phase,
+            symbol: symbol.to_owned(),
+            words,
+            started,
+        }
+    }
+
+    pub(crate) fn set_words(&mut self, words: usize) {
+        self.words = Some(words);
+    }
+}
+
+impl Drop for InFlightCompile {
+    fn drop(&mut self) {
+        let monitor = InFlightMonitor::global();
+        let mut guard = monitor
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard.1.iter().position(|item| item.id == self.id) {
+            guard.1.swap_remove(pos);
+        }
+        drop(guard);
+        let elapsed = self.started.elapsed();
+        if elapsed >= SLOW_COMPILE_WARN {
+            tracing::warn!(
+                entry = %self.symbol,
+                phase = self.phase,
+                words = self.words,
+                elapsed_s = format_args!("{:.2}", elapsed.as_secs_f64()),
+                "vulkan shader compile slow"
+            );
+        } else {
+            tracing::debug!(
+                entry = %self.symbol,
+                phase = self.phase,
+                words = self.words,
+                elapsed_ms = format_args!("{:.1}", elapsed.as_secs_f64() * 1000.0),
+                "vulkan shader compile done"
+            );
+        }
+    }
+}
+
 /// The pipelines of one specialization, one per launch in order.
 pub struct DirectModule {
     device: Device,
@@ -1415,18 +2068,87 @@ impl DirectModule {
     /// constants (the workgroup size, ids 0..3, then the rest), as the
     /// driver compiled them, and their pipeline cache data, which
     /// [`DirectModule::load`] may create them from without compiling. A
-    /// pipeline-creation failure is a toolchain failure. Every pipeline's
-    /// statistics are read from the driver, here and on a load alike, so
-    /// the artifact carries none.
+    /// pipeline-creation failure is a toolchain failure. Pipeline statistics
+    /// are captured and read only when opted into ([`PIPELINE_STATISTICS_ENV`]).
     pub fn compile(
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_flags(device, entries, created_with(device))
+    }
+
+    /// Like [`Self::compile`], but unconditionally captures pipeline executable
+    /// statistics when the device supports `VK_KHR_pipeline_executable_properties`.
+    /// Used by the register-file device probes (`probe::registers`).
+    pub(crate) fn compile_with_statistics(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_flags(
+            device,
+            entries,
+            pipeline_create_flags(device.inner.executables.is_some(), true),
+        )
+    }
+
+    /// Like [`Self::compile`], but unconditionally binds `fma` to `OpFmaKHR`
+    /// (`seal::fma_khr`) regardless of `device.properties().fma_32`. Used by
+    /// the `shader_fma_32` device probe, which opens with unrun `Probed`.
+    pub(crate) fn compile_with_fma_khr(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
+        Self::compile_with_options(device, entries, created_with(device), required_subgroup_size, true)
+    }
+
+    /// Like [`Self::compile`], but requests an explicit `required_subgroup_size`
+    /// (for testing 64-lane subgroup paths on hardware whose subgroup size
+    /// range spans `[32, 64]`).
+    #[cfg(test)]
+    pub(crate) fn compile_with_subgroup_size(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_options(
+            device,
+            entries,
+            created_with(device),
+            required_subgroup_size,
+            device.properties().fma_32.holds(),
+        )
+    }
+
+    fn compile_with_flags(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
+        Self::compile_with_options(
+            device,
+            entries,
+            flags,
+            required_subgroup_size,
+            device.properties().fma_32.holds(),
+        )
+    }
+
+    fn compile_with_options(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
+        bind_fma_khr: bool,
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
         let (mut module, data) = Self::created(
             device,
             entries,
             &[],
-            vk::PipelineCreateFlags::empty(),
+            flags,
+            required_subgroup_size,
+            bind_fma_khr,
             |vulkan, cache| {
                 crate::instance::enumerate_bounded::<usize, u8>(
                     "vkGetPipelineCacheData",
@@ -1443,7 +2165,9 @@ impl DirectModule {
             },
         )?
         .expect("a creation that may compile never reports that it would have to");
-        module.read_statistics()?;
+        if flags.contains(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) {
+            module.read_statistics()?;
+        }
         Ok((module, data))
     }
 
@@ -1458,17 +2182,23 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         pipelines: &[u8],
     ) -> Result<Option<Self>, NativeCompilationError> {
+        let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED | created_with(device);
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
         let Some((mut module, ())) = Self::created(
             device,
             entries,
             pipelines,
-            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            flags,
+            required_subgroup_size,
+            device.properties().fma_32.holds(),
             |_, _| Ok(()),
         )?
         else {
             return Ok(None);
         };
-        module.read_statistics()?;
+        if flags.contains(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) {
+            module.read_statistics()?;
+        }
         Ok(Some(module))
     }
 
@@ -1481,6 +2211,8 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         kept: &[u8],
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
+        bind_fma_khr: bool,
         after: impl FnOnce(&ash::Device, vk::PipelineCache) -> Result<T, NativeCompilationError>,
     ) -> Result<Option<(Self, T)>, NativeCompilationError> {
         let mut module = Self {
@@ -1496,7 +2228,7 @@ impl DirectModule {
             )
         }
         .map_err(|error| toolchain(format!("vkCreatePipelineCache failed: {error}")))?;
-        let created = module.create(cache, entries, flags).and_then(|served| {
+        let created = module.create(cache, entries, flags, required_subgroup_size, bind_fma_khr).and_then(|served| {
             served
                 .then(|| after(vulkan, cache))
                 .transpose()
@@ -1513,16 +2245,17 @@ impl DirectModule {
         cache: vk::PipelineCache,
         entries: &[(&[u32], &ProgramEntry)],
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
+        bind_fma_khr: bool,
     ) -> Result<bool, NativeCompilationError> {
-        let device = self.device.clone();
         for (words, entry) in entries {
             // The `OpFmaKHR` binding follows validation, which the linked
             // validator does not know.
-            let pipeline = if device.properties().fma_32.holds() {
+            let pipeline = if bind_fma_khr {
                 let bound = seal::fma_khr(words).map_err(malformed)?;
-                self.pipeline(cache, &bound, entry, flags)?
+                self.pipeline(cache, &bound, entry, flags, required_subgroup_size)?
             } else {
-                self.pipeline(cache, words, entry, flags)?
+                self.pipeline(cache, words, entry, flags, required_subgroup_size)?
             };
             let Some(pipeline) = pipeline else {
                 return Ok(false);
@@ -1538,6 +2271,7 @@ impl DirectModule {
         words: &[u32],
         entry: &ProgramEntry,
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
     ) -> Result<Option<vk::Pipeline>, NativeCompilationError> {
         // Whether the module as shipped for this device reads its
         // subgroups; [`form`] also held its launch to whole ones where only
@@ -1571,7 +2305,7 @@ impl DirectModule {
             .map_entries(&entries)
             .data(&data);
         let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(SUBGROUP_WIDTH);
+            .required_subgroup_size(required_subgroup_size.unwrap_or(SUBGROUP_WIDTH));
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .flags(if full {
                 vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
@@ -1582,16 +2316,27 @@ impl DirectModule {
             .module(shader)
             .name(c"main")
             .specialization_info(&specialization);
-        let stage = if self.device.info().requires_subgroup_size() {
+        let stage = if required_subgroup_size.is_some() {
             stage.push_next(&mut subgroup)
         } else {
             stage
         };
         let info = vk::ComputePipelineCreateInfo::default()
-            .flags(flags | created_with(&self.device))
+            .flags(flags)
             .stage(stage)
             .layout(inner.layout);
         let created = {
+            let _in_flight = (!flags
+                .contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED))
+            .then(|| {
+                InFlightCompile::begin(
+                    "vkCreateComputePipelines",
+                    &entry.symbol,
+                    Some(words.len()),
+                    Some(threads),
+                    &entry.constants,
+                )
+            });
             let _creating = crate::device::creating_pipelines();
             unsafe { device.create_compute_pipelines(cache, &[info], None) }
         };
@@ -1613,9 +2358,10 @@ impl DirectModule {
     }
 
     /// The statistics of launch `launch`'s pipeline, as the driver reports
-    /// them.
+    /// them; empty when statistics capture was not enabled
+    /// ([`PIPELINE_STATISTICS_ENV`]).
     pub fn statistics(&self, launch: usize) -> &[ProgramStatistic] {
-        &self.statistics[launch]
+        self.statistics.get(launch).map_or(&[], Vec::as_slice)
     }
 
     /// Read every pipeline's statistics. The module holds its pipelines
@@ -2366,10 +3112,12 @@ mod tests {
         );
     }
 
-    /// Under `merge_maximal_reconvergence_returns` (`vk::DriverId::AMD_PROPRIETARY`),
-    /// statically-false branches (such as `if (ATTENTION_FRESH)` when `F == 0`)
-    /// are pruned along with any barriers inside them and any helper functions
-    /// reachable only through them.
+    /// Statically-dead branches (such as `if (ATTENTION_FRESH)` when `F == 0`)
+    /// are pruned universally in `clean()` along with any barriers inside them
+    /// and any helper functions reachable only through them (Issues #355, #832),
+    /// while `MergeReturn` still runs only when `merge_maximal_reconvergence_returns`
+    /// is enabled so non-AMD targets remain bit-for-bit identical to their sealed
+    /// module.
     #[test]
     fn a_module_with_merge_returns_prunes_dead_branch_and_dead_helpers() {
         const OP_FUNCTION: u32 = 54;
@@ -2406,16 +3154,16 @@ mod tests {
         );
         assert_eq!(
             count_op(&unmerged, OP_CONTROL_BARRIER),
-            1,
-            "dead branch subgroupBarrier() should remain untouched when merge_maximal_reconvergence_returns is false"
+            0,
+            "dead branch subgroupBarrier() should also be pruned in clean() when merge_maximal_reconvergence_returns is false"
         );
-        // `source()` defines `main` calling `probe`, plus `dead_fresh` (3 total);
-        // `dead_fresh` must be eliminated under `merge_maximal_reconvergence_returns`.
-        assert_eq!(count_op(&unmerged, OP_FUNCTION), 3);
+        // `source()` defines `main` calling `probe`, plus `dead_fresh`;
+        // `dead_fresh` must be eliminated universally once its dead branch is pruned.
+        assert_eq!(count_op(&unmerged, OP_FUNCTION), 2);
         assert_eq!(
             count_op(&merged, OP_FUNCTION),
             2,
-            "helper reachable only from dead branch should be eliminated when merge_maximal_reconvergence_returns is true"
+            "helper reachable only from dead branch should be eliminated"
         );
         let cleaned = cleaned(&glsl, "probe").expect("cleaned");
         let sealed = seal::seal(&cleaned, unmerged_env, false, true).expect("sealed");
@@ -2536,6 +3284,70 @@ mod tests {
         );
     }
 
+    /// Under `merge_maximal_reconvergence_returns: true` (`AMD_PROPRIETARY` LLPC)
+    /// with `inline_calls: false`, even modules that do NOT declare
+    /// `MaximallyReconvergesKHR` prune dead branches, drop dead helpers, and
+    /// merge early returns in helpers, while `merge_maximal_reconvergence_returns: false`
+    /// keeps shipped SPIR-V bit-for-bit identical to the sealed module (#716).
+    #[test]
+    fn non_maximal_reconvergence_module_prunes_dead_branches_under_merge_returns() {
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_RETURN: u32 = 253;
+        const OP_RETURN_VALUE: u32 = 254;
+        let max_returns = |module: &[u32]| {
+            let (mut current, mut max) = (0usize, 0usize);
+            for instruction in seal::instructions(module).expect("valid module") {
+                match instruction.opcode {
+                    OP_FUNCTION => current = 0,
+                    OP_RETURN | OP_RETURN_VALUE => current += 1,
+                    OP_FUNCTION_END => max = max.max(current),
+                    _ => {}
+                }
+            }
+            max
+        };
+        let fn_count = |module: &[u32]| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == OP_FUNCTION)
+                .count()
+        };
+        let helpers = "\
+            uint64_t live_early(uint x) { if (x == 0u) return 0ul; return uint64_t(x) + 1ul; }\n\
+            void dead_only(uint x) { data.x[x] = 99ul; }";
+        let body = "if (uint(0u) != 0u) { dead_only(gl_WorkGroupID.x); } data.x[gl_WorkGroupID.x] = live_early(gl_WorkGroupID.x);";
+        let glsl = source(helpers, body);
+
+        let amd_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            inline_calls: false,
+            ..ENVIRONMENT
+        };
+        let amd = compile(&glsl, "probe", amd_env).expect("compiles for AMD LLPC");
+        validate(&amd).expect("valid SPIR-V");
+        assert!(
+            max_returns(&amd) <= 1,
+            "expected early returns merged in non-MR AMD LLPC module, found {}",
+            max_returns(&amd)
+        );
+        assert_eq!(
+            fn_count(&amd),
+            3,
+            "expected dead_only helper pruned (main + probe + live_early = 3)"
+        );
+
+        let plain = compile(&glsl, "probe", ENVIRONMENT).expect("compiles for default env");
+        let cleaned_plain = cleaned(&glsl, "probe").expect("cleaned");
+        let sealed_plain = seal::seal(&cleaned_plain, ENVIRONMENT, false, false).expect("sealed");
+        assert_eq!(
+            plain, sealed_plain,
+            "expected bit-for-bit identical SPIR-V when merge_maximal_reconvergence_returns is false"
+        );
+    }
+
     /// Shaders opting into `#pragma use_vulkan_memory_model` compile to valid
     /// `OpMemoryModel PhysicalStorageBuffer64 Vulkan` SPIR-V (`spirv-val`
     /// clean) with `VulkanMemoryModel` + `VulkanMemoryModelDeviceScope`,
@@ -2622,6 +3434,15 @@ void main() { SEISMIC_KERNEL(); }
                     ..ENVIRONMENT
                 },
             ),
+            (
+                "QUALCOMM_PROPRIETARY",
+                seal::Environment {
+                    maximal_reconvergence: true,
+                    merge_maximal_reconvergence_returns: true,
+                    inline_calls: true,
+                    ..ENVIRONMENT
+                },
+            ),
         ];
         for (name, env) in envs {
             let module = compile(glsl, "probe", env)
@@ -2663,5 +3484,375 @@ void main() { SEISMIC_KERNEL(); }
                 "{name}: expected coherent load to emit MakePointerVisible|NonPrivatePointer"
             );
         }
+    }
+
+    /// Regression for Issue #355: `CAPTURE_STATISTICS_KHR` must be opt-in
+    /// (`MAGNITUDE_PIPELINE_STATISTICS`) so normal model loads and assessments
+    /// never trigger the AMDVLK/LLPC `0xC0000005` crash inside
+    /// `vkCreateComputePipelines`, while explicit capture (probes / opt-in)
+    /// sets the flag when the device supports executable properties.
+    #[test]
+    fn pipeline_statistics_capture_is_opt_in() {
+        assert_eq!(
+            pipeline_create_flags(true, false),
+            vk::PipelineCreateFlags::empty(),
+            "default pipeline creation must not set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(false, true),
+            vk::PipelineCreateFlags::empty(),
+            "devices without executable properties must not set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(true, true),
+            vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR,
+            "explicit opt-in on capable devices must set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(false, false),
+            vk::PipelineCreateFlags::empty()
+        );
+    }
+
+    /// Regression for Issue #653: Vulkan formation must reject any GLSL shader
+    /// whose SPIR-V declares `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR`
+    /// (`4429`) while accepting base, 16-bit, and scalar explicit-layout shared
+    /// blocks without emitting that capability.
+    #[test]
+    fn formation_forbids_8bit_explicit_workgroup_layout_and_allows_16_and_32bit() {
+        const OP_CAPABILITY: u32 = 17;
+        let shader_for = |elem: &str| {
+            format!(
+                "\
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shared_memory_block : require
+layout(local_size_x = 32) in;
+layout(push_constant, scalar) uniform push_t {{ uint64_t a; }};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer out_u32 {{ uint v[]; }};
+shared s_t {{ {elem} s[32]; }};
+void probe() {{
+    const uint i = gl_LocalInvocationIndex;
+    s[i] = {elem}(i);
+    barrier();
+    out_u32(a).v[i] = uint(s[31u - i]);
+}}
+void main() {{ SEISMIC_KERNEL(); }}
+"
+            )
+        };
+
+        let rejected = compile(&shader_for("uint8_t"), "probe", ENVIRONMENT)
+            .expect_err("uint8_t explicit-layout shared block must fail the Vulkan contract");
+        let message = rejected.to_string();
+        assert!(
+            message.contains("WorkgroupMemoryExplicitLayout8BitAccessKHR"),
+            "expected WorkgroupMemoryExplicitLayout8BitAccessKHR violation, got: {message}"
+        );
+
+        for elem in ["uint16_t", "uint"] {
+            let module = compile(&shader_for(elem), "probe", ENVIRONMENT)
+                .unwrap_or_else(|error| panic!("{elem} explicit-layout shared block failed: {error}"));
+            validate(&module)
+                .unwrap_or_else(|error| panic!("{elem} module failed spirv-val: {error}"));
+            let instructions = seal::instructions(&module).expect("valid module");
+            assert!(
+                !instructions.iter().any(|i| {
+                    i.opcode == OP_CAPABILITY
+                        && module[i.start + 1]
+                            == seal::CAPABILITY_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8_BIT_ACCESS
+                }),
+                "{elem} module must not emit OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR"
+            );
+        }
+    }
+
+    /// Regression for Issue #688: when BOTH `inline_calls` and
+    /// `merge_maximal_reconvergence_returns` are enabled (`QUALCOMM_PROPRIETARY`),
+    /// `DeadBranchElim` + `MergeReturn` + `InlineExhaustive` +
+    /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE` compose
+    /// cleanly to produce `spirv-val`-valid SPIR-V with zero `OpFunctionCall`
+    /// instructions and a single merged return in the entry point (even when
+    /// both `main`/entry and helpers contain early returns and returns inside
+    /// loops under `MaximallyReconvergesKHR`).
+    #[test]
+    fn combined_inline_calls_and_merge_returns_produces_single_return_inlined_spirv() {
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_FUNCTION_CALL: u32 = 57;
+        const OP_RETURN: u32 = 253;
+        const OP_RETURN_VALUE: u32 = 254;
+        let helpers = "\
+            uint64_t early_helper(uint x) { if (x == 0u) return 0ul; if (x == 1u) return 1ul; return uint64_t(x) + 1ul; }\n\
+            uint64_t loop_helper(uint n) { for (uint i = 0u; i < n; ++i) { if (i == 3u) return uint64_t(i); } return uint64_t(n); }";
+        let body = format!(
+            "if (gl_WorkGroupID.x == 999u) return; \
+             data.x[gl_WorkGroupID.x] = early_helper(gl_WorkGroupID.x) + loop_helper(gl_WorkGroupID.x); \
+             {}",
+            strided(true)
+        );
+        let glsl = source(helpers, &body);
+        let qualcomm_env = seal::Environment {
+            float16: false,
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            inline_calls: true,
+            ..ENVIRONMENT
+        };
+        let module = compile(&glsl, "probe", qualcomm_env).expect("QUALCOMM_PROPRIETARY formation succeeds");
+        validate(&module).expect("QUALCOMM_PROPRIETARY shipped SPIR-V passes spirv-val");
+        let instructions = seal::instructions(&module).expect("valid module");
+        let calls = instructions.iter().filter(|i| i.opcode == OP_FUNCTION_CALL).count();
+        assert_eq!(calls, 0, "expected 0 OpFunctionCall instructions, found {calls}");
+        let functions = instructions.iter().filter(|i| i.opcode == OP_FUNCTION).count();
+        assert_eq!(functions, 1, "expected only entry point function remaining, found {functions}");
+        const OP_TYPE_FUNCTION: u32 = 33;
+        let function_types = instructions
+            .iter()
+            .filter(|i| i.opcode == OP_TYPE_FUNCTION)
+            .count();
+        assert_eq!(
+            function_types, 1,
+            "expected only main's OpTypeFunction remaining after dead-function elimination (#688), found {function_types}"
+        );
+        let (mut current, mut max_returns) = (0usize, 0usize);
+        for instruction in &instructions {
+            match instruction.opcode {
+                OP_FUNCTION => current = 0,
+                OP_RETURN | OP_RETURN_VALUE => current += 1,
+                OP_FUNCTION_END => max_returns = max_returns.max(current),
+                _ => {}
+            }
+        }
+        assert!(
+            max_returns <= 1,
+            "expected at most 1 return in entry point after MergeReturn + InlineExhaustive, found {max_returns}"
+        );
+    }
+
+    /// Regression for Issue #688: `seal::contract` refuses signed `int8_t`
+    /// `PhysicalStorageBuffer` loads and stores while accepting unsigned
+    /// `uint8_t` BDA loads/stores with 32-bit sign extension.
+    #[test]
+    fn signed_int8_bda_is_rejected_and_unsigned_u8_bda_forms() {
+        let shader = |refs: &str, body: &str| {
+            format!(
+                "#version 460\n\
+                 #extension GL_EXT_buffer_reference : require\n\
+                 #extension GL_EXT_buffer_reference2 : require\n\
+                 #extension GL_EXT_scalar_block_layout : require\n\
+                 #extension GL_EXT_shader_explicit_arithmetic_types : require\n\
+                 #extension GL_EXT_shader_8bit_storage : require\n\
+                 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n\
+                 layout(push_constant, scalar) uniform push_t {{ uint64_t seismic_arguments; uint64_t seismic_tables; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer seismic_argument_block_t {{ uint64_t w[]; }};\n\
+                 {refs}\n\
+                 void probe() {{\n\
+                     const uint64_t src = seismic_argument_block_t(seismic_arguments).w[0];\n\
+                     const uint64_t dst = seismic_argument_block_t(seismic_arguments).w[1];\n\
+                     {body}\n\
+                 }}\n\
+                 void main() {{ SEISMIC_KERNEL(); }}\n"
+            )
+        };
+
+        let signed_load = shader(
+            "layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer ro_i8 { int8_t v; };\n\
+             layout(buffer_reference, scalar, buffer_reference_align = 4) buffer wo_i32 { int v; };",
+            "wo_i32(dst).v = int(ro_i8(src).v);",
+        );
+        let load_err = compile(&signed_load, "probe", ENVIRONMENT)
+            .expect_err("signed int8_t BDA load must violate the Vulkan contract")
+            .to_string();
+        assert!(
+            load_err.contains("signed 8-bit PhysicalStorageBuffer load"),
+            "unexpected error for signed i8 load: {load_err}"
+        );
+
+        let signed_store = shader(
+            "layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ro_i32 { int v; };\n\
+             layout(buffer_reference, scalar, buffer_reference_align = 1) buffer wo_i8 { int8_t v; };",
+            "wo_i8(dst).v = int8_t(ro_i32(src).v);",
+        );
+        let store_err = compile(&signed_store, "probe", ENVIRONMENT)
+            .expect_err("signed int8_t BDA store must violate the Vulkan contract")
+            .to_string();
+        assert!(
+            store_err.contains("signed 8-bit PhysicalStorageBuffer store"),
+            "unexpected error for signed i8 store: {store_err}"
+        );
+
+        let unsigned_rw = shader(
+            "layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer ro_u8 { uint8_t v; };\n\
+             layout(buffer_reference, scalar, buffer_reference_align = 1) buffer wo_u8 { uint8_t v; };",
+            "const uint raw = uint(ro_u8(src).v);\n\
+             const int s = int(raw << 24u) >> 24;\n\
+             wo_u8(dst).v = uint8_t(uint(s) & 0xffu);",
+        );
+        let module = compile(&unsigned_rw, "probe", ENVIRONMENT)
+            .expect("unsigned uint8_t BDA load/store with 32-bit sign extension must form");
+        validate(&module).expect("unsigned uint8_t BDA module passes spirv-val");
+    }
+
+    /// Regression for Issue #688: `seal::contract` refuses 8-bit `OpConvertSToF`
+    /// (`vec4(unpack8(int(word)))`, miscompiled by Qualcomm Adreno QGLC) and
+    /// 8-bit `OpConvertUToF` (`vec4(unpack8(word))`, miscompiled by NVIDIA
+    /// R570), while accepting pure 32-bit IEEE-754 mantissa byte unpacking.
+    #[test]
+    fn eight_bit_int_to_float_conversions_are_rejected_and_32bit_mantissa_unpack_forms() {
+        let shader = |body: &str| {
+            format!(
+                "#version 460\n\
+                 #extension GL_EXT_buffer_reference : require\n\
+                 #extension GL_EXT_buffer_reference2 : require\n\
+                 #extension GL_EXT_scalar_block_layout : require\n\
+                 #extension GL_EXT_shader_explicit_arithmetic_types : require\n\
+                 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n\
+                 layout(push_constant, scalar) uniform push_t {{ uint64_t seismic_arguments; uint64_t seismic_tables; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer seismic_argument_block_t {{ uint64_t w[]; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer ro_u32 {{ uint v; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 16) buffer wo_vec4 {{ vec4 v; }};\n\
+                 void probe() {{\n\
+                     const uint word = ro_u32(seismic_argument_block_t(seismic_arguments).w[0]).v;\n\
+                     const uint64_t dst = seismic_argument_block_t(seismic_arguments).w[1];\n\
+                     {body}\n\
+                 }}\n\
+                 void main() {{ SEISMIC_KERNEL(); }}\n"
+            )
+        };
+
+        let signed_err = compile(
+            &shader("wo_vec4(dst).v = vec4(unpack8(int(word)));"),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect_err("8-bit signed OpConvertSToF must violate the Vulkan contract")
+        .to_string();
+        assert!(
+            signed_err.contains("8-bit signed OpConvertSToF"),
+            "unexpected error for 8-bit OpConvertSToF: {signed_err}"
+        );
+
+        let unsigned_err = compile(
+            &shader("wo_vec4(dst).v = vec4(unpack8(word));"),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect_err("8-bit unsigned OpConvertUToF must violate the Vulkan contract")
+        .to_string();
+        assert!(
+            unsigned_err.contains("8-bit unsigned OpConvertUToF"),
+            "unexpected error for 8-bit OpConvertUToF: {unsigned_err}"
+        );
+
+        let safe_32bit = shader(
+            "wo_vec4(dst).v = uintBitsToFloat(((uvec4(word ^ 0x80808080u) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) | 0x4b000000u) - 8388736.0;",
+        );
+        let module = compile(&safe_32bit, "probe", ENVIRONMENT)
+            .expect("32-bit IEEE-754 mantissa signed byte unpack must form");
+        validate(&module).expect("32-bit mantissa unpack module passes spirv-val");
+    }
+
+    /// Regression for Issue #688: `shipped` prunes unused `Workgroup` views and
+    /// lowers shaders with 0 or 1 surviving 32-bit explicit-layout shared block
+    /// to plain `Workgroup` arrays with zero `WorkgroupMemoryExplicitLayoutKHR`
+    /// capability/extension, while preserving multi-block aliasing when 2+
+    /// shared views are genuinely used.
+    #[test]
+    fn formation_lowers_zero_and_single_workgroup_blocks_to_plain_arrays() {
+        const OP_EXTENSION: u32 = 10;
+        const OP_CAPABILITY: u32 = 17;
+        const OP_VARIABLE: u32 = 59;
+        const OP_DECORATE: u32 = 71;
+        const DEC_ALIASED: u32 = 20;
+        const STORAGE_WORKGROUP: u32 = 4;
+        const CAP_WMEL: u32 = 4428;
+        const CAP_WMEL_16BIT: u32 = 4430;
+
+        let shader = |body: &str| {
+            format!(
+                "#version 460\n\
+                 #extension GL_EXT_buffer_reference : require\n\
+                 #extension GL_EXT_buffer_reference2 : require\n\
+                 #extension GL_EXT_scalar_block_layout : require\n\
+                 #extension GL_EXT_shader_explicit_arithmetic_types : require\n\
+                 #extension GL_EXT_shader_16bit_storage : require\n\
+                 #extension GL_EXT_shared_memory_block : require\n\
+                 #extension GL_KHR_memory_scope_semantics : require\n\
+                 #pragma use_vulkan_memory_model\n\
+                 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n\
+                 layout(push_constant, scalar) uniform push_t {{ uint64_t seismic_arguments; uint64_t seismic_tables; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer seismic_argument_block_t {{ uint64_t w[]; }};\n\
+                 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer out_u32_t {{ uint v; }};\n\
+                 layout(constant_id = 3) const uint SH_U32 = 256u;\n\
+                 shared sh_u32_t {{ uint sh_u32[SH_U32]; }};\n\
+                 layout(constant_id = 4) const uint SH_F32 = 256u;\n\
+                 shared sh_f32_t {{ float sh_f32[SH_F32]; }};\n\
+                 layout(constant_id = 5) const uint SH_U16 = 512u;\n\
+                 shared sh_u16_t {{ uint16_t sh_u16[SH_U16]; }};\n\
+                 void probe() {{\n\
+                     const uint64_t dst = seismic_argument_block_t(seismic_arguments).w[0];\n\
+                     const uint tid = gl_LocalInvocationID.x;\n\
+                     {body}\n\
+                 }}\n\
+                 void main() {{ SEISMIC_KERNEL(); }}\n"
+            )
+        };
+        let inspect = |module: &[u32]| {
+            validate(module).expect("module passes spirv-val");
+            let insns = seal::instructions(module).expect("valid module");
+            let wg_var_ids: Vec<u32> = insns
+                .iter()
+                .filter(|i| i.opcode == OP_VARIABLE && module[i.start + 3] == STORAGE_WORKGROUP)
+                .map(|i| module[i.start + 2])
+                .collect();
+            let aliased_wg_vars = insns
+                .iter()
+                .filter(|i| {
+                    i.opcode == OP_DECORATE
+                        && module[i.start + 2] == DEC_ALIASED
+                        && wg_var_ids.contains(&module[i.start + 1])
+                })
+                .count();
+            let has_wmel_cap = insns.iter().any(|i| {
+                i.opcode == OP_CAPABILITY
+                    && matches!(module[i.start + 1], CAP_WMEL | CAP_WMEL_16BIT)
+            });
+            let has_wmel_ext = insns.iter().any(|i| {
+                i.opcode == OP_EXTENSION
+                    && seal::literal_string(&module[i.start + 1..i.start + i.words])
+                        == "SPV_KHR_workgroup_memory_explicit_layout"
+            });
+            (wg_var_ids.len(), aliased_wg_vars, has_wmel_cap, has_wmel_ext)
+        };
+
+        // 0 shared blocks used -> 0 Workgroup variables, zero Aliased, zero WMEL.
+        let zero = compile(&shader("out_u32_t(dst + uint64_t(tid) * 4ul).v = tid;"), "probe", ENVIRONMENT)
+            .expect("zero-shared shader forms");
+        assert_eq!(inspect(&zero), (0, 0, false, false));
+
+        // 1 shared block used (out of 3 declared) -> 1 plain Workgroup array, zero Aliased, zero WMEL.
+        let one = compile(
+            &shader("sh_u32[tid] = tid; barrier(); out_u32_t(dst + uint64_t(tid) * 4ul).v = sh_u32[tid ^ 1u];"),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect("single-shared shader forms");
+        assert_eq!(inspect(&one), (1, 0, false, false));
+
+        // 2 shared blocks genuinely aliased -> keeps 2 Aliased blocks + WMEL.
+        let two = compile(
+            &shader(
+                "sh_u32[tid] = floatBitsToUint(float(tid)); barrier(); \
+                 out_u32_t(dst + uint64_t(tid) * 4ul).v = floatBitsToUint(sh_f32[tid ^ 1u]);",
+            ),
+            "probe",
+            ENVIRONMENT,
+        )
+        .expect("aliased two-shared shader forms");
+        assert_eq!(inspect(&two), (2, 2, true, true));
     }
 }

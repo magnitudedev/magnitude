@@ -2,6 +2,7 @@
 //! status and one OpenAI-style error body (`{error: {message, type, param,
 //! code}}`); Anthropic and WebSocket framings are derived from that body.
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::{ChatError, output::JournalError};
@@ -11,6 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use utoipa::ToSchema;
 
 static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_http_request_id() -> String {
+    format!(
+        "req_icn_{}",
+        NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// Why a served model could not be bound, as the model source reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +170,23 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, INVALID, "invalid_request", false, message.into())
     }
 
+    /// The error for a JSON body axum refused: a body past the router's limit
+    /// keeps its own [`StatusCode::PAYLOAD_TOO_LARGE`], while malformed or
+    /// mistyped JSON is the client's invalid request.
+    pub fn from_json_rejection(error: JsonRejection) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                INVALID,
+                "request_too_large",
+                false,
+                error.body_text(),
+            )
+        } else {
+            Self::invalid(error.body_text())
+        }
+    }
+
     pub fn server(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -169,6 +194,20 @@ impl ApiError {
             "backend_error",
             true,
             message.into(),
+        )
+    }
+
+    /// The transient overload refusal: the same classification the engine's
+    /// exhausted request capacity reports (`RequestError::Overloaded`), so a
+    /// request shed before it reaches the engine is retried exactly like one
+    /// the engine itself refused.
+    pub fn overloaded() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SERVER,
+            "overloaded",
+            true,
+            TRANSIENT_UNAVAILABLE.into(),
         )
     }
 
@@ -205,10 +244,7 @@ impl ApiError {
         if transient {
             insert_retry_after(&mut response);
         }
-        let request_id = format!(
-            "req_icn_{}",
-            NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-        );
+        let request_id = next_http_request_id();
         if let Ok(value) = request_id.parse() {
             response.headers_mut().insert("x-request-id", value);
         }
@@ -388,6 +424,14 @@ fn model_class(error: &ModelUnavailable) -> Class {
         ModelUnavailable::InstanceStopped => {
             (StatusCode::CONFLICT, MODEL, "model_instance_stopped", false)
         }
+        ModelUnavailable::Operation {
+            code, retryable, ..
+        } if code == "device_lost" => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            SERVER,
+            "device_lost",
+            *retryable,
+        ),
         ModelUnavailable::Operation { retryable, .. } => (
             StatusCode::CONFLICT,
             MODEL,
@@ -485,5 +529,29 @@ mod tests {
             "overloaded error must never mention bytes: {}",
             api.body.message
         );
+    }
+
+    #[test]
+    fn operation_device_lost_maps_to_500_and_preserves_retryable() {
+        let tripped = ApiError::from(ServingError::Model(ModelUnavailable::Operation {
+            code: "device_lost".into(),
+            message: "circuit breaker tripped".into(),
+            retryable: false,
+        }));
+        assert_eq!(tripped.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(tripped.body.r#type, SERVER);
+        assert_eq!(tripped.body.code, "device_lost");
+        assert!(!tripped.body.retryable);
+        assert!(tripped.response().headers().get(axum::http::header::RETRY_AFTER).is_none());
+
+        let transient = ApiError::from(ServingError::Model(ModelUnavailable::Operation {
+            code: "device_lost".into(),
+            message: "transient GPU reset".into(),
+            retryable: true,
+        }));
+        assert_eq!(transient.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(transient.body.r#type, SERVER);
+        assert_eq!(transient.body.code, "device_lost");
+        assert!(transient.body.retryable);
     }
 }

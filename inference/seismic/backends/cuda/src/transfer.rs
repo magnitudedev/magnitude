@@ -119,7 +119,7 @@ unsafe impl Send for TransferQueue {}
 unsafe impl Sync for TransferQueue {}
 
 fn submission(error: crate::driver::DriverError) -> ExecutionError {
-    ExecutionError::SubmissionFailed(error.to_string())
+    crate::executor::submission_error(error)
 }
 
 /// A batch's step as the stream queues it, checked: a copy by the driver
@@ -275,8 +275,12 @@ impl TransferQueue {
                     }
                     Ok(())
                 })
-                .map_err(submission)
-                .and_then(|()| self.stream.flush_submission().map_err(submission));
+                .map_err(|e| self.device.classify_submission(e))
+                .and_then(|()| {
+                    self.stream
+                        .flush_submission()
+                        .map_err(|e| self.device.classify_submission(e))
+                });
             if !enqueued_waits.is_empty() {
                 state.pending_waits.push_back(PendingWait {
                     done: WaitDone::Batch(value),
@@ -438,7 +442,7 @@ impl TransferQueue {
                                 Ok(())
                             })
                             .and_then(|()| self.stream.flush_submission())
-                            .map_err(submission);
+                            .map_err(|e| self.device.classify_submission(e));
                         match signaled {
                             Ok(()) => {
                                 state.queued = value;
@@ -536,7 +540,7 @@ impl TransferQueue {
                     Ok(())
                 })
                 .and_then(|()| self.stream.flush_submission())
-                .map_err(submission);
+                .map_err(|e| self.device.classify_submission(e));
             if !enqueued_waits.is_empty() {
                 if let Some(ev) = done_event {
                     state.pending_waits.push_back(PendingWait {

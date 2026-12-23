@@ -3,7 +3,8 @@
 use crate::{constraint::GrammarConstraint, Grammar, GrammarError, TokenId};
 use llguidance::{
     api::TopLevelGrammar,
-    toktrie::{TokEnv, TokRxInfo, TokTrie, TokenizerEnv},
+    earley::SlicedBiasComputer,
+    toktrie::{InferenceCapabilities, TokEnv, TokRxInfo, TokTrie, TokenizerEnv},
     Matcher, ParserFactory,
 };
 use std::{
@@ -46,17 +47,47 @@ impl TokenizerEnv for Environment {
 /// a mask over them still takes milliseconds.
 const LEXER_FUEL: u64 = 2_000_000;
 
+/// Precomputed vocabulary slices for `llguidance`'s [`SlicedBiasComputer`].
+///
+/// Extends the default JSON string/whitespace slices with tag-free text slices
+/// covering `<...>` chat/XML formats (Qwen4, Inkling2, Gemma4, DeepSeek, Kimi,
+/// LFM2, GPT-OSS, etc.) and `[TOOL_CALLS]` (Ministral).
+///
+/// The tag-free slices include horizontal/vertical whitespace (`\t`, `\n`, `\r`,
+/// space) so `whitespace ⊂ no_angle_or_bracket ⊂ no_angle` forms a single chain
+/// under the root beside the JSON string chain. That keeps the root's fanout at
+/// two and avoids `SlicedBiasComputer`'s multi-child fallback walking the entire
+/// JSON-string trie whenever both whitespace and tag-free text apply.
+fn slicer_regexes() -> Vec<String> {
+    let mut slices = SlicedBiasComputer::general_slices();
+    slices.push(r"[^<\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+".to_owned());
+    slices.push(r"[^<\[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+".to_owned());
+    slices
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CacheLimits {
     pub entries: usize,
     pub bytes: usize,
 }
 
+#[derive(Clone)]
+pub(crate) struct Masked {
+    pub(crate) bits: Arc<[u32]>,
+    pub(crate) unconstrained: bool,
+}
+
+impl Masked {
+    pub(crate) fn as_option(&self) -> Option<Arc<[u32]>> {
+        (!self.unconstrained).then(|| self.bits.clone())
+    }
+}
+
 struct Cached {
     grammar: Grammar,
     prefix: Vec<TokenId>,
     matcher: Matcher,
-    mask: Arc<[u32]>,
+    mask: Masked,
     bytes: usize,
 }
 
@@ -87,24 +118,56 @@ pub(crate) fn check(matcher: &Matcher) -> Result<(), GrammarError> {
     }
 }
 
+pub(crate) fn is_unconstrained(mask: &[u32], projection: usize) -> bool {
+    let full_words = projection / 32;
+    let rem = projection % 32;
+    mask.len() == projection.div_ceil(32)
+        && mask[..full_words].iter().all(|&word| word == u32::MAX)
+        && (rem == 0 || {
+            let tail = (1u32 << rem) - 1;
+            (mask[full_words] & tail) == tail
+        })
+}
+
 /// The matcher's mask restricted to tokens the model may generate.
-pub(crate) fn mask(matcher: &mut Matcher, usable: &[u32]) -> Result<Arc<[u32]>, GrammarError> {
-    let mask = matcher
+/// Reuses `hint`'s `Arc<[u32]>` without allocating when the masked words match.
+pub(crate) fn mask(
+    matcher: &mut Matcher,
+    usable: &[u32],
+    projection: usize,
+    hint: Option<&Masked>,
+) -> Result<Masked, GrammarError> {
+    let raw = matcher
         .compute_mask_or_eos()
         .map_err(|error| GrammarError::Binding(error.to_string()))?;
     check(matcher)?;
-    if mask.as_slice().len() < usable.len() {
+    let raw_words = raw.as_slice();
+    if raw_words.len() < usable.len() {
         return Err(GrammarError::Binding(
             "the matcher's mask does not cover the projection".into(),
         ));
     }
-    Ok(mask
-        .as_slice()
+    if let Some(previous) = hint {
+        if previous.bits.len() == usable.len()
+            && raw_words
+                .iter()
+                .zip(usable)
+                .zip(previous.bits.iter())
+                .all(|((&actual, &usable), &prev)| (actual & usable) == prev)
+        {
+            return Ok(previous.clone());
+        }
+    }
+    let bits: Vec<u32> = raw_words
         .iter()
         .zip(usable)
-        .map(|(actual, usable)| actual & usable)
-        .collect::<Vec<_>>()
-        .into())
+        .map(|(&actual, &usable)| actual & usable)
+        .collect();
+    let unconstrained = is_unconstrained(&bits, projection);
+    Ok(Masked {
+        bits: bits.into(),
+        unconstrained,
+    })
 }
 
 impl Vocabulary {
@@ -160,6 +223,7 @@ impl Vocabulary {
     fn compile(
         table: &Arc<dyn TokenTable>,
         projection: usize,
+        slices: Option<&[String]>,
     ) -> Result<CompiledVocabulary, GrammarError> {
         let mut words = Vec::with_capacity(projection);
         let mut usable = vec![0u32; projection.div_ceil(32)];
@@ -197,8 +261,11 @@ impl Vocabulary {
             table: table.clone(),
             trie,
         });
-        let mut factory = ParserFactory::new_simple(&env)
-            .map_err(|error| GrammarError::Binding(error.to_string()))?;
+        let mut factory = match slices {
+            Some(slices) => ParserFactory::new(&env, InferenceCapabilities::default(), slices),
+            None => ParserFactory::new_simple(&env),
+        }
+        .map_err(|error| GrammarError::Binding(error.to_string()))?;
         factory.quiet();
         let parser = factory.limits_mut();
         parser.verbose_errors = false;
@@ -208,6 +275,17 @@ impl Vocabulary {
             factory,
             usable: usable.into(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_simple_slicer(
+        table: Arc<dyn TokenTable>,
+        projection: usize,
+        limits: CacheLimits,
+    ) -> Result<Self, GrammarError> {
+        let mut vocab = Self::new(table, projection, limits)?;
+        vocab.compiled = Some(Self::compile(&vocab.table, vocab.projection, None)?);
+        Ok(vocab)
     }
 
     pub fn projection(&self) -> usize {
@@ -231,7 +309,8 @@ impl Vocabulary {
         prefix: &[TokenId],
     ) -> Result<GrammarConstraint, GrammarError> {
         if self.compiled.is_none() {
-            self.compiled = Some(Self::compile(&self.table, self.projection)?);
+            let slices = slicer_regexes();
+            self.compiled = Some(Self::compile(&self.table, self.projection, Some(&slices))?);
         }
         let usable = self.compiled.as_ref().unwrap().usable.clone();
         if let Some(index) = self
@@ -281,8 +360,8 @@ impl Vocabulary {
                 ));
             }
         }
-        let mask = mask(&mut matcher, &usable)?;
-        let charged = grammar.lark().len() + prefix.len() * 4 + mask.len() * 4;
+        let mask = mask(&mut matcher, &usable, self.projection, None)?;
+        let charged = grammar.lark().len() + prefix.len() * 4 + mask.bits.len() * 4;
         if self.limits.entries > 0 && charged <= self.limits.bytes {
             while self.cache.len() >= self.limits.entries
                 || self.cache_bytes + charged > self.limits.bytes
@@ -304,9 +383,9 @@ impl Vocabulary {
     fn constraint(
         &self,
         matcher: Matcher,
-        mask: Arc<[u32]>,
+        mask: Masked,
         usable: Arc<[u32]>,
     ) -> GrammarConstraint {
-        GrammarConstraint::new(matcher, mask, self.table.clone(), usable)
+        GrammarConstraint::new(matcher, mask, self.table.clone(), usable, self.projection)
     }
 }

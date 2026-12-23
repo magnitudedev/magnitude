@@ -13,7 +13,17 @@ import {
   XIcon,
 } from "@phosphor-icons/react"
 import { huggingFaceRepositoryUrl } from "@magnitudedev/sdk"
-import { formatContext, formatStorageSize } from "@magnitudedev/client-common"
+import {
+  EMPTY_PERFORMANCE_FILTER,
+  filterAndSortModels,
+  formatContext,
+  formatStorageSize,
+  isPerformanceFilterActive,
+  matchesPerformanceFilter,
+  type ExploreModelSort,
+  type ModelMetrics,
+  type ModelPerformanceFilter,
+} from "@magnitudedev/client-common"
 import { cn } from "@/lib/utils"
 import { Button, buttonVariants } from "../ui/button"
 import { Input } from "../ui/input"
@@ -34,7 +44,14 @@ import {
   fitLabel,
   formatEstSpeed,
 } from "./parts"
-import { OfferedModelsSkeleton } from "./skeletons"
+import {
+  describePerformanceFilter,
+  EXPLORE_SORT_OPTIONS,
+  ExploreFilterMenu,
+  formatSortSummary,
+  ModelSortMenu,
+} from "./sort-filter"
+import { OfferedModelsSkeleton, PicksLoading } from "./skeletons"
 import { ExpandingModel, type OfferedModel } from "./expanding-model"
 import type { Recommendation } from "./recommendations"
 import type { QuantView } from "./view"
@@ -60,6 +77,151 @@ export const familySearchQuery = (models: string): string => {
 
 export const runnableSummary = (families: readonly RunnableFamily[]) =>
   `Magnitude runs models built on ${families.filter(family => !family.comingSoon).map(family => family.models).join(", ")}, including their finetunes.`
+
+/** The quant displayed on a collapsed Explore card: its recommended quant, else the first available quant. */
+export const recommendedQuantOf = (model: OfferedModel): QuantView | undefined =>
+  model.quants.find(quant => quant.key === model.recommended) ?? model.quants[0]
+
+/** Comparable fit, estimated speed, and size metrics for an offered Explore model. */
+export const offeredModelMetrics = (model: OfferedModel): ModelMetrics | null => {
+  const quant = recommendedQuantOf(model)
+  if (!quant) return null
+  return {
+    name: model.name,
+    sizeBytes: quant.sizeBytes,
+    fits: quant.fits,
+    measuring: quant.measuring,
+    speed: quant.speed,
+  }
+}
+
+/** Metrics for an Explore row; unchecked rows have no settled hardware assessment yet. */
+export const exploreRowMetrics = (row: ExploreRow): ModelMetrics | null =>
+  row._tag === "Offered" ? offeredModelMetrics(row.model) : null
+
+/** Applies Explore's performance filters and sort order to Hugging Face rows. */
+export const exploreRowsView = (
+  rows: readonly ExploreRow[],
+  filter: ModelPerformanceFilter,
+  sort: ExploreModelSort,
+): readonly ExploreRow[] => filterAndSortModels(rows, filter, sort, exploreRowMetrics)
+
+/** Filters pinned search Magnitude Picks through the active performance filter when one is set. */
+export const matchingExplorePicks = (
+  picks: readonly Recommendation[],
+  filter: ModelPerformanceFilter,
+): readonly Recommendation[] =>
+  isPerformanceFilterActive(filter)
+    ? picks.filter(({ model }) => matchesPerformanceFilter(offeredModelMetrics(model), filter))
+    : picks
+
+/** Minimum matching models a filtered Explore feed tries to backfill up to before pausing for manual pagination. */
+export const FILTER_BACKFILL_TARGET = 6
+
+/** Maximum automatic pagination steps taken per `(query, filter)` before requiring an explicit user click. */
+export const MAX_FILTER_BACKFILL_PAGES = 3
+
+export interface FilterBackfillState {
+  readonly scopeKey: string
+  readonly steps: number
+  /** Settled batch snapshot we already triggered `onMore` for, preventing duplicate triggers before loading starts. */
+  readonly pendingTriggerKey: string | null
+}
+
+export const initialFilterBackfillState = (scopeKey = ""): FilterBackfillState => ({
+  scopeKey,
+  steps: 0,
+  pendingTriggerKey: null,
+})
+
+/** Pure predicate: whether a filtered Explore feed should automatically load the next batch now. */
+export const shouldAutoBackfillFiltered = (input: {
+  readonly filterActive: boolean
+  readonly visibleCount: number
+  readonly more: ExploreMore
+  readonly backfillSteps: number
+}): boolean =>
+  input.filterActive
+  && input.visibleCount < FILTER_BACKFILL_TARGET
+  && (input.more?._tag === "Auto" || input.more?._tag === "Manual")
+  && input.backfillSteps < MAX_FILTER_BACKFILL_PAGES
+
+/**
+ * Pure bounded auto-backfill state transition:
+ * - Resets when `scopeKey` (query/tab or active filter) changes.
+ * - Clears `pendingTriggerKey` once the feed enters `Loading`/`Checking` or settles on a new batch.
+ * - Triggers at most `MAX_FILTER_BACKFILL_PAGES` automatic `onMore` steps while `visibleCount < FILTER_BACKFILL_TARGET`.
+ */
+export const advanceFilterBackfill = (
+  state: FilterBackfillState,
+  input: {
+    readonly scopeKey: string
+    readonly filterActive: boolean
+    readonly visibleCount: number
+    readonly totalCount: number
+    readonly more: ExploreMore
+  },
+): { readonly state: FilterBackfillState; readonly triggerMore: boolean } => {
+  const base = state.scopeKey === input.scopeKey ? state : initialFilterBackfillState(input.scopeKey)
+  if (!input.filterActive || input.more === null) {
+    return { state: base.pendingTriggerKey === null ? base : { ...base, pendingTriggerKey: null }, triggerMore: false }
+  }
+  if (input.more._tag === "Loading" || input.more._tag === "Checking") {
+    return { state: base.pendingTriggerKey === null ? base : { ...base, pendingTriggerKey: null }, triggerMore: false }
+  }
+  const snapshotKey = `${input.totalCount}:${input.more._tag}`
+  if (base.pendingTriggerKey === snapshotKey) {
+    return { state: base, triggerMore: false }
+  }
+  if (!shouldAutoBackfillFiltered({
+    filterActive: input.filterActive,
+    visibleCount: input.visibleCount,
+    more: input.more,
+    backfillSteps: base.steps,
+  })) {
+    return { state: base.pendingTriggerKey === null ? base : { ...base, pendingTriggerKey: null }, triggerMore: false }
+  }
+  return {
+    state: { scopeKey: input.scopeKey, steps: base.steps + 1, pendingTriggerKey: snapshotKey },
+    triggerMore: true,
+  }
+}
+
+/**
+ * Runs bounded auto-backfill when a performance filter eliminates most of page 1: loads up to
+ * `MAX_FILTER_BACKFILL_PAGES` additional batches until at least `FILTER_BACKFILL_TARGET` matching rows are visible,
+ * then hands off cleanly to manual pagination.
+ */
+function useFilteredAutoBackfill(input: {
+  readonly scopeKey: string
+  readonly filterActive: boolean
+  readonly visibleCount: number
+  readonly totalCount: number
+  readonly more: ExploreMore
+}): number {
+  const stateRef = useRef<FilterBackfillState>(initialFilterBackfillState(input.scopeKey))
+  const [steps, setSteps] = useState(0)
+  const onMoreRef = useRef<(() => void) | null>(null)
+  onMoreRef.current = input.more && "onMore" in input.more ? input.more.onMore : null
+  const moreTag = input.more?._tag ?? null
+
+  useEffect(() => {
+    const next = advanceFilterBackfill(stateRef.current, {
+      scopeKey: input.scopeKey,
+      filterActive: input.filterActive,
+      visibleCount: input.visibleCount,
+      totalCount: input.totalCount,
+      more: input.more,
+    })
+    stateRef.current = next.state
+    setSteps(current => current === next.state.steps ? current : next.state.steps)
+    if (next.triggerMore) {
+      onMoreRef.current?.()
+    }
+  }, [input.scopeKey, input.filterActive, input.visibleCount, input.totalCount, moreTag])
+
+  return stateRef.current.scopeKey === input.scopeKey ? steps : 0
+}
 
 /** Supported families dropdown beside the search bar: hover a family to reveal Search →, click to search Hugging Face. */
 export function SupportedFamiliesDropdown({
@@ -199,12 +361,25 @@ export type PopularHuggingFaceTab = "popular" | "uncensored" | "finetunes"
 export type PopularHuggingFaceState =
   | { readonly _tag: "Loading" }
   | { readonly _tag: "Failed"; readonly message: string }
-  | { readonly _tag: "Ready"; readonly rows: readonly ExploreRow[]; readonly checking: boolean; readonly more: ExploreMore }
+  | {
+      readonly _tag: "Ready"
+      readonly rows: readonly ExploreRow[]
+      readonly tooLargeRows?: readonly ExploreRow[]
+      readonly checking: boolean
+      readonly more: ExploreMore
+    }
 
 export type ExploreResults =
   | { readonly _tag: "Idle"; readonly picks?: readonly Recommendation[]; readonly loadingPicks?: boolean; readonly popular?: PopularHuggingFaceState }
   | { readonly _tag: "Searching"; readonly picks?: readonly Recommendation[] }
-  | { readonly _tag: "Results"; readonly picks?: readonly Recommendation[]; readonly rows: readonly ExploreRow[]; readonly unsupported?: readonly UnsupportedSearchResult[]; readonly more: ExploreMore }
+  | {
+      readonly _tag: "Results"
+      readonly picks?: readonly Recommendation[]
+      readonly rows: readonly ExploreRow[]
+      readonly tooLargeRows?: readonly ExploreRow[]
+      readonly unsupported?: readonly UnsupportedSearchResult[]
+      readonly more: ExploreMore
+    }
   | { readonly _tag: "Failed"; readonly picks?: readonly Recommendation[]; readonly message: string }
 
 /** The end of a batch of results: reaching it asks for the next batch. */
@@ -721,6 +896,8 @@ export function ExploreView({
   onPrefetch,
   popularTab = "popular",
   onPopularTabChange,
+  defaultSort = "default",
+  defaultFilter = EMPTY_PERFORMANCE_FILTER,
 }: {
   query: string
   setQuery: (value: string) => void
@@ -737,12 +914,16 @@ export function ExploreView({
   onPrefetch?: (key: string) => void
   popularTab?: PopularHuggingFaceTab
   onPopularTabChange?: (tab: PopularHuggingFaceTab) => void
+  defaultSort?: ExploreModelSort
+  defaultFilter?: ModelPerformanceFilter
 }) {
   const [chosen, setExpanded] = useState<string | null | undefined>(undefined)
   const [expandedPick, setExpandedPick] = useState<string | null>(null)
   const [showAllPickQuants, setShowAllPickQuants] = useState(false)
   const [quantChoices, setQuantChoices] = useState<Readonly<Record<string, string>>>({})
   const [signInSource, setSignInSource] = useState<string | null>(null)
+  const [sort, setSort] = useState<ExploreModelSort>(defaultSort)
+  const [performanceFilter, setPerformanceFilter] = useState<ModelPerformanceFilter>(defaultFilter)
   const expanded = chosen ?? null
   const toggleExpanded = (model: OfferedModel) => {
     const next = expanded === model.key ? null : model.key
@@ -779,9 +960,33 @@ export function ExploreView({
     />
   )
   const picks = results.picks ?? []
-  const searchPickCards = picks.length > 0
-    ? <div className="space-y-2">{picks.map(({ model, note }) => card(model, note, false, true))}</div>
+  const filteredPicks = results._tag === "Results" ? matchingExplorePicks(picks, performanceFilter) : picks
+  const searchPickCards = filteredPicks.length > 0
+    ? <div className="space-y-2">{filteredPicks.map(({ model, note }) => card(model, note, false, true))}</div>
     : null
+  const renderFilteredEmpty = (more: ExploreMore, itemLabel: string) => {
+    const summary = describePerformanceFilter(performanceFilter)
+    return (
+      <div className={cn(cardClass, "flex flex-col items-center gap-2.5 px-6 py-8 text-center")}>
+        <p className="text-[13px] font-medium text-slate-800 dark:text-slate-200">
+          No loaded {itemLabel} match {summary}
+        </p>
+        <p className="max-w-md text-xs text-slate-500">
+          Try lowering the speed threshold, resetting filters, or checking more models from Hugging Face.
+        </p>
+        <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+          <Button size="sm" variant="outline" onClick={() => setPerformanceFilter(EMPTY_PERFORMANCE_FILTER)}>
+            Reset filters
+          </Button>
+          {(more?._tag === "Auto" || more?._tag === "Manual") && (
+            <Button size="sm" variant="ghost" onClick={more.onMore}>
+              Check more {itemLabel}
+            </Button>
+          )}
+        </div>
+      </div>
+    )
+  }
   const selectQuery = (next: string) => {
     setQuery(next)
     setExpanded(undefined)
@@ -809,65 +1014,193 @@ export function ExploreView({
     </div>
   )
 
+  const hasActiveFilter = isPerformanceFilterActive(performanceFilter)
+  const sortSummary = formatSortSummary(sort)
+  const filterSummary = describePerformanceFilter(performanceFilter)
+  const filterScopeSuffix = `${performanceFilter.fitsOnly ? "1" : "0"}:${performanceFilter.minSpeed ?? "any"}`
+
+  const activeFeed = results._tag === "Results"
+    ? {
+        scopeKey: `search:${query.trim()}|${filterScopeSuffix}`,
+        rows: results.rows,
+        visibleRows: exploreRowsView(results.rows, performanceFilter, sort),
+        more: results.more,
+      }
+    : results._tag === "Idle" && results.popular?._tag === "Ready"
+      ? {
+          scopeKey: `popular:${popularTab}|${filterScopeSuffix}`,
+          rows: results.popular.rows,
+          visibleRows: exploreRowsView(results.popular.rows, performanceFilter, sort),
+          more: results.popular.more,
+        }
+      : null
+
+  const backfillSteps = useFilteredAutoBackfill({
+    scopeKey: activeFeed?.scopeKey ?? `idle|${filterScopeSuffix}`,
+    filterActive: hasActiveFilter && activeFeed !== null && activeFeed.rows.length > 0,
+    visibleCount: activeFeed?.visibleRows.length ?? 0,
+    totalCount: activeFeed?.rows.length ?? 0,
+    more: activeFeed?.more ?? null,
+  })
+  const willAutoBackfill = (visibleCount: number, more: ExploreMore) =>
+    shouldAutoBackfillFiltered({ filterActive: hasActiveFilter, visibleCount, more, backfillSteps })
+
+  const resetOrdering = () => {
+    setPerformanceFilter(EMPTY_PERFORMANCE_FILTER)
+    setSort("default")
+  }
+  const renderOrderCaption = (shownCount: number, totalCount: number, noun: "model" | "result") => {
+    const plural = (count: number) => `${count} ${count === 1 ? noun : `${noun}s`}`
+    const base = hasActiveFilter ? `Showing ${shownCount} of ${totalCount} ${noun}s` : plural(totalCount)
+    const details = [filterSummary, sortSummary].filter(Boolean)
+    return (
+      <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums text-slate-500">
+        <span>{details.length > 0 ? `${base} · ${details.join(" · ")}` : base}</span>
+        {(hasActiveFilter || sort !== "default") && (
+          <button
+            type="button"
+            onClick={resetOrdering}
+            className="cursor-pointer font-medium text-blue-600 hover:underline dark:text-blue-400"
+          >
+            Reset
+          </button>
+        )}
+      </span>
+    )
+  }
+
   const renderPopularSection = (popular: PopularHuggingFaceState | undefined) => {
     if (!popular) {
       return <ExploreIdle withPicks={picks.length > 0} />
     }
+    const readyRows = popular._tag === "Ready" ? popular.rows : []
+    const tooLargeRows = popular._tag === "Ready" ? (popular.tooLargeRows ?? []) : []
+    const hasPopularRows = popular._tag === "Ready" && (readyRows.length > 0 || tooLargeRows.length > 0)
+    const showTooLargeDivider = !hasActiveFilter && sort === "default" && tooLargeRows.length > 0
+    const allRows = !hasActiveFilter && sort !== "default" ? [...readyRows, ...tooLargeRows] : readyRows
+    const visiblePopular = popular._tag === "Ready" ? exploreRowsView(allRows, performanceFilter, sort) : []
+    const popularBusy = popular._tag === "Ready" && (popular.more?._tag === "Loading" || popular.more?._tag === "Checking")
+    const popularBackfilling = popular._tag === "Ready" && (popularBusy || willAutoBackfill(visiblePopular.length, popular.more))
+    const inlineStatusLabel = popular._tag === "Loading"
+      ? "Loading…"
+      : popular._tag === "Ready" && readyRows.length === 0 && popular.checking
+        ? "Checking…"
+        : null
+    const renderTooLargeSection = () => showTooLargeDivider ? (
+      <div className={readyRows.length > 0 || (popular._tag === "Ready" && popular.checking) ? "mt-5" : undefined}>
+        <div className="mb-2.5 flex items-center gap-3">
+          <span className="text-xs font-medium text-slate-500">Needs more memory</span>
+          <span aria-hidden="true" className="h-px flex-1 bg-slate-200 dark:bg-slate-750" />
+        </div>
+        {renderRows(tooLargeRows)}
+      </div>
+    ) : null
     return (
       <section aria-label="Popular on Hugging Face">
-        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-2 font-heading text-sm font-semibold text-slate-900 dark:text-slate-100">
-            <HuggingFaceLogo className="size-4" />
-            Popular on Hugging Face
-          </span>
-          <div role="tablist" aria-label="Popular on Hugging Face category" className="flex items-center gap-1">
-            {POPULAR_TABS.map(tab => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={popularTab === tab.id}
-                onClick={() => {
-                  setExpanded(null)
-                  onPopularTabChange?.(tab.id)
-                }}
-                className={cn(
-                  "cursor-pointer rounded-full px-2.5 py-0.5 text-xs transition-colors",
-                  popularTab === tab.id
-                    ? "bg-blue-50 font-medium text-blue-700 dark:bg-blue-900/35 dark:text-blue-300"
-                    : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200",
-                )}
+        <div className="mb-2.5 flex min-h-7 flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2 font-heading text-sm font-semibold leading-5 text-slate-900 dark:text-slate-100">
+            <HuggingFaceLogo className="size-4 shrink-0" />
+            <span>Popular on Hugging Face</span>
+            {inlineStatusLabel && (
+              <span
+                role="status"
+                aria-live="polite"
+                className="inline-flex items-center gap-1.5 font-sans text-xs font-normal text-slate-500"
               >
-                {tab.label}
-              </button>
-            ))}
+                <CircleNotchIcon aria-hidden="true" className="size-3.5 shrink-0 motion-safe:animate-spin" />
+                {inlineStatusLabel}
+              </span>
+            )}
+          </span>
+          <div className="flex items-center gap-1">
+            <div role="tablist" aria-label="Popular on Hugging Face category" className="flex items-center gap-1">
+              {POPULAR_TABS.map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={popularTab === tab.id}
+                  onClick={() => {
+                    setExpanded(null)
+                    onPopularTabChange?.(tab.id)
+                  }}
+                  className={cn(
+                    "cursor-pointer rounded-full px-2.5 py-0.5 text-xs transition-colors",
+                    popularTab === tab.id
+                      ? "bg-blue-50 font-medium text-blue-700 dark:bg-blue-900/35 dark:text-blue-300"
+                      : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200",
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-slate-200 dark:bg-slate-750" />
+            <ModelSortMenu
+              value={sort}
+              onChange={setSort}
+              options={EXPLORE_SORT_OPTIONS}
+              label="Sort models"
+              disabled={!hasPopularRows}
+              testId="explore-sort"
+            />
+            <ExploreFilterMenu
+              filter={performanceFilter}
+              onChange={setPerformanceFilter}
+              disabled={!hasPopularRows}
+              testId="explore-filter"
+            />
           </div>
         </div>
 
+        {hasPopularRows && (hasActiveFilter || sort !== "default") && (
+          <div className="mb-2.5">{renderOrderCaption(visiblePopular.length, allRows.length, "model")}</div>
+        )}
+
         {popular._tag === "Loading" ? (
-          <>
-            <SearchStatus>Loading Hugging Face models…</SearchStatus>
-            <OfferedModelsSkeleton count={4} />
-          </>
+          <OfferedModelsSkeleton count={4} />
         ) : popular._tag === "Failed" ? (
           <p className="text-[13px] text-slate-500">{popular.message}</p>
-        ) : popular.rows.length > 0 ? (
+        ) : allRows.length > 0 ? (
           <>
-            {renderRows(popular.rows)}
-            {popular.more?._tag === "Loading" ? (
-              <div className="mt-2"><SearchStatus className="mt-4">Loading more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
-            ) : popular.more?._tag === "Checking" ? (
-              <div className="mt-2"><SearchStatus className="mt-3">Checking more models…</SearchStatus></div>
-            ) : popular.more?._tag === "Auto" || popular.more?._tag === "Manual" ? (
-              <div className="mt-3 flex justify-center">
-                <Button variant="ghost" size="sm" onClick={popular.more.onMore}>More models</Button>
-              </div>
-            ) : null}
+            {visiblePopular.length > 0
+              ? renderRows(visiblePopular)
+              : popularBackfilling
+                ? <>
+                    <SearchStatus>Checking more models…</SearchStatus>
+                    <OfferedModelsSkeleton count={2} />
+                  </>
+                : renderFilteredEmpty(popular.more, "models")}
+            {visiblePopular.length > 0 && (
+              popular.more?._tag === "Loading" ? (
+                <div className="mt-2"><SearchStatus className="mt-4">Loading more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+              ) : popular.more?._tag === "Checking" || popularBackfilling ? (
+                <div className="mt-2"><SearchStatus className="mt-3">Checking more models…</SearchStatus></div>
+              ) : (popular.more?._tag === "Auto" || popular.more?._tag === "Manual") ? (
+                <div className="mt-3 flex justify-center">
+                  <Button variant="ghost" size="sm" onClick={popular.more.onMore}>
+                    {hasActiveFilter ? "Check more models" : "More models"}
+                  </Button>
+                </div>
+              ) : null
+            )}
+            {renderTooLargeSection()}
           </>
         ) : popular.checking ? (
           <>
-            <SearchStatus>Checking Hugging Face models…</SearchStatus>
-            <OfferedModelsSkeleton count={3} />
+            <OfferedModelsSkeleton count={4} />
+            {renderTooLargeSection()}
+          </>
+        ) : showTooLargeDivider ? (
+          <>
+            {renderTooLargeSection()}
+            {(popular.more?._tag === "Auto" || popular.more?._tag === "Manual") && (
+              <div className="mt-3 flex justify-center">
+                <Button variant="ghost" size="sm" onClick={popular.more.onMore}>
+                  More models
+                </Button>
+              </div>
+            )}
           </>
         ) : (
           <p className="text-[13px] text-slate-500">
@@ -883,7 +1216,7 @@ export function ExploreView({
       <>
         {results.loadingPicks ? (
           <div className="mb-7">
-            <OfferedModelsSkeleton count={3} />
+            <PicksLoading />
           </div>
         ) : (
           <MagnitudePicksSection
@@ -917,34 +1250,61 @@ export function ExploreView({
       {searchPickCards && <div className="mb-4">{searchPickCards}</div>}
       <p className="text-[13px] text-red-600 dark:text-red-400">{results.message}</p>
     </>}
-    {results._tag === "Results" && <>
-      {searchPickCards && <div className={results.rows.length > 0 ? "mb-2" : "mb-4"}>{searchPickCards}</div>}
-      {results.rows.length > 0 ? <>
-        {renderRows(results.rows)}
-        {results.more?._tag === "Loading" ? <div className="mt-2"><SearchStatus className="mt-4">Loading more results…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
-          : results.more?._tag === "Checking" ? <div className="mt-2"><SearchStatus className="mt-4">Checking more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
-          : results.more?._tag === "Auto" ? <NextPage onReach={results.more.onMore} />
-          : results.more?._tag === "Manual" ? <div className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>More results</Button></div>
-          : null}
-      </> : results.more?._tag === "Loading" || results.more?._tag === "Checking" ? <>
-        <SearchStatus>{searchPickCards ? "Checking Hugging Face models…" : "Checking models…"}</SearchStatus>
-        <OfferedModelsSkeleton count={searchPickCards ? 2 : 3} />
-      </> : results.more?._tag === "Manual" ? <div>
-        <p className="max-w-lg text-[13px] text-slate-500">
+    {results._tag === "Results" && (() => {
+      const visibleRows = exploreRowsView(results.rows, performanceFilter, sort)
+      const hasAnyResults = results.rows.length > 0
+      const searchBusy = results.more?._tag === "Loading" || results.more?._tag === "Checking"
+      const searchBackfilling = hasAnyResults && (searchBusy || willAutoBackfill(visibleRows.length, results.more))
+      return <>
+        {hasAnyResults && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            {renderOrderCaption(visibleRows.length, results.rows.length, "result")}
+            <div className="flex items-center gap-1">
+              <ModelSortMenu value={sort} onChange={setSort} options={EXPLORE_SORT_OPTIONS} label="Sort results" testId="explore-sort" />
+              <ExploreFilterMenu filter={performanceFilter} onChange={setPerformanceFilter} testId="explore-filter" />
+            </div>
+          </div>
+        )}
+        {searchPickCards && <div className={visibleRows.length > 0 ? "mb-2" : "mb-4"}>{searchPickCards}</div>}
+        {hasAnyResults ? <>
+          {visibleRows.length > 0
+            ? renderRows(visibleRows)
+            : searchBackfilling
+              ? <>
+                  <SearchStatus>Checking more models…</SearchStatus>
+                  <OfferedModelsSkeleton count={2} />
+                </>
+              : renderFilteredEmpty(results.more, "results")}
+          {visibleRows.length > 0 && (
+            results.more?._tag === "Loading" ? <div className="mt-2"><SearchStatus className="mt-4">Loading more results…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+              : results.more?._tag === "Checking" || searchBackfilling ? <div className="mt-2"><SearchStatus className="mt-4">Checking more models…</SearchStatus><OfferedModelsSkeleton count={2} /></div>
+              : results.more?._tag === "Auto"
+                ? (hasActiveFilter
+                    ? <div className="mt-3 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>Check more results</Button></div>
+                    : <NextPage onReach={results.more.onMore} />)
+              : results.more?._tag === "Manual" ? <div className="mt-2 flex justify-center"><Button variant="ghost" size="sm" onClick={results.more.onMore}>{hasActiveFilter ? "Check more results" : "More results"}</Button></div>
+              : null
+          )}
+        </> : results.more?._tag === "Loading" || results.more?._tag === "Checking" ? <>
+          <SearchStatus>{searchPickCards ? "Checking Hugging Face models…" : "Checking models…"}</SearchStatus>
+          <OfferedModelsSkeleton count={searchPickCards ? 2 : 3} />
+        </> : results.more?._tag === "Manual" ? <div>
+          <p className="max-w-lg text-[13px] text-slate-500">
+            {searchPickCards
+              ? `No other models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet.`
+              : `No models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet. ${runnableSummary(families)}`}
+          </p>
+          <div className="mt-3"><Button variant="outline" size="sm" onClick={results.more.onMore}>Check more results</Button></div>
+        </div> : <p className="max-w-lg text-[13px] text-slate-500">
           {searchPickCards
-            ? `No other models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet.`
-            : `No models in the most downloaded Hugging Face results for “${query.trim()}” run in Magnitude yet. ${runnableSummary(families)}`}
-        </p>
-        <div className="mt-3"><Button variant="outline" size="sm" onClick={results.more.onMore}>Check more results</Button></div>
-      </div> : <p className="max-w-lg text-[13px] text-slate-500">
-        {searchPickCards
-          ? `No other models on Hugging Face match “${query.trim()}”.`
-          : `No models on Hugging Face that run in Magnitude match “${query.trim()}”. ${runnableSummary(families)}`}
-      </p>}
-      {results.unsupported && results.unsupported.length > 0 && (
-        <UnsupportedResultsDisclosure items={results.unsupported} />
-      )}
-    </>}
+            ? `No other models on Hugging Face match “${query.trim()}”.`
+            : `No models on Hugging Face that run in Magnitude match “${query.trim()}”. ${runnableSummary(families)}`}
+        </p>}
+        {results.unsupported && results.unsupported.length > 0 && (
+          <UnsupportedResultsDisclosure items={results.unsupported} />
+        )}
+      </>
+    })()}
   </>
 
   return <div>

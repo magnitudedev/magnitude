@@ -63,6 +63,9 @@ impl std::fmt::Display for RequestError {
             Self::Input(reason) => write!(formatter, "invalid input: {reason}"),
             Self::State(error) => write!(formatter, "state failure: {error}"),
             Self::Capacity(capacity) => match capacity.resource {
+                CapacityResource::Execution(kind) if capacity.required == 0 => {
+                    write!(formatter, "{kind:?} capacity exhausted under memory pressure")
+                }
                 CapacityResource::Execution(kind) => {
                     let unit = kind.measure().label(capacity.required);
                     write!(
@@ -70,6 +73,9 @@ impl std::fmt::Display for RequestError {
                         "{kind:?} capacity exhausted: {} {unit} required, {} available",
                         capacity.required, capacity.available
                     )
+                }
+                ref other if capacity.required == 0 => {
+                    write!(formatter, "{other:?} capacity exhausted under memory pressure")
                 }
                 ref other => write!(
                     formatter,

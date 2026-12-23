@@ -142,7 +142,7 @@ fn check_block(block: &Block, index: usize, expected: &Expected, directory: &Dir
             assert_eq!(routed.router.scale, 1.0);
             assert!(matches!(
                 &routed.router.selection,
-                ExpertSelection::TopK { bias: Some(bias) }
+                ExpertSelection::TopK { bias: Some(bias), .. }
                     if bias.name == format!("blk.{index}.exp_probs_b.bias")
             ));
             assert!(routed.shared.is_none() && routed.expert_scale.is_none());

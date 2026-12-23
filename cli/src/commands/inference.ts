@@ -4,7 +4,7 @@ const loadRuntime = () => import("./inference-runtime")
 
 const JSON_HELP = "Print one machine-readable JSON document"
 const DRAFTER_HELP = "auto (the preselected drafter), none, built-in, a model ID, a Hugging Face reference, or a GGUF path"
-const CONTEXT_HELP = "auto (largest fitting size at least 32K) or a context size such as 24k, 48k, 64k, or 1m"
+const CONTEXT_HELP = "auto (largest fitting size at least 32K), a size such as 24k, 48k, 64k, or 1m, or an exact token count"
 
 export const registerInferenceCommands = (program: Command): void => {
   program.command("hardware")
@@ -23,10 +23,31 @@ export const registerInferenceCommands = (program: Command): void => {
     .option("--json", JSON_HELP)
     .action((selection, options) => loadRuntime().then(({ execute, setDevices }) => execute(setDevices(selection, options))))
 
+  const memory = program.command("memory").description("Inspect and configure RAM and VRAM limits for local inference")
+  memory.command("show")
+    .description("Show active RAM and VRAM memory limits alongside physical capacity")
+    .option("--json", JSON_HELP)
+    .action((options) => loadRuntime().then(({ execute, showMemoryLimits }) => execute(showMemoryLimits(options))))
+  memory.command("set")
+    .description("Set RAM or VRAM memory limits (pass 'auto' to clear a limit)")
+    .option("--ram-max <size>", "Maximum system/unified RAM Magnitude may use (e.g. 44G, 16GiB, or auto)")
+    .option("--ram-reserve <size>", "Minimum system/unified RAM to keep free for the OS and other apps (e.g. 8G, or auto)")
+    .option("--vram-max <size>", "Maximum GPU VRAM Magnitude may use (default for all discrete GPUs, or for --device)")
+    .option("--vram-reserve <size>", "Minimum GPU VRAM to keep free (default for all discrete GPUs, or for --device)")
+    .option("--device <device>", "Apply --vram-max / --vram-reserve to a specific GPU number from `magnitude devices list` (or physical ID)")
+    .option("--json", JSON_HELP)
+    .action((options) => loadRuntime().then(({ execute, setMemoryLimits }) => execute(setMemoryLimits(options))))
+  memory.command("reset")
+    .description("Reset all RAM and VRAM memory limits back to Automatic")
+    .option("--json", JSON_HELP)
+    .action((options) => loadRuntime().then(({ execute, resetMemoryLimits }) => execute(resetMemoryLimits(options))))
+
   const models = program.command("models").description("Find, download, and run local models on this computer")
   models.command("list")
     .description("List the models on this computer with their quant, speed, context, source, and status")
     .option("--all", "Also list models that can't run and hidden models")
+    .option("--hidden", "Also list hidden models")
+    .option("--sort <by>", "Sort models by name, speed, or size")
     .option("--json", JSON_HELP)
     .action((options) => loadRuntime().then(({ execute, listModels }) => execute(listModels(options))))
   models.command("recommend")
@@ -41,6 +62,9 @@ export const registerInferenceCommands = (program: Command): void => {
     .argument("<query>", "Model name or words to search for")
     .option("--limit <count>", "Results per page, from 1 to 50")
     .option("--more <cursor>", "The next page, from the command a previous page printed")
+    .option("--sort <by>", "Sort results by default, speed, or size")
+    .option("--fits", "Only show models that fit on this computer")
+    .option("--min-speed <tok/s>", "Only show models estimated at or above this decode speed (tok/s)")
     .option("--json", JSON_HELP)
     .action((query, options) => loadRuntime().then(({ execute, searchHuggingFace }) => execute(searchHuggingFace(query, options))))
   models.command("show")
@@ -93,13 +117,13 @@ export const registerInferenceCommands = (program: Command): void => {
     .action((modelId, context, options) => loadRuntime().then(({ execute, manageModelContext }) =>
       execute(manageModelContext(modelId, context, options))))
   models.command("hide")
-    .description("Hide a model found on this computer; its files are untouched")
+    .description("Hide a model on this computer from model selection without deleting its files")
     .argument("<model-id>", "Canonical model ID from `magnitude models list`")
     .option("--json", JSON_HELP)
     .action((modelId, options) => loadRuntime().then(({ execute, hideModel }) => execute(hideModel(modelId, options))))
   models.command("unhide")
     .description("Show a hidden model again")
-    .argument("<model-id>", "Canonical model ID from `magnitude models list --all`")
+    .argument("<model-id>", "Canonical model ID from `magnitude models list --hidden` or `--all`")
     .option("--json", JSON_HELP)
     .action((modelId, options) => loadRuntime().then(({ execute, unhideModel }) => execute(unhideModel(modelId, options))))
 

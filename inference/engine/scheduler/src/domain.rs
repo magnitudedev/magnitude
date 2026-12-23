@@ -115,9 +115,10 @@ pub fn submit_group<F: ProgramFamily>(
     domain: &mut ExecutorDomain<F>,
     bindings: StateBindings,
     group: &OperationGroup,
+    max_group_places: Option<usize>,
     wake: CompletionWake,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
-    let mut flight = submit(domain, bindings, group)?;
+    let mut flight = submit(domain, bindings, group, max_group_places)?;
     flight.completion().notify(wake);
     Ok(flight)
 }
@@ -126,12 +127,13 @@ fn submit<F: ProgramFamily>(
     domain: &mut ExecutorDomain<F>,
     mut bindings: StateBindings,
     group: &OperationGroup,
+    max_group_places: Option<usize>,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let operations = group.operations.as_slice();
     let reserve_started = (group.lane == DomainLane::Head
         && std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some())
     .then(std::time::Instant::now);
-    let resources = match domain.reserve(&mut bindings, operations) {
+    let resources = match domain.reserve_capped(&mut bindings, operations, max_group_places) {
         Ok(reservation) => reservation.into_resources(),
         Err(error) => return Err(SubmitFailure::Refused(error, bindings)),
     };

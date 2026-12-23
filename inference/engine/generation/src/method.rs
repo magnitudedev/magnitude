@@ -429,6 +429,10 @@ pub trait Method: Send + Sync {
     /// Notify the method whether the executor has runtime-yielded the drafter's
     /// memory back to the expert bank.
     fn observe_drafter_yielded(&self, _yielded: bool) {}
+    /// Notify the method whether the executor's expert bank is actively running
+    /// initial SSD -> RAM/VRAM cover reads (updated unconditionally on every
+    /// decode step, decoupled from `Option<StreamedVerifyPrior>`).
+    fn observe_cover_reading(&self, _cover_reading: bool) {}
     /// Live adaptive drafting snapshot for runtime drafter memory yield
     /// (`None` for fixed/non-adaptive methods).
     fn draft_runtime_stats(&self) -> Option<DraftRuntimeStats> {
@@ -439,17 +443,54 @@ pub trait Method: Send + Sync {
     fn is_adaptive_draft(&self) -> bool {
         false
     }
+    /// Finite sliding-window bound (`Some(W)`, e.g. `Some(128)` for DSpark)
+    /// when every layer of the drafter's own history is a finite sliding window
+    /// with zero recurrent state. Non-closing prefill chunks strictly more than
+    /// `W` tokens before the next retention checkpoint or prompt end are
+    /// evicted before any draft reads them, so prefill skips target feature
+    /// fusion and drafter priming on those chunks (preserving `windowed_tail`).
+    fn history_window(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// Where and how a prompt chunk's drafter entry primes on the device behind
+/// the chunk ([`MethodState::device_priming`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicePriming {
+    /// Drafter KV position of the first entry row this chunk will enter.
+    pub position: usize,
+    /// Target rows omitted from the drafter's history (`skipped`), so the
+    /// chunk's `draft_from` horizon maps to `horizon.saturating_sub(skipped)`.
+    pub skipped: usize,
+    /// Whether a successor-dependent (`boundary`) drafter pairs the chunk's
+    /// first token with a live on-device boundary feature from the previous
+    /// chunk. Always `false` for feature-only drafters, fresh prompts, or a
+    /// chunk whose first token was already entered (`DraftTail::Entered`).
+    pub pairs_previous: bool,
 }
 
 /// Per-request method state remains confined to its owner thread.
 pub trait MethodState {
     /// Clone request-local method state for a fallible transition.
     fn fork_transition(&self) -> Box<dyn MethodState>;
-    /// The drafter position a prompt chunk's entry takes when the drafter
-    /// enters prompt chunks on the device, behind the chunk (a
-    /// target-conditioned drafter with no rows pending); `None` when chunks
-    /// are entered by method work after they commit.
-    fn priming_position(&self) -> Option<usize>;
+    /// Where and how a prompt chunk enters the drafter on the device behind
+    /// the chunk (a target-conditioned drafter with no host rows pending);
+    /// `None` when chunks are entered by method work after they commit.
+    fn device_priming(&self) -> Option<DevicePriming>;
+    /// Flush any pending host drafter tail before a prompt prefill chunk starts
+    /// so subsequent chunks run with on-device priming ([`Self::device_priming`]).
+    /// `next_token` is the prompt token at the current resident position (the
+    /// successor of any open host feature). Returns empty effects when already
+    /// ready for on-device priming, deferring prefill priming, or non-priming.
+    fn prepare_prefill(
+        &mut self,
+        _request: RequestId,
+        _next_token: TokenId,
+        _draft_from: usize,
+    ) -> Result<MethodEffects, String> {
+        Ok(MethodEffects::default())
+    }
     /// Enter a committed target chunk. `next` is the token the chunk's last
     /// row selected, when it selected one; `draft_from` is the position the
     /// first draft after this history anchors at (the prefilled length).
@@ -472,6 +513,12 @@ pub trait MethodState {
     /// return the executor work that drafts them. A state decoding in front
     /// passes proposes nothing and is never asked ([`Self::front`]).
     fn propose(&mut self, request: RequestId, selects: &[SelectSpec]) -> Propose;
+    /// Return already-drafted proposals for this round within `limit`,
+    /// avoiding selection-control construction on the verify half of a
+    /// speculative round.
+    fn ready_proposals(&mut self, _limit: usize) -> Option<(Vec<TokenId>, Vec<Guess>)> {
+        None
+    }
     /// The next round of a state decoding in front passes
     /// ([`Method::decodes_two_rows`]), of pending token `pending`, its pass
     /// in the form `grant` gives; where its head trails the target, the
@@ -545,6 +592,13 @@ pub trait MethodState {
     fn suppresses_head_work(&self) -> bool {
         false
     }
+    /// Suspend optional drafter work after the executor runtime-yielded the
+    /// drafter while keeping the adaptive method alive for PLD and future
+    /// re-probe. Aborts any unresolved head transaction or in-flight round
+    /// decision, releases buffered host/device conditioning rows, and folds
+    /// unentered rows into `skipped` so checkpoints and subsequent rounds
+    /// remain exact and contiguous with target history.
+    fn suspend_for_yield(&mut self) {}
     /// Per-request drafting summary for `tracing::info!` telemetry, if tracked.
     fn draft_summary(&self) -> Option<(&'static str, DraftSummary)> {
         None

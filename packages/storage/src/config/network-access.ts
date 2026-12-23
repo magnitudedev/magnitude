@@ -11,8 +11,15 @@ export interface NetworkAccess {
   readonly bind: string
   readonly apiKey: Option.Option<string>
   readonly requireApiKey: boolean
+  readonly remoteApp: boolean
   readonly allowedHosts: ReadonlyArray<string>
+  readonly tls: Option.Option<NetworkTls>
   readonly warning: Option.Option<string>
+}
+
+export interface NetworkTls {
+  readonly certificate: string
+  readonly key: string
 }
 
 export const LOOPBACK_ONLY: NetworkAccess = {
@@ -20,7 +27,9 @@ export const LOOPBACK_ONLY: NetworkAccess = {
   bind: LOOPBACK_BIND,
   apiKey: Option.none(),
   requireApiKey: true,
+  remoteApp: false,
   allowedHosts: [],
+  tls: Option.none(),
   warning: Option.none(),
 }
 
@@ -30,12 +39,22 @@ export const resolveNetworkAccess = (config: Option.Option<NetworkAccessConfig>)
   const value = config.value
   const bind = value.bind?.trim()
   const bindIsAddress = bind !== undefined && isIP(bind) !== 0
+  const address = bindIsAddress && bind !== '::' ? bind : ALL_INTERFACES_BIND
+  const tls = Option.fromNullable(value.tls)
+  if (Option.isSome(tls) && (address === ALL_INTERFACES_BIND || isLoopbackAddress(address))) {
+    return {
+      ...LOOPBACK_ONLY,
+      warning: Option.some('network.tls needs network.bind set to one IP address of this computer other than loopback. Listening on 127.0.0.1 only.'),
+    }
+  }
   return {
     enabled: true,
-    bind: bindIsAddress && bind !== '::' ? bind : ALL_INTERFACES_BIND,
+    bind: address,
     apiKey: Option.fromNullable(value.apiKey),
     requireApiKey: value.requireApiKey,
+    remoteApp: value.remoteApp === true,
     allowedHosts: value.allowedHosts,
+    tls,
     warning: bind !== undefined && !bindIsAddress
       ? Option.some(`Ignoring network.bind "${bind}": it must be an IP address. Listening on all interfaces.`)
       : Option.none(),

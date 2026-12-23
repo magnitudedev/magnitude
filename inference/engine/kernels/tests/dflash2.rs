@@ -920,9 +920,10 @@ fn partitioned_top_k_matches_full_vocabulary_on_accelerators() {
             top_k_orders_by_value_then_token(&device, vocabulary, 16);
             eprintln!("{backend:?} partitioned top-k V={vocabulary} K=16 passed exact host comparison");
         }
-        // Shortlist K=64 (tile merge) and K=128 (streaming merge on V=248_320)
+        // Small-K register-resident top-16 paths (K=1 for RNN Markov, K=8, K=16)
+        // plus shortlist K=64 (tile merge) and K=128 (streaming merge on V=248_320)
         // with heavy cross-partition ties at the K-th rank.
-        for count in [64usize, 128] {
+        for count in [1usize, 8, 64, 128] {
             top_k_orders_by_value_then_token(&device, 248_320, count);
             eprintln!("{backend:?} partitioned top-k V=248320 K={count} passed exact host comparison");
         }
@@ -1284,15 +1285,25 @@ fn draft_top_k_and_select_chain_handle_shortlist_and_nonfinite_on_accelerators()
 }
 
 /// Regression check for Issue #500:
-/// 1. `draft_top_k` and `draft_select_chain` form cleanly and pass `spirv-val`
-///    across all Vulkan driver profiles (`default`, `AMD_PROPRIETARY` 32/64-lane,
-///    `MESA_RADV` 32/64-lane, and non-`MaximallyReconvergesKHR` floor).
+/// 1. DFlash2 and shortlist Vulkan kernels (`draft_top_k`, `draft_select_chain`,
+///    `draft_path_step`, `draft_convolve_residual_norm`, `draft_confidence`,
+///    `readout_features_rows`, `select_compact_rows`) form cleanly and pass
+///    `spirv-val` across all Vulkan driver profiles (`default`, `AMD_PROPRIETARY`
+///    32/64-lane, `MESA_RADV` 32/64-lane, and non-`MaximallyReconvergesKHR` floor).
 /// 2. Under `AMD_PROPRIETARY` (`inline_calls = false`, `merge_maximal_reconvergence_returns = true`),
-///    `draft_top_k` has ZERO `OpControlBarrier` instructions in helper functions
-///    (eliminating cross-call barrier/LDS races between back-to-back reduction helpers
-///    on `amdvlk64.dll` LLPC) and avoids qNaN-payload float-LDS smuggling (`0x7fffffffu - tok`).
+///    every one of these shaders has:
+///    - ZERO `OpControlBarrier` instructions inside helper functions;
+///    - ZERO `OpGroupNonUniform*` subgroup instructions inside helper functions;
+///    - At most ONE `Workgroup` `OpVariable` block (eliminating multi-block
+///      `WorkgroupMemoryExplicitLayoutKHR` aliasing on Windows `amdvlk64.dll` LLPC);
+///    - For `draft_top_k`: ZERO dynamic `OpAccessChain` indices into `Function`-class
+///      arrays (keeping `local_val[16]`/`local_tok[16]` register-resident with no
+///      scratch-memory spilling or `inout` array `OpFunctionCall`s), and NO
+///      `MaximallyReconvergesKHR` execution mode reliance;
+///    - For `draft_select_chain`: NO `MaximallyReconvergesKHR` execution mode reliance.
 #[test]
 fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
+    use magnitude_kernels::{readout_features_rows, select_compact_rows};
     use seismic::coverage::{form_requests, Formation, Forming, Progress, Target, Toolchain, Verdict};
     use seismic::{Entry, KernelRequest};
     use seismic_lang::registry::Layout;
@@ -1303,11 +1314,6 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
             let Target::Vulkan(base) = formation.target else {
                 return Verdict::Failed("expected Vulkan target".into());
             };
-            let is_draft_top_k = formation
-                .program
-                .entries
-                .iter()
-                .any(|entry| entry.symbol == "draft_top_k");
 
             // `form_requests` calls `form()` for `FormationTarget::FLOOR` and
             // every variation (including `subgroup_lanes = 32/64` and
@@ -1326,9 +1332,22 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
 
             const OP_NAME: u32 = 5;
             const OP_ENTRY_POINT: u32 = 15;
+            const OP_EXECUTION_MODE: u32 = 16;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
             const OP_FUNCTION: u32 = 54;
             const OP_FUNCTION_END: u32 = 56;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
             const OP_CONTROL_BARRIER: u32 = 224;
+            const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+            const OP_GROUP_NON_UNIFORM_LAST: u32 = 364;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_FUNCTION: u32 = 7;
+            const MODE_MAXIMALLY_RECONVERGES: u32 = 6023;
+
             let decode_spv_str = |words: &[u32]| -> String {
                 let bytes: Vec<u8> = words
                     .iter()
@@ -1368,11 +1387,21 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
                     }
 
                     let mut names = std::collections::HashMap::<u32, String>::new();
+                    let mut array_types = std::collections::HashSet::<u32>::new();
+                    let mut ptr_to_fn_array_types = std::collections::HashSet::<u32>::new();
+                    let mut fn_array_vars = std::collections::HashSet::<u32>::new();
+                    let mut constant_ids = std::collections::HashSet::<u32>::new();
                     let mut entry_fn_id = None::<u32>;
                     let mut in_entry = false;
                     let mut entry_barriers = 0usize;
                     let mut helper_barriers = 0usize;
                     let mut helper_barrier_fns = Vec::<String>::new();
+                    let mut helper_subgroup_ops = 0usize;
+                    let mut helper_subgroup_fns = Vec::<String>::new();
+                    let mut workgroup_var_ids = std::collections::HashSet::<u32>::new();
+                    let mut accessed_wg_vars = std::collections::HashSet::<u32>::new();
+                    let mut dynamic_fn_array_accesses = 0usize;
+                    let mut uses_maximal_reconvergence = false;
                     let mut current_fn = String::new();
                     let mut at = 5;
                     while at < module.len() {
@@ -1386,6 +1415,36 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
                             }
                             OP_ENTRY_POINT if words >= 4 => {
                                 entry_fn_id = Some(module[at + 2]);
+                            }
+                            OP_EXECUTION_MODE if words >= 3 => {
+                                if module[at + 2] == MODE_MAXIMALLY_RECONVERGES {
+                                    uses_maximal_reconvergence = true;
+                                }
+                            }
+                            OP_TYPE_ARRAY if words >= 4 => {
+                                array_types.insert(module[at + 1]);
+                            }
+                            OP_TYPE_POINTER if words >= 4 => {
+                                if module[at + 2] == STORAGE_FUNCTION
+                                    && array_types.contains(&module[at + 3])
+                                {
+                                    ptr_to_fn_array_types.insert(module[at + 1]);
+                                }
+                            }
+                            OP_CONSTANT if words >= 4 => {
+                                constant_ids.insert(module[at + 2]);
+                            }
+                            OP_VARIABLE if words >= 4 => {
+                                let ty = module[at + 1];
+                                let id = module[at + 2];
+                                let storage = module[at + 3];
+                                if storage == STORAGE_WORKGROUP {
+                                    workgroup_var_ids.insert(id);
+                                } else if storage == STORAGE_FUNCTION
+                                    && ptr_to_fn_array_types.contains(&ty)
+                                {
+                                    fn_array_vars.insert(id);
+                                }
                             }
                             OP_FUNCTION if words >= 5 => {
                                 let fn_id = module[at + 2];
@@ -1409,23 +1468,74 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
                                     }
                                 }
                             }
+                            OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST => {
+                                if !in_entry {
+                                    helper_subgroup_ops += 1;
+                                    if !helper_subgroup_fns.contains(&current_fn) {
+                                        helper_subgroup_fns.push(current_fn.clone());
+                                    }
+                                }
+                            }
+                            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                                let base_ptr = module[at + 3];
+                                if workgroup_var_ids.contains(&base_ptr) {
+                                    accessed_wg_vars.insert(base_ptr);
+                                }
+                                if fn_array_vars.contains(&base_ptr) {
+                                    for idx in &module[at + 4..at + words] {
+                                        if !constant_ids.contains(idx) {
+                                            dynamic_fn_array_accesses += 1;
+                                        }
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                         at += words;
                     }
                     eprintln!(
-                        "SPIR-V [{label}] {}: words={} entry_barriers={} helper_barriers={} helper_barrier_fns={:?}",
+                        "SPIR-V [{label}] {}: words={} entry_barriers={} helper_barriers={} helper_sg={} wg_vars={} dyn_fn_arr={} mr={}",
                         entry.symbol,
                         module.len(),
                         entry_barriers,
                         helper_barriers,
-                        helper_barrier_fns
+                        helper_subgroup_ops,
+                        accessed_wg_vars.len(),
+                        dynamic_fn_array_accesses,
+                        uses_maximal_reconvergence,
                     );
-                    if is_draft_top_k && helper_barriers > 0 {
+                    if helper_barriers > 0 {
                         return Verdict::Failed(format!(
-                            "[{label}] {} has {helper_barriers} OpControlBarrier(s) inside helper functions {:?} (must be inlined directly in draft_top_k)",
+                            "[{label}] {} has {helper_barriers} OpControlBarrier(s) inside helper functions {:?} (must be inlined directly in entry)",
                             entry.symbol,
                             helper_barrier_fns
+                        ));
+                    }
+                    if helper_subgroup_ops > 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} has {helper_subgroup_ops} subgroup op(s) inside helper functions {:?} (must be inlined directly in entry)",
+                            entry.symbol,
+                            helper_subgroup_fns
+                        ));
+                    }
+                    if accessed_wg_vars.len() > 1 {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} accesses {} Workgroup OpVariable blocks (must access at most 1 to avoid WorkgroupMemoryExplicitLayoutKHR multi-block aliasing)",
+                            entry.symbol,
+                            accessed_wg_vars.len()
+                        ));
+                    }
+                    if entry.symbol == "draft_top_k" && dynamic_fn_array_accesses > 0 {
+                        return Verdict::Failed(format!(
+                            "[{label}] draft_top_k has {dynamic_fn_array_accesses} dynamic Function-array OpAccessChain(s) (must stay constant-indexed in registers)"
+                        ));
+                    }
+                    if matches!(entry.symbol.as_str(), "draft_top_k" | "draft_select_chain")
+                        && uses_maximal_reconvergence
+                    {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} relies on MaximallyReconvergesKHR (leading barrier must reconverge lanes directly)",
+                            entry.symbol
                         ));
                     }
                 }
@@ -1465,6 +1575,52 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
             .collect(),
             statics: [("R".to_string(), 256)].into_iter().collect(),
         },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_path_step::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_convolve_residual_norm::Entry::NAME,
+            elements: [
+                ("A".to_string(), Element::bf16()),
+                ("NW".to_string(), Element::f32()),
+            ]
+            .into_iter()
+            .collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: draft_confidence::Entry::NAME,
+            elements: [("A".to_string(), Element::bf16())].into_iter().collect(),
+            statics: Default::default(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: readout_features_rows::Entry::NAME,
+            elements: [
+                ("A".to_string(), Element::bf16()),
+                ("NW".to_string(), Element::f32()),
+            ]
+            .into_iter()
+            .collect(),
+            statics: [
+                ("D".to_string(), 5120),
+                ("PT".to_string(), 1),
+                ("NM".to_string(), 5120),
+            ]
+            .into_iter()
+            .collect(),
+        },
+        KernelRequest {
+            backend: BackendName::Vulkan,
+            entry: select_compact_rows::Entry::NAME,
+            elements: Default::default(),
+            statics: Default::default(),
+        },
     ];
     let results = form_requests(&module, &toolchain, &ProfileVerifier, &requests, &Progress::default());
     let failures = requests
@@ -1489,13 +1645,21 @@ fn vulkan_dflash2_spirv_profiles_validate_and_inline_barriers() {
     let draft_top_k_code = strip_line_comments(include_str!("../kernels/vulkan/draft_top_k.comp"));
     assert!(
         !draft_top_k_code.contains("reduce_group_max_u32")
-            && !draft_top_k_code.contains("0x7fffffffu -"),
-        "vulkan/draft_top_k.comp must not smuggle inverted tokens (qNaN bit patterns) through float LDS via reduce_group_max_u32"
+            && !draft_top_k_code.contains("0x7fffffffu -")
+            && !draft_top_k_code.contains("seismic_shared_f32")
+            && !draft_top_k_code.contains("seismic_redux_min_u32"),
+        "vulkan/draft_top_k.comp must use single-block seismic_shared_u32 and paired subgroupShuffleXor butterfly without helper reductions"
     );
     let reduce_code = strip_line_comments(include_str!("../kernels/vulkan/lib/core/reduce.glsl"));
     assert!(
         !reduce_code.contains("uintBitsToFloat(value)"),
         "vulkan/lib/core/reduce.glsl: reduce_group_max_u32 must use seismic_shared_u32, not float LDS via uintBitsToFloat"
+    );
+    let convolve_norm_code =
+        strip_line_comments(include_str!("../kernels/vulkan/draft_convolve_residual_norm.comp"));
+    assert!(
+        !convolve_norm_code.contains("total / float("),
+        "vulkan/draft_convolve_residual_norm.comp must use seismic_div_rn, not bare float /"
     );
 }
 

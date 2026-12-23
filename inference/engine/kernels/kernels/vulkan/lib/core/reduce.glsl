@@ -24,6 +24,115 @@ float reduce_lanes_sum(float value, const uint width) {
     return value;
 }
 
+// Inlined fixed-order subgroup and lane-group reductions directly inside the
+// caller's function body (keeping `OpGroupNonUniform*` out of non-inlined
+// helpers under `inline_calls = false` on Windows `AMD_PROPRIETARY` LLPC).
+#define REDUCE_LANES_SUM_INLINE(VALUE, WIDTH, OUT_SUM)                       \
+    do {                                                                     \
+        float _rls_v = (VALUE);                                              \
+        if ((WIDTH) >= 32u) _rls_v += subgroupShuffleXor(_rls_v, 16u);       \
+        if ((WIDTH) >= 16u) _rls_v += subgroupShuffleXor(_rls_v, 8u);        \
+        if ((WIDTH) >= 8u)  _rls_v += subgroupShuffleXor(_rls_v, 4u);        \
+        if ((WIDTH) >= 4u)  _rls_v += subgroupShuffleXor(_rls_v, 2u);        \
+        if ((WIDTH) >= 2u)  _rls_v += subgroupShuffleXor(_rls_v, 1u);        \
+        OUT_SUM = _rls_v;                                                    \
+    } while (false)
+
+#define REDUCE_SUBGROUP_SUM_F32_INLINE(VALUE, OUT_SUM)                       \
+    REDUCE_LANES_SUM_INLINE((VALUE), 32u, OUT_SUM)
+
+#define REDUCE_SUBGROUP_MAX_F32_INLINE(VALUE, OUT_MAX)                       \
+    do {                                                                     \
+        float _rsm_v = (VALUE);                                              \
+        _rsm_v = max(_rsm_v, subgroupShuffleXor(_rsm_v, 16u));               \
+        _rsm_v = max(_rsm_v, subgroupShuffleXor(_rsm_v, 8u));                \
+        _rsm_v = max(_rsm_v, subgroupShuffleXor(_rsm_v, 4u));                \
+        _rsm_v = max(_rsm_v, subgroupShuffleXor(_rsm_v, 2u));                \
+        _rsm_v = max(_rsm_v, subgroupShuffleXor(_rsm_v, 1u));                \
+        OUT_MAX = _rsm_v;                                                    \
+    } while (false)
+
+#define REDUCE_LANES_EXCLUSIVE_ADD_INLINE(VALUE, OUT_BEFORE)                 \
+    do {                                                                     \
+        const uint _rlea_val = (VALUE);                                      \
+        uint _rlea_inc = _rlea_val;                                          \
+        uint _rlea_b;                                                        \
+        _rlea_b = subgroupShuffleUp(_rlea_inc, 1u);  if (SEISMIC_LANE >= 1u)  _rlea_inc += _rlea_b; \
+        _rlea_b = subgroupShuffleUp(_rlea_inc, 2u);  if (SEISMIC_LANE >= 2u)  _rlea_inc += _rlea_b; \
+        _rlea_b = subgroupShuffleUp(_rlea_inc, 4u);  if (SEISMIC_LANE >= 4u)  _rlea_inc += _rlea_b; \
+        _rlea_b = subgroupShuffleUp(_rlea_inc, 8u);  if (SEISMIC_LANE >= 8u)  _rlea_inc += _rlea_b; \
+        _rlea_b = subgroupShuffleUp(_rlea_inc, 16u); if (SEISMIC_LANE >= 16u) _rlea_inc += _rlea_b; \
+        OUT_BEFORE = _rlea_inc - _rlea_val;                                  \
+    } while (false)
+
+#if SEISMIC_SUBGROUP_LANES == 32
+#define REDUCE_LANES_LOCATE_INLINE(LENGTH, KEY, CARRIED, FOUND, OUT_HIT)     \
+    do {                                                                     \
+        const uint _rll_len = (LENGTH);                                      \
+        const uint _rll_key = (KEY);                                         \
+        uint _rll_before;                                                    \
+        REDUCE_LANES_EXCLUSIVE_ADD_INLINE(_rll_len, _rll_before);            \
+        const uint _rll_hits = seismic_subgroup_add(                         \
+            ((CARRIED) + _rll_before + _rll_len > _rll_key) ? (1u << SEISMIC_LANE) : 0u); \
+        if (_rll_hits == 0u) {                                               \
+            (CARRIED) += seismic_subgroup_add(_rll_len);                     \
+            (FOUND) = 0u;                                                    \
+            (OUT_HIT) = false;                                               \
+        } else {                                                             \
+            (FOUND) = uint(findLSB(_rll_hits));                              \
+            (CARRIED) += seismic_shuffle(_rll_before, (FOUND));              \
+            (OUT_HIT) = true;                                                \
+        }                                                                    \
+    } while (false)
+#else
+#define REDUCE_LANES_LOCATE_INLINE(LENGTH, KEY, CARRIED, FOUND, OUT_HIT)     \
+    do {                                                                     \
+        const uint _rll_len = (LENGTH);                                      \
+        const uint _rll_key = (KEY);                                         \
+        uint _rll_before;                                                    \
+        REDUCE_LANES_EXCLUSIVE_ADD_INLINE(_rll_len, _rll_before);            \
+        const uint _rll_hits = seismic_subgroup_add(                         \
+            ((CARRIED) + _rll_before + _rll_len > _rll_key) ? (1u << SEISMIC_LANE) : 0u); \
+        const uint _rll_chunk = seismic_subgroup_add(_rll_len);              \
+        (FOUND) = _rll_hits == 0u ? 0u : uint(findLSB(_rll_hits));           \
+        const uint _rll_first = seismic_shuffle(_rll_before, (FOUND));       \
+        (CARRIED) += _rll_hits == 0u ? _rll_chunk : _rll_first;              \
+        (OUT_HIT) = _rll_hits != 0u;                                         \
+    } while (false)
+#endif
+
+#define REDUCE_GROUP_EXCLUSIVE_ADD_INLINE(VALUE, PARTIALS, OUT_TOTAL, OUT_OFFSET) \
+    do {                                                                     \
+        barrier();                                                           \
+        const uint _rgea_val = (VALUE);                                      \
+        uint _rgea_before;                                                   \
+        REDUCE_LANES_EXCLUSIVE_ADD_INLINE(_rgea_val, _rgea_before);          \
+        if (SEISMIC_LANE == 31u)                                             \
+            seismic_shared_u32[(PARTIALS) + SEISMIC_SUBGROUP] = _rgea_before + _rgea_val; \
+        barrier();                                                           \
+        uint _rgea_earlier = 0u;                                             \
+        uint _rgea_tot = 0u;                                                 \
+        for (uint _rgea_s = 0u; _rgea_s < SEISMIC_SUBGROUPS; ++_rgea_s) {    \
+            const uint _rgea_sum = seismic_shared_u32[(PARTIALS) + _rgea_s]; \
+            _rgea_earlier += _rgea_s < SEISMIC_SUBGROUP ? _rgea_sum : 0u;    \
+            _rgea_tot += _rgea_sum;                                          \
+        }                                                                    \
+        (OUT_TOTAL) = _rgea_tot;                                             \
+        (OUT_OFFSET) = _rgea_earlier + _rgea_before;                         \
+    } while (false)
+
+#define REDUCE_ARGMAX_INLINE(SCORE, INDEX, TIES, OUT_BEST, OUT_WINNER)       \
+    do {                                                                     \
+        const float _ra_s = (SCORE);                                         \
+        const int _ra_i = (INDEX);                                           \
+        const float _ra_b = seismic_subgroup_max(_ra_s);                     \
+        OUT_BEST = _ra_b;                                                    \
+        if ((TIES) == REDUCE_HIGHER_INDEX)                                   \
+            OUT_WINNER = seismic_subgroup_max(_ra_s == _ra_b ? _ra_i : -1);  \
+        else                                                                 \
+            OUT_WINNER = seismic_subgroup_min(_ra_s == _ra_b ? _ra_i : 0x7fffffff); \
+    } while (false)
+
 float reduce_group_sum(float value, const uint partials) {
     value = seismic_subgroup_sum_f32(value);
     barrier();
@@ -36,6 +145,60 @@ float reduce_group_sum(float value, const uint partials) {
     return total;
 }
 
+// Inlined fixed-order workgroup sum directly inside the caller's function body
+// (exact same xor-16..1 butterfly + subgroup-index sum as `reduce_group_sum`).
+// Placing the leading `barrier()` before the butterfly both drains prior LDS
+// reads and hardware-reconverges lanes ahead of `subgroupShuffleXor` (without
+// relying on `MaximallyReconvergesKHR`), while keeping every `OpControlBarrier`
+// and subgroup operation out of non-inlined helper calls on drivers with
+// `inline_calls = false` (`AMD_PROPRIETARY` LLPC).
+#define REDUCE_GROUP_SUM_INLINE(VALUE, PARTIALS, OUT_TOTAL)                  \
+    {                                                                        \
+        barrier();                                                           \
+        float _rgs_val;                                                      \
+        REDUCE_SUBGROUP_SUM_F32_INLINE((VALUE), _rgs_val);                   \
+        if (SEISMIC_LANE == 0u)                                              \
+            seismic_shared_f32[(PARTIALS) + SEISMIC_SUBGROUP] = _rgs_val;    \
+        barrier();                                                           \
+        float _rgs_tot = 0.0;                                                \
+        for (uint _rgs_s = 0u; _rgs_s < SEISMIC_SUBGROUPS; ++_rgs_s)         \
+            _rgs_tot += seismic_shared_f32[(PARTIALS) + _rgs_s];             \
+        OUT_TOTAL = _rgs_tot;                                                \
+    }
+
+// Same as `REDUCE_GROUP_SUM_INLINE`, storing partials as F32 bits in
+// `seismic_shared_u32` so callers already using `seismic_shared_u32` keep a
+// single Workgroup block (`WorkgroupMemoryExplicitLayoutKHR`, Issue #716).
+#define REDUCE_GROUP_SUM_U32_INLINE(VALUE, PARTIALS, OUT_TOTAL)              \
+    do {                                                                     \
+        barrier();                                                           \
+        float _rgsu_val;                                                     \
+        REDUCE_SUBGROUP_SUM_F32_INLINE((VALUE), _rgsu_val);                  \
+        if (SEISMIC_LANE == 0u)                                              \
+            seismic_shared_u32[(PARTIALS) + SEISMIC_SUBGROUP] = floatBitsToUint(_rgsu_val); \
+        barrier();                                                           \
+        float _rgsu_tot = 0.0;                                               \
+        for (uint _rgsu_s = 0u; _rgsu_s < SEISMIC_SUBGROUPS; ++_rgsu_s)      \
+            _rgsu_tot += uintBitsToFloat(seismic_shared_u32[(PARTIALS) + _rgsu_s]); \
+        OUT_TOTAL = _rgsu_tot;                                               \
+    } while (false)
+
+// Inlined workgroup u32 maximum directly inside the caller's function body
+// over `seismic_shared_u32` (keeps `barrier()` and `seismic_subgroup_max` out
+// of non-inlined helpers under `inline_calls = false`, Issue #716).
+#define REDUCE_GROUP_MAX_U32_INLINE(VALUE, PARTIALS, OUT_MAX)                \
+    do {                                                                     \
+        barrier();                                                           \
+        const uint _rgmu_val = seismic_subgroup_max((VALUE));                \
+        if (SEISMIC_LANE == 0u)                                              \
+            seismic_shared_u32[(PARTIALS) + SEISMIC_SUBGROUP] = _rgmu_val;   \
+        barrier();                                                           \
+        uint _rgmu_max = seismic_shared_u32[(PARTIALS)];                     \
+        for (uint _rgmu_s = 1u; _rgmu_s < SEISMIC_SUBGROUPS; ++_rgmu_s)      \
+            _rgmu_max = max(_rgmu_max, seismic_shared_u32[(PARTIALS) + _rgmu_s]); \
+        OUT_MAX = _rgmu_max;                                                 \
+    } while (false)
+
 float reduce_group_max(float value, const uint partials) {
     value = seismic_subgroup_max(value);
     barrier();
@@ -47,6 +210,21 @@ float reduce_group_max(float value, const uint partials) {
         maximum = max(maximum, seismic_shared_f32[partials + s]);
     return maximum;
 }
+
+// Inlined workgroup maximum directly inside the caller's function body (same
+// reconvergence and LLPC non-inlined helper avoidance as `REDUCE_GROUP_SUM_INLINE`).
+#define REDUCE_GROUP_MAX_INLINE(VALUE, PARTIALS, OUT_MAX)                    \
+    {                                                                        \
+        barrier();                                                           \
+        float _rgm_val = seismic_subgroup_max((VALUE));                      \
+        if (SEISMIC_LANE == 0u)                                              \
+            seismic_shared_f32[(PARTIALS) + SEISMIC_SUBGROUP] = _rgm_val;    \
+        barrier();                                                           \
+        float _rgm_max = seismic_shared_f32[(PARTIALS)];                     \
+        for (uint _rgm_s = 1u; _rgm_s < SEISMIC_SUBGROUPS; ++_rgm_s)         \
+            _rgm_max = max(_rgm_max, seismic_shared_f32[(PARTIALS) + _rgm_s]); \
+        OUT_MAX = _rgm_max;                                                  \
+    }
 
 // Maximum of one unsigned value per invocation, as `reduce_group_max` (a
 // group's peak, `nvfp4_peak`: its bits order NaN above +Inf, which no

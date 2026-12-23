@@ -187,8 +187,10 @@ impl Ask {
 
 /// Outcome of a single [`Shared::shrink_outcome`] / [`Residency::serve_evict`]
 /// pass, distinguishing queued HostTier write-backs (which make strict
-/// monotonic progress once drained via [`Shared::wait_traffic_quiet`]) from a
-/// genuine inability to evict down to even the shallowest candidate.
+/// monotonic progress once drained via [`Shared::wait_traffic_quiet`]),
+/// transient unavailability (pinned/in-flight slots or running steps where
+/// enough non-quarantined records exist to reach a candidate once drained),
+/// and permanent inability to reach even the shallowest candidate.
 pub enum ShrinkOutcome {
     /// Eviction succeeded down to `Evicted::slots`.
     Evicted(Evicted),
@@ -196,16 +198,23 @@ pub enum ShrinkOutcome {
     /// (`backs_queued` / `backing` non-empty); callers holding traffic should
     /// drain via `wait_traffic_quiet` and retry.
     WritingBack,
-    /// No candidate could be evicted (in-flight/pinned records exceed
-    /// shallowest candidate, or running chain advanced).
+    /// No candidate could be evicted right now because of transient pins
+    /// (`SlotReuse::Pinned`), in-flight warming/DMA/staging/landing records,
+    /// running steps, or an advanced chain, while enough non-quarantined
+    /// records exist to satisfy at least the shallowest candidate once
+    /// transient work clears.
     Unavailable,
+    /// No candidate can ever be evicted because permanently quarantined slots
+    /// (or empty candidates) leave too few non-quarantined records to reach
+    /// even the shallowest candidate.
+    AtFloor,
 }
 
 impl ShrinkOutcome {
     pub fn into_evicted(self) -> Option<Evicted> {
         match self {
             Self::Evicted(evicted) => Some(evicted),
-            Self::WritingBack | Self::Unavailable => None,
+            Self::WritingBack | Self::Unavailable | Self::AtFloor => None,
         }
     }
 }
@@ -270,6 +279,11 @@ impl ResizeHandoff {
         self.pending.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_pending_for_test(&self, pending: bool) {
+        self.pending.store(pending, std::sync::atomic::Ordering::Release);
+    }
+
     /// The currently outstanding resize ask `(seq, posted_at, kind)`, if any.
     pub(super) fn waiting(&self) -> Option<(u64, Instant, &'static str)> {
         self.resize.lock().expect("watcher resize").waiting
@@ -302,11 +316,12 @@ impl ResizeHandoff {
         self.resized.notify_all();
     }
 
-    /// Wake an owner waiting for an answer: serving ended. Taken under the
-    /// resize's lock, so an owner that found serving going on is already
-    /// waiting. Closes the handoff so post-close asks never leave `pending`
-    /// set (which would spin `Residency::keep` at 100% CPU).
-    pub(super) fn wake(&self) {
+    /// Close the handoff permanently and wake any owner waiting for an answer:
+    /// serving ended or the watcher stopped. Taken under the resize's lock, so
+    /// an owner that found serving going on is already waiting. Post-close asks
+    /// fail immediately instead of leaving `pending` set (which would spin
+    /// `Residency::keep` at 100% CPU) or blocking on `resized`.
+    pub(super) fn close(&self) {
         let mut resize = self.resize.lock().expect("watcher resize");
         resize.state = Resize::Closed;
         resize.waiting = None;
@@ -412,7 +427,10 @@ impl Shared {
         let resizing = &self.resizing;
         let post = |ask: Ask| {
             let mut resize = resizing.resize.lock().expect("watcher resize");
-            if matches!(resize.state, Resize::Closed) || self.life.ended().is_some() {
+            if matches!(resize.state, Resize::Closed)
+                || self.life.ended().is_some()
+                || self.life.stopping()
+            {
                 resize.state = Resize::Closed;
                 resize.waiting = None;
                 resizing.pending.store(false, std::sync::atomic::Ordering::Release);
@@ -434,13 +452,11 @@ impl Shared {
         };
         match ask.waits() {
             true => self.steps.between_flights(|| post(ask))?,
-            false => {
-                post(ask);
-                self.events().notify();
-            }
+            false => post(ask),
         }
-        // The watcher answers, or ends serving (`Shared::end_serving`), and
-        // either notifies under this lock.
+        self.events().notify();
+        // The watcher answers, or ends/stops serving (`Shared::end_serving`,
+        // `Shared::stop_serving`), and either notifies under this lock.
         let mut resize = resizing.resize.lock().expect("watcher resize");
         loop {
             if let Some(reason) = self.life.ended() {
@@ -451,6 +467,12 @@ impl Shared {
             }
             match std::mem::replace(&mut resize.state, Resize::None) {
                 Resize::Answered(answer) => return Ok(answer),
+                Resize::Closed => {
+                    resize.state = Resize::Closed;
+                    resize.waiting = None;
+                    resizing.pending.store(false, std::sync::atomic::Ordering::Release);
+                    return Err("the expert watcher stopped serving: resize handoff closed".into());
+                }
                 asked => resize.state = asked,
             }
             resize = resizing.resized.wait(resize).expect("watcher resize");
@@ -733,11 +755,22 @@ impl Residency {
             Evicting::Bank => directory.records()[group],
             Evicting::Landed => directory.host(group).records() as usize,
         };
-        let transport = &self.shared.transport;
+        let slot_reuse: Vec<Vec<crate::experts::transport::SlotReuse>> = match evicting {
+            Evicting::Bank => self.shared.transport.with_slot_reuse_status(|status| {
+                (0..groups)
+                    .map(|group| {
+                        (0..directory.bank_record_count(group))
+                            .map(|record| status(crate::experts::transport::DestSlot { group, slot: record }))
+                            .collect()
+                    })
+                    .collect()
+            }),
+            Evicting::Landed => Vec::new(),
+        };
         let evictable = |group: usize, target: usize| match evicting {
             Evicting::Bank => directory
                 .evictions_filtered_with(group, target, last_read, running, |record| {
-                    transport.can_reuse_slot(crate::experts::transport::DestSlot { group, slot: record })
+                    slot_reuse[group].get(record).copied() == Some(crate::experts::transport::SlotReuse::Reusable)
                 })
                 .into_iter()
                 .map(|record| u32::try_from(record).expect("bank records fit u32"))
@@ -746,7 +779,19 @@ impl Residency {
         };
         let most = (0..groups).map(|group| evictable(group, 0).len()).collect::<Vec<_>>();
         let Some((slots, targets)) = deepest(candidates, |group, records| held(group).saturating_sub(records) <= most[group], groups) else {
-            return Ok(ShrinkOutcome::Unavailable);
+            let eventually = (0..groups)
+                .map(|group| match evicting {
+                    Evicting::Bank => directory.eventually_evictable_bank_records(group, |record| {
+                        slot_reuse[group].get(record).copied() == Some(crate::experts::transport::SlotReuse::Quarantined)
+                    }),
+                    Evicting::Landed => held(group),
+                })
+                .collect::<Vec<_>>();
+            return Ok(if deepest(candidates, |group, records| held(group).saturating_sub(records) <= eventually[group], groups).is_some() {
+                ShrinkOutcome::Unavailable
+            } else {
+                ShrinkOutcome::AtFloor
+            });
         };
         let evicted = targets.iter().enumerate().map(|(group, &target)| evictable(group, target)).collect::<Vec<_>>();
         // An expert the chain's steps routed at its layer stays mapped for

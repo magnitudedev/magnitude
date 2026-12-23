@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import { HuggingFaceFormModelIdSchema, ModelSourceUnavailable } from "@magnitudedev/sdk"
-import { acquisitionHint, parseModelPart, pull, pullPart, pullJson, readSearch, renderInspection, renderPull, type PullResult } from "./hugging-face-runtime"
+import { acquisitionHint, parseModelPart, pull, pullPart, pullJson, readSearch, renderInspection, renderPull, renderSearch, type PullResult } from "./hugging-face-runtime"
 import type { CliModelsClient } from "./inference-client"
 import { parseDrafterArgument, parsePullReference } from "./model-references"
 import { fitsAssessment, makeHardware, makeInspection, TEST_REPOSITORY } from "./fixtures/inference"
@@ -54,6 +54,48 @@ describe("models show with a named version that doesn't run here", () => {
     expect(acquisitionHint(makeInspection({ selectedVersion: Option.some("Q6_K_P") })))
       .toBe(`Download: magnitude models pull ${TEST_REPOSITORY}:Q6_K_P`)
   })
+
+  it("reports that assessment couldn't complete instead of claiming nothing runs when versions are unassessed", () => {
+    const unassessedQ4 = { ...recommended!, recommended: false, assessment: Option.none() }
+    const unassessedQ8 = { ...tooLarge!, assessment: Option.none() }
+
+    const allUnassessed = makeInspection({
+      selectedVersion: Option.none(),
+      versions: [unassessedQ4, unassessedQ8],
+    })
+    const allHint = acquisitionHint(allUnassessed)
+    expect(allHint).toBe(
+      `Magnitude couldn't assess any version of this model on this computer. Download a version anyway with: magnitude models pull ${TEST_REPOSITORY}:<VERSION> --force`,
+    )
+    expect(allHint).not.toContain("No version of this model runs")
+    expect(renderInspection({ inspection: allUnassessed, drafters: [], models: [], memory: "Device" }))
+      .not.toContain("No version of this model runs")
+
+    const partialUnassessed = makeInspection({
+      selectedVersion: Option.none(),
+      versions: [unassessedQ4, tooLarge!],
+    })
+    expect(acquisitionHint(partialUnassessed)).toBe(
+      `Magnitude couldn't assess some versions of this model on this computer. Download a version anyway with: magnitude models pull ${TEST_REPOSITORY}:<VERSION> --force`,
+    )
+
+    const selectedUnassessed = makeInspection({
+      selectedVersion: Option.some("Q4_K_P"),
+      versions: [unassessedQ4, unassessedQ8],
+    })
+    expect(acquisitionHint(selectedUnassessed)).toBe(
+      `Magnitude couldn't assess Q4_K_P on this computer. Download it anyway with: magnitude models pull ${TEST_REPOSITORY}:Q4_K_P --force`,
+    )
+
+    const selectedTooLargeWithUnassessedPeer = makeInspection({
+      selectedVersion: Option.some("Q8_K_P"),
+      versions: [unassessedQ4, tooLarge!],
+    })
+    expect(acquisitionHint(selectedTooLargeWithUnassessedPeer).split("\n")).toEqual([
+      `Q8_K_P needs 8.6 GB more memory than this computer can provide. Download it anyway with: magnitude models pull ${TEST_REPOSITORY}:Q8_K_P --force`,
+      "Magnitude couldn't assess other versions of this model on this computer.",
+    ])
+  })
 })
 
 describe("adding a Hugging Face version through pull", () => {
@@ -65,10 +107,10 @@ describe("adding a Hugging Face version through pull", () => {
       .toBe(`Download: magnitude models pull ${TEST_REPOSITORY}:Q4_K_P`)
   })
 
-  const addedResult = (outcome: "Started" | "AlreadyOnThisComputer"): PullResult => ({
+  const addedResult = (outcome: "Started" | "AlreadyOnThisComputer", versionRequested = false): PullResult => ({
     _tag: "HuggingFace",
     repository: TEST_REPOSITORY,
-    versionRequested: false,
+    versionRequested,
     added: {
       modelId: catalogModel,
       version: "Q4_K_P",
@@ -80,7 +122,14 @@ describe("adding a Hugging Face version through pull", () => {
 
   it("renders started and already-on-disk Hugging Face pull outcomes", () => {
     expect(renderPull(addedResult("Started"))).toBe([
-      `Downloading ${TEST_REPOSITORY}:Q4_K_P (the recommended version).`,
+      `Downloading ${TEST_REPOSITORY}:Q4_K_P (the recommended version)`,
+      "Drafter: none",
+      `Model ID: ${catalogModel}`,
+      `Check progress: magnitude models show ${catalogModel}`,
+      "",
+    ].join("\n"))
+    expect(renderPull(addedResult("Started", true))).toBe([
+      `Downloading ${TEST_REPOSITORY}:Q4_K_P`,
       "Drafter: none",
       `Model ID: ${catalogModel}`,
       `Check progress: magnitude models show ${catalogModel}`,
@@ -128,7 +177,7 @@ describe("downloading one model part", () => {
     expect(downloadModelPart).toHaveBeenCalledWith({ modelId: catalogModel, part: "Projector" })
     expect(syncLocalModel).not.toHaveBeenCalled()
     expect(renderPull(result)).toBe([
-      `Downloading only the image input for ${catalogModel}.`,
+      `Downloading only the image input for ${catalogModel}`,
       `Check progress: magnitude models show ${catalogModel}`,
       "",
     ].join("\n"))
@@ -158,5 +207,70 @@ describe("offline Hugging Face search error", () => {
     const error = await Effect.runPromise(Effect.flip(readSearch(client, "qwen", Option.none(), Option.none())))
     expect(error).toBeInstanceOf(ModelSourceUnavailable)
     expect((error as ModelSourceUnavailable).message).toBe("Hugging Face search failed. Check your connection and try again.")
+  })
+})
+
+describe("Hugging Face search sort and filter", () => {
+  it("sorts and filters Hugging Face search results by speed and fit when requested", async () => {
+    const fitsCheck = (modelId: string, sizeBytes: number, speed: number) => ({
+      _tag: "Model" as const,
+      architecture: Option.some("qwen2"),
+      developer: Option.none(),
+      base: Option.none(),
+      variantOf: Option.none(),
+      unsupported: Option.none(),
+      recommended: Option.some({
+        modelId,
+        label: "Q4_K_M",
+        sizeBytes,
+        downloadBytes: sizeBytes,
+        assessment: {
+          _tag: "Fits" as const,
+          environmentId: "env",
+          profile: { contextLength: 32_768 },
+          served: { contextLength: 32_768 },
+          placement: { deviceBytes: sizeBytes, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          memory: { totalRequiredBytes: sizeBytes, weightsBytes: sizeBytes, kvCacheBytes: 0, overheadBytes: 0 },
+          residency: {
+            _tag: "Resident" as const,
+            performance: { _tag: "Estimated" as const, samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: speed }] },
+          },
+        },
+      }),
+    })
+    const client = {
+      models: {
+        searchHuggingFaceModels: () => Effect.succeed({
+          results: [
+            { repository: "org/slow-gguf", commit: "c1", displayName: "Slow 32B", downloads: 500, gated: false, private: false, uploader: "org", architecture: Option.none(), developer: Option.none(), base: Option.none(), versionCount: Option.some(4) },
+            { repository: "org/fast-gguf", commit: "c2", displayName: "Fast 4B", downloads: 100, gated: false, private: false, uploader: "org", architecture: Option.none(), developer: Option.none(), base: Option.none(), versionCount: Option.some(4) },
+          ],
+          nextCursor: Option.some("page-2"),
+        }),
+        checkHuggingFaceRepository: ({ repository }: { readonly repository: string }) => Effect.succeed(
+          repository === "org/slow-gguf"
+            ? fitsCheck("hf:org/slow-gguf/q4.gguf", 19e9, 18)
+            : fitsCheck("hf:org/fast-gguf/q4.gguf", 4e9, 76),
+        ),
+        getLocalEnvironment: () => Effect.succeed(makeHardware()),
+      },
+    } as unknown as CliModelsClient
+
+    const sorted = await Effect.runPromise(readSearch(client, "qwen test", Option.some(10), Option.none(), {
+      sort: "speed",
+      filter: { fitsOnly: true, minSpeed: 40 },
+    }))
+    expect(sorted.response.results.map(result => result.repository)).toEqual(["org/fast-gguf"])
+    const nextPage = "More results: magnitude models search --more page-2 --limit 10 --sort speed --fits --min-speed 40 -- 'qwen test'"
+    expect(renderSearch(sorted).trimEnd().split("\n").at(-1)).toBe(nextPage)
+
+    const empty = await Effect.runPromise(readSearch(client, "qwen test", Option.some(10), Option.none(), {
+      filter: { fitsOnly: false, minSpeed: 100 },
+    }))
+    expect(renderSearch(empty)).toBe([
+      "No models on this page match the selected filters.",
+      "More results: magnitude models search --more page-2 --limit 10 --min-speed 100 -- 'qwen test'",
+      "",
+    ].join("\n"))
   })
 })

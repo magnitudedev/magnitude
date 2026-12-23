@@ -1,5 +1,7 @@
-import { Duration, Effect, Layer, Option } from "effect";
+import { Deferred, Duration, Effect, Layer, Option, Stream } from "effect";
 import * as FileSystem from "@effect/platform/FileSystem";
+import * as HttpClient from "@effect/platform/HttpClient";
+import * as HttpClientResponse from "@effect/platform/HttpClientResponse";
 import { SystemError } from "@effect/platform/Error";
 import * as BunContext from "@effect/platform-bun/BunContext";
 import * as FetchHttpClient from "@effect/platform/FetchHttpClient";
@@ -20,17 +22,25 @@ import {
   IcnBinaryResolutionConfig,
   IcnBinaryResolver,
   IcnBinaryNotFound,
+  IcnChildSpawner,
   IcnExitedBeforeReady,
+  IcnProcess,
   makeIcnBinaryResolver,
+  makeIcnProcess,
   IcnLifecycleConfig,
   IcnStorageConfig,
   renderIcnArguments,
+  enginePortUnavailable,
   icnChildEnvironment,
   writeLocalModelsConfiguration,
   IcnPreparationReporter,
 } from "./index.js";
 
-const config = (host: "127.0.0.1" | "::1" = "127.0.0.1") =>
+const config = (
+  host: "127.0.0.1" | "::1" = "127.0.0.1",
+  port?: number,
+  modelIdleTimeoutMinutes: Option.Option<number | null> = Option.none(),
+) =>
   new IcnLifecycleConfig({
     binary: new IcnBinaryResolutionConfig({
       source: {
@@ -49,7 +59,9 @@ const config = (host: "127.0.0.1" | "::1" = "127.0.0.1") =>
       localModelsConfigurationFile: "/data/cache/local-models-configuration.json",
       localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
     }),
+    modelIdleTimeoutMinutes,
     host,
+    ...(port !== undefined ? { port } : {}),
     startupTimeout: Duration.seconds(30),
     gracefulShutdownTimeout: Duration.seconds(5),
     forceShutdownTimeout: Duration.seconds(2),
@@ -98,6 +110,70 @@ describe("ICN managed launch", () => {
     ]);
     expect(args).not.toContain("--model");
     expect(args).not.toContain("--context-size");
+  });
+
+  it("renders a pinned loopback port when configured", () => {
+    expect(
+      renderIcnArguments(config("127.0.0.1", 10101), "instance-1", "/opt/magnitude/installation.json").slice(0, 3),
+    ).toEqual(["serve", "--bind", "127.0.0.1:10101"]);
+    expect(
+      renderIcnArguments(config("::1", 10102), "instance-1", "/opt/magnitude/installation.json").slice(0, 3),
+    ).toEqual(["serve", "--bind", "[::1]:10102"]);
+  });
+
+  it("reports a pinned port already in use with the port to change", () => {
+    const output = "magnitude-inference failed to bind 127.0.0.1:10101: Address already in use (os error 98)";
+    const failure = enginePortUnavailable(config("127.0.0.1", 10101), output);
+    expect(Option.isSome(failure)).toBe(true);
+    if (Option.isSome(failure)) {
+      expect(failure.value._tag).toBe("IcnEnginePortUnavailable");
+      expect(failure.value.message).toContain("127.0.0.1:10101");
+      expect(failure.value.message).toContain("already in use");
+      expect(failure.value.message).toContain("MAGNITUDE_ENGINE_PORT");
+      expect(failure.value.output).toBe(output);
+    }
+  });
+
+  it("reports a pinned port already in use from Windows bind stderr output", () => {
+    const english =
+      "magnitude-inference failed to bind 127.0.0.1:10101: Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)";
+    const messageOnly =
+      "magnitude-inference failed to bind 127.0.0.1:10101: Only one usage of each socket address (protocol/network address/port) is normally permitted.";
+    const localized =
+      "magnitude-inference failed to bind 127.0.0.1:10101: Normalerweise darf jede Socketadresse nur jeweils einmal verwendet werden. (os error 10048)";
+
+    for (const output of [english, messageOnly, localized]) {
+      const failure = enginePortUnavailable(config("127.0.0.1", 10101), output);
+      expect(Option.isSome(failure)).toBe(true);
+      if (Option.isSome(failure)) {
+        expect(failure.value._tag).toBe("IcnEnginePortUnavailable");
+        expect(failure.value.message).toContain("127.0.0.1:10101");
+        expect(failure.value.output).toBe(output);
+      }
+    }
+  });
+
+  it("brackets IPv6 hosts when reporting a pinned port already in use", () => {
+    const output = "magnitude-inference failed to bind [::1]:10102: Address already in use (os error 48)";
+    const failure = enginePortUnavailable(config("::1", 10102), output);
+    expect(Option.isSome(failure)).toBe(true);
+    if (Option.isSome(failure)) {
+      expect(failure.value._tag).toBe("IcnEnginePortUnavailable");
+      expect(failure.value.message).toContain("[::1]:10102");
+      expect(failure.value.message).not.toContain("::1:10102");
+    }
+  });
+
+  it("leaves an ephemeral port's exit as the plain early-exit error", () => {
+    expect(Option.isNone(
+      enginePortUnavailable(config(), "failed to bind 127.0.0.1:0: Address already in use"),
+    )).toBe(true);
+  });
+
+  it("does not blame the port for an unrelated early exit", () => {
+    expect(Option.isNone(
+      enginePortUnavailable(config("127.0.0.1", 10101), "native startup failure"),
+    )).toBe(true);
   });
 
   it("never gives ICN a Hugging Face token through its environment", () => {
@@ -176,6 +252,18 @@ describe("ICN managed launch", () => {
         "/opt/magnitude/installation.json",
       ).slice(0, 3)
     ).toEqual(["serve", "--bind", "[::1]:0"]);
+  });
+
+  it("passes a configured model idle timeout, maps null to 0 (never), and leaves the default to ICN", () => {
+    expect(
+      renderIcnArguments(config("127.0.0.1", undefined, Option.some(15)), "instance-3", "/opt/magnitude/installation.json").slice(-2)
+    ).toEqual(["--model-idle-timeout-minutes", "15"]);
+    expect(
+      renderIcnArguments(config("127.0.0.1", undefined, Option.some(null)), "instance-3", "/opt/magnitude/installation.json").slice(-2)
+    ).toEqual(["--model-idle-timeout-minutes", "0"]);
+    expect(
+      renderIcnArguments(config(), "instance-3", "/opt/magnitude/installation.json")
+    ).not.toContain("--model-idle-timeout-minutes");
   });
 
   it.runIf(process.platform !== "win32")(
@@ -317,5 +405,157 @@ describe("ICN managed launch", () => {
     expect(result._tag).toBe("Left");
     if (result._tag === "Left") expect(result.left).toBe(failure);
   });
+
+  const runWithSimulatedSignalExit = async (mode: "expected-shutdown" | "unexpected-kill") => {
+    const root = await mkdtemp(join(tmpdir(), "icn-signal-exit-test-"));
+    const executable = join(root, "bin", ICN_EXECUTABLE_NAME);
+    const installation = join(root, "installation.json");
+    const localModelsFile = join(root, "cache", "local-models.json");
+    await mkdir(join(root, "bin"), { recursive: true });
+    await mkdir(join(root, "runtime"), { recursive: true });
+    await writeFile(installation, "{}");
+    await writeFile(
+      executable,
+      `#!/bin/sh\nprintf '%s\\n' '{"version":"1.0.0","api_version":2,"native_build":"native-test","target":"test-target","profile":"test","rustc":"rustc test","capabilities":["hardware"],"backends":["cpu"]}'\n`,
+    );
+    await chmod(executable, 0o755);
+
+    const signalFailure = new SystemError({
+      reason: "Unknown",
+      module: "Command",
+      method: "exitCode",
+      pathOrDescriptor: `${executable} serve`,
+      cause: new Error("Process interrupted due to receipt of signal: SIGKILL"),
+    });
+
+    try {
+      return await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const exitDeferred = yield* Deferred.make<number, SystemError>();
+            let observedInstanceId = "";
+
+            const spawner = Layer.succeed(IcnChildSpawner, {
+              spawn: (launch) =>
+                Effect.sync(() => {
+                  const idIndex = launch.arguments.indexOf("--instance-id");
+                  observedInstanceId = idIndex >= 0 ? (launch.arguments[idIndex + 1] ?? "") : "";
+                  const startupLine = `MAGNITUDE_ICN_READY ${JSON.stringify({
+                    type: "icn_ready",
+                    protocolVersion: 1,
+                    origin: "http://127.0.0.1:41234",
+                    instanceId: observedInstanceId,
+                    pid: 42424,
+                    apiVersion: 2,
+                    nativeBuild: "native-test",
+                  })}\n`;
+                  return {
+                    pid: 42424,
+                    stdout: Stream.make(new TextEncoder().encode(startupLine)),
+                    stderr: Stream.empty,
+                    exitCode: Deferred.await(exitDeferred),
+                    terminate: Deferred.fail(exitDeferred, signalFailure).pipe(Effect.asVoid),
+                  };
+                }),
+            });
+
+            const fakeHttp = Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make((request) =>
+                Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response(
+                      JSON.stringify({
+                        status: "ok",
+                        ready: true,
+                        version: "1.0.0",
+                        apiVersion: 2,
+                        instanceId: observedInstanceId,
+                        nativeBuild: "native-test",
+                      }),
+                      { status: 200, headers: { "content-type": "application/json" } },
+                    ),
+                  ),
+                ),
+              ),
+            );
+
+            const lifecycleConfig = new IcnLifecycleConfig({
+              binary: new IcnBinaryResolutionConfig({
+                source: { _tag: "Installation", path: installation },
+                supportedApiVersion: 2,
+                expectedNativeBuild: Option.some("native-test"),
+                expectedTarget: Option.some("test-target"),
+                requiredCapabilities: ["hardware"],
+                probeTimeout: Duration.seconds(2),
+              }),
+              storage: new IcnStorageConfig({
+                modelStore: Option.some(join(root, "models")),
+                cacheRoot: Option.some(join(root, "cache")),
+                localModelsConfigurationFile: localModelsFile,
+                localModels: { roots: [], added: [], hidden: [], drafters: [], contexts: Option.none() },
+              }),
+              modelIdleTimeoutMinutes: Option.none(),
+              host: "127.0.0.1",
+              startupTimeout: Duration.seconds(5),
+              gracefulShutdownTimeout: Duration.millis(100),
+              forceShutdownTimeout: Duration.millis(100),
+              outputLimitBytes: 64 * 1024,
+              logFile: Option.none(),
+              echoOutput: false,
+            });
+
+            const processLayer = makeIcnProcess(lifecycleConfig).pipe(
+              Layer.provide(spawner),
+              Layer.provide(fakeHttp),
+              Layer.provide(Layer.succeed(IcnPreparationReporter, { report: () => Effect.void })),
+              Layer.provide(BunContext.layer),
+            );
+
+            return yield* Effect.gen(function* () {
+              const icn = yield* IcnProcess;
+              const unexpected = yield* icn.unexpectedExit.pipe(Effect.either, Effect.forkScoped);
+
+              if (mode === "expected-shutdown") {
+                const shutdownResult = yield* Effect.either(icn.shutdown);
+                const unexpectedOutcome = yield* Effect.timeoutOption(
+                  Effect.flatMap(Effect.succeed(unexpected), (fiber) => fiber.await),
+                  Duration.millis(50),
+                );
+                return { shutdownResult, unexpectedOutcome, signalFailure };
+              }
+
+              yield* Deferred.fail(exitDeferred, signalFailure);
+              const unexpectedExit = yield* Effect.either(icn.unexpectedExit);
+              return { shutdownResult: null, unexpectedExit, signalFailure };
+            }).pipe(Effect.provide(processLayer));
+          }),
+        ),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  };
+
+  it.runIf(process.platform !== "win32")(
+    "treats signal termination during expected shutdown as clean retirement instead of unexpectedExit",
+    async () => {
+      const outcome = await runWithSimulatedSignalExit("expected-shutdown");
+      expect(outcome.shutdownResult?._tag).toBe("Right");
+      expect(Option.isNone(outcome.unexpectedOutcome!)).toBe(true);
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "still fails unexpectedExit with the platform error when ICN is killed by a signal while Ready",
+    async () => {
+      const outcome = await runWithSimulatedSignalExit("unexpected-kill");
+      expect(outcome.unexpectedExit?._tag).toBe("Left");
+      if (outcome.unexpectedExit?._tag === "Left") {
+        expect(outcome.unexpectedExit.left).toBe(outcome.signalFailure);
+      }
+    },
+  );
 
 });

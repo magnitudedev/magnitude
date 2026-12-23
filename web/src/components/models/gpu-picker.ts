@@ -2,6 +2,7 @@ import { Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import { Cause, Option } from "effect"
 import { ServerSettingsFailed, type LocalInferenceHardware } from "@magnitudedev/sdk"
 import { useAgentClient } from "@magnitudedev/client-common"
+import { useRemoteAccess } from "../../remote-access"
 import { machineView } from "./machine"
 import type { MachineGpuPickerProps } from "./parts"
 
@@ -25,10 +26,11 @@ export function gpuPickerErrorMessage(result: Result.Result<unknown, unknown>): 
 export function useMachineGpuPicker(
   hardware: LocalInferenceHardware | null,
 ): MachineGpuPickerProps | undefined {
+  const { remote } = useRemoteAccess()
   const client = useAgentClient()
   const setGpuDevices = useAtomSet(client.Configuration.SetGpuDevices)
   const updating = useAtomValue(client.Configuration.SetGpuDevices)
-  if (!hardware) return undefined
+  if (remote || !hardware) return undefined
   const view = machineView(hardware)
   if (view.gpus.length < 2) return undefined
 

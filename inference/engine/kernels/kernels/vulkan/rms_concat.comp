@@ -22,8 +22,11 @@ void rms_concat() {
         sq_a = seismic_fma_rn(va, va, sq_a);
         sq_b = seismic_fma_rn(vb, vb, sq_b);
     }
-    const float inv_a = inversesqrt(seismic_div_rn(reduce_group_sum(sq_a, 0u), float(H)) + eps);
-    const float inv_b = inversesqrt(seismic_div_rn(reduce_group_sum(sq_b, 0u), float(H)) + eps);
+    float total_sq_a, total_sq_b;
+    REDUCE_GROUP_SUM_INLINE(sq_a, 0u, total_sq_a);
+    REDUCE_GROUP_SUM_INLINE(sq_b, 0u, total_sq_b);
+    const float inv_a = inversesqrt(seismic_div_rn(total_sq_a, float(H)) + eps);
+    const float inv_b = inversesqrt(seismic_div_rn(total_sq_b, float(H)) + eps);
     const Out result = out_offset(
         SEISMIC_RESULT_0_OUT,
         row * SEISMIC_RESULT_0_STRIDE_0 + (q * 2ul * H) * SEISMIC_RESULT_0_STRIDE_1);

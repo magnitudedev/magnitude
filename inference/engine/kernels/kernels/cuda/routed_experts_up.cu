@@ -305,14 +305,15 @@ __device__ void routed_experts_up_expand3_block(SEISMIC_KERNEL_PARAMS) {
         const projection::u64 b_start = static_cast<projection::u64>(CHUNK) * chunk_b;                     \
         const projection::u64 b_end = b_start + chunk_b < SEISMIC_DIM_B ? b_start + chunk_b : SEISMIC_DIM_B; \
         const int used_blocks = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_USED))[0];        \
-        const projection::u64 local_row = blockIdx.y;                                                      \
-        const projection::u64 block = b_start + local_row / SEISMIC_DIM_T;                                 \
+        const projection::u64 local_block = blockIdx.y;                                                    \
+        const projection::u64 block = b_start + local_block;                                               \
         if (used_blocks <= 0 || block >= b_end || block >= static_cast<projection::u64>(used_blocks))      \
             return;                                                                                        \
-        const projection::u64 tile_row = local_row % SEISMIC_DIM_T;                                        \
+        const projection::u64 tile_row = blockIdx.z;                                                       \
         if (ROUTED_BLOCK_ORDER(block)[tile_row * SEISMIC_ORDER_STRIDE_1] < 0 ||                            \
             EXPERT_SLOT(ROUTED_BLOCK_EXPERT(block)) == -1)                                                 \
             return;                                                                                        \
+        const projection::u64 local_row = local_block * SEISMIC_DIM_T + tile_row;                          \
         const projection::u64 f_block = blockIdx.x;                                                        \
         const unsigned int lane = threadIdx.x;                                                             \
         const projection::u64 col = f_block * 256ull + static_cast<projection::u64>(lane) * 8ull;          \

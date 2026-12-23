@@ -20,12 +20,12 @@
 # intermediates 1.9%, llama.cpp's policy 1.6%. Qwen35 binds A = f16.)
 #
 # Launches: the Metal, Vulkan and CPU projections run on the projection
-# library's GEMM (`<backend>/lib/vision/`); the CUDA projection library takes
-# only packed mma16 weights, so CUDA runs a dense-weight tensor-core GEMM
-# (`cuda/lib/vision/vision.cuh`: 128 x 128 block tiles, K in steps of 32, two
-# cp.async stages). The attentions walk the keys of each query tile in tiles.
-# A GPU implementation declares, as `where` limits, the forms it does not run
-# yet.
+# library's GEMM (`<backend>/lib/vision/`); CUDA runs a dense-weight
+# tensor-core GEMM (`cuda/lib/vision/vision.cuh`: 128 x 128 block tiles, K in
+# steps of 32, two cp.async stages) for dense weights and dispatches packed
+# `mma16` weights to the projection library's `LargeGemm<2, 1>`. The attentions
+# walk the keys of each query tile in tiles. A GPU implementation declares, as
+# `where` limits, the forms it does not run yet.
 
 
 # The patch stem: the patch convolution of the first frame and of S further
@@ -161,12 +161,13 @@ fn vision_activate[N](values: &tensor[N] f32, code: i32) -> tensor[N] f32:
 # statistics (a layer norm, `centered` nonzero) or root-mean-square ones,
 # times NW weight rows and plus NB bias rows (each 0 or 1), published to Y as
 # one row of G · H per cell. With NO = 1 row r of the result normalizes source
-# row order[r] (cell-major row numbers of `source`). The G normalized rows of
-# a cell are laid side by side (value c of member s at s · H + c), or, with
-# `interleave` nonzero, channel by channel (at c · G + s). When `centered < 0`
-# (pass-through), the source values are cast to `Y` without normalization. A
-# nonzero `activation` (`vision_activate`'s codes) applies to each value in F32
-# before it is published.
+# row order[r] (cell-major row numbers of `source`), or writes exact 0.0 when
+# order[r] < 0 (zero-padded partial cell or class padding). The G normalized
+# rows of a cell are laid side by side (value c of member s at s · H + c), or,
+# with `interleave` nonzero, channel by channel (at c · G + s). When
+# `centered < 0` (pass-through), the source values are cast to `Y` without
+# normalization. A nonzero `activation` (`vision_activate`'s codes) applies to
+# each value in F32 before it is published.
 fn vision_norm[C, G, H, NW, NB, NO](source: &tensor[C, G, H] f32,
     weight: &tensor[NW, H] NWE, bias: &tensor[NB, H] NBE, order: &tensor[NO, C * G] i32,
     epsilon: f32, centered: i32, interleave: i32, activation: i32) -> tensor[C, G * H] Y
@@ -174,24 +175,31 @@ fn vision_norm[C, G, H, NW, NB, NO](source: &tensor[C, G, H] f32,
     let mut normalized = tensor[C, G, H] f32
     parallel for cell in 0..C:
         for member in 0..G:
+            let mut omit = i32(0)
             let mut values = f32(source[cell, member])
             for gathered in 0..NO:
                 let from = order[gathered, cell * G + member]
-                values = f32(source[from / G, from % G])
-            if centered < 0:
-                normalized[cell, member] = vision_activate(values, activation)
+                if from < 0:
+                    omit = 1
+                else:
+                    values = f32(source[from / G, from % G])
+            if omit != 0:
+                normalized[cell, member] = values * 0.0
             else:
-                let mut mean = f32(0.0)
-                if centered != 0:
-                    mean = reduce(values, 0, sum) / f32(H)
-                let centered_values = values - mean
-                let inverse = rsqrt(reduce(centered_values * centered_values, 0, sum) / f32(H) + epsilon)
-                let mut row = centered_values * inverse
-                for weight_row in 0..NW:
-                    row = row * f32(weight[weight_row])
-                for bias_row in 0..NB:
-                    row = row + f32(bias[bias_row])
-                normalized[cell, member] = vision_activate(row, activation)
+                if centered < 0:
+                    normalized[cell, member] = vision_activate(values, activation)
+                else:
+                    let mut mean = f32(0.0)
+                    if centered != 0:
+                        mean = reduce(values, 0, sum) / f32(H)
+                    let centered_values = values - mean
+                    let inverse = rsqrt(reduce(centered_values * centered_values, 0, sum) / f32(H) + epsilon)
+                    let mut row = centered_values * inverse
+                    for weight_row in 0..NW:
+                        row = row * f32(weight[weight_row])
+                    for bias_row in 0..NB:
+                        row = row + f32(bias[bias_row])
+                    normalized[cell, member] = vision_activate(row, activation)
     let mut result = tensor[C, G * H] Y
     parallel for cell in 0..C:
         for member in 0..G:
@@ -273,15 +281,17 @@ native vision_linear for metal from "metal/vision_linear.metal":
         threadgroups (ceil_div(N, 64), ceil_div(M, 64), 1)
         threads_per_threadgroup (128, 1, 1)
 
-# CUDA: 16-byte staging of the activation rows (K % 8) and paired output
-# stores (N % 2); F32 weights are rounded to the activation element as they
-# are staged.
+# CUDA: dense weights run the 128 x 128 dense tensor-core GEMM (`K % 8 == 0`,
+# static shared memory, F32 weights rounded to A while staging); packed `mma16`
+# weights run the projection library's 128 x 128 tensor-core GEMM (`K % 64 == 0`,
+# dynamic shared memory, reading canonical A rows directly without staging).
 native vision_linear for cuda from "cuda/vision_linear.cu":
     static (N, K, NB, NR, NG, NC)
-    where NB <= 1 and NR <= 1 and NG <= 1 and NC <= 1 and K % 8 == 0 and N % 2 == 0
+    where NB <= 1 and NR <= 1 and NG <= 1 and NC <= 1 and N % 2 == 0 and ((dense_bytes(W) > 0 and K % 8 == 0) or (dense_bytes(W) == 0 and K % 64 == 0))
     launch vision_linear:
         threadgroups (ceil_div(N, 128), ceil_div(M, 128), 1)
         threads_per_threadgroup (256, 1, 1)
+        shared_bytes ((1 - min(1, dense_bytes(W))) * (2 * (128 * 144 + 10240) + 2048))
 
 native vision_linear for vulkan from "vulkan/vision_linear.comp":
     static (N, K, NB, NR, NG, NC)
@@ -289,7 +299,7 @@ native vision_linear for vulkan from "vulkan/vision_linear.comp":
     launch vision_linear:
         threadgroups (ceil_div(N, 64), ceil_div(M, 64), 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (10240)
+        shared_bytes (10240 + min(1, form(W, TABLE)) * (8 * ceil_div(form(W, TABLE), 8) + 4) * (1 - min(1, 16 * ceil_div(10240 + min(1, form(W, TABLE)) * (8 * ceil_div(form(W, TABLE), 8) + 4), 16) / (device.shared_bytes_per_group + 1))))
 
 # CPU: the input rows are the projection's operand, formed by the operator's
 # `form` launch (F32, and their Q8 blocks under the INT8 form); the row
@@ -336,15 +346,22 @@ native vision_clamp for cpu from "cpu/vision_clamp.rs":
 
 # 2-D rotary embedding of one F32 head row of width 4P: column i < 2P
 # rotates with column i + 2P; pair p = i % 2P turns by coordinates[p / P] *
-# base^(-(p % P) / P), with `log_base` = ln(base).
+# base^(-(p % P + shift) / P), with `|log_base|` = ln(base). When `log_base < 0`,
+# the second spatial axis (`p / P == 1`) uses `shift = 0.5` (Pixtral interleaved
+# 2D RoPE: freqs_h = base^(-f/P), freqs_w = base^(-(f + 0.5)/P)); otherwise
+# `shift = 0`.
 fn vision_rotate[P](source: &tensor[4 * P] f32, coordinates: &tensor[2] i32,
     log_base: f32) -> tensor[4 * P] f32:
     let mut rotated = tensor[4 * P] f32
+    let base = abs(log_base)
     for i in 0..4 * P:
         let pair = i % (2 * P)
         let spatial_axis = pair / P
         let frequency = pair % P
-        let angle = f32(coordinates[spatial_axis]) * exp(-log_base * f32(frequency) / f32(P))
+        let mut shift = f32(0.0)
+        if log_base < 0.0 and spatial_axis == 1:
+            shift = f32(0.5)
+        let angle = f32(coordinates[spatial_axis]) * exp(-base * (f32(frequency) + shift) / f32(P))
         if i < 2 * P:
             rotated[i] = source[i] * cos(angle) - source[i + 2 * P] * sin(angle)
         else:
@@ -423,10 +440,11 @@ native vision_attention for metal from "metal/vision_attention.metal":
         threads_per_threadgroup (256, 1, 1)
 
 # CUDA: the attend block's staged tiles fit 48 KiB of static shared memory
-# up to WP = 112 (64-key tiles to WP = 64, 32-key tiles above).
+# up to WP = 176 (64-key tiles to WP = 64, 32-key tiles to WP = 112, 16-key
+# tiles above, covering Pixtral's 128-wide heads).
 native vision_attention for cuda from "cuda/vision_attention.cu":
     static (KV, G, P, NQ, NV, WS)
-    where NQ <= 1 and NV <= 1 and WS <= 1 and ceil_div(4 * P, 16) * 16 <= 112
+    where NQ <= 1 and NV <= 1 and WS <= 1 and ceil_div(4 * P, 16) * 16 <= 176
     scratch operands bytes (M * (KV * G + 2 * KV) * ceil_div(4 * P, 16) * 16 * 2)
     launch vision_attention_prepare:
         threadgroups (ceil_div(M * (KV * G + 2 * KV), 8), 1, 1)
@@ -594,3 +612,60 @@ native vision_position for cpu from "cpu/vision_position.rs":
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (2 * H * 4)
+
+
+# Assemble O F32 feature rows of width H from C projected cell rows and
+# optional learned boundary rows (NS, NR, NE each 0 or 1):
+#   layout[row] >= 0  -> cells[layout[row]]
+#   layout[row] == -1 -> start[0]
+#   layout[row] == -2 -> row_end[0]
+#   layout[row] == -3 -> end[0]
+#   otherwise         -> 0.0 (class padding)
+fn vision_frame[O, C, H, NS, NR, NE](cells: &tensor[C, H] f32,
+    start: &tensor[NS, H] f32, row_end: &tensor[NR, H] f32, end: &tensor[NE, H] f32,
+    layout: &tensor[O] i32) -> tensor[O, H] f32
+    where NS >= 0 and NR >= 0 and NE >= 0:
+    let mut result = tensor[O, H] f32
+    parallel for row in 0..O:
+        let code = layout[row]
+        parallel for column in 0..H:
+            let mut value = f32(0.0)
+            if code >= 0:
+                value = cells[code, column]
+            if code == -1:
+                for present in 0..NS:
+                    value = start[present, column]
+            if code == -2:
+                for present in 0..NR:
+                    value = row_end[present, column]
+            if code == -3:
+                for present in 0..NE:
+                    value = end[present, column]
+            result[row, column] = value
+    return result
+
+native vision_frame for metal from "metal/vision_frame.metal":
+    static (H, NS, NR, NE)
+    where NS <= 1 and NR <= 1 and NE <= 1
+    launch vision_frame:
+        threadgroups (ceil_div(H, 1024), O, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native vision_frame for cuda from "cuda/vision_frame.cu":
+    static (H, NS, NR, NE)
+    where NS <= 1 and NR <= 1 and NE <= 1
+    launch vision_frame:
+        threadgroups (ceil_div(H, 1024), min(O, device.max_grid_y), 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native vision_frame for vulkan from "vulkan/vision_frame.comp":
+    static (H, NS, NR, NE)
+    where NS <= 1 and NR <= 1 and NE <= 1
+    launch vision_frame:
+        threadgroups (min(ceil_div(O * ceil_div(H, 4), 256), device.max_grid_x), 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+native vision_frame for cpu from "cpu/vision_frame.rs":
+    launch vision_frame:
+        threadgroups (O, 1, 1)
+        threads_per_threadgroup (1, 1, 1)

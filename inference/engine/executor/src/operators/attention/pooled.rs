@@ -471,6 +471,8 @@ fn own_rows<'a, G: GraphDraft + 'a>(
                 ("GB", operand(gate_operands.map(|operands| &operands.bound.extent))),
                 ("KB", Dim::from(0)),
                 ("VB", Dim::from(0)),
+                ("IQB", Dim::from(0)),
+                ("IKB", Dim::from(0)),
             ]
             .as_slice(),
             &inputs.x.form.dimensions(inputs.x.width.clone()),
@@ -504,6 +506,8 @@ fn own_rows<'a, G: GraphDraft + 'a>(
             },
             key_bound: (&absent).into(),
             value_bound: (&absent).into(),
+            indexer_query_bound: (&absent).into(),
+            indexer_key_bound: (&absent).into(),
         },
     )?;
     // A grouped pool's projections are published directly in F32
@@ -911,67 +915,122 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
             }
         },
     );
-    let indexed = selection::indexer(
-        graph,
-        &class,
-        entries,
-        IndexerInputs {
-            query_input: ProjectionInput {
-                rows: inputs.qr.rows,
-                width: inputs.qr.width.clone(),
-                form: inputs.qr.form,
-            },
-            query: Projection {
-                weight: &weights.indexer.query.weight,
-                operands: &weights.indexer.query.operands,
-                norm: inputs.qr_norm,
-                epsilon: inputs.qr_epsilon,
-            },
-            preprojected_query: None,
-            query_norm: query_norm.as_ref(),
-            head_weights,
-            write,
-            coordinates: &coordinates_view,
-            rotary,
-            rotary_adjacent: form.rotary_adjacent,
-            rotary_trailing: form.rotary_trailing,
-            keys: &mut index_keys,
-            spans: &spans_view,
-            complete: &complete_view,
+    let indexer_inputs = IndexerInputs {
+        query_input: ProjectionInput {
+            rows: inputs.qr.rows,
+            width: inputs.qr.width.clone(),
+            form: inputs.qr.form,
         },
-        selection::Picks::Rows,
-        constants,
-    )?;
-    // A producing indexer's candidate pool, from its scores over the
-    // read's spans, for the restricted indexers after it.
-    match (&index.candidates, &lists, entries.candidates) {
-        (
-            Candidates::Produce(pool),
-            ListPorts::Visible { pool: Some(stored), .. },
-            Some(candidates),
-        ) => {
-            let made = selection::candidate_pool(
-                graph,
-                &class,
-                pool,
-                entries.topk,
-                candidates,
-                &indexed.scores,
-                &spans_view,
-                &complete_view,
-            )?;
-            graph.store(&made, stored)?;
+        query: Projection {
+            weight: &weights.indexer.query.weight,
+            operands: &weights.indexer.query.operands,
+            norm: inputs.qr_norm,
+            epsilon: inputs.qr_epsilon,
+        },
+        query_pre_norm: weights
+            .indexer
+            .query_pre_norm
+            .as_ref()
+            .map(|(w, b)| (w, b)),
+        preprojected_query: None,
+        query_norm: query_norm.as_ref(),
+        head_weights,
+        write,
+        coordinates: &coordinates_view,
+        rotary,
+        rotary_adjacent: form.rotary_adjacent,
+        rotary_trailing: form.rotary_trailing,
+        keys: &mut index_keys,
+        spans: &spans_view,
+        complete: &complete_view,
+    };
+    let total_rows = rows.fixed();
+    let produces = matches!(index.candidates, Candidates::Produce(_));
+    let chunk_m = selection::IndexerRowTiling::pooled(list_scores.fixed(), top.fixed(), produces)
+        .row_tile(total_rows);
+    let (picks_view, stored) = if chunk_m >= total_rows {
+        let indexed = selection::indexer(
+            graph,
+            &class,
+            entries,
+            indexer_inputs,
+            selection::Picks::Rows,
+            constants,
+        )?;
+        // A producing indexer's candidate pool, from its scores over the
+        // read's spans, for the restricted indexers after it.
+        match (&index.candidates, &lists, entries.candidates) {
+            (
+                Candidates::Produce(pool),
+                ListPorts::Visible { pool: Some(stored), .. },
+                Some(candidates),
+            ) => {
+                let made = selection::candidate_pool(
+                    graph,
+                    &class,
+                    pool,
+                    entries.topk,
+                    candidates,
+                    &indexed.scores,
+                    &spans_view,
+                    &complete_view,
+                )?;
+                graph.store(&made, stored)?;
+            }
+            (Candidates::All | Candidates::Restrict(_), _, None) => {}
+            _ => return Err("an indexer's candidate pool, its table and its entries disagree".into()),
         }
-        (Candidates::All | Candidates::Restrict(_), _, None) => {}
-        _ => return Err("an indexer's candidate pool, its table and its entries disagree".into()),
-    }
-    // The launch's picks table of the read, for the later layers reusing
-    // them.
-    let stored = graph.port(Element::i32(), &[rows.clone(), top.clone()])?;
-    graph.store(&indexed.picks, &stored)?;
+        // The launch's picks table of the read, for the later layers reusing
+        // them.
+        let stored = graph.port(Element::i32(), &[rows.clone(), top.clone()])?;
+        graph.store(&indexed.picks, &stored)?;
+        (indexed.picks.reshape(&[rows.clone(), top.clone()]), stored)
+    } else {
+        // Row-tiled selection: project queries/head weights and write keys once,
+        // then tile `indexer_score` -> `rows_topk` (-> `candidate_pool`) across
+        // aligned row chunks whose temporary workspaces alias onto ~144 MiB.
+        let produce = match (&index.candidates, &lists, entries.candidates) {
+            (
+                Candidates::Produce(pool),
+                ListPorts::Visible { pool: Some(pool_port), .. },
+                Some(candidates),
+            ) => Some((pool, pool_port, candidates)),
+            (Candidates::All | Candidates::Restrict(_), _, None) => None,
+            _ => return Err("an indexer's candidate pool, its table and its entries disagree".into()),
+        };
+        let stored = graph.port(Element::i32(), &[rows.clone(), top.clone()])?;
+        let prepared = selection::prepare_score(graph, &class, entries, indexer_inputs, constants)?;
+        let step = usize::try_from(chunk_m).expect("chunk_m fits usize");
+        for start in (0..total_rows).step_by(step) {
+            let end = (start + chunk_m).min(total_rows);
+            let chunk_scores = prepared.score_chunk(graph, entries, start, end)?;
+            let chunk_picks = prepared.topk_chunk(
+                graph,
+                entries,
+                &chunk_scores,
+                selection::Picks::Rows,
+                start,
+                end,
+            )?;
+            graph.store_slice(&chunk_picks, &stored, start)?;
+            if let Some((pool, pool_port, candidates)) = produce {
+                let chunk_pool = prepared.candidate_pool_chunk(
+                    graph,
+                    pool,
+                    entries.topk,
+                    candidates,
+                    &chunk_scores,
+                    start,
+                    end,
+                )?;
+                graph.store_slice(&chunk_pool, pool_port, start)?;
+            }
+        }
+        (stored.tensor().reshape(&[rows.clone(), top.clone()]), stored)
+    };
     Ok((
         picked_reads(
-            indexed.picks.reshape(&[rows.clone(), top.clone()]),
+            picks_view,
             &plane,
             plane_numbers,
             kv_heads,

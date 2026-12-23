@@ -13,6 +13,8 @@ seismic-memory.workspace = true
 seismic-lang.workspace = true
 seismic-native-library.workspace = true
 seismic-native-target.workspace = true
+seismic-threads.workspace = true
+postcard.workspace = true
 tracing.workspace = true
 ash = "=0.38.0"
 glslang = "=0.8.1"

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { Option } from "effect"
-import { HuggingFaceFormModelIdSchema, LocalModelMutationFailed, type LocalModel, type RecommendedModel } from "@magnitudedev/sdk"
+import { AssessmentEnvironmentIdSchema, HuggingFaceFormModelIdSchema, LocalModelMutationFailed, ModelAssessmentIdSchema, type LocalModel, type RecommendedModel } from "@magnitudedev/sdk"
 import { makeSetupModel } from "@magnitudedev/client-common/fixtures/model"
-import { offeredFromRecommendation, ownedModel, transferLabel } from "./data"
+import { offeredFromRecommendation, ownedModel, quantView, transferLabel } from "./data"
 
 const GB = 1e9
 const rung = (id: string, storageBytes: number, installed = false): LocalModel =>
@@ -84,5 +84,53 @@ describe("an owned catalog model's load failures", () => {
     }
     expect(ownedModel(installed, "Device", staleFailure).failure?.summary).toContain("Not enough memory right now.")
     expect(ownedModel(loading, "Device", staleFailure).failure).toBeNull()
+  })
+})
+
+describe("quantView assessmentStatus", () => {
+  const quantInput = {
+    key: Q4,
+    name: "UD-Q4_K_XL",
+    repository: "unsloth/DeepSeek-V4.1-Flash-GGUF",
+    sizeBytes: 32 * GB,
+    downloadBytes: 32 * GB,
+  }
+
+  it("preserves Unassessed, Unsupported, DoesNotFit, and Fits explicitly", () => {
+    const unassessed = quantView(quantInput, null, "Device")
+    expect(unassessed.assessmentStatus).toBe("Unassessed")
+    expect(unassessed.fits).toBe(false)
+
+    const environmentId = AssessmentEnvironmentIdSchema.make("env")
+    const unsupported = quantView(quantInput, {
+      _tag: "Unsupported",
+      environmentId,
+      profile: Option.none(),
+      reasons: [{ _tag: "Architecture", architecture: "deepseek4" }],
+      detail: "",
+    }, "Device")
+    expect(unsupported.assessmentStatus).toBe("Unsupported")
+    expect(unsupported.fits).toBe(false)
+
+    const doesNotFit = quantView(quantInput, {
+      _tag: "DoesNotFit",
+      assessmentId: ModelAssessmentIdSchema.make("assessment"),
+      environmentId,
+      profile: { contextLength: 32_768 },
+      shortfall: { contextLength: 32_768 },
+      memoryDomains: [],
+      totalRequiredBytes: 0,
+      limitingResource: "device",
+      deficitBytes: 8 * GB,
+      tightFitContext: Option.none(),
+    }, "Device")
+    expect(doesNotFit.assessmentStatus).toBe("DoesNotFit")
+    expect(doesNotFit.fits).toBe(false)
+
+    const fitsModel = makeSetupModel(false)
+    const fitsAssessment = fitsModel.servingState._tag === "Assessed" ? fitsModel.servingState.assessment : null
+    const fits = quantView(quantInput, fitsAssessment, "Device")
+    expect(fits.assessmentStatus).toBe("Fits")
+    expect(fits.fits).toBe(true)
   })
 })

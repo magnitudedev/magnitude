@@ -891,6 +891,181 @@ common_chat_rendered_prompt common_chat_template_render_prompt(
     return { std::move(prompt), std::move(generation_prompt) };
 }
 
+common_chat_rendered_prompt common_chat_render_with_image_markers(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    json adjusted_messages,
+    const std::string & img_placeholder,
+    const std::optional<json> & additional_context,
+    bool render_generation_prompt) {
+    std::vector<std::string> media_markers;
+    if (adjusted_messages.is_array()) {
+        for (auto & msg : adjusted_messages) {
+            const std::string role = msg.value("role", "");
+            if ((role == "user" || role == "tool") && msg.contains("content") && msg.at("content").is_array()) {
+                auto parts = json::array();
+                for (const auto & part : msg.at("content")) {
+                    if (part.is_object() && part.value("type", "") == "media_marker") {
+                        media_markers.push_back(part.value("text", img_placeholder));
+                        parts.push_back(json{ { "type", "image" } });
+                    } else {
+                        parts.push_back(part);
+                    }
+                }
+                msg["content"] = std::move(parts);
+            }
+        }
+    }
+
+    auto render_once = [&](const autoparser::generation_params & render_inputs,
+                           const std::optional<json> & tools_override,
+                           const std::optional<json> & additional_override) -> common_chat_rendered_prompt {
+        if (render_generation_prompt) {
+            return common_chat_template_render_prompt(
+                tmpl, render_inputs, adjusted_messages, tools_override, additional_override);
+        }
+        return {
+            common_chat_template_direct_apply_impl(
+                tmpl, render_inputs, adjusted_messages, tools_override, additional_override),
+            "",
+        };
+    };
+
+    bool has_custom_markers = false;
+    for (const auto & marker : media_markers) {
+        if (marker != img_placeholder) {
+            has_custom_markers = true;
+            break;
+        }
+    }
+    if (!has_custom_markers) {
+        return render_once(inputs, std::nullopt, additional_context);
+    }
+
+    auto replace_all = [](std::string & s, const std::string & from, const std::string & to) {
+        if (from.empty()) {
+            return;
+        }
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    std::function<bool(const json &, const std::string &)> json_contains_substr =
+        [&](const json & value, const std::string & needle) -> bool {
+            if (value.is_string()) {
+                return value.get<std::string>().find(needle) != std::string::npos;
+            }
+            if (value.is_array()) {
+                for (const auto & item : value) {
+                    if (json_contains_substr(item, needle)) {
+                        return true;
+                    }
+                }
+            } else if (value.is_object()) {
+                for (const auto & [k, v] : value.items()) {
+                    if (k.find(needle) != std::string::npos || json_contains_substr(v, needle)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+    std::function<void(json &, const std::string &, const std::string &)> mask_json_strings =
+        [&](json & value, const std::string & from, const std::string & to) {
+            if (value.is_string()) {
+                std::string s = value.get<std::string>();
+                if (s.find(from) != std::string::npos) {
+                    replace_all(s, from, to);
+                    value = std::move(s);
+                }
+            } else if (value.is_array()) {
+                for (auto & item : value) {
+                    mask_json_strings(item, from, to);
+                }
+            } else if (value.is_object()) {
+                bool any_key_changed = false;
+                for (auto [k, v] : value.items()) {
+                    if (k.find(from) != std::string::npos) {
+                        any_key_changed = true;
+                    }
+                    mask_json_strings(v, from, to);
+                }
+                if (any_key_changed) {
+                    json rebuilt = json::object();
+                    for (auto [k, v] : value.items()) {
+                        std::string nk = k;
+                        replace_all(nk, from, to);
+                        rebuilt[std::move(nk)] = std::move(v);
+                    }
+                    value = std::move(rebuilt);
+                }
+            }
+        };
+
+    std::string mask;
+    for (size_t counter = 0;; ++counter) {
+        mask = "__TEMPLATE_IMG_MASK_" + std::to_string(counter) + "__";
+        bool collides = json_contains_substr(adjusted_messages, mask)
+            || json_contains_substr(inputs.tools, mask)
+            || json_contains_substr(inputs.extra_context, mask)
+            || (additional_context.has_value() && json_contains_substr(*additional_context, mask));
+        for (const auto & marker : media_markers) {
+            if (marker.find(mask) != std::string::npos) {
+                collides = true;
+                break;
+            }
+        }
+        if (!collides) {
+            break;
+        }
+    }
+
+    mask_json_strings(adjusted_messages, img_placeholder, mask);
+    std::optional<json> masked_tools;
+    if (!inputs.tools.empty()) {
+        masked_tools = inputs.tools;
+        mask_json_strings(*masked_tools, img_placeholder, mask);
+    }
+    std::optional<json> masked_additional = additional_context;
+    if (masked_additional.has_value()) {
+        mask_json_strings(*masked_additional, img_placeholder, mask);
+    }
+    autoparser::generation_params masked_inputs = inputs;
+    if (!masked_inputs.extra_context.is_null()) {
+        mask_json_strings(masked_inputs.extra_context, img_placeholder, mask);
+    }
+
+    auto rendered = render_once(masked_inputs, masked_tools, masked_additional);
+    std::string rewritten;
+    rewritten.reserve(rendered.prompt.size());
+    size_t pos = 0;
+    size_t marker_idx = 0;
+    while (pos < rendered.prompt.size()) {
+        size_t found = rendered.prompt.find(img_placeholder, pos);
+        if (found == std::string::npos) {
+            rewritten.append(rendered.prompt, pos, std::string::npos);
+            break;
+        }
+        if (marker_idx >= media_markers.size()) {
+            throw std::runtime_error(
+                "Rendered prompt contains more image placeholders than media markers");
+        }
+        rewritten.append(rendered.prompt, pos, found - pos);
+        rewritten.append(media_markers[marker_idx++]);
+        pos = found + img_placeholder.size();
+    }
+    if (marker_idx != media_markers.size()) {
+        throw std::runtime_error(
+            "Rendered prompt contains fewer image placeholders than media markers");
+    }
+    replace_all(rewritten, mask, img_placeholder);
+    replace_all(rendered.generation_prompt, mask, img_placeholder);
+    rendered.prompt = std::move(rewritten);
+    return rendered;
+}
+
 namespace workaround {
 
 static void map_developer_role_to_system(json & messages) {
@@ -1141,6 +1316,7 @@ static std::vector<std::string> specialized_handler_context_variables(specialize
         case specialized_handler::muse_glimmer:
             return { "enable_thinking", "reasoning_effort", "reasoning_strength" };
         case specialized_handler::inkling2:
+        case specialized_handler::ministral_3:
             return { "enable_thinking", "reasoning_effort" };
         case specialized_handler::deepseek_v3_2:
         case specialized_handler::ergo:
@@ -1148,7 +1324,6 @@ static std::vector<std::string> specialized_handler_context_variables(specialize
         case specialized_handler::qwen3_coder:
         case specialized_handler::none:
             return { "enable_thinking" };
-        case specialized_handler::ministral_3:
         case specialized_handler::gpt_oss:
         case specialized_handler::functionary_v3_2:
         case specialized_handler::kimi_k2:
@@ -1248,8 +1423,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::trim_all_content(trimmed_messages);
         messages_to_render = &trimmed_messages;
     }
-    const bool preserve_media_parts =
-        !inputs.force_pure_content && match_specialized_handler(src) == specialized_handler::inkling2;
+    const auto matched_handler = match_specialized_handler(src);
+    const bool preserve_media_parts = !inputs.force_pure_content && (
+        matched_handler == specialized_handler::inkling2 ||
+        (matched_handler == specialized_handler::deepseek_v3_2 &&
+         src.find("<｜deepseek_image｜>") != std::string::npos) ||
+        (matched_handler == specialized_handler::ministral_3 &&
+         src.find("[IMG]") != std::string::npos)
+    );
     params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps(), preserve_media_parts);
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;

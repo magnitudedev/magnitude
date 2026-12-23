@@ -3040,6 +3040,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
             &plain.profile,
             None,
             &crate::assessment::inspection_progress::InspectionProgress::silent(),
+            crate::assessment::assessor::AssessmentPriority::Interactive,
         )
         .await
         .expect("drafters next to the model");
@@ -5418,6 +5419,7 @@ async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
             ContextChoice::Auto,
             &dflash_ref,
             &[],
+            crate::assessment::assessor::AssessmentPriority::Interactive,
         )
         .await
         .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
@@ -5804,6 +5806,7 @@ impl magnitude_service_models::RecommendedVersions for NoCatalogFingerprints {
         &self,
         _: String,
         _: String,
+        _: bool,
     ) -> BoxFuture<'_, magnitude_service_models::SearchRecommendation> {
         Box::pin(async { magnitude_service_models::SearchRecommendation::Unknown })
     }
@@ -5892,6 +5895,7 @@ async fn a_check_refuses_a_repository_whose_header_the_engine_refuses() {
                 commit: result.commit,
                 architecture: result.architecture,
                 restricted: result.gated || result.private,
+                background: false,
             },
         )
         .await
@@ -6035,6 +6039,7 @@ async fn a_check_does_not_refuse_a_split_gguf_for_tensors_in_sibling_shards() {
                 commit: result.commit,
                 architecture: result.architecture,
                 restricted: result.gated || result.private,
+                background: false,
             },
         )
         .await
@@ -6891,10 +6896,16 @@ async fn a_damaged_skeleton_payload_is_assessed_from_the_header_s_file() {
     let (_directory, store, path, digest, whole) = damaged_cached_header().await;
     let known = BTreeMap::from([(path.clone(), digest.clone())]);
     let served = std::sync::atomic::AtomicUsize::new(0);
-    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
-        served.fetch_add(1, Ordering::Relaxed);
-        header_answer(&headers.header(&path).unwrap().directory)
-    });
+    let assessed = super::StoredHeaders::read(
+        &store,
+        known,
+        BTreeMap::new(),
+        Vec::new(),
+        |headers| {
+            served.fetch_add(1, Ordering::Relaxed);
+            header_answer(&headers.header(&path).unwrap().directory)
+        },
+    );
     assert_eq!(assessed, whole);
     assert_eq!(
         served.load(Ordering::Relaxed),
@@ -6928,14 +6939,20 @@ async fn a_lost_skeleton_is_not_served_again_when_its_discard_fails() {
         .collect::<Vec<_>>();
     let known = BTreeMap::from([(path.clone(), digest)]);
     let passes = std::sync::atomic::AtomicUsize::new(0);
-    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
-        let pass = passes.fetch_add(1, Ordering::Relaxed) + 1;
-        assert!(pass <= 2, "a skeleton found lost is served again");
-        for (file, bytes) in &cache {
-            std::fs::write(file, bytes).unwrap();
-        }
-        header_answer(&headers.header(&path).unwrap().directory)
-    });
+    let assessed = super::StoredHeaders::read(
+        &store,
+        known,
+        BTreeMap::new(),
+        Vec::new(),
+        |headers| {
+            let pass = passes.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(pass <= 2, "a skeleton found lost is served again");
+            for (file, bytes) in &cache {
+                std::fs::write(file, bytes).unwrap();
+            }
+            header_answer(&headers.header(&path).unwrap().directory)
+        },
+    );
     assert_eq!(assessed, whole);
     assert_eq!(passes.load(Ordering::Relaxed), 2);
 }
@@ -7570,4 +7587,428 @@ async fn model_assessor_release_caches_clears_preparations() {
 
     assessor.release_caches();
     assert_eq!(assessor.preparation_cache_len(), 0);
+}
+
+#[test]
+fn search_recommendation_early_exit_prunes_non_resident_and_probes_smallest_on_does_not_fit() {
+    use crate::assessment::candidates::{
+        prune_search_recommendation_queue, CancelOnDrop, ClassifiedGroup, SearchProgress,
+    };
+    use crate::assessment::CachedModelAssessment;
+    use magnitude_service_contracts::models::{
+        ColdExperts, MemoryBreakdown, ModelAssessmentId, ModelCapabilities, ModelPerformance,
+        ModelPlacement, ModelReasoningCapabilities, ModelResidency, PerformanceEvidence,
+        ProjectorVerdict, StreamedBank, StreamedBankParts,
+    };
+    use magnitude_service_models::candidate_files::{CandidateFileRole, CandidateGguf, GgufGroup};
+    use std::collections::{BTreeSet, VecDeque};
+    use std::num::NonZeroU64;
+
+    const GIB: u64 = 1 << 30;
+    const VRAM_12G: u64 = 12 * GIB;
+
+    let make_group = |name: &str, gib: u64| GgufGroup {
+        files: vec![CandidateGguf {
+            path: PathBuf::from(format!("model-{name}.gguf")),
+            size_bytes: gib * GIB,
+        }],
+    };
+    let make_classified = |name: &str, gib: u64| ClassifiedGroup {
+        group: make_group(name, gib),
+        role: CandidateFileRole::Target {
+            architecture: Some("qwen3moe".to_owned()),
+        },
+        header_digest: format!("digest-{name}"),
+        local_digest: None,
+        local_id: None,
+        quantization: Some(name.to_owned()),
+        embedded_mtp: false,
+        base_repositories: BTreeSet::new(),
+        unreadable: None,
+    };
+    let make_caps = || ModelCapabilities {
+        vision: false,
+        tools: false,
+        structured_output: false,
+        reasoning: ModelReasoningCapabilities {
+            supported: false,
+            efforts: Vec::new(),
+            default_effort: None,
+        },
+    };
+    let make_streamed = |tok_s: f64| CachedModelAssessment {
+        capabilities: make_caps(),
+        template_fingerprint: "tpl".to_owned(),
+        fingerprint: None,
+        profile: ModelAssessment::Fits {
+            profile: ServingProfile { context_length: 131_072 },
+            served: ServingProfile { context_length: 65_536 },
+            assessment_id: ModelAssessmentId("a".to_owned()),
+            memory: Vec::new(),
+            memory_breakdown: MemoryBreakdown {
+                weights_bytes: 20 * GIB,
+                context_bytes: GIB,
+                overhead_bytes: GIB,
+            },
+            placement: ModelPlacement {
+                device_bytes: 8 * GIB,
+                host_bytes: 12 * GIB,
+                disk_bytes: 0,
+                lookup_disk_bytes: 0,
+                mesh: None,
+            },
+            residency: ModelResidency::Streamed {
+                bank: StreamedBank::try_from(StreamedBankParts {
+                    experts: NonZeroU64::new(128).unwrap(),
+                    slots: 64,
+                    floor_slots: 16,
+                    cold_experts: ColdExperts::HostRam {
+                        cache_bytes: 12 * GIB,
+                    },
+                })
+                .unwrap(),
+                performance: ModelPerformance::Estimated {
+                    samples: vec![PerformanceEvidence {
+                        context_tokens: 50_000,
+                        estimated_tokens_per_second: tok_s,
+                    }],
+                },
+                floor_performance: ModelPerformance::Pending,
+            },
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::None,
+        },
+    };
+    let make_does_not_fit = || CachedModelAssessment {
+        capabilities: make_caps(),
+        template_fingerprint: "tpl".to_owned(),
+        fingerprint: None,
+        profile: ModelAssessment::DoesNotFit {
+            profile: ServingProfile { context_length: 131_072 },
+            shortfall: ServingProfile { context_length: 32_768 },
+            assessment_id: ModelAssessmentId("b".to_owned()),
+            memory: Vec::new(),
+            limiting_resource: "cuda:0".to_owned(),
+            deficit_bytes: 4 * GIB,
+            projector: ProjectorVerdict::None,
+            drafter: DrafterVerdict::None,
+            tight_fit_context: None,
+        },
+    };
+
+    // Case 1: Fast Streamed MoE fit on 12 GB GPU where NO remaining quant fits < 12 GB VRAM
+    // must stop immediately instead of scanning all 20+ intermediate quants.
+    let assessed_streamed = vec![
+        (make_classified("Q8_0", 36), Some(make_streamed(22.0))),
+        (make_classified("Q6_K", 28), Some(make_streamed(24.0))),
+    ];
+    let mut remaining_large = VecDeque::from([
+        make_group("Q5_K_M", 24),
+        make_group("Q4_K_M", 20),
+        make_group("Q3_K_M", 16),
+        make_group("Q2_K", 13),
+    ]);
+    let mut probed = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_streamed,
+            &mut remaining_large,
+            &mut probed,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+    assert!(remaining_large.is_empty());
+
+    // Case 2: Fast Streamed fit on 12 GB GPU WITH a sub-12 GB quant available skips all
+    // intermediate >= 12 GB quants and checks ONLY the sub-12 GB quant(s) for Resident.
+    let mut remaining_mixed = VecDeque::from([
+        make_group("Q5_K_M", 24),
+        make_group("Q4_K_M", 20),
+        make_group("Q3_K_M", 15),
+        make_group("IQ2_XS", 10),
+        make_group("BF16", 70),
+    ]);
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_streamed,
+            &mut remaining_mixed,
+            &mut probed,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert_eq!(remaining_mixed.len(), 1);
+    assert_eq!(remaining_mixed[0].size_bytes(), 10 * GIB);
+
+    // Case 3: All-DoesNotFit probes the smallest quantized version immediately, then stops
+    // once the smallest quant also returns DoesNotFit (no 25-quant crawl).
+    let mut assessed_dnf = vec![
+        (make_classified("Q8_0", 72), Some(make_does_not_fit())),
+        (make_classified("Q6_K", 58), Some(make_does_not_fit())),
+    ];
+    let mut remaining_dnf = VecDeque::from([
+        make_group("Q5_K_M", 48),
+        make_group("Q4_K_M", 40),
+        make_group("Q3_K_M", 32),
+        make_group("Q2_K", 26),
+        make_group("BF16", 140),
+    ]);
+    let mut probed_smallest = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_dnf,
+            &mut remaining_dnf,
+            &mut probed_smallest,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert!(probed_smallest);
+    assert_eq!(
+        remaining_dnf.front().unwrap().size_bytes(),
+        26 * GIB,
+        "smallest quantized version must be promoted to front"
+    );
+    // Simulate evaluating that smallest quant as DoesNotFit -> stops immediately!
+    assessed_dnf.push((make_classified("Q2_K", 26), Some(make_does_not_fit())));
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_dnf,
+            &mut remaining_dnf,
+            &mut probed_smallest,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+
+    // Case 4: Slow Streamed fit (< 10 tok/s) on 12 GB GPU where no remaining quant fits < 12 GB
+    // probes only the smallest quant next and then stops (avoiding 8 slow giant-MoE assessments).
+    let mut assessed_slow = vec![
+        (make_classified("Q8_0", 200), Some(make_streamed(2.5))),
+        (make_classified("Q6_K", 160), Some(make_streamed(2.8))),
+    ];
+    let mut remaining_slow = VecDeque::from([
+        make_group("Q5_K_M", 135),
+        make_group("Q4_K_M", 110),
+        make_group("Q3_K_M", 85),
+        make_group("Q2_K", 60),
+    ]);
+    let mut probed_slow = false;
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_slow,
+            &mut remaining_slow,
+            &mut probed_slow,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Continue
+    );
+    assert!(probed_slow);
+    assert_eq!(remaining_slow.len(), 1);
+    assert_eq!(remaining_slow[0].size_bytes(), 60 * GIB);
+    assessed_slow.push((make_classified("Q2_K", 60), Some(make_streamed(4.0))));
+    remaining_slow.clear();
+    assert_eq!(
+        prune_search_recommendation_queue(
+            &assessed_slow,
+            &mut remaining_slow,
+            &mut probed_slow,
+            Some(VRAM_12G),
+        ),
+        SearchProgress::Done
+    );
+
+    // Case 5: CancelOnDrop flips cooperative cancellation flag on drop.
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let _guard = CancelOnDrop(Arc::clone(&flag));
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Regression (#694): assessing HF candidates (`hugging_face_target`, `hugging_face_drafter`,
+/// `search_recommendation`, `inspect_hugging_face`, and pairing a virtual HF target with a
+/// curated `ReleaseBundleHeaders` drafter) must produce accurate results with zero `.work`
+/// materialization and zero orphaned `indexes/inspections/gguf` writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn hf_assessment_and_curated_drafter_pairing_write_zero_work_or_inspection_files() {
+    use magnitude_engine::options::ModelMethod;
+    use magnitude_service_models::RecommendedVersions;
+    use std::path::Path;
+
+    let fixture = fixture(Vec::new()).await;
+    let catalog = fixture.assessor.release_catalog().catalog().clone();
+    let catalog_model = catalog.models[0].clone();
+    let target_bytes = llama(7, Encoding::Q8_0).bytes().0;
+    let draft_bytes = dflash(HIDDEN).bytes().0;
+    let release = Arc::new(
+        ReleaseCatalog::without_material(catalog.clone())
+            .expect("release catalog")
+            .with_bundle_headers(
+                &catalog_model,
+                BTreeMap::from([(PathBuf::from("llama-Q8_0.gguf"), target_bytes)]),
+                BTreeMap::from([(PathBuf::from("dflash.gguf"), draft_bytes)]),
+            )
+            .expect("release bundle headers"),
+    );
+    let resolver = ModelDomainResolver::new(Arc::clone(&fixture.models), catalog);
+    let assessor = Arc::new(ModelAssessor::new(
+        Arc::clone(&fixture.models),
+        resolver,
+        release,
+        cpu_environment(),
+    ));
+    let candidates = ManagedModelCandidates::new(
+        assessor,
+        Arc::clone(&fixture.lineage),
+        super::engine_architectures(),
+        Arc::new(StubLocal(Vec::new(), LocalModelsConfiguration::default())),
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+
+    let cache_root = fixture._directory.path().join("cache");
+    // Fixture setup calls `hugging_face_package` to build the stub catalog; remove any setup
+    // `.work` directory now and verify `build_model` did not leak any orphaned GGUF inspections.
+    let _ = std::fs::remove_dir_all(cache_root.join(".work"));
+    assert!(
+        walk_files(&cache_root.join("indexes/inspections/gguf")).is_empty(),
+        "ephemeral remote_preview build_model must not write orphaned indexes/inspections/gguf"
+    );
+
+    let snapshot = candidates
+        .snapshot(COMMUNITY, &commit('c'))
+        .await
+        .expect("community snapshot");
+
+    // 1. `hugging_face_target` uses virtual paths and matches cached identity.
+    let target_material = candidates
+        .hugging_face_target(&snapshot, vec![PathBuf::from("llama-Q8_0.gguf")], None)
+        .await
+        .expect("virtual hf target");
+    assert!(
+        !target_material.primary().exists(),
+        "virtual HF target path must not exist on disk: {:?}",
+        target_material.primary()
+    );
+    let q8_file = snapshot
+        .gguf_files
+        .iter()
+        .find(|f| f.path == Path::new("llama-Q8_0.gguf"))
+        .expect("q8 snapshot file");
+    let group = magnitude_service_models::candidate_files::GgufGroup {
+        files: vec![magnitude_service_models::candidate_files::CandidateGguf {
+            path: q8_file.path.clone(),
+            size_bytes: q8_file.size_bytes,
+        }],
+    };
+    let cached_id = candidates
+        .cached_hugging_face_identity(&snapshot, &group, None)
+        .await
+        .expect("cached hf identity");
+    assert_eq!(target_material.identity, cached_id);
+    let plain_assessed = candidates
+        .assess(&target_material, None, ModelMethod::Plain)
+        .await
+        .expect("assess virtual hf target");
+    assert!(matches!(plain_assessed.profile, ModelAssessment::Fits { .. }));
+
+    // 2. `hugging_face_drafter` uses virtual paths and pairs with virtual HF target.
+    let hf_drafter = candidates
+        .hugging_face_drafter(&snapshot, Path::new("dflash-draft.gguf"))
+        .await
+        .expect("virtual hf drafter");
+    assert!(
+        !hf_drafter.path.exists(),
+        "virtual HF drafter path must not exist on disk: {:?}",
+        hf_drafter.path
+    );
+    let hf_drafted = candidates
+        .assess(&target_material, Some(&hf_drafter), ModelMethod::DFlash)
+        .await
+        .expect("assess virtual hf target + virtual hf drafter");
+    assert!(matches!(hf_drafted.profile, ModelAssessment::Fits { .. }));
+
+    // 3. `drafter_material` uses in-memory `ReleaseBundleHeaders` (draft-only) when paired with a
+    //    virtual HF target, without materializing sparse files.
+    let curated_drafter = candidates
+        .drafter_material(catalog_model.configuration.bundle.clone())
+        .await
+        .expect("curated drafter material")
+        .expect("separate curated drafter");
+    assert!(
+        !curated_drafter.path.exists(),
+        "curated release drafter path must be virtual, not materialized on disk: {:?}",
+        curated_drafter.path
+    );
+    let curated_drafted = candidates
+        .assess(&target_material, Some(&curated_drafter), ModelMethod::DFlash)
+        .await
+        .expect("assess virtual hf target + in-memory curated drafter");
+    assert!(matches!(curated_drafted.profile, ModelAssessment::Fits { .. }));
+
+    // 4. `search_recommendation` (`recommended_version`) succeeds cleanly in both foreground and
+    // background (`IdleDrip`) modes and shares the same recommendation cache.
+    let recommended = candidates
+        .recommended_version(COMMUNITY.to_owned(), commit('c'), false)
+        .await;
+    assert!(
+        matches!(
+            recommended,
+            magnitude_service_models::SearchRecommendation::Version(_)
+        ),
+        "expected Version from search_recommendation, got {recommended:?}"
+    );
+    let background_recommended = candidates
+        .recommended_version(COMMUNITY.to_owned(), commit('c'), true)
+        .await;
+    assert_eq!(background_recommended, recommended);
+
+    // 5. `inspect_hugging_face` assesses all versions accurately.
+    let inspection = candidates
+        .inspect(CandidateInspectionRequest::HuggingFace {
+            repository: HuggingFaceRepositoryId::new(COMMUNITY.to_owned()).unwrap(),
+            revision: "main".to_owned(),
+        })
+        .await
+        .expect("inspect hugging face");
+    assert_eq!(inspection.versions.len(), 4);
+    assert!(matches!(
+        version(&inspection, "llama-Q8_0.gguf").assessment,
+        Some(ModelAssessment::Fits { .. })
+    ));
+
+    // 6. `drafters` on the HF candidate binds both the curated drafter and the companion HF drafter.
+    let drafter_list = candidates
+        .drafters(DrafterCandidatesRequest::Candidate {
+            candidate: hugging_face_candidate(COMMUNITY, 'c', "llama-Q8_0.gguf"),
+            other: None,
+        })
+        .await
+        .expect("drafter list for hf candidate");
+    assert!(
+        drafter_list.candidates.iter().any(|c| {
+            c.category == DrafterCategory::CuratedDrafter
+                && matches!(c.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "curated drafter must bind against virtual HF target"
+    );
+    assert!(
+        drafter_list.candidates.iter().any(|c| {
+            c.category == DrafterCategory::NextToModel
+                && matches!(c.verdict, DrafterVerdict::Bound { .. })
+        }),
+        "repository HF drafter must bind against virtual HF target"
+    );
+
+    // Final invariant: zero files/directories in cache/.work and zero orphaned GGUF inspections!
+    assert!(
+        !cache_root.join(".work").exists(),
+        "HF candidate assessment must never create cache/.work"
+    );
+    assert!(
+        walk_files(&cache_root.join("indexes/inspections/gguf")).is_empty(),
+        "HF candidate assessment must never write indexes/inspections/gguf"
+    );
 }

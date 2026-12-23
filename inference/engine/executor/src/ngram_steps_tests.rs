@@ -387,7 +387,11 @@ fn a_partial_banks_shared_graphs_read_each_layers_own_experts() {
 /// ([`Scores::assert_every_residency`]).
 #[test]
 fn a_partial_banks_general_routed_layers_score_as_resident() {
-    let mut definition = routed_fixture_definition(RoutedShape { layers: 12, experts: 128, selected: 8, hidden: 192, intermediate: 64 });
+    // 12 × 128 × (256 × 128 Q8_0) = 160.4 MB spans 2 CUDA 2 MiB VMM pool blocks
+    // (1024 granules / 107 MB each), so `Banked::Half` settles a true partial
+    // bank (~96/128 slots/layer on CUDA, ~64/128 on Metal) instead of collapsing
+    // to the 10-slot floor where 8-of-8 warm launches are combinatorially impossible.
+    let mut definition = routed_fixture_definition(RoutedShape { layers: 12, experts: 128, selected: 8, hidden: 256, intermediate: 128 });
     // `routed_fixture_definition` defaults to 16K context for planning tests;
     // this test runs a 2-token prompt and 32 decode steps, so 128 matches
     // `fixture_definition` and keeps the bank's floor below the model's weight.
@@ -475,7 +479,7 @@ fn front_pass(request: RequestId, rows: &crate::Rows, pending: TokenId, position
         tokens: rows.tokens(pending),
         position,
         conditioning: None,
-        demand: crate::batching::Demand::SELECT | crate::batching::Demand::FEATURES | demand,
+        demand: crate::batching::Demand::SELECT | crate::batching::Demand::DEVICE_FEATURES | demand,
         select: vec![greedy(position)],
         committed: 1,
         prime: None,
@@ -654,12 +658,14 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 let operation = front_pass(request, &rows, exact, 2 + index, crate::batching::Demand::NONE);
                 let (mut pending, next, claimed) = launched(&mut domain, bindings, &[operation], backend);
                 let pending = pending.pop().expect("one pass");
-                assert_eq!(
-                    claimed,
-                    queued == 1 && guesses.is_empty(),
-                    "{backend:?} pass {index}: whether it claims the queued pass"
+                // With `two_row_pricing() == None`, `at_chain_depths` queues a
+                // depth-0 plain continuation (`at_plain`: no chain, no
+                // `DEVICE_FEATURES`), so a chained `front_pass` orphans it and
+                // runs as submitted.
+                assert!(
+                    !claimed,
+                    "{backend:?} pass {index}: a chained pass orphans a plain-queued continuation"
                 );
-                claimed_passes += usize::from(claimed);
                 let Outcome::Forward { rows: results, guesses: chain } = pending.outcome().clone() else {
                     panic!("{backend:?}: a pass's outcome")
                 };
@@ -687,13 +693,54 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 two_row.guessed(chain);
                 bindings = next;
             }
+            // Follow with plain decode passes: with `two_row_pricing() == None`,
+            // `at_chain_depths` stripped the queued continuation to `at_plain`,
+            // so a matching plain pass claims the queued successor and emits the
+            // same tokens as unpipelined decode.
+            let mut tail = Vec::new();
+            for offset in 0..2 {
+                let position = 2 + DEPTHS.len() + offset;
+                let queued = domain.queued_steps();
+                if lookahead {
+                    assert!(queued <= 1, "{backend:?} plain tail {offset}: at most one pass queued");
+                } else {
+                    assert_eq!(queued, 0, "{backend:?} plain tail {offset}: no pass is queued");
+                }
+                let plain = Operation::Forward {
+                    request,
+                    kind: WorkKind::Decode,
+                    tokens: vec![exact],
+                    position,
+                    conditioning: None,
+                    demand: crate::batching::Demand::SELECT,
+                    select: vec![greedy(position)],
+                    committed: 1,
+                    prime: None,
+                    front: Vec::new(),
+                    chain: None,
+                };
+                let (mut pending, next, claimed) = launched(&mut domain, bindings, &[plain], backend);
+                let pending = pending.pop().expect("one plain pass");
+                assert_eq!(
+                    claimed,
+                    queued == 1,
+                    "{backend:?} plain tail {offset}: a plain pass claims the plain-queued successor"
+                );
+                claimed_passes += usize::from(claimed);
+                exact = TokenId(selected_token(pending.outcome(), backend));
+                domain
+                    .reconcile(pending, PhysicalDecision::rows(1))
+                    .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+                tail.push(exact);
+                bindings = next;
+            }
             if lookahead {
                 assert!(
                     queued_passes >= DEPTHS.len() - 3,
                     "{backend:?}: lookahead queued most passes ({queued_passes}/{})",
                     DEPTHS.len() - 1
                 );
-                assert!(claimed_passes > 0, "{backend:?}: at least one exact-only pass claimed its queued successor");
+                assert!(claimed_passes > 0, "{backend:?}: at least one plain pass claimed its queued successor");
             }
             // The guesses the verdicts judged and those that stood, by kind
             // and by depth.
@@ -729,7 +776,7 @@ fn pipelined_two_row_passes_claim_their_successors_and_emit_their_unpipelined_to
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert_eq!(verdicts(&domain), (judged, stood, judged_at, stood_at), "{backend:?}: each verdict judged its own pass");
-            passes
+            (passes, tail)
         };
         assert_eq!(passes(true), passes(false), "{backend:?}: pipelined passes run and emit as the same passes unpipelined");
     }
@@ -1150,17 +1197,38 @@ fn scores(
 /// small for a link at their own bytes to lose to a handshake.
 fn test_measures(domain: &ExecutorDomain, pricing: &Pricing) -> crate::LoadMeasures {
     use crate::assessment::Priced;
-    use magnitude_cost_model::{ExpertLines, HostLines};
+    use magnitude_cost_model::{ExpertLines, HostLines, ReadLine};
     let reference = ExpertLines::reference(ExpertLines::REFERENCE_RECORD);
+    let bank_lines = domain.expert_bank_lines().expect("a sited load has a bank");
     let lines = Priced::Measured(
-        domain
-            .expert_bank_lines()
-            .expect("a sited load has a bank")
+        bank_lines
             .iter()
             .map(|bank| ExpertLines { host: HostLines { record_bytes: bank.record_bytes, ..reference.host }, ..reference })
             .collect(),
     );
-    pricing.measures(lines, Priced::Pending(crate::assessment::PendingPrices::standing(crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required))))
+    let mut measures = pricing.measures(lines, Priced::Pending(crate::assessment::PendingPrices::standing(crate::assessment::PointRequest::Costs(crate::assessment::CostWalk::Required))));
+    // Also price `tier_copy` at the same 86 µs reference link transfer time
+    // scaled to the fixture's record bytes so `decode_dma_lines` does not
+    // undercut `reference.gpu.link` (keeping the CPU site serving misses) while
+    // `LinkMover` runs real `HostTier -> VRAM` promotions during `scores(...)`.
+    if let (Some(experts), Some(first)) = (measures.experts.as_mut(), bank_lines.first()) {
+        let transfer = ReadLine::new(
+            0.0,
+            reference.gpu.link.weights.get() * 1e-9 / first.record_bytes.max(1) as f64,
+        )
+        .expect("reference tier copy line is valid");
+        experts.tier_copy = Priced::Measured(Some(crate::assessment::TierCopyCosts {
+            blocks: 1,
+            whole_seconds: 1e-3,
+            stall_share: 0.0,
+            transfer,
+            back: transfer,
+            concurrent_host_byte_seconds: None,
+            concurrent_dma_byte_seconds: None,
+            routed_zerocopy_byte_seconds: None,
+        }));
+    }
+    measures
 }
 
 /// The token a step's last row selected.
@@ -1882,8 +1950,18 @@ fn shrunk_bank_scores_as_resident(
                 match domain.shrink_expert_bank_to(&mut bindings, crate::BankHolding::Experts, to, wake).unwrap() {
                     crate::BankStep::Begun(_) => {
                         shrinks += 1;
-                        first_shrink.get_or_insert((steps.len() as u64, domain.resident_decodes()));
                         while domain.advance_expert_bank(crate::CompletionWake::new(|| {})).unwrap().is_none() {}
+                        // On `Placer::Bank` (Metal), a whole bank holds
+                        // `group_tier_reserve` unoccupied `Host::Ready` records
+                        // alongside every home expert, so an initial 1-slot
+                        // shrink may trim only reserve records while all layers
+                        // remain resident at home (`whole_bank_resident()`).
+                        // Record the transition once a shrink actually drops
+                        // whole-bank residency; no step after that may run the
+                        // resident forms.
+                        if !domain.whole_bank_resident() {
+                            first_shrink.get_or_insert((steps.len() as u64, domain.resident_decodes()));
+                        }
                         let priced = domain.expert_costs().map(|costs| costs.slots as u64);
                         assert_eq!(priced, domain.expert_bank_slots(), "{test}: the record counts misses at the bank's slots");
                     }
@@ -2049,19 +2127,22 @@ fn chained_prompts_at_pass(
     }
     let mut steps = Vec::new();
     let mut selected = Vec::new();
+    let stride = domain.prompt_group_places().get();
     for &request in &requests {
         for chunk in 0..chunks {
-            // A chain opens at every capacity-th chunk, of the chunks
-            // planned behind it; its holder claims the rest.
-            let opens = chunk % chain_capacity == 0;
+            // A chain opens at every `stride`-th chunk (`prompt_group_places`,
+            // which is 1 for a whole-resident elastic bank and
+            // `min(chain_capacity, pass)` otherwise), of the chunks planned
+            // behind it; its holder claims the rest.
+            let opens = chunk % stride == 0;
             if opens {
                 domain.plan_successors(
-                    (chunk + 1..chunks.min(chunk + chain_capacity))
+                    (chunk + 1..chunks.min(chunk + stride))
                         .map(|next| prompt_chunk(request, next, chunks, rows))
                         .collect(),
                 );
             }
-            if chain_capacity > 1 {
+            if stride > 1 {
                 assert_eq!(domain.chain_holder().is_some(), !opens);
             }
             let (outcome, returned) = run(
@@ -2153,6 +2234,12 @@ fn a_chain_of_prompt_chunks_equals_its_chunks_one_step_at_a_time() {
         return;
     }
     let (directory, definition, package) = fixture("chain-steps");
+    let mut long = (*definition).clone();
+    long.decoder.context_limit = long
+        .decoder
+        .context_limit
+        .max((4 * CHUNK_ROWS + 2).next_power_of_two() as u64);
+    let definition = Rc::new(long);
     for (requests, chunks) in [(1, 2), (1, 4), (3, 4)] {
         let prompts = Prompts {
             requests,
@@ -3583,7 +3670,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             // Start a Host growth: Host waits, but Bank does NOT wait and can
             // begin an Experts VRAM growth concurrently.
             assert_eq!(
-                served.grow(&tier_ledgers, crate::BankHolding::Host, 2, wake()).unwrap(),
+                served.grow(&tier_ledgers, crate::BankHolding::Host, 2, crate::domain::GrowthMode::Serving, wake()).unwrap(),
                 crate::domain::BankStep::Begun(BankTier::Host),
             );
             assert!(served.growth_waits(BankTier::Host).unwrap());
@@ -3593,7 +3680,7 @@ fn cpu_loads_whole_and_tier_placed_expert_banks() {
             );
             let target_slots = bank.slots() + 2;
             assert_eq!(
-                served.grow(&tier_ledgers, crate::BankHolding::Experts, target_slots, wake()).unwrap(),
+                served.grow(&tier_ledgers, crate::BankHolding::Experts, target_slots, crate::domain::GrowthMode::Serving, wake()).unwrap(),
                 crate::domain::BankStep::Begun(BankTier::Bank),
                 "Experts VRAM growth must begin while Host growth is running"
             );

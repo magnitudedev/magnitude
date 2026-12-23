@@ -60,13 +60,31 @@ fn routed_select_select<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: 
     let scores = seismic::cpu::tensor::floats(scores, e);
     let order = ranked::indices(order, e);
     // SAFETY: the logits launch wrote every row before this launch.
-    scores.copy_from_slice(unsafe { cx.scratch_logits().slice::<f32>(4 * row * e, e) });
-    select::scores(cx.arg_score(), scores);
+    let logits = unsafe { cx.scratch_logits().slice::<f32>(4 * row * e, e) };
+    scores.copy_from_slice(logits);
+    let score = cx.arg_score();
+    select::scores(score, scores);
     // SAFETY: each work item writes its own row of the routes and weights.
     let (routes, mut weights) = unsafe { (cx.arg_routes().row_mut([row, 0]), cx.arg_weights().row_mut([row, 0])) };
+    let use_media = cx.dim_mb() != 0 && cx.arg_media_mask().get([row]) != 0;
     let bias = cx.arg_bias();
+    let media_bias = cx.arg_media_bias();
+    let rank_values: &[f32] = if score == select::SIGMOID_LOGIT_BIAS { logits } else { &*scores };
     weights.compute(|weights| {
-        select::top_k(scores, |expert| bias.get([expert]), order, routes, weights);
+        select::top_k(
+            rank_values,
+            scores,
+            |expert| {
+                if use_media {
+                    media_bias.get([expert])
+                } else {
+                    bias.get([expert])
+                }
+            },
+            order,
+            routes,
+            weights,
+        );
         let denominator = weights.iter().sum::<f32>();
         let (normalization, epsilon, scale) =
             (cx.arg_normalization(), cx.arg_normalization_epsilon(), cx.arg_scale());

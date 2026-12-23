@@ -55,7 +55,7 @@ pub struct MetalExecution {
 /// One native command owns the exact host-written input that remains readable
 /// until completion. The same range supplies the encoder's binding below.
 struct PendingCommand {
-    command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    command: crate::device::CommittedCommand,
     words: WordTableRead,
 }
 
@@ -240,11 +240,11 @@ impl MetalSubmission {
         command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         words: WordTableRead,
     ) {
-        // All fallible command/encoder formation is already finished. Retain
-        // the input before the infallible native commit; no uncommitted command
-        // can reach a normal failure path between registration and commit.
+        // All fallible command/encoder formation is already finished. Route
+        // through the device's FIFO commit queue so planned work stays strictly
+        // ordered behind any host-held direct command buffers.
+        let command = self.device.submit_command(command, Vec::new(), None);
         self.pending.push(PendingCommand { command, words });
-        crate::pooled(|| self.pending.last().unwrap().command.commit());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -446,11 +446,16 @@ impl MetalSubmission {
 
 fn complete_command(
     device: &MetalDevice,
-    command: &ProtocolObject<dyn MTLCommandBuffer>,
+    command: &crate::device::CommittedCommand,
 ) -> Result<(), ExecutionError> {
+    if !device.wait_command_committed(command) {
+        return Err(ExecutionError::SynchronizationFailed(
+            "Metal command queue closed for process exit".into(),
+        ));
+    }
     crate::pooled(|| {
-        command.waitUntilCompleted();
-        if let Some(error) = command.error() {
+        command.raw().waitUntilCompleted();
+        if let Some(error) = command.raw().error() {
             Err(device
                 .handle()
                 .command_buffer_error(&error, ExecutionError::SynchronizationFailed))

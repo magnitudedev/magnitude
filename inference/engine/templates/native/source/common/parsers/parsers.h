@@ -17,11 +17,17 @@
 
 using json = common_json;
 
-// iterate over the function tools of an OpenAI-style tools array
-void foreach_function(const json & tools, const std::function<void(const json &)> & fn);
+// Whether a JSON Schema response format was supplied (including an empty `{}` schema,
+// which is a valid JSON Schema matching any JSON value).
+inline bool has_json_schema(const autoparser::generation_params & inputs) {
+    return inputs.json_schema.is_object();
+}
 
-// iterate over the parameters of a function tool, with the document that owns them
-void foreach_parameter(const json & function, const std::function<void(const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn);
+// iterate over the function tools of an OpenAI-style tools array, passing each tool with its index in the array
+void foreach_function(const json & tools, const std::function<void(size_t, const json &)> & fn);
+
+// iterate over the parameters of a function tool, passing each parameter with its index and the document that owns it
+void foreach_parameter(const json & function, const std::function<void(size_t, const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn);
 
 // render a template; the override arguments let a parser feed in messages, tools or context it has rewritten
 std::string common_chat_template_direct_apply_impl(
@@ -43,6 +49,18 @@ common_chat_rendered_prompt common_chat_template_render_prompt(
     const std::optional<json> & messages_override = std::nullopt,
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
+
+// Convert typed `media_marker` parts in `user` and `tool` array content into
+// `{"type": "image"}`, render the template, and rewrite each template-emitted
+// `img_placeholder` back to the caller's marker (masking any literal
+// `img_placeholder` in message or tool strings so it remains verbatim).
+common_chat_rendered_prompt common_chat_render_with_image_markers(
+    const common_chat_template & tmpl,
+    const autoparser::generation_params & inputs,
+    json adjusted_messages,
+    const std::string & img_placeholder,
+    const std::optional<json> & additional_context = std::nullopt,
+    bool render_generation_prompt = true);
 
 // Build or reuse the cached PEG parser, GBNF grammar, and recorded relaxations/diagnostics
 // for `tmpl` when all parser- and grammar-affecting inputs match.

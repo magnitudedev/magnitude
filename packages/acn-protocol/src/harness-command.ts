@@ -1,5 +1,5 @@
 import { Brand, Option, Schema } from "effect"
-import type { ProviderModelId } from "@magnitudedev/ai/provider/model"
+import type { ProviderModelId } from "./schemas/model-ids"
 import type { HarnessId } from "./schemas/harness-connections"
 
 /** Commands are pasted into a POSIX shell on macOS/Linux or PowerShell on Windows. */
@@ -47,7 +47,7 @@ const installationUrls: Record<Brand.Brand.Unbranded<HarnessId>, string> = {
   openclaw: "https://docs.openclaw.ai/install",
   codex: "https://developers.openai.com/codex/cli",
   "claude-code": "https://code.claude.com/docs/en/overview",
-  "oh-my-pi": "https://github.com/can1357/oh-my-pi#installation",
+  "oh-my-pi": "https://github.com/can1357/oh-my-pi#install",
   cline: "https://docs.cline.bot/getting-started/installing-cline",
 }
 

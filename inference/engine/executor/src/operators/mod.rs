@@ -415,8 +415,12 @@ fn exit_site_weights<'a>(
     scope: WeightScope,
     weights: &mut Vec<(WeightRole, &'a WeightDescriptor)>,
 ) {
-    if let ExitSite::Own(site) = &exit.site {
-        low_rank_weights(site, scope, weights);
+    match &exit.site {
+        ExitSite::Own(site) => low_rank_weights(site, scope, weights),
+        ExitSite::Static { read } => {
+            weights.push((role(scope, WeightKind::HyperConnectionRead), read));
+        }
+        ExitSite::PreviousSite | ExitSite::Mean => {}
     }
     if let Some(norm) = &exit.norm {
         weights.push((role(scope, WeightKind::OutputNorm), &norm.weight));
@@ -424,8 +428,9 @@ fn exit_site_weights<'a>(
 }
 
 /// What a sublayer reads through its hyper-connection input, in the forms
-/// the block graphs run: a low-rank site, unnormalized after its mix; or a
-/// Sinkhorn site, whose input row the sublayer's norm normalizes.
+/// the block graphs run: a low-rank site, unnormalized after its mix; a
+/// Sinkhorn site or a static wide-residual site, whose input row the
+/// sublayer's norm normalizes.
 fn mix_source(input: &HyperConnectionInput) -> Result<SublayerSource<'_>, PlanError> {
     match input {
         HyperConnectionInput {
@@ -444,6 +449,14 @@ fn mix_source(input: &HyperConnectionInput) -> Result<SublayerSource<'_>, PlanEr
             site: HyperConnectionWeights::Sinkhorn(_),
             norm: None,
         } => Err(PlanError::Unsupported("an unnormalized Sinkhorn hyper-connection input")),
+        HyperConnectionInput {
+            site: HyperConnectionWeights::Static(_),
+            norm: Some(norm),
+        } => Ok(SublayerSource::Static(norm)),
+        HyperConnectionInput {
+            site: HyperConnectionWeights::Static(_),
+            norm: None,
+        } => Err(PlanError::Unsupported("an unnormalized static hyper-connection input")),
     }
 }
 
@@ -472,6 +485,9 @@ pub(crate) enum ExitMix<'a> {
     Previous(&'a RmsNorm),
     /// The streams' mean, which the readout normalizes by `norm`.
     Mean(&'a RmsNorm),
+    /// A static wide-residual read vector (`stream_read_static` with `W = 0`),
+    /// which the readout normalizes by `norm`.
+    Static(&'a RmsNorm),
 }
 
 impl ExitMix<'_> {
@@ -501,6 +517,14 @@ impl ExitMix<'_> {
                 site: ExitSite::Mean,
                 norm: None,
             } => Err(PlanError::Unsupported("an unnormalized mean hyper-connection exit")),
+            HyperConnectionExit {
+                site: ExitSite::Static { .. },
+                norm: Some(norm),
+            } => Ok(ExitMix::Static(norm)),
+            HyperConnectionExit {
+                site: ExitSite::Static { .. },
+                norm: None,
+            } => Err(PlanError::Unsupported("an unnormalized static hyper-connection exit")),
         }
     }
 
@@ -508,7 +532,7 @@ impl ExitMix<'_> {
     pub(crate) fn epsilon(&self) -> f64 {
         match self {
             Self::Own(site) => site.norm.epsilon,
-            Self::Previous(norm) | Self::Mean(norm) => norm.epsilon,
+            Self::Previous(norm) | Self::Mean(norm) | Self::Static(norm) => norm.epsilon,
         }
     }
 }
@@ -952,6 +976,11 @@ pub(crate) fn hyper_connection_weights<'a>(
             (role(scope, WeightKind::HyperConnectionBase), &site.base),
             (role(scope, WeightKind::HyperConnectionScale), &site.scale),
         ]),
+        HyperConnectionWeights::Static(site) => weights.extend([
+            (role(scope, WeightKind::HyperConnectionRead), &site.read),
+            (role(scope, WeightKind::HyperConnectionWrite), &site.write),
+            (role(scope, WeightKind::HyperConnectionMix), &site.mix),
+        ]),
     }
 }
 
@@ -1034,6 +1063,7 @@ pub(crate) fn is_fixed_dense_role(kind: WeightKind) -> bool {
             | WeightKind::StateSpaceSkip
             | WeightKind::StateSpaceNorm
             | WeightKind::RouterSelectionBias
+            | WeightKind::RouterMediaSelectionBias
             | WeightKind::ExpertScale
             | WeightKind::SharedRouter
             | WeightKind::ConvolutionBase
@@ -1047,10 +1077,14 @@ pub(crate) fn is_fixed_dense_role(kind: WeightKind) -> bool {
             | WeightKind::DraftContextKeyNorm
             | WeightKind::MarkovRnnBias
             | WeightKind::MarkovHiddenOutBias
-            // `stream_mix_sinkhorn` projects and mixes in F32.
+            // `stream_mix_sinkhorn` and `stream_read_static` read/mix in F32.
             | WeightKind::HyperConnectionFunction
             | WeightKind::HyperConnectionBase
             | WeightKind::HyperConnectionScale
+            | WeightKind::HyperConnectionRead
+            | WeightKind::HyperConnectionWrite
+            | WeightKind::HyperConnectionMix
+            | WeightKind::ShortcutStreamRead
             // `vision_attention` reads its head norms in F32, `vision_pool`
             // reads LayerScale gammas in F32, and `vision_clamp` and
             // `vision_linear` a clippable linear's bounds.
@@ -1059,6 +1093,9 @@ pub(crate) fn is_fixed_dense_role(kind: WeightKind) -> bool {
                     | VisionWeight::KeyNorm
                     | VisionWeight::OperatorLayerScale
                     | VisionWeight::FeedForwardLayerScale
+                    | VisionWeight::FeatureStart
+                    | VisionWeight::FeatureRowEnd
+                    | VisionWeight::FeatureEnd
                     | VisionWeight::Linear {
                         part: magnitude_family_contracts::LinearPart::InputMinimum
                             | magnitude_family_contracts::LinearPart::InputMaximum
@@ -1153,6 +1190,7 @@ pub(crate) enum SublayerSource<'a> {
     Norm(&'a RmsNorm),
     Mix(&'a LowRankGatedSite),
     Sinkhorn(&'a RmsNorm),
+    Static(&'a RmsNorm),
     BlockAttention(&'a BlockAttentionInput),
 }
 
@@ -1160,7 +1198,7 @@ impl SublayerSource<'_> {
     /// The epsilon of the source's norm.
     pub fn epsilon(&self) -> f64 {
         match self {
-            Self::Norm(norm) | Self::Sinkhorn(norm) => norm.epsilon,
+            Self::Norm(norm) | Self::Sinkhorn(norm) | Self::Static(norm) => norm.epsilon,
             Self::Mix(mix) => mix.norm.epsilon,
             Self::BlockAttention(input) => input.norm.epsilon(),
         }
@@ -1374,8 +1412,14 @@ pub(crate) fn admit(definition: &ModelDefinition, head: bool) -> Result<(), Plan
         ExitNorm::BlockAttention { norm, .. } => norm.epsilon,
         ExitNorm::HyperConnectionHead(exit) => match ExitMix::of(exit)? {
             // The streams' collapse is a Sinkhorn streams' entry.
-            ExitMix::Mean(_) if streams.is_some_and(|streams| streams.sinkhorn().is_none()) => {
+            ExitMix::Mean(_) if streams.is_some_and(|streams| streams.low_rank().is_some()) => {
                 return Err(PlanError::Unsupported("a mean exit over low-rank hyper-connection streams"));
+            }
+            ExitMix::Mean(_) if streams.is_some_and(|streams| streams.sinkhorn().is_none()) => {
+                return Err(PlanError::Unsupported("a mean exit over non-Sinkhorn hyper-connection streams"));
+            }
+            ExitMix::Static(_) if streams.is_some_and(|streams| streams.static_mix().is_none()) => {
+                return Err(PlanError::Unsupported("a static exit over non-static hyper-connection streams"));
             }
             exit => exit.epsilon(),
         },
@@ -1648,6 +1692,7 @@ pub(crate) fn feed_forward_slot(
     lookup: impl Fn(WeightScope, WeightKind) -> Result<Element, PlanError>,
     scalable: impl Fn(WeightScope, WeightKind) -> Result<crate::ScalableWeight, PlanError>,
     activation: Element,
+    vision: bool,
 ) -> Result<crate::FeedForwardProgramSlot, PlanError> {
     use crate::FeedForwardProgramSlot as Slot;
     let local = |kind| match sublayer.input {
@@ -1674,6 +1719,7 @@ pub(crate) fn feed_forward_slot(
             local,
             local_scalable,
             activation,
+            vision,
         )?),
         FeedForward::Parallel(branches) => {
             let WeightScope::TargetSublayer(index) = scope else {
@@ -1746,8 +1792,10 @@ pub(crate) fn paired_block(block: &Block) -> Result<PairedBlock<'_>, PlanError> 
     // and join their output through it (`attention_output`'s `Join`); the
     // state-space and short-convolution kernels read only the normalized
     // residual row.
-    if matches!(mixer_input, SublayerSource::Sinkhorn(_) | SublayerSource::Mix(_))
-        && matches!(mixer_op, Mixer::StateSpace(_) | Mixer::ShortConv(_))
+    if matches!(
+        mixer_input,
+        SublayerSource::Sinkhorn(_) | SublayerSource::Static(_) | SublayerSource::Mix(_)
+    ) && matches!(mixer_op, Mixer::StateSpace(_) | Mixer::ShortConv(_))
     {
         return Err(PlanError::Unsupported(
             "a hyper-connection input to a state-space or short-convolution mixer",
@@ -1793,13 +1841,13 @@ pub(crate) fn paired_block(block: &Block) -> Result<PairedBlock<'_>, PlanError> 
             // The dense and general routed forms read a Sinkhorn site's
             // input row and join their branch through the site
             // (`BlockSublayers::sinkhorn_branch`).
-            if matches!(input, SublayerSource::Sinkhorn(_))
+            if matches!(input, SublayerSource::Sinkhorn(_) | SublayerSource::Static(_))
                 && (!matches!(op, FeedForward::Dense(_) | FeedForward::GeneralRouted(_))
                     || !joins(&feed_forward.output))
             {
                 return Err(PlanError::Unsupported(
-                    "a Sinkhorn hyper-connection input to a feed-forward other than a joined dense \
-                     or general routed form",
+                    "a Sinkhorn or static hyper-connection input to a feed-forward other than a \
+                     joined dense or general routed form",
                 ));
             }
             Ok(FeedForwardSublayer {

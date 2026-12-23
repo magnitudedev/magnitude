@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
-import { harnessCommandExecutor, resolveHarnessEnvironment } from "./shell-env"
+import { envVar, harnessCommandExecutor, resolveHarnessEnvironment } from "./shell-env"
 
 const fixture = async (source: string, test: (shell: string, root: string) => Promise<void>) => {
   const root = await mkdtemp(join(tmpdir(), "magnitude-shell-env-"))
@@ -89,4 +89,27 @@ describe("harness environment", () => {
       expect(alive(Number(await readFile(file, "utf8")))).toBe(false)
     },
   ))
+})
+
+describe("envVar", () => {
+  it("matches environment variable names case-insensitively on Windows", () => {
+    const copied = {
+      Path: "C:\\Tools;C:\\Windows\\System32",
+      LocalAppData: "C:\\Users\\Ada\\AppData\\Local",
+      "programfiles(x86)": "C:\\Program Files (x86)",
+      PATH: undefined,
+    }
+    expect(envVar(copied, "PATH", "win32")).toBe("C:\\Tools;C:\\Windows\\System32")
+    expect(envVar(copied, "LOCALAPPDATA", "win32")).toBe("C:\\Users\\Ada\\AppData\\Local")
+    expect(envVar(copied, "ProgramFiles(x86)", "win32")).toBe("C:\\Program Files (x86)")
+    expect(envVar(copied, "toString", "win32")).toBeUndefined()
+  })
+
+  it("matches environment variable names with exact case on POSIX", () => {
+    const copied = { Path: "/custom/bin", LocalAppData: "/local" }
+    expect(envVar(copied, "PATH", "darwin")).toBeUndefined()
+    expect(envVar(copied, "LOCALAPPDATA", "linux")).toBeUndefined()
+    expect(envVar(copied, "Path", "linux")).toBe("/custom/bin")
+    expect(envVar(copied, "toString", "darwin")).toBeUndefined()
+  })
 })

@@ -20,7 +20,7 @@ pub use family::Gemma4Family;
 pub use projector::describe_projector;
 
 use magnitude_artifacts::{
-    gguf::{Directory, Value},
+    gguf::{Directory, Encoding, Value},
     Package, PackageIdentity,
 };
 use magnitude_family_common::{rotary, HeaderError, Metadata, Tensors};
@@ -33,7 +33,7 @@ use magnitude_family_contracts::{
     ProjectedRows, RowProducer, RowRounding, TokenDomain,
     Operator, OutputForm, OutputProjection, PerLayerEntry, PerLayerInput,
     QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
-    RouteNormalization, RoutedFfn, Router, RouterInput,
+    RouteNormalization, RoutedFfn, Router, RouterBiasSpace, RouterInput,
     ScoreFunction, Sublayer, SublayerIndex,
     UnweightedRms, ValueNorm, ValueSource, WeightDescriptor,
 };
@@ -527,22 +527,32 @@ fn dense(b: &mut Tensors, p: &str, hidden: u64, intermediate: u64) -> Result<Ope
 
 /// The routed experts of the layer at `p`: a softmax router over
 /// `RMS(residual)·scale/√D` choosing the top experts with renormalized
-/// weights, each expert's fused gate‖up split by rows, and a per-expert output
-/// scale.
+/// weights, each expert's gate and up (stored fused as gate‖up, split by
+/// rows, or as two stacks), and a per-expert output scale.
 fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<Operator, Error> {
     let hidden = shape.hidden;
     let fused = format!("{p}ffn_gate_up_exps.weight");
-    let fused_shape = [experts.count, product(&[2, experts.intermediate])?, hidden];
-    let fused = b.bind(&fused, &fused_shape)?;
+    let (gate, up) = if b.contains(&fused) {
+        let fused_shape = [experts.count, product(&[2, experts.intermediate])?, hidden];
+        let fused = b.bind(&fused, &fused_shape)?;
+        let rows = |start| {
+            fused
+                .slice_rows(start, experts.intermediate)
+                .map_err(|error| Error::invalid(error.to_string()))
+        };
+        (rows(0)?, rows(experts.intermediate)?)
+    } else {
+        let stacked = [experts.count, experts.intermediate, hidden];
+        (
+            b.bind(&format!("{p}ffn_gate_exps.weight"), &stacked)?,
+            b.bind(&format!("{p}ffn_up_exps.weight"), &stacked)?,
+        )
+    };
     let expert_up = FeedForwardUp::Gated {
         activation: ActivationFunction::GeluTanh,
         limit: None,
-        gate: fused
-            .slice_rows(0, experts.intermediate)
-            .map_err(|error| Error::invalid(error.to_string()))?,
-        up: fused
-            .slice_rows(experts.intermediate, experts.intermediate)
-            .map_err(|error| Error::invalid(error.to_string()))?,
+        gate,
+        up,
     };
     // Bind architectural `.scale` tensors before their `.weight` counterparts
     // so `Tensors::companion_scale` treats them as model parameters rather than
@@ -554,7 +564,11 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             factor: 1.0 / (hidden as f64).sqrt(),
         }],
     )?;
-    let expert_scale = b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?;
+    let down = format!("{p}ffn_down_exps.weight");
+    let expert_scale = match b.encoding(&down)? {
+        Encoding::Nvfp4 => None,
+        _ => Some(b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?),
+    };
     Ok(Operator::RoutedFfn(Box::new(RoutedFfn {
         experts: experts.count,
         selected: experts.selected,
@@ -563,7 +577,10 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             weight: b.bind(&format!("{p}ffn_gate_inp.weight"), &[experts.count, hidden])?,
             input: RouterInput::Residual(shape.rms(router_input)),
             score: ScoreFunction::Softmax,
-            selection: ExpertSelection::TopK { bias: None },
+            selection: ExpertSelection::TopK {
+                bias: None,
+                bias_space: RouterBiasSpace::Score,
+            },
             media_bias: None,
             // The released router divides the selected probabilities by
             // their plain sum.
@@ -571,14 +588,12 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             scale: 1.0,
         },
         expert_up,
-        expert_down: b.bind(
-            &format!("{p}ffn_down_exps.weight"),
-            &[experts.count, hidden, experts.intermediate],
-        )?,
-        expert_scale: Some(expert_scale),
+        expert_down: b.bind(&down, &[experts.count, hidden, experts.intermediate])?,
+        expert_scale,
         expert_output_norm: None,
         input_basis: None,
         latent: None,
         shared: None,
+        routed_input: None,
     })))
 }

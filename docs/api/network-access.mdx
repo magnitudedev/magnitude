@@ -3,7 +3,7 @@ title: "Network access"
 description: "Connect to Magnitude over your network or an SSH tunnel."
 ---
 
-By default the API is available only on the computer running Magnitude. Network access makes the inference API available to other devices on your network. The Magnitude app itself stays local to the computer running Magnitude (or reachable through an [SSH tunnel](#ssh-tunnel)); in [Docker](/installation/docker), the container also serves the browser app with the container's network key.
+By default the API is available only on the computer running Magnitude. Network access makes the inference API available to other devices on your network. By default the Magnitude web interface stays local to the computer running Magnitude (or reachable through an [SSH tunnel](#ssh-tunnel)); you can opt in to serving it remotely with **Remote web interface** (`network.remoteApp`), signed in with your network API key. In [Docker](/installation/docker), the container always serves the browser app with the container's network key.
 
 To set up a dedicated machine that serves other computers, install the [CLI only](/installation/cli-only) on it.
 
@@ -45,15 +45,42 @@ Select that address in Settings or use it as `network.bind`. Use `http://ADDRESS
 
 ## Open the app from another device
 
-On a computer running Magnitude directly, network access exposes only the inference endpoints (`/inference/v1` and `/inference/anthropic`), not the browser app or application control. To open the Magnitude app from another computer, use an [SSH tunnel](#ssh-tunnel).
+By default on a computer running Magnitude directly, network access exposes only the inference endpoints (`/inference/v1` and `/inference/anthropic`), not the browser app or application control. You can either use an [SSH tunnel](#ssh-tunnel), or opt in to serving the web interface over the network:
 
-When Magnitude runs in [Docker](/installation/docker), open `http://ADDRESS:10100` in a browser and sign in with the container's **network key**. In a container, that key authorizes both inference and the container's browser app: download and load models, chat, watch usage, and copy agent setup prompts.
+1. In **Settings → Network** (with **Network access** on), turn on **Remote web interface** — or set `"remoteApp": true` under `network` in `config.json`.
+2. Bind **Address** to a private network interface such as your Tailscale IP (`100.x.y.z`) rather than **All interfaces**.
+3. Restart Magnitude, then open `http://ADDRESS:10100` (or your Tailscale MagicDNS name `http://HOST.ts.net:10100`) in a browser and sign in with your **API key**.
 
+In [Docker](/installation/docker), the browser app is always enabled on `:10100` with the container's **network key**.
+
+Anyone with the network API key can sign in to the remote web interface to download and load models, chat, watch usage, and copy agent setup prompts. Host-level controls (network access settings, automatic updates, launch at login, and GPU selection) remain restricted to the machine running Magnitude.
+
+- Remote web sign-in always requires `network.apiKey`, even if `network.requireApiKey` is `false` for inference.
 - A signed-in browser stays signed in until it goes 30 days unused. **Settings → About → Sign out** ends it sooner.
-- Browsers stay signed in when the container restarts, and sign out if `MAGNITUDE_NETWORK_KEY` changes.
+- Browsers stay signed in when Magnitude restarts, and sign out if `network.apiKey` (or `MAGNITUDE_NETWORK_KEY`) changes.
 - After five wrong keys, each further attempt waits longer, up to one minute.
 
-The connection is plain HTTP. Use it on a network you trust or a private network such as Tailscale, or put an HTTPS reverse proxy in front of Magnitude and add its name to [`network.allowedHosts`](#custom-hostnames).
+The connection is plain HTTP unless you [serve it over HTTPS](#https). Without HTTPS, use it on a network you trust or a private network such as Tailscale, or put an HTTPS reverse proxy (such as Tailscale Serve) in front of Magnitude and add its name to [`network.allowedHosts`](#custom-hostnames) if it is not a `.ts.net` name.
+
+## HTTPS
+
+Magnitude can serve the network address over HTTPS with your own certificate. Add `tls` under `network` in `config.json` with the paths of PEM files of the certificate (with its chain) and its private key, readable by the account running Magnitude:
+
+```json
+{
+  "network": {
+    "enabled": true,
+    "bind": "192.168.1.20",
+    "apiKey": "YOUR_LONG_RANDOM_KEY",
+    "tls": { "certificate": "/path/to/cert.pem", "key": "/path/to/key.pem" }
+  }
+}
+```
+
+- `bind` must be one IP address of this computer other than loopback. Apps on this computer keep using plain HTTP on `127.0.0.1`, so HTTPS gets a listener of its own.
+- Other devices use `https://ADDRESS:10100` and must trust the certificate's issuer. The certificate must name `ADDRESS`, or a name listed in [`network.allowedHosts`](#custom-hostnames).
+- If `bind` is missing, or the files cannot be read or do not match, Magnitude serves this computer only and **Settings → Network** shows the reason.
+- Restart Magnitude after replacing the files.
 
 ## SSH tunnel
 

@@ -547,3 +547,157 @@ fn stores_alias_tail_stage_shares_one_backing_and_excludes_present() {
 
     changes.change(|_| drop((claim, stores, backing)));
 }
+
+/// Issue #529 regression: when multi-group growth claims a new slot for group 0
+/// (allocating a new block in the shared pool) and group 1 hits a capacity
+/// refusal, `grow_by_slots` rolls back group 0 cleanly without panicking,
+/// restores `present()` / `charged()`, and returns the freshly emptied block.
+#[test]
+fn grow_by_slots_rollback_on_multi_group_refusal_unclaims_and_returns_empty_block() {
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let regions = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![64] }];
+    let layout = seismic::SlabLayout::for_regions(1, 8, &regions).unwrap();
+    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+    let block_bytes = granule;
+    let block_size = seismic::BlockSize { bytes: block_bytes, held: block_bytes, absent: granule };
+
+    let scope = crate::memory::ledger::Ledgers::strict();
+    let _owner = scope.changes().own();
+    let changes = scope.changes().clone();
+    let tally = Arc::new(seismic::memory::Tally::unbounded(seismic::StoreIdentity::HostRam));
+    let pool_charges = seismic::PoolCharges::one(&device.charges_in(
+        seismic::Contract::Shared,
+        tally.clone(),
+    ));
+    let charges = seismic::Charges::tally(&device);
+    let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, block_bytes).unwrap();
+    let opened_held = tally.held();
+    let store0 = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
+    let store1 = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
+    let stores = Arc::new(Stores::new(
+        vec![(pool.clone(), block_size)],
+        vec![0, 0],
+        vec![(store0, 0, vec![64]), (store1, 0, vec![64])],
+    ));
+
+    // Claim slot 1 across both groups (2 blocks) and measure the exact
+    // host-page-rounded block charge.
+    changes.change(|_| {
+        assert_eq!(stores.claim_to(0, 1).unwrap(), vec![0]);
+        assert_eq!(stores.claim_to(1, 1).unwrap(), vec![0]);
+    });
+    let before_held = tally.held();
+    let actual_block = (before_held - opened_held) / 2;
+    assert!(actual_block >= block_bytes);
+
+    // Allow room for exactly 1 more block (3 blocks total): slot 2 succeeds on
+    // group 0 by allocating block #3, then hits capacity refusal on group 1
+    // when requesting block #4.
+    tally.bound(opened_held + 3 * actual_block);
+
+    let records: RecordsAt = Arc::new(|_, at| at);
+    let (slots, stop, rises) = (AtomicU64::new(1), AtomicBool::new(false), Mutex::new(()));
+    let grown = grow_by_slots(
+        &stores,
+        (1, 4),
+        &records,
+        Joining::Bank,
+        &changes,
+        |_| panic!("aborted slot 2 must never join"),
+        (&slots, &rises),
+        &stop,
+        || Some(()),
+    );
+    assert_eq!(grown.at, 1);
+    assert!(grown.joined.is_none());
+    assert!(matches!(grown.cut, Cut::Refused(_)), "expected refusal on group 1");
+    assert_eq!(stores.present(0), 1, "group 0 record rolled back cleanly");
+    assert_eq!(stores.present(1), 1, "group 1 unchanged");
+    assert_eq!(stores.charged(), 2 * block_bytes);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pool.releasing() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        tally.held(),
+        before_held,
+        "freshly allocated empty block returned cleanly on rollback"
+    );
+    changes.change(|_| drop(stores));
+}
+
+/// Regression for Issue #612: on boundary-parked backends (Vulkan,
+/// `fence_host_repoints == true`), host-mapped slab address tables
+/// (`Contract::Upload` / `Contract::Shared`) are repointed synchronously on the
+/// CPU without incrementing `device_repoints`, yet already-submitted GPU
+/// batches (`< next_unbegun`) cannot see those host writes until the next
+/// `DirectBatch::open` `HOST_WRITE -> COMPUTE_SHADER` barrier. `grow_by_slots_gated`
+/// must therefore fence newly claimed `SlabFill::Unwritten` records at
+/// `ready_at = next_unbegun()`.
+#[test]
+fn grow_by_slots_fences_host_repoints_on_boundary_parked_backends() {
+    use super::resize::grow_by_slots_gated;
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+    let regions = [seismic::SlabRegion { element: seismic::Element::bool(), row_shape: vec![64] }];
+    let layout = seismic::SlabLayout::for_regions(1, 8, &regions).unwrap();
+    let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+    let scope = crate::memory::ledger::Ledgers::strict();
+    let _owner = scope.changes().own();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, std::sync::Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }));
+    ledger.read(ledger.sampled(Instant::now()), crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG));
+    let changes = scope.changes().clone();
+    let entries = ledger.pool_block(crate::memory::ledger::PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(granule).expect("granule"));
+    let charges = seismic::Charges::tally(&device);
+    let pool = seismic::Pool::open(&entries.charges(&device, seismic::Contract::Shared), seismic::Contract::Shared, granule, granule).unwrap();
+    let store = seismic::SlabTensor::in_pool(&charges, &pool, 1, 8, &regions).unwrap();
+    let stores = Arc::new(Stores::new(
+        vec![(pool, seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+        vec![0],
+        vec![(store, 0, vec![64])],
+    ));
+    changes.change(|_| assert_eq!(stores.claim_to(0, 1).unwrap(), [0]));
+    let _claim = ledger.change(|keeping| ledger.backing(&keeping.claims(), crate::memory::ledger::PoolClass::PRIMARY_RECORDS, 4 * granule)).expect("slots fit");
+    let records: RecordsAt = Arc::new(|_, at| at);
+    let (slots, stop, rises) = (AtomicU64::new(1), AtomicBool::new(false), Mutex::new(()));
+    let posted_ready = Mutex::new(Vec::new());
+    let grown = grow_by_slots_gated(
+        &stores,
+        (1, 3),
+        &records,
+        Joining::Landed { tier_views: false },
+        &changes,
+        |join| {
+            let Join::Landed { ready_at, .. } = join else {
+                panic!("expected Join::Landed");
+            };
+            posted_ready.lock().unwrap().push(ready_at);
+        },
+        (&slots, &rises, None),
+        &stop,
+        || Some(()),
+        None,
+        true,
+        || 42,
+    );
+    assert_eq!(grown.at, 3);
+    assert_eq!(stores.device_repoints(0), 0, "host-mapped CPU slab table uses host repoints");
+    assert_eq!(
+        *posted_ready.lock().unwrap(),
+        vec![42, 42],
+        "host-repoint fencing must hold newly grown slabs at next_unbegun even when device_repoints == 0"
+    );
+    changes.change(|_| drop(stores));
+}
+
+/// Regression for Issues #606 and #612: both Metal (per-CB `MTLResidencySet`
+/// snapshot + non-coherent plain loads) and Vulkan (boundary-parked
+/// submission barriers) must fence host-written `Slots::point_many` repoints
+/// of newly grown `SlabFill::Unwritten` records at `next_unbegun()`.
+#[test]
+fn fence_host_repoints_covers_metal_and_vulkan() {
+    use super::resize::fence_host_repoints;
+    assert!(fence_host_repoints(seismic::BackendName::Metal));
+    assert!(fence_host_repoints(seismic::BackendName::Vulkan));
+    assert!(!fence_host_repoints(seismic::BackendName::Cuda));
+    assert!(!fence_host_repoints(seismic::BackendName::Cpu));
+}

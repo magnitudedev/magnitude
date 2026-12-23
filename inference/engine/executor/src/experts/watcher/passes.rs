@@ -42,7 +42,7 @@
 
 use super::telemetry::FRONT_DEPTHS;
 use crate::experts::horizon::{self, RegimeEpoch, RegimeWindow, Time};
-use crate::experts::interest::{Form, Stands};
+use crate::experts::interest::{Form, MIN_STAND_SAMPLES, Stands};
 use magnitude_cost_model::{PathAdmission, ReadLine, Terms};
 use std::ops::AddAssign;
 
@@ -215,10 +215,29 @@ pub(crate) const DEPTHS: usize = magnitude_kernels::constants::VERIFY_ROWS as us
 pub(crate) const MIN_VERIFY_SAMPLES: u64 = 2;
 
 /// Initial number of consecutive plain decode passes (`depth == 0, !verifies`)
-/// before `TwoRowPricing` re-probes `Verify(1)`. Confirmed-slow re-probes keep
-/// the proven verify window intact and back off exponentially up to
-/// [`MAX_REPROBE_INTERVAL`].
-pub(crate) const PLAIN_REPROBE_INTERVAL: u64 = 16;
+/// before `TwoRowPricing` re-probes `Verify(1)` once verify has been proven
+/// (`verify_samples.sum() >= MIN_VERIFY_SAMPLES`). Strictly exceeds Trigger A's
+/// `RUNTIME_YIELD_PLAIN_STREAK` (32) so idle boundaries yield cleanly at 32
+/// while `plain_reprobe_backoff` scales re-probe cadence `64 -> 128 -> 256`
+/// up to [`MAX_REPROBE_INTERVAL`].
+pub(crate) const PLAIN_REPROBE_INTERVAL: u64 = 64;
+
+/// Minimum consecutive plain decode passes before a subsequent proven verify
+/// attempt is tracked as a post-plain re-probe (covering both `Stands`
+/// staleness re-entry at `>= 32` tokens and `PLAIN_REPROBE_INTERVAL` at 64).
+const MIN_PLAIN_PROBE_STREAK: u64 = 32;
+
+/// Consecutive non-plain (`Verify` or `Front(k >= 1)`) passes required to prove
+/// sustained winning drafting and clear `plain_reprobe_backoff` and
+/// `plain_confirmed_probes`. Strictly exceeds [`MIN_STAND_SAMPLES`] so a
+/// short failed acceptance re-probe burst never clears plain dominance.
+pub(crate) const SUSTAINED_VERIFY_STREAK: u64 = MIN_STAND_SAMPLES * 2;
+
+/// Prompt plain-streak re-probe cadence (without backoff) while total verify
+/// samples in the current physical regime are still below [`MIN_VERIFY_SAMPLES`],
+/// so an untested or single-sample verify pass is proven promptly instead of
+/// waiting for [`PLAIN_REPROBE_INTERVAL`].
+pub(crate) const UNPROVEN_PLAIN_REPROBE_INTERVAL: u64 = 4;
 
 /// Initial number of consecutive verify passes before `TwoRowPricing`
 /// re-measures plain decode (`BuiltForm::Plain`) to refresh a stale or
@@ -253,6 +272,17 @@ pub(super) struct Passes {
     latest: Option<(RegimeEpoch, Pass)>,
     plain_streak: u64,
     plain_reprobe_backoff: u32,
+    /// True while a post-plain verify probe (entered from a proven plain stretch
+    /// of at least [`MIN_PLAIN_PROBE_STREAK`]) is in flight. If decode returns
+    /// to plain before reaching [`SUSTAINED_VERIFY_STREAK`], this confirms plain
+    /// dominance for that probe cycle and increments `plain_confirmed_probes`.
+    probing_from_plain: bool,
+    /// Number of distinct post-plain verify probes in the current physical
+    /// regime that returned to plain without establishing
+    /// [`SUSTAINED_VERIFY_STREAK`] winning drafting. Resets on `RegimeEpoch`
+    /// change, genuine verify latency/miss/stall improvement, or sustained
+    /// non-plain drafting.
+    plain_confirmed_probes: u32,
     verify_streak: u64,
     verify_reprobe_backoff: u32,
     /// True after Pass 1 (unpipelined transition) of a 2-pass plain re-probe
@@ -304,6 +334,7 @@ pub struct Measured {
     pub verify_samples: [u64; DEPTHS],
     pub plain_streak: u64,
     pub plain_reprobe_interval: u64,
+    pub plain_confirmed_probes: u32,
     pub verify_streak: u64,
     pub verify_reprobe_interval: u64,
     pub verify_reprobe_active: bool,
@@ -373,6 +404,8 @@ impl Passes {
             latest: None,
             plain_streak: 0,
             plain_reprobe_backoff: 0,
+            probing_from_plain: false,
+            plain_confirmed_probes: 0,
             verify_streak: 0,
             verify_reprobe_backoff: 0,
             verify_reprobe_active: false,
@@ -381,9 +414,19 @@ impl Passes {
         }
     }
 
-    fn plain_reprobe_interval(&self) -> u64 {
-        (PLAIN_REPROBE_INTERVAL << self.plain_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
-            .min(MAX_REPROBE_INTERVAL)
+    fn total_verify_samples(&mut self, regime: RegimeEpoch, epoch: u64) -> u64 {
+        (0..DEPTHS)
+            .map(|depth| self.depth(true, depth, regime, epoch).passes as u64)
+            .sum()
+    }
+
+    fn plain_reprobe_interval(&mut self, regime: RegimeEpoch, epoch: u64) -> u64 {
+        if self.total_verify_samples(regime, epoch) < MIN_VERIFY_SAMPLES {
+            UNPROVEN_PLAIN_REPROBE_INTERVAL
+        } else {
+            (PLAIN_REPROBE_INTERVAL << self.plain_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
+                .min(MAX_REPROBE_INTERVAL)
+        }
     }
 
     fn verify_reprobe_interval(&self) -> u64 {
@@ -398,12 +441,19 @@ impl Passes {
 
     /// A decode pass was timed: counted into the bank-wide window overall
     /// and for its `(form, depth)` under the current physical regime.
-    pub fn timed(&mut self, pass: Pass) {
+    ///
+    /// Returns `true` when a verify re-probe after a plain streak genuinely
+    /// improved over the prior verify window and cleared `sums[1][pass.depth]`,
+    /// signaling `Telemetry` to synchronously invalidate stale
+    /// `Shadows::verify_delta`.
+    pub fn timed(&mut self, pass: Pass) -> bool {
         assert!(pass.depth < DEPTHS, "a pass of depth {} past the decode form's rows", pass.depth);
         let (regime, epoch) = self.regime_and_epoch();
         if self.latest.is_some_and(|(prev_regime, _)| prev_regime != regime) {
             self.plain_streak = 0;
             self.plain_reprobe_backoff = 0;
+            self.probing_from_plain = false;
+            self.plain_confirmed_probes = 0;
             self.verify_streak = 0;
             self.verify_reprobe_backoff = 0;
             self.verify_reprobe_active = false;
@@ -411,35 +461,76 @@ impl Passes {
         let one = Sums::of(&pass);
         let new_compute = one.terms().map(|terms| terms.compute);
         let mut record_depth = true;
+        let mut cleared_verify = false;
         if pass.verifies {
             self.verify_reprobe_active = false;
-            let plain_interval = self.plain_reprobe_interval();
+            let was_proven = self.total_verify_samples(regime, epoch) >= MIN_VERIFY_SAMPLES;
+            let plain_interval = if was_proven {
+                (PLAIN_REPROBE_INTERVAL << self.plain_reprobe_backoff.min(MAX_REPROBE_BACKOFF))
+                    .min(MAX_REPROBE_INTERVAL)
+            } else {
+                UNPROVEN_PLAIN_REPROBE_INTERVAL
+            };
+            let entering_plain_probe = was_proven && self.plain_streak >= MIN_PLAIN_PROBE_STREAK;
             if self.plain_streak >= plain_interval {
-                // Verify re-probe after a plain streak: only clear stale verify
-                // windows when compute genuinely improved beyond noise;
-                // otherwise preserve the proven verify window and back off
-                // exponentially so slower verify never thrashes every 16 passes.
-                let old_compute = self.depth(true, pass.depth, regime, epoch).terms().map(|terms| terms.compute);
-                let improved = match (new_compute, old_compute) {
+                // Verify re-probe after a plain streak: only clear the re-probed
+                // depth's verify window when compute, misses, or exposed stall
+                // genuinely improved beyond noise (preserving proven deeper
+                // verify depths like `sums[1][6]`); otherwise keep proven verify
+                // windows intact and back off exponentially once proven.
+                let old_sums = self.depth(true, pass.depth, regime, epoch);
+                let old_compute = old_sums.terms().map(|terms| terms.compute);
+                let compute_improved = match (new_compute, old_compute) {
                     (Some(new), Some(old)) => new < old * REPROBE_IMPROVE_RATIO,
                     (_, None) => true,
                     (None, Some(_)) => false,
                 };
-                if improved {
-                    for window in self.sums[1].iter_mut() {
-                        *window = RegimeWindow::new(regime, epoch);
-                    }
+                let old_missed = (old_sums.passes > 0.0).then(|| old_sums.pass.missed / old_sums.passes);
+                let new_missed = (one.passes > 0.0).then(|| one.pass.missed / one.passes);
+                let missed_improved = match (new_missed, old_missed) {
+                    (Some(new), Some(old)) if old > 0.0 => new < old * REPROBE_IMPROVE_RATIO,
+                    _ => false,
+                };
+                let old_stall = (old_sums.pass.missed > 0.0).then(|| old_sums.pass.parked / old_sums.pass.missed);
+                let new_stall = (one.pass.missed > 0.0).then(|| one.pass.parked / one.pass.missed);
+                let stall_improved = match (new_stall, old_stall) {
+                    (Some(new), Some(old)) if old > 0.0 => new < old * REPROBE_IMPROVE_RATIO,
+                    _ => false,
+                };
+                if compute_improved || missed_improved || stall_improved {
+                    self.sums[1][pass.depth] = RegimeWindow::new(regime, epoch);
                     self.plain_reprobe_backoff = 0;
-                } else {
+                    self.probing_from_plain = false;
+                    self.plain_confirmed_probes = 0;
+                    cleared_verify = true;
+                } else if was_proven {
                     self.plain_reprobe_backoff = self.plain_reprobe_backoff.saturating_add(1).min(MAX_REPROBE_BACKOFF);
+                    self.probing_from_plain = true;
                 }
-            } else if self.plain_streak == 0 {
-                // Sustained verify (not a re-probe from plain): reset plain-side backoff.
-                self.plain_reprobe_backoff = 0;
+            } else if entering_plain_probe {
+                // Acceptance-driven verify probe after a sustained plain stretch
+                // (e.g. `Stands` staleness expiry before `plain_reprobe_interval`):
+                // arm probe tracking so returning to plain before
+                // `SUSTAINED_VERIFY_STREAK` confirms plain dominance.
+                self.probing_from_plain = true;
             }
             self.plain_streak = 0;
             self.verify_streak = self.verify_streak.saturating_add(1);
+            if self.verify_streak >= SUSTAINED_VERIFY_STREAK {
+                // Sustained winning verify streak: reset plain-side backoff and
+                // confirmed-plain probe count.
+                self.plain_reprobe_backoff = 0;
+                self.probing_from_plain = false;
+                self.plain_confirmed_probes = 0;
+            }
         } else if pass.depth == 0 {
+            if self.probing_from_plain {
+                // Post-plain verify probe returned to plain before reaching
+                // `SUSTAINED_VERIFY_STREAK`, confirming plain dominance for
+                // this probe cycle.
+                self.probing_from_plain = false;
+                self.plain_confirmed_probes = self.plain_confirmed_probes.saturating_add(1);
+            }
             let verify_interval = self.verify_reprobe_interval();
             if self.verify_streak >= verify_interval {
                 // Pass 1 of a 2-pass plain re-probe after a sustained verify
@@ -451,17 +542,25 @@ impl Passes {
                 record_depth = false;
             } else if self.verify_reprobe_active {
                 // Pass 2 (pipelined) of the plain re-probe: replace a
-                // stale/poisoned `T(0)` baseline when plain compute genuinely
-                // improved beyond noise; otherwise accumulate and back off
-                // exponentially so genuinely fast verify pays near-zero overhead.
+                // stale/poisoned `T(0)` baseline when plain compute or
+                // per-pass misses genuinely improved beyond noise; otherwise
+                // accumulate and back off exponentially so genuinely fast
+                // verify / front passes pay near-zero overhead.
                 self.verify_reprobe_active = false;
-                let old_compute = self.depth(false, 0, regime, epoch).terms().map(|terms| terms.compute);
-                let improved = match (new_compute, old_compute) {
+                let old_sums = self.depth(false, 0, regime, epoch);
+                let old_compute = old_sums.terms().map(|terms| terms.compute);
+                let compute_improved = match (new_compute, old_compute) {
                     (Some(new), Some(old)) => new < old * REPROBE_IMPROVE_RATIO,
                     (_, None) => true,
                     (None, Some(_)) => false,
                 };
-                if improved {
+                let old_missed = (old_sums.passes > 0.0).then(|| old_sums.pass.missed / old_sums.passes);
+                let new_missed = (one.passes > 0.0).then(|| one.pass.missed / one.passes);
+                let missed_improved = match (new_missed, old_missed) {
+                    (Some(new), Some(old)) if old > 0.0 => new < old * REPROBE_IMPROVE_RATIO,
+                    _ => false,
+                };
+                if compute_improved || missed_improved {
                     self.sums[0][0] = RegimeWindow::new(regime, epoch);
                     self.verify_reprobe_backoff = 0;
                 } else {
@@ -474,15 +573,24 @@ impl Passes {
             self.verify_streak = 0;
             self.plain_streak = self.plain_streak.saturating_add(1);
         } else {
+            // Sustained `Form::Front(k >= 1)` passes also advance `verify_streak`
+            // so a poisoned cold-start `Plain(0)` baseline cannot permanently
+            // trap decode in multi-row front passes.
             self.plain_streak = 0;
-            self.verify_streak = 0;
             self.verify_reprobe_active = false;
+            self.verify_streak = self.verify_streak.saturating_add(1);
+            if self.verify_streak >= SUSTAINED_VERIFY_STREAK {
+                self.plain_reprobe_backoff = 0;
+                self.probing_from_plain = false;
+                self.plain_confirmed_probes = 0;
+            }
         }
         *self.all.count(regime, epoch) += one;
         if record_depth {
             *self.sums[usize::from(pass.verifies)][pass.depth].count(regime, epoch) += one;
         }
         self.latest = Some((regime, pass));
+        cleared_verify
     }
 
     /// One `(form, depth)`'s sums over its window within `regime` (keeping its
@@ -645,6 +753,7 @@ impl Passes {
                     .flatten()
             })
         });
+        let plain_reprobe_interval = self.plain_reprobe_interval(regime, epoch);
         Some(Measured {
             layers,
             depth: latest.depth,
@@ -653,7 +762,8 @@ impl Passes {
             verify_terms,
             verify_samples,
             plain_streak: self.plain_streak,
-            plain_reprobe_interval: self.plain_reprobe_interval(),
+            plain_reprobe_interval,
+            plain_confirmed_probes: self.plain_confirmed_probes,
             verify_streak: self.verify_streak,
             verify_reprobe_interval: self.verify_reprobe_interval(),
             verify_reprobe_active: self.verify_reprobe_active,
@@ -664,7 +774,11 @@ impl Passes {
                 (pass.missed > 0.).then(|| pass.parked / pass.missed)
             }),
             verify_stall: std::array::from_fn(|idx| {
-                let pass = self.depth(true, idx + 1, regime, epoch).pass;
+                let depth = idx + 1;
+                if verify_samples[depth] < MIN_VERIFY_SAMPLES {
+                    return None;
+                }
+                let pass = verify_sums[depth].pass;
                 (pass.missed > 0.).then(|| pass.parked / pass.missed)
             }),
             needed,
@@ -837,20 +951,27 @@ mod tests {
         passes.timed(front);
         // Depth 2 only has a front pass: verify extrapolates from front.
         passes.timed(Pass { rows: 3, depth: 2, seconds: 0.06, parked: 0.01, ..front });
-        // Depth 1 has both front (compute = 0.04) and verify (compute = 0.06).
+        // Depth 1 has both front (compute = 0.04) and 1 verify sample (compute = 0.06):
+        // single verify sample is unproven so verify_stall[0] stays None until MIN_VERIFY_SAMPLES.
         passes.timed(Pass { verifies: true, seconds: 0.07, unused: [[0.; DEPTHS], depths(&[0., 2.])], ..front });
-        let measured = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time)).expect("passes timed");
-        assert!(measured.verifying, "{measured:?}");
-        assert!((measured.terms[1].unwrap().compute - 0.04).abs() < 1e-12, "front depth 1 compute alone: {measured:?}");
-        assert!((measured.verify_terms[1].unwrap().compute - 0.06).abs() < 1e-12, "verify depth 1 compute alone: {measured:?}");
-        assert_eq!(measured.verify_terms[2], None, "no verify pass at depth 2");
-        assert!((measured.terms_for(true, 2).unwrap().compute - 0.05).abs() < 1e-12, "verify extrapolates from front at unmeasured depth 2");
-        assert!((measured.verify_stall[0].expect("verify depth 1 parked 0.01 over 10 missed") - 1e-3).abs() < 1e-12, "{measured:?}");
-        assert_eq!(measured.verify_stall[1], None, "no verify pass at depth 2 -> verify_stall[1] is None");
-        let wasted = &measured.paths.as_ref().expect("a miss counted")[0].wasted;
+        let measured_one = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time.clone())).expect("passes timed");
+        assert!(measured_one.verifying, "{measured_one:?}");
+        assert!((measured_one.terms[1].unwrap().compute - 0.04).abs() < 1e-12, "front depth 1 compute alone: {measured_one:?}");
+        assert!((measured_one.verify_terms[1].unwrap().compute - 0.06).abs() < 1e-12, "verify depth 1 compute alone: {measured_one:?}");
+        assert_eq!(measured_one.verify_terms[2], None, "no verify pass at depth 2");
+        assert!((measured_one.terms_for(true, 2).unwrap().compute - 0.05).abs() < 1e-12, "verify extrapolates from front at unmeasured depth 2");
+        assert_eq!(measured_one.verify_stall[0], None, "single unproven verify sample must not populate verify_stall[0]");
+        assert_eq!(measured_one.verify_stall[1], None, "no verify pass at depth 2 -> verify_stall[1] is None");
+        let wasted = &measured_one.paths.as_ref().expect("a miss counted")[0].wasted;
         let (front_w, verify_w) = (wasted.front[1].expect("a front pass ran depth 1"), wasted.verify[1].expect("a verify pass ran depth 1"));
         assert!((front_w - 4. * 1e-3).abs() < 1e-15, "the front pass's four unused reads over its two passes (depth 1 and 2): {front_w}");
         assert!((verify_w - 2. * 1e-3).abs() < 1e-15, "the verify pass's two unused reads, over it alone: {verify_w}");
+
+        // Second verify sample at depth 1 proves verify_stall[0].
+        passes.timed(Pass { verifies: true, seconds: 0.07, unused: [[0.; DEPTHS], depths(&[0., 2.])], ..front });
+        let measured = passes.measured(48, [[Some(magnitude_cost_model::Needed::Executed(10.)); DEPTHS]; 2], &unjudged(time)).expect("passes timed");
+        assert!((measured.verify_stall[0].expect("proven verify depth 1 parked 0.01 over 10 missed") - 1e-3).abs() < 1e-12, "{measured:?}");
+        assert_eq!(measured.verify_stall[1], None, "no verify pass at depth 2 -> verify_stall[1] is None");
     }
 
     /// Wasted reads are attributed proportionally across all 4 resources
@@ -1033,10 +1154,13 @@ mod tests {
         assert_eq!(during_verify.stand, None, "unjudged front stays None");
 
         // Bank resizes and Front runs subsequent steps with 100% acceptance:
-        // Front is strictly fresher than stale Verify, so `accepts[0]` reflects
-        // the live MTP drafter rate instead of staying locked at 5/7.
+        // Front is strictly fresher and proven (`MIN_STAND_SAMPLES`) than stale
+        // Verify, so `accepts[0]` reflects the live MTP drafter rate instead of
+        // staying locked at 5/7.
         turn_epoch(&time, 2, 2);
-        stands.count(1, Form::Front, true);
+        for _ in 0..MIN_STAND_SAMPLES {
+            stands.count(1, Form::Front, true);
+        }
         let during_front = passes.measured(48, [[None; DEPTHS]; 2], &stands).expect("passes timed");
         assert_eq!(during_front.stand, Some(1.0));
         assert_eq!(during_front.accepts[0], Some(1.0), "stale verify falls back to fresher live front rate");
@@ -1072,12 +1196,16 @@ mod tests {
             ..Pass::default()
         });
 
-        // Warmup at step 1: row 1 stands, deeper rows 2..=5 saw rejections (~0.5).
+        // Warmup at step 1: row 1 stands, deeper rows 2..=5 saw rejections (~0.5,
+        // proven across `MIN_STAND_SAMPLES` verdicts).
         time.lock().register(1, Advance::Known(Tokens::new(1.0)));
-        stands.count(1, Form::Verify, true);
+        for _ in 0..MIN_STAND_SAMPLES {
+            stands.count(1, Form::Verify, true);
+        }
         for row in 2..=5 {
-            stands.count(row, Form::Verify, true);
-            stands.count(row, Form::Verify, false);
+            for i in 0..MIN_STAND_SAMPLES {
+                stands.count(row, Form::Verify, i % 2 == 0);
+            }
         }
 
         let mut needed_verify = [None; DEPTHS];
@@ -1187,9 +1315,11 @@ mod tests {
             drive: 0.200,
             ..Pass::default()
         });
-        stands.count(1, Form::Verify, true);
-        for row in 2..=7 {
-            stands.count(row, Form::Verify, false);
+        for _ in 0..MIN_STAND_SAMPLES {
+            stands.count(1, Form::Verify, true);
+            for row in 2..=7 {
+                stands.count(row, Form::Verify, false);
+            }
         }
 
         let needed_all = [[Some(magnitude_cost_model::Needed::Shadow(80.0)); DEPTHS]; 2];
@@ -1374,8 +1504,8 @@ mod tests {
     /// When a verify re-probe confirms verify is still slow (no meaningful
     /// speedup over the proven window), `Passes` must NOT wipe `sums[1]` back
     /// to unproven `verify_samples == 1`, and must back off the re-probe
-    /// interval exponentially (`16 -> 32 -> 64 -> 128 -> 256`). Once a re-probe
-    /// genuinely speeds up (`< 0.90 × old`), stale samples are cleared and
+    /// interval exponentially (`64 -> 128 -> 256`). Once a re-probe genuinely
+    /// speeds up (`< 0.90 × old`), stale samples at that depth are cleared and
     /// backoff resets.
     #[test]
     fn confirmed_slow_verify_reprobe_preserves_proven_window() {
@@ -1387,7 +1517,7 @@ mod tests {
         passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
         passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
 
-        let expected_intervals = [16u64, 32, 64, 128, 256, 256];
+        let expected_intervals = [64u64, 128, 256, 256];
         for window in expected_intervals.windows(2) {
             let (cur, next) = (window[0], window[1]);
             for step in 0..cur {
@@ -1398,7 +1528,10 @@ mod tests {
             }
             // Re-probe confirms Verify(1) is still 55 ms (no speedup): must stay proven (>= 2)
             // and back off to `next`.
-            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() });
+            assert!(
+                !passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.055, ..Pass::default() }),
+                "confirmed-slow reprobe must not report cleared_verify"
+            );
             let m = passes.measured(48, needed, &stands).expect("passes timed");
             assert!(
                 m.verify_samples[1] >= MIN_VERIFY_SAMPLES,
@@ -1409,15 +1542,27 @@ mod tests {
         }
 
         // Finally, a re-probe at genuinely warm 35 ms (< 0.90 * 55 ms) clears
-        // stale samples and resets backoff back to PLAIN_REPROBE_INTERVAL.
+        // stale samples at depth 1 and resets backoff.
         for _ in 0..MAX_REPROBE_INTERVAL {
             passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.045, ..Pass::default() });
         }
-        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() });
+        assert!(
+            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() }),
+            "genuinely improved reprobe must report cleared_verify"
+        );
         let recovered = passes.measured(48, needed, &stands).expect("passes timed");
         assert_eq!(recovered.verify_samples[1], 1);
         assert!((recovered.verify_terms[1].unwrap().compute - 0.035).abs() < 1e-12);
-        assert_eq!(recovered.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL);
+        assert_eq!(
+            recovered.plain_reprobe_interval, UNPROVEN_PLAIN_REPROBE_INTERVAL,
+            "single verify sample after reset re-probes promptly until proven"
+        );
+        passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.035, ..Pass::default() });
+        let proven_again = passes.measured(48, needed, &stands).expect("passes timed");
+        assert_eq!(
+            proven_again.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL,
+            "backoff must be reset to PLAIN_REPROBE_INTERVAL (64) once proven again"
+        );
     }
 
     /// Reproduces permanent `T(0)` baseline poisoning on `WholeForm::Bank`
@@ -1470,6 +1615,447 @@ mod tests {
             assert!(!backed.verify_reprobe_active);
             assert_eq!(backed.verify_reprobe_interval, next, "verify reprobe backs off {cur} -> {next}");
             assert!((backed.terms[0].unwrap().compute - 0.045).abs() < 1e-12);
+        }
+    }
+
+    /// Regression for issue #382: sustained `Form::Front(k >= 1)` passes must
+    /// also advance `verify_streak` so a stale cold-start `Plain(0)` baseline
+    /// (with high cold-VRAM misses) is reprobed and replaced once misses drop.
+    #[test]
+    fn front_streak_reprobes_plain_and_replaces_stale_missed_baseline() {
+        let (mut passes, time) = passes();
+        let needed = [[None; DEPTHS]; 2];
+        let stands = unjudged(time);
+
+        // Cold-start Plain(0) with high misses (111) and 15 ms compute.
+        passes.timed(Pass {
+            rows: 1,
+            depth: 0,
+            verifies: false,
+            seconds: 0.015,
+            missed: 111.0,
+            ..Pass::default()
+        });
+        for step in 0..VERIFY_REPROBE_INTERVAL {
+            passes.timed(Pass {
+                rows: 4,
+                depth: 3,
+                verifies: false,
+                seconds: 0.018,
+                missed: 56.0,
+                ..Pass::default()
+            });
+            let m = passes.measured(40, needed, &stands).expect("passes timed");
+            assert_eq!(
+                m.verify_reprobe_due(),
+                step + 1 >= VERIFY_REPROBE_INTERVAL,
+                "Front(3) streak must trigger plain reprobe at VERIFY_REPROBE_INTERVAL"
+            );
+        }
+        // Pass 1 (transition) + Pass 2 (steady-state Plain(0) with same 15 ms compute
+        // but warmed misses = 56 < 0.90 * 111) replaces the stale Plain(0) window.
+        passes.timed(Pass {
+            rows: 1,
+            depth: 0,
+            verifies: false,
+            seconds: 0.016,
+            missed: 56.0,
+            ..Pass::default()
+        });
+        assert!(passes.measured(40, needed, &stands).expect("mid").verify_reprobe_active);
+        passes.timed(Pass {
+            rows: 1,
+            depth: 0,
+            verifies: false,
+            seconds: 0.015,
+            missed: 56.0,
+            ..Pass::default()
+        });
+        let refreshed = passes.measured(40, needed, &stands).expect("refreshed");
+        assert!(!refreshed.verify_reprobe_active);
+        assert_eq!(
+            refreshed.verify_reprobe_interval, VERIFY_REPROBE_INTERVAL,
+            "improved missed count must reset reprobe backoff instead of backing off"
+        );
+    }
+
+    /// Bug 3c/3d + Bug 4 regression:
+    /// - While `verify_samples.sum() < MIN_VERIFY_SAMPLES`, `plain_reprobe` runs
+    ///   promptly (`UNPROVEN_PLAIN_REPROBE_INTERVAL`) with no backoff; once
+    ///   proven (`>= MIN_VERIFY_SAMPLES`), it switches to `PLAIN_REPROBE_INTERVAL` (64).
+    /// - On `plain_reprobe` improvement (including misses/stall drop), only the
+    ///   re-probed depth's verify window (`sums[1][1]`) is cleared, preserving
+    ///   proven deeper verify depths (`sums[1][6]`).
+    #[test]
+    fn unproven_reprobe_has_no_backoff_and_reprobe_improvement_preserves_deeper_verify_depths() {
+        let (mut passes, time) = passes();
+        let needed = [[None; DEPTHS]; 2];
+        let stands = unjudged(time);
+
+        // Unproven (`verify_samples.sum() == 0`): re-probe interval is prompt (4).
+        for step in 0..UNPROVEN_PLAIN_REPROBE_INTERVAL {
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
+            let m = passes.measured(48, needed, &stands).unwrap();
+            assert_eq!(m.plain_reprobe_interval, UNPROVEN_PLAIN_REPROBE_INTERVAL);
+            assert_eq!(m.plain_reprobe_due(), step + 1 >= UNPROVEN_PLAIN_REPROBE_INTERVAL);
+        }
+        // First slow Verify(1) sample (`verify_samples[1] == 1`): still unproven,
+        // so `verify_stall[0]` stays None and no backoff occurs.
+        passes.timed(Pass {
+            rows: 2,
+            depth: 1,
+            verifies: true,
+            seconds: 0.150,
+            parked: 0.120,
+            missed: 100.0,
+            ..Pass::default()
+        });
+        let after_one = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(after_one.verify_samples[1], 1);
+        assert_eq!(after_one.verify_stall[0], None, "1-sample cold Verify(1) must not poison verify_stall");
+        assert_eq!(after_one.plain_reprobe_interval, UNPROVEN_PLAIN_REPROBE_INTERVAL);
+
+        // Another prompt streak + 2nd slow Verify(1) proves depth 1 without backoff.
+        for _ in 0..UNPROVEN_PLAIN_REPROBE_INTERVAL {
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
+        }
+        assert!(!passes.timed(Pass {
+            rows: 2,
+            depth: 1,
+            verifies: true,
+            seconds: 0.150,
+            parked: 0.120,
+            missed: 100.0,
+            ..Pass::default()
+        }));
+        let after_two = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(after_two.verify_samples[1], 2);
+        assert!(after_two.verify_stall[0].is_some(), "proven Verify(1) populates verify_stall[0]");
+        assert_eq!(
+            after_two.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL,
+            "once proven, plain_reprobe_interval switches to 64 (> RUNTIME_YIELD_PLAIN_STREAK=32) with no prior backoff"
+        );
+
+        // Also populate proven deeper Verify(6) samples.
+        for _ in 0..MIN_VERIFY_SAMPLES {
+            passes.timed(Pass {
+                rows: 7,
+                depth: 6,
+                verifies: true,
+                seconds: 0.055,
+                parked: 0.005,
+                missed: 50.0,
+                ..Pass::default()
+            });
+        }
+        // Run `PLAIN_REPROBE_INTERVAL` plain passes, then re-probe Verify(1)
+        // with the same 30 ms compute but much lower misses (40 vs 100) and stall.
+        for _ in 0..PLAIN_REPROBE_INTERVAL {
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.030, ..Pass::default() });
+        }
+        let cleared = passes.timed(Pass {
+            rows: 2,
+            depth: 1,
+            verifies: true,
+            seconds: 0.035,
+            parked: 0.005,
+            missed: 40.0,
+            ..Pass::default()
+        });
+        assert!(cleared, "missed/stall improvement on Verify(1) reprobe must clear depth 1 and signal verify_delta reset");
+        let post = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(post.verify_samples[1], 1, "depth 1 window cleared to fresh sample");
+        assert_eq!(
+            post.verify_samples[6], MIN_VERIFY_SAMPLES,
+            "proven deeper Verify(6) window must NOT be wiped by Verify(1) reprobe"
+        );
+        assert!((post.verify_terms[6].unwrap().compute - 0.050).abs() < 1e-12);
+    }
+
+    /// Issue #793 follow-up:
+    /// 1. Reproduces the Run 1 / Run 3 failure sequence (`10` warm MTP -> `64`
+    ///    plain -> `1` warm rejected `Verify(1)` probe -> `35` plain):
+    ///    - On the single warm `Verify(1)` probe, `plain_confirmed_probes` stays
+    ///      `0` (even though `plain_reprobe_interval` bumped `64 -> 128` because
+    ///      a warm probe does not beat its own warm average by 10%), and
+    ///      `accepts[0]` stays `None` (no `0/1` collapse).
+    ///    - Even if plain runs for 35 more steps after that single probe,
+    ///      `plain_confirmed_probes == 1` (not yet multi-probe plain dominance).
+    /// 2. Genuinely unprofitable drafting — both slow verify latency (2 failed
+    ///    `plain_reprobe` cycles) and consistently rejected acceptance (2 failed
+    ///    `MIN_STAND_SAMPLES`-trial `0/4` bursts) — reaches
+    ///    `plain_confirmed_probes >= 2` cleanly, and a short 4-pass failed
+    ///    acceptance burst never resets `plain_reprobe_backoff` or
+    ///    `plain_confirmed_probes`.
+    /// 3. Sustained winning verify (`>= SUSTAINED_VERIFY_STREAK`) resets both
+    ///    `plain_confirmed_probes` and `plain_reprobe_backoff` to `0`.
+    #[test]
+    fn issue_793_single_warm_probe_cannot_confirm_multi_probe_plain_dominance() {
+        let (mut passes, time) = passes();
+        let needed = [[None; DEPTHS]; 2];
+        let stands = unjudged(time.clone());
+
+        let mut step = 1u64;
+        // 10 warm MTP passes (30 ms compute, ~80% acceptance).
+        for i in 0..10u64 {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+            stands.count(1, Form::Verify, i % 5 != 0);
+            step += 1;
+        }
+        let warm = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(warm.plain_confirmed_probes, 0);
+        assert_eq!(warm.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL);
+
+        // 64 plain passes (24 ms compute).
+        for _ in 0..PLAIN_REPROBE_INTERVAL {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+            step += 1;
+        }
+        let before_probe = passes.measured(48, needed, &stands).unwrap();
+        assert!(before_probe.plain_reprobe_due());
+        assert_eq!(before_probe.plain_confirmed_probes, 0);
+        assert_eq!(before_probe.accepts[0], None, "expired after 64 plain tokens");
+
+        // 1 warm Verify(1) probe (same 30 ms -> does not beat warm average by 10%)
+        // with a single rejected token (`0/1`):
+        time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+        assert!(!passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() }));
+        stands.count(1, Form::Verify, false);
+        step += 1;
+        let on_probe = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(
+            on_probe.accepts[0], None,
+            "single post-staleness rejected Verify(1) probe must NOT collapse accepts[0] to 0.0"
+        );
+        assert_eq!(
+            on_probe.plain_confirmed_probes, 0,
+            "single warm Verify(1) probe in flight must NOT yet count as a confirmed plain probe"
+        );
+
+        // Even if plain resumes for 35 steps after that 1 probe, only 1 probe
+        // has been confirmed (NOT sustained multi-probe plain dominance).
+        for _ in 0..35 {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+            step += 1;
+        }
+        let after_one_probe = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(after_one_probe.plain_confirmed_probes, 1);
+
+        // A second failed acceptance probe (4 consecutive rejections after 35 plain
+        // steps, `< SUSTAINED_VERIFY_STREAK`) does NOT reset backoff or probe count,
+        // and returning to plain confirms probe #2!
+        for _ in 0..MIN_STAND_SAMPLES {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+            stands.count(1, Form::Verify, false);
+            step += 1;
+        }
+        let mid_reject_burst = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(mid_reject_burst.accepts[0], Some(0.0));
+        assert_eq!(
+            mid_reject_burst.plain_reprobe_interval,
+            PLAIN_REPROBE_INTERVAL * 2,
+            "4-step failed acceptance burst must NOT wipe plain_reprobe_backoff"
+        );
+        assert_eq!(mid_reject_burst.plain_confirmed_probes, 1);
+
+        // Returning to plain confirms the 2nd failed probe.
+        for _ in 0..32 {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+            step += 1;
+        }
+        let after_two_probes = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(
+            after_two_probes.plain_confirmed_probes, 2,
+            "two distinct failed post-plain verify probes confirm multi-probe plain dominance"
+        );
+
+        // Sustained winning verify (`SUSTAINED_VERIFY_STREAK` passes) resets
+        // both `plain_confirmed_probes` and `plain_reprobe_backoff`.
+        for _ in 0..SUSTAINED_VERIFY_STREAK {
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+            stands.count(1, Form::Verify, true);
+            step += 1;
+        }
+        let recovered = passes.measured(48, needed, &stands).unwrap();
+        assert_eq!(recovered.plain_confirmed_probes, 0);
+        assert_eq!(recovered.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL);
+    }
+
+    /// End-to-end `Passes` + `Stands` + `Regime::pass()` test for #793 follow-up:
+    /// - Healthy drafter after 10 MTP -> 64 plain -> 1 warm rejected `Verify(1)`
+    ///   probe stays in `Form::Verify(_)` on the next step instead of collapsing
+    ///   to `Form::Front(0)` on `0/1`, and recovers cleanly.
+    /// - Genuinely unprofitable acceptance (`p = 0.0`) switches to `Form::Front(0)`
+    ///   promptly after `MIN_STAND_SAMPLES` rejections and reaches
+    ///   `plain_confirmed_probes >= 2` across two backed-off `stale_after` cycles.
+    /// - Genuinely slow verify latency (`200 ms` vs `24 ms` plain) returns
+    ///   immediately to `Form::Front(0)` after each `plain_reprobe` (zero wasted
+    ///   extra probes) and reaches `plain_confirmed_probes >= 2` cleanly.
+    #[test]
+    fn issue_793_end_to_end_regime_recovers_from_rejected_probe_and_yields_when_unprofitable() {
+        use magnitude_cost_model::{Form as PassForm, Needed, NeededByForm, Regime, VerifyOverhead, VerifyRoutes};
+
+        let needed_all = [[Some(Needed::Executed(0.0)); DEPTHS]; 2];
+        let build_pass_form = |passes: &mut Passes, stands: &Stands| -> (Measured, PassForm) {
+            let m = passes.measured(48, needed_all, stands).expect("passes timed");
+            let plain_c = m.terms[0].map_or(0.024, |t| t.compute);
+            let verify_c = m.terms_for(true, 1).map_or(0.030, |t| t.compute);
+            let resident: Vec<f64> = (0..DEPTHS).map(|k| plain_c + 0.004 * k as f64).collect();
+            let mut verify_resident = resident.clone();
+            for (k, slot) in verify_resident.iter_mut().enumerate().skip(1) {
+                *slot = verify_c + 0.004 * (k - 1) as f64;
+            }
+            let regime = Regime {
+                resident,
+                verify_resident,
+                needed: NeededByForm::both(vec![Needed::Executed(0.0); DEPTHS]),
+                stand: m.stand,
+                accepts: m.accepts[..1].to_vec(),
+                stall: Some(0.0),
+                front_stall: vec![Some(0.0); FRONT_DEPTHS],
+                verify_stall: vec![Some(0.0); FRONT_DEPTHS],
+                overhead: Some(VerifyOverhead::fixed(0.002)),
+                paths: Vec::new(),
+                routes: VerifyRoutes::default(),
+            };
+            let form = regime.pass();
+            (m, form)
+        };
+
+        // 1. Healthy drafter: 10 warm MTP (30 ms, 70% accept) -> 64 plain (24 ms) ->
+        //    1 warm rejected Verify(1) probe -> Regime keeps verifying (no 0/1 trap).
+        {
+            let (mut passes, time) = passes();
+            let stands = unjudged(time.clone());
+            let mut step = 1u64;
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+            for i in 0..10u64 {
+                time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+                stands.count(1, Form::Verify, i % 3 != 0);
+                step += 1;
+            }
+            for _ in 0..PLAIN_REPROBE_INTERVAL {
+                time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+                step += 1;
+            }
+            // Single warm rejected Verify(1) probe:
+            time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+            passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+            stands.count(1, Form::Verify, false);
+            step += 1;
+
+            let (m, form) = build_pass_form(&mut passes, &stands);
+            assert_eq!(m.accepts[0], None);
+            assert_eq!(
+                form,
+                PassForm::Verify(1),
+                "Regime::pass() must keep verifying after 1 post-staleness rejected coin flip"
+            );
+            // Next 7 steps stand: drafting recovers cleanly with 0 confirmed plain probes.
+            for _ in 1..SUSTAINED_VERIFY_STREAK {
+                time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+                stands.count(1, Form::Verify, true);
+                step += 1;
+            }
+            let (recovered, form) = build_pass_form(&mut passes, &stands);
+            assert_eq!(form, PassForm::Verify(1));
+            assert_eq!(recovered.plain_confirmed_probes, 0);
+            assert_eq!(recovered.plain_reprobe_interval, PLAIN_REPROBE_INTERVAL);
+        }
+
+        // 2. Genuinely unprofitable acceptance (p = 0.0, fast 30 ms compute vs 24 ms plain):
+        //    switches to plain promptly after MIN_STAND_SAMPLES rejections and reaches
+        //    plain_confirmed_probes == 2 across two backed-off stale_after cycles.
+        {
+            let (mut passes, time) = passes();
+            let stands = unjudged(time.clone());
+            let mut step = 1u64;
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+            for _ in 0..MIN_STAND_SAMPLES {
+                time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+                stands.count(1, Form::Verify, false);
+                step += 1;
+            }
+            let (_, form) = build_pass_form(&mut passes, &stands);
+            assert_eq!(form, PassForm::Front(0), "0/4 rejections must switch to plain promptly");
+
+            // Cycle 1 (32 plain -> 4 rejected Verify -> plain) -> confirmed == 1.
+            // Cycle 2 (64 plain -> 4 rejected Verify -> plain) -> confirmed == 2.
+            for expected_confirmed in 1..=2u32 {
+                let stale = stands.stale_after(1, Form::Verify).ceil() as u64;
+                for _ in 0..stale {
+                    time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                    passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+                    step += 1;
+                }
+                let (_, probe_form) = build_pass_form(&mut passes, &stands);
+                assert_eq!(probe_form, PassForm::Verify(1), "expired stands triggers acceptance probe");
+                for _ in 0..MIN_STAND_SAMPLES {
+                    time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                    passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.030, ..Pass::default() });
+                    stands.count(1, Form::Verify, false);
+                    step += 1;
+                }
+                let (_, post_probe_form) = build_pass_form(&mut passes, &stands);
+                assert_eq!(post_probe_form, PassForm::Front(0), "0/4 probe returns to plain");
+                for _ in 0..32 {
+                    time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                    passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+                    step += 1;
+                }
+                let (m, _) = build_pass_form(&mut passes, &stands);
+                assert_eq!(m.plain_confirmed_probes, expected_confirmed);
+            }
+        }
+
+        // 3. Genuinely slow verify latency (200 ms vs 24 ms plain, 100% acceptance):
+        //    returns immediately to plain after each 1-step plain_reprobe and reaches
+        //    plain_confirmed_probes == 2 cleanly.
+        {
+            let (mut passes, time) = passes();
+            let stands = unjudged(time.clone());
+            let mut step = 1u64;
+            passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+            for _ in 0..MIN_VERIFY_SAMPLES {
+                time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.200, ..Pass::default() });
+                stands.count(1, Form::Verify, true);
+                step += 1;
+            }
+            let (_, form) = build_pass_form(&mut passes, &stands);
+            assert_eq!(form, PassForm::Front(0), "200 ms Verify(1) loses to 24 ms plain");
+
+            for &(plain_len, expected_confirmed) in &[(PLAIN_REPROBE_INTERVAL, 1u32), (PLAIN_REPROBE_INTERVAL * 2, 2u32)] {
+                for _ in 0..plain_len {
+                    time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                    passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+                    step += 1;
+                }
+                assert!(passes.measured(48, needed_all, &stands).unwrap().plain_reprobe_due());
+                time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                passes.timed(Pass { rows: 2, depth: 1, verifies: true, seconds: 0.200, ..Pass::default() });
+                stands.count(1, Form::Verify, true);
+                step += 1;
+                // Even though stands reset to 1/1 (`accepts[0] == None` = optimistic 1.0),
+                // 200 ms / 2 = 100 ms > 24 ms plain, so Regime immediately picks Plain(0)!
+                let (_, form) = build_pass_form(&mut passes, &stands);
+                assert_eq!(form, PassForm::Front(0));
+                time.lock().register(step, Advance::Known(Tokens::new(1.0)));
+                passes.timed(Pass { rows: 1, depth: 0, verifies: false, seconds: 0.024, ..Pass::default() });
+                step += 1;
+                let (m, _) = build_pass_form(&mut passes, &stands);
+                assert_eq!(m.plain_confirmed_probes, expected_confirmed);
+            }
         }
     }
 }

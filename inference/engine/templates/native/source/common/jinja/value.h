@@ -204,6 +204,9 @@ protected:
 
 const func_builtins & global_builtins();
 
+// apply the filter of that name to a value, as `value | name(args)` does
+value apply_filter_by_name(context & ctx, std::string filter_id, value input, const func_args & args);
+
 std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ", bool sort_keys = false, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES);
 
 // Note: only used for debugging purposes
@@ -280,12 +283,7 @@ struct value_float_t : public value_t {
     virtual std::string type() const override { return "Float"; }
     virtual double as_float() const override { return val_flt; }
     virtual int64_t as_int() const override { return val_int; }
-    virtual string as_string_depth(int, size_t) const override {
-        std::string out = std::to_string(val_flt);
-        out.erase(out.find_last_not_of('0') + 1, std::string::npos); // remove trailing zeros
-        if (!out.empty() && out.back() == '.') out.push_back('0'); // leave one zero if no decimals
-        return out;
-    }
+    virtual string as_string_depth(int, size_t) const override;
     virtual bool as_bool() const override {
         return val_flt != 0.0;
     }

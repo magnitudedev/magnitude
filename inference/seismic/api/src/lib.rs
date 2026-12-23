@@ -28,7 +28,9 @@ pub use seismic_lang::checked::{
 pub use seismic_lang::precision::{Finite, Limit, PrecisionPolicy, SpecialPolicy, Tolerance};
 pub use seismic_native_cpu::repack::ScaledCodeRows;
 pub use seismic_runtime::native::graph::DagNode;
-pub use seismic_runtime::{BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom};
+pub use seismic_runtime::{
+    quiesce_for_process_exit, BatchOpKind, DeviceLocalHeadroom, DirectExternalOp, HostTierHeadroom,
+};
 /// Numerical comparison helpers used by validation frontends, and the one
 /// selector of the backends a test runs on.
 pub mod testing {
@@ -180,11 +182,14 @@ pub mod memory {
     pub use seismic_runtime::memory::{
         AllocationFailure, Backed, BackedCharge, CarvableCharge, Carved, Change, Charge, Charging,
         DropInChange, Entry, Grant, HostBlock, NoBlockingAllocationGuard, PageSize, Refused,
-        ScopedDrop, Store, Tally, Wiring, assert_blocking_allocation_allowed,
+        ScopedDrop, Store, Tally, TransientBuffer, Wiring, assert_blocking_allocation_allowed,
         enter_no_blocking_allocation,
     };
 }
-pub use seismic_runtime::probes::{carry as carry_probe_results, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
+pub use seismic_runtime::probes::{carry as carry_probe_results, floor_failure as probe_floor_failure, has_unrun as has_unrun_probes, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
+#[doc(hidden)]
+#[cfg(not(target_os = "macos"))]
+pub use seismic_runtime::probes::store_vulkan_for_test as store_vulkan_probes_for_test;
 /// What a native declaration reads of the device it runs on, `device.NAME`,
 /// and how each backend establishes it.
 pub use seismic_lang::device;
@@ -350,6 +355,7 @@ pub use seismic_runtime::native::tune::{
     Violation, Work, Workers, WorkloadRotation, WrittenRows, BF16_ROUNDING_RMS,
     COMPARISON_VERSION, GOVERNING_STEP, MARGIN_BITS,
 };
+pub use seismic_runtime::api::formation_worker_count;
 pub use seismic_runtime::native::{
     Footprint, GraphReplays, NativeAdmission, NativeArtifactIdentity, NativeQueue, Observed, Quote,
 };
@@ -459,23 +465,25 @@ pub use seismic_compiler::blocks::Packing as DeviceBlockPacking;
 /// the host's. CUDA blocks are whole granules of the driver's recommended
 /// allocation granularity, 2 MiB on every device measured, with ranges 256
 /// aligned; Vulkan blocks are exact, capped at 1 GiB (a device whose
-/// allocation limit is lower caps them lower), with ranges 16 aligned.
+/// allocation limit is lower caps them lower), with ranges 256 aligned
+/// (matching Vulkan's `MINIMUM_ALIGNMENT` for CPU/GPU cache-line isolation).
 pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> {
     match backend {
         BackendName::Cuda => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 2 << 20, 256)),
-        BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 16)),
+        BackendName::Vulkan => Some(DeviceBlockPacking::new(DEVICE_BLOCK_CAP_BYTES, 1, 256)),
         BackendName::Metal | BackendName::Cpu => None,
     }
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_commit_headroom, host_sample, pin, place_process,
-    reset_host_sample_history,
-    volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
-    HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
-    OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,
-    Processors, RuntimeStatus, Sample, Status, Supply, SystemIdentity, Wake, WiredFigures,
-    WiredLimit,
+    device_node, discover_processors, host_commit_headroom, host_sample, host_sample_with_limits,
+    parse_gpu_physical_identity, pin, place_process, reset_host_sample_history,
+    unplaced_processors, volume_available, volume_identity, ColdPages, Core, Counted,
+    DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
+    MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
+    PressureLevel, PressureWaker, ProcessPlacement, Processors, PsiStallUs, RuntimeStatus, Sample,
+    Status, StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
+    IOGPU_WIRE_RELEASE_LAG, MACOS_STATISTICS_WINDOW, PSI_FULL_CRITICAL_PCT,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share
@@ -494,8 +502,9 @@ pub use seismic_runtime::native::{
 };
 pub use seismic_topology::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable, mirrors_upload_to_device,
-    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
-    wddm_non_local_room, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
+    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
+    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room, AccessPath,
+    AccessPathId, AllocationLimit, Availability, CacheSize,
     Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
     ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
     InterconnectKind, Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice,
@@ -512,7 +521,7 @@ pub use seismic_topology::fixtures;
 #[cfg(feature = "fixtures")]
 pub use seismic_discovery::fixtures as host_samples;
 mod pool;
-pub use pool::{block_bytes, BlockSize, BlockSizing, NativeAllocations, Pool, PoolCharges, SizingError, WeakPool, BLOCK_ALIGNMENT};
+pub use pool::{block_bytes, block_bytes_for_capacity, BlockSize, BlockSizing, NativeAllocations, Pool, PoolCharges, SizingError, WeakPool, BLOCK_ALIGNMENT};
 pub use slab::{SlabFill, SlabLayout, SlabRegion, SlabTensor};
 
 use seismic_compiler::prepared::ArgumentValue;
@@ -541,6 +550,21 @@ impl Devices {
     /// Devices over a newly discovered inventory serving `paths`.
     pub fn discover(paths: &[std::path::PathBuf]) -> Result<Self, DiscoveryError> {
         seismic_runtime::devices::Devices::discover(paths).map(|inner| Self { inner })
+    }
+
+    /// Devices over a newly discovered inventory serving `paths` with
+    /// configured [`MemoryLimits`] overlaid onto all samples and opened devices.
+    pub fn discover_with_limits(
+        paths: &[std::path::PathBuf],
+        limits: MemoryLimits,
+    ) -> Result<Self, DiscoveryError> {
+        seismic_runtime::devices::Devices::discover_with_limits(paths, limits)
+            .map(|inner| Self { inner })
+    }
+
+    /// Configured memory limits active on these devices' inventory.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
     }
 
     /// The inventory the devices are opened over.
@@ -875,10 +899,21 @@ impl Device {
     pub fn staff(&self, workers: Option<Arc<Workers>>) {
         self.inner.staff(workers)
     }
+    /// Create a formation worker pool sized for this device's backend and live
+    /// OS-managed host RAM supply ([`formation_worker_count`]).
+    pub fn formation_workers(&self) -> Arc<Workers> {
+        self.inner.formation_workers()
+    }
     /// Drop cached program-store lookup entries held by this device's program
     /// formers once load-time kernel formation has completed.
     pub fn release_formation_cache(&self) {
         self.inner.release_formation_cache()
+    }
+    /// Clear accumulated toolchain compile-time observations so optional
+    /// tuning search prices challenger compiles without mandatory-census
+    /// parallel-contention bias.
+    pub fn reset_compile_pricing(&self) {
+        self.inner.reset_compile_pricing()
     }
     /// Whether this opened device forms Metal tensor operations (false on
     /// every other backend).
@@ -926,6 +961,20 @@ impl Device {
     /// discrete device; `None` on non-WDDM or unified devices.
     pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
         self.inner.device_local_headroom()
+    }
+    /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
+    /// `max_block_left`) on a unified Vulkan device, for per-block elastic
+    /// bank growth guards; `None` on discrete or non-Vulkan devices.
+    pub fn unified_heap_headroom(&self) -> Option<memory::Grant> {
+        self.inner.unified_heap_headroom()
+    }
+    /// Configured RAM/VRAM limits active on the inventory this device was opened from.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
+    }
+    /// Fresh host RAM sample read with this device's configured host limits.
+    pub fn host_sample(&self) -> HostSample {
+        self.inner.host_sample()
     }
     /// Ensure the device's command queue can hold at least `count` uncompleted
     /// command buffers at once. On Metal, sizes or grows the idle
@@ -1198,15 +1247,15 @@ impl Element {
     /// entries indexing a value grid, whose indices are not magnitudes).
     pub fn integer_codes(&self) -> Option<IntegerCodes> {
         // A pure function of the registry's recipe: derived once per
-        // representation rather than re-interpreting its codes per query.
-        type Codes = std::collections::HashMap<RepresentationId, Option<IntegerCodes>>;
-        static CODES: std::sync::OnceLock<std::sync::RwLock<Codes>> = std::sync::OnceLock::new();
-        let codes = CODES.get_or_init(Default::default);
-        if let Some(known) = codes.read().unwrap().get(&self.0) {
-            return *known;
-        }
-        let derived = self.derive_integer_codes();
-        *codes.write().unwrap().entry(self.0).or_insert(derived)
+        // representation in a lock-free table indexed by RepresentationId::position.
+        static CODES: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<IntegerCodes>>>> =
+            std::sync::OnceLock::new();
+        let table = CODES.get_or_init(|| {
+            (0..seismic_lang::registry::representations().len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect()
+        });
+        *table[self.0.position()].get_or_init(|| self.derive_integer_codes())
     }
 
     /// Whether CUDA's GEMM folds this element's exact codes, scaling each
@@ -1363,6 +1412,18 @@ impl Element {
     /// host threads. `None` as [`Element::decode_f32_host`].
     pub fn decode_f32_bytes_host(self, shape: &[u64], bytes: &[u8]) -> Option<Vec<u8>> {
         seismic_native_cpu::decode::decode_f32_bytes(self.0, shape, bytes)
+    }
+    /// Fast native CPU decode of canonical dense, packed-row, or external GGUF
+    /// bytes of a tensor of `shape` directly into caller-owned `out`
+    /// (`element_count * 4` little-endian `f32` bytes), avoiding intermediate
+    /// heap allocations.
+    pub fn decode_f32_bytes_into_host(
+        self,
+        shape: &[u64],
+        bytes: &[u8],
+        out: &mut [u8],
+    ) -> Option<()> {
+        seismic_native_cpu::decode::decode_f32_bytes_into(self.0, shape, bytes, out)
     }
     /// Rows of `columns` values stored as `source`, through the registered
     /// conversion of `source` into this storage, whose values are integer
@@ -1678,6 +1739,13 @@ impl Timeline<timeline::Parks> {
     /// The device's loss where it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
         self.host.reached(value)
+    }
+
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host; whether it did, or the device's loss where it cannot say.
+    pub fn wait(&self, value: u64, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
+        self.host.wait(value, timeout)
     }
 
     /// The value the device has raised the timeline to; the device's loss
@@ -3204,21 +3272,49 @@ pub struct NativeGraphMetadata {
     device: Option<crate::device::DeviceProperties>,
     inner: seismic_runtime::native::graph::NativeGraphMetadataDraft,
     planning: PlanningSession,
+    /// Per-draft L1 cache of checked entries and calls so repeated nodes inside
+    /// a single draft never touch shared `PlanningCaches` locks.
+    local_entries: std::collections::HashMap<
+        (std::any::TypeId, Vec<(String, Element)>),
+        generated::NativeGraphCheckedEntry,
+    >,
+    local_calls: CheckedCallsCache,
 }
 
 /// Checked entries for the active planning session, keyed by the backend, the
-/// entry (its module and name) and its element bindings: what each binds to is
-/// a pure function of those, derived once per active planning wave, which every
-/// layer of a graph and every graph of every model, form and load binds again.
-/// Only successes are held, so every failure is the binding's own.
+/// entry's Rust type (`TypeId::of::<E>()`) and its element bindings: what each
+/// binds to is a pure function of those, derived once per active planning wave,
+/// which every layer of a graph and every graph of every model, form and load
+/// binds again. Keying by `TypeId::of::<E>()` avoids calling `E::module()` on
+/// cache hits. Only successes are held, so every failure is the binding's own.
 type CheckedEntries = std::collections::HashMap<EntryKey, generated::NativeGraphCheckedEntry>;
 
-type EntryKey = (BackendName, usize, &'static str, Vec<(String, Element)>);
+type EntryKey = (BackendName, std::any::TypeId, Vec<(String, Element)>);
+
+/// Entry caps on each [`PlanningCaches`] memoization map so long waves of
+/// overlapping [`PlanningSession`]s (where `active` does not drop to zero)
+/// cannot accumulate unbounded graph-planning state in RAM. Every map is a
+/// pure memoization cache; clearing on cap changes no result.
+const MAX_CHECKED_ENTRIES: usize = 1_024;
+const MAX_CHECKED_CALLS: usize = 4_096;
+const MAX_WALKED_CONFIGS: usize = 2_048;
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(
+    map: &mut std::collections::HashMap<K, V>,
+    cap: usize,
+    key: K,
+    value: V,
+) {
+    if map.len() >= cap && !map.contains_key(&key) {
+        *map = std::collections::HashMap::new();
+    }
+    map.insert(key, value);
+}
 
 /// Build-only planning caches shared across all active [`PlanningSession`]s
 /// and dropped completely when the last active session ends.
-#[derive(Default)]
 struct PlanningCaches {
+    generation: u64,
     checked_entries: std::sync::RwLock<CheckedEntries>,
     checked_calls: std::sync::RwLock<CheckedCallsCache>,
     scratch_walked: std::sync::RwLock<WalkedConfigsCache>,
@@ -3226,22 +3322,66 @@ struct PlanningCaches {
     modules: std::sync::Mutex<Vec<Arc<generated::Module>>>,
 }
 
+impl PlanningCaches {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            checked_entries: Default::default(),
+            checked_calls: Default::default(),
+            scratch_walked: Default::default(),
+            launch_walked: Default::default(),
+            modules: Default::default(),
+        }
+    }
+
+    fn cached_entry_count(&self) -> usize {
+        self.checked_entries.read().map_or(0, |map| map.len())
+            + self.checked_calls.read().map_or(0, |map| map.len())
+            + self.scratch_walked.read().map_or(0, |map| map.len())
+            + self.launch_walked.read().map_or(0, |map| map.len())
+            + self.modules.lock().map_or(0, |modules| modules.len())
+    }
+}
+
+/// Active [`PlanningSession`] wave generation (`0` when no planning session is
+/// active). Each new planning wave gets a strictly greater nonzero generation,
+/// allowing `pin_module_in_active_planning` to skip locking `PLANNING_STATE`
+/// whenever no session is active or a module is already pinned for this wave.
+static ACTIVE_PLANNING_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static NEXT_PLANNING_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Pin `module` in `caches` if it has not yet been pinned for `caches`'s wave.
+fn pin_module_in_caches(caches: &PlanningCaches, module: &Arc<generated::Module>) {
+    if module.is_pinned_for(caches.generation) {
+        return;
+    }
+    let mut pinned = caches.modules.lock().expect("planning modules poisoned");
+    if !pinned.iter().any(|existing| Arc::ptr_eq(existing, module)) {
+        pinned.push(Arc::clone(module));
+    }
+    module.mark_pinned_for(caches.generation);
+}
+
 /// Pin `module` in the active [`PlanningSession`] wave's caches so repeated
 /// `E::module()` calls during planning share one decoded [`generated::Module`]
 /// and drop it automatically when the last active planning session ends.
-/// Outside any active planning session this is a no-op, so one-off post-load
-/// lookups drop their decoded module immediately when their caller finishes.
+/// Outside any active planning session this is a lock-free no-op; once pinned
+/// for the current wave, subsequent calls are also lock-free.
 fn pin_module_in_active_planning(module: &Arc<generated::Module>) {
+    let active_generation =
+        ACTIVE_PLANNING_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    if active_generation == 0 || module.is_pinned_for(active_generation) {
+        return;
+    }
     let caches = PLANNING_STATE
         .lock()
         .expect("planning session state poisoned")
         .caches
         .clone();
     if let Some(caches) = caches {
-        let mut pinned = caches.modules.lock().expect("planning modules poisoned");
-        if !pinned.iter().any(|existing| Arc::ptr_eq(existing, module)) {
-            pinned.push(Arc::clone(module));
-        }
+        pin_module_in_caches(&caches, module);
     }
 }
 
@@ -3257,13 +3397,13 @@ static PLANNING_STATE: std::sync::Mutex<ActivePlanningState> =
     });
 
 /// RAII scope owning the process's active graph-planning caches
-/// (`checked_entries`, `checked_calls`, `scratch_walked`, `launch_walked`) and
-/// the lifetime of evaluated entry shapes (`CompiledEntryShapes::forget_evaluated`).
+/// (`checked_entries`, `checked_calls`, `scratch_walked`, `launch_walked`,
+/// and pinned bundle modules).
 ///
 /// Concurrent loads each hold their own `PlanningSession`. Finishing or
 /// dropping one session never clears caches while another session is still
 /// active; when the last active session ends, all planning caches are dropped
-/// (releasing their heap allocations) and evaluated entry shapes are forgotten.
+/// (releasing their heap allocations and unpinning decoded bundle modules).
 pub struct PlanningSession {
     caches: Option<Arc<PlanningCaches>>,
 }
@@ -3278,7 +3418,13 @@ impl PlanningSession {
         state.active += 1;
         let caches = state
             .caches
-            .get_or_insert_with(|| Arc::new(PlanningCaches::default()))
+            .get_or_insert_with(|| {
+                let generation = NEXT_PLANNING_GENERATION
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ACTIVE_PLANNING_GENERATION
+                    .store(generation, std::sync::atomic::Ordering::Release);
+                Arc::new(PlanningCaches::new(generation))
+            })
             .clone();
         Self {
             caches: Some(caches),
@@ -3286,7 +3432,7 @@ impl PlanningSession {
     }
 
     /// End this planning session explicitly. Returns `Some(released)` with the
-    /// number of evaluated entry shapes forgotten if this was the last active
+    /// number of cached planning entries released if this was the last active
     /// session, or `None` if another session is still active.
     pub fn finish(mut self) -> Option<usize> {
         self.release()
@@ -3309,8 +3455,11 @@ impl PlanningSession {
                 .checked_sub(1)
                 .expect("planning session count underflow");
             if state.active == 0 {
+                ACTIVE_PLANNING_GENERATION.store(0, std::sync::atomic::Ordering::Release);
                 let dropped = state.caches.take();
-                let released = generated::forget_retained_entry_shapes();
+                let released = dropped
+                    .as_deref()
+                    .map_or(0, PlanningCaches::cached_entry_count);
                 (dropped, Some(released))
             } else {
                 (None, None)
@@ -3335,10 +3484,6 @@ struct CheckedNode {
     results: Vec<Option<(RepresentationId, Vec<u64>)>>,
     scratch: Vec<seismic_runtime::native::ScratchNeed>,
     active_launches: Option<seismic_runtime::native::graph::NodeLaunches>,
-}
-
-fn borrowed(dimensions: &[(String, u64)]) -> Vec<(&str, u64)> {
-    dimensions.iter().map(|(name, value)| (name.as_str(), *value)).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3505,20 +3650,9 @@ type WalkedConfigsCache = std::collections::HashMap<
 fn checked_call(
     caches: &PlanningCaches,
     checked: &generated::NativeGraphCheckedEntry,
-    entry: &'static str,
-    backend: BackendName,
-    device: Option<crate::device::DeviceProperties>,
-    dimensions: &[(String, u64)],
+    key: CallKey,
+    dimensions: &[(&str, u64)],
 ) -> Result<Arc<CheckedNode>, NativeGraphMetadataError> {
-    let device = device.filter(|d| d.backend() == backend);
-    let key = CallKey {
-        contract: checked.identity(),
-        implementation: std::ptr::from_ref(checked.implementation()) as usize,
-        entry,
-        backend,
-        device,
-        dimensions: dimensions.to_vec(),
-    };
     if let Some(call) = caches
         .checked_calls
         .read()
@@ -3530,17 +3664,21 @@ fn checked_call(
     let call = check_node(
         caches,
         checked.clone(),
-        entry,
-        backend,
-        device,
-        &borrowed(dimensions),
+        key.entry,
+        key.backend,
+        key.device,
+        dimensions,
     )
     .map(Arc::new);
-    caches
-        .checked_calls
-        .write()
-        .expect("checked calls are never poisoned")
-        .insert(key, call.clone());
+    insert_bounded(
+        &mut caches
+            .checked_calls
+            .write()
+            .expect("checked calls are never poisoned"),
+        MAX_CHECKED_CALLS,
+        key,
+        call.clone(),
+    );
     call
 }
 
@@ -3753,6 +3891,8 @@ impl NativeGraphMetadata {
             device: device.filter(|d| d.backend() == backend),
             inner: seismic_runtime::native::graph::NativeGraphMetadataDraft::new(backend),
             planning: PlanningSession::begin(),
+            local_entries: std::collections::HashMap::new(),
+            local_calls: std::collections::HashMap::new(),
         }
     }
 
@@ -3819,35 +3959,64 @@ impl NativeGraphMetadata {
         })
     }
 
-    fn entry_key<E: Entry>(
-        &self,
-        elements: &[(&str, Element)],
-    ) -> Result<EntryKey, NativeGraphMetadataError> {
-        let module = E::module().map_err(NativeGraphMetadataError::Bundle)?;
-        Ok((
-            self.backend,
-            Arc::as_ptr(&module) as usize,
-            E::NAME,
-            elements
-                .iter()
-                .map(|(name, element)| ((*name).to_owned(), *element))
-                .collect(),
-        ))
+    /// `NativeGraph::local`.
+    pub fn local<D: Clone>(
+        &mut self,
+        element: Element,
+        extents: &[D],
+    ) -> Result<NativePort, NativeGraphMetadataError>
+    where
+        Dim: From<D>,
+    {
+        let extents = extents.iter().cloned().map(Dim::from).collect::<Vec<_>>();
+        let values = extents.iter().map(Dim::recorded).collect::<Vec<_>>();
+        let inner = self
+            .inner
+            .port(element.id(), &values, true, false)
+            .map_err(NativeGraphMetadataError::Tensor)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
     }
 
     fn bind_checked<E: Entry>(
         &mut self,
         elements: &[(&str, Element)],
     ) -> Result<generated::NativeGraphCheckedEntry, NativeGraphMetadataError> {
-        let key = self.entry_key::<E>(elements)?;
-        let entries = &self.planning.caches().checked_entries;
-        if let Some(checked) = entries.read().expect("checked entries are never poisoned").get(&key) {
+        let type_id = std::any::TypeId::of::<E>();
+        let owned_elements: Vec<(String, Element)> = elements
+            .iter()
+            .map(|(name, element)| ((*name).to_owned(), *element))
+            .collect();
+        let local_key = (type_id, owned_elements);
+        if let Some(checked) = self.local_entries.get(&local_key) {
             return Ok(checked.clone());
         }
-        let checked = generated::NativeGraphCheckedEntry::bind::<E>(self.backend, elements)
-            .map_err(NativeGraphMetadataError::Bundle)?
-            .map_err(NativeGraphMetadataError::Unsupported)?;
-        entries.write().expect("checked entries are never poisoned").insert(key, checked.clone());
+        let shared_key: EntryKey = (self.backend, local_key.0, local_key.1.clone());
+        let entries = &self.planning.caches().checked_entries;
+        if let Some(checked) = entries
+            .read()
+            .expect("checked entries are never poisoned")
+            .get(&shared_key)
+            .cloned()
+        {
+            self.local_entries.insert(local_key, checked.clone());
+            return Ok(checked);
+        }
+        let checked =
+            generated::NativeGraphCheckedEntry::bind_in::<E>(self.planning.caches(), self.backend, elements)
+                .map_err(NativeGraphMetadataError::Bundle)?
+                .map_err(NativeGraphMetadataError::Unsupported)?;
+        insert_bounded(
+            &mut entries.write().expect("checked entries are never poisoned"),
+            MAX_CHECKED_ENTRIES,
+            shared_key,
+            checked.clone(),
+        );
+        self.local_entries.insert(local_key, checked.clone());
         Ok(checked)
     }
 
@@ -4003,14 +4172,21 @@ impl NativeGraphMetadata {
         dimensions: &[(&str, u64)],
     ) -> Result<Arc<CheckedNode>, NativeGraphMetadataError> {
         let checked = self.bind_checked::<E>(elements)?;
-        checked_call(
-            self.planning.caches(),
-            &checked,
-            E::NAME,
-            self.backend,
-            self.device,
-            &owned_dimensions(dimensions),
-        )
+        let device = self.device.filter(|d| d.backend() == self.backend);
+        let key = CallKey {
+            contract: checked.identity(),
+            implementation: std::ptr::from_ref(checked.implementation()) as usize,
+            entry: E::NAME,
+            backend: self.backend,
+            device,
+            dimensions: owned_dimensions(dimensions),
+        };
+        if let Some(call) = self.local_calls.get(&key) {
+            return call.clone();
+        }
+        let call = checked_call(self.planning.caches(), &checked, key.clone(), dimensions);
+        self.local_calls.insert(key, call.clone());
+        call
     }
 
     pub fn export(&mut self, result: &WorkflowTensor) -> Result<(), NativeGraphMetadataError> {
@@ -4027,6 +4203,18 @@ impl NativeGraphMetadata {
     ) -> Result<(), NativeGraphMetadataError> {
         self.inner
             .store(result.inner, port.inner)
+            .map_err(NativeGraphMetadataError::Workflow)
+    }
+
+    /// `NativeGraph::store_slice`.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), NativeGraphMetadataError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
             .map_err(NativeGraphMetadataError::Workflow)
     }
 
@@ -4183,10 +4371,12 @@ fn scratch_bound(
                 .fold(NativeSpecialization::new(), |statics, (name, &value)| statics.with_static(name.clone(), value));
             let configurations =
                 Arc::new(bound.scratch_configurations(&statics).map_err(|error| error.to_string())?);
-            walked
-                .write()
-                .expect("walked configurations are never poisoned")
-                .insert(key, Arc::clone(&configurations));
+            insert_bounded(
+                &mut walked.write().expect("walked configurations are never poisoned"),
+                MAX_WALKED_CONFIGS,
+                key,
+                Arc::clone(&configurations),
+            );
             configurations
         }
     };
@@ -4229,10 +4419,14 @@ fn launch_configurations_bound(
         .fold(NativeSpecialization::new(), |statics, (name, &value)| statics.with_static(name.clone(), value));
     let configurations =
         Arc::new(bound.launch_configurations(&statics).map_err(|error| error.to_string())?);
-    walked
-        .write()
-        .expect("walked launch configurations are never poisoned")
-        .insert(key, Arc::clone(&configurations));
+    insert_bounded(
+        &mut walked
+            .write()
+            .expect("walked launch configurations are never poisoned"),
+        MAX_WALKED_CONFIGS,
+        key,
+        Arc::clone(&configurations),
+    );
     Ok(configurations)
 }
 
@@ -4543,6 +4737,18 @@ impl NativeGraph {
         })
     }
 
+    /// Declare a graph-local workspace tensor descriptor writable by
+    /// [`Self::store_slice`].
+    pub fn local(&mut self, element: Element, extents: &[u64]) -> Result<NativePort, TensorError> {
+        let inner = self.inner.local(element.id(), extents)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
+    }
+
     /// Declare graph-owned mutable storage using a checked tensor parameter.
     /// The entry contract derives its representation and extents from the
     /// supplied dimension values; callers provide no independent shape.
@@ -4664,6 +4870,19 @@ impl NativeGraph {
         port: &NativePort,
     ) -> Result<(), WorkflowError> {
         self.inner.store(result.inner, port.inner)
+    }
+
+    /// Write the node result `result` directly into a leading-axis slice of
+    /// `port` (external or graph-local workspace port) starting at
+    /// `leading_offset` rows, zero-copy.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
     }
 
     /// Declare an operand carry of `rows` rows of `width` values, rounded
@@ -4830,6 +5049,16 @@ impl NativeGraphPlan {
     pub fn new_outputs(&self, charges: &Charges) -> Result<NativeGraphOutputs, TensorError> {
         self.inner
             .new_outputs(charges.inner())
+            .map(|inner| NativeGraphOutputs { inner })
+    }
+    /// A run's outputs backed by the shared `arena` (exact counterpart of
+    /// [`Self::new_slot_in`]).
+    pub fn new_outputs_in(
+        &self,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphOutputs, WorkflowError> {
+        self.inner
+            .new_outputs_in(&arena.inner)
             .map(|inner| NativeGraphOutputs { inner })
     }
     pub fn bindings(&self) -> NativeGraphBindings {
@@ -5194,6 +5423,14 @@ impl NativeGraphFamilyActive<'_> {
     pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.inner.write_input(port.inner, bytes)
     }
+    pub fn write_input_with(
+        &mut self,
+        port: &NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.inner.write_input_with(port.inner, byte_len, fill)
+    }
     pub fn attach(
         &mut self,
         bindings: NativeGraphBindings,
@@ -5276,6 +5513,14 @@ impl NativeGraphSlot {
     pub fn write_input(&mut self, port: &NativePort, bytes: &[u8]) -> Result<(), TensorError> {
         self.inner.write_input(port.inner, bytes)
     }
+    pub fn write_input_with(
+        &mut self,
+        port: &NativePort,
+        byte_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(), TensorError> {
+        self.inner.write_input_with(port.inner, byte_len, fill)
+    }
     pub fn attach(
         &mut self,
         bindings: NativeGraphBindings,
@@ -5292,6 +5537,13 @@ pub struct NativeGraphOutputs {
 }
 
 impl NativeGraphOutputs {
+    /// Reset a completed run's outputs in place for reuse by the same plan
+    /// after all exported tensor handles have been released.
+    pub fn reuse(self) -> Result<Self, WorkflowError> {
+        self.inner
+            .reuse()
+            .map(|inner| NativeGraphOutputs { inner })
+    }
     pub fn recycle(self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
         self.inner
             .recycle()
@@ -6069,20 +6321,27 @@ pub mod generated {
         WorkflowResultRef,
     };
 
+    type EntryContractKey = (
+        seismic_lang::ids::EntryId,
+        seismic_lang::entry::ElementBindings,
+    );
+    type EntryContractSlot =
+        Arc<OnceLock<Result<EntryContract, seismic_lang::checked::SourceError>>>;
+
     /// Opaque checked module token used only by generated bindings. Consumers
     /// can name the type because Rust trait implementations must, but cannot
     /// inspect or construct the compiler artifact it owns.
     pub struct Module {
         checked: Arc<seismic_lang::checked::CheckedModule>,
         /// The contract of every entry and element binding graph metadata
-        /// has bound in this process (`EntryContract`), each formed once:
-        /// graphs bind the same few over and over, and forming one per graph
-        /// makes assessment many times slower. After assessing every
-        /// assessment fixture on Metal, these and their evaluated shapes
-        /// are at most 42 MB of what the process holds beyond the decoded
-        /// module (3 MB of it evaluated shapes), and assessing them all
-        /// again adds nothing.
-        entry_contracts: std::sync::Mutex<Vec<EntryContract>>,
+        /// has bound in this module (`EntryContract`), each formed at most once
+        /// under per-key `OnceLock` singleflight: concurrent threads targeting
+        /// the same cold `(entry, bindings)` share one monomorphization instead
+        /// of repeating it in lockstep.
+        entry_contracts: std::sync::RwLock<std::collections::HashMap<EntryContractKey, EntryContractSlot>>,
+        /// Highest [`PlanningSession`] generation in which this `Module` has
+        /// already been pinned into `PlanningCaches::modules`.
+        pinned_generation: std::sync::atomic::AtomicU64,
     }
 
     /// What graph metadata reads of one checked entry at one element
@@ -6090,33 +6349,10 @@ pub mod generated {
     /// monomorphized entry they are derived from (`LogicalEntry`, its
     /// arena and semantic program) is formed to derive them and dropped:
     /// nothing else of it is read, and it is most of its size.
+    #[derive(Clone)]
     struct EntryContract {
-        entry: seismic_lang::ids::EntryId,
-        bindings: seismic_lang::entry::ElementBindings,
         schema: Arc<seismic_lang::entry::CallSchema>,
         shapes: Arc<seismic_lang::entry::CompiledEntryShapes>,
-    }
-
-    /// The compiled shapes every module of the process retains in its
-    /// cache: each memoizes the shapes it has evaluated
-    /// (`CompiledEntryShapes::forget_evaluated`).
-    static RETAINED_ENTRY_SHAPES: std::sync::Mutex<
-        Vec<std::sync::Weak<seismic_lang::entry::CompiledEntryShapes>>,
-    > = std::sync::Mutex::new(Vec::new());
-
-    /// Forget the evaluated shapes held by every live module's compiled entry
-    /// shapes, and return how many evaluated entry shapes were released.
-    /// Invoked only when the last active [`crate::PlanningSession`] ends.
-    pub(super) fn forget_retained_entry_shapes() -> usize {
-        let mut retained = RETAINED_ENTRY_SHAPES
-            .lock()
-            .expect("retained entry shapes poisoned");
-        retained.retain(|shapes| shapes.strong_count() > 0);
-        retained
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .map(|shapes| shapes.forget_evaluated())
-            .sum()
     }
 
     /// Opaque proof that a generated entry name resolved in its own checked
@@ -6150,8 +6386,20 @@ pub mod generated {
         fn new(checked: seismic_lang::checked::CheckedModule) -> Self {
             Self {
                 checked: Arc::new(checked),
-                entry_contracts: std::sync::Mutex::new(Vec::new()),
+                entry_contracts: std::sync::RwLock::new(std::collections::HashMap::new()),
+                pinned_generation: std::sync::atomic::AtomicU64::new(0),
             }
+        }
+
+        pub(super) fn is_pinned_for(&self, generation: u64) -> bool {
+            self.pinned_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == generation
+        }
+
+        pub(super) fn mark_pinned_for(&self, generation: u64) {
+            self.pinned_generation
+                .fetch_max(generation, std::sync::atomic::Ordering::Release);
         }
 
         /// The checked module the bundle holds: every source the build
@@ -6170,7 +6418,7 @@ pub mod generated {
         }
 
         /// The call schema and compiled tensor shapes of `entry` at
-        /// `bindings` (`EntryContract`), formed on first use.
+        /// `bindings` (`EntryContract`), formed once under per-key singleflight.
         fn entry_contract(
             &self,
             entry: seismic_lang::ids::EntryId,
@@ -6182,42 +6430,46 @@ pub mod generated {
             ),
             seismic_lang::checked::SourceError,
         > {
-            let held = |contracts: &[EntryContract]| {
-                contracts
-                    .iter()
-                    .find(|contract| contract.entry == entry && contract.bindings == *bindings)
-                    .map(|contract| (contract.schema.clone(), contract.shapes.clone()))
-            };
-            if let Some(contract) = held(
-                &self
+            self.entry_contract_with_hook(entry, bindings, || {})
+        }
+
+        fn entry_contract_with_hook(
+            &self,
+            entry: seismic_lang::ids::EntryId,
+            bindings: &seismic_lang::entry::ElementBindings,
+            on_build: impl FnOnce(),
+        ) -> Result<
+            (
+                Arc<seismic_lang::entry::CallSchema>,
+                Arc<seismic_lang::entry::CompiledEntryShapes>,
+            ),
+            seismic_lang::checked::SourceError,
+        > {
+            let key = (entry, bindings.clone());
+            let slot = {
+                let contracts = self
                     .entry_contracts
-                    .lock()
-                    .expect("entry contract mutex poisoned"),
-            ) {
-                return Ok(contract);
+                    .read()
+                    .expect("entry contract lock poisoned");
+                contracts.get(&key).cloned()
             }
-            let logical = self.checked.entry(entry, bindings)?;
-            let schema = logical.shared_schema();
-            let shapes = Arc::new(logical.compile_tensor_shapes());
-            drop(logical);
-            let mut contracts = self
-                .entry_contracts
-                .lock()
-                .expect("entry contract mutex poisoned");
-            if let Some(contract) = held(&contracts) {
-                return Ok(contract);
-            }
-            RETAINED_ENTRY_SHAPES
-                .lock()
-                .expect("retained entry shapes poisoned")
-                .push(Arc::downgrade(&shapes));
-            contracts.push(EntryContract {
-                entry,
-                bindings: bindings.clone(),
-                schema: schema.clone(),
-                shapes: shapes.clone(),
+            .unwrap_or_else(|| {
+                let mut contracts = self
+                    .entry_contracts
+                    .write()
+                    .expect("entry contract lock poisoned");
+                Arc::clone(contracts.entry(key).or_insert_with(|| Arc::new(OnceLock::new())))
             });
-            Ok((schema, shapes))
+            slot.get_or_init(|| {
+                on_build();
+                let logical = self.checked.entry(entry, bindings)?;
+                let schema = logical.shared_schema();
+                let shapes = Arc::new(logical.compile_tensor_shapes());
+                drop(logical);
+                Ok(EntryContract { schema, shapes })
+            })
+            .clone()
+            .map(|contract| (contract.schema, contract.shapes))
         }
     }
 
@@ -6242,11 +6494,17 @@ pub mod generated {
             let (schema, shapes) = module.entry_contract(entry, &f32_binding).unwrap();
             assert!(Arc::ptr_eq(&first_schema, &schema));
             assert!(Arc::ptr_eq(&first_shapes, &shapes));
-            assert_eq!(module.entry_contracts.lock().unwrap().len(), 1);
+            assert_eq!(module.entry_contracts.read().unwrap().len(), 1);
         }
+
+        /// Serializes tests that observe process-global `PLANNING_STATE.active == 0`.
+        static PLANNING_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
         #[test]
         fn planning_session_isolates_concurrent_loads_and_releases_on_last_end() {
+            let _serial = PLANNING_STATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -6256,7 +6514,7 @@ pub mod generated {
                     "fn copy[N](input: &tensor[N] A) -> tensor[N] A:\n    return to_owned(input)\n"
                         .into(),
             }]);
-            let module = Module::new(check_source(source).unwrap());
+            let module = Arc::new(Module::new(check_source(source).unwrap()));
             let entry = module.entry_named("copy").unwrap().id();
             let f32_binding =
                 seismic_lang::entry::ElementBindings::new().bind("A", Element::f32().id());
@@ -6269,7 +6527,7 @@ pub mod generated {
                 session_b.caches.as_ref().unwrap(),
             ));
 
-            // Populate both a session-owned cache and an evaluated entry shape.
+            // Populate both a session-owned cache and a pinned module.
             let cache_key = (0x1234usize, None, vec![64u64]);
             session_a
                 .caches()
@@ -6277,10 +6535,13 @@ pub mod generated {
                 .write()
                 .unwrap()
                 .insert(cache_key.clone(), Arc::new(Vec::new()));
+            crate::pin_module_in_active_planning(&module);
+            let module_weak = Arc::downgrade(&module);
+            drop(module);
             let _ = shapes.parameter_shape("input", &[("N", 16)]).unwrap();
 
             // Ending session A while session B is still active must NOT wipe B's
-            // working set or forget evaluated entry shapes.
+            // working set or unpin the module.
             assert_eq!(session_a.finish(), None);
             assert!(
                 session_b
@@ -6291,15 +6552,22 @@ pub mod generated {
                     .contains_key(&cache_key),
                 "finishing one session must not clear another active session's cache"
             );
+            assert!(
+                module_weak.upgrade().is_some(),
+                "finishing one session must not unpin modules while another session is active"
+            );
 
-            // Ending the last active session drops the caches and forgets
-            // evaluated entry shapes.
+            // Ending the last active session drops the caches and unpins modules.
             let released = session_b
                 .finish()
                 .expect("last active session must release caches");
             assert!(
-                released >= 1,
-                "expected at least 1 evaluated entry shape released, got {released}"
+                released >= 2,
+                "expected at least 2 cached planning entries released, got {released}"
+            );
+            assert!(
+                module_weak.upgrade().is_none(),
+                "last active session must release pinned modules"
             );
             {
                 let state = crate::PLANNING_STATE.lock().unwrap();
@@ -6325,7 +6593,178 @@ pub mod generated {
                 assert_eq!(state.active, 0);
                 assert!(state.caches.is_none());
             }
-            assert_eq!(shapes.forget_evaluated(), 0);
+        }
+
+        #[test]
+        fn overlapping_planning_sessions_bound_caches_and_evaluate_shapes_statelessly() {
+            let _serial = PLANNING_STATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let source = SourceSet::new(vec![SourceFile {
+                path: "cache_bound.seismic".into(),
+                text:
+                    "fn copy[N](input: &tensor[N] A) -> tensor[N] A:\n    return to_owned(input)\n"
+                        .into(),
+            }]);
+            let module = Module::new(check_source(source).unwrap());
+            let entry = module.entry_named("copy").unwrap().id();
+            let f32_binding =
+                seismic_lang::entry::ElementBindings::new().bind("A", Element::f32().id());
+            let (_, shapes) = module.entry_contract(entry, &f32_binding).unwrap();
+
+            let session_a = crate::PlanningSession::begin();
+            let session_b = crate::PlanningSession::begin();
+
+            {
+                let mut walked = session_a.caches().scratch_walked.write().unwrap();
+                for i in 0..(crate::MAX_WALKED_CONFIGS + 64) {
+                    crate::insert_bounded(
+                        &mut walked,
+                        crate::MAX_WALKED_CONFIGS,
+                        (i, None, vec![i as u64]),
+                        Arc::new(Vec::new()),
+                    );
+                }
+                assert!(walked.len() <= crate::MAX_WALKED_CONFIGS);
+                assert!(walked.len() >= 64);
+            }
+
+            // Evaluate many distinct shapes across overlapping sessions:
+            // CompiledEntryShapes holds no mutable cache and evaluates accurately.
+            for n in 1..=(2_048 + 32) {
+                let shape = shapes.parameter_shape("input", &[("N", n as u64)]).unwrap();
+                assert_eq!(shape.extents, vec![n as u64]);
+            }
+
+            assert_eq!(session_a.finish(), None);
+            assert!(session_b.finish().is_some());
+        }
+
+        #[test]
+        fn thirty_two_thread_entry_contract_singleflight_and_lock_free_shapes() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Barrier;
+
+            const THREADS: usize = 32;
+            let source = SourceSet::new(vec![SourceFile {
+                path: "singleflight.seismic".into(),
+                text:
+                    "fn copy[N](input: &tensor[N] A) -> tensor[N] A:\n    return to_owned(input)\n"
+                        .into(),
+            }]);
+            let module = Arc::new(Module::new(check_source(source).unwrap()));
+            let entry = module.entry_named("copy").unwrap().id();
+            let f32_binding =
+                seismic_lang::entry::ElementBindings::new().bind("A", Element::f32().id());
+
+            let build_count = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|tid| {
+                    let module = Arc::clone(&module);
+                    let binding = f32_binding.clone();
+                    let build_count = Arc::clone(&build_count);
+                    let barrier = Arc::clone(&barrier);
+                    seismic_threads::spawn("entry-contract-stress", move || {
+                        barrier.wait();
+                        let (schema, shapes) = module
+                            .entry_contract_with_hook(entry, &binding, || {
+                                build_count.fetch_add(1, Ordering::SeqCst);
+                            })
+                            .unwrap();
+                        for step in 0..64u64 {
+                            let n = (tid as u64 + 1) * 16 + step;
+                            let shape = shapes.parameter_shape("input", &[("N", n)]).unwrap();
+                            assert_eq!(shape.extents, vec![n]);
+                            let (params, results) = shapes.all_shapes(&[("N", n)]).unwrap();
+                            assert_eq!(params[0].as_ref().unwrap().extents, vec![n]);
+                            assert_eq!(results[0].as_ref().unwrap().extents, vec![n]);
+                        }
+                        let _ = Element::f32().integer_codes();
+                        (schema, shapes)
+                    })
+                    .expect("spawn entry contract stress worker")
+                })
+                .collect();
+
+            let contracts: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker thread must not panic"))
+                .collect();
+            assert_eq!(
+                build_count.load(Ordering::SeqCst),
+                1,
+                "cold entry_contract must monomorphize exactly once across 32 concurrent threads"
+            );
+            assert_eq!(module.entry_contracts.read().unwrap().len(), 1);
+            let (first_schema, first_shapes) = &contracts[0];
+            for (schema, shapes) in &contracts[1..] {
+                assert!(Arc::ptr_eq(first_schema, schema));
+                assert!(Arc::ptr_eq(first_shapes, shapes));
+            }
+        }
+
+        #[test]
+        fn thirty_two_thread_module_slot_singleflight_and_reclamation() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Barrier;
+
+            let _serial = PLANNING_STATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            const THREADS: usize = 32;
+            let slot = Arc::new(ModuleSlot::new());
+            let decode_count = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(THREADS));
+
+            let session = crate::PlanningSession::begin();
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let slot = Arc::clone(&slot);
+                    let decode_count = Arc::clone(&decode_count);
+                    let barrier = Arc::clone(&barrier);
+                    seismic_threads::spawn("module-slot-stress", move || {
+                        barrier.wait();
+                        module_from_slot(&slot, || {
+                            decode_count.fetch_add(1, Ordering::SeqCst);
+                            let source = SourceSet::new(vec![SourceFile {
+                                path: "slot.seismic".into(),
+                                text: "fn copy[N](input: &tensor[N] A) -> tensor[N] A:\n    return to_owned(input)\n"
+                                    .into(),
+                            }]);
+                            Ok(check_source(source).unwrap())
+                        })
+                        .unwrap()
+                    })
+                    .expect("spawn module slot stress worker")
+                })
+                .collect();
+
+            let modules: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker thread must not panic"))
+                .collect();
+            assert_eq!(
+                decode_count.load(Ordering::SeqCst),
+                1,
+                "cold ModuleSlot must decode exactly once across 32 concurrent threads"
+            );
+            let weak = Arc::downgrade(&modules[0]);
+            for module in &modules[1..] {
+                assert!(Arc::ptr_eq(&modules[0], module));
+            }
+            drop(modules);
+            // Pinned inside the active PlanningSession, so weak stays alive.
+            assert!(
+                weak.upgrade().is_some(),
+                "active PlanningSession must keep decoded Module pinned"
+            );
+            assert!(session.finish().is_some());
+            // Once the last PlanningSession ends, the Weak slot releases the Module.
+            assert!(
+                weak.upgrade().is_none(),
+                "ending last PlanningSession must reclaim Module from ModuleSlot"
+            );
         }
     }
 
@@ -6659,7 +7098,25 @@ pub mod generated {
             elements: &[(&str, Element)],
         ) -> Result<Result<Self, String>, CheckedBundleError> {
             let module = E::module()?;
-            let entry = E::resolve(&module)?;
+            Self::bind_module::<E>(&module, backend, elements)
+        }
+
+        pub(super) fn bind_in<E: Entry>(
+            caches: &crate::PlanningCaches,
+            backend: BackendName,
+            elements: &[(&str, Element)],
+        ) -> Result<Result<Self, String>, CheckedBundleError> {
+            let module = E::module()?;
+            crate::pin_module_in_caches(caches, &module);
+            Self::bind_module::<E>(&module, backend, elements)
+        }
+
+        fn bind_module<E: Entry>(
+            module: &Module,
+            backend: BackendName,
+            elements: &[(&str, Element)],
+        ) -> Result<Result<Self, String>, CheckedBundleError> {
+            let entry = E::resolve(module)?;
             let bindings = element_bindings(elements);
             let Some(implementation) = module
                 .checked()
@@ -7214,53 +7671,100 @@ pub mod generated {
         }
     }
 
+    enum ModuleSlotState {
+        Empty,
+        Loading(Arc<OnceLock<Result<Arc<Module>, CheckedBundleError>>>),
+        Loaded(std::sync::Weak<Module>),
+    }
+
     /// Weak static cache for a generated bundle's decoded [`Module`].
     ///
-    /// Decodes on demand and stays resident for the lifetime of any active
-    /// [`crate::PlanningSession`] wave (which holds strong `Arc<Module>` pins
-    /// inside `PlanningCaches`). When the last active planning session ends,
-    /// those pins drop and the `CheckedModule` ASTs, `entry_contracts`, and
-    /// bound declarations are reclaimed automatically. Any one-off lookup
-    /// outside a planning session holds its `Arc<Module>` only for the call's
-    /// duration and never leaks permanently.
+    /// Decodes on demand under per-slot singleflight so concurrent threads
+    /// hitting a cold slot never decode the same bundle concurrently. Stays
+    /// resident for the lifetime of any active [`crate::PlanningSession`] wave
+    /// (which holds strong `Arc<Module>` pins inside `PlanningCaches`). When
+    /// the last active planning session ends, those pins drop and the
+    /// `CheckedModule` ASTs, `entry_contracts`, and bound declarations are
+    /// reclaimed automatically. Any one-off lookup outside a planning session
+    /// holds its `Arc<Module>` only for the call's duration and never leaks
+    /// permanently.
     pub struct ModuleSlot {
-        module: std::sync::Mutex<std::sync::Weak<Module>>,
+        state: std::sync::RwLock<ModuleSlotState>,
+    }
+
+    impl Default for ModuleSlot {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl ModuleSlot {
         pub const fn new() -> Self {
             Self {
-                module: std::sync::Mutex::new(std::sync::Weak::new()),
+                state: std::sync::RwLock::new(ModuleSlotState::Empty),
             }
         }
+    }
+
+    fn module_from_slot(
+        slot: &ModuleSlot,
+        decode: impl FnOnce() -> Result<seismic_lang::checked::CheckedModule, CheckedBundleError>,
+    ) -> Result<Arc<Module>, CheckedBundleError> {
+        {
+            let guard = slot.state.read().expect("module slot poisoned");
+            if let ModuleSlotState::Loaded(weak) = &*guard {
+                if let Some(module) = weak.upgrade() {
+                    drop(guard);
+                    crate::pin_module_in_active_planning(&module);
+                    return Ok(module);
+                }
+            }
+        }
+        let inflight = {
+            let mut guard = slot.state.write().expect("module slot poisoned");
+            match &*guard {
+                ModuleSlotState::Loaded(weak) => {
+                    if let Some(module) = weak.upgrade() {
+                        drop(guard);
+                        crate::pin_module_in_active_planning(&module);
+                        return Ok(module);
+                    }
+                    let inflight = Arc::new(OnceLock::new());
+                    *guard = ModuleSlotState::Loading(Arc::clone(&inflight));
+                    inflight
+                }
+                ModuleSlotState::Empty => {
+                    let inflight = Arc::new(OnceLock::new());
+                    *guard = ModuleSlotState::Loading(Arc::clone(&inflight));
+                    inflight
+                }
+                ModuleSlotState::Loading(existing) => Arc::clone(existing),
+            }
+        };
+        let result = inflight
+            .get_or_init(|| decode().map(|checked| Arc::new(Module::new(checked))))
+            .clone();
+        {
+            let mut guard = slot.state.write().expect("module slot poisoned");
+            if matches!(&*guard, ModuleSlotState::Loading(current) if Arc::ptr_eq(current, &inflight))
+            {
+                *guard = match &result {
+                    Ok(module) => ModuleSlotState::Loaded(Arc::downgrade(module)),
+                    Err(_) => ModuleSlotState::Empty,
+                };
+            }
+        }
+        if let Ok(module) = &result {
+            crate::pin_module_in_active_planning(module);
+        }
+        result
     }
 
     pub fn module_from_bundle(
         slot: &'static ModuleSlot,
         bytes: &'static [u8],
     ) -> Result<Arc<Module>, CheckedBundleError> {
-        {
-            let weak = slot.module.lock().expect("module slot poisoned");
-            if let Some(module) = weak.upgrade() {
-                drop(weak);
-                crate::pin_module_in_active_planning(&module);
-                return Ok(module);
-            }
-        }
-        let decoded = Arc::new(Module::new(seismic_lang::bundle::decode_checked_bundle(
-            bytes,
-        )?));
-        let module = {
-            let mut weak = slot.module.lock().expect("module slot poisoned");
-            if let Some(existing) = weak.upgrade() {
-                existing
-            } else {
-                *weak = Arc::downgrade(&decoded);
-                decoded
-            }
-        };
-        crate::pin_module_in_active_planning(&module);
-        Ok(module)
+        module_from_slot(slot, || seismic_lang::bundle::decode_checked_bundle(bytes))
     }
 }
 

@@ -167,9 +167,18 @@ console.log("MAGNITUDE_ICN_READY " + JSON.stringify({
   pid: process.pid,
 }));
 
+const shutdownDelayMs = Number(process.env.FAKE_ICN_SHUTDOWN_DELAY_MS ?? "0");
+const ignoreSigterm = process.env.FAKE_ICN_IGNORE_SIGTERM === "1";
+let shuttingDown = false;
 const shutdown = () => {
+  if (ignoreSigterm || shuttingDown) return;
+  shuttingDown = true;
   server.stop(true);
-  process.exit(0);
+  if (shutdownDelayMs > 0) {
+    setTimeout(() => process.exit(0), shutdownDelayMs);
+  } else {
+    process.exit(0);
+  }
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
@@ -187,9 +196,14 @@ const waitForFile = async (path: string, timeoutMs = 5000) => {
 }
 
 const withFakeIcnAcn = async (
-  options: { readonly drainTimeout?: Duration.DurationInput } = {},
+  options: {
+    readonly drainTimeout?: Duration.DurationInput
+    readonly shutdownDelayMs?: number
+    readonly ignoreSigterm?: boolean
+  } = {},
   run: (ctx: {
     readonly port: number
+    readonly dataDir: string
     readonly inflightMarker: string
     readonly triggerShutdown: () => Effect.Effect<boolean>
     readonly awaitServerExit: Effect.Effect<void, unknown>
@@ -213,6 +227,12 @@ const withFakeIcnAcn = async (
   vi.stubEnv("MAGNITUDE_ICN_PATH", installation)
   vi.stubEnv("FAKE_ICN_DELAY_MS", "350")
   vi.stubEnv("FAKE_ICN_INFLIGHT_FILE", inflightMarker)
+  if (options.shutdownDelayMs !== undefined) {
+    vi.stubEnv("FAKE_ICN_SHUTDOWN_DELAY_MS", String(options.shutdownDelayMs))
+  }
+  if (options.ignoreSigterm) {
+    vi.stubEnv("FAKE_ICN_IGNORE_SIGTERM", "1")
+  }
 
   try {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
@@ -242,9 +262,10 @@ const withFakeIcnAcn = async (
 
       yield* run({
         port,
+        dataDir,
         inflightMarker,
         triggerShutdown: () => Deferred.succeed(shutdown, undefined),
-        awaitServerExit: Fiber.join(serverFiber).pipe(Effect.timeout("10 seconds")),
+        awaitServerExit: Fiber.join(serverFiber).pipe(Effect.timeout("22 seconds")),
         healthStates,
       })
     })))
@@ -351,4 +372,24 @@ describe.skipIf(process.platform === "win32")("ACN handoff shutdown draining (Is
       }
     }))
   }, 20000)
+
+  it("allows a slow-stopping ICN (>500ms) to exit cleanly on SIGTERM without SIGKILL or crashing ACN", async () => {
+    await withFakeIcnAcn({ shutdownDelayMs: 800 }, ({ dataDir, triggerShutdown, awaitServerExit }) => Effect.gen(function* () {
+      yield* triggerShutdown()
+      yield* awaitServerExit
+      const log = yield* Effect.promise(() => Bun.file(join(dataDir, "logs", "inference.log")).text())
+      expect(log).toContain("magnitude-inference exited with code 0")
+      expect(log).not.toContain("SIGKILL")
+    }))
+  }, 20000)
+
+  it("completes administrative shutdown cleanly when ICN ignores SIGTERM and must be force-killed with SIGKILL", async () => {
+    await withFakeIcnAcn({ ignoreSigterm: true }, ({ dataDir, triggerShutdown, awaitServerExit }) => Effect.gen(function* () {
+      yield* triggerShutdown()
+      // Must settle cleanly without failing with SystemError (SIGKILL) or AcnRestartRequired.
+      yield* awaitServerExit
+      const log = yield* Effect.promise(() => Bun.file(join(dataDir, "logs", "inference.log")).text())
+      expect(log).toContain("SIGKILL")
+    }))
+  }, 30000)
 })

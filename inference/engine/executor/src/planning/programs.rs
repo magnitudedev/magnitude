@@ -269,6 +269,17 @@ impl TargetProgramPlan {
         self.entry_norm
     }
 
+    /// Whether any target block consumes a per-row media mask (`Router::media_bias`
+    /// or `NGramMedia::Blocking`).
+    pub fn has_media_mask(&self) -> bool {
+        self.blocks.iter().any(|block| {
+            matches!(
+                block.feed_forward(),
+                Some(FeedForwardProgramSlot::GeneralRouted(binding)) if binding.shape.media_bias
+            ) || block.ngram().is_some_and(|ng| ng.rule.media_blocking != 0)
+        })
+    }
+
     /// The draft taps whose fusion replaces the readout's features.
     pub fn taps(&self) -> Option<&TapProgramPlan> {
         self.taps.as_ref()
@@ -831,6 +842,7 @@ pub(super) fn derive_program_plan(
         activation: active_element,
     };
     let decoder = &definition.decoder;
+    let has_vision = definition.vision.is_some();
     let streams = operators::streams::StreamsGeometry::of(decoder)?;
     let mut blocks = Vec::with_capacity(decoder.blocks.len());
     for (index, block) in decoder.blocks.iter().enumerate() {
@@ -862,6 +874,7 @@ pub(super) fn derive_program_plan(
                             |scope, kind| lookup(target, scope, kind),
                             |scope, kind| planned_scalable(target, scope, kind),
                             active_element,
+                            has_vision,
                         )
                     })
                     .transpose()?,
@@ -941,6 +954,7 @@ pub(super) fn derive_program_plan(
                             |kind| lookup(target, scope, kind),
                             table,
                             active_element,
+                            has_vision,
                         )
                     })
                     .transpose()?,
@@ -1117,6 +1131,7 @@ pub(super) fn derive_program_plan(
                             |scope, kind| lookup(weights, scope, kind),
                             |scope, kind| planned_scalable(weights, scope, kind),
                             active_element,
+                            false,
                         )?;
                         let bank_binding = bank
                             .and_then(|bank| {
@@ -1262,6 +1277,7 @@ fn shared_head_program_plan(
                         lookup,
                         |scope, kind| planned_scalable(weights, scope, kind),
                         activation,
+                        false,
                     )
                 })
                 .transpose()?,
@@ -1332,6 +1348,7 @@ fn draft_program_plan(
             |scope, kind| lookup(weights, scope, kind),
             |scope, kind| planned_scalable(weights, scope, kind),
             activation,
+            false,
         )?;
         let bank_binding = bank
             .and_then(|bank| {
@@ -1357,7 +1374,8 @@ fn draft_program_plan(
                 operators::streams::StreamsMixing::Sinkhorn { input, numerics } => {
                     (input, numerics)
                 }
-                operators::streams::StreamsMixing::LowRank { .. } => {
+                operators::streams::StreamsMixing::LowRank { .. }
+                | operators::streams::StreamsMixing::Static => {
                     return Err(PlanError::Unsupported(
                         "draft layers admit Sinkhorn hyper-connections only",
                     ));

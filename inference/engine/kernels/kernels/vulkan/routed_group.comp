@@ -69,6 +69,14 @@ uint group_chunk_choices(uint64_t first, uint64_t live) {
     return rest < uint64_t(SEISMIC_CONST_VULKAN_GROUP_CHOICES) ? uint(rest) : uint(SEISMIC_CONST_VULKAN_GROUP_CHOICES);
 }
 
+uint group_uvec4_get(uvec4 v, uint i) {
+    return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w));
+}
+
+void group_uvec4_set(inout uvec4 v, uint i, uint x) {
+    if (i == 0u) v.x = x; else if (i == 1u) v.y = x; else if (i == 2u) v.z = x; else v.w = x;
+}
+
 // Cooperative shared-memory atomic histogram of this chunk's choices by expert.
 void routed_group_count() {
     const uint experts = uint(SEISMIC_DIM_E);
@@ -199,14 +207,14 @@ void routed_group_place() {
         const uint per_sg = (choices + 7u) / 8u;
         const uint w_lo = min(w * per_sg, choices);
         const uint w_hi = min(w_lo + per_sg, choices);
-        uint ex_cached[4];
+        uvec4 ex_cached = uvec4(0xffffffffu);
         [[unroll]] for (uint it = 0u; it < 4u; ++it) {
             const uint idx = w_lo + it * 32u + lane;
             const bool act = idx < w_hi;
             const int raw = act ? group_route(base + first + uint64_t(idx)) : -1;
             const bool valid = act && raw >= 0 && uint(raw) < experts;
             const uint ex = valid ? uint(raw) : 0xffffffffu;
-            ex_cached[it] = ex;
+            group_uvec4_set(ex_cached, it, ex);
             if (valid)
                 atomicAdd(seismic_shared_u32[warp_hist + ex * 8u + w], 1u);
         }
@@ -230,7 +238,7 @@ void routed_group_place() {
         [[unroll]] for (uint it = 0u; it < 4u; ++it) {
             const uint idx = w_lo + it * 32u + lane;
             const bool act = idx < w_hi;
-            const uint ex = ex_cached[it];
+            const uint ex = group_uvec4_get(ex_cached, it);
             const bool valid = act && ex < experts;
             seismic_shared_u32[sg_ex + w * 32u + lane] = valid ? ex : 0xffffffffu;
             subgroupMemoryBarrierShared();

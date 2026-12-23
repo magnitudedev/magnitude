@@ -134,7 +134,7 @@ impl DemandTarget<'_> {
 
 pub(super) enum Tuning<'a> {
     /// A preparation's tuner, in its count, census or search phase.
-    Tuner(Tuner<'a>),
+    Tuner(Box<Tuner<'a>>),
     /// A listing's model: its entries' static values, and nothing to tune.
     Listing(ModelInputs<'a>),
     /// Metadata-only pass that collects the union of reachable served row
@@ -348,7 +348,7 @@ impl<'a> Tuning<'a> {
         }
     }
 
-    pub fn into_tuner(self) -> Tuner<'a> {
+    pub fn into_tuner(self) -> Box<Tuner<'a>> {
         match self {
             Self::Tuner(tuner) => tuner,
             Self::Listing(_) | Self::ServedRanges { .. } | Self::Demand { .. } => {
@@ -1154,7 +1154,7 @@ mod tests {
                 "dense_output",
                 &[("A", bf16), ("DW", bf16)],
                 "A=bf16,DW=bf16",
-                &[("H", 2048), ("F", 5632), ("DS", 0), ("DB", 0)],
+                &[("H", 2048), ("SN", 1), ("IN", 0), ("F", 5632), ("DS", 0), ("DB", 0)],
             )
             .unwrap_or_else(|e| panic!("dense_output domain_statics on {backend:?}: {e:?}"));
             dense_impl

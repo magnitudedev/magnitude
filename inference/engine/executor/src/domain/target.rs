@@ -147,6 +147,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
     }
 
+    /// Whether a completed target flight is a 1-row `FrontEntry::Verify`
+    /// re-anchor pass transitioning from plain decode into verify on a
+    /// fronting load (`self.fronts()`). Non-fronting drafters (e.g. DFlash)
+    /// keep `Demand::FEATURES` enabled on every plain decode step while the
+    /// drafter is live, so those steps are steady-state plain decode and must
+    /// remain timed (`Passes::sums[0][0]`).
+    pub(super) fn is_verify_reanchor(&self, verifies: bool, has_front: bool, demands_features: bool) -> bool {
+        self.fronts() && !verifies && !has_front && demands_features
+    }
+
     /// Submit one target group with state advances already reserved, or
     /// claim the queued step it equals. The steps that run behind it
     /// (`behind`) queue in the domain (`queue`); the flight holds the
@@ -296,16 +306,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.restore_advances(requests, advances);
                 abort(self, priming, front);
                 return Err(match error {
-                    crate::SubmitError::Capacity(capacity) => {
-                        Unsubmitted::Refused(DomainError::Capacity(capacity))
-                    }
+                    crate::SubmitError::Capacity(capacity) => Unsubmitted::Refused(
+                        DomainError::Capacity(
+                            capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                        ),
+                    ),
                     other => Unsubmitted::Failed(other.into()),
                 });
             }
         };
         let flight_requests = requests.iter().map(|(request, ..)| *request).collect::<Vec<_>>();
         let epochs = self.family.expert_bank().map(|bank| (bank.regime_epoch(), bank.bank_epoch()));
-        self.verify_turns.launched(&flight_requests, started, epochs);
+        let component_epoch = self.component_lifecycle_epoch();
+        self.verify_turns.launched(&flight_requests, started, epochs, component_epoch);
         let work = TargetWork {
             runnable: self.service_start(&flight_requests, started),
             verifies: operations.iter().any(|operation| self.verify_pass(operation)),
@@ -824,11 +837,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         operations: &[Operation],
         ahead: &[Operation],
-    ) -> Result<Vec<Vec<u64>>, String> {
+    ) -> Result<Vec<Vec<Option<u64>>>, String> {
         let context = crate::operators::row_rule_context(&self.definition.decoder);
         if context == 0 {
             return Ok(vec![Vec::new(); operations.len()]);
         }
+        let blocking = self.definition.vision.is_some()
+            && crate::operators::row_rules(&self.definition.decoder)
+                .into_iter()
+                .any(|(_, hash)| hash.media == magnitude_family_contracts::NGramMedia::Blocking);
         operations
             .iter()
             .map(|operation| {
@@ -849,21 +866,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut end = ahead.first().map_or(*position, |(start, _)| *start);
-                let mut tokens = self.preceding_tokens(*request, end, context)?.to_vec();
+                let mut tokens = self.preceding_ngram_tokens(*request, end, context, blocking)?;
+                let spans = self.requests.get(request).map(|e| e.input.layout().spans()).unwrap_or(&[]);
                 for (at, fed) in ahead {
                     if at != end {
                         return Err("a chain's launches do not follow each other".into());
                     }
-                    tokens.extend_from_slice(fed);
+                    tokens.extend(fed.iter().enumerate().map(|(offset, token)| {
+                        let pos = at + offset;
+                        if blocking && spans.iter().any(|span| span.start <= pos && pos < span.end) {
+                            None
+                        } else {
+                            Some(u64::from(token.0))
+                        }
+                    }));
                     end += fed.len();
                 }
                 if end != *position {
                     return Err("a chained launch does not follow the launches before it".into());
                 }
-                Ok(tokens[tokens.len().saturating_sub(context)..]
-                    .iter()
-                    .map(|token| u64::from(token.0))
-                    .collect())
+                Ok(tokens[tokens.len().saturating_sub(context)..].to_vec())
             })
             .collect()
     }
@@ -879,6 +901,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     ) -> Result<(Vec<PendingOperationOutcome>, StateBindings), DomainError> {
         let TargetFlight { work, bindings } = flight;
         let pending = self.finish_target_work(work)?;
+        self.begin_host_turn(pending.iter().map(|item| item.request));
         Ok((pending, bindings))
     }
 
@@ -894,11 +917,18 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         };
         let target_ended = Instant::now();
-        // A 1-row `FrontEntry::Verify` re-anchor pass (`!verifies`, no chained
-        // front head, requesting `Demand::FEATURES`) is a verify-entry setup
-        // step, not steady-state plain decode `T(0)`: keep it untimed for
-        // `Passes::sums[0][0]`.
-        let verify_reanchor = !flight.verifies && flight.front.is_none() && flight.demands_features;
+        // On a fronting load (`self.fronts()`), a 1-row `FrontEntry::Verify`
+        // re-anchor pass (`!verifies`, no chained front head, requesting
+        // `Demand::FEATURES`) is a verify-entry setup step, not steady-state
+        // plain decode `T(0)`: keep it untimed for `Passes::sums[0][0]`.
+        // Non-fronting loads (e.g. DFlash) keep `Demand::FEATURES` enabled on
+        // every plain decode step while the drafter is live, so those steps
+        // are steady-state plain decode and must remain timed.
+        let verify_reanchor = self.is_verify_reanchor(
+            flight.verifies,
+            flight.front.is_some(),
+            flight.demands_features,
+        );
         let target_timed = if verify_reanchor {
             Timed::Untimed
         } else {
@@ -1305,8 +1335,42 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 item.physical_duration += timing.finish;
             }
         }
+        if self.measures.is_some() {
+            let decode_rows: u64 = pending
+                .iter()
+                .filter(|item| {
+                    matches!(item.kind, WorkKind::Decode | WorkKind::Verify)
+                        && item.request != RequestId(u64::MAX)
+                })
+                .map(|item| item.rows as u64)
+                .sum();
+            if decode_rows > 0 {
+                self.served.borrow_mut().record_decode_rows(decode_rows);
+            }
+            let prefill_rows: u64 = pending
+                .iter()
+                .filter(|item| {
+                    item.kind == WorkKind::Prefill
+                        && matches!(item.outcome, Outcome::Forward { .. })
+                        && item.committed_rows > 1
+                })
+                .map(|item| item.committed_rows as u64)
+                .sum();
+            if prefill_rows > 1 {
+                if let Some(duration) = pending
+                    .iter()
+                    .find(|item| {
+                        item.kind == WorkKind::Prefill
+                            && matches!(item.outcome, Outcome::Forward { .. })
+                            && item.committed_rows > 1
+                    })
+                    .map(|item| item.physical_duration.as_secs_f64())
+                {
+                    self.served.borrow_mut().record_prefill(prefill_rows, duration);
+                }
+            }
+        }
         self.target_timing = Some(timing);
-        self.begin_host_turn(pending.iter().map(|item| item.request));
         if verified {
             let epochs = self.family.expert_bank().map(|bank| (bank.regime_epoch(), bank.bank_epoch()));
             if let Some(bank) = self.family.expert_bank() {
@@ -1314,7 +1378,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     bank.draft_window(estimated_seconds);
                 }
             }
-            self.verify_turns.begin(finish_started, epochs, pending.iter().map(|item| item.request).collect());
+            let component_epoch = self.component_lifecycle_epoch();
+            self.verify_turns.begin(
+                finish_started,
+                epochs,
+                component_epoch,
+                pending.iter().map(|item| item.request).collect(),
+            );
         }
         Ok(pending)
     }
@@ -1364,14 +1434,25 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let priming = (final_prompt_chunk && flight.work.front.is_none())
             .then(|| flight.detach_priming())
             .flatten();
-        let (outcomes, bindings) = self.finish_target(flight)?;
+        let TargetFlight { work, bindings } = flight;
+        let outcomes = self.finish_target_work(work)?;
+        // A host turn opens only when the flight returns `StateBindings`:
+        // while a detached drafter priming flight still runs on the device,
+        // clear any stale turn so priming latency is never charged to the
+        // request's first post-prefill launch (`finish_priming` reopens it).
         let continuation = match priming {
-            None => TargetContinuation::Ready(bindings),
-            Some((work, target_end)) => TargetContinuation::Priming(PrimingCompletionFlight {
-                work,
-                target_end,
-                bindings,
-            }),
+            None => {
+                self.begin_host_turn(outcomes.iter().map(|item| item.request));
+                TargetContinuation::Ready(bindings)
+            }
+            Some((work, target_end)) => {
+                self.host_turn = None;
+                TargetContinuation::Priming(PrimingCompletionFlight {
+                    work,
+                    target_end,
+                    bindings,
+                })
+            }
         };
         Ok((outcomes, continuation))
     }
@@ -1400,6 +1481,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             };
             self.put_head_state(request, state);
         }
+        self.begin_host_turn([request]);
         Ok((request, flight.bindings))
     }
 

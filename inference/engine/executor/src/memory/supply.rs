@@ -114,21 +114,20 @@ mod m5_supply_derivation_tests {
     fn wddm_local_cache_reserve_is_monotone_continuous_and_bounded() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        // 8 GiB WDDM laptop GPU (~6-7.2 GiB DXGI budget): 512 MiB floor.
-        assert_eq!(wddm_local_cache_reserve(6 * GIB), 512 * MIB);
-        assert_eq!(wddm_local_cache_reserve(7_200 * MIB), 512 * MIB);
-        assert_eq!(wddm_local_cache_reserve(8 * GIB), 512 * MIB);
-        // 16 GiB WDDM desktop GPU (14.72 GB ≈ 14_038 MiB DXGI budget): linear budget / 16 (~877 MiB).
+        // 6-8 GiB WDDM GPU (~5-7.2 GiB DXGI budget): full 1024 MiB VidMm headroom
+        // so StateStore/module-code allocations never trigger WDDM paging stalls.
+        assert_eq!(wddm_local_cache_reserve(6 * GIB), 1024 * MIB);
+        assert_eq!(wddm_local_cache_reserve(7_200 * MIB), 1024 * MIB);
+        assert_eq!(wddm_local_cache_reserve(8 * GIB), 1024 * MIB);
+        // 16-32 GiB WDDM desktop GPU: capped at 1024 MiB (1 GiB).
         let dxgi_16g = 14_720_000_000u64;
-        assert_eq!(wddm_local_cache_reserve(dxgi_16g), dxgi_16g / 16);
-        assert!(wddm_local_cache_reserve(dxgi_16g) > 512 * MIB);
-        assert!(wddm_local_cache_reserve(dxgi_16g) < 1024 * MIB);
-        // 24-32 GiB desktop GPU: capped at 1024 MiB (1 GiB).
+        assert_eq!(wddm_local_cache_reserve(dxgi_16g), 1024 * MIB);
         assert_eq!(wddm_local_cache_reserve(16 * GIB), 1024 * MIB);
         assert_eq!(wddm_local_cache_reserve(24 * GIB), 1024 * MIB);
         assert_eq!(wddm_local_cache_reserve(32 * GIB), 1024 * MIB);
-        // Synthetic tiny budget never underflows.
-        assert_eq!(wddm_local_cache_reserve(256 * MIB), 256 * MIB);
+        // Tiny <=4 GiB adapter scales proportionally (25% of process_budget) and never underflows.
+        assert_eq!(wddm_local_cache_reserve(2 * GIB), 512 * MIB);
+        assert_eq!(wddm_local_cache_reserve(256 * MIB), 64 * MIB);
 
         // Continuity & monotonicity across clamping boundaries (512 MiB, 8 GiB, 16 GiB).
         let samples = [
@@ -166,8 +165,8 @@ mod m5_supply_derivation_tests {
         let ttm_safe = DiscreteCacheReservePolicy::TtmSpill.safe_occupancy(total_16g, others_wddm, dxgi_budget, 0);
         assert_eq!(wddm_safe, dxgi_budget - wddm_local_cache_reserve(dxgi_budget));
         assert!(
-            wddm_safe >= ttm_safe + 2_000_000_000,
-            "WddmLocal ({wddm_safe}) must reclaim >= 2.0 GB vs double-counted TtmSpill ({ttm_safe}) on 16 GB WDDM GPU"
+            wddm_safe >= ttm_safe + 1_900_000_000,
+            "WddmLocal ({wddm_safe}) must reclaim >= 1.9 GB vs double-counted TtmSpill ({ttm_safe}) on 16 GB WDDM GPU"
         );
     }
 }
@@ -200,10 +199,24 @@ pub(crate) use super::headroom::{
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     total: u64,
-    /// OS-unmanaged device-dedicated bytes folded into `total` and
-    /// `supply.free_beyond_target` via [`Self::with_dedicated`] (e.g. Windows
-    /// DXGI BIOS carve-out on AMD/Intel APUs); `0` everywhere else.
+    /// OS-unmanaged device-dedicated bytes folded into `total` via
+    /// [`Self::with_dedicated`] / [`Self::with_dedicated_free`] (e.g. Windows
+    /// DXGI BIOS/VGM carve-out on AMD/Intel APUs); `0` everywhere else.
     dedicated: u64,
+    /// Unallocated portion of [`Self::dedicated`] folded into
+    /// `supply.free_beyond_target` (bounded by live device-local Vulkan heap
+    /// headroom and OS virtual commit headroom so already-allocated,
+    /// `dwm.exe`-occupied, or commit-unbacked dedicated VRAM is never
+    /// double-counted as free supply).
+    dedicated_free: u64,
+    /// Immediate non-swapping OS-managed host RAM supply (`free_beyond_target
+    /// + clean_cache`) captured BEFORE [`Self::with_dedicated_free`] folds in
+    /// OS-unmanaged BIOS-dedicated VRAM; `0` on non-host device stores.
+    os_immediate_supply: i64,
+    /// Remaining OS virtual commit headroom (`HostSample::commit_headroom`) on
+    /// platforms where GPU allocations consume host virtual commit 1:1
+    /// (Windows WDDM); `None` on Linux/macOS and non-host device stores.
+    commit_headroom: Option<u64>,
     supply: seismic::Supply,
     /// The OS's active reclaim band above the floor already subtracted from
     /// `supply.free_beyond_target` (`0` on non-host device stores).
@@ -224,12 +237,20 @@ pub struct Reading {
     unwired_uma: bool,
     /// A unified device's grant over host RAM (§4.3).
     grant: Option<HostGrant>,
+    /// Largest single-heap admissible room reported by a multi-heap unified
+    /// device grant (`Grant::max_block_left`), bounding runtime single-block
+    /// incremental growth so `derived::derive` agrees with `device_bank_guard`
+    /// under cross-heap fragmentation.
+    max_block_left: Option<u64>,
     /// Host RAM's paging signals, where the store is host RAM.
     paging: Option<Paging>,
     /// The process's anonymous bytes the OS holds outside RAM, where the
     /// store is host RAM and the OS reports them
     /// ([`seismic::HostSample::own_reclaimed`]).
     own_reclaimed: Option<seismic::OwnReclaimed>,
+    /// Hard ceiling on bytes Magnitude itself may hold in this store
+    /// (`MemoryLimits::max_bytes`). Never shifts `used = total - supply`.
+    user_cap: Option<u64>,
     lag: seismic::Lag,
 }
 
@@ -290,6 +311,9 @@ pub(crate) struct Paging {
     /// Physical RAM bytes currently freed by OS anonymous compression/swap-out
     /// (`seismic::HostSample::evicted_anon`).
     pub(crate) evicted_anon: u64,
+    /// Bytes written to disk swap (`seismic::HostSample::swap_used`), excluding
+    /// in-RAM macOS compressor segments.
+    pub(crate) swap_used: u64,
     pub(crate) pressure: Option<seismic::PressureLevel>,
     pub(crate) counted: seismic::Counted,
 }
@@ -302,25 +326,33 @@ impl Reading {
     pub fn host(sample: &seismic::HostSample) -> Self {
         let supply = sample.supply.total();
         assert!(supply <= sample.total, "invariant violated: host RAM's supply reads {supply} of {} total", sample.total);
+        let clean = i64::try_from(sample.supply.clean_cache).expect("a store's bytes fit i64");
+        let os_immediate_supply = sample.supply.free_beyond_target.saturating_add(clean);
         Self {
             total: sample.total,
             dedicated: 0,
+            dedicated_free: 0,
+            os_immediate_supply,
+            commit_headroom: sample.commit_headroom,
             supply: sample.supply,
             reclaim_band: sample.reclaim_band,
             cache_reserve: 0,
             reserve_policy: DiscreteCacheReservePolicy::Fixed,
             unwired_uma: false,
             grant: None,
+            max_block_left: None,
             paging: Some(Paging {
                 harm: sample.harm,
                 page_bytes: sample.page_bytes,
                 cold: others_cold(sample),
                 own_cold: sample.cold.own,
                 evicted_anon: sample.evicted_anon,
+                swap_used: sample.swap_used,
                 pressure: sample.pressure,
                 counted: sample.counted,
             }),
             own_reclaimed: sample.own_reclaimed,
+            user_cap: sample.user_cap,
             lag: sample.lag,
         }
     }
@@ -392,17 +424,43 @@ impl Reading {
     /// Add `dedicated` bytes of OS-unmanaged device-dedicated memory (e.g.
     /// Windows DXGI `DedicatedVideoMemory` on an integrated GPU whose placement
     /// spans `[DeviceMemory(dedicated), HostRam(beyond)]`) to this unified
-    /// host reading's total and immediate free supply.
-    ///
-    /// Windows `GlobalMemoryStatusEx::ullTotalPhys` excludes BIOS-carved-out
-    /// dedicated memory (e.g. 96 GB on Strix Halo, 128 MiB on Intel Arc 140V),
-    /// while the unified Vulkan/CUDA grant spans both the dedicated carve-out
-    /// and shared system RAM.
-    pub fn with_dedicated(mut self, dedicated: u64) -> Self {
+    /// host reading's total, and fold only the unused portion into immediate
+    /// free supply (`dedicated.min(left)` when bounded by a live
+    /// [`HostGrant::Budget`], or `dedicated` when no live budget exists).
+    pub fn with_dedicated(self, dedicated: u64) -> Self {
+        let dedicated_free = match self.grant {
+            Some(HostGrant::Budget { left, .. }) => dedicated.min(left),
+            _ => dedicated,
+        };
+        self.with_dedicated_free(dedicated, dedicated_free)
+    }
+
+    /// Like [`Self::with_dedicated`], specifying the exact live unused portion
+    /// `dedicated_free` (clamped to `dedicated`) of the OS-unmanaged dedicated
+    /// carve-out (e.g. `dedicated.min(device_local_left)` on 2-heap Windows
+    /// Vulkan APUs). Keeps `total = os_ram + dedicated` constant while adding
+    /// only genuinely free dedicated VRAM to `supply.free_beyond_target`,
+    /// bounded by `self.commit_headroom` on Windows WDDM (where every
+    /// `vkAllocateMemory` / `cuMemAlloc` in BIOS-dedicated VRAM still consumes
+    /// Windows virtual commit 1:1), so already-allocated dedicated VRAM,
+    /// competing `dwm.exe` occupancy, and exhausted Windows virtual commit are
+    /// never erased into `others == 0` or phantom `immediate_supply`.
+    pub fn with_dedicated_free(mut self, dedicated: u64, dedicated_free: u64) -> Self {
         if dedicated > 0 {
+            let max_add = match self.commit_headroom {
+                Some(commit) => {
+                    let os_imm = i128::from(self.supply.free_beyond_target)
+                        + i128::from(self.supply.clean_cache);
+                    let os_pos = u64::try_from(os_imm.max(0)).unwrap_or(u64::MAX);
+                    commit.saturating_sub(os_pos)
+                }
+                None => u64::MAX,
+            };
+            let free = dedicated_free.min(dedicated).min(max_add);
             self.dedicated = self.dedicated.saturating_add(dedicated);
+            self.dedicated_free = self.dedicated_free.saturating_add(free);
             self.total = self.total.saturating_add(dedicated);
-            let add = i64::try_from(dedicated).expect("dedicated memory fits i64");
+            let add = i64::try_from(free).expect("dedicated memory fits i64");
             self.supply.free_beyond_target = self.supply.free_beyond_target.saturating_add(add);
             if matches!(self.grant, Some(HostGrant::Limit(_) | HostGrant::Budget { .. })) {
                 self.cache_reserve = self
@@ -417,6 +475,27 @@ impl Reading {
         self.dedicated
     }
 
+    pub(crate) fn dedicated_free(&self) -> u64 {
+        self.dedicated_free
+    }
+
+    /// Attach the largest single-heap admissible block headroom from a live
+    /// multi-heap unified device grant (`Grant::max_block_left`).
+    pub fn with_max_block_left(mut self, max_block_left: Option<u64>) -> Self {
+        self.max_block_left = max_block_left;
+        self
+    }
+
+    pub(crate) fn max_block_left(&self) -> Option<u64> {
+        self.max_block_left
+    }
+
+    /// Immediate non-swapping OS-managed host RAM supply before folding in any
+    /// OS-unmanaged BIOS-dedicated VRAM carve-out.
+    pub(crate) fn os_immediate_supply(&self) -> i64 {
+        self.os_immediate_supply
+    }
+
     /// A device store's reading: `free` of `capacity` its grant leaves
     /// (CUDA's free, Vulkan's budget less usage), its changes showing after
     /// `lag` (the device's, held by the machine's assessment).
@@ -424,9 +503,57 @@ impl Reading {
     /// # Panics
     /// Where the grant leaves more than the store's capacity.
     pub fn device(capacity: u64, free: u64, lag: seismic::Lag) -> Self {
-        assert!(free <= capacity, "invariant violated: a device's grant leaves {free} of its {capacity} bytes");
-        let supply = seismic::Supply { free_beyond_target: i64::try_from(free).expect("a store's bytes fit i64"), clean_cache: 0, cold_reclaimable: 0 };
-        Self { total: capacity, dedicated: 0, supply, reclaim_band: 0, cache_reserve: 0, reserve_policy: DiscreteCacheReservePolicy::Fixed, unwired_uma: false, grant: None, paging: None, own_reclaimed: None, lag }
+        Self::device_with_limits(capacity, free, lag, seismic::StoreMemoryLimit::default())
+    }
+
+    /// A discrete device store's reading with configured `limit`
+    /// (`reserve_bytes` shifts both `total` and signed `free_beyond_target`
+    /// equally so `used = total - supply` stays exact; `max_bytes` sets
+    /// `user_cap` without shifting `used`).
+    ///
+    /// # Panics
+    /// Where the grant leaves more than the store's physical capacity.
+    pub fn device_with_limits(
+        physical_capacity: u64,
+        raw_free: u64,
+        lag: seismic::Lag,
+        limit: seismic::StoreMemoryLimit,
+    ) -> Self {
+        assert!(
+            raw_free <= physical_capacity,
+            "invariant violated: a device's grant leaves {raw_free} of its {physical_capacity} bytes"
+        );
+        let reserve = limit.reserve_bytes.unwrap_or(0).min(physical_capacity);
+        let total = physical_capacity.saturating_sub(reserve);
+        let free_beyond_target = (i128::from(raw_free) - i128::from(reserve))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let supply = seismic::Supply {
+            free_beyond_target,
+            clean_cache: 0,
+            cold_reclaimable: 0,
+        };
+        Self {
+            total,
+            dedicated: 0,
+            dedicated_free: 0,
+            os_immediate_supply: 0,
+            commit_headroom: None,
+            supply,
+            reclaim_band: 0,
+            cache_reserve: 0,
+            reserve_policy: DiscreteCacheReservePolicy::Fixed,
+            unwired_uma: false,
+            grant: None,
+            max_block_left: None,
+            paging: None,
+            own_reclaimed: None,
+            user_cap: limit.max_bytes,
+            lag,
+        }
+    }
+
+    pub(crate) fn user_cap(&self) -> Option<u64> {
+        self.user_cap
     }
 
     /// Attach an elastic-cache-only headroom reserve to a discrete device
@@ -467,14 +594,15 @@ impl Reading {
     /// [`Ceiling::execution_reserve`] so structural capacity agrees with live
     /// `Read::grant` and static assessment (`MemoryBudget::stable`).
     pub fn capacity(&self) -> u64 {
-        match self.grant {
+        let base = match self.grant {
             Some(HostGrant::Wired { ceiling, .. }) => {
                 self.total.min(ceiling.limit).saturating_sub(ceiling.execution_reserve())
             }
             Some(HostGrant::Limit(limit)) => self.total.min(limit),
             Some(HostGrant::Budget { capacity, .. }) => self.total.min(capacity),
             None => self.total,
-        }
+        };
+        self.user_cap.map_or(base, |cap| base.min(cap))
     }
 
     pub(crate) fn supply(&self) -> seismic::Supply {
@@ -586,12 +714,14 @@ impl Reading {
                 total: self.total,
                 capacity: self.capacity(),
                 budget: immediate_budget,
+                supply_budget: immediate_budget,
                 immediate_budget,
                 others: 0,
                 grant: None,
                 unit,
                 guarantee,
                 cap: None,
+                user_cap: self.user_cap,
                 pressure: self.paging.and_then(|p| p.pressure),
                 allow_critical_veto: false,
             })
@@ -721,6 +851,7 @@ struct Point {
     free: u64,
     room: u64,
     evicted_anon: u64,
+    swap_used: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -740,6 +871,8 @@ struct Step {
     harmed: bool,
     /// OS-evicted anonymous bytes (compression/swap-out savings) when the step began.
     evicted_anon: u64,
+    /// Disk swap bytes (`vm.swapusage.xsu_used` / Linux swap) when the step began.
+    swap_used: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -788,6 +921,7 @@ impl Boundary {
         self.committed = committed;
         let seismic::Counted { at, lag } = paging.counted;
         let evicted_anon = paging.evicted_anon;
+        let swap_used = paging.swap_used;
         self.harmed = None;
         let threshold = scarcity_threshold(reclaim_band, unit, others_step);
         // Track the trough of immediate `free`, `held + free`, and `evicted_anon`
@@ -910,6 +1044,7 @@ impl Boundary {
             free,
             room,
             evicted_anon,
+            swap_used,
         };
         // Open a growth step immediately on live physical allocation growth even
         // while `paging.counted.at` sits inside a stale counter cache window
@@ -919,16 +1054,17 @@ impl Boundary {
         if self.judged {
             if let Some(last) = self.last {
                 if live_allocated > last.live_allocated {
-                    let (from, harmed, step_evicted) = self
+                    let (from, harmed, step_evicted, step_swap) = self
                         .step
-                        .map_or((last.held, false, last.evicted_anon), |step| {
-                            (step.from, step.harmed, step.evicted_anon)
+                        .map_or((last.held, false, last.evicted_anon, last.swap_used), |step| {
+                            (step.from, step.harmed, step.evicted_anon, step.swap_used)
                         });
                     self.step = Some(Step {
                         from,
                         grown: live_at,
                         harmed,
                         evicted_anon: step_evicted,
+                        swap_used: step_swap,
                     });
                     self.quiet_since = None;
                 }
@@ -976,32 +1112,65 @@ impl Boundary {
             None
         };
         if allocated > last.allocated {
-            let (from, harmed, step_evicted) = self
+            let (from, harmed, step_evicted, step_swap) = self
                 .step
-                .map_or((last.held, false, last.evicted_anon), |step| {
-                    (step.from, step.harmed, step.evicted_anon)
+                .map_or((last.held, false, last.evicted_anon, last.swap_used), |step| {
+                    (step.from, step.harmed, step.evicted_anon, step.swap_used)
                 });
             self.step = Some(Step {
                 from,
                 grown: at.max(live_at),
                 harmed,
                 evicted_anon: step_evicted,
+                swap_used: step_swap,
             });
             self.quiet_since = None;
         }
         let thrashing = confirmed_excess.is_some();
-        let step_compression_harm = self.step.is_some_and(|step| {
-            unit > 0
-                && (scarce_free || self.level.is_some())
-                && evicted_anon.saturating_sub(step.evicted_anon) >= unit.max(threshold / 2)
-        });
+        let (harmful_eviction, step_compression_harm) = match self.step {
+            Some(step) if unit > 0 => {
+                let evicted_gain = evicted_anon.saturating_sub(step.evicted_anon);
+                let swap_gain = swap_used.saturating_sub(step.swap_used);
+                // Genuine eviction harm during a growth step under scarcity or OS pressure:
+                // - Any disk swap growth (`swap_gain`), e.g. macOS APFS swap or Linux swap (#383).
+                // - Any compression/eviction growth under non-Normal pressure (`Warn`/`Critical`)
+                //   or alongside active other-app decompressions/refaults (`harmed_bytes > 0`).
+                // Pure in-RAM compression of idle desktop apps on macOS (`swap_gain == 0`,
+                // `pressure == Normal`, `harmed_bytes == 0`) is normal XNU VM behavior (#614).
+                let harmful = if self.level.is_some() || harmed_bytes > 0 {
+                    evicted_gain.max(swap_gain)
+                } else {
+                    swap_gain
+                };
+                let step_growth = held.saturating_sub(step.from);
+                let harm_threshold = (step_growth / 2)
+                    .max(unit / 2)
+                    .min(unit.max(threshold / 2))
+                    .max(1);
+                let triggered = !step.harmed
+                    && (scarce_free || self.level.is_some())
+                    && harmful >= harm_threshold;
+                (harmful, triggered)
+            }
+            _ => (0, false),
+        };
         match self.step {
             Some(step) if thrashing || step_compression_harm => {
-                // Sustained thrashing or substantial OS compression/swap-out
-                // caused within our growth step's window: return B to the
-                // holding before the step began, never below committed.
+                // Sustained active thrashing reverts the whole step to `step.from`.
+                // Growth-induced swap or pressured/active compression trims only
+                // the harmful eviction overshoot (`held - harmful_eviction`, bounded
+                // to `[step.from, held - unit]`), firing at most once per open step
+                // (`!step.harmed`) so a multi-GB startup burst never double-subtracts
+                // or throws away safe uncompressed free RAM (#383, #614).
                 self.step = Some(Step { harmed: true, ..step });
-                let floor_from = step.from.max(self.committed);
+                let floor_from = if thrashing {
+                    step.from
+                } else {
+                    held.saturating_sub(harmful_eviction)
+                        .min(held.saturating_sub(unit))
+                        .max(step.from)
+                }
+                .max(self.committed);
                 let delta = held.saturating_sub(floor_from).max(unit).max(paging.page_bytes);
                 self.settle(Cap {
                     bytes: floor_from,
@@ -1016,7 +1185,7 @@ impl Boundary {
             Some(step) if allocated <= last.allocated && live_allocated <= last.live_allocated && last.at >= step.grown + window => {
                 self.step = None;
                 self.judged = true;
-                if !step.harmed && evicted_anon <= step.evicted_anon.saturating_add(unit / 4) {
+                if !step.harmed && harmful_eviction <= unit / 4 {
                     if let Some(cap) = self.cap.as_mut() {
                         cap.strikes = 0;
                     }
@@ -1262,6 +1431,7 @@ mod tests {
             cold: 0,
             own_cold: None,
             evicted_anon: 0,
+            swap_used: 0,
             pressure: Some(pressure),
             counted: seismic::Counted { at, lag: LAG },
         };
@@ -1557,6 +1727,7 @@ mod tests {
                 cold,
                 own_cold: None,
                 evicted_anon: 0,
+                swap_used: 0,
                 pressure: Some(seismic::PressureLevel::Normal),
                 counted: seismic::Counted { at, lag: LAG },
             },
@@ -1821,6 +1992,7 @@ Node 0, zone   Normal
                 cold: 0,
                 own_cold: None,
                 evicted_anon,
+                swap_used: evicted_anon,
                 pressure: Some(pressure),
                 counted: seismic::Counted { at: counted_at, lag: mac_lag },
             },
@@ -1919,5 +2091,252 @@ Node 0, zone   Normal
         assert_eq!(windows_uma_bank_reserve(128 * GB), 2 * GB);
         assert_eq!(windows_uma_bank_reserve(GB), 256 * MB, "small synthetic store capped at total / 4");
         assert_eq!(windows_uma_bank_reserve(0), 0);
+    }
+
+    /// Regression for #383: a 1-slot (`unit = 85 MB`) bank growth under scarcity
+    /// on a 64 GB Mac that causes XNU to compress ~1 slot (`85 MB`) of other
+    /// apps (`evicted_anon += 85 MB`) must immediately trigger
+    /// `step_compression_harm` and cap at `step.from`, instead of slipping under
+    /// `threshold / 2` (`622 MB`) and ratcheting endlessly one slot at a time.
+    #[test]
+    fn issue_383_single_slot_compression_ratchet_caps_immediately_under_scarcity() {
+        let mut boundary = Boundary::default();
+        let start = Instant::now();
+        let unit = 85 * MB;
+        let band = 1244 * MB;
+        let page = 16 * 1024;
+        let mac_lag = Duration::from_secs(1);
+        let base = 42 * GB;
+        let grown = base + unit;
+
+        let make_obs = |at: Instant, held: u64, free: u64, evicted_anon: u64| Observed {
+            paging: Paging {
+                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                page_bytes: page,
+                cold: 0,
+                own_cold: None,
+                evicted_anon,
+                swap_used: evicted_anon,
+                pressure: Some(seismic::PressureLevel::Normal),
+                counted: seismic::Counted { at, lag: mac_lag },
+            },
+            live_at: at,
+            reclaim_band: band,
+            held,
+            allocated: held,
+            live_allocated: held,
+            free,
+            room: free,
+            unit,
+            others_step: 0,
+            events: 0,
+            committed: 10 * GB,
+        };
+
+        // Baseline settled under scarcity.
+        boundary.observe(make_obs(start, base, 400 * MB, 2 * GB));
+        // Grow by 1 slot (`unit = 85 MB`) -> XNU compresses 85 MB of other apps.
+        let t1 = start + Duration::from_secs(2);
+        boundary.observe(make_obs(t1, grown, 400 * MB, 2 * GB + unit));
+        assert_eq!(
+            boundary.cap(),
+            Some(base),
+            "1-slot growth causing 1-slot OS compression under scarcity must cap at step.from immediately"
+        );
+    }
+
+    /// Regression for #614: on macOS Metal,
+    /// 1. Normal-pressure growth that compresses idle desktop apps in DRAM
+    ///    (`evicted_anon` rising while `swap_used` stays flat, `pressure == Normal`,
+    ///    and other-app decompressions `harm == 0`) does NOT false-fire
+    ///    `step_compression_harm` (even when pages moved straight from `active`
+    ///    into the compressor during a single startup burst).
+    /// 2. A multi-GB bulk startup burst (`+4.5 GB`) whose tail spills `+500 MB`
+    ///    into actual disk swap (`swap_used += 500 MB`) trims only the `500 MB`
+    ///    overshoot (`cap = held - 500 MB`), and NEVER double-subtracts on a
+    ///    subsequent reading of the same open step (`!step.harmed`).
+    /// 3. Active other-app decompressions (`harm > 0`) or `Warn` pressure
+    ///    alongside compression immediately trigger `step_compression_harm`.
+    #[test]
+    fn issue_614_in_ram_cold_conversion_and_bulk_tail_trim_preserve_safe_headroom() {
+        let mut boundary = Boundary::default();
+        let start = Instant::now();
+        let unit = 134 * MB;
+        let band = 512 * MB;
+        let page = 16 * 1024;
+        let mac_lag = Duration::from_secs(1);
+
+        let make_obs = |at: Instant,
+                        held: u64,
+                        free: u64,
+                        evicted_anon: u64,
+                        swap_used: u64,
+                        pressure: seismic::PressureLevel| Observed {
+            paging: Paging {
+                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                page_bytes: page,
+                cold: 0,
+                own_cold: None,
+                evicted_anon,
+                swap_used,
+                pressure: Some(pressure),
+                counted: seismic::Counted { at, lag: mac_lag },
+            },
+            live_at: at,
+            reclaim_band: band,
+            others_step: 0,
+            allocated: held,
+            live_allocated: held,
+            held,
+            room: held + free,
+            free,
+            unit,
+            events: 0,
+            committed: 7 * GB,
+        };
+
+        // Calm baseline with 16 GiB idle desktop app in RAM (0 swap).
+        let base = 21 * GB;
+        boundary.observe(make_obs(start, base, 5 * GB, 0, 0, seismic::PressureLevel::Normal));
+        let t1 = start + Duration::from_secs(1);
+        boundary.observe(make_obs(t1, base, 5 * GB, 0, 0, seismic::PressureLevel::Normal));
+        assert!(boundary.judges());
+
+        // 1. Growth of +7.6 GB causes XNU to compress 11.6 GB of idle desktop
+        //    apps in DRAM (`evicted_anon = 11.6 GB`, `swap_used = 0`, `harm = 0`,
+        //    `pressure = Normal`): no spurious cap!
+        let grown_clean = base + 7600 * MB;
+        let t2 = start + Duration::from_secs(2);
+        boundary.observe(make_obs(
+            t2,
+            grown_clean,
+            300 * MB,
+            11600 * MB,
+            0,
+            seismic::PressureLevel::Normal,
+        ));
+        assert_eq!(
+            boundary.cap(),
+            None,
+            "pure in-RAM compression of idle apps with zero swap and zero decompressions must not cap"
+        );
+
+        // Settle the step over one quiet lag window.
+        let t3 = start + Duration::from_secs(3);
+        boundary.observe(make_obs(t3, grown_clean, 300 * MB, 11600 * MB, 0, seismic::PressureLevel::Normal));
+        let t4 = start + Duration::from_secs(4);
+        boundary.observe(make_obs(t4, grown_clean, 300 * MB, 11600 * MB, 0, seismic::PressureLevel::Normal));
+        assert!(boundary.admits_growth());
+
+        // 2. Bulk +4.5 GB growth burst spills +500 MB into APFS SSD swap:
+        //    cap trims only the 500 MB swap overshoot, NOT reverting 4.5 GB.
+        let burst = grown_clean + 4500 * MB;
+        let t5 = start + Duration::from_secs(5);
+        boundary.observe(make_obs(
+            t5,
+            burst,
+            200 * MB,
+            12100 * MB,
+            500 * MB,
+            seismic::PressureLevel::Normal,
+        ));
+        let expected_cap = burst - 500 * MB;
+        assert_eq!(
+            boundary.cap(),
+            Some(expected_cap),
+            "multi-GB burst with 500 MB swap overshoot must trim only 500 MB, not revert 4.5 GB to step.from"
+        );
+
+        // 3. Subsequent reading on the same open step after shrinking to `expected_cap`
+        //    MUST NOT double-subtract the same 500 MB swap overshoot!
+        let t6 = start + Duration::from_secs(6);
+        boundary.observe(make_obs(
+            t6,
+            expected_cap,
+            700 * MB,
+            12100 * MB,
+            500 * MB,
+            seismic::PressureLevel::Normal,
+        ));
+        assert_eq!(
+            boundary.cap(),
+            Some(expected_cap),
+            "same open harmed step must never double-subtract its own eviction overshoot"
+        );
+    }
+
+    /// Issue #568: on Windows WDDM asymmetric BIOS-split APUs (96 GiB BIOS
+    /// VRAM + 31.78 GiB OS RAM), every `vkAllocateMemory` / `cuMemAlloc` in
+    /// BIOS VRAM still consumes Windows virtual commit 1:1. `with_dedicated_free`
+    /// must bound combined immediate supply by `HostSample::commit_headroom`,
+    /// keep `used = total - supply` drift-free as allocations consume commit
+    /// 1:1, and never lift negative OS supply when commit is exhausted.
+    #[test]
+    fn with_dedicated_free_bounds_by_wddm_commit_headroom_with_zero_drift() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let now = Instant::now();
+        let os_ram = 34_118_959_104u64; // ~31.78 GiB (bogdanvarlamov Strix Halo 96/32)
+        let dedicated = 96 * GIB; // 103,079,215,104 B
+        let dedicated_budget = 97_925_251_072u64; // 91.20 GiB
+
+        let mk_sample = |os_free: i64, commit: Option<u64>| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: os_ram,
+            supply: seismic::Supply {
+                free_beyond_target: os_free,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: Some(90 * GIB),
+            commit_headroom: commit,
+        };
+
+        // 1. Tight Windows commit (55 GiB) bounds combined immediate_supply to 55 GiB
+        //    even though `os_free (20 GiB) + dedicated_budget (91.2 GiB) = 111.2 GiB`.
+        let s0 = mk_sample((20 * GIB) as i64, Some(55 * GIB));
+        let r0 = Reading::host(&s0).with_dedicated_free(dedicated, dedicated_budget);
+        assert_eq!(r0.total(), os_ram + dedicated);
+        assert_eq!(r0.os_immediate_supply(), (20 * GIB) as i64);
+        assert_eq!(r0.dedicated_free(), 35 * GIB);
+        assert_eq!(r0.immediate_supply(), (55 * GIB) as i64);
+        let used0 = i128::from(r0.total()) - r0.supply().signed_total();
+
+        // 2. Allocating 10 GiB in BIOS VRAM reduces both `dedicated_free` and
+        //    Windows `commit_headroom` by 10 GiB -> `used = total - supply` grows
+        //    by exactly +10 GiB (zero accounting drift for `others = used - in_use`).
+        let s1 = mk_sample((20 * GIB) as i64, Some(45 * GIB));
+        let r1 = Reading::host(&s1).with_dedicated_free(dedicated, dedicated_budget - 10 * GIB);
+        assert_eq!(r1.immediate_supply(), (45 * GIB) as i64);
+        let used1 = i128::from(r1.total()) - r1.supply().signed_total();
+        assert_eq!(used1 - used0, i128::from(10 * GIB));
+
+        // 3. With a 300 GB pagefile (`commit_headroom = 280 GiB`), dedicated_free
+        //    is unconstrained by commit while `os_immediate_supply` stays exact.
+        let s_big_pf = mk_sample((20 * GIB) as i64, Some(280 * GIB));
+        let r_big_pf = Reading::host(&s_big_pf).with_dedicated_free(dedicated, dedicated_budget);
+        assert_eq!(r_big_pf.dedicated_free(), dedicated_budget);
+        assert_eq!(r_big_pf.immediate_supply(), (20 * GIB + dedicated_budget) as i64);
+        assert_eq!(r_big_pf.os_immediate_supply(), (20 * GIB) as i64);
+
+        // 4. Exhausted commit (`0`) with negative OS supply (`-100 MiB`) adds 0
+        //    dedicated free and never lifts supply back to positive.
+        let s_zero = mk_sample(-(100 * MIB as i64), Some(0));
+        let r_zero = Reading::host(&s_zero).with_dedicated_free(dedicated, dedicated_budget);
+        assert_eq!(r_zero.dedicated_free(), 0);
+        assert_eq!(r_zero.immediate_supply(), -(100 * MIB as i64));
     }
 }

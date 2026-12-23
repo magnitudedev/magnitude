@@ -1,12 +1,14 @@
 import { Effect, Either, Option } from "effect"
 import { describe, expect, it } from "vitest"
 import { drafterReferenceMatches } from "./hugging-face-runtime"
+import { formatContextArgument } from "./inference-format"
 import {
   absolutePath,
   decodeModelId,
   drafterReferenceArgument,
   huggingFaceFileOfModelId,
   isLocalPathReference,
+  MODEL_REFERENCE_MESSAGE,
   parseContextArgument,
   parseDrafterArgument,
   parseHuggingFaceReference,
@@ -72,6 +74,15 @@ describe("model references", () => {
     expect(parseHuggingFaceReference("unsloth/Qwen-GGUF@")).toEqual(Option.none())
     expect(parseHuggingFaceReference("unsloth/Qwen-GGUF/not-a-gguf.bin")).toEqual(Option.none())
     expect(parseHuggingFaceReference("https://example.com/unsloth/Qwen-GGUF")).toEqual(Option.none())
+  })
+
+  it("reports malformed Hugging Face URL escapes as invalid model references", () => {
+    const input = "https://huggingface.co/owner/repo/resolve/main/model%ZZ.gguf"
+    expect(parseHuggingFaceReference(input)).toEqual(Option.none())
+    expect(pullReference(input)).toMatchObject(Either.left({ message: `${MODEL_REFERENCE_MESSAGE}: ${input}` }))
+    expect(parseHuggingFaceReference("https://hf.co/owner/repo/resolve/main/model%20name.gguf")).toMatchObject(
+      Option.some({ file: Option.some("model name.gguf") }),
+    )
   })
 
   it("tells local paths from Hugging Face references", () => {
@@ -147,6 +158,31 @@ describe("model references", () => {
     expect(Either.isLeft(parse("2k"))).toBe(true)
     expect(Either.isLeft(parse("0"))).toBe(true)
     expect(Either.isLeft(parse("abc"))).toBe(true)
+  })
+
+  it("round-trips every binary and decimal context rung through formatContextArgument -> parseContextArgument (#589)", () => {
+    const cases: readonly (readonly [number, string])[] = [
+      [4_096, "4k"],
+      [16_384, "16k"],
+      [24_576, "24k"],
+      [32_768, "32k"],
+      [40_960, "40k"],
+      [65_536, "64k"],
+      [100_000, "100000"],
+      [128_000, "125k"],
+      [131_000, "131000"],
+      [131_072, "128k"],
+      [200_000, "200000"],
+      [262_144, "256k"],
+      [1_000_000, "1000000"],
+      [1_048_576, "1m"],
+    ]
+    for (const [tokens, expectedArg] of cases) {
+      const arg = formatContextArgument(tokens)
+      expect(arg).toBe(expectedArg)
+      const parsed = Effect.runSync(Effect.either(parseContextArgument(arg)))
+      expect(parsed).toEqual(Either.right({ _tag: "Fixed", tokens }))
+    }
   })
 
   it("decodes canonical model IDs and rejects legacy or malformed IDs", () => {

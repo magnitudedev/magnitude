@@ -19,17 +19,14 @@ void routed_down_summed() {
     const uint64_t m = gl_WorkGroupID.y;
     const uint my_r = SEISMIC_LANE % DOWN_LANES;
     float selected = 0.0;
-    float totals[PROJECTION_GEMV_SUMS];
+    projection_gemv_acc totals;
     // A 32-bit counter: see `streaming/contract.hpp`.
     for (uint k = 0u; k < uint(SEISMIC_DIM_K); ++k) {
         routed_down_choice(m, uint64_t(k), tile, totals);
-        const float weight = routed_down_weight_subgroup(
-            routed_down_weight_row(m) + uint64_t(k) * SEISMIC_WEIGHTS_STRIDE_1 * 4ul);
+        ROUTED_DOWN_WEIGHT_SUBGROUP(routed_down_weight_row(m) + uint64_t(k) * SEISMIC_WEIGHTS_STRIDE_1 * 4ul, weight);
         if (my_r < DOWN_R) {
-            float projected = 0.0;
-            [[unroll]] for (uint r = 0u; r < PROJECTION_GEMV_MAX_R; ++r)
-                if (r < DOWN_R && r == my_r)
-                    projected = totals[r * PROJECTION_GEMV_MAX_M];
+            float projected;
+            PROJECTION_GEMV_ACC_GET(totals, my_r, 0u, projected);
             selected = routed_down_term_weighted(selected, weight, element_round(ROUTED_ACT, projected));
         }
     }
@@ -38,8 +35,8 @@ void routed_down_summed() {
         routed_down_put(m, uint64_t(n), selected);
 }
 
-void routed_down_gather() { routed_down_gather_worklist(); }
-void routed_down_gathered2() { routed_down_gathered_bounded(2u); }
-void routed_down_gathered4() { routed_down_gathered_bounded(4u); }
-void routed_down_gathered8() { routed_down_gathered_bounded(8u); }
-void routed_down_combine() { routed_down_sum_channel(false, 0ul); }
+void routed_down_gather() { ROUTED_DOWN_GATHER_WORKLIST(); }
+void routed_down_gathered2() { ROUTED_DOWN_GATHERED_BOUNDED(2u); }
+void routed_down_gathered4() { ROUTED_DOWN_GATHERED_BOUNDED(4u); }
+void routed_down_gathered8() { ROUTED_DOWN_GATHERED_BOUNDED(8u); }
+void routed_down_combine() { ROUTED_DOWN_SUM_CHANNEL(false, 0ul); }

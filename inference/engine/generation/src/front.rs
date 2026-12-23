@@ -24,7 +24,7 @@
 //! host because the head trailed it) trails, as a verify pass's does.
 
 use crate::{
-    method::{DraftTail, OpenFeature, PendingRows},
+    method::{DevicePriming, DraftTail, OpenFeature, PendingRows},
     mtp::{DrafterState, HeadTransaction},
     DraftCheckpoint, FrontEntry, MethodCheckpoint, MethodCheckpointError, MethodEffects, MethodState, Propose,
     Verification,
@@ -228,25 +228,138 @@ impl MethodState for FrontState {
         self.is_yielded()
     }
 
+    fn suspend_for_yield(&mut self) {
+        let dropped_tx = match std::mem::replace(&mut self.round, FrontRound::Idle) {
+            FrontRound::Head(transaction) => transaction.entered_rows(),
+            FrontRound::Idle | FrontRound::Pass { .. } => 0,
+        };
+        let dropped_device = self.pending_device.take().map_or(0, |d| d.tokens.len());
+        let has_trailing = self.tail.rows() > 0;
+        let dropped_tail = if dropped_tx > 0 || dropped_device > 0 || has_trailing {
+            std::mem::replace(&mut self.tail, DraftTail::EMPTY).rows()
+        } else {
+            0
+        };
+        self.skipped = self
+            .skipped
+            .checked_add(dropped_tx)
+            .and_then(|s| s.checked_add(dropped_device))
+            .and_then(|s| s.checked_add(dropped_tail))
+            .expect("MTP skipped count exhausted");
+    }
+
     fn draft_summary(&self) -> Option<(&'static str, crate::DraftSummary)> {
         Some(("MTP-front", self.summary))
     }
 
-    fn priming_position(&self) -> Option<usize> {
-        if self.pending_device.is_some() || self.is_yielded() {
+    fn device_priming(&self) -> Option<DevicePriming> {
+        if self.pending_device.is_some()
+            || self.is_yielded()
+            || !matches!(self.round, FrontRound::Idle)
+        {
             return None;
         }
-        match (&self.tail, &self.round) {
-            (
-                DraftTail::Trailing {
-                    pending: None,
-                    open: None | Some(OpenFeature::Device(_)),
-                }
-                | DraftTail::Entered(_),
-                FrontRound::Idle,
-            ) => Some(self.position),
+        match &self.tail {
+            DraftTail::Trailing {
+                pending: None,
+                open: None,
+            }
+            | DraftTail::Entered(_) => Some(DevicePriming {
+                position: self.position,
+                skipped: self.skipped,
+                pairs_previous: false,
+            }),
+            DraftTail::Trailing {
+                pending: None,
+                open: Some(OpenFeature::Device(_)),
+            } => Some(DevicePriming {
+                position: self.position,
+                skipped: self.skipped,
+                pairs_previous: true,
+            }),
             _ => None,
         }
+    }
+
+    fn prepare_prefill(
+        &mut self,
+        request: RequestId,
+        next_token: TokenId,
+        draft_from: usize,
+    ) -> Result<MethodEffects, String> {
+        if self.pending_device.is_some()
+            || self.is_yielded()
+            || !matches!(self.round, FrontRound::Idle)
+        {
+            return Ok(MethodEffects::default());
+        }
+        let draft_from = draft_from.saturating_sub(self.skipped);
+        let (to_enter, next_tail) = match &self.tail {
+            DraftTail::Trailing {
+                pending: None,
+                open: None | Some(OpenFeature::Device(_)),
+            }
+            | DraftTail::Entered(_) => return Ok(MethodEffects::default()),
+            DraftTail::Trailing {
+                pending: Some(_),
+                open: None | Some(OpenFeature::Device(_)),
+            } => {
+                let DraftTail::Trailing {
+                    pending: Some(pairs),
+                    open,
+                } = std::mem::replace(&mut self.tail, DraftTail::EMPTY)
+                else {
+                    unreachable!()
+                };
+                let (head, remainder) = match self.max_entry_rows {
+                    Some(cap) if pairs.tokens.len() > cap => pairs.split_prefix(cap)?,
+                    _ => (pairs, None),
+                };
+                (
+                    head,
+                    DraftTail::Trailing {
+                        pending: remainder,
+                        open,
+                    },
+                )
+            }
+            DraftTail::Trailing {
+                pending,
+                open: Some(OpenFeature::Host(_)),
+            } => {
+                let pending_len = pending.as_ref().map_or(0, |rows| rows.tokens.len());
+                if self.max_entry_rows.is_some_and(|cap| pending_len >= cap) {
+                    let DraftTail::Trailing {
+                        pending: Some(pairs),
+                        open,
+                    } = std::mem::replace(&mut self.tail, DraftTail::EMPTY)
+                    else {
+                        unreachable!()
+                    };
+                    let cap = self.max_entry_rows.unwrap();
+                    let (head, remainder) = pairs.split_prefix(cap)?;
+                    (
+                        head,
+                        DraftTail::Trailing {
+                            pending: remainder,
+                            open,
+                        },
+                    )
+                } else {
+                    let DraftTail::Trailing {
+                        pending,
+                        open: Some(OpenFeature::Host(open_rows)),
+                    } = std::mem::replace(&mut self.tail, DraftTail::EMPTY)
+                    else {
+                        unreachable!()
+                    };
+                    let to_enter = PendingRows::joined(pending, vec![next_token], open_rows)?;
+                    (to_enter, DraftTail::Entered(next_token))
+                }
+            }
+        };
+        self.tail = next_tail;
+        self.enter(request, to_enter, HeadPhase::Priming { draft_from }, &[])
     }
 
     fn prime(
@@ -265,17 +378,21 @@ impl MethodState for FrontState {
             FrontRound::Head(_) => return Err("MTP already has an unresolved head transaction".into()),
         }
         if self.is_yielded() {
+            let dropped_device = self.pending_device.take().map_or(0, |d| d.tokens.len());
+            let dropped_tail = std::mem::replace(&mut self.tail, DraftTail::EMPTY).rows();
             self.skipped = self
                 .skipped
-                .checked_add(tokens.len())
+                .checked_add(dropped_device)
+                .and_then(|s| s.checked_add(dropped_tail))
+                .and_then(|s| s.checked_add(tokens.len()))
                 .ok_or("MTP head position exhausted")?;
-            self.tail = DraftTail::EMPTY;
-            self.pending_device = None;
             return Ok(MethodEffects::default());
         }
         let features = features.ok_or("MTP priming requires the chunk's target features")?;
         if let Some(primed) = primed {
-            if self.priming_position() != Some(self.position) || primed > tokens.len() {
+            if self.device_priming().map(|p| p.position) != Some(self.position)
+                || primed > tokens.len()
+            {
                 return Err("MTP state cannot take a device-primed chunk".into());
             }
             if matches!(self.tail, DraftTail::Entered(token) if tokens.first() != Some(&token)) {
@@ -820,7 +937,7 @@ mod tests {
         });
         state.tail = DraftTail::EMPTY;
         assert!(state.trails());
-        assert_eq!(state.priming_position(), None);
+        assert_eq!(state.device_priming(), None);
         let reads_before = reader.reads;
         let FrontEntry::Pending(ops) = state
             .front(req, TokenId(16), FrontGrant::UpTo(2), &[select(), select()])
@@ -897,7 +1014,14 @@ mod tests {
             .unwrap();
         assert_eq!((state.position, state.skipped), (5, 1));
         assert!(!state.trails());
-        assert_eq!(state.priming_position(), Some(5));
+        assert_eq!(
+            state.device_priming(),
+            Some(DevicePriming {
+                position: 5,
+                skipped: 1,
+                pairs_previous: false,
+            })
+        );
 
         // Second consecutive Plain step also returns Plain.
         assert_eq!(

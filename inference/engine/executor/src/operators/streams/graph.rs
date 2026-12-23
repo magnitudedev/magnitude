@@ -15,6 +15,7 @@ use crate::programs::native_target_graph::{PlannedWeights, WeightPort, weight};
 use magnitude_family_contracts::{SinkhornInput, WeightKind, WeightScope};
 use magnitude_kernels::{
     repeat_rows, stream_collapse, stream_join, stream_mix_down, stream_mix_sinkhorn, stream_mix_up,
+    stream_read_static,
 };
 use seismic::{Argument, Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
@@ -49,10 +50,28 @@ impl<'a, G: GraphDraft + 'a> Clone for SinkhornEntries<'a, G> {
     }
 }
 
+/// The kernel entries of a block's static wide-residual streams: `W = 1, D = 0`
+/// for sublayer sites (producing `(input, join)`), `W = 1, D = 1` for fused
+/// pre-mixer + shortcut MoE sites (producing `(input, join, secondary)`), and
+/// `W = 0, D = 0` for read-only sites (decoder exit).
+pub(crate) struct StaticEntries<'a, G: GraphDraft + 'a> {
+    pub read_site: G::Binding<'a, stream_read_static::Entry>,
+    pub read_dual: G::Binding<'a, stream_read_static::Entry>,
+    pub read_only: G::Binding<'a, stream_read_static::Entry>,
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for StaticEntries<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for StaticEntries<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// The kernel entries of a block's mix sites, by its streams' mixing.
 pub(crate) enum MixingEntries<'a, G: GraphDraft + 'a> {
     LowRank(Sites<SiteEntries<'a, G>>),
     Sinkhorn(SinkhornEntries<'a, G>),
+    Static(StaticEntries<'a, G>),
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for MixingEntries<'a, G> {}
@@ -66,6 +85,7 @@ impl<'a, G: GraphDraft + 'a> Clone for MixingEntries<'a, G> {
 pub(crate) enum SiteEntry<'a, G: GraphDraft + 'a> {
     LowRank(SiteEntries<'a, G>),
     Sinkhorn(G::Binding<'a, stream_mix_sinkhorn::Entry>),
+    Static(G::Binding<'a, stream_read_static::Entry>),
 }
 
 impl<'a, G: GraphDraft + 'a> Copy for SiteEntry<'a, G> {}
@@ -104,6 +124,7 @@ impl<'a, G: GraphDraft + 'a> StreamsEntries<'a, G> {
                 _ => None,
             },
             MixingEntries::Sinkhorn(entries) => Some(SiteEntry::Sinkhorn(entries.site)),
+            MixingEntries::Static(entries) => Some(SiteEntry::Static(entries.read_site)),
         }
     }
 
@@ -111,7 +132,7 @@ impl<'a, G: GraphDraft + 'a> StreamsEntries<'a, G> {
     pub(crate) fn low_rank(&self) -> Option<Sites<SiteEntries<'a, G>>> {
         match self.mixing {
             MixingEntries::LowRank(sites) => Some(sites),
-            MixingEntries::Sinkhorn(_) => None,
+            MixingEntries::Sinkhorn(_) | MixingEntries::Static(_) => None,
         }
     }
 
@@ -119,7 +140,15 @@ impl<'a, G: GraphDraft + 'a> StreamsEntries<'a, G> {
     pub(crate) fn sinkhorn(&self) -> Option<SinkhornEntries<'a, G>> {
         match self.mixing {
             MixingEntries::Sinkhorn(entries) => Some(entries),
-            MixingEntries::LowRank(_) => None,
+            MixingEntries::LowRank(_) | MixingEntries::Static(_) => None,
+        }
+    }
+
+    /// The static wide-residual streams' entries, of static mixing.
+    pub(crate) fn static_mix(&self) -> Option<StaticEntries<'a, G>> {
+        match self.mixing {
+            MixingEntries::Static(entries) => Some(entries),
+            MixingEntries::LowRank(_) | MixingEntries::Sinkhorn(_) => None,
         }
     }
 }
@@ -136,6 +165,11 @@ impl<'a> From<&'a StreamsKernels> for StreamsEntries<'a, NativeGraph> {
                     site: &sinkhorn.site,
                     collapse: &sinkhorn.collapse,
                     join: &sinkhorn.join,
+                }),
+                MixingKernels::Static(static_k) => MixingEntries::Static(StaticEntries {
+                    read_site: &static_k.read_site,
+                    read_dual: &static_k.read_dual,
+                    read_only: &static_k.read_only,
                 }),
             },
             repeat: &kernels.repeat,
@@ -158,6 +192,7 @@ pub(crate) struct CheckedSiteEntries {
 enum CheckedMixing {
     LowRank(Sites<CheckedSiteEntries>),
     Sinkhorn([(&'static str, Element); 0]),
+    Static([(&'static str, Element); 0]),
 }
 
 /// The element assignments of a block's streams entries from its binding.
@@ -180,6 +215,7 @@ impl CheckedStreamsEntries {
                     }
                 })),
                 BlockStreams::Sinkhorn(_) => CheckedMixing::Sinkhorn([]),
+                BlockStreams::Static(_) => CheckedMixing::Static([]),
             },
             repeat: [],
             join: [],
@@ -200,6 +236,11 @@ impl CheckedStreamsEntries {
                     site: G::bind(&none[..]),
                     collapse: G::bind(&none[..]),
                     join: G::bind(&none[..]),
+                }),
+                CheckedMixing::Static(none) => MixingEntries::Static(StaticEntries {
+                    read_site: G::bind(&none[..]),
+                    read_dual: G::bind(&none[..]),
+                    read_only: G::bind(&none[..]),
                 }),
             },
             repeat: G::bind(&self.repeat),
@@ -454,6 +495,150 @@ where
             },
         )?
         .value)
+}
+
+/// A static wide-residual site's results (`W = 1`): its sublayer input
+/// `[rows, H]` and its join row `write | mix` `[rows, S + S * S]`.
+pub(crate) struct StaticSite {
+    pub input: WorkflowTensor,
+    pub join: WorkflowTensor,
+}
+
+/// A static wide-residual sublayer site (`W = 1, D = 0`) of `scope` over the
+/// `[rows, S * H]` streams `residual`: reads `HyperConnectionRead`,
+/// `HyperConnectionWrite`, and `HyperConnectionMix`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_site<'a, G: GraphDraft + 'a, D: Clone>(
+    graph: &mut G,
+    entry: G::Binding<'a, stream_read_static::Entry>,
+    load: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    geometry: StreamsGeometry<D, D>,
+    residual: &WorkflowTensor,
+    rows: impl Into<Dim>,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<StaticSite, GraphError>
+where
+    D: Into<Dim>,
+{
+    let geometry = geometry.dims();
+    let rows = rows.into();
+    let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
+    let streams = residual.reshape(&[&rows, &s, h]);
+    let read = weight(graph, load, scope, WeightKind::HyperConnectionRead, weights)?;
+    let empty_read2 = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
+    let write = weight(graph, load, scope, WeightKind::HyperConnectionWrite, weights)?;
+    let mix = weight(graph, load, scope, WeightKind::HyperConnectionMix, weights)?;
+    let out = graph.enqueue(
+        entry,
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(1u64)), ("D", &Dim::from(0u64))],
+        stream_read_static::WorkflowArgs {
+            hidden: (&streams).into(),
+            read: (&read).into(),
+            read2: (&empty_read2).into(),
+            write: (&write).into(),
+            mix: (&mix).into(),
+        },
+    )?;
+    Ok(StaticSite {
+        input: out.r0,
+        join: out.r1,
+    })
+}
+
+/// A fused dual static wide-residual site (`W = 1, D = 1`) reading `scope`'s
+/// `HyperConnectionRead`/`Write`/`Mix` together with a second static read
+/// (`secondary_scope`, `secondary_kind`, e.g. `ShortcutStreamRead`) in a single
+/// pass over `[rows, S * H]`.
+pub(crate) struct StaticDualSite {
+    pub input: WorkflowTensor,
+    pub join: WorkflowTensor,
+    pub secondary: WorkflowTensor,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_site_dual<'a, G: GraphDraft + 'a, D: Clone>(
+    graph: &mut G,
+    entry: G::Binding<'a, stream_read_static::Entry>,
+    load: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    secondary_scope: WeightScope,
+    secondary_kind: WeightKind,
+    geometry: StreamsGeometry<D, D>,
+    residual: &WorkflowTensor,
+    rows: impl Into<Dim>,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+) -> Result<StaticDualSite, GraphError>
+where
+    D: Into<Dim>,
+{
+    let geometry = geometry.dims();
+    let rows = rows.into();
+    let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
+    let streams = residual.reshape(&[&rows, &s, h]);
+    let read = weight(graph, load, scope, WeightKind::HyperConnectionRead, weights)?;
+    let read2 = weight(graph, load, secondary_scope, secondary_kind, weights)?;
+    let write = weight(graph, load, scope, WeightKind::HyperConnectionWrite, weights)?;
+    let mix = weight(graph, load, scope, WeightKind::HyperConnectionMix, weights)?;
+    let out = graph.enqueue(
+        entry,
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(1u64)), ("D", &Dim::from(1u64))],
+        stream_read_static::WorkflowArgs {
+            hidden: (&streams).into(),
+            read: (&read).into(),
+            read2: (&read2).into(),
+            write: (&write).into(),
+            mix: (&mix).into(),
+        },
+    )?;
+    Ok(StaticDualSite {
+        input: out.r0,
+        join: out.r1,
+        secondary: out.r2,
+    })
+}
+
+/// Read-only static wide-residual projection (`W = 0, D = 0`): collapses
+/// `[rows, S * H]` streams by a `[S]` F32 weight (`HyperConnectionRead` at
+/// `Target` exit or `ShortcutStreamRead` at a sharded shortcut-MoE sublayer)
+/// into `[rows, H] f32`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn static_read<'a, G: GraphDraft + 'a, D: Clone>(
+    graph: &mut G,
+    entry: G::Binding<'a, stream_read_static::Entry>,
+    load: &(impl PlannedWeights + ?Sized),
+    scope: WeightScope,
+    read_kind: WeightKind,
+    geometry: StreamsGeometry<D, D>,
+    residual: &WorkflowTensor,
+    rows: impl Into<Dim>,
+    weights: &mut Vec<(WeightPort, NativePort)>,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<WorkflowTensor, GraphError>
+where
+    D: Into<Dim>,
+{
+    let geometry = geometry.dims();
+    let rows = rows.into();
+    let (h, s) = (&geometry.hidden, Dim::from(geometry.streams));
+    let streams = residual.reshape(&[&rows, &s, h]);
+    let read = weight(graph, load, scope, read_kind, weights)?;
+    let empty_read2 = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
+    let empty_write = GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?;
+    let empty_mix = GraphConstant::empty_of(graph, Element::f32(), &[0, geometry.streams], constants)?;
+    let out = graph.enqueue(
+        entry,
+        &[("M", &rows), ("H", h), ("S", &s), ("W", &Dim::from(0u64)), ("D", &Dim::from(0u64))],
+        stream_read_static::WorkflowArgs {
+            hidden: (&streams).into(),
+            read: (&read).into(),
+            read2: (&empty_read2).into(),
+            write: (&empty_write).into(),
+            mix: (&empty_mix).into(),
+        },
+    )?;
+    Ok(out.r0)
 }
 
 /// The F32 output `y` `[rows, H]` of a sublayer whose output entry joins

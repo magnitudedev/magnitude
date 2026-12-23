@@ -9,6 +9,10 @@ import {
   localModelAllocation,
   localModelExpertFacts,
   modelServingFacts,
+  orderedHardwareDevices,
+  orderedPhysicalMemoryDomains,
+  resolveDiscreteGpuPhysicalDeviceId,
+  resolveHardwareDevice,
 } from "@magnitudedev/client-common"
 import {
   CountryCodeSchema,
@@ -22,8 +26,11 @@ import {
   type Recommendations,
   type LocalInferenceHardware,
   type LocalModel,
+  type MemoryLimitsSettings,
   type ModelCatalogState,
+  type StoreMemoryLimit,
 } from "@magnitudedev/sdk"
+import { normalizeMemoryLimitsConfig, parseMemorySizeBytes } from "@magnitudedev/storage"
 import { Effect, Option, Schema } from "effect"
 import {
   catalogProducts,
@@ -399,10 +406,15 @@ export const renderHardware = ({ hardware, models }: HardwareView): string => {
         && domain.overheadBytes !== null
         && domain.systemAndAppsBytes !== null
         && domain.weightsBytes + domain.kvCacheBytes + domain.overheadBytes > 0
+      const limitSummary = formatStoreLimit(domain.configuredLimit)
       return [
         `  ${domain.label}`,
-        ...(domain.usedBytes === null || domain.freeBytes === null ? [`  ${domain.notice ?? "Current memory usage is unavailable."}`] : [
+        ...(domain.usedBytes === null || domain.freeBytes === null ? [
+          ...(limitSummary !== null ? [`  Limit         ${limitSummary} (of ${formatMemoryCapacity(domain.totalBytes)})`] : []),
+          `  ${domain.notice ?? "Current memory usage is unavailable."}`,
+        ] : [
           `  ${formatMemoryCapacity(domain.usedBytes)} / ${formatMemoryCapacity(domain.totalBytes)} used`,
+          ...(limitSummary !== null ? [`  Limit         ${limitSummary}`] : []),
           ...(domain.status === "inconsistent" && domain.notice !== null ? [`  ${domain.notice}`] : []),
           ...(hasModelBreakdown ? [
             `  Weights       ${formatMemoryCapacity(domain.weightsBytes)}`,
@@ -469,26 +481,14 @@ export interface DevicesView {
 }
 
 export const devicesViewFromHardware = (hardware: LocalInferenceHardware): DevicesView => {
-  const roles = deriveHardwareRoles(hardware)
-  const activeIds = new Set(
-    hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
-      ? hardware.activeDeviceIds
-      : [hardware.activeDeviceId],
-  )
-  const discrete = roles.devices.filter(({ dedicatedMemoryBytes }) => Option.isSome(dedicatedMemoryBytes))
-  const list = discrete.length > 0 ? discrete : roles.devices
-  const devices: DeviceEntryView[] = list.map((device, index) => {
-    const activeExec = device.accelerator.executors.find((e) => activeIds.has(e.deviceId))
-    const primaryExec = activeExec ?? device.accelerator.executors[0]
-    return {
-      index: index + 1,
-      name: device.accelerator.name.trim() || "GPU",
-      vramBytes: Option.getOrNull(device.dedicatedMemoryBytes),
-      backend: primaryExec ? formatLocalInferenceBackend(primaryExec.backend) : "Unknown",
-      active: activeExec !== undefined,
-      deviceId: primaryExec?.deviceId ?? "",
-    }
-  })
+  const devices: DeviceEntryView[] = orderedHardwareDevices(hardware).map((device) => ({
+    index: device.index,
+    name: device.accelerator.name.trim() || "GPU",
+    vramBytes: Option.getOrNull(device.dedicatedMemoryBytes),
+    backend: device.primaryExecutor ? formatLocalInferenceBackend(device.primaryExecutor.backend) : "Unknown",
+    active: device.active,
+    deviceId: device.deviceId ?? "",
+  }))
   return {
     mode: hardware.deviceSelectionMode ?? "automatic",
     interconnect: formatInterconnect(hardware.interconnect),
@@ -571,17 +571,15 @@ export const setDevices = (targets: readonly string[], options: JsonOption = {})
       )
     } else {
       const hardware = yield* readHardware(client)
-      const current = devicesViewFromHardware(hardware)
+      const current = orderedHardwareDevices(hardware)
       const deviceIds: string[] = []
       for (const token of tokens) {
-        const numeric = Number(token)
-        const byIndex = Number.isInteger(numeric) && numeric >= 1 && numeric <= current.devices.length
-          ? current.devices[numeric - 1]
-          : undefined
-        const match = byIndex ?? current.devices.find((device) => device.deviceId === token)
+        const match = Option.getOrUndefined(resolveHardwareDevice(hardware, token))
         if (!match || !match.deviceId) {
           return yield* new ModelCommandError({
-            message: `Unknown device '${token}'. Run 'magnitude devices list' to see available devices (1-${current.devices.length}).`,
+            message: current.length === 0
+              ? `Unknown device '${token}'. No devices detected on this computer.`
+              : `Unknown device '${token}'. Run 'magnitude devices list' to see available devices (1-${current.length}).`,
           })
         }
         if (!deviceIds.includes(match.deviceId)) {
@@ -599,4 +597,284 @@ export const setDevices = (targets: readonly string[], options: JsonOption = {})
   })),
   render: renderDevices,
   json: asJson(options, devicesJson),
+})
+
+const formatStoreLimit = (limit: StoreMemoryLimit | undefined): string | null => {
+  if (!limit) return null
+  const parts: string[] = []
+  if (limit.maxBytes !== undefined) parts.push(`max ${formatMemoryCapacity(limit.maxBytes)}`)
+  if (limit.reserveBytes !== undefined && limit.reserveBytes > 0) {
+    parts.push(`reserve ${formatMemoryCapacity(limit.reserveBytes)}`)
+  }
+  return parts.length > 0 ? parts.join(", ") : null
+}
+
+export interface MemoryLimitRowView {
+  readonly pool: string
+  readonly kind: "UnifiedMemory" | "System" | "PhysicalDevice"
+  readonly physicalBytes: number
+  readonly effectiveBytes: number
+  readonly maxBytes: number | null
+  readonly reserveBytes: number | null
+  readonly mode: "automatic" | "custom"
+  readonly deviceIndex?: number
+  readonly physicalDeviceId?: string
+}
+
+export interface MemoryLimitsView {
+  readonly mode: "automatic" | "custom"
+  readonly limits: MemoryLimitsSettings
+  readonly pools: readonly MemoryLimitRowView[]
+}
+
+export const memoryLimitsViewFromState = (
+  hardware: LocalInferenceHardware,
+  limits: MemoryLimitsSettings,
+): MemoryLimitsView => {
+  const memory = deriveHardwareMemoryView(hardware, Option.none())
+  const physicalByDomainId = new Map(
+    orderedPhysicalMemoryDomains(hardware).map((entry) => [entry.domain.memoryDomainId, entry] as const),
+  )
+  const pools: MemoryLimitRowView[] = memory.domains.map((domain) => {
+    const physical = physicalByDomainId.get(domain.id)
+    const configured = domain.configuredLimit
+    const maxBytes = configured?.maxBytes ?? null
+    const reserveBytes = configured?.reserveBytes !== undefined && configured.reserveBytes > 0
+      ? configured.reserveBytes
+      : null
+    const isCustom = maxBytes !== null || reserveBytes !== null
+    return {
+      pool: domain.label,
+      kind: domain.kind,
+      physicalBytes: domain.totalBytes,
+      effectiveBytes: domain.allocationCapacityBytes ?? domain.totalBytes,
+      maxBytes,
+      reserveBytes,
+      mode: isCustom ? "custom" : "automatic",
+      ...(physical !== undefined ? { deviceIndex: physical.index } : {}),
+      ...(physical?.physicalDeviceId ? { physicalDeviceId: physical.physicalDeviceId as string } : {}),
+    }
+  })
+  const hasAny = limits.host !== undefined
+    || limits.vram !== undefined
+    || (limits.devices !== undefined && Object.keys(limits.devices).length > 0)
+  return {
+    mode: hasAny ? "custom" : "automatic",
+    limits,
+    pools,
+  }
+}
+
+export const renderMemoryLimits = (view: MemoryLimitsView): string => {
+  const lines = [
+    `Memory limits: ${view.mode === "custom" ? "Custom" : "Automatic"}`,
+    "",
+    renderTable(view.pools, [
+      { heading: "POOL", value: (row) => row.pool },
+      { heading: "PHYSICAL", value: (row) => formatMemoryCapacity(row.physicalBytes) },
+      { heading: "EFFECTIVE", value: (row) => formatMemoryCapacity(row.effectiveBytes) },
+      { heading: "MAX LIMIT", value: (row) => row.maxBytes === null ? "Auto" : formatMemoryCapacity(row.maxBytes) },
+      { heading: "RESERVE", value: (row) => row.reserveBytes === null ? "Auto" : formatMemoryCapacity(row.reserveBytes) },
+    ]).trimEnd(),
+  ]
+  return ensureTrailingNewline(lines.join("\n"))
+}
+
+const StoreMemoryLimitJsonSchema = Schema.Struct({
+  maxBytes: Schema.optional(Schema.Int),
+  reserveBytes: Schema.optional(Schema.Int),
+})
+
+export const MemoryLimitsJsonSchema = Schema.Struct({
+  mode: Schema.Literal("automatic", "custom"),
+  limits: Schema.Struct({
+    host: Schema.optional(StoreMemoryLimitJsonSchema),
+    vram: Schema.optional(StoreMemoryLimitJsonSchema),
+    devices: Schema.optional(Schema.Record({ key: Schema.String, value: StoreMemoryLimitJsonSchema })),
+  }),
+  pools: Schema.Array(Schema.Struct({
+    pool: Schema.String,
+    kind: Schema.Literal("UnifiedMemory", "System", "PhysicalDevice"),
+    physicalBytes: Schema.Int,
+    effectiveBytes: Schema.Int,
+    maxBytes: Schema.NullOr(Schema.Int),
+    reserveBytes: Schema.NullOr(Schema.Int),
+    mode: Schema.Literal("automatic", "custom"),
+  })),
+})
+
+export const memoryLimitsJson = jsonDocument(MemoryLimitsJsonSchema, (view: MemoryLimitsView) => ({
+  mode: view.mode,
+  limits: view.limits,
+  pools: view.pools.map(({ pool, kind, physicalBytes, effectiveBytes, maxBytes, reserveBytes, mode }) => ({
+    pool,
+    kind,
+    physicalBytes,
+    effectiveBytes,
+    maxBytes,
+    reserveBytes,
+    mode,
+  })),
+}))
+
+const parseLimitFlagValue = (
+  flag: string,
+  raw: string,
+): Effect.Effect<number | null, ModelCommandError> => {
+  const trimmed = raw.trim()
+  const lower = trimmed.toLowerCase()
+  if (lower === "auto" || lower === "automatic" || lower === "none" || lower === "reset") {
+    return Effect.succeed(null)
+  }
+  const parsed = parseMemorySizeBytes(trimmed)
+  if (Option.isNone(parsed)) {
+    return Effect.fail(new ModelCommandError({
+      message: `Invalid size for ${flag}: '${raw}'. Use a size such as 44G, 16GiB, 512M, or 'auto'.`,
+    }))
+  }
+  return Effect.succeed(parsed.value)
+}
+
+const mergeStoreLimitField = (
+  current: StoreMemoryLimit | undefined,
+  field: "maxBytes" | "reserveBytes",
+  value: number | null | undefined,
+): StoreMemoryLimit | undefined => {
+  if (value === undefined) return current
+  const next: { maxBytes?: number; reserveBytes?: number } = { ...(current ?? {}) }
+  if (value === null || (field === "reserveBytes" && value === 0)) {
+    delete next[field]
+  } else {
+    next[field] = value
+  }
+  return next.maxBytes === undefined && next.reserveBytes === undefined ? undefined : next
+}
+
+export interface SetMemoryLimitsOptions extends JsonOption {
+  readonly ramMax?: string
+  readonly ramReserve?: string
+  readonly vramMax?: string
+  readonly vramReserve?: string
+  readonly device?: string
+}
+
+export const showMemoryLimits = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "Memory limit configuration is not available on this connection." })
+    }
+    const [hardware, limits] = yield* Effect.all([
+      readHardware(client),
+      configuration.getMemoryLimits({}).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      ),
+    ])
+    return memoryLimitsViewFromState(hardware, limits)
+  })),
+  render: renderMemoryLimits,
+  json: asJson(options, memoryLimitsJson),
+})
+
+export const setMemoryLimits = (options: SetMemoryLimitsOptions) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "Memory limit configuration is not available on this connection." })
+    }
+    const hasFlag = options.ramMax !== undefined
+      || options.ramReserve !== undefined
+      || options.vramMax !== undefined
+      || options.vramReserve !== undefined
+    if (!hasFlag) {
+      return yield* new ModelCommandError({
+        message: "Specify at least one limit flag (--ram-max, --ram-reserve, --vram-max, or --vram-reserve), or use `magnitude memory reset`.",
+      })
+    }
+    if (options.device !== undefined && options.vramMax === undefined && options.vramReserve === undefined) {
+      return yield* new ModelCommandError({
+        message: "--device requires --vram-max or --vram-reserve.",
+      })
+    }
+    const ramMax = options.ramMax !== undefined ? yield* parseLimitFlagValue("--ram-max", options.ramMax) : undefined
+    const ramReserve = options.ramReserve !== undefined ? yield* parseLimitFlagValue("--ram-reserve", options.ramReserve) : undefined
+    const vramMax = options.vramMax !== undefined ? yield* parseLimitFlagValue("--vram-max", options.vramMax) : undefined
+    const vramReserve = options.vramReserve !== undefined ? yield* parseLimitFlagValue("--vram-reserve", options.vramReserve) : undefined
+
+    const [hardware, current] = yield* Effect.all([
+      readHardware(client),
+      configuration.getMemoryLimits({}).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      ),
+    ])
+
+    let nextHost = mergeStoreLimitField(current.host, "maxBytes", ramMax)
+    nextHost = mergeStoreLimitField(nextHost, "reserveBytes", ramReserve)
+    let nextVram = current.vram
+    const nextDevices: Record<string, StoreMemoryLimit> = { ...(current.devices ?? {}) }
+
+    if (options.device !== undefined) {
+      const token = options.device.trim()
+      const targetPhysicalId = Option.getOrUndefined(resolveDiscreteGpuPhysicalDeviceId(hardware, token))
+      if (!targetPhysicalId) {
+        const discreteCount = orderedPhysicalMemoryDomains(hardware).length
+        return yield* new ModelCommandError({
+          message: discreteCount === 0
+            ? `Unknown GPU device '${token}'. No discrete GPU devices detected on this computer.`
+            : `Unknown GPU device '${token}'. Run 'magnitude devices list' to see available GPU numbers (1-${discreteCount}).`,
+        })
+      }
+      let nextDevice = mergeStoreLimitField(nextDevices[targetPhysicalId], "maxBytes", vramMax)
+      nextDevice = mergeStoreLimitField(nextDevice, "reserveBytes", vramReserve)
+      if (nextDevice === undefined) {
+        delete nextDevices[targetPhysicalId]
+      } else {
+        nextDevices[targetPhysicalId] = nextDevice
+      }
+    } else {
+      nextVram = mergeStoreLimitField(nextVram, "maxBytes", vramMax)
+      nextVram = mergeStoreLimitField(nextVram, "reserveBytes", vramReserve)
+    }
+
+    const normalized = Option.getOrElse(
+      normalizeMemoryLimitsConfig({
+        ...(nextHost !== undefined ? { host: nextHost } : {}),
+        ...(nextVram !== undefined ? { vram: nextVram } : {}),
+        ...(Object.keys(nextDevices).length > 0 ? { devices: nextDevices } : {}),
+      }),
+      (): MemoryLimitsSettings => ({}),
+    )
+
+    const applied = yield* configuration.setMemoryLimits(normalized).pipe(
+      Effect.mapError((error) => new ModelCommandError({
+        message: error instanceof Error ? error.message : String(error),
+      })),
+    )
+    const updatedHardware = yield* readHardware(client)
+    return memoryLimitsViewFromState(updatedHardware, applied)
+  })),
+  render: renderMemoryLimits,
+  json: asJson(options, memoryLimitsJson),
+})
+
+export const resetMemoryLimits = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "Memory limit configuration is not available on this connection." })
+    }
+    const applied = yield* configuration.setMemoryLimits({}).pipe(
+      Effect.mapError((error) => new ModelCommandError({
+        message: error instanceof Error ? error.message : String(error),
+      })),
+    )
+    const updatedHardware = yield* readHardware(client)
+    return memoryLimitsViewFromState(updatedHardware, applied)
+  })),
+  render: renderMemoryLimits,
+  json: asJson(options, memoryLimitsJson),
 })

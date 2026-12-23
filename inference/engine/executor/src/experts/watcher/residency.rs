@@ -33,6 +33,7 @@ use super::{Shared, Step};
 use magnitude_cost_model::{ExpertLines, SiteLines};
 use crate::experts::directory::{MissCurve, Point};
 use crate::experts::interest::{Launched, Ledger, Told};
+use crate::experts::staging::Staged;
 use crate::experts::yielding::Yielding;
 use magnitude_kernels::constants;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -508,18 +509,21 @@ impl Residency {
             }
             let mut outcome = TurnOutcome::default();
             if shared.life.ended().is_none() {
-                // Prioritize pending `ResizeHandoff` requests over background
-                // telemetry feeding so bank shrinks never stall behind a
-                // `feed_stack` batch.
-                let decoded = if shared.resizing.is_pending() {
+                // Prioritize pending `ResizeHandoff` requests and `hold_traffic`
+                // quiescence waits (used by synchronous bank admission reclaim)
+                // over background telemetry feeding so neither shrinks nor
+                // `wait_traffic_quiet` stall behind a `feed_stack` backlog.
+                let urgent = shared.resizing.is_pending() || shared.traffic_held();
+                let decoded = if urgent {
                     None
                 } else {
                     shared.telemetry.feed_while(|| {
                         !shared.resizing.is_pending()
+                            && !shared.traffic_held()
                             && !shared.life.stopping()
                             && shared.life.ended().is_none()
                     });
-                    if shared.resizing.is_pending() {
+                    if shared.resizing.is_pending() || shared.traffic_held() {
                         None
                     } else {
                         copier.as_ref().and_then(|_| shared.telemetry.decoded_since(&mut decoded_steps))
@@ -621,7 +625,7 @@ impl Residency {
     /// is actively running, so `residency`'s lock is never held for more than
     /// ~0.5 ms and prefill/decode request servicing never stalls.
     fn learn_prompt_routes(&mut self, turn: &mut Turn, _: Option<&Copier>, _: Option<&MissCurve>) -> bool {
-        if self.shared.steps.scratch_running() || self.pending_prompt_routes.is_empty() {
+        if self.traffic_held() || self.shared.steps.scratch_running() || self.pending_prompt_routes.is_empty() {
             return true;
         }
         turn.more_prompt_routes = self.pending_prompt_routes.drain_slice(&mut self.ledger, PROMPT_ROUTES_SLICE_ROWS);
@@ -638,7 +642,7 @@ impl Residency {
     pub(super) fn learn_told(&mut self) -> bool {
         let mut told = false;
         let link_only = self.core.directory.tier_complete() && !self.core.directory.all_groups_whole();
-        while !self.shared.resizing.is_pending() {
+        while !self.shared.resizing.is_pending() && !self.shared.traffic_held() {
             let Ok(mut event) = self.inbox.try_recv() else {
                 break;
             };
@@ -757,6 +761,20 @@ impl Residency {
                 ) {
                     tracing::info!("expert engagement (request {}): {line}", request.0);
                     tracing::info!("expert landings (request {}): {}", request.0, self.shared.landings.line());
+                    let ov = self.core.overflow.take_request_summary();
+                    if ov.capacity_entries > 0 || ov.hits > 0 || ov.captures > 0 || ov.warmed > 0 {
+                        tracing::info!(
+                            "expert host_overflow (request {}): hits={} captures={} warmed={} bytes_saved={} held={}/{} bytes_held={}",
+                            request.0,
+                            ov.hits,
+                            ov.captures,
+                            ov.warmed,
+                            ov.bytes_saved,
+                            ov.held_entries,
+                            ov.capacity_entries,
+                            ov.bytes_held,
+                        );
+                    }
                     let (issued, adopted, evicted, unused, evicted_reread, evicted_reread_bytes) =
                         self.scratch.take_proactive_summary();
                     tracing::info!(
@@ -781,7 +799,7 @@ impl Residency {
                 }
             }
         }
-        if !self.shared.resizing.is_pending() {
+        if !self.shared.resizing.is_pending() && !self.shared.traffic_held() {
             let (judged, accepted) = self.ledger.take_judged();
             if !judged.is_empty() || !accepted.is_empty() {
                 self.shared.telemetry.judged(&judged, &accepted);
@@ -867,23 +885,31 @@ impl Residency {
 
     /// Drive Path 1 (`Prefetch`), cover reads, and prompt-group hastening.
     fn hasten(&mut self, turn: &mut Turn, _: Option<&Copier>, _: Option<&MissCurve>) -> bool {
-        let held = self.traffic_held()
-            || seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D);
-        let paused = held || self.asked.is_some() || self.shared.resizing.is_pending();
-        if paused {
+        // Cover reads transfer NVMe -> Host RAM at lowest drive priority
+        // (`Want::undated(0.)`) and never touch PCIe `LINK_H2D`; cancelling them
+        // on `LINK_H2D` demand claims creates a starvation loop where an
+        // incomplete host tier keeps hitting NVMe on demand. Only pause/cancel
+        // cover reads for measurement holds or pending resizes.
+        let cover_paused =
+            self.traffic_held() || self.asked.is_some() || self.shared.resizing.is_pending();
+        let link_demand =
+            seismic_io::global_plane().has_demand_claim(crate::experts::copies::LINK_H2D);
+        if cover_paused {
             self.prefetch.cancel_cover();
         } else {
             let told = self.learn_told();
             let reads_finished = self.prefetch.take_reads_finished();
             turn.changed |= told || reads_finished;
-            if turn.changed {
-                if !self.core.directory.tier_complete() {
-                    self.prefetch.drive(&mut self.core, &mut self.ledger, &self.shared);
-                }
+            if turn.changed && !link_demand && !self.core.directory.tier_complete() {
+                self.prefetch.drive(&mut self.core, &mut self.ledger, &self.shared);
             }
             let scratch = &self.scratch;
             let stack_visits = self.core.stack_visits.clone();
-            self.prefetch.cover(&mut self.core, &self.shared, |staged| {
+            let idle = self.shared.steps.idle();
+            if !idle {
+                self.prefetch.cancel_overflow_warms();
+            }
+            self.prefetch.cover(&mut self.core, &self.shared, idle, |staged| {
                 stack_visits[staged.0].iter().any(|&visit| scratch.carries((visit, staged.1)))
             });
             for staged in self.scratch.awaited(&self.core) {
@@ -959,8 +985,23 @@ impl Residency {
         if self.core.directory.all_groups_whole() {
             return self.learn_told();
         }
-        let raw = self.prefetch.read_rings_raw(&self.core);
-        let told = self.learn_told();
+        let drain_blocked = shared.resizing.is_pending() || shared.traffic_held();
+        let (raw, told) = if drain_blocked {
+            (Vec::new(), false)
+        } else {
+            let raw = self.prefetch.read_rings_raw(&self.core, shared);
+            let told = self.learn_told();
+            // If a resize or traffic hold arrived mid-drain, `learn_told()` may
+            // have exited early before draining `Told::Began` for steps in
+            // `raw`. Discard `raw` without advancing `seen` so those rings are
+            // re-read cleanly once `learn_told()` finishes draining.
+            let raw = if shared.resizing.is_pending() || shared.traffic_held() {
+                Vec::new()
+            } else {
+                raw
+            };
+            (raw, told)
+        };
         let read = self.prefetch.resolve_rings(&self.core, &mut self.ledger, shared, raw, told);
         if let Some(latest) = read.latest {
             if latest > self.prefetch.reached() {
@@ -1055,6 +1096,35 @@ impl Residency {
     /// read again under the steps' lock), so none is graced for a group's
     /// own step. Under the steps' lock: a check, a map store and a state
     /// change a victim.
+    /// Capture `Host::Kept` victim records into pageable `HostOverflow` before
+    /// `refill_with` unmaps and frees them (~35 µs memcpy, outside `steps` lock).
+    fn capture_to_overflow(&self, victims: &[Vec<(u32, Staged)>]) {
+        if !self.core.overflow.active() {
+            return;
+        }
+        for (group, records) in victims.iter().enumerate() {
+            let Some(tier_tensors) = self.core.groups[group].tier.as_ref() else {
+                continue;
+            };
+            for &(record, staged) in records {
+                if !self.core.directory.in_bank(staged.0, staged.1)
+                    && self.core.overflow.wants_capture(group, staged)
+                {
+                    // SAFETY: `victims` are unheld `Host::Kept` records chosen in
+                    // this residency turn before `refill_with` unmaps them, so
+                    // their resident bytes are complete and immutable. Skip any
+                    // slab whose compaction copy (`AdoptFence`) is still in flight
+                    // so we never block inside `NoBlockingAllocationGuard`.
+                    if let Some(payload) = unsafe {
+                        crate::experts::overflow::HostOverflow::try_copy_from_tier(tier_tensors, record)
+                    } {
+                        self.core.overflow.insert(group, staged, Arc::new(payload), false);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn refill_tier(&mut self) -> bool {
         let steps = &self.shared.steps;
         let directory = &mut self.core.directory;
@@ -1065,6 +1135,8 @@ impl Residency {
         if victims.iter().all(Vec::is_empty) {
             return false;
         }
+        self.capture_to_overflow(&victims);
+        let directory = &mut self.core.directory;
         let evicted_records: Vec<(usize, usize)> = victims
             .iter()
             .enumerate()
@@ -1109,6 +1181,8 @@ impl Residency {
         if victims.iter().all(Vec::is_empty) {
             return freed;
         }
+        self.capture_to_overflow(&victims);
+        let directory = &mut self.core.directory;
         let evicted_records: Vec<(usize, usize)> = victims
             .iter()
             .enumerate()
@@ -1356,6 +1430,7 @@ impl Residency {
                 shared.sites_served.store(words.served, std::sync::atomic::Ordering::Release);
                 for (index, (policy, layer)) in policies.iter().zip(&words.layers).enumerate() {
                     shared.telemetry.whole(index, layer.whole);
+                    shared.telemetry.set_resolved(index, layer.resolved);
                     policy.store(constants::POLICY_WHOLE as usize, i32::from(layer.whole));
                     policy.store(constants::POLICY_RESOLVED as usize, i32::from(layer.resolved));
                     policy.store(constants::POLICY_HOME as usize, layer.home);
@@ -1663,6 +1738,8 @@ mod tests {
                 resident: PassLine { weights: ns(15_000), row: ns(1_000) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {
@@ -1703,6 +1780,8 @@ mod tests {
                 resident: PassLine { weights: ns(2_000), row: ns(1_000) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {
@@ -1776,6 +1855,8 @@ mod tests {
                 resident: PassLine { weights: ns(40_000), row: ns(1_000) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {
@@ -1860,6 +1941,8 @@ mod tests {
                 resident: PassLine { weights: ns(5_000), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
             host: HostLines {

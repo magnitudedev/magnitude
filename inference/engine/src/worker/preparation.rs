@@ -24,9 +24,13 @@ use crate::error::{LoadError, PreviewError};
 use crate::execution::LoadAttempt;
 use crate::options::ExecutionManifest;
 use magnitude_executor::{UnpreparedUnits, pinned_tuning};
+use magnitude_service_utils::worker_ipc::{
+    SpawnedWorkerChild, WorkerChildProcess, WorkerDiagnostics, clone_command, spawn_worker_child,
+};
+use std::fs::File;
 use std::future::Future;
 use std::io::BufReader;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 
 /// A worker process a host started for one request.
 pub struct WorkerProcess<T, R> {
@@ -336,66 +340,70 @@ fn serve_defaults<L>(
     }
 }
 
-/// The host end of a child process's standard streams.
-pub type ChildTransport =
-    FramedTransport<BufReader<ChildStdout>, ChildStdin, WorkerMessage, HostMessage>;
+/// The host end of a child worker process's dedicated IPC transport.
+pub type ChildTransport = FramedTransport<BufReader<File>, File, WorkerMessage, HostMessage>;
 
 /// Start `command` as a worker process speaking the worker protocol over its
-/// standard input and output (its diagnostics stay on this process's
-/// standard error): a host executable's own worker entry, which runs
-/// [`super::serve_worker`] over [`super::transport::stdio_worker_transport`].
+/// stdin and a dedicated inherited IPC write pipe, with its stdout redirected
+/// to this process's standard error: a host executable's own worker entry,
+/// which runs [`super::serve_worker`] over
+/// [`super::transport::worker_process_transport`].
 pub fn start_worker_process(
     command: &mut Command,
 ) -> Result<
     WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>,
     LoadError,
 > {
-    spawn_worker(command, Stdio::inherit()).map(|(process, _)| process)
+    spawn_worker(clone_command(command), WorkerDiagnostics::Inherited).map(|(process, _)| process)
 }
 
-/// [`start_worker_process`], its diagnostics on a pipe this process reads
-/// rather than on this process's standard error: for a host that observes
-/// what the worker reports as it runs. The host keeps the pipe drained, or
-/// the worker stops once its buffer fills.
+/// [`start_worker_process`], its diagnostics (both stderr and redirected
+/// stdout) on a pipe this process reads rather than on this process's standard
+/// error: for a host that observes what the worker reports as it runs. The
+/// host keeps the pipe drained, or the worker stops once its buffer fills.
 pub fn observe_worker_process(
-    mut command: Command,
+    command: Command,
 ) -> Result<
-    (WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>, ChildStderr),
+    (
+        WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>,
+        File,
+    ),
     LoadError,
 > {
-    let (process, stderr) = spawn_worker(&mut command, Stdio::piped())?;
-    let stderr = stderr.ok_or_else(|| LoadError::WorkerLost { reason: "the worker process has no diagnostic stream".into() })?;
+    let (process, stderr) = spawn_worker(command, WorkerDiagnostics::Piped)?;
+    let stderr = stderr.ok_or_else(|| LoadError::WorkerLost {
+        reason: "the worker process has no diagnostic stream".into(),
+    })?;
     Ok((process, stderr))
 }
 
-/// `command` started with its diagnostics on `stderr`, and their pipe when
-/// piped.
+/// `command` started with a dedicated IPC write pipe and its diagnostics wired
+/// according to `diagnostics`.
 fn spawn_worker(
-    command: &mut Command,
-    stderr: Stdio,
+    command: Command,
+    diagnostics: WorkerDiagnostics,
 ) -> Result<
-    (WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>, Option<ChildStderr>),
+    (
+        WorkerProcess<ChildTransport, impl FnOnce(WorkerReport) -> Result<WorkerEnd, String>>,
+        Option<File>,
+    ),
     LoadError,
 > {
     let lost = |reason: String| LoadError::WorkerLost { reason };
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .map_err(|error| lost(format!("starting {command:?}: {error}")))?;
-    let streams = child.stdin.take().zip(child.stdout.take());
-    let Some((stdin, stdout)) = streams else {
-        let _ = retire(child, WorkerReport::Unreported);
-        return Err(lost("the worker process has no standard streams".into()));
-    };
-    let diagnostics = child.stderr.take();
+    let program = format!("{command:?}");
+    let SpawnedWorkerChild {
+        process,
+        stdin,
+        ipc_read,
+        stderr,
+    } = spawn_worker_child(command, diagnostics)
+        .map_err(|error| lost(format!("starting {program}: {error}")))?;
     Ok((
         WorkerProcess {
-            transport: FramedTransport::new(BufReader::new(stdout), stdin),
-            retire: move |report| retire(child, report),
+            transport: FramedTransport::new(BufReader::new(ipc_read), stdin),
+            retire: move |report| retire(process, report),
         },
-        diagnostics,
+        stderr,
     ))
 }
 
@@ -406,12 +414,13 @@ fn spawn_worker(
 /// process does; nothing here bounds that wait, so a worker that reported
 /// and then never exits holds its host here. A worker that reported nothing
 /// is ended if it still runs.
-fn retire(child: Child, report: WorkerReport) -> Result<WorkerEnd, String> {
+fn retire(child: WorkerChildProcess, report: WorkerReport) -> Result<WorkerEnd, String> {
     ended(child, report).map_err(|error| error.to_string())
 }
 
 /// How `child` ended, once it is gone ([`retire`]).
-fn ended(mut child: Child, report: WorkerReport) -> std::io::Result<WorkerEnd> {
+#[cfg(unix)]
+fn ended(mut child: WorkerChildProcess, report: WorkerReport) -> std::io::Result<WorkerEnd> {
     if report == WorkerReport::Unreported {
         if let Some(status) = child.try_wait()? {
             return Ok(WorkerEnd::Exited(status));
@@ -419,6 +428,19 @@ fn ended(mut child: Child, report: WorkerReport) -> std::io::Result<WorkerEnd> {
         // A process that ended between the two calls is gone either way.
         let _ = child.kill();
         child.wait()?;
+        return Ok(WorkerEnd::Stopped);
+    }
+    child.wait().map(WorkerEnd::Exited)
+}
+
+/// How `child` ended, once it is gone ([`retire`]).
+#[cfg(windows)]
+fn ended(child: WorkerChildProcess, report: WorkerReport) -> std::io::Result<WorkerEnd> {
+    if report == WorkerReport::Unreported {
+        if let Some(status) = child.try_retirement()? {
+            return Ok(WorkerEnd::Exited(status));
+        }
+        child.retire()?;
         return Ok(WorkerEnd::Stopped);
     }
     child.wait().map(WorkerEnd::Exited)
@@ -1083,5 +1105,167 @@ mod tests {
             |_| {},
         );
         assert!(matches!(outcome, Err(LoadError::DeviceLost { .. })));
+    }
+
+    const HOOK_POLLUTION_FIXTURE_ENV: &str = "MAGNITUDE_TEST_PREPARE_HOOK_FIXTURE";
+
+    #[test]
+    fn prepare_hook_pollution_fixture() {
+        use crate::worker::transport::worker_process_transport;
+        use std::io::Write as _;
+
+        let Ok(mode) = std::env::var(HOOK_POLLUTION_FIXTURE_ENV) else {
+            return;
+        };
+        // Write exact issue #565 bytes (0x6b6f6f48 == b"Hook" == 1802465096) to stdout BEFORE
+        // claiming the dedicated IPC pipe.
+        let _ = std::io::stdout().write_all(b"Hook initialized before IPC\n");
+        println!("Hook initialized via println");
+        let _ = std::io::stdout().flush();
+
+        let (mut receiver, mut sender) = worker_process_transport()
+            .expect("open dedicated worker transport")
+            .split();
+
+        match mode.as_str() {
+            "framed_exchange" => {
+                let first = receiver.receive().expect("receive Hello");
+                assert!(matches!(first, Some(HostMessage::Hello { .. })));
+
+                let _ = std::io::stdout().write_all(b"Hook during frame 1\n");
+                let _ = std::io::stdout().flush();
+                sender
+                    .send(WorkerMessage::Hello {
+                        build: EngineBuild::current(),
+                    })
+                    .expect("send Hello");
+
+                println!("Hook during frame 2");
+                let _ = std::io::stdout().flush();
+                eprintln!("worker diagnostic message");
+                sender.send(WorkerMessage::Prepared).expect("send Prepared");
+
+                magnitude_service_utils::process::end(0);
+            }
+            "crash_after_hello" => {
+                let _ = receiver.receive();
+                let _ = std::io::stdout().write_all(b"Hook before crash\n");
+                let _ = std::io::stdout().flush();
+                sender
+                    .send(WorkerMessage::Hello {
+                        build: EngineBuild::current(),
+                    })
+                    .expect("send Hello");
+                magnitude_service_utils::process::end(137);
+            }
+            other => panic!("unknown fixture mode: {other}"),
+        }
+    }
+
+    /// Reproduces issue #565 (`frame of 1802465096 bytes exceeds 1073741824` == `b"Hook"`):
+    /// foreign writes to `stdout` before and during framed postcard IPC land in worker
+    /// diagnostics and never corrupt binary framing; abrupt worker exit delivers clean EOF.
+    #[test]
+    fn observed_worker_process_isolates_hook_stdout_and_delivers_clean_eof_on_crash() {
+        use std::io::Read as _;
+        use std::time::{Duration, Instant};
+
+        // 1. Full framed postcard round-trip under heavy `"Hook..."` stdout pollution.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "worker::preparation::tests::prepare_hook_pollution_fixture",
+                "--nocapture",
+            ])
+            .env(HOOK_POLLUTION_FIXTURE_ENV, "framed_exchange");
+        let (WorkerProcess { transport, retire }, mut stderr) =
+            observe_worker_process(command).expect("spawn observed worker");
+
+        let diag_reader = seismic::threads::spawn("test-diag-reader", move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+        .unwrap();
+
+        let (mut receiver, mut sender) = transport.split();
+        sender
+            .send(HostMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send host Hello");
+        assert!(matches!(
+            receiver.receive().expect("decode worker Hello cleanly"),
+            Some(WorkerMessage::Hello { build }) if build == EngineBuild::current()
+        ));
+        assert!(matches!(
+            receiver.receive().expect("decode worker Prepared cleanly"),
+            Some(WorkerMessage::Prepared)
+        ));
+        assert!(
+            receiver.receive().expect("clean EOF after exit").is_none(),
+            "expected clean EOF after worker exit"
+        );
+        let ended = retire(WorkerReport::Reported).expect("retire worker");
+        assert!(matches!(ended, WorkerEnd::Exited(status) if status.success()));
+
+        let diagnostics = diag_reader.join().unwrap();
+        assert!(
+            diagnostics.contains("Hook initialized before IPC"),
+            "stdout Hook bytes must appear in diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("Hook during frame 1"),
+            "mid-flight stdout Hook bytes must appear in diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("worker diagnostic message"),
+            "stderr must appear in diagnostics: {diagnostics:?}"
+        );
+
+        // 2. Abrupt crash delivers immediate clean EOF (no leaked write handle hang).
+        let mut crash_cmd = Command::new(std::env::current_exe().unwrap());
+        crash_cmd
+            .args([
+                "--exact",
+                "worker::preparation::tests::prepare_hook_pollution_fixture",
+                "--nocapture",
+            ])
+            .env(HOOK_POLLUTION_FIXTURE_ENV, "crash_after_hello");
+        let (WorkerProcess { transport, retire }, mut stderr) =
+            observe_worker_process(crash_cmd).expect("spawn crashing worker");
+        let diag_drain = seismic::threads::spawn("test-crash-diag", move || {
+            let mut sink = Vec::new();
+            let _ = stderr.read_to_end(&mut sink);
+            String::from_utf8_lossy(&sink).into_owned()
+        })
+        .unwrap();
+
+        let (mut receiver, mut sender) = transport.split();
+        sender
+            .send(HostMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send host Hello");
+        assert!(matches!(
+            receiver.receive().expect("decode pre-crash Hello"),
+            Some(WorkerMessage::Hello { .. })
+        ));
+        let started = Instant::now();
+        assert!(
+            receiver.receive().expect("clean EOF on crash").is_none(),
+            "expected immediate EOF when worker crashed"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "EOF took too long after worker crash"
+        );
+        let _ = retire(WorkerReport::Ended).expect("retire crashed worker");
+        let crash_diag = diag_drain.join().unwrap();
+        assert!(
+            crash_diag.contains("Hook before crash"),
+            "pre-crash stdout must appear in diagnostics: {crash_diag:?}"
+        );
     }
 }

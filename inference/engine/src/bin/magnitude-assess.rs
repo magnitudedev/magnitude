@@ -26,7 +26,7 @@ use magnitude_engine::{
     error::UnsupportedModel,
     options::{standard_service_limits, ModelMethod, ModelPolicy, PROFILE_SEQUENCES},
     worker::measure::{hang_silence, measure_machine, observe_measurement, report_measurement, MeasureEvent, MeasureJob, MeasureRequest},
-    worker::transport::{stdio_worker_transport, Transport},
+    worker::transport::{worker_process_transport, Transport},
     worker::{start_worker_process, WorkerExit, WorkerProcess, WorkerReport},
 };
 #[cfg(feature = "machine-line")]
@@ -339,6 +339,7 @@ fn bounded_job(time: Duration, executor: ExecutorSelector, scope: Job) -> Result
     let mut recorded = false;
     let hung = loop {
         match heard.recv_timeout(hang_silence(opened)) {
+            Ok(MeasureEvent::Probed) => recorded = true,
             Ok(MeasureEvent::Opened) => opened = true,
             Ok(MeasureEvent::Recorded(key, record)) => {
                 recorded = true;
@@ -495,7 +496,9 @@ fn run() -> Result<bool, String> {
             job: MeasureJob(u64::from(std::process::id())),
             time: options.time,
         };
-        let (_, sender) = stdio_worker_transport().split();
+        let (_, sender) = worker_process_transport()
+            .map_err(|error| format!("failed to open measurement worker transport: {error}"))?
+            .split();
         let served = report_measurement(&request, sender, job);
         // Every record is stored: the job's process ends as the service's
         // measurement worker's does.

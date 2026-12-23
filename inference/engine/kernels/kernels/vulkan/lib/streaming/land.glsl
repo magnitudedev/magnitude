@@ -9,10 +9,10 @@
 // The includer includes control.glsl and window.glsl, names its source
 // tensors (`LAND_SOURCE_GATE`, `_UP`, `_DOWN`: their macro prefixes, and
 // `LAND_SOURCE_GATE_BUFFER` ... their buffers), then includes this file.
-// Its group memory holds only the landing words (LAND_GROUP_WORDS) from word 0.
-// Because `streaming_land` (macro-inlined in `streaming/land.hpp`) emits its
-// two `barrier()`s directly in the entry point and `NAME_convert` issues no
-// barriers and touches no Workgroup memory, neither shader needs
+// On boundary-parked Vulkan (`SEISMIC_PARKS_IN_KERNELS` 0), neither
+// `streaming_land` nor `NAME_convert` touches Workgroup memory, emits
+// barriers, or uses atomics (matching `repack_weight.comp`), so neither
+// shader needs `shared_bytes`, scratch counters/entries, or
 // `#pragma seismic_inline_calls` (`InlineExhaustive` bloat on `amdvlk64.dll`,
 // Issues #355/#469/#473).
 

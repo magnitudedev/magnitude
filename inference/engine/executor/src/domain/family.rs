@@ -188,6 +188,11 @@ pub trait ElasticBank {
     /// on (`TwoRowPricing::regime`); none before a pass is timed.
     fn measured(&self) -> Option<crate::experts::Measured>;
 
+    /// Pre-enable shadow logging/stepping on fronting or drafted partial-bank
+    /// loads so `Shadows` starts recording from the first decode step instead
+    /// of waiting for the first `measured()` call.
+    fn enable_shadows(&self) {}
+
     /// The bank-wide turnover's current epoch (`experts::horizon::Times::bank_epoch`):
     /// what the domain's own live rates (the host's turns after verify passes)
     /// roll on.
@@ -200,6 +205,13 @@ pub trait ElasticBank {
     /// `ResidencyState` or partial <-> whole transitions, never on smooth
     /// partial-residency slot growth/shrink).
     fn structural_regime_epoch(&self) -> u64 {
+        0
+    }
+
+    /// External host-tier warmup epoch (advances only when a separate
+    /// `Placer::Tier` host tier finishes covering or async link staging
+    /// activates; never advances on `Placer::Bank` or device-bank `partial -> whole`).
+    fn host_tier_regime_epoch(&self) -> u64 {
         0
     }
 
@@ -218,8 +230,11 @@ pub trait ElasticBank {
     /// begins: [`BankStep::Deferred`]): expert slots' and host slots' storage is backed off this thread
     /// a slot at a time, each slot joining the bank as soon as it is backed,
     /// beside running steps, `wake` completed once the growth ends; table
-    /// records' are backed now.
-    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
+    /// records' are backed now. `mode` distinguishes post-startup settlement
+    /// ([`GrowthMode::Startup`]) from runtime serving growth
+    /// ([`GrowthMode::Serving`]) for unwired-UMA sustained-stall pacing while
+    /// enforcing the exact same capacity law in both modes.
+    fn grow(&self, ledgers: &crate::memory::ledger::DeviceLedgers, holding: BankHolding, to: u64, mode: GrowthMode, wake: crate::CompletionWake) -> Result<BankStep, super::DomainError>;
 
     /// The storage `holding` lies in, which its resizes are of: each store
     /// resizes on its own ([`BankStep::Begun`]).
@@ -254,12 +269,7 @@ pub trait ElasticBank {
     /// another meanwhile, so a pipeline of queued steps breaks for it.
     fn wants_gap(&self) -> bool;
 
-    /// At a quiet step boundary (`in_gap()`), rehome displaced experts to
-    /// `home(stack) + expert` and fill missing experts for any full group,
-    /// publishing `POLICY_WHOLE = 1`. When `allow_disk_fill` is `false`
-    /// (during active request decode), groups requiring synchronous disk reads
-    /// are deferred so decode never stalls on SSD I/O. Returns `Ok(true)` if
-    /// any group moved.
+    /// Synchronous startup/test home rehome and missing-expert fill.
     fn settle_homes(
         &self,
         _ledgers: &crate::memory::ledger::DeviceLedgers,
@@ -268,10 +278,47 @@ pub trait ElasticBank {
         Ok(false)
     }
 
+    /// Whether [`Self::begin_settle_homes`] would launch background rehome
+    /// work right now (checked before consuming a one-shot `CompletionWake`).
+    fn can_begin_settle_homes(
+        &self,
+        _ledgers: &crate::memory::ledger::DeviceLedgers,
+        _allow_disk_fill: bool,
+    ) -> bool {
+        false
+    }
+
+    /// Start preemptible background home rehoming / missing-expert fill on
+    /// the bank's storage thread, completing `wake` once finished or preempted.
+    fn begin_settle_homes(
+        &self,
+        _ledgers: &crate::memory::ledger::DeviceLedgers,
+        _allow_disk_fill: bool,
+        _wake: crate::CompletionWake,
+    ) -> Result<bool, super::DomainError> {
+        Ok(false)
+    }
+
+    /// Harvest a completed background rehome pass, returning `Ok(true)` if
+    /// experts moved/loaded or UMA headroom paused the fill.
+    fn advance_rehome(&self) -> Result<bool, super::DomainError> {
+        Ok(false)
+    }
+
+    /// Non-blocking preemption signal for any in-flight background rehome.
+    fn stop_rehome(&self) {}
+
     /// Whether any records pool backing `tier` currently has an asynchronous
     /// block release in flight.
     fn records_releasing(&self, _tier: crate::planning::BankTier) -> bool {
         false
+    }
+
+    /// Synchronously return up to `need` bytes of already-free whole/vacatable
+    /// blocks from `tier`'s records pools to the OS without evicting any
+    /// resident bank slots. Returns the bytes physically returned.
+    fn return_free_blocks(&self, _tier: crate::planning::BankTier, _need: u64) -> Result<u64, super::DomainError> {
+        Ok(0)
     }
 
     /// Where the load's routed experts are now ([`ExpertResidency`]), each
@@ -390,6 +437,26 @@ pub enum OptionalComponent {
 
 impl OptionalComponent {
     pub const ALL: [Self; 2] = [Self::Drafter, Self::Vision];
+}
+
+/// Latency/stall scheduling mode for elastic expert-bank growth.
+///
+/// Both modes enforce the exact same capacity safety law (`headroom >= delta`
+/// across immediate supply, `cache_reserve`, `unit`, `rise`, competing
+/// unbacked commitments, unallocated prefill, `newly_evicted`, live grant,
+/// `cap`, and `user_cap`); they differ only in how sustained host stalls
+/// during unwired-UMA growth are tolerated while capacity remains available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrowthMode {
+    /// Post-startup settlement (`settle_bank_after_startup` /
+    /// `settle_device_bank_sync`) before live serving begins: allows bounded
+    /// quiet-probe retries up to `STARTUP_STALL_RECOVERY_DWELL` (2 s) before
+    /// retreating on an uninterrupted external stall.
+    Startup,
+    /// Runtime serving growth (`follow_cache_targets` / `follow_live_target`):
+    /// retreats immediately if a quiet re-sample confirms the host remains
+    /// stalled with zero allocation in flight.
+    Serving,
 }
 
 /// What asking an elastic bank for a resize came to.

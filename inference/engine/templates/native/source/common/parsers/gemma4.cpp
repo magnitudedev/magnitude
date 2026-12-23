@@ -181,6 +181,9 @@ class gemma4_argument_rules {
             }
             case common_chat_schema::KIND_STRING: {
                 const auto & string = static_cast<const common_chat_schema_string &>(schema);
+                if (auto text = json_schema_string_text(string, "<|\"|>")) {
+                    return quoted(p.gbnf(p.until("<|\"|>"), *text));
+                }
                 if (!string.pattern.empty()) {
                     unenforced(schema, "pattern");
                 }
@@ -251,6 +254,12 @@ class gemma4_argument_rules {
 
     std::string path() { return prefix + "-" + std::to_string(next++); }
 
+    common_peg_parser quoted(const common_peg_parser & content) {
+        auto at = path();
+        return p.rule("gemma4-string--" + at,
+                      p.literal("<|\"|>") + p.rule("gemma4-string-content--" + at, content) + p.literal("<|\"|>"));
+    }
+
     // The listed values (const or enum) rendered literally, or none when the
     // list admits any value instead: a structured value is listed (those are
     // not rendered), or every value contains the string delimiter. Strings
@@ -278,12 +287,10 @@ class gemma4_argument_rules {
 
     // A scalar rendered literally.
     common_peg_parser constant(const json & value) {
-        auto at = path();
         if (value.is_string()) {
-            const auto text = value.get<std::string>();
-            return p.rule("gemma4-string--" + at,
-                          p.literal("<|\"|>") + p.rule("gemma4-string-content--" + at, p.literal(text)) + p.literal("<|\"|>"));
+            return quoted(p.literal(value.get<std::string>()));
         }
+        auto at = path();
         if (value.is_boolean()) {
             return p.rule("gemma4-bool--" + at, p.literal(value.get<bool>() ? "true" : "false"));
         }
@@ -420,10 +427,12 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto require_tools       = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    auto include_grammar     = has_response_format || has_tool_calls;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto callable            = !has_response_format && has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto callable            = has_tool_calls;
 
     common_chat_apply_cached_parser(tmpl, inputs, "", data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -448,14 +457,15 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
         auto consume_empty_channels = p.gbnf(p.zero_or_more(p.literal("<|channel>") + p.negate(p.literal("thought"))), "");
         auto thought = (p.peek(p.literal("<|channel>")) + consume_empty_channels + p.ref("thought")) | p.negate(p.literal("<|channel>"));
 
-        if (has_response_format) {
-            auto response_format = p.literal("```json") <<
+        if (has_response_format && !has_tool_calls) {
+            auto response_format = p.rule("response-format",
+                p.literal("```json") <<
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
-                p.literal("```");
-            return start + p.optional(thought) + response_format;
+                p.literal("```"));
+            return start + p.gbnf(p.optional(thought), "thought?") + p.space() + response_format;
         }
 
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (has_tool_calls) {
             // Gemma4 tool calling syntax
             // Rules should match traversal logic in gemma4_to_json()
             p.rule("gemma4-string-content", p.until("<|\"|>"));
@@ -495,18 +505,45 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
 
             auto tool_choice = p.choice();
 
-            size_t index = 0;
-            foreach_function(inputs.tools, [&](const json & tool) {
+            foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
                 const auto   schema   = common_chat_schema_from_json(common_chat_tool_parameters(function));
-                gemma4_argument_rules arguments(p, "tool-" + std::to_string(index++), name);
+                gemma4_argument_rules arguments(p, "tool-" + std::to_string(tool_index), name);
 
-                tool_choice |= p.rule("tool-" + name, p.tool(p.sequence({
+                tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(p.sequence({
                     p.tool_open(p.tool_name(p.literal(name)) + p.peek(p.literal("{"))),
                     p.tool_args(arguments.visit(*schema.root)),
                 })));
             });
+
+            if (require_tools || has_response_format) {
+                auto tool_call = p.trigger_rule("tool-call", p.repeat(
+                    "<|tool_call>call:" + tool_choice + "<tool_call|>",
+                    /* min = */ 1,
+                    /* max = */ inputs.parallel_tool_calls ? -1 : 1
+                ));
+                auto thought_body = p.rule("thought-text", p.until_one_of({"<channel|>", "<|tool_call>"}));
+                auto after_closed = p.space() + tool_call;
+                std::string after_closed_gbnf = "space tool-call";
+                if (!require_tools) {
+                    auto response_format = p.rule("response-format",
+                        p.literal("```json") <<
+                        p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) <<
+                        p.literal("```"));
+                    after_closed      = p.space() + (tool_call | response_format);
+                    after_closed_gbnf = "space (tool-call | response-format)";
+                }
+                auto thought_turn = extract_reasoning
+                    ? (p.literal("<|channel>thought") + p.space() + p.reasoning(thought_body) +
+                       ((p.literal("<channel|>") + after_closed) | (p.peek(p.literal("<|tool_call>")) + tool_call)))
+                    : ((p.content(p.literal("<|channel>thought") + p.space() + thought_body + p.literal("<channel|>")) + after_closed) |
+                       (p.content(p.literal("<|channel>thought") + p.space() + thought_body) + p.peek(p.literal("<|tool_call>")) + tool_call));
+                auto body = (p.peek(p.literal("<|channel>")) + consume_empty_channels + thought_turn) | after_closed;
+                return start + p.gbnf(body,
+                    "(\"<|channel>thought\" space thought-text (\"<channel|>\" " + after_closed_gbnf + " | tool-call)"
+                    " | " + after_closed_gbnf + ")");
+            }
 
             auto tool_call = p.trigger_rule("tool-call", p.repeat(
                 "<|tool_call>call:" + tool_choice + "<tool_call|>",

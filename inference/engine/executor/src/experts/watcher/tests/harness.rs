@@ -731,7 +731,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
     let placement = match placer {
         Placer::Tier => crate::experts::directory::Placement::Tier {
             bank_maps: std::mem::take(&mut maps),
-            tier_maps: host.maps.iter().map(|words| LandingMap::Tier(words.clone())).collect(),
+            tier_maps: host.maps.iter().map(|words| LandingMap::tier(words.clone(), steps.clone())).collect(),
             lent: (0, bank_lent),
             stage_slots: vec![0],
         },
@@ -1540,6 +1540,38 @@ impl Harness {
             rounds.push(pairs);
         });
         rounds
+    }
+
+    /// Like [`Self::rounds_checked`], but supports compact scratch slot remapping
+    /// (`slot != expert`): verifies every `(from, slot)` holds one consistent
+    /// expert across all 3 tensors (`(100 * kind + expert) as u8`), returns the
+    /// decoded `(expert, slot)` pairs across rounds, and checks `window[expert] == slot`.
+    pub(super) fn rounds_checked_compact(&self, step: &ExpertStep, layer: usize) -> Vec<(i32, i32)> {
+        let mut pairs = Vec::new();
+        self.park_answering(step, layer, true, |index| {
+            for (from, slot) in self.round_listed(step, layer, index) {
+                assert!(
+                    (0..self.window_slots as i32).contains(&slot),
+                    "compact slot {slot} outside window_slots {}",
+                    self.window_slots
+                );
+                assert!(from < self.conveyor_records as i32, "from {from} out of conveyor range");
+                let read = |kind: u64| match from {
+                    0.. => self.conveyed(kind, from),
+                    _ => self.slotted(kind, -1 - from),
+                };
+                let expert = i32::from(read(0));
+                for kind in 0..3 {
+                    assert_eq!(
+                        read(kind),
+                        (100 * kind + expert as u64) as u8,
+                        "inconsistent tensor {kind} bytes for expert {expert} in from={from} -> slot={slot}"
+                    );
+                }
+                pairs.push((expert, slot));
+            }
+        });
+        pairs
     }
 
     /// [`Self::rounds`], the device arriving at the round after the last

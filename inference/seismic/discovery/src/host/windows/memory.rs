@@ -3,11 +3,12 @@
 //! capacity.
 
 use super::super::{
-    beyond, binding, resolve, ColdPages, Counted, HostSample, Lag, Limit, PressureLevel,
-    ProcessLimitKind, Scope, Supply,
+    apply_host_user_limit, beyond, binding, resolve, ColdPages, Counted, HostSample, Lag, Limit,
+    PressureLevel, ProcessLimitKind, Scope, Supply,
 };
 use super::limits::job_limits;
 use super::Sys;
+use seismic_topology::StoreMemoryLimit;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Performance::{PDH_HCOUNTER, PDH_HQUERY};
@@ -374,15 +375,12 @@ pub(super) fn live_pagefile_expansion_room(total_phys: u64) -> u64 {
 ///   pagefile expansion cannot raise the job ceiling, so `effective_avail` is
 ///   `min(ullAvailPageFile, job_commit_left)` and `reserve = 0`.
 /// - Outside a job commit limit, adds `sys.pagefile_expansion_room(ullTotalPhys)`
-///   whenever `always_query_expansion` is true or current `ullAvailPageFile`
-///   would otherwise constrain physical RAM supply or trigger commit pressure,
-///   preserving `reserve = floor`.
+///   to `ullAvailPageFile` and preserves `reserve = floor`.
 fn effective_commit(
     sys: &impl Sys,
     status: &MEMORYSTATUSEX,
     floor: u64,
     limits: &[Limit],
-    always_query_expansion: bool,
 ) -> (u64, u64) {
     let job_commit_left = limits
         .iter()
@@ -392,13 +390,7 @@ fn effective_commit(
     if let Some(job_left) = job_commit_left {
         return (status.ullAvailPageFile.min(job_left), 0);
     }
-    let expansion = if always_query_expansion
-        || status.ullAvailPageFile <= status.ullAvailPhys.saturating_add(floor)
-    {
-        sys.pagefile_expansion_room(status.ullTotalPhys)
-    } else {
-        0
-    };
+    let expansion = sys.pagefile_expansion_room(status.ullTotalPhys);
     (status.ullAvailPageFile.saturating_add(expansion), floor)
 }
 
@@ -410,7 +402,7 @@ pub(crate) fn commit_headroom(sys: &impl Sys) -> Option<u64> {
     let status = sys.memory_status();
     let limits = job_limits(sys, &status);
     let floor = windows_floor(status.ullTotalPhys);
-    let (effective_avail, reserve) = effective_commit(sys, &status, floor, &limits, true);
+    let (effective_avail, reserve) = effective_commit(sys, &status, floor, &limits);
     Some(effective_avail.saturating_sub(reserve))
 }
 
@@ -423,7 +415,12 @@ pub(crate) fn commit_headroom(sys: &impl Sys) -> Option<u64> {
 /// effective commit/physical headroom. Windows reports no `harm`: no
 /// unprivileged counter separates reclaimed-page refaults from cold file, DLL,
 /// or memory-mapped reads.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample(sys: &impl Sys) -> HostSample {
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
+
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
     let at = Instant::now();
     let status = sys.memory_status();
     let counters = sys.counters();
@@ -431,7 +428,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     let limits = job_limits(sys, &status);
     let floor = windows_floor(status.ullTotalPhys);
     let (effective_avail_commit, commit_reserve) =
-        effective_commit(sys, &status, floor, &limits, false);
+        effective_commit(sys, &status, floor, &limits);
     let low_memory = sys.low_memory();
     let pressure = if floor > 0
         && (effective_avail_commit <= floor / 2 || (low_memory && status.ullAvailPhys <= floor))
@@ -480,12 +477,18 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
     };
     // A job's commit and working set count a growth in the call, whichever
     // scope binds.
-    let scope = binding(host, &limits).scope;
+    let bound = binding(host, &limits);
+    let applied_floor = match bound.supplier {
+        None => floor,
+        Some(index) => limits[index].floor_bytes,
+    };
+    let (effective_total, effective_supply, user_reserve, user_cap) =
+        apply_host_user_limit(bound.scope.total, bound.scope.supply, applied_floor, limit);
     HostSample {
         at,
         page_bytes: sys.page(),
-        total: scope.total,
-        supply: scope.supply,
+        total: effective_total,
+        supply: effective_supply,
         // `windows_floor` is already subtracted from `free_beyond_target`.
         reclaim_band: 0,
         counted: Counted {
@@ -499,6 +502,7 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
             own: None,
         },
         evicted_anon: 0,
+        swap_used: 0,
         // Windows has no per-process counter that separates trimmed host RAM
         // pages from WDDM's system-memory backing commit for `cuMemAlloc` VRAM
         // or unfaulted private commit (`PagefileUsage - PrivateWorkingSetSize`
@@ -507,11 +511,19 @@ pub(crate) fn sample(sys: &impl Sys) -> HostSample {
         wired: None,
         harm: None,
         pressure: Some(pressure),
+        psi_stall_us: None,
         // A free decommits in the call, and a growth commits in it.
         lag: Lag {
             release: Duration::ZERO,
             growth: Duration::ZERO,
         },
+        user_reserve,
+        user_cap,
+        commit_headroom: Some(
+            effective_avail_commit
+                .saturating_sub(commit_reserve)
+                .saturating_sub(user_reserve),
+        ),
     }
 }
 

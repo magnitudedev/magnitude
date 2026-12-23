@@ -37,6 +37,7 @@ import {
   IcnBinaryNotExecutable,
   IcnBinaryNotFound,
   IcnCapabilityMissing,
+  IcnEnginePortUnavailable,
   IcnExitedBeforeReady,
   IcnHealthIdentityMismatch,
   IcnIdentityProbeTimedOut,
@@ -100,6 +101,25 @@ export const IcnDevicePreferenceSchema = Schema.Struct({
 });
 export type IcnDevicePreference = typeof IcnDevicePreferenceSchema.Type;
 
+const NonNegativeSafeInt = Schema.Number.pipe(
+  Schema.int(),
+  Schema.nonNegative(),
+  Schema.lessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+);
+
+export const IcnStoreMemoryLimitSchema = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInt),
+  reserveBytes: Schema.optional(NonNegativeSafeInt),
+});
+export type IcnStoreMemoryLimit = typeof IcnStoreMemoryLimitSchema.Type;
+
+export const IcnMemoryLimitsSchema = Schema.Struct({
+  host: Schema.optional(IcnStoreMemoryLimitSchema),
+  vram: Schema.optional(IcnStoreMemoryLimitSchema),
+  devices: Schema.optional(Schema.Record({ key: Schema.String, value: IcnStoreMemoryLimitSchema })),
+});
+export type IcnMemoryLimits = typeof IcnMemoryLimitsSchema.Type;
+
 export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   "IcnStorageConfig"
 )({
@@ -109,6 +129,8 @@ export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   localModels: LocalModelsConfiguration,
   devicesConfigurationFile: Schema.optional(NonEmpty),
   devices: Schema.optional(IcnDevicePreferenceSchema),
+  memoryLimitsConfigurationFile: Schema.optional(NonEmpty),
+  memoryLimits: Schema.optional(IcnMemoryLimitsSchema),
 }) {}
 
 export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
@@ -116,7 +138,14 @@ export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
 )({
   binary: IcnBinaryResolutionConfig,
   storage: IcnStorageConfig,
+  modelIdleTimeoutMinutes: Schema.optionalWith(
+    Schema.NullOr(Schema.Int.pipe(Schema.between(1, 65_535))),
+    { as: "Option", exact: true },
+  ),
   host: Schema.Literal("127.0.0.1", "::1"),
+  port: Schema.optionalWith(Schema.Int.pipe(Schema.between(0, 65535)), {
+    default: () => 0,
+  }),
   startupTimeout: Schema.DurationFromSelf.pipe(
     Schema.greaterThanDuration(Duration.zero)
   ),
@@ -370,7 +399,7 @@ export const renderIcnArguments = (
 ): ReadonlyArray<string> => [
   "serve",
   "--bind",
-  `${config.host === "::1" ? "[::1]" : config.host}:0`,
+  `${config.host === "::1" ? "[::1]" : config.host}:${config.port}`,
   "--instance-id",
   instanceId,
   "--exit-on-stdin-eof",
@@ -389,7 +418,28 @@ export const renderIcnArguments = (
   ...(config.storage.devicesConfigurationFile !== undefined && config.storage.devices !== undefined
     ? ["--devices-config", config.storage.devicesConfigurationFile]
     : []),
+  ...Option.match(config.modelIdleTimeoutMinutes, {
+    onNone: () => [],
+    onSome: (minutes) => ["--model-idle-timeout-minutes", minutes === null ? "0" : String(minutes)],
+  }),
+  ...(config.storage.memoryLimitsConfigurationFile !== undefined && config.storage.memoryLimits !== undefined
+    ? ["--memory-limits-config", config.storage.memoryLimitsConfigurationFile]
+    : []),
 ];
+
+/**
+ * What an early engine exit says about a pinned bind port: a port another process already holds is
+ * reported as such, with the port to change, instead of a bare exit code. An ephemeral port (`0`)
+ * is never pinned, so its exit is left unexplained by the port.
+ */
+export const enginePortUnavailable = (
+  config: Pick<IcnLifecycleConfig, "host" | "port">,
+  output: string,
+): Option.Option<IcnEnginePortUnavailable> =>
+  config.port !== 0 &&
+    /address already in use|EADDRINUSE|only one usage of each socket address|\bos error 10048\b/i.test(output)
+    ? Option.some(new IcnEnginePortUnavailable({ host: config.host, port: config.port, output }))
+    : Option.none();
 
 /** ICN's first scan reads this snapshot, so it must exist before the child starts. */
 export const writeLocalModelsConfiguration = (storage: IcnStorageConfig) =>
@@ -400,6 +450,10 @@ export const writeLocalModelsConfiguration = (storage: IcnStorageConfig) =>
     if (storage.devicesConfigurationFile !== undefined && storage.devices !== undefined) {
       const devicesJson = yield* Schema.encode(Schema.parseJson(IcnDevicePreferenceSchema))(storage.devices);
       yield* writeFileAtomic(storage.devicesConfigurationFile, devicesJson);
+    }
+    if (storage.memoryLimitsConfigurationFile !== undefined && storage.memoryLimits !== undefined) {
+      const memoryLimitsJson = yield* Schema.encode(Schema.parseJson(IcnMemoryLimitsSchema))(storage.memoryLimits);
+      yield* writeFileAtomic(storage.memoryLimitsConfigurationFile, memoryLimitsJson);
     }
   });
 
@@ -533,19 +587,30 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
           )
         )
       ),
-      Effect.catchAll((error) => Deferred.fail(exited, error)),
+      Effect.catchAll((error) =>
+        lifecycleLock.withPermits(1)(Deferred.fail(exited, error))
+      ),
       Effect.forkScoped
     );
 
-    const earlyExit = Deferred.await(exited).pipe(
-      Effect.flatMap(({ code, diagnostic }) => Effect.fail(new IcnExitedBeforeReady({
-        pid: Number(process.pid),
-        code,
-        output: diagnostic,
-      }))),
-      Effect.tapErrorTag("IcnExitedBeforeReady", error => error.output.trim()
+    const logEarlyExitOutput = (error: IcnExitedBeforeReady | IcnEnginePortUnavailable) =>
+      error.output.trim()
         ? Effect.logError("Inference process exited before readiness", error.output)
-        : Effect.void),
+        : Effect.void;
+
+    const earlyExit = Deferred.await(exited).pipe(
+      Effect.flatMap(({ code, diagnostic }) => Effect.fail(
+        Option.getOrElse(
+          enginePortUnavailable(config, diagnostic),
+          () => new IcnExitedBeforeReady({
+            pid: Number(process.pid),
+            code,
+            output: diagnostic,
+          }),
+        ),
+      )),
+      Effect.tapErrorTag("IcnExitedBeforeReady", logEarlyExitOutput),
+      Effect.tapErrorTag("IcnEnginePortUnavailable", logEarlyExitOutput),
     );
     const startupResult = yield* Effect.raceFirst(
       Deferred.await(startupRecord),
@@ -618,19 +683,25 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       ),
       onSome: Effect.succeed,
     });
+    // The identity fields are present only when the health answer carried
+    // the owner capability; this client always sends it, so an absent field
+    // is a mismatch rather than an old server's shape.
+    const actualInstanceId = Option.getOrElse(health.instanceId, () => "")
+    const actualApiVersion = Option.getOrElse(health.apiVersion, () => 0)
+    const actualNativeBuild = Option.getOrElse(health.nativeBuild, () => "")
     if (!health.ready ||
-      health.instanceId !== instanceId ||
-      health.apiVersion !== binary.identity.api_version ||
-      health.nativeBuild !== binary.identity.native_build) {
+      actualInstanceId !== instanceId ||
+      actualApiVersion !== binary.identity.api_version ||
+      actualNativeBuild !== binary.identity.native_build) {
       const currentOutput = yield* Ref.get(output);
       return yield* new IcnHealthIdentityMismatch({
         expectedInstanceId: instanceId,
         expectedApiVersion: binary.identity.api_version,
         expectedNativeBuild: binary.identity.native_build,
         actualReady: health.ready,
-        actualInstanceId: health.instanceId,
-        actualApiVersion: health.apiVersion,
-        actualNativeBuild: health.nativeBuild,
+        actualInstanceId,
+        actualApiVersion,
+        actualNativeBuild,
         output: currentOutput,
       });
     }
@@ -658,8 +729,14 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       }),
     );
 
+    const isExpectedStop = (state: IcnProcessLifecycleState) =>
+      state._tag === "Stopping" || (state._tag === "Exited" && state.expected);
     const performShutdown = terminateProcess.pipe(
-      Effect.zipRight(Deferred.await(exited)),
+      // `terminateProcess` already proves the owned process group retired (or fails if retirement
+      // could not be proven). On Unix, signal termination rejects `process.exitCode` with
+      // `SystemError`; wait for `exited` to settle without turning an expected signal retirement
+      // into a shutdown failure.
+      Effect.zipRight(Deferred.await(exited).pipe(Effect.either)),
       Effect.asVoid,
     )
     const shutdown = yield* Effect.cached(Effect.gen(function* () {
@@ -688,20 +765,26 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
         lifecycleChanges: lifecycle.changes,
         exit,
         unexpectedExit: exit.pipe(
-          Effect.flatMap(({ code, diagnostic }) =>
-            SubscriptionRef.get(lifecycle).pipe(
-              Effect.flatMap((state) =>
-                (state._tag === "Stopping" ||
-                  (state._tag === "Exited" && state.expected))
-                  ? Effect.never
-                  : Effect.fail(new IcnUnexpectedExit({
-                      pid: Number(process.pid),
-                      code,
-                      output: diagnostic,
-                    }))
-              )
-            )
-          )
+          Effect.matchEffect({
+            onFailure: (error) =>
+              lifecycleLock.withPermits(1)(SubscriptionRef.get(lifecycle)).pipe(
+                Effect.flatMap((state) =>
+                  isExpectedStop(state) ? Effect.never : Effect.fail(error)
+                )
+              ),
+            onSuccess: ({ code, diagnostic }) =>
+              lifecycleLock.withPermits(1)(SubscriptionRef.get(lifecycle)).pipe(
+                Effect.flatMap((state) =>
+                  isExpectedStop(state)
+                    ? Effect.never
+                    : Effect.fail(new IcnUnexpectedExit({
+                        pid: Number(process.pid),
+                        code,
+                        output: diagnostic,
+                      }))
+                )
+              ),
+          })
         ),
         shutdown,
       }),

@@ -80,6 +80,6 @@ pub use search_shape::{
 pub use weight_lineage::{SampleRead, WeightSample};
 pub use preview::{
     HuggingFaceDiscovery, PreparedPreview, PreparedPreviewHeader, RemoteGgufHeader,
-    cached_hugging_face_repository, pinned_hugging_face_repository,
-    refresh_hugging_face_repository,
+    VirtualPreviewHeader, VirtualPreviewHeaders, cached_hugging_face_repository,
+    pinned_hugging_face_repository, refresh_hugging_face_repository,
 };

@@ -97,133 +97,160 @@ void routed_store_work_item(uint64_t entry_at, uint idx, uint m, uint k, uint sl
     element_i32_put(entry_at + uint64_t(4u + uint(SEISMIC_CONST_VERIFY_ROWS) + idx) * 4ul, out_val);
 }
 
-// Builds the compact unique-expert worklist at `worklist` and writes the
-// indirect dispatch grid `(x_groups, unique_count + extra_y, 1)` to
-// `gather_grid`. Requires 64-invocation workgroup with 4096 bytes of shared
-// memory (`seismic_shared_i32[0..1023]`).
-void routed_build_worklist(uint64_t routes, uint64_t routes0, uint64_t routes1, uint64_t sources, uint64_t source_rows,
-    uint64_t source0, uint64_t source1, uint64_t source2, uint rows, uint slots, uint64_t out0, uint64_t out1,
-    uint mode, uint x_groups, uint extra_y, uint64_t worklist, uint64_t gather_grid) {
-    const uint total = rows * slots;
-    const uint tid = gl_LocalInvocationIndex;
-    if (total <= 256u) {
-        for (uint c = tid; c < total; c += gl_WorkGroupSize.x) {
-            const int ex = routed_choice_expert(routes, routes0, routes1, slots, c);
-            const slab_source src = routed_choice_source(routes, routes0, routes1, sources, source_rows, source0,
-                source1, source2, slots, c);
-            seismic_shared_i32[c] = ex;
-            seismic_shared_i32[256u + c] = src.code;
-            seismic_shared_i32[768u + c] = ROUTED_CHOICE_ACTIVE(c, src) ? 1 : 0;
-        }
-        barrier();
-        for (uint c = tid; c < total; c += gl_WorkGroupSize.x) {
-            bool first = seismic_shared_i32[768u + c] != 0;
-            const int ex = seismic_shared_i32[c];
-            const int rec = seismic_shared_i32[256u + c];
-            if (first && rec != -1) {
-                for (uint j = 0u; j < c; ++j) {
-                    if (seismic_shared_i32[768u + j] != 0 && seismic_shared_i32[256u + j] == rec
-                        && seismic_shared_i32[j] == ex) {
-                        first = false;
-                        break;
-                    }
-                }
-            }
-            seismic_shared_i32[512u + c] = first ? 1 : 0;
-        }
-        barrier();
-        if (tid == 0u) {
-            uint unique_count = 0u;
-            for (uint c = 0u; c < total; ++c) {
-                const int flag = seismic_shared_i32[512u + c];
-                seismic_shared_i32[512u + c] = flag != 0 ? int(unique_count) : -1;
-                if (flag != 0)
-                    ++unique_count;
-            }
-            element_i32_put(worklist, int(unique_count));
-            routed_write_grid(gather_grid, x_groups, unique_count + extra_y);
-        }
-        barrier();
-        for (uint c = tid; c < total; c += gl_WorkGroupSize.x) {
-            const int slot_idx = seismic_shared_i32[512u + c];
-            if (slot_idx < 0)
-                continue;
-            const int ex = seismic_shared_i32[c];
-            const int rec = seismic_shared_i32[256u + c];
-            const uint64_t at = worklist + 16ul + uint64_t(slot_idx) * ROUTED_WORK_BYTES;
-            element_i32_put(at, ex);
-            element_i32_put(at + 4ul, rec);
-            element_i32_put(at + 12ul, 0);
-            uint count = 0u;
-            if (rec == -1) {
-                routed_store_work_item(at, 0u, c / slots, c % slots, slots, out0, out1, mode);
-                count = 1u;
-            } else {
-                for (uint j = c; j < total && count < uint(SEISMIC_CONST_VERIFY_ROWS); ++j) {
-                    if (j == c || (seismic_shared_i32[768u + j] != 0 && seismic_shared_i32[256u + j] == rec
-                            && seismic_shared_i32[j] == ex)) {
-                        routed_store_work_item(at, count, j / slots, j % slots, slots, out0, out1, mode);
-                        ++count;
-                    }
-                }
-            }
-            element_i32_put(at + 8ul, int(count));
-        }
-        return;
-    }
-    if (tid == 0u) {
-        uint unique_count = 0u;
-        for (uint c = 0u; c < total; ++c) {
-            const slab_source src = routed_choice_source(routes, routes0, routes1, sources, source_rows, source0,
-                source1, source2, slots, c);
-            const int rec = src.code;
-            const int ex = routed_choice_expert(routes, routes0, routes1, slots, c);
-            bool first = ROUTED_CHOICE_ACTIVE(c, src);
-            for (uint j = 0u; first && j < c && rec != -1; ++j) {
-                const slab_source other = routed_choice_source(routes, routes0, routes1, sources, source_rows,
-                    source0, source1, source2, slots, j);
-                if (other.code == rec && routed_choice_expert(routes, routes0, routes1, slots, j) == ex
-                    && ROUTED_CHOICE_ACTIVE(j, other))
-                    first = false;
-            }
-            if (!first)
-                continue;
-            const uint64_t at = worklist + 16ul + uint64_t(unique_count) * ROUTED_WORK_BYTES;
-            element_i32_put(at, ex);
-            element_i32_put(at + 4ul, rec);
-            element_i32_put(at + 12ul, 0);
-            uint count = 0u;
-            if (rec == -1) {
-                routed_store_work_item(at, 0u, c / slots, c % slots, slots, out0, out1, mode);
-                count = 1u;
-            } else {
-                for (uint j = c; j < total && count < uint(SEISMIC_CONST_VERIFY_ROWS); ++j) {
-                    bool joins = j == c;
-                    if (!joins) {
-                        const slab_source other = routed_choice_source(routes, routes0, routes1, sources, source_rows,
-                            source0, source1, source2, slots, j);
-                        joins = other.code == rec && routed_choice_expert(routes, routes0, routes1, slots, j) == ex
-                            && ROUTED_CHOICE_ACTIVE(j, other);
-                    }
-                    if (joins) {
-                        routed_store_work_item(at, count, j / slots, j % slots, slots, out0, out1, mode);
-                        ++count;
-                    }
-                }
-            }
-            element_i32_put(at + 8ul, int(count));
-            ++unique_count;
-        }
-        element_i32_put(worklist, int(unique_count));
-        routed_write_grid(gather_grid, x_groups, unique_count + extra_y);
-    }
-}
+// Builds the compact unique-expert worklist at `WORKLIST` and writes the
+// indirect dispatch grid `(X_GROUPS, unique_count + EXTRA_Y, 1)` to
+// `GATHER_GRID`. Requires 64-invocation workgroup with 4096 bytes of shared
+// memory (`seismic_shared_i32[0..1023]`). Expanded via macro directly inside
+// entry functions so all `barrier()`s stay in the entry function body on
+// drivers with `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issue #716).
+#define ROUTED_BUILD_WORKLIST(ROUTES, ROUTES0, ROUTES1, SOURCES, SOURCE_ROWS, SOURCE0, SOURCE1, SOURCE2, ROWS, SLOTS,  \
+    OUT0, OUT1, MODE, X_GROUPS, EXTRA_Y, WORKLIST, GATHER_GRID)                                                        \
+    do {                                                                                                               \
+        const uint64_t _rbw_routes = (ROUTES);                                                                         \
+        const uint64_t _rbw_routes0 = (ROUTES0);                                                                       \
+        const uint64_t _rbw_routes1 = (ROUTES1);                                                                       \
+        const uint64_t _rbw_sources = (SOURCES);                                                                       \
+        const uint64_t _rbw_source_rows = (SOURCE_ROWS);                                                               \
+        const uint64_t _rbw_source0 = (SOURCE0);                                                                       \
+        const uint64_t _rbw_source1 = (SOURCE1);                                                                       \
+        const uint64_t _rbw_source2 = (SOURCE2);                                                                       \
+        const uint _rbw_rows = (ROWS);                                                                                 \
+        const uint _rbw_slots = (SLOTS);                                                                               \
+        const uint64_t _rbw_out0 = (OUT0);                                                                             \
+        const uint64_t _rbw_out1 = (OUT1);                                                                             \
+        const uint _rbw_mode = (MODE);                                                                                 \
+        const uint _rbw_x_groups = (X_GROUPS);                                                                         \
+        const uint _rbw_extra_y = (EXTRA_Y);                                                                           \
+        const uint64_t _rbw_worklist = (WORKLIST);                                                                     \
+        const uint64_t _rbw_gather_grid = (GATHER_GRID);                                                               \
+        const uint _rbw_total = _rbw_rows * _rbw_slots;                                                                \
+        const uint _rbw_tid = gl_LocalInvocationIndex;                                                                 \
+        if (_rbw_total <= 256u) {                                                                                      \
+            for (uint _rbw_c = _rbw_tid; _rbw_c < _rbw_total; _rbw_c += gl_WorkGroupSize.x) {                          \
+                const int _rbw_ex = routed_choice_expert(_rbw_routes, _rbw_routes0, _rbw_routes1, _rbw_slots, _rbw_c); \
+                const slab_source _rbw_src = routed_choice_source(_rbw_routes, _rbw_routes0, _rbw_routes1,             \
+                    _rbw_sources, _rbw_source_rows, _rbw_source0, _rbw_source1, _rbw_source2, _rbw_slots, _rbw_c);     \
+                seismic_shared_i32[_rbw_c] = _rbw_ex;                                                                  \
+                seismic_shared_i32[256u + _rbw_c] = _rbw_src.code;                                                     \
+                seismic_shared_i32[768u + _rbw_c] = ROUTED_CHOICE_ACTIVE(_rbw_c, _rbw_src) ? 1 : 0;                    \
+            }                                                                                                          \
+            barrier();                                                                                                 \
+            for (uint _rbw_c = _rbw_tid; _rbw_c < _rbw_total; _rbw_c += gl_WorkGroupSize.x) {                          \
+                bool _rbw_first = seismic_shared_i32[768u + _rbw_c] != 0;                                              \
+                const int _rbw_ex = seismic_shared_i32[_rbw_c];                                                        \
+                const int _rbw_rec = seismic_shared_i32[256u + _rbw_c];                                                \
+                if (_rbw_first && _rbw_rec != -1) {                                                                    \
+                    for (uint _rbw_j = 0u; _rbw_j < _rbw_c; ++_rbw_j) {                                                \
+                        if (seismic_shared_i32[768u + _rbw_j] != 0 && seismic_shared_i32[256u + _rbw_j] == _rbw_rec    \
+                            && seismic_shared_i32[_rbw_j] == _rbw_ex) {                                                \
+                            _rbw_first = false;                                                                        \
+                            break;                                                                                     \
+                        }                                                                                              \
+                    }                                                                                                  \
+                }                                                                                                      \
+                seismic_shared_i32[512u + _rbw_c] = _rbw_first ? 1 : 0;                                                \
+            }                                                                                                          \
+            barrier();                                                                                                 \
+            if (_rbw_tid == 0u) {                                                                                      \
+                uint _rbw_unique = 0u;                                                                                 \
+                for (uint _rbw_c = 0u; _rbw_c < _rbw_total; ++_rbw_c) {                                                \
+                    const int _rbw_flag = seismic_shared_i32[512u + _rbw_c];                                           \
+                    seismic_shared_i32[512u + _rbw_c] = _rbw_flag != 0 ? int(_rbw_unique) : -1;                        \
+                    if (_rbw_flag != 0)                                                                                \
+                        ++_rbw_unique;                                                                                 \
+                }                                                                                                      \
+                element_i32_put(_rbw_worklist, int(_rbw_unique));                                                      \
+                routed_write_grid(_rbw_gather_grid, _rbw_x_groups, _rbw_unique + _rbw_extra_y);                        \
+            }                                                                                                          \
+            barrier();                                                                                                 \
+            for (uint _rbw_c = _rbw_tid; _rbw_c < _rbw_total; _rbw_c += gl_WorkGroupSize.x) {                          \
+                const int _rbw_slot = seismic_shared_i32[512u + _rbw_c];                                               \
+                if (_rbw_slot < 0)                                                                                     \
+                    continue;                                                                                          \
+                const int _rbw_ex = seismic_shared_i32[_rbw_c];                                                        \
+                const int _rbw_rec = seismic_shared_i32[256u + _rbw_c];                                                \
+                const uint64_t _rbw_at = _rbw_worklist + 16ul + uint64_t(_rbw_slot) * ROUTED_WORK_BYTES;               \
+                element_i32_put(_rbw_at, _rbw_ex);                                                                     \
+                element_i32_put(_rbw_at + 4ul, _rbw_rec);                                                              \
+                element_i32_put(_rbw_at + 12ul, 0);                                                                    \
+                uint _rbw_count = 0u;                                                                                  \
+                if (_rbw_rec == -1) {                                                                                  \
+                    routed_store_work_item(_rbw_at, 0u, _rbw_c / _rbw_slots, _rbw_c % _rbw_slots, _rbw_slots,          \
+                        _rbw_out0, _rbw_out1, _rbw_mode);                                                              \
+                    _rbw_count = 1u;                                                                                   \
+                } else {                                                                                               \
+                    for (uint _rbw_j = _rbw_c; _rbw_j < _rbw_total && _rbw_count < uint(SEISMIC_CONST_VERIFY_ROWS);    \
+                         ++_rbw_j) {                                                                                   \
+                        if (_rbw_j == _rbw_c || (seismic_shared_i32[768u + _rbw_j] != 0                                \
+                                && seismic_shared_i32[256u + _rbw_j] == _rbw_rec                                       \
+                                && seismic_shared_i32[_rbw_j] == _rbw_ex)) {                                           \
+                            routed_store_work_item(_rbw_at, _rbw_count, _rbw_j / _rbw_slots, _rbw_j % _rbw_slots,      \
+                                _rbw_slots, _rbw_out0, _rbw_out1, _rbw_mode);                                          \
+                            ++_rbw_count;                                                                              \
+                        }                                                                                              \
+                    }                                                                                                  \
+                }                                                                                                      \
+                element_i32_put(_rbw_at + 8ul, int(_rbw_count));                                                       \
+            }                                                                                                          \
+        } else if (_rbw_tid == 0u) {                                                                                   \
+            uint _rbw_unique = 0u;                                                                                     \
+            for (uint _rbw_c = 0u; _rbw_c < _rbw_total; ++_rbw_c) {                                                    \
+                const slab_source _rbw_src = routed_choice_source(_rbw_routes, _rbw_routes0, _rbw_routes1,             \
+                    _rbw_sources, _rbw_source_rows, _rbw_source0, _rbw_source1, _rbw_source2, _rbw_slots, _rbw_c);     \
+                const int _rbw_rec = _rbw_src.code;                                                                    \
+                const int _rbw_ex = routed_choice_expert(_rbw_routes, _rbw_routes0, _rbw_routes1, _rbw_slots, _rbw_c); \
+                bool _rbw_first = ROUTED_CHOICE_ACTIVE(_rbw_c, _rbw_src);                                              \
+                for (uint _rbw_j = 0u; _rbw_first && _rbw_j < _rbw_c && _rbw_rec != -1; ++_rbw_j) {                    \
+                    const slab_source _rbw_other = routed_choice_source(_rbw_routes, _rbw_routes0, _rbw_routes1,       \
+                        _rbw_sources, _rbw_source_rows, _rbw_source0, _rbw_source1, _rbw_source2, _rbw_slots, _rbw_j); \
+                    if (_rbw_other.code == _rbw_rec                                                                    \
+                        && routed_choice_expert(_rbw_routes, _rbw_routes0, _rbw_routes1, _rbw_slots, _rbw_j) == _rbw_ex \
+                        && ROUTED_CHOICE_ACTIVE(_rbw_j, _rbw_other))                                                   \
+                        _rbw_first = false;                                                                            \
+                }                                                                                                      \
+                if (!_rbw_first)                                                                                       \
+                    continue;                                                                                          \
+                const uint64_t _rbw_at = _rbw_worklist + 16ul + uint64_t(_rbw_unique) * ROUTED_WORK_BYTES;             \
+                element_i32_put(_rbw_at, _rbw_ex);                                                                     \
+                element_i32_put(_rbw_at + 4ul, _rbw_rec);                                                              \
+                element_i32_put(_rbw_at + 12ul, 0);                                                                    \
+                uint _rbw_count = 0u;                                                                                  \
+                if (_rbw_rec == -1) {                                                                                  \
+                    routed_store_work_item(_rbw_at, 0u, _rbw_c / _rbw_slots, _rbw_c % _rbw_slots, _rbw_slots,          \
+                        _rbw_out0, _rbw_out1, _rbw_mode);                                                              \
+                    _rbw_count = 1u;                                                                                   \
+                } else {                                                                                               \
+                    for (uint _rbw_j = _rbw_c; _rbw_j < _rbw_total && _rbw_count < uint(SEISMIC_CONST_VERIFY_ROWS);    \
+                         ++_rbw_j) {                                                                                   \
+                        bool _rbw_joins = _rbw_j == _rbw_c;                                                            \
+                        if (!_rbw_joins) {                                                                             \
+                            const slab_source _rbw_other = routed_choice_source(_rbw_routes, _rbw_routes0,             \
+                                _rbw_routes1, _rbw_sources, _rbw_source_rows, _rbw_source0, _rbw_source1,              \
+                                _rbw_source2, _rbw_slots, _rbw_j);                                                     \
+                            _rbw_joins = _rbw_other.code == _rbw_rec                                                   \
+                                && routed_choice_expert(_rbw_routes, _rbw_routes0, _rbw_routes1, _rbw_slots, _rbw_j)   \
+                                    == _rbw_ex                                                                         \
+                                && ROUTED_CHOICE_ACTIVE(_rbw_j, _rbw_other);                                           \
+                        }                                                                                              \
+                        if (_rbw_joins) {                                                                              \
+                            routed_store_work_item(_rbw_at, _rbw_count, _rbw_j / _rbw_slots, _rbw_j % _rbw_slots,      \
+                                _rbw_slots, _rbw_out0, _rbw_out1, _rbw_mode);                                          \
+                            ++_rbw_count;                                                                              \
+                        }                                                                                              \
+                    }                                                                                                  \
+                }                                                                                                      \
+                element_i32_put(_rbw_at + 8ul, int(_rbw_count));                                                       \
+                ++_rbw_unique;                                                                                         \
+            }                                                                                                          \
+            element_i32_put(_rbw_worklist, int(_rbw_unique));                                                          \
+            routed_write_grid(_rbw_gather_grid, _rbw_x_groups, _rbw_unique + _rbw_extra_y);                            \
+        }                                                                                                              \
+    } while (false)
 
-void routed_build_worklist(uint64_t routes, uint64_t routes0, uint64_t routes1, uint rows, uint slots, uint64_t out0,
-    uint64_t out1, uint mode, uint x_groups, uint extra_y, uint64_t worklist, uint64_t gather_grid) {
-    routed_build_worklist(routes, routes0, routes1, 0ul, 0ul, 0ul, 0ul, 0ul, rows, slots, out0, out1, mode, x_groups,
-        extra_y, worklist, gather_grid);
-}
+#define ROUTED_BUILD_WORKLIST_UNMAPPED(ROUTES, ROUTES0, ROUTES1, ROWS, SLOTS, OUT0, OUT1, MODE, X_GROUPS, EXTRA_Y,     \
+    WORKLIST, GATHER_GRID)                                                                                             \
+    ROUTED_BUILD_WORKLIST((ROUTES), (ROUTES0), (ROUTES1), 0ul, 0ul, 0ul, 0ul, 0ul, (ROWS), (SLOTS), (OUT0), (OUT1),    \
+        (MODE), (X_GROUPS), (EXTRA_Y), (WORKLIST), (GATHER_GRID))
 
 uint routed_worklist_count(uint64_t worklist) {
     return uint(element_i32_at(worklist));
@@ -276,73 +303,94 @@ bool routed_expert_uses_spans(uint tile_rows, uint tm, bool can_coalesce, uint64
     return routed_expert_coalesced(tile_rows, tm, can_coalesce) || mapped_dim != 0ul;
 }
 
-// The grids of an expert pass over `rows` grouped rows and `used` blocks of
-// `tile_rows` rows (`routed_experts`, `routed_experts_up`): a stage workgroup
-// per row, a quantize workgroup per block row, and `subtiles` row tiles per
-// emitted span by the expand's and down's column tiles. When
-// `routed_expert_uses_spans` holds, skipped (`slot == -1`) blocks are filtered
-// out before dispatch and (when `routed_expert_coalesced` holds) consecutive
-// full blocks of the same active expert are merged into spans of up to
-// `tm / tile_rows` blocks in `spans`.
-void routed_expert_grids(uint rows, uint used, uint tile_rows, uint tm, uint expand_columns, uint down_columns,
-    bool can_coalesce, uint64_t mapped_dim, uint64_t map, uint64_t map_stride_0, uint64_t map_stride_1,
-    uint64_t step_ptr, uint64_t step_stride_0, uint64_t blocks, uint64_t blocks_stride_0, uint64_t order,
-    uint64_t order_stride_0, uint64_t order_stride_1, uint64_t spans, uint64_t stage, uint64_t expand,
-    uint64_t quantize, uint64_t down) {
-    const uint subtiles = (tile_rows + tm - 1u) / tm;
-    const bool coalesced = routed_expert_coalesced(tile_rows, tm, can_coalesce);
-    const bool uses_spans = routed_expert_uses_spans(tile_rows, tm, can_coalesce, mapped_dim);
-    const uint64_t step_val = (uses_spans && mapped_dim != 0ul) ? streaming_step(step_ptr, step_stride_0) : 0ul;
-    const bool cached_map = uses_spans && mapped_dim != 0ul && mapped_dim <= 1024ul;
-    if (cached_map) {
-        for (uint ex = gl_LocalInvocationIndex; ex < uint(mapped_dim); ex += gl_WorkGroupSize.x) {
-            seismic_shared_i32[ex] =
-                streaming_held_input(map + uint64_t(ex) * map_stride_0 * 4ul, map_stride_1, step_val);
-        }
-        barrier();
-    }
-    if (gl_LocalInvocationIndex != 0u)
-        return;
-    const uint max_span = coalesced ? tm / tile_rows : 1u;
-    uint span_count = 0u;
-    if (uses_spans) {
-        uint b = 0u;
-        while (b < used) {
-            const int ex = element_i32_at(blocks + uint64_t(b) * blocks_stride_0 * 4ul);
-            if (mapped_dim != 0ul) {
-                const int slot = cached_map
-                    ? seismic_shared_i32[ex]
-                    : streaming_held_input(map + uint64_t(ex) * map_stride_0 * 4ul, map_stride_1, step_val);
-                if (slot == -1) {
-                    ++b;
-                    while (b < used && element_i32_at(blocks + uint64_t(b) * blocks_stride_0 * 4ul) == ex)
-                        ++b;
-                    continue;
-                }
-            }
-            uint count = 1u;
-            while (count < max_span && b + count < used) {
-                const uint64_t prev_last = order
-                    + (uint64_t(b + count - 1u) * order_stride_0 + uint64_t(tile_rows - 1u) * order_stride_1) * 4ul;
-                if (element_i32_at(prev_last) < 0)
-                    break;
-                if (element_i32_at(blocks + uint64_t(b + count) * blocks_stride_0 * 4ul) != ex)
-                    break;
-                ++count;
-            }
-            element_i32_put(spans + uint64_t(span_count) * 8ul, int(b));
-            element_i32_put(spans + uint64_t(span_count) * 8ul + 4ul, int(count));
-            ++span_count;
-            b += count;
-        }
-    } else {
-        span_count = used;
-    }
-    routed_write_grid(stage, rows, 1u);
-    routed_write_grid(expand, expand_columns, span_count * subtiles);
-    routed_write_grid(quantize, tile_rows, used);
-    routed_write_grid(down, down_columns, span_count * subtiles);
-}
+// The grids of an expert pass over `ROWS` grouped rows and `USED` blocks of
+// `TILE_ROWS` rows (`routed_experts`, `routed_experts_up`). Expanded via macro
+// directly inside entry functions so its `barrier()` stays in the entry body
+// on drivers with `inline_calls = false` (`AMD_PROPRIETARY` LLPC, Issue #716).
+#define ROUTED_EXPERT_GRIDS(ROWS, USED, TILE_ROWS, TM, EXPAND_COLUMNS, DOWN_COLUMNS, CAN_COALESCE, MAPPED_DIM, MAP,    \
+    MAP_STRIDE_0, MAP_STRIDE_1, STEP_PTR, STEP_STRIDE_0, BLOCKS, BLOCKS_STRIDE_0, ORDER, ORDER_STRIDE_0,               \
+    ORDER_STRIDE_1, SPANS, STAGE, EXPAND, QUANTIZE, DOWN)                                                              \
+    do {                                                                                                               \
+        const uint _reg_rows = (ROWS);                                                                                 \
+        const uint _reg_used = (USED);                                                                                 \
+        const uint _reg_tile_rows = (TILE_ROWS);                                                                       \
+        const uint _reg_tm = (TM);                                                                                     \
+        const uint _reg_expand_cols = (EXPAND_COLUMNS);                                                                \
+        const uint _reg_down_cols = (DOWN_COLUMNS);                                                                    \
+        const bool _reg_can_coalesce = (CAN_COALESCE);                                                                 \
+        const uint64_t _reg_mapped_dim = (MAPPED_DIM);                                                                 \
+        const uint64_t _reg_map = (MAP);                                                                               \
+        const uint64_t _reg_map_s0 = (MAP_STRIDE_0);                                                                   \
+        const uint64_t _reg_map_s1 = (MAP_STRIDE_1);                                                                   \
+        const uint64_t _reg_step_ptr = (STEP_PTR);                                                                     \
+        const uint64_t _reg_step_s0 = (STEP_STRIDE_0);                                                                 \
+        const uint64_t _reg_blocks = (BLOCKS);                                                                         \
+        const uint64_t _reg_blocks_s0 = (BLOCKS_STRIDE_0);                                                             \
+        const uint64_t _reg_order = (ORDER);                                                                           \
+        const uint64_t _reg_order_s0 = (ORDER_STRIDE_0);                                                               \
+        const uint64_t _reg_order_s1 = (ORDER_STRIDE_1);                                                               \
+        const uint64_t _reg_spans = (SPANS);                                                                           \
+        const uint _reg_subtiles = (_reg_tile_rows + _reg_tm - 1u) / _reg_tm;                                          \
+        const bool _reg_coalesced = routed_expert_coalesced(_reg_tile_rows, _reg_tm, _reg_can_coalesce);               \
+        const bool _reg_uses_spans = routed_expert_uses_spans(_reg_tile_rows, _reg_tm, _reg_can_coalesce,              \
+            _reg_mapped_dim);                                                                                          \
+        const uint64_t _reg_step_val = (_reg_uses_spans && _reg_mapped_dim != 0ul)                                     \
+            ? streaming_step(_reg_step_ptr, _reg_step_s0) : 0ul;                                                       \
+        const bool _reg_cached_map = _reg_uses_spans && _reg_mapped_dim != 0ul && _reg_mapped_dim <= 1024ul;           \
+        if (_reg_cached_map) {                                                                                         \
+            for (uint _reg_ex = gl_LocalInvocationIndex; _reg_ex < uint(_reg_mapped_dim);                              \
+                 _reg_ex += gl_WorkGroupSize.x) {                                                                      \
+                seismic_shared_i32[_reg_ex] = streaming_held_input(                                                    \
+                    _reg_map + uint64_t(_reg_ex) * _reg_map_s0 * 4ul, _reg_map_s1, _reg_step_val);                     \
+            }                                                                                                          \
+            barrier();                                                                                                 \
+        }                                                                                                              \
+        if (gl_LocalInvocationIndex == 0u) {                                                                           \
+            const uint _reg_max_span = _reg_coalesced ? _reg_tm / _reg_tile_rows : 1u;                                 \
+            uint _reg_span_count = 0u;                                                                                 \
+            if (_reg_uses_spans) {                                                                                     \
+                uint _reg_b = 0u;                                                                                      \
+                while (_reg_b < _reg_used) {                                                                           \
+                    const int _reg_ex = element_i32_at(_reg_blocks + uint64_t(_reg_b) * _reg_blocks_s0 * 4ul);         \
+                    if (_reg_mapped_dim != 0ul) {                                                                      \
+                        const int _reg_slot = _reg_cached_map                                                          \
+                            ? seismic_shared_i32[_reg_ex]                                                              \
+                            : streaming_held_input(_reg_map + uint64_t(_reg_ex) * _reg_map_s0 * 4ul,                   \
+                                _reg_map_s1, _reg_step_val);                                                           \
+                        if (_reg_slot == -1) {                                                                         \
+                            ++_reg_b;                                                                                  \
+                            while (_reg_b < _reg_used                                                                  \
+                                && element_i32_at(_reg_blocks + uint64_t(_reg_b) * _reg_blocks_s0 * 4ul) == _reg_ex)   \
+                                ++_reg_b;                                                                              \
+                            continue;                                                                                  \
+                        }                                                                                              \
+                    }                                                                                                  \
+                    uint _reg_count = 1u;                                                                              \
+                    while (_reg_count < _reg_max_span && _reg_b + _reg_count < _reg_used) {                            \
+                        const uint64_t _reg_prev_last = _reg_order                                                     \
+                            + (uint64_t(_reg_b + _reg_count - 1u) * _reg_order_s0                                      \
+                                + uint64_t(_reg_tile_rows - 1u) * _reg_order_s1) * 4ul;                                \
+                        if (element_i32_at(_reg_prev_last) < 0)                                                        \
+                            break;                                                                                     \
+                        if (element_i32_at(_reg_blocks + uint64_t(_reg_b + _reg_count) * _reg_blocks_s0 * 4ul)         \
+                            != _reg_ex)                                                                                \
+                            break;                                                                                     \
+                        ++_reg_count;                                                                                  \
+                    }                                                                                                  \
+                    element_i32_put(_reg_spans + uint64_t(_reg_span_count) * 8ul, int(_reg_b));                        \
+                    element_i32_put(_reg_spans + uint64_t(_reg_span_count) * 8ul + 4ul, int(_reg_count));              \
+                    ++_reg_span_count;                                                                                 \
+                    _reg_b += _reg_count;                                                                              \
+                }                                                                                                      \
+            } else {                                                                                                   \
+                _reg_span_count = _reg_used;                                                                           \
+            }                                                                                                          \
+            routed_write_grid((STAGE), _reg_rows, 1u);                                                                 \
+            routed_write_grid((EXPAND), _reg_expand_cols, _reg_span_count * _reg_subtiles);                            \
+            routed_write_grid((QUANTIZE), _reg_tile_rows, _reg_used);                                                  \
+            routed_write_grid((DOWN), _reg_down_cols, _reg_span_count * _reg_subtiles);                                \
+        }                                                                                                              \
+    } while (false)
 
 // Decode a workgroup's Y index into its starting block, row subtile, and
 // coalesced block count (matching `routed_expert_grids`).

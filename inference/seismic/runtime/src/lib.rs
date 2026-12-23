@@ -50,6 +50,15 @@ pub mod api;
 pub use backends::unmeasured_graph_cost;
 pub use seismic_cuda::{BatchOpKind, DirectExternalOp};
 
+/// Quiesce any active GPU command queues before terminating the process via
+/// `libc::_exit`. On macOS, closes every Metal hold queue and drains every
+/// live `MTLCommandQueue` so no command buffer is still executing on AGX when
+/// the process exits; a no-op on other platforms.
+pub fn quiesce_for_process_exit() {
+    #[cfg(target_os = "macos")]
+    seismic_metal::quiesce_for_process_exit();
+}
+
 /// Live headroom reading of a discrete device's non-device-local host-tier
 /// heap (Vulkan GTT / WDDM shared heap, or Windows WDDM CUDA DXGI non-local
 /// segment), keeping submission headroom free:

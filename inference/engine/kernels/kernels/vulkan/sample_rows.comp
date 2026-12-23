@@ -16,7 +16,7 @@
 #define SAMPLE_INF uintBitsToFloat(0x7f800000u)
 
 struct SampleDraw {
-    bool enabled;
+    uint enabled;
     uint k0;
     uint k1;
     uint c1;
@@ -26,10 +26,10 @@ struct SampleDraw {
 
 SampleDraw sample_load_draw(uint64_t draw, uint64_t stride) {
     if (element_u32_at(draw) != 1u)
-        return SampleDraw(false, 0u, 0u, 0u, 0u, 0u);
+        return SampleDraw(0u, 0u, 0u, 0u, 0u, 0u);
     const uint64_t step = stride * 4ul;
     return SampleDraw(
-        true,
+        1u,
         element_u32_at(draw + step),
         element_u32_at(draw + 2ul * step),
         element_u32_at(draw + 3ul * step),
@@ -38,7 +38,7 @@ SampleDraw sample_load_draw(uint64_t draw, uint64_t stride) {
 }
 
 float sample_gumbel_score(float value, uint token, SampleDraw draw) {
-    if (!draw.enabled)
+    if (draw.enabled == 0u)
         return value;
     uint c0 = token, c1 = draw.c1, c2 = draw.c2, c3 = draw.c3;
     uint k0 = draw.k0, k1 = draw.k1;
@@ -90,19 +90,23 @@ void sample_consider(
 }
 
 // The subgroup's best (score, token) and the union of its nonfinite flags;
-// every lane receives them.
-void sample_subgroup_best(inout float score, inout uint token, inout uint bad) {
-    [[unroll]] for (uint offset = 16u; offset > 0u; offset >>= 1) {
-        const float other_score = subgroupShuffleXor(score, offset);
-        const uint other_token = subgroupShuffleXor(token, offset);
-        const uint other_bad = subgroupShuffleXor(bad, offset);
-        if (sample_better(other_score, other_token, score, token)) {
-            score = other_score;
-            token = other_token;
-        }
-        bad |= other_bad;
-    }
-}
+// every lane receives them. Expanded via macro directly inside
+// `sample_rows_partition` so `subgroupShuffleXor` never sits in a non-inlined
+// helper function on drivers with `inline_calls = false` (`AMD_PROPRIETARY`
+// LLPC, Issues #500, #716).
+#define SAMPLE_SUBGROUP_BEST(score_var, token_var, bad_var)                                                            \
+    do {                                                                                                               \
+        [[unroll]] for (uint _ssb_offset = 16u; _ssb_offset > 0u; _ssb_offset >>= 1u) {                                \
+            const float _ssb_score = subgroupShuffleXor((score_var), _ssb_offset);                                     \
+            const uint _ssb_token = subgroupShuffleXor((token_var), _ssb_offset);                                      \
+            const uint _ssb_bad = subgroupShuffleXor((bad_var), _ssb_offset);                                          \
+            if (sample_better(_ssb_score, _ssb_token, (score_var), (token_var))) {                                     \
+                (score_var) = _ssb_score;                                                                              \
+                (token_var) = _ssb_token;                                                                              \
+            }                                                                                                          \
+            (bad_var) |= _ssb_bad;                                                                                     \
+        }                                                                                                              \
+    } while (false)
 
 // Shared (u32 words): per subgroup (score bits, token, bad).
 void sample_rows_partition() {
@@ -164,7 +168,7 @@ void sample_rows_partition() {
                 draw_state, score, token, bad);
         }
     }
-    sample_subgroup_best(score, token, bad);
+    SAMPLE_SUBGROUP_BEST(score, token, bad);
     if (SEISMIC_LANE == 0u) {
         seismic_shared_u32[3u * SEISMIC_SUBGROUP] = floatBitsToUint(score);
         seismic_shared_u32[3u * SEISMIC_SUBGROUP + 1u] = token;
@@ -180,7 +184,7 @@ void sample_rows_partition() {
         score = present ? uintBitsToFloat(seismic_shared_u32[3u * lane]) : -SAMPLE_INF;
         token = present ? seismic_shared_u32[3u * lane + 1u] : SAMPLE_NO_TOKEN;
         bad = present ? seismic_shared_u32[3u * lane + 2u] : 0u;
-        sample_subgroup_best(score, token, bad);
+        SAMPLE_SUBGROUP_BEST(score, token, bad);
         if (merging && lane == 0u) {
             const uint64_t slot = partials + (row * SEISMIC_TUNE_PARTS + part) * 12ul;
             element_u32_put(slot, floatBitsToUint(score));

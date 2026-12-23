@@ -296,6 +296,21 @@ impl CpuLines {
     }
 }
 
+/// Load-time hardware bus/resident baseline, immune to runtime
+/// [`ExpertLines::passed`] OLS mutations of `link.weights` and
+/// `resident.weights`. Single owner of the bus-contention inputs read by
+/// [`ExpertLines::effective_cpu_for`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BusBaseline {
+    /// Load-time pure uncontended link transfer time (`b / B_dma`).
+    pub dma_ns: f64,
+    /// Load-time GPU resident weight-read time.
+    pub resident_ns: f64,
+    /// Load-time pure contended link transfer time (`b / B_dma_contended`),
+    /// when contended DMA is measured (always `>= dma_ns`).
+    pub contended_dma_ns: Option<f64>,
+}
+
 /// The GPU's lines over a layer's expert: its record read in place where
 /// the host tier holds it (over the link; on unified memory, the GPU's own
 /// memory), and from the GPU's memory; and the moves the link carries
@@ -312,6 +327,21 @@ pub struct GpuLines {
     /// the load-time baseline.
     #[serde(default)]
     pub baseline_dma: Option<Nanoseconds>,
+    /// Load-time GPU resident weight-read time (`resident.weights`), frozen
+    /// before runtime [`ExpertLines::passed`] observations mutate
+    /// `resident.weights`. `None` before `passed()` has been applied (or in
+    /// legacy serialized records), in which case `resident.weights` is the
+    /// load-time baseline.
+    #[serde(default)]
+    pub baseline_resident: Option<Nanoseconds>,
+    /// Load-time pure contended PCIe DMA transfer time (`b / B_dma_contended`)
+    /// under concurrent `DMA ∥ CPU` traffic, frozen independently of runtime
+    /// [`ExpertLines::passed`] mutations of `link.weights` and
+    /// `resident.weights`. `None` when unmeasured or before `passed()` /
+    /// `decode_dma_lines()` separates it from `contended_link`, in which case
+    /// `(contended_link - baseline_resident).max(dma_ns)` is used.
+    #[serde(default)]
+    pub baseline_contended_dma: Option<Nanoseconds>,
     /// Contended link weight-read time per expert when CPU-site runs
     /// concurrently with PCIe H2D DMA on the shared `HostRam` bus (measured
     /// from `TierCopyCosts::concurrent_dma_byte_seconds`). `None` when
@@ -322,13 +352,32 @@ pub struct GpuLines {
 }
 
 impl GpuLines {
+    /// Load-time GPU resident weight-read time (`resident.weights`), immune to
+    /// runtime [`ExpertLines::passed`] mutations of `resident.weights`.
+    pub fn baseline_resident_ns(&self) -> f64 {
+        self.baseline_resident.unwrap_or(self.resident.weights).get()
+    }
+
     /// Load-time pure PCIe DMA transfer time (`link.weights - resident.weights`),
     /// immune to runtime [`ExpertLines::passed`] inflation of `link.weights`.
     pub fn dma_ns(&self) -> f64 {
         self.baseline_dma.map_or_else(
-            || (self.link.weights.get() - self.resident.weights.get()).max(0.),
+            || (self.link.weights.get() - self.baseline_resident_ns()).max(0.),
             Nanoseconds::get,
         )
+    }
+
+    /// Load-time hardware bus/resident baseline (`dma_ns`, `resident_ns`, and
+    /// optional `contended_dma_ns`), immune to runtime [`ExpertLines::passed`]
+    /// OLS noise. Single owner for [`ExpertLines::effective_cpu_for`].
+    pub fn bus_baseline(&self) -> BusBaseline {
+        let resident_ns = self.baseline_resident_ns();
+        let dma_ns = self.dma_ns();
+        let contended_dma_ns = self.contended_link.map(|contended| {
+            self.baseline_contended_dma
+                .map_or_else(|| (contended.get() - resident_ns).max(dma_ns), |c| c.get().max(dma_ns))
+        });
+        BusBaseline { dma_ns, resident_ns, contended_dma_ns }
     }
 
     /// Contended link line when CPU-site runs concurrently with PCIe DMA:
@@ -595,14 +644,24 @@ impl ExpertLines {
         let Some([_, hit, link, _]) = observed else {
             return self;
         };
-        // Freeze the load-time pure DMA baseline before overwriting `link.weights`
-        // so runtime contention inflation of `link.weights` cannot shrink `t_spare`
-        // in `effective_cpu_for` and trigger a positive-feedback spiral.
+        // Freeze the load-time pure DMA, resident compute, and pure contended
+        // DMA baselines before overwriting `link.weights` / `resident.weights`
+        // so runtime block-OLS inflation of either term cannot alter
+        // `effective_cpu_for` and trigger a positive-feedback spiral.
+        let baseline_resident = self.gpu.baseline_resident.or(Some(self.gpu.resident.weights));
+        let resident_base_ns = self.gpu.baseline_resident_ns();
         let baseline_dma = self.gpu.baseline_dma.or_else(|| {
             let t_link_ns = self.gpu.link.weights.get();
             (t_link_ns > 0.).then(|| {
-                let dma_ns = (t_link_ns - self.gpu.resident.weights.get()).max(0.);
+                let dma_ns = (t_link_ns - resident_base_ns).max(0.);
                 Nanoseconds::saturating(dma_ns * 1e-9)
+            })
+        });
+        let baseline_contended_dma = self.gpu.baseline_contended_dma.or_else(|| {
+            self.gpu.contended_link.map(|contended| {
+                let dma_ns = baseline_dma.map_or(0., Nanoseconds::get);
+                let contended_dma_ns = (contended.get() - resident_base_ns).max(dma_ns);
+                Nanoseconds::saturating(contended_dma_ns * 1e-9)
             })
         });
         let refined = |line: PassLine, seconds: f64| PassLine { weights: Nanoseconds::saturating(seconds), ..line };
@@ -611,6 +670,8 @@ impl ExpertLines {
                 link: refined(self.gpu.link, link),
                 resident: refined(self.gpu.resident, hit),
                 baseline_dma,
+                baseline_resident,
+                baseline_contended_dma,
                 ..self.gpu
             },
             ..self
@@ -689,15 +750,13 @@ impl ExpertLines {
         if t_joint_ns <= 0. || (self.gpu.baseline_dma.is_none() && self.gpu.link.weights.get() <= 0.) {
             return Some(cpu);
         }
-        let t_dma_ns = self.gpu.dma_ns();
+        let baseline = self.gpu.bus_baseline();
+        let t_dma_ns = baseline.dma_ns;
         // Zero net HostRam throughput gain alongside saturated PCIe DMA (`B_joint <= B_dma`).
         if t_joint_ns >= t_dma_ns {
             return None;
         }
-        let t_dma_eff_ns = match self.gpu.contended_link {
-            Some(contended) => (contended.get() - self.gpu.resident.weights.get()).max(t_dma_ns),
-            None => t_dma_ns,
-        };
+        let t_dma_eff_ns = baseline.contended_dma_ns.unwrap_or(t_dma_ns);
         if t_joint_ns >= t_dma_eff_ns {
             return None;
         }
@@ -710,9 +769,12 @@ impl ExpertLines {
         // Exact aggregate-throughput gate when contended DMA is measured:
         // offloading any C in 1..=N can beat uncontended GPU-only only if
         // `1 / t_link_contended + 1 / t_cpu_eff > 1 / t_link_uncontended`.
-        if let Some(contended) = self.gpu.contended_link {
-            let t_link_u_ns = t_dma_ns + self.gpu.resident.weights.get();
-            let t_link_c_ns = contended.get().max(t_link_u_ns);
+        // Evaluated strictly on the frozen load-time `(dma_ns, resident_ns,
+        // contended_dma_ns)` baseline so runtime `passed()` OLS noise on
+        // `resident.weights` or `link.weights` can never flip suppression.
+        if let Some(t_dma_cont_ns) = baseline.contended_dma_ns {
+            let t_link_u_ns = t_dma_ns + baseline.resident_ns;
+            let t_link_c_ns = (t_dma_cont_ns + baseline.resident_ns).max(t_link_u_ns);
             if t_link_u_ns > 0.
                 && t_link_c_ns > 0.
                 && effective_one_ns > 0.
@@ -1052,6 +1114,8 @@ impl ExpertLines {
                 resident: PassLine { weights: rate(5_000), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
         }
@@ -1160,6 +1224,8 @@ mod tests {
                 resident: PassLine { weights: ns(5_000), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
         };
@@ -1377,6 +1443,8 @@ mod tests {
                 resident: PassLine { weights: ns(5_000), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
         }
@@ -1529,6 +1597,8 @@ mod tests {
                 resident: PassLine { weights: ns(5_000), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
         };
@@ -1590,6 +1660,8 @@ mod tests {
                 resident: PassLine { weights: ns(5_000), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
         };
@@ -1641,6 +1713,8 @@ mod tests {
                 resident: PassLine { weights: ns(0), row: ns(0) },
                 moves: Moves::NONE,
                 baseline_dma: None,
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: Some(ns(contended_ns)),
             },
         };
@@ -1714,6 +1788,8 @@ mod tests {
                 resident: PassLine { weights: ns(resident), row: ns(100) },
                 moves: Moves::NONE,
                 baseline_dma: Some(ns(t_dma)),
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: Some(ns(t_dma_cont + resident)),
             },
         };
@@ -1732,6 +1808,9 @@ mod tests {
     fn gpu_lines_deserializes_without_contended_link() {
         let legacy = r#"{"link":{"weights":86000,"row":100},"resident":{"weights":5000,"row":100},"moves":{"link":0,"records":0.0}}"#;
         let gpu: GpuLines = serde_json::from_str(legacy).expect("legacy GpuLines JSON must deserialize");
+        assert_eq!(gpu.baseline_dma, None);
+        assert_eq!(gpu.baseline_resident, None);
+        assert_eq!(gpu.baseline_contended_dma, None);
         assert_eq!(gpu.contended_link, None);
         assert_eq!(gpu.contended_link_line(), gpu.link);
     }
@@ -1760,6 +1839,8 @@ mod tests {
                 resident: PassLine { weights: ns(2_700), row: ns(100) },
                 moves: Moves { link: ns(200_000), records: 1. },
                 baseline_dma: Some(ns(28_034)),
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: Some(ns(60_973)),
             },
         };
@@ -1774,6 +1855,11 @@ mod tests {
         // doubles to 61.0 µs so `1/60.97 + 1/89.54 = 0.0276 <= 1/30.73 = 0.0325` -> None.
         let narrow = make(26_000);
         assert_eq!(narrow.effective_cpu(), None);
+        assert_eq!(
+            narrow.passed(Some([10e-6, 80e-6, 120e-6, 90e-6])).effective_cpu(),
+            None,
+            "inflated resident.weights via passed() must never flip narrow contended gate to Some"
+        );
         assert_eq!(narrow.serve(Pass::Decode, &hits(2.), &misses(1, 1.)).at(Site::Cpu), 0);
         assert_eq!(narrow.serve(Pass::Decode, &hits(2.), &misses(2, 1.)).at(Site::Cpu), 0);
     }
@@ -1807,6 +1893,8 @@ mod tests {
                 resident: PassLine { weights: ns(resident), row: ns(200) },
                 moves: Moves::NONE,
                 baseline_dma: Some(ns(t_dma)),
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: Some(ns(t_dma_cont + resident)),
             },
         };
@@ -1839,6 +1927,8 @@ mod tests {
                 resident: PassLine { weights: ns(10_000), row: ns(200) },
                 moves: Moves::NONE,
                 baseline_dma: Some(ns(100_000)),
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link,
             },
         };
@@ -1874,6 +1964,8 @@ mod tests {
                 resident: PassLine { weights: ns(10_000), row: ns(200) },
                 moves: Moves::NONE,
                 baseline_dma: Some(ns(100_000)),
+                baseline_resident: None,
+                baseline_contended_dma: None,
                 contended_link: None,
             },
         };
@@ -1922,5 +2014,49 @@ mod tests {
             0,
             "prohibitive handshake must eliminate CPU split on identical bandwidth lines"
         );
+    }
+
+    /// 14. Regression for `rtx3060-demo` (`t_dma = 139.6 µs`,
+    ///     `t_contended_dma = 168.43 µs`, `t_joint = 65.4 µs`, `cpu.one = 1,400 µs`,
+    ///     load-time `resident = 15 µs`): runtime `passed()` OLS noise inflating
+    ///     `resident.weights` past the `47.4 µs` crossover (80 µs, 300 µs) and
+    ///     `link.weights` to 400–500 µs must keep `bus_baseline()` frozen and
+    ///     never flip `effective_cpu()` from `None` to `Some`.
+    #[test]
+    fn passed_inflating_resident_weights_never_flips_rtx3060_contended_gate() {
+        let ns = |v: u32| Nanoseconds::try_from(v).unwrap();
+        let load = ExpertLines {
+            host: HostLines {
+                cpu: Some(CpuLines {
+                    expert: RowLine { one: ns(1_400_000), row: RowCost::Measured(ns(5_000)) },
+                    handshake: ns(10_000),
+                }),
+                memory: Some(ns(65_400)),
+                joint_memory: Some(ns(65_400)),
+                landing: None,
+                record_bytes: 3_000_000,
+            },
+            gpu: GpuLines {
+                link: PassLine { weights: ns(154_600), row: ns(100) },
+                resident: PassLine { weights: ns(15_000), row: ns(100) },
+                moves: Moves::NONE,
+                baseline_dma: Some(ns(139_600)),
+                baseline_resident: None,
+                baseline_contended_dma: None,
+                contended_link: Some(ns(183_430)),
+            },
+        };
+        assert_eq!(load.effective_cpu(), None);
+
+        let passed_once = load.passed(Some([10e-6, 80e-6, 400e-6, 50e-6]));
+        assert_eq!(
+            passed_once.gpu.bus_baseline(),
+            BusBaseline { dma_ns: 139_600., resident_ns: 15_000., contended_dma_ns: Some(168_430.) }
+        );
+        assert_eq!(passed_once.effective_cpu(), None);
+
+        let passed_twice = passed_once.passed(Some([10e-6, 300e-6, 500e-6, 50e-6]));
+        assert_eq!(passed_twice.gpu.bus_baseline(), passed_once.gpu.bus_baseline());
+        assert_eq!(passed_twice.effective_cpu(), None);
     }
 }

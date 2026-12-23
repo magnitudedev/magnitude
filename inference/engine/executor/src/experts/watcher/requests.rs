@@ -64,6 +64,36 @@ impl Rested {
     }
 }
 
+/// First backoff step during non-decode spans (`Poll::Backoff`): reached after
+/// `BACKOFF_AFTER_EMPTY_POLLS` empty polls (~320 µs) and held through normal
+/// inter-layer prefill gaps (~100 ms) so active prefill bursts pay at most
+/// 200 µs notice latency.
+const MAX_IDLE_POLL: Duration = Duration::from_micros(200);
+/// Sustained-stall poll ceiling: reached smoothly only after >100 ms of
+/// continuous empty polls with zero events, reducing `pthread_cond_timedwait`
+/// hammering from 5,000 Hz to 200 Hz during long stalls while resetting
+/// immediately to [`IDLE`] on any event or progress.
+const MAX_STALL_POLL: Duration = Duration::from_millis(5);
+const BACKOFF_AFTER_EMPTY_POLLS: u32 = 16;
+/// Empty polls spent at [`MAX_IDLE_POLL`] (~100 ms) before ramping smoothly
+/// toward [`MAX_STALL_POLL`].
+const STALL_RAMP_START_POLLS: u32 = BACKOFF_AFTER_EMPTY_POLLS + 500;
+/// Empty polls per doubling step during the sustained-stall ramp.
+const STALL_RAMP_STEP_POLLS: u32 = 64;
+
+/// Bounded poll rest for `empty_polls` consecutive idle turns in `Poll::Backoff`.
+fn backoff_rest(empty_polls: u32) -> Duration {
+    if empty_polls <= BACKOFF_AFTER_EMPTY_POLLS {
+        return IDLE;
+    }
+    if empty_polls <= STALL_RAMP_START_POLLS {
+        return MAX_IDLE_POLL;
+    }
+    let steps = (empty_polls - STALL_RAMP_START_POLLS - 1) / STALL_RAMP_STEP_POLLS + 1;
+    let shift = steps.min(6);
+    let micros = (MAX_IDLE_POLL.as_micros() as u64).saturating_mul(1u64 << shift);
+    Duration::from_micros(micros).min(MAX_STALL_POLL)
+}
 /// Polling cadence for [`Requests::serve`]: during active decode we stay at
 /// [`IDLE`] (20 µs) so inter-layer compute gaps (~1–2 ms) never trigger the
 /// 200 µs backoff; during long prefill/clearing spans we allow backoff.
@@ -160,10 +190,9 @@ impl Requests {
     /// residency's lock is released, and the state it left is never served
     /// from again.
     pub(super) fn serve(self) {
-        const BACKOFF_AFTER_EMPTY_POLLS: u32 = 16;
-        const MAX_IDLE_POLL: Duration = Duration::from_micros(200);
         let events = self.shared.events().clone();
         let residency = self.residency.clone();
+        let rested = self.service.lock().expect("the request service is never left by a panic").rested();
         let mut ended = Instant::now();
         let mut empty_polls: u32 = 0;
         loop {
@@ -231,12 +260,14 @@ impl Requests {
             ended = Instant::now();
             if progressed {
                 empty_polls = 0;
+                rested.set(IDLE);
                 events.notify();
                 continue;
             }
             match polls {
                 Poll::Decode => {
                     empty_polls = 0;
+                    rested.set(IDLE);
                     events.wait_at_most(seen, IDLE);
                 }
                 Poll::Backoff => {
@@ -245,15 +276,13 @@ impl Requests {
                     } else {
                         empty_polls = empty_polls.saturating_add(1);
                     }
-                    let rest = if empty_polls <= BACKOFF_AFTER_EMPTY_POLLS {
-                        IDLE
-                    } else {
-                        MAX_IDLE_POLL
-                    };
+                    let rest = backoff_rest(empty_polls);
+                    rested.set(rest);
                     events.wait_at_most(seen, rest);
                 }
                 Poll::Off => {
                     empty_polls = 0;
+                    rested.set(IDLE);
                     events.wait(seen);
                 }
             }
@@ -298,7 +327,7 @@ impl Requests {
             return Poll::Off;
         }
         let steps = &self.shared.steps;
-        let should_poll = (!self.shared.parks.kept
+        let should_poll = (!self.shared.parks.kept()
             && steps.in_flight() > 0
             && (!residency.all_resolved() || steps.scratch_running()))
             || residency.scratch.clearing()
@@ -342,8 +371,40 @@ impl Requests {
         let joined = residency.join();
         // Settle `PrefillFill` DMA batches on `Copies` (prefill `Pass` GPU
         // reader lifecycle events were already applied in `apply_polled_passes`).
-        let released = released_passes
+        let mut released = released_passes
             | residency.scratch.settle_prefill_copies(&mut residency.core, &self.shared);
+        // If an active prompt group is waiting to acquire its lent records
+        // while promotions, write-backs, or deferred demand landings are
+        // recorded as moving, settle completed `LinkMover` copies, cancel any
+        // unbegun copies targeting `0..lent`, and post queued write-backs here
+        // on the foreground thread so a prompt lease can never deadlock behind
+        // background `Residency::keep` starvation or lost wakeups.
+        if residency.scratch.awaiting_lease(&residency.core) && residency.core.directory.moving() {
+            let progress = residency.prefetch.reached();
+            if let Some(copier) = &self.copier {
+                released |= residency.link.settle(
+                    &mut residency.core,
+                    &mut residency.ledger,
+                    &self.shared,
+                    copier,
+                    progress,
+                );
+                if self.shared.life.ended().is_none() {
+                    released |= residency.link.cancel_unbegun_lent(&mut residency.core, copier);
+                    released |= residency.link.post_backs(
+                        &mut residency.core,
+                        &self.shared,
+                        copier,
+                    );
+                }
+            } else {
+                released |= super::link::LinkMover::drain_directory(
+                    &mut residency.core,
+                    &self.shared,
+                    progress,
+                );
+            }
+        }
         let mut refilled = if residency.core.extents.tier_copy_dma && residency.core.directory.refill_short() {
             residency.refill_tier()
         } else {
@@ -366,7 +427,24 @@ impl Requests {
             posted,
             scratch_arrived,
         );
-        joined | released | refilled | resumed | conveyed | served
+        // Dispatch any write-backs newly queued by `Scratch::publish`,
+        // `convey`, `serve_async_dma`, or `claim_scratch` on this same
+        // foreground pass so a prompt lease never stalls waiting for
+        // `Residency::keep` to wake up and post `Back { batch: None }`.
+        let mut posted_backs = false;
+        if let Some(copier) = &self.copier {
+            if self.shared.life.ended().is_none()
+                && residency.scratch.awaiting_lease(&residency.core)
+                && !residency.core.directory.backs_queued().is_empty()
+            {
+                posted_backs = residency.link.post_backs(
+                    &mut residency.core,
+                    &self.shared,
+                    copier,
+                );
+            }
+        }
+        joined | released | refilled | resumed | conveyed | served | posted_backs
     }
 
     /// Each layer's decode and scratch requests, served in step order. What the
@@ -589,5 +667,24 @@ mod tests {
             ended_reason.borrow().as_deref(),
             Some("a prefill pass failed: cuEventSynchronize failed")
         );
+    }
+
+    #[test]
+    fn backoff_rest_preserves_burst_latency_and_ramps_smoothly_during_long_stalls() {
+        assert_eq!(backoff_rest(0), IDLE);
+        assert_eq!(backoff_rest(BACKOFF_AFTER_EMPTY_POLLS), IDLE);
+        assert_eq!(backoff_rest(BACKOFF_AFTER_EMPTY_POLLS + 1), MAX_IDLE_POLL);
+        assert_eq!(backoff_rest(STALL_RAMP_START_POLLS), MAX_IDLE_POLL);
+        assert_eq!(backoff_rest(STALL_RAMP_START_POLLS + 1), Duration::from_micros(400));
+        assert_eq!(backoff_rest(STALL_RAMP_START_POLLS + STALL_RAMP_STEP_POLLS + 1), Duration::from_micros(800));
+        assert_eq!(backoff_rest(u32::MAX), MAX_STALL_POLL);
+        // Monotonic non-decreasing across the full range.
+        let mut prev = Duration::ZERO;
+        for polls in [0, 1, 16, 17, 516, 517, 581, 645, 709, 773, 10_000, u32::MAX] {
+            let cur = backoff_rest(polls);
+            assert!(cur >= prev, "non-monotonic backoff at {polls}: {cur:?} < {prev:?}");
+            assert!(cur <= MAX_STALL_POLL);
+            prev = cur;
+        }
     }
 }

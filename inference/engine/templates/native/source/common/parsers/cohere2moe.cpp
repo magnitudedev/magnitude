@@ -63,7 +63,7 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
     };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
+    auto has_response_format = has_json_schema(inputs);
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
@@ -123,7 +123,7 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
         // Content and tool calls are mutually exclusive in this format.
         common_peg_parser body = require_tools ? tool_calls : p.choice({ tool_calls, text_content });
         auto turn = reasoning + body + p.optional(p.literal(TURN_END));
-        if (extract_reasoning && !require_tools) {
+        if (extract_reasoning && !require_tools && !has_response_format) {
             // Reasoning that never closes ends with the output. It is read
             // first: the turn would otherwise refuse it for want of a body.
             auto unclosed = p.literal(THINK_START) + reasoning_text + end;

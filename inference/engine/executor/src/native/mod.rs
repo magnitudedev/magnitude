@@ -47,12 +47,13 @@ pub(crate) use target::{
     NGramKernels,
     NGramOutputKernel, ParallelKernels, PerLayerEntryKernels, PerLayerKernels,
     PostNormKernels, ProgressiveReadoutKernels, ReadoutHeadKernels, ReadoutKernels,
-    KimiKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels,
+    DeltaProductStepKernels, KimiKernels, RecurrentFormKernels, RecurrentKernels,
+    RecurrentStepKernels, RoutedDecodeKernels,
     RoutedKernels,
-    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
-    SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels,
-    MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StreamsEntryKernels,
-    StreamsKernels,
+    CandidateKernels, IndexerKernels, IndexerPreNormKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
+    SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels, SelectionKeyPoolKernel,
+    MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StaticStreamKernels,
+    StreamsEntryKernels, StreamsKernels,
     SublayerOutput, TableConversion,
     TapKernels,
 };
@@ -77,7 +78,9 @@ use crate::{
 use magnitude_kernels::{
     attention_append_k8v4, attention_decode, attention_decode_k8v4, attention_output,
     attention_prefill, attention_prefill_k8v4, attention_project, conditioning_overlay, copy_rows,
-    dense_expand, dense_output, dense_up, draft_rows, embedding_rows, feature_copy,
+    dense_expand, dense_output, dense_up, delta_product_chunk, delta_product_project,
+    delta_product_project_convolved, delta_product_step, delta_product_step_convolved,
+    draft_rows, embedding_rows, feature_copy,
     gated_delta_chunk, gated_delta_project, gated_delta_project_convolved, gated_delta_step,
     gated_delta_step_convolved, import_dense, kimi_delta_chunk, kimi_delta_step, moe_tail,
     per_layer_gate,
@@ -88,8 +91,8 @@ use magnitude_kernels::{
     routed_experts_up, routed_gate_up, routed_group, routed_output, routed_route,
     routed_route_shared, routed_scatter, routed_select, routed_up, sample_rows, shape_rows,
     short_conv_project, short_conv_rows, state_space_chunk, state_space_gate, state_space_step,
-    vision_attention, vision_clamp, vision_gated_convolution, vision_linear, vision_norm,
-    vision_patch_stem, vision_pool, vision_position, widen_rows,
+    vision_attention, vision_clamp, vision_frame, vision_gated_convolution, vision_linear,
+    vision_norm, vision_patch_stem, vision_pool, vision_position, widen_rows,
 };
 use seismic::{BackendName, DType, Device, Element, NativeKernel, Tensor};
 use std::{collections::HashMap, fmt};

@@ -48,7 +48,7 @@
     && SEISMIC_RESULT_0_STRIDE_0 == SEISMIC_DIM_T * SEISMIC_RESULT_0_STRIDE_1)
 
 void routed_experts_up_grids() {
-    routed_expert_grids(uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROWS))),
+    ROUTED_EXPERT_GRIDS(uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ROWS))),
         uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_USED))), uint(SEISMIC_DIM_T), EXPERTS_TM,
         (uint(SEISMIC_DIM_F) + EXPERTS_TN - 1u) / EXPERTS_TN, (uint(SEISMIC_DIM_H) + EXPERTS_TN - 1u) / EXPERTS_TN,
         EXPERTS_CAN_COALESCE, SEISMIC_DIM_X, SEISMIC_PTR(SEISMIC_BUFFER_MAP), SEISMIC_MAP_STRIDE_0,
@@ -85,13 +85,9 @@ void routed_experts_up_rht() {
     const uint f_block = gl_WorkGroupID.x * 2u + half_id;
     const uint n_f_blocks = uint(SEISMIC_DIM_F) >> 8u;
     const bool live = f_block < n_f_blocks;
-    const uint item_u = gl_WorkGroupID.y;
-    const uint tile_u = uint(SEISMIC_DIM_T);
-    const uint block_u = item_u / tile_u;
-    const uint tile_row_u = item_u % tile_u;
-    const uint64_t item = uint64_t(item_u);
-    const uint64_t block = uint64_t(block_u);
-    const uint64_t tile_row = uint64_t(tile_row_u);
+    const uint64_t block = uint64_t(gl_WorkGroupID.y);
+    const uint64_t tile_row = uint64_t(gl_WorkGroupID.z);
+    const uint64_t item = block * SEISMIC_DIM_T + tile_row;
     const int used_blocks = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_USED));
     if (used_blocks <= 0 || block >= uint64_t(used_blocks))
         return;

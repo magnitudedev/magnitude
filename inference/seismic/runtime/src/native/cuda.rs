@@ -243,16 +243,33 @@ pub(super) fn encode(
 /// device addresses `address` names: refused where none of them was
 /// issued.
 ///
+/// For [`super::moves::MoveSubmitMode::IfUnheld`] (`Slots::adopt` Phase 2
+/// copies), atomically checks inside `device.native.order` via non-blocking
+/// [`seismic_cuda::Device::try_drain_host_gated_flights`] that no host-gated
+/// `WAIT_VALUE_32` flight is active before enqueueing `MoveStep::Copy` (so
+/// `AdoptFence` is never trapped behind a parked host gate, while preserving
+/// strict lock order `device.native.order < StackGrowth::memory_gate`).
+/// Ordinary table repoints (`MoveSubmitMode::Normal`, `NoHeldWait`) enqueue
+/// asynchronously without touching `memory_gate`.
+///
 /// # Panics
 /// Where issuing failed after a step was issued (`super::moves::submit`).
-pub(super) fn encode_moves(
+pub(super) fn encode_moves_with(
     device: &seismic_cuda::Device,
     after: &[Arc<dyn DeviceCompletion>],
     steps: &[super::moves::MoveStep<'_>],
+    mode: super::moves::MoveSubmitMode,
     address: impl Fn(&Arc<Allocation>, u64) -> u64,
-) -> Result<Committed, ExecutionError> {
-    use super::moves::MoveStep;
-    let _no_host_gated = device.drain_host_gated_flights();
+) -> Result<Option<Committed>, ExecutionError> {
+    use super::moves::{MoveStep, MoveSubmitMode};
+    let _no_host_gated = match mode {
+        MoveSubmitMode::IfUnheld => match device.try_drain_host_gated_flights() {
+            Some(guard) => Some(guard),
+            None => return Ok(None),
+        },
+        MoveSubmitMode::Normal | MoveSubmitMode::NoHeldWait => None,
+    };
+    let copies_only = !steps.iter().any(|step| matches!(step, MoveStep::Word { .. }));
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)?;
     follow_fences(&mut batch, after)?;
     for (index, step) in steps.iter().enumerate() {
@@ -263,17 +280,45 @@ pub(super) fn encode_moves(
             MoveStep::Word { destination, offset, value } => batch.write_u64(address(destination, offset), value),
         };
         if let Err(error) = issued {
-            assert!(index == 0, "invariant violated: ordered moves failed after {index} of them were issued: {error}");
-            // Only waits on the fill stream were issued: the batch ends
-            // behind them.
-            drop(batch.abandon());
-            return Err(error);
+            if index == 0 {
+                // Only waits on the fill stream were issued: the batch ends
+                // behind them.
+                drop(batch.abandon());
+                return Err(error);
+            }
+            if copies_only {
+                // Phase 2 of `Slots::adopt` copies into unreferenced destination
+                // granules without touching live table pointers. Drain any
+                // already-enqueued copies before returning `Err(error)` so the
+                // caller can safely release destination granules under OOM (#634).
+                match batch.abandon() {
+                    Ok(Some(submission)) => {
+                        if submission.finish().is_err() {
+                            let _ = device.drain();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = device.drain();
+                    }
+                }
+                return Err(error);
+            }
+            panic!("invariant violated: ordered moves failed after {index} of them were issued: {error}");
         }
     }
-    let committed = batch
-        .commit()
-        .unwrap_or_else(|error| panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}"));
-    Ok(Committed::Cuda(committed))
+    let committed = match batch.commit() {
+        Ok(committed) => committed,
+        Err(error) if copies_only => {
+            // `DirectBatch::commit` (`end(true)`) already synchronized the
+            // stream when event recording failed, so no copy remains in flight.
+            return Err(error);
+        }
+        Err(error) => {
+            panic!("invariant violated: ordered moves were issued but their end was not recorded: {error}");
+        }
+    };
+    Ok(Some(Committed::Cuda(committed)))
 }
 
 /// Encode a batch of host-to-device (`cuMemcpyHtoDAsync`) and device-to-device
@@ -592,8 +637,13 @@ fn issue_whole_sequence(
                     &whole_shaped,
                     identity,
                     |graph, update| {
-                        if update == ReplayUpdate::Launches {
-                            bind_whole_sequence(device, graph, list, &runs, encoded)?;
+                        match update {
+                            ReplayUpdate::Launches => {
+                                bind_whole_sequence(device, graph, list, &runs, encoded)?;
+                            }
+                            ReplayUpdate::WordsOnly => {
+                                bind_whole_sequence_mem_ops(graph, list, &runs)?;
+                            }
                         }
                         Ok(())
                     },
@@ -1039,16 +1089,17 @@ fn shaped_whole_sequence(
         launch_bound.extend(super::encoded_words(encoded, run.calls.clone()));
         extend_buffer_bindings(list, run.calls.clone(), &mut launch_bound, &mut push_dep);
     }
+    let mut word_bound = Vec::new();
     for boundary in 0..=list.count() {
         for op in list.cuda_external_ops(boundary) {
-            op.encode_binding_words(&mut launch_bound);
+            op.encode_split_binding_words(&mut launch_bound, &mut word_bound);
         }
     }
 
     Shaped {
         key,
         launch_bound,
-        word_bound: Vec::new(),
+        word_bound,
         deps,
     }
 }
@@ -1203,6 +1254,39 @@ fn bind_whole_sequence(
         ext_idx += 1;
     }
     assert_eq!(node, graph.nodes(), "whole-sequence launches match graph nodes");
+    assert_eq!(ext_idx, graph.external_ops(), "whole-sequence external ops match graph nodes");
+    Ok(())
+}
+
+/// Tier-2 `ReplayUpdate::WordsOnly` fast path for whole-sequence graphs: update
+/// only `BatchMemOp` external-op nodes whose monotonic wait/write words changed,
+/// skipping all kernel and upload node rebinding.
+fn bind_whole_sequence_mem_ops(
+    graph: &mut DirectGraph,
+    list: &impl DispatchList,
+    runs: &[super::PlanRun],
+) -> Result<(), CallError> {
+    let mut ext_idx = 0usize;
+    for run in runs {
+        for index in run.calls.clone() {
+            for op in list.cuda_external_ops(index) {
+                if op.is_batch_mem_op() {
+                    graph
+                        .bind_external_op(ext_idx, op)
+                        .map_err(CallError::Execution)?;
+                }
+                ext_idx += 1;
+            }
+        }
+    }
+    for op in list.cuda_external_ops(list.count()) {
+        if op.is_batch_mem_op() {
+            graph
+                .bind_external_op(ext_idx, op)
+                .map_err(CallError::Execution)?;
+        }
+        ext_idx += 1;
+    }
     assert_eq!(ext_idx, graph.external_ops(), "whole-sequence external ops match graph nodes");
     Ok(())
 }

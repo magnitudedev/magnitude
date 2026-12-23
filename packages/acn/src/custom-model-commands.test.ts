@@ -1,5 +1,5 @@
 import { BunFileSystem } from "@effect/platform-bun"
-import { Effect, Either, Layer, Option, Schema, Stream, SubscriptionRef } from "effect"
+import { Duration, Effect, Either, Fiber, Layer, Option, Schema, Stream, SubscriptionRef } from "effect"
 import { describe, expect, it } from "vitest"
 import type { CustomModelsConfig } from "@magnitudedev/storage"
 import { mkdtempSync, writeFileSync } from "node:fs"
@@ -33,7 +33,7 @@ import {
   type LocalModelsState,
   type ModelId,
 } from "@magnitudedev/acn-protocol"
-import { CustomModelCommands, CustomModelCommandsLive } from "./custom-model-commands"
+import { CustomModelCommands, CustomModelCommandsLive, makeCustomModelCommandsLive } from "./custom-model-commands"
 import { CustomModelReconciler } from "./custom-model-reconciler"
 import { CustomModels, configuredDrafterChoice, localModelsConfiguration } from "./custom-models"
 import { HuggingFaceAccount } from "./hugging-face-account"
@@ -77,6 +77,22 @@ const nativeCandidate = (overrides: Record<string, unknown> = {}) => Schema.deco
   ...overrides,
 })
 
+const fitsQ4KM = {
+  _tag: "Fits",
+  assessmentId: "assessment",
+  profile: { contextLength: 32_768 },
+  served: { contextLength: 32_768 },
+  memory: [{ memoryDomainId: "system", capacityBytes: 200, requiredBytes: 100, remainingBytes: 100 }],
+  memoryBreakdown: { weightsBytes: 100, contextBytes: 0, overheadBytes: 0 },
+  placement: { deviceBytes: 100, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+  residency: {
+    _tag: "Resident",
+    performance: { _tag: "Estimated", samples: [{ contextTokens: 32_768, estimatedTokensPerSecond: 40 }] },
+  },
+  projector: { _tag: "None" },
+  drafter: { _tag: "None" },
+}
+
 const inspection = (onThisComputer?: string) => Schema.decodeUnknownSync(CandidateInspection)({
   source: { _tag: "HuggingFace", repository: "owner/model-GGUF", commit: "c0ffee" },
   displayName: "",
@@ -88,6 +104,7 @@ const inspection = (onThisComputer?: string) => Schema.decodeUnknownSync(Candida
       sizeBytes: 100,
       downloadBytes: 100,
       recommended: true,
+      assessment: fitsQ4KM,
       ...(onThisComputer === undefined ? {} : { onThisComputer }),
     },
     {
@@ -160,6 +177,9 @@ const harness = (options: {
   readonly drafters?: readonly NativeDrafterCandidate[]
   readonly draftersFor?: (request: { readonly other: Option.Option<string> }) => Effect.Effect<DrafterList, unknown>
   readonly contexts?: NativeContextCandidatesResponse
+  readonly contextsFor?: () => Effect.Effect<NativeContextCandidatesResponse>
+  readonly assessments?: SubscriptionRef.SubscriptionRef<{ readonly revision: number; readonly state: unknown }>
+  readonly assessmentWait?: Duration.DurationInput
   readonly downloads?: readonly ModelDownload[]
   readonly customModels?: ReturnType<typeof nativeCustomModel>[]
   readonly explore?: readonly ExploreModelSource[]
@@ -255,7 +275,7 @@ const harness = (options: {
       return options.draftersFor?.(request as { readonly other: Option.Option<string> })
         ?? Effect.succeed(listed(options.drafters ?? [nativeCandidate()]))
     }) as never,
-    contexts: () => Effect.succeed(options.contexts ?? Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
+    contexts: () => options.contextsFor?.() ?? Effect.succeed(options.contexts ?? Schema.decodeUnknownSync(NativeContextCandidatesResponse)({
       nativeLimit: 131_072,
       autoRung: 131_072,
       rungs: [{
@@ -301,7 +321,14 @@ const harness = (options: {
         cancel: (id: string) => Effect.sync(() => { recorded.cancelled.push(id); return {} as ModelDownload }),
         acknowledgeFailure: (id: string) => Effect.sync(() => { recorded.acknowledged.push(id); return {} as ModelDownload }),
       } as never),
-      Layer.succeed(IcnModelAssessments, { get: Effect.succeed({ revision: 1, state: { environmentId: "environment" } }) } as never),
+      Layer.succeed(IcnModelAssessments, (options.assessments !== undefined
+        ? {
+            get: SubscriptionRef.get(options.assessments),
+            changes: options.assessments.changes,
+            initialized: Effect.succeed(true),
+            refresh: Effect.void,
+          }
+        : { get: Effect.succeed({ revision: 1, state: { environmentId: "environment" } }) }) as never),
       Layer.succeed(IcnLocalModels, {
         removeFiles: (modelId: string) => options.removeFilesFailure === undefined
           ? Effect.sync(() => {
@@ -354,7 +381,9 @@ const harness = (options: {
         const commands = yield* CustomModelCommands
         const models = yield* CustomModels
         return yield* use(commands, models)
-      }).pipe(Effect.provide(CustomModelCommandsLive.pipe(Layer.provideMerge(context))))
+      }).pipe(Effect.provide((options.assessmentWait === undefined
+        ? CustomModelCommandsLive
+        : makeCustomModelCommandsLive({ assessmentWait: options.assessmentWait })).pipe(Layer.provideMerge(context))))
     }))
   return { recorded, run, downloadList }
 }
@@ -525,6 +554,28 @@ describe("finding models", () => {
     const transport = harness({ inspectFailure: { _tag: "GeneratedClientTransportError", cause: new Error("refused") } })
     const unreachable = await transport.run((commands) => inspected(commands, "owner/model-GGUF").pipe(Effect.either))
     expect(unreachable._tag === "Left" && unreachable.left).toMatchObject({ _tag: "ModelSourceUnavailable", reason: "ServiceUnreachable", retryable: true })
+
+    const assessmentFailed = harness({
+      inspectFailure: {
+        _tag: "GeneratedClientRemoteError",
+        status: 500,
+        body: {
+          error: {
+            code: "assessment_failed",
+            message: "graph error: block 0 (whole) has no certified layout for topology (Prefill, false, false, Run(Whole), 2)",
+            retryable: true,
+          },
+        },
+      },
+    })
+    const sanitized = await assessmentFailed.run((commands) => inspected(commands, "owner/model-GGUF").pipe(Effect.either))
+    expect(sanitized._tag === "Left" && sanitized.left).toMatchObject({
+      _tag: "ModelSourceUnavailable",
+      reason: "Unavailable",
+      message: "Magnitude couldn't assess this model on this computer.",
+      retryable: true,
+    })
+    expect(sanitized._tag === "Left" && sanitized.left.message).not.toMatch(/certified layout|topology/i)
   })
 
   it("asks to sign in to Hugging Face, or to accept the terms, for a gated repository", async () => {
@@ -555,6 +606,28 @@ describe("finding models", () => {
       message: "Accept this model's terms on Hugging Face, then try again. Some models also need the author's approval.",
     })
     expect(JSON.stringify(terms)).not.toMatch(/HF_TOKEN/)
+  })
+
+  it("surfaces a non-gated Hugging Face refusal message instead of prompting to sign in", async () => {
+    const regionBlocked = "This model is not available in your region."
+    const refused = (signedIn: boolean) => harness({
+      signedIn,
+      inspectFailure: {
+        _tag: "GeneratedClientRemoteError",
+        status: 409,
+        body: { error: { code: "hugging_face_access_refused", message: regionBlocked, retryable: false } },
+      },
+    })
+    for (const signedIn of [false, true]) {
+      const result = await refused(signedIn).run((commands) =>
+        inspected(commands, "meta-models/Muse-Glimmer-1.5-30B-GGUF").pipe(Effect.either))
+      expect(result._tag === "Left" && result.left).toMatchObject({
+        _tag: "ModelSourceUnavailable",
+        reason: "Refused",
+        message: regionBlocked,
+        retryable: false,
+      })
+    }
   })
 
   it("says a repository Hugging Face won't show may be missing, private or gated, for inspect and add", async () => {
@@ -851,6 +924,74 @@ describe("adding models", () => {
     expect(config.added[foundId]).toBeUndefined()
     expect(config.hidden).toEqual([foundId])
     expect(recorded.removedFiles).toEqual([])
+  })
+
+  it("refuses an unassessed version unless forced, and falls back to no drafter on operational Auto drafter failures when forced", async () => {
+    const unassessed = Schema.decodeUnknownSync(CandidateInspection)({
+      source: { _tag: "HuggingFace", repository: "owner/model-GGUF", commit: "c0ffee" },
+      displayName: "",
+      versions: [{
+        label: "Q4_K_M",
+        modelId: "hf:owner/model-GGUF/model-Q4_K_M.gguf",
+        files: [{ path: "model-Q4_K_M.gguf", sizeBytes: 100 }],
+        sizeBytes: 100,
+        downloadBytes: 100,
+        recommended: false,
+      }],
+    })
+    const drafterAssessmentFailure = {
+      _tag: "GeneratedClientRemoteError",
+      status: 500,
+      body: {
+        error: {
+          code: "assessment_failed",
+          message: "graph error: block 0 (whole) has no certified layout for topology (Prefill, false, false, Run(Whole), 2)",
+          retryable: true,
+        },
+      },
+    }
+
+    // Without --force, an unassessed version is refused even with --drafter none.
+    const refused = harness({ config: notYetAdded(), inspect: unassessed })
+    const rejected = await refused.run((commands) => commands.addHuggingFaceModel({
+      repository, revision: Option.none(), version: Option.some("Q4_K_M"), drafter: { _tag: "None" }, force: false,
+    }).pipe(Effect.either))
+    expect(rejected._tag === "Left" && rejected.left).toMatchObject({
+      _tag: "LocalModelMutationFailed",
+      code: "assessment_failed",
+      message: "Magnitude couldn't assess Q4_K_M on this computer. Download it anyway with --force.",
+      retryable: true,
+    })
+    expect(refused.recorded.started).toEqual([])
+
+    // With --force and --drafter auto, an operational drafter assessment failure falls back to no drafter.
+    const forcedAuto = harness({
+      config: notYetAdded(),
+      inspect: unassessed,
+      draftersFor: () => Effect.fail(drafterAssessmentFailure),
+    })
+    const added = await forcedAuto.run((commands) => commands.addHuggingFaceModel({
+      repository, revision: Option.none(), version: Option.some("Q4_K_M"), drafter: { _tag: "Auto" }, force: true,
+    }))
+    expect(added).toMatchObject({ modelId: addedId, version: "Q4_K_M", drafter: Option.none(), outcome: "Started" })
+    expect(forcedAuto.recorded.started).toEqual([startedTarget(addedId)])
+
+    // With --force and an explicit --drafter <ref>, operational drafter failure stays strict (and sanitized).
+    const forcedExplicit = harness({
+      config: notYetAdded(),
+      inspect: unassessed,
+      draftersFor: () => Effect.fail(drafterAssessmentFailure),
+    })
+    const explicitResult = await forcedExplicit.run((commands) => commands.addHuggingFaceModel({
+      repository, revision: Option.none(), version: Option.some("Q4_K_M"),
+      drafter: { _tag: "Reference", reference: drafterReference }, force: true,
+    }).pipe(Effect.either))
+    expect(explicitResult._tag === "Left" && explicitResult.left).toMatchObject({
+      _tag: "ModelSourceUnavailable",
+      reason: "Unavailable",
+      message: "Magnitude couldn't assess this model on this computer.",
+    })
+    expect(forcedExplicit.recorded.started).toEqual([])
   })
 
 })
@@ -1185,7 +1326,7 @@ describe("removal by origin", () => {
     expect(config.hidden).toEqual([])
   })
 
-  it("removes files and refuses hide for a retired model surfaced with Added origin outside config.added", async () => {
+  it("hides and then removes files (clearing hidden) for a retired model surfaced with Added origin outside config.added", async () => {
     const retiredId = ModelIdSchema.make("hf:openbmb/MiniCPM5-1B-GGUF/MiniCPM5-1B-Q4_K_M.gguf")
     const { run, recorded } = harness({
       config: customModelsConfig({ added: {} }),
@@ -1201,11 +1342,12 @@ describe("removal by origin", () => {
       })],
     })
     const result = await run((commands, models) => Effect.gen(function* () {
-      const hideRefusal = yield* commands.hide(retiredId).pipe(Effect.flip)
+      yield* commands.hide(retiredId)
+      const hiddenBeforeRemove = (yield* models.get).hidden
       yield* commands.remove(retiredId)
-      return { hideRefusal, config: yield* models.get }
+      return { hiddenBeforeRemove, config: yield* models.get }
     }))
-    expect(result.hideRefusal).toMatchObject({ code: "managed_model_not_hideable" })
+    expect(result.hiddenBeforeRemove).toEqual([retiredId])
     expect(recorded.removedFiles).toEqual([retiredId])
     expect(result.config.hidden).toEqual([])
   })
@@ -1227,19 +1369,30 @@ describe("removal by origin", () => {
     expect(refused).toMatchObject({ message: "Magnitude is still loading or stopping a model.", retryable: true })
   })
 
-  it("refuses to hide a model added from Hugging Face, and hides a found one", async () => {
-    const { run } = harness()
-    const result = await run((commands, models) => Effect.gen(function* () {
-      const added = yield* commands.hide(addedId).pipe(Effect.flip)
-      yield* commands.hide(foundId)
-      yield* commands.hide(foundId)
-      return { added, hidden: (yield* models.get).hidden }
-    }))
-    expect(result.added).toMatchObject({
-      code: "managed_model_not_hideable",
-      message: `${addedId} was added to Magnitude, so it can't be hidden. Remove it with \`magnitude models rm ${addedId}\` instead.`,
+  it("hides both a model downloaded from Hugging Face and a found one without deleting files", async () => {
+    const { run, recorded } = harness({
+      customModels: [
+        nativeCustomModel({
+          modelId: addedId,
+          origin: { _tag: "Added", repository: "owner/model-GGUF", commit: "c0ffee" },
+          files: [{ path: "/store/model-Q4_K_M.gguf", sizeBytes: 1_000 }],
+        }),
+        nativeCustomModel({ modelId: foundId }),
+      ],
     })
-    expect(result.hidden).toEqual([foundId])
+    const result = await run((commands, models) => Effect.gen(function* () {
+      yield* commands.hide(addedId)
+      yield* commands.hide(addedId)
+      yield* commands.hide(foundId)
+      yield* commands.hide(foundId)
+      const hidden = (yield* models.get).hidden
+      yield* commands.unhide(addedId)
+      return { hidden, afterUnhide: (yield* models.get).hidden, added: (yield* models.get).added }
+    }))
+    expect(result.hidden).toEqual([addedId, foundId])
+    expect(result.afterUnhide).toEqual([foundId])
+    expect(result.added[addedId]).toBeDefined()
+    expect(recorded.removedFiles).toEqual([])
   })
 
   it("unhides a hidden model", async () => {
@@ -1675,7 +1828,7 @@ describe("Explore models found elsewhere", () => {
   const owned = HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf")
   const cachePath = "/nonexistent-home/.cache/huggingface/hub/models--o--r/snapshots/c/m.gguf"
 
-  it("hides an Explore model found externally by its canonical ID, refuses one Magnitude owns, and unhides by alias", async () => {
+  it("hides both externally found and Magnitude-downloaded Explore models, and unhides by canonical ID or alias", async () => {
     const alias = "qwen3.6-35b-a3b:gguf:q4"
     const { run } = harness({
       exploreRows: [
@@ -1685,18 +1838,18 @@ describe("Explore models found elsewhere", () => {
     })
     const result = await run((commands, models) => Effect.gen(function* () {
       yield* commands.hide(external)
-      const refused = yield* commands.hide(owned).pipe(Effect.flip)
+      yield* commands.hide(owned)
       const hidden = (yield* models.get).hidden
       yield* commands.unhide(external)
+      yield* commands.unhide(owned)
       const afterUnhide = (yield* models.get).hidden
       yield* commands.hide(external)
       yield* commands.unhide(alias as ModelId)
-      return { refused, hidden, afterUnhide, afterAliasUnhide: (yield* models.get).hidden }
+      return { hidden, afterUnhide, afterAliasUnhide: (yield* models.get).hidden }
     }))
-    expect(result.hidden).toEqual([external])
-    expect(result.afterAliasUnhide).toEqual([])
-    expect(result.refused).toMatchObject({ code: "managed_model_not_hideable" })
+    expect(result.hidden).toEqual([external, owned])
     expect(result.afterUnhide).toEqual([])
+    expect(result.afterAliasUnhide).toEqual([])
   })
 
   it("hides an already hidden found Explore model again without change, and unhides it", async () => {
@@ -1908,6 +2061,227 @@ describe("context candidates", () => {
     const { run } = harness({ contexts: response })
     const result = await run((commands) => commands.setModelContext(foundId, { _tag: "Fixed", tokens: 65_536 }))
     expect(result).toEqual({ context: { _tag: "Fixed", tokens: 65_536 } })
+  })
+
+  it("accepts exact decimal context rungs and reports copy-pasteable options on mismatch (#589)", async () => {
+    const response = nativeContexts({
+      nativeLimit: 131_000,
+      autoRung: 131_000,
+      rungs: [
+        {
+          tokens: 131_000,
+          isNative: true,
+          fits: true,
+          memoryBytes: 8 * 1024 ** 3,
+          placement: { deviceBytes: 8 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 131_000, estimatedTokensPerSecond: 45 }] },
+          },
+        },
+        {
+          tokens: 65_536,
+          isNative: false,
+          fits: true,
+          memoryBytes: 6 * 1024 ** 3,
+          placement: { deviceBytes: 6 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 65_536, estimatedTokensPerSecond: 50 }] },
+          },
+        },
+      ],
+    })
+    const { run } = harness({ contexts: response })
+
+    const accepted = await run((commands) => commands.setModelContext(foundId, { _tag: "Fixed", tokens: 131_000 }))
+    expect(accepted).toEqual({ context: { _tag: "Fixed", tokens: 131_000 } })
+
+    const rejected = await run((commands) => Effect.flip(commands.setModelContext(foundId, { _tag: "Fixed", tokens: 134_144 })))
+    expect(rejected).toMatchObject({
+      _tag: "LocalModelMutationFailed",
+      code: "invalid_context_rung",
+      message: "Choose one of the available context sizes for this model: 131000, 64k.",
+    })
+  })
+
+  it("waits for pending hardware measurement before refusing a fixed context rung (#620)", async () => {
+    const unmeasured = nativeContexts({
+      nativeLimit: 262_144,
+      autoRung: 131_072,
+      rungs: [
+        {
+          tokens: 262_144,
+          isNative: true,
+          fits: false,
+          shortfallBytes: 2 * 1024 ** 3,
+          memoryBytes: 98 * 1024 ** 3,
+        },
+        {
+          tokens: 131_072,
+          isNative: false,
+          fits: true,
+          memoryBytes: 80 * 1024 ** 3,
+          placement: { deviceBytes: 80 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: { _tag: "Resident", performance: { _tag: "Pending" } },
+        },
+      ],
+    })
+    const measured = nativeContexts({
+      nativeLimit: 262_144,
+      autoRung: 262_144,
+      rungs: [
+        {
+          tokens: 262_144,
+          isNative: true,
+          fits: true,
+          memoryBytes: 90 * 1024 ** 3,
+          placement: { deviceBytes: 90 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+          residency: {
+            _tag: "Resident",
+            performance: { _tag: "Estimated", samples: [{ contextTokens: 262_144, estimatedTokensPerSecond: 40 }] },
+          },
+        },
+      ],
+    })
+    let settled = false
+    let contextCalls = 0
+    const assessments = Effect.runSync(SubscriptionRef.make<{ readonly revision: number; readonly state: unknown }>({
+      revision: 1,
+      state: {
+        environmentId: "env-pending",
+        measurement: { _tag: "Measuring", progress: Option.none() },
+        models: { _tag: "Available", entries: [{ subject: { modelId: foundId }, state: { _tag: "Assessing" } }] },
+      },
+    }))
+    const { run } = harness({
+      assessments,
+      contextsFor: () => Effect.sync(() => {
+        contextCalls += 1
+        return settled ? measured : unmeasured
+      }),
+    })
+
+    const result = await run((commands) => Effect.gen(function* () {
+      const fiber = yield* commands.setModelContext(foundId, { _tag: "Fixed", tokens: 262_144 }).pipe(Effect.fork)
+      yield* Effect.sleep("15 millis")
+      settled = true
+      yield* SubscriptionRef.set(assessments, {
+        revision: 2,
+        state: {
+          environmentId: "env-measured",
+          measurement: { _tag: "Measured" },
+          models: { _tag: "Available", entries: [{ subject: { modelId: foundId }, state: { _tag: "Assessed", profiles: [] } }] },
+        },
+      })
+      return yield* Fiber.join(fiber)
+    }))
+    expect(result).toEqual({ context: { _tag: "Fixed", tokens: 262_144 } })
+    expect(contextCalls).toBe(2)
+  })
+
+  it("refuses a fixed context rung as context_does_not_fit once pending assessment settles and it still does not fit (#620)", async () => {
+    const doesNotFit = nativeContexts({
+      nativeLimit: 262_144,
+      autoRung: 131_072,
+      rungs: [{
+        tokens: 262_144,
+        isNative: true,
+        fits: false,
+        shortfallBytes: 8 * 1024 ** 3,
+        memoryBytes: 104 * 1024 ** 3,
+      }],
+    })
+    const assessments = Effect.runSync(SubscriptionRef.make<{ readonly revision: number; readonly state: unknown }>({
+      revision: 1,
+      state: {
+        environmentId: "env-measured",
+        measurement: { _tag: "Measured" },
+        models: { _tag: "Available", entries: [{ subject: { modelId: foundId }, state: { _tag: "Assessing" } }] },
+      },
+    }))
+    const { run } = harness({ assessments, contexts: doesNotFit })
+
+    const error = await run((commands) => Effect.gen(function* () {
+      const fiber = yield* Effect.flip(commands.setModelContext(foundId, { _tag: "Fixed", tokens: 262_144 })).pipe(Effect.fork)
+      yield* Effect.sleep("15 millis")
+      yield* SubscriptionRef.set(assessments, {
+        revision: 2,
+        state: {
+          environmentId: "env-measured",
+          measurement: { _tag: "Measured" },
+          models: { _tag: "Available", entries: [{ subject: { modelId: foundId }, state: { _tag: "Assessed", profiles: [] } }] },
+        },
+      })
+      return yield* Fiber.join(fiber)
+    }))
+    expect(error).toMatchObject({
+      _tag: "LocalModelMutationFailed",
+      code: "context_does_not_fit",
+      message: "That context size needs more memory than this computer can provide.",
+      retryable: false,
+    })
+  })
+
+  it("accepts a fitting fixed context immediately without waiting while hardware measurement is pending (#620)", async () => {
+    const fitsAt64k = nativeContexts({
+      nativeLimit: 262_144,
+      autoRung: 65_536,
+      rungs: [{
+        tokens: 65_536,
+        isNative: false,
+        fits: true,
+        memoryBytes: 60 * 1024 ** 3,
+        placement: { deviceBytes: 60 * 1024 ** 3, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
+        residency: { _tag: "Resident", performance: { _tag: "Pending" } },
+      }],
+    })
+    const assessments = Effect.runSync(SubscriptionRef.make<{ readonly revision: number; readonly state: unknown }>({
+      revision: 1,
+      state: {
+        environmentId: "env-pending",
+        measurement: { _tag: "Measuring", progress: Option.none() },
+        models: { _tag: "Pending", sourceRevision: 1 },
+      },
+    }))
+    const { run } = harness({ assessments, contexts: fitsAt64k })
+    const result = await run((commands) => commands.setModelContext(foundId, { _tag: "Fixed", tokens: 65_536 }))
+    expect(result).toEqual({ context: { _tag: "Fixed", tokens: 65_536 } })
+  })
+
+  it("fails with retryable assessment_pending instead of context_does_not_fit when pending assessment times out (#620)", async () => {
+    const unmeasured = nativeContexts({
+      nativeLimit: 262_144,
+      autoRung: 131_072,
+      rungs: [{
+        tokens: 262_144,
+        isNative: true,
+        fits: false,
+        shortfallBytes: 2 * 1024 ** 3,
+        memoryBytes: 98 * 1024 ** 3,
+      }],
+    })
+    const assessments = Effect.runSync(SubscriptionRef.make<{ readonly revision: number; readonly state: unknown }>({
+      revision: 1,
+      state: {
+        environmentId: "env-pending",
+        measurement: { _tag: "Measuring", progress: Option.none() },
+        models: { _tag: "Pending", sourceRevision: 1 },
+      },
+    }))
+    const { run } = harness({
+      assessments,
+      contexts: unmeasured,
+      assessmentWait: "25 millis",
+    })
+
+    const error = await run((commands) => Effect.flip(commands.setModelContext(foundId, { _tag: "Fixed", tokens: 262_144 })))
+    expect(error).toMatchObject({
+      _tag: "LocalModelMutationFailed",
+      code: "assessment_pending",
+      message: `${foundId} is still being assessed for this computer. Try again once assessment finishes.`,
+      retryable: true,
+    })
   })
 })
 

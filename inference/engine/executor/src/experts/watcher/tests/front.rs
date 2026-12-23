@@ -487,3 +487,256 @@ fn derive_retains_unbegun_read_and_refuses_second_speculative_issue_when_window_
         "genuine due/demand read for expert 6 must still proceed and land"
     );
 }
+
+/// Regression test for Issue #657: on boundary-parked backends (`parks.kept()`,
+/// Vulkan/RADV), `Prefetch::read_rings` must NOT poll `BankPart::Front`
+/// mid-dispatch before `DecodeFront` completes its visibility boundary
+/// (`Parks::decode_front_visible`).
+///
+/// Reproduces the exact RADV cross-cache-line torn-read hazard:
+/// - Step 1 had row 5 as a front row and completed `DecodeFront` at layer 1.
+/// - Step 2 is a hybrid `(1 + 5 + 1)` pass where row 5 is an acceptable row
+///   and row 6 is a front row.
+/// - While step 2's `DecodeFront` at layer 1 is still in flight
+///   (`decode_front_visible(1) == step 1 < step 2`), cache line 0
+///   (`RING_SEQUENCE = step 2`, `RING_COUNT`, `RING_GUESSES` with row 6
+///   `Chained` and row 5 `0`) becomes host-visible before cache line 1+
+///   (`entries[1].HINT_ROW`, still holding stale row 5 from step 1).
+/// - Without the boundary-parked visibility gate, `Prefetch::name` panics at
+///   `prefetch.rs:1930`: `step <seq>'s front ring at layer 1 names row 5, an acceptable row`.
+/// - With the gate, `rings()` withholds reading step 2's uncommitted ring and
+///   preserves `seen[1]`, then reads step 2 cleanly once `DecodeFront` finishes
+///   and advances `decode_front_visible(1)` to step 2.
+#[test]
+fn boundary_parked_front_ring_withholds_uncommitted_torn_write_and_reads_once_visible() {
+    use crate::experts::watcher::steps::{AheadOf, low_word};
+
+    let harness = layered("issue-657-boundary-front-ring", EXPERTS, 12, 2, 4 + 4);
+    harness.demand_step(4);
+    harness.staging_free();
+    harness.tier_ready();
+
+    // Hold residency across the test so background `expert-requests` does not
+    // race with our deterministic `state.rings(...)` calls.
+    let shared = harness.watcher.shared.clone();
+    shared.parks.set_kept_for_test(true);
+
+    // Step 1: pure front pass of depth 5 (row 0 = exact, rows 1..=5 = front).
+    let step1_rows = [
+        row(1000, None),
+        row(1001, Some(AheadOf::new(1, 0, 0))),
+        row(1002, Some(AheadOf::new(1, 0, 1))),
+        row(1003, Some(AheadOf::new(1, 0, 2))),
+        row(1004, Some(AheadOf::new(1, 0, 3))),
+        row(1005, Some(AheadOf::new(1, 0, 4))),
+    ];
+    let step1 = harness.begun().decoding(step1_rows.into_iter(), 0);
+    assert_eq!(step1.front() & (1 << 5), 1 << 5);
+    let ring = &harness.layers[1].6;
+    for (idx, expert) in [5i32, 6].into_iter().enumerate() {
+        let entry = constants::HINT_ENTRY(idx as u64) as usize;
+        ring.store(entry + constants::HINT_EXPERT as usize, expert);
+        ring.store(entry + constants::HINT_RANK as usize, 0);
+        ring.store(entry + constants::HINT_ROW as usize, 5);
+        ring.store(entry + constants::HINT_WEIGHT as usize, 0);
+    }
+    ring.store(constants::RING_COUNT as usize, 2);
+    ring.store(constants::RING_GUESSES as usize, guesses(&step1));
+    ring.store(constants::RING_SEQUENCE as usize, low_word(step1.sequence()));
+    shared.parks.mark_decode_front_visible(0, step1.sequence());
+    shared.parks.mark_decode_front_visible(1, step1.sequence());
+
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        let served = vec![0; state.core.layers.len()];
+        let _ = state.rings(&shared, &served, false, None);
+    }
+    harness.route_at(&step1, 0, &[]);
+    harness.route_at(&step1, 1, &[]);
+    step1.complete().unwrap();
+
+    // Step 2: hybrid (1 + 5 + 1) verify+front pass: rows 1..=5 are acceptable, row 6 is front.
+    let step2_rows = [
+        row(1006, None),
+        row(1007, Some(AheadOf::new(1, 5, 0))),
+        row(1008, Some(AheadOf::new(1, 5, 1))),
+        row(1009, Some(AheadOf::new(1, 5, 2))),
+        row(1010, Some(AheadOf::new(1, 5, 3))),
+        row(1011, Some(AheadOf::new(1, 5, 4))),
+        row(1012, Some(AheadOf::new(1, 5, 5))),
+    ];
+    let step2 = harness.begun().decoding(step2_rows.into_iter(), 0);
+    assert_eq!(step2.front(), 1 << 6);
+
+    // Hold residency across the torn-write simulation so the background
+    // `expert-requests` thread cannot race with our deterministic `rings()` call.
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        // Simulate mid-dispatch cross-cache-line skew while DecodeFront(1, step2)
+        // is still in flight (`decode_front_visible(1)` is still `step1`):
+        // - entry 0 (cache line 0) and header (`RING_SEQUENCE = step2`, `RING_COUNT = 2`,
+        //   `RING_GUESSES` with row 6 Chained, row 5 = 0) are already visible;
+        // - entry 1 (cache line 1+) still holds stale `HINT_ROW = 5` from step 1!
+        let e0 = constants::HINT_ENTRY(0) as usize;
+        ring.store(e0 + constants::HINT_EXPERT as usize, 5);
+        ring.store(e0 + constants::HINT_RANK as usize, 0);
+        ring.store(e0 + constants::HINT_ROW as usize, 6);
+        ring.store(e0 + constants::HINT_WEIGHT as usize, 0);
+        ring.store(constants::RING_COUNT as usize, 2);
+        ring.store(constants::RING_GUESSES as usize, guesses(&step2));
+        ring.store(constants::RING_SEQUENCE as usize, low_word(step2.sequence()));
+
+        // Before our fix, this panics at prefetch.rs:1930:
+        // "step <step2>'s front ring at layer 1 names row 5, an acceptable row".
+        let served = vec![0; state.core.layers.len()];
+        let _ = state.rings(&shared, &served, false, None);
+        assert_ne!(
+            state.prefetch.front_read(1),
+            low_word(step2.sequence()),
+            "uncommitted mid-flight front ring must not advance seen[1]"
+        );
+
+        // Now DecodeFront(1, step2) finishes: entry 1 lands with row 6 and the
+        // completion boundary advances `decode_front_visible(1)` to `step2`.
+        let e1 = constants::HINT_ENTRY(1) as usize;
+        ring.store(e1 + constants::HINT_EXPERT as usize, 6);
+        ring.store(e1 + constants::HINT_RANK as usize, 0);
+        ring.store(e1 + constants::HINT_ROW as usize, 6);
+        ring.store(e1 + constants::HINT_WEIGHT as usize, 0);
+        shared.parks.mark_decode_front_visible(0, step2.sequence());
+        shared.parks.mark_decode_front_visible(1, step2.sequence());
+
+        let _ = state.rings(&shared, &served, false, None);
+        assert_eq!(
+            state.prefetch.front_read(1),
+            low_word(step2.sequence()),
+            "committed front ring must be read once DecodeFront(1, step2) is visible"
+        );
+    }
+
+    harness.route_at(&step2, 0, &[]);
+    harness.route_at(&step2, 1, &[]);
+    step2.complete().unwrap();
+}
+
+/// Regression test for `Residency::rings` + `learn_told`: when `resizing.is_pending()`
+/// blocks `learn_told()` from draining `Told::Began`, `rings()` must not resolve
+/// newly read front rings against a ledger that has not yet learned that step
+/// (which would panic at `prefetch.rs:1928`: "which is no ahead row").
+#[test]
+fn rings_does_not_resolve_unlearned_step_while_resizing_blocks_learn_told() {
+    use crate::experts::watcher::steps::low_word;
+
+    let harness = layered("rings-resizing-unlearned", EXPERTS, 12, 2, 4 + 4);
+    harness.demand_step(4);
+    harness.staging_free();
+    harness.tier_ready();
+
+    let shared = harness.watcher.shared.clone();
+    // Hold residency lock so the background `expert-requests` thread does not
+    // drain `Told::Began` before we simulate a pending resize.
+    let mut state = residency::lock(&harness.watcher.state);
+    let step = harness.two_row_step();
+    harness.front_at(&step, 0, &[5]);
+
+    // Mark a resize pending so `learn_told()` exits early without draining `Told::Began`.
+    shared.resizing.set_pending_for_test(true);
+    let served = vec![0; state.core.layers.len()];
+    let _ = state.rings(&shared, &served, false, None);
+    assert_ne!(
+        state.prefetch.front_read(0),
+        low_word(step.sequence()),
+        "ring must not be consumed while resizing blocks learn_told"
+    );
+
+    // Clear pending resize: next `rings()` drains `Told::Began` and resolves cleanly.
+    shared.resizing.set_pending_for_test(false);
+    let _ = state.rings(&shared, &served, false, None);
+    assert_eq!(
+        state.prefetch.front_read(0),
+        low_word(step.sequence()),
+        "ring must be resolved once learn_told drains Told::Began"
+    );
+    drop(state);
+
+    harness.route_at(&step, 0, &[]);
+    harness.route_at(&step, 1, &[]);
+    step.complete().unwrap();
+}
+
+/// Regression test for pipelined backward-reordering on boundary-parked
+/// backends (`parks.kept()`, Vulkan): if step 1 completed `DecodeFront(1)` but
+/// was not yet read when pipelined step 2 already passed layer 0
+/// (`decode_front_visible(0) == step 2 > step 1`), step 2 may already be
+/// overwriting `streamed.front[1]` entries before `RING_SEQUENCE = 0` reaches
+/// host RAM. `read_rings` must withhold reading step 1's non-quiescent ring
+/// and wait for step 2's `DecodeFront(1)` completion boundary instead.
+#[test]
+fn boundary_parked_front_ring_withholds_stale_step_once_next_step_reaches_layer() {
+    use crate::experts::watcher::steps::{AheadOf, low_word};
+
+    let harness = layered("issue-657-pipelined-overwrite", EXPERTS, 12, 2, 4 + 4);
+    harness.demand_step(4);
+    harness.staging_free();
+    harness.tier_ready();
+
+    let shared = harness.watcher.shared.clone();
+    shared.parks.set_kept_for_test(true);
+
+    let mut state = residency::lock(&harness.watcher.state);
+    // Step 1: 2-row front pass (row 0 = exact, row 1 = front).
+    let step1 = harness.two_row_step();
+    // Step 2 (pipelined behind step 1): 4-row front pass (row 0 = exact, rows 1..=3 = front).
+    let step2_rows = [
+        row(1010, None),
+        row(1011, Some(AheadOf::new(1, 0, 0))),
+        row(1012, Some(AheadOf::new(1, 0, 1))),
+        row(1013, Some(AheadOf::new(1, 0, 2))),
+    ];
+    let step2 = harness.begun().decoding(step2_rows.into_iter(), 0);
+
+    // Step 1 completed layer 1, and step 2 has ALREADY completed layer 0 and
+    // entered layer 1 (overwriting entry 0 with step 2's row 3 — out of bounds
+    // for step 1's 2-row launch! — while cache line 0 still shows RING_SEQUENCE = step 1).
+    shared.parks.mark_decode_front_visible(0, step2.sequence());
+    shared.parks.mark_decode_front_visible(1, step1.sequence());
+    let ring = &harness.layers[1].6;
+    let e0 = constants::HINT_ENTRY(0) as usize;
+    ring.store(e0 + constants::HINT_EXPERT as usize, 5);
+    ring.store(e0 + constants::HINT_RANK as usize, 0);
+    ring.store(e0 + constants::HINT_ROW as usize, 3);
+    ring.store(e0 + constants::HINT_WEIGHT as usize, 0);
+    ring.store(constants::RING_COUNT as usize, 1);
+    ring.store(constants::RING_GUESSES as usize, guesses(&step1));
+    ring.store(constants::RING_SEQUENCE as usize, low_word(step1.sequence()));
+
+    let served = vec![0; state.core.layers.len()];
+    // Must NOT read step 1 while step 2 has already passed layer 0 (would panic
+    // in Ledger::row because row 3 is past step 1's 2 rows!).
+    let _ = state.rings(&shared, &served, false, None);
+    assert_eq!(
+        state.prefetch.front_read(1),
+        0,
+        "non-quiescent layer 1 ring must be withheld once step 2 passed layer 0"
+    );
+
+    // Step 2 completes DecodeFront(1): now layer 1 is quiescent for step 2.
+    ring.store(constants::RING_GUESSES as usize, guesses(&step2));
+    ring.store(constants::RING_SEQUENCE as usize, low_word(step2.sequence()));
+    shared.parks.mark_decode_front_visible(1, step2.sequence());
+
+    let _ = state.rings(&shared, &served, false, None);
+    assert_eq!(
+        state.prefetch.front_read(1),
+        low_word(step2.sequence()),
+        "layer 1 ring must be read cleanly once step 2 completes DecodeFront(1)"
+    );
+    drop(state);
+
+    harness.route_at(&step1, 0, &[]);
+    harness.route_at(&step1, 1, &[]);
+    step1.complete().unwrap();
+    harness.route_at(&step2, 0, &[]);
+    harness.route_at(&step2, 1, &[]);
+    step2.complete().unwrap();
+}

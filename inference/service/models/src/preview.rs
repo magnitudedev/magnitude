@@ -27,7 +27,8 @@ use crate::candidate_files::RecognizedArchitectures;
 use crate::catalog::write_header_file;
 use crate::developers::DeveloperEvidence;
 use crate::hugging_face::{
-    error_chain, is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
+    HubAccessRefusal, classify_hub_response_refusal, error_chain, hub_forbidden_message,
+    is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
 };
 use crate::identity::content_id;
 use crate::inventory::{ManagedModelStore, build_model, now};
@@ -47,9 +48,9 @@ const HUB_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 /// How long inspecting a result's repository for its recommended version may take before the
 /// result is shown without one.
 const RECOMMENDATION_TIMEOUT: Duration = Duration::from_secs(30);
-/// Repository checks run at once, whoever asks: more only slow each one down, and every check
-/// waiting its turn would spend its time limit waiting.
-const CONCURRENT_CHECKS: usize = 6;
+/// Repository checks run at once, whoever asks: matches active Explore concurrency (4) so
+/// background checks stay responsive without fanning out dozens of concurrent quant pipelines.
+const CONCURRENT_CHECKS: usize = 4;
 /// Times a check is run again after Hugging Face's rate limit cut it short, each once the limit's
 /// pause has passed.
 const RATE_LIMITED_CHECK_RETRIES: usize = 2;
@@ -260,6 +261,7 @@ impl HuggingFaceDiscovery {
             repository: Some(&request.repository),
             base_repositories: &base_repositories,
             variant_of: variant_of.as_ref(),
+            architecture: architecture.as_deref().or(request.architecture.as_deref()),
         });
         let mut recommended = None;
         if unsupported.is_empty() {
@@ -292,9 +294,11 @@ impl HuggingFaceDiscovery {
         &self,
         request: &HuggingFaceRepositoryCheckRequest,
     ) -> crate::search_shape::SearchRecommendation {
-        let inspect = self
-            .recommendations
-            .recommended_version(request.repository.clone(), request.commit.clone());
+        let inspect = self.recommendations.recommended_version(
+            request.repository.clone(),
+            request.commit.clone(),
+            request.background,
+        );
         tokio::time::timeout(RECOMMENDATION_TIMEOUT, inspect)
             .await
             .map_err(|_| {
@@ -514,6 +518,25 @@ pub struct PreparedPreviewHeader {
     pub digest: String,
 }
 
+/// One remote GGUF component's virtual header metadata, backed directly by the content-addressed
+/// header cache without materializing temporary files in `.work`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualPreviewHeader {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub digest: String,
+}
+
+/// Header-cache-backed assessment material for a Hugging Face repository snapshot selection,
+/// requiring zero temporary `.work` files or sparse file writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualPreviewHeaders {
+    pub repository: String,
+    pub commit: String,
+    pub target_shards: Vec<VirtualPreviewHeader>,
+    pub projector: Option<VirtualPreviewHeader>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedArtifact {
     repository: String,
@@ -598,8 +621,19 @@ impl HubSearchModel {
                     .filter(|path| valid_gguf_path(path)),
             )
         });
+        let base = self
+            .base_models
+            .as_ref()
+            .and_then(crate::lineage::hub_base_model);
+        let base_repositories = base
+            .as_ref()
+            .map(|entry| entry.repository.clone())
+            .into_iter()
+            .collect::<Vec<_>>();
         let developer = crate::model_developers().resolve(DeveloperEvidence {
             repository: Some(&self.id),
+            base_repositories: &base_repositories,
+            architecture: architecture.as_deref(),
             ..DeveloperEvidence::default()
         });
         Some(HuggingFaceModelSearchResult {
@@ -614,10 +648,7 @@ impl HubSearchModel {
             architecture,
             developer,
             version_count,
-            base: self
-                .base_models
-                .as_ref()
-                .and_then(crate::lineage::hub_base_model),
+            base,
         })
     }
 }
@@ -777,7 +808,7 @@ async fn fetch_hub_model(
 ) -> Result<HubModelFetch, InventoryError> {
     let url =
         revision_metadata_url(endpoint, repository, revision).map_err(InventoryError::Internal)?;
-    let (response, _) = send_with_credential_fallback(token, || {
+    let (response, credentialed) = send_with_credential_fallback(token, || {
         let request = http.get(url.clone()).query(&[("blobs", "true")]);
         match etag {
             Some(etag) => request.header(IF_NONE_MATCH, etag),
@@ -793,6 +824,9 @@ async fn fetch_hub_model(
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::NOT_FOUND
     ) {
         return Err(hub_repository_not_found());
+    }
+    if let Some(refusal) = classify_hub_response_refusal(&response, credentialed) {
+        return Err(hub_refusal_error(refusal));
     }
     if !response.status().is_success() {
         return Err(InventoryError::Upstream(format!(
@@ -1188,6 +1222,79 @@ impl ManagedModelStore {
                     .write_index(ModelIndexKind::Artifact, &evidence, &artifact);
                 artifact
             }
+        })
+    }
+
+    /// Ensures every header named by `source` in `snapshot` is stored in the deduplicated header
+    /// cache and returns virtual component metadata without materializing `.work` sparse files or
+    /// running local file inspection.
+    pub async fn prepare_preview_headers_from_repository_snapshot(
+        &self,
+        source: &ModelPreviewSource,
+        snapshot: &HuggingFaceRepositorySnapshot,
+    ) -> Result<VirtualPreviewHeaders, InventoryError> {
+        validate_source(source)?;
+        if snapshot.repository != source.repository || snapshot.commit != source.revision {
+            return Err(InventoryError::Integrity(
+                "repository snapshot does not match the preview source".to_owned(),
+            ));
+        }
+        let selected = select_repository_snapshot_components(&snapshot.gguf_files, source)?;
+        let fetched = futures_util::stream::iter(selected.into_iter().enumerate())
+            .map(|(index, component)| async move {
+                let file = HuggingFaceRepositoryFile {
+                    path: component.path.clone(),
+                    size_bytes: component.size_bytes,
+                    content: component.content.clone(),
+                };
+                let digest = self
+                    .ensure_hugging_face_gguf_header(&source.repository, &snapshot.commit, &file)
+                    .await?;
+                Ok::<_, InventoryError>((
+                    index,
+                    component.role,
+                    VirtualPreviewHeader {
+                        path: component.path,
+                        size_bytes: component.size_bytes,
+                        digest,
+                    },
+                ))
+            })
+            .buffer_unordered(6)
+            .collect::<Vec<_>>()
+            .await;
+        let mut components = fetched
+            .into_iter()
+            .collect::<Result<Vec<_>, InventoryError>>()?;
+        components.sort_by_key(|(index, _, _)| *index);
+        let mut target_shards = Vec::new();
+        let mut projector = None;
+        for (_, role, header) in components {
+            match role {
+                ComponentRole::Weights | ComponentRole::Shard | ComponentRole::Draft => {
+                    target_shards.push(header);
+                }
+                ComponentRole::Projector => {
+                    if projector.is_some() {
+                        return Err(InventoryError::InvalidRequest(
+                            "model resolves more than one projector".to_owned(),
+                        ));
+                    }
+                    projector = Some(header);
+                }
+                ComponentRole::Mtp | ComponentRole::Auxiliary => {}
+            }
+        }
+        if target_shards.is_empty() {
+            return Err(InventoryError::NotReady(
+                "model has no runnable weights".to_owned(),
+            ));
+        }
+        Ok(VirtualPreviewHeaders {
+            repository: source.repository.clone(),
+            commit: snapshot.commit.clone(),
+            target_shards,
+            projector,
         })
     }
 
@@ -1924,11 +2031,8 @@ impl<'a> RemoteRanges<'a> {
             self.http.get(url.clone()).header(RANGE, &range)
         })
         .await?;
-        match response.status() {
-            reqwest::StatusCode::UNAUTHORIZED => return Err(hub_sign_in_required()),
-            reqwest::StatusCode::FORBIDDEN if credentialed => return Err(hub_terms_required()),
-            reqwest::StatusCode::FORBIDDEN => return Err(hub_sign_in_required()),
-            _ => {}
+        if let Some(refusal) = classify_hub_response_refusal(&response, credentialed) {
+            return Err(hub_refusal_error(refusal));
         }
         if !response.status().is_success() {
             return Err(InventoryError::Upstream(format!(
@@ -2081,7 +2185,7 @@ fn valid_content_range(
 }
 
 /// A gated or private repository's files refused with 401: no token was presented, or the Hub
-/// rejected it even after the anonymous retry. A 403 without a token means the same.
+/// rejected it even after the anonymous retry. A `GatedRepo` 403 without a token means the same.
 pub(crate) fn hub_sign_in_required() -> InventoryError {
     InventoryError::ModelOperation {
         code: "hugging_face_sign_in_required".to_owned(),
@@ -2090,14 +2194,32 @@ pub(crate) fn hub_sign_in_required() -> InventoryError {
     }
 }
 
-/// A gated repository's files refused with 403 to a presented token: the account is signed in
-/// but hasn't accepted the repository's terms or hasn't been granted access (the Hub answers
-/// `X-Error-Code: GatedRepo`).
+/// A gated repository's files refused with 403 (`X-Error-Code: GatedRepo`) to a presented token:
+/// the account is signed in but hasn't accepted the repository's terms or hasn't been granted
+/// access.
 pub(crate) fn hub_terms_required() -> InventoryError {
     InventoryError::ModelOperation {
         code: "hugging_face_terms_required".to_owned(),
         message: "Accept this model's terms on Hugging Face, then try again. Some models also need the author's approval.".to_owned(),
         retryable: false,
+    }
+}
+
+/// A non-gated HTTP 403 refusal from Hugging Face (for example, a regional block carrying
+/// `x-error-message: This model is not available in your region.`).
+pub(crate) fn hub_access_refused(reason: Option<String>) -> InventoryError {
+    InventoryError::ModelOperation {
+        code: "hugging_face_access_refused".to_owned(),
+        message: hub_forbidden_message(reason.as_deref()),
+        retryable: false,
+    }
+}
+
+pub(crate) fn hub_refusal_error(refusal: HubAccessRefusal) -> InventoryError {
+    match refusal {
+        HubAccessRefusal::SignInRequired => hub_sign_in_required(),
+        HubAccessRefusal::TermsRequired => hub_terms_required(),
+        HubAccessRefusal::Forbidden { reason } => hub_access_refused(reason),
     }
 }
 
@@ -2314,6 +2436,39 @@ impl CachedRemoteHeader {
 }
 
 impl ManagedModelStore {
+    /// Ensures the header of one file of an immutable repository snapshot is in the deduplicated
+    /// header cache and returns its sha256 digest without reassembling the full header bytes on a
+    /// cache hit.
+    pub async fn ensure_hugging_face_gguf_header(
+        &self,
+        repository: &str,
+        commit: &str,
+        file: &HuggingFaceRepositoryFile,
+    ) -> Result<String, InventoryError> {
+        let store = self.clone();
+        let repo = repository.to_owned();
+        let rev = commit.to_owned();
+        let cached_file = file.clone();
+        let cached = magnitude_service_utils::blocking::run(move || {
+            match store.cached_hugging_face_header(&repo, &rev, &cached_file) {
+                Some(CachedRemoteHeader::Unreadable { detail, .. }) => {
+                    Some(Err(InventoryError::Integrity(detail)))
+                }
+                Some(CachedRemoteHeader::Read { digest }) if store.cache.has_header(&digest) => {
+                    Some(Ok(digest))
+                }
+                _ => None,
+            }
+        })
+        .await;
+        if let Some(result) = cached {
+            return result;
+        }
+        self.hugging_face_gguf_header(repository, commit, file, &[])
+            .await
+            .map(|header| header.digest)
+    }
+
     /// The header of one file of an immutable repository snapshot, fetched by range requests once
     /// and then served from the header cache. `references` are headers of other files of the same
     /// repository, whose large metadata entries (a shared tokenizer) this file's header most
@@ -3679,8 +3834,8 @@ mod tests {
     }
 
     /// 401 means Hugging Face wants a signed-in account: no token was sent, or it rejected the
-    /// token even after the anonymous retry. 403 to a token (`X-Error-Code: GatedRepo`) means the
-    /// account must accept the repository's terms; 403 without one still means signing in.
+    /// token even after the anonymous retry. 403 with `X-Error-Code: GatedRepo` means the account
+    /// must accept the repository's terms (when a token was sent) or sign in (without one).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gated_repository_refusing_its_files_asks_to_sign_in_or_accept_its_terms() {
         let bearer = Some("Bearer hf_test".to_owned());
@@ -3688,6 +3843,13 @@ mod tests {
             (
                 "401 Unauthorized",
                 "",
+                None,
+                "hugging_face_sign_in_required",
+                vec![None],
+            ),
+            (
+                "401 Unauthorized",
+                "X-Error-Code: GatedRepo\r\n",
                 None,
                 "hugging_face_sign_in_required",
                 vec![None],
@@ -3739,6 +3901,94 @@ mod tests {
             assert!(!retryable);
             assert_eq!(*seen.lock().unwrap(), requests, "{status} with {token:?}");
         }
+    }
+
+    /// A non-gated 403 (such as a region block returning `x-error-message` with no
+    /// `X-Error-Code: GatedRepo`) surfaces the Hub's refusal reason instead of prompting to sign in
+    /// or accept terms, both with and without a token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_non_gated_403_refusal_surfaces_the_hub_message_instead_of_sign_in() {
+        let bearer = Some("Bearer hf_test".to_owned());
+        for (extra, token, expected_message, requests) in [
+            (
+                "x-error-message: This model is not available in your region.\r\n",
+                None,
+                "This model is not available in your region.",
+                vec![None],
+            ),
+            (
+                "x-error-message: This model is not available in your region.\r\n",
+                Some("hf_test"),
+                "This model is not available in your region.",
+                vec![bearer.clone()],
+            ),
+            (
+                "",
+                None,
+                "Hugging Face refused access to this model (HTTP 403).",
+                vec![None],
+            ),
+            (
+                "",
+                Some("hf_test"),
+                "Hugging Face refused access to this model (HTTP 403).",
+                vec![bearer.clone()],
+            ),
+        ] {
+            let (endpoint, seen) = serve_refusals("403 Forbidden", extra);
+            let error = fetch_header(
+                &reqwest::Client::new(),
+                token,
+                &endpoint,
+                "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+                &"a".repeat(40),
+                Path::new("model.gguf"),
+                1024 * 1024 * 1024,
+                &crate::remote_header::no_sharing,
+            )
+            .await
+            .unwrap_err();
+            let InventoryError::ModelOperation {
+                code,
+                message,
+                retryable,
+            } = error
+            else {
+                panic!("a non-gated 403 refusal is a model operation failure: {error:?}");
+            };
+            assert_eq!(code, "hugging_face_access_refused", "{extra:?} with {token:?}");
+            assert_eq!(message, expected_message, "{extra:?} with {token:?}");
+            assert!(!retryable);
+            assert_eq!(*seen.lock().unwrap(), requests, "{extra:?} with {token:?}");
+        }
+
+        // Metadata endpoints returning a non-gated 403 also surface the Hub refusal message.
+        let (endpoint, _) = serve_refusals(
+            "403 Forbidden",
+            "x-error-message: This model is not available in your region.\r\n",
+        );
+        let error = match fetch_hub_model(
+            &reqwest::Client::new(),
+            None,
+            &endpoint,
+            "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+            "main",
+            None,
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("403 metadata refusal must fail"),
+        };
+        assert!(matches!(
+            error,
+            InventoryError::ModelOperation {
+                code,
+                message,
+                retryable: false,
+            } if code == "hugging_face_access_refused"
+                && message == "This model is not available in your region."
+        ));
     }
 
     /// The Hub answers an anonymous metadata request for a repository that doesn't exist with 401,
@@ -4436,6 +4686,7 @@ mod tests {
                     commit: result.commit.clone(),
                     architecture: result.architecture.clone(),
                     restricted: result.gated || result.private,
+                    background: false,
                 })
                 .await
                 .unwrap();
@@ -4486,6 +4737,7 @@ mod tests {
             &self,
             _: String,
             _: String,
+            _: bool,
         ) -> BoxFuture<'_, crate::search_shape::SearchRecommendation> {
             Box::pin(async move { self.0.clone() })
         }
@@ -5637,5 +5889,131 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn virtual_preview_headers_deduplicate_chunks_without_work_or_inspection_files() {
+        use std::sync::atomic::Ordering;
+
+        let q8 = model_file("Model Q8_0", 150_000, None, 7);
+        let q4 = model_file("Model Q4_K_M", 150_000, None, 15);
+        let (endpoint, requests, _sent) = serve_ranges(vec![
+            ("model-Q8_0.gguf", q8.clone()),
+            ("model-Q4_K_M.gguf", q4.clone()),
+        ]);
+        let (temporary, store) = stub_store(endpoint).await;
+        let cache_root = temporary.path().join("cache");
+        let commit = "a".repeat(40);
+        let make_file = |path: &str, bytes: &[u8]| HuggingFaceRepositoryFile {
+            path: PathBuf::from(path),
+            size_bytes: bytes.len() as u64,
+            content: ContentIdentity::Sha256 {
+                value: format!("{:x}", Sha256::digest(bytes)),
+            },
+        };
+        let snapshot = HuggingFaceRepositorySnapshot {
+            repository: "owner/repo".to_owned(),
+            commit: commit.clone(),
+            last_modified: None,
+            downloads: None,
+            likes: None,
+            gated: false,
+            private: false,
+            license: None,
+            license_url: None,
+            base_models: Vec::new(),
+            tags: Vec::new(),
+            gguf_files: vec![
+                make_file("model-Q8_0.gguf", &q8),
+                make_file("model-Q4_K_M.gguf", &q4),
+            ],
+        };
+
+        let first = store
+            .prepare_preview_headers_from_repository_snapshot(
+                &ModelPreviewSource {
+                    repository: snapshot.repository.clone(),
+                    revision: commit.clone(),
+                    shards: vec![PathBuf::from("model-Q8_0.gguf")],
+                    additional_components: Vec::new(),
+                },
+                &snapshot,
+            )
+            .await
+            .expect("first virtual preview headers");
+        let second = store
+            .prepare_preview_headers_from_repository_snapshot(
+                &ModelPreviewSource {
+                    repository: snapshot.repository.clone(),
+                    revision: commit.clone(),
+                    shards: vec![PathBuf::from("model-Q4_K_M.gguf")],
+                    additional_components: Vec::new(),
+                },
+                &snapshot,
+            )
+            .await
+            .expect("second virtual preview headers");
+
+        assert_eq!(first.target_shards.len(), 1);
+        assert_eq!(first.target_shards[0].path, PathBuf::from("model-Q8_0.gguf"));
+        assert_eq!(first.target_shards[0].size_bytes, q8.len() as u64);
+        assert_eq!(second.target_shards.len(), 1);
+        assert_eq!(second.target_shards[0].path, PathBuf::from("model-Q4_K_M.gguf"));
+        assert_eq!(second.target_shards[0].size_bytes, q4.len() as u64);
+        assert_ne!(first.target_shards[0].digest, second.target_shards[0].digest);
+
+        // Both headers are readable directly from the deduplicated HeaderCache skeleton.
+        assert!(
+            store
+                .cached_header_directory(&first.target_shards[0].digest)
+                .is_some_and(|dir| dir.is_ok())
+        );
+        assert!(
+            store
+                .cached_header_directory(&second.target_shards[0].digest)
+                .is_some_and(|dir| dir.is_ok())
+        );
+
+        // Shared tokenizer chunk must be deduplicated into a single chunk file.
+        let chunk_files = fs::read_dir(cache_root.join("blobs/gguf-header-chunks"))
+            .expect("header chunks directory")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .count();
+        assert_eq!(
+            chunk_files, 1,
+            "shared tokenizer chunk across two quants must be written once"
+        );
+
+        // Zero files/directories in .work and zero orphaned GGUF inspections.
+        assert!(
+            !cache_root.join(".work").exists(),
+            "virtual preview must never create cache/.work"
+        );
+        assert!(
+            !cache_root.join("indexes/inspections/gguf").exists(),
+            "virtual preview must never write indexes/inspections/gguf"
+        );
+
+        // Cache hit makes zero additional Hub requests.
+        let requests_after_cold = requests.load(Ordering::SeqCst);
+        let repeat = store
+            .prepare_preview_headers_from_repository_snapshot(
+                &ModelPreviewSource {
+                    repository: snapshot.repository.clone(),
+                    revision: commit,
+                    shards: vec![PathBuf::from("model-Q4_K_M.gguf")],
+                    additional_components: Vec::new(),
+                },
+                &snapshot,
+            )
+            .await
+            .expect("cached virtual preview headers");
+        assert_eq!(repeat, second);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            requests_after_cold,
+            "cached virtual preview must not re-fetch from Hub"
+        );
     }
 }

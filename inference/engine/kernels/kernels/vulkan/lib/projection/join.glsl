@@ -34,6 +34,11 @@ void projection_routed_join(Out y, uint64_t y0, uint64_t y1, uint64_t residual, 
 // the residual streams mixed by the comb after the inject values
 // (sum_s comb[s, d] residual[s], sources ascending, the comb source major)
 // plus y inject[d]. `inject` is the row's inject values, contiguous.
+float join_pick8(vec4 a, vec4 b, uint i) {
+    return i < 4u ? (i < 2u ? (i == 0u ? a.x : a.y) : (i == 2u ? a.z : a.w))
+                  : (i < 6u ? (i == 4u ? b.x : b.y) : (i == 6u ? b.z : b.w));
+}
+
 void join_scatter(Out result, uint64_t result_stride, uint64_t residual, uint64_t residual_stride, uint64_t inject,
     uint streams, uint width, const bool combed, uint64_t n, float y) {
     if (!combed) {
@@ -46,13 +51,20 @@ void join_scatter(Out result, uint64_t result_stride, uint64_t residual, uint64_
     }
     const uint64_t comb = inject + uint64_t(streams) * 4ul;
     if (streams <= 8u) {
-        float src[8];
-        for (uint s = 0u; s < streams; ++s)
-            src[s] = element_f32_at(residual + (uint64_t(s) * uint64_t(width) + n) * residual_stride * 4ul);
+        const vec4 s_lo = vec4(
+            0u < streams ? element_f32_at(residual + n * residual_stride * 4ul) : 0.0,
+            1u < streams ? element_f32_at(residual + (uint64_t(width) + n) * residual_stride * 4ul) : 0.0,
+            2u < streams ? element_f32_at(residual + (2ul * uint64_t(width) + n) * residual_stride * 4ul) : 0.0,
+            3u < streams ? element_f32_at(residual + (3ul * uint64_t(width) + n) * residual_stride * 4ul) : 0.0);
+        const vec4 s_hi = vec4(
+            4u < streams ? element_f32_at(residual + (4ul * uint64_t(width) + n) * residual_stride * 4ul) : 0.0,
+            5u < streams ? element_f32_at(residual + (5ul * uint64_t(width) + n) * residual_stride * 4ul) : 0.0,
+            6u < streams ? element_f32_at(residual + (6ul * uint64_t(width) + n) * residual_stride * 4ul) : 0.0,
+            7u < streams ? element_f32_at(residual + (7ul * uint64_t(width) + n) * residual_stride * 4ul) : 0.0);
         for (uint d = 0u; d < streams; ++d) {
             float mixed = 0.0;
             for (uint s = 0u; s < streams; ++s)
-                mixed = mixed + element_f32_at(comb + uint64_t(s * streams + d) * 4ul) * src[s];
+                mixed = mixed + element_f32_at(comb + uint64_t(s * streams + d) * 4ul) * join_pick8(s_lo, s_hi, s);
             out_put(result, (uint64_t(d) * uint64_t(width) + n) * result_stride,
                 mixed + y * element_f32_at(inject + uint64_t(d) * 4ul));
         }
@@ -110,15 +122,23 @@ void join_scatter4(Out result, uint64_t result_stride, uint64_t residual, uint64
     }
     const uint64_t comb = inject + uint64_t(streams) * 4ul;
     if (streams <= 8u) {
-        vec4 src[8];
-        for (uint s = 0u; s < streams; ++s)
-            src[s] = join_detail_load4(residual, residual_stride, uint64_t(s) * uint64_t(width) + n, residual_vec4);
+        const vec4 s0 = 0u < streams ? join_detail_load4(residual, residual_stride, n, residual_vec4) : vec4(0.0);
+        const vec4 s1 = 1u < streams ? join_detail_load4(residual, residual_stride, uint64_t(width) + n, residual_vec4) : vec4(0.0);
+        const vec4 s2 = 2u < streams ? join_detail_load4(residual, residual_stride, 2ul * uint64_t(width) + n, residual_vec4) : vec4(0.0);
+        const vec4 s3 = 3u < streams ? join_detail_load4(residual, residual_stride, 3ul * uint64_t(width) + n, residual_vec4) : vec4(0.0);
+        const vec4 s4 = 4u < streams ? join_detail_load4(residual, residual_stride, 4ul * uint64_t(width) + n, residual_vec4) : vec4(0.0);
+        const vec4 s5 = 5u < streams ? join_detail_load4(residual, residual_stride, 5ul * uint64_t(width) + n, residual_vec4) : vec4(0.0);
+        const vec4 s6 = 6u < streams ? join_detail_load4(residual, residual_stride, 6ul * uint64_t(width) + n, residual_vec4) : vec4(0.0);
+        const vec4 s7 = 7u < streams ? join_detail_load4(residual, residual_stride, 7ul * uint64_t(width) + n, residual_vec4) : vec4(0.0);
         for (uint d = 0u; d < streams; ++d) {
             const float inj = element_f32_at(inject + uint64_t(d) * 4ul);
             vec4 mixed = vec4(0.0);
             for (uint s = 0u; s < streams; ++s) {
                 const float c = element_f32_at(comb + uint64_t(s * streams + d) * 4ul);
-                mixed = mixed + c * src[s];
+                const vec4 sv = s < 4u
+                    ? (s < 2u ? (s == 0u ? s0 : s1) : (s == 2u ? s2 : s3))
+                    : (s < 6u ? (s == 4u ? s4 : s5) : (s == 6u ? s6 : s7));
+                mixed = mixed + c * sv;
             }
             join_detail_put4(result, result_stride, uint64_t(d) * uint64_t(width) + n, mixed + y * inj);
         }

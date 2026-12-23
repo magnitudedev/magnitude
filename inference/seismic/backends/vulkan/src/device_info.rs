@@ -61,6 +61,7 @@ pub struct FormationTarget {
     /// Merge early returns in modules declaring `MaximallyReconvergesKHR`
     /// (`DeadBranchElim` + `MergeReturn`): set on `vk::DriverId::AMD_PROPRIETARY`
     /// (Windows `amdvlk64.dll` 32.0.31019.6049 / driver `26.10.19.06 (LLPC)`)
+    /// and `vk::DriverId::QUALCOMM_PROPRIETARY` (Adreno QGLC, Issue #688),
     /// where `spirv-val`-valid modules with early returns and maximal
     /// reconvergence crash `vkCreateComputePipelines`, and false elsewhere
     /// (including `AMD_OPEN_SOURCE` and NVIDIA, where `MergeReturn` regressed
@@ -71,10 +72,13 @@ pub struct FormationTarget {
     /// by `DeadBranchElim` + `MergeReturn` whenever
     /// `merge_maximal_reconvergence_returns` or a called helper has an early
     /// return so `InlineExhaustive` can inline it without hitting its
-    /// `PrettyPrint` warning path): set globally only on
-    /// `vk::DriverId::MESA_RADV` (where Mesa 23.x's `nir_inline_functions` /
-    /// `nir_opt_copy_prop_vars` exhibits exponential compile time and
-    /// multi-gigabyte memory blowup on deeply nested SPIR-V call graphs).
+    /// `PrettyPrint` warning path): set globally on `vk::DriverId::MESA_RADV`
+    /// (where Mesa 23.x's `nir_inline_functions` / `nir_opt_copy_prop_vars`
+    /// exhibits exponential compile time and multi-gigabyte memory blowup on
+    /// deeply nested SPIR-V call graphs) and `vk::DriverId::QUALCOMM_PROPRIETARY`
+    /// (where Adreno QGLC hits an internal assertion error in
+    /// `vkCreateComputePipelines` on un-inlined array-passing call chains,
+    /// Issue #688).
     /// Must stay false globally on `vk::DriverId::AMD_PROPRIETARY` (Windows
     /// consumer Adrenalin `amdvlk64.dll` LLPC segfaults in
     /// `vkCreateComputePipelines` on general kernels run through
@@ -439,6 +443,11 @@ pub struct DeviceInfo {
     /// accepts `VkMemoryPriorityAllocateInfoEXT` to order VRAM residency
     /// under pressure (hot state > committed weights > elastic caches).
     pub memory_priority: bool,
+    /// `VK_KHR_workgroup_memory_explicit_layout`'s optional
+    /// `workgroupMemoryExplicitLayout8BitAccess`: not part of the Vulkan floor
+    /// (Issue #653, Qualcomm Adreno X2-90) and only enabled in `vkCreateDevice`
+    /// when reported supported by the physical device.
+    pub workgroup_memory_explicit_layout_8_bit_access: bool,
     /// Whether the cooperative-matrix path is formed ([`matrix_path`], the
     /// temporary performance rule).
     pub matrix_path: bool,
@@ -468,6 +477,46 @@ pub struct MemoryLayout {
     pub types: Vec<MemoryType>,
 }
 
+impl MemoryLayout {
+    /// Whether `heap` has at least one memory type usable for ordinary
+    /// unprotected buffers ([`MemoryType::usable`]).
+    ///
+    /// Heaps whose only memory types carry disqualifying flags (such as
+    /// Qualcomm Adreno X2-90's protected-only heap 1 holding memory type 8
+    /// `0x0021 = DEVICE_LOCAL | PROTECTED`, Issue #670) cannot back any
+    /// Seismic allocation and are excluded from floor checks, heap totals,
+    /// and budget accounting.
+    pub fn heap_usable(&self, heap: usize) -> bool {
+        self.types
+            .iter()
+            .any(|ty| ty.usable && ty.heap as usize == heap)
+    }
+
+    /// Whether `heap` has at least one usable memory type whose bit is set in
+    /// `allowed_bits` (`VkMemoryRequirements::memoryTypeBits`).
+    pub fn heap_supports_bits(&self, heap: usize, allowed_bits: u32) -> bool {
+        self.types.iter().enumerate().any(|(index, ty)| {
+            ty.usable
+                && ty.heap as usize == heap
+                && 1u32
+                    .checked_shl(index as u32)
+                    .is_some_and(|bit| allowed_bits & bit != 0)
+        })
+    }
+
+    /// Total bytes across usable `DEVICE_LOCAL` heaps (excluding heaps whose
+    /// memory types are all protected, lazily allocated, or otherwise unusable
+    /// for unprotected buffers).
+    pub fn device_local_bytes(&self) -> u64 {
+        self.heaps
+            .iter()
+            .enumerate()
+            .filter(|(index, heap)| heap.device_local && self.heap_usable(*index))
+            .map(|(_, heap)| heap.bytes)
+            .sum()
+    }
+}
+
 /// One `VkMemoryHeap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryHeap {
@@ -475,6 +524,24 @@ pub struct MemoryHeap {
     /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`.
     pub device_local: bool,
 }
+
+/// `VkMemoryPropertyFlags` that disqualify a memory type from backing
+/// Seismic's unprotected compute and transfer buffers:
+/// - `PROTECTED`: requires `VK_BUFFER_CREATE_PROTECTED_BIT`, protected queues,
+///   and the `protectedMemory` feature, none of which Seismic uses
+///   (`VUID-vkBindBufferMemory-None-01898`, Issue #670).
+/// - `LAZILY_ALLOCATED`: valid only for transient attachment images, never
+///   buffers (`VUID-vkBindBufferMemory-memory-01035`).
+/// - `DEVICE_COHERENT_AMD` / `DEVICE_UNCACHED_AMD`: forbidden unless
+///   `VK_AMD_device_coherent_memory`'s `deviceCoherentMemory` feature is
+///   enabled (`VUID-vkAllocateMemory-deviceCoherentMemory-02790`), which
+///   Seismic never enables.
+const UNUSABLE_MEMORY_PROPERTIES: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::PROTECTED.as_raw()
+        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED.as_raw()
+        | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD.as_raw()
+        | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD.as_raw(),
+);
 
 /// One `VkMemoryType`: its heap and the property flags the backend reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,13 +556,17 @@ pub struct MemoryType {
     pub host_coherent: bool,
     /// `VK_MEMORY_PROPERTY_HOST_CACHED_BIT`.
     pub host_cached: bool,
+    /// Whether this memory type is usable for ordinary unprotected buffers
+    /// (excludes `PROTECTED`, `LAZILY_ALLOCATED`, `DEVICE_COHERENT_AMD`, and
+    /// `DEVICE_UNCACHED_AMD`).
+    pub usable: bool,
 }
 
 impl MemoryType {
-    /// Host-visible and coherent: the host maps it and its writes need no
-    /// flush.
+    /// Usable, host-visible, and coherent: the host maps it and its writes
+    /// need no flush.
     pub fn mappable(&self) -> bool {
-        self.host_visible && self.host_coherent
+        self.usable && self.host_visible && self.host_coherent
     }
 }
 
@@ -506,8 +577,8 @@ impl MemoryType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allocation {
     /// The heaps of the device's own memory, whose usage its budget reads:
-    /// its first device-local type's, or every heap with a type on a device
-    /// whose memory is the host's, the device-local ones first.
+    /// its first usable device-local type's, or every usable non-window heap
+    /// on a device whose memory is the host's, the device-local ones first.
     pub device_heaps: Vec<u32>,
     /// Host RAM's types, which staging is of: every mappable
     /// type that is not device-local (any mappable type, on a device whose
@@ -522,21 +593,18 @@ pub struct Allocation {
 impl Allocation {
     /// What `layout` of a device whose memory is the host's or its own gives.
     pub fn of(layout: &MemoryLayout, memory_is_host: bool) -> Self {
-        let types = || layout.types.iter().enumerate().map(|(index, kind)| (index as u32, kind));
-        let has_large_local = layout
-            .heaps
-            .iter()
-            .any(|heap| heap.device_local && heap.bytes > seismic_topology::WINDOW_BYTES);
-        let is_secondary_bar = |heap: usize| {
-            let info = &layout.heaps[heap];
-            has_large_local
-                && info.device_local
-                && info.bytes <= seismic_topology::WINDOW_BYTES
-                && types()
-                    .filter(|(_, kind)| kind.heap as usize == heap)
-                    .all(|(_, kind)| kind.mappable())
+        let usable_types = || {
+            layout
+                .types
+                .iter()
+                .enumerate()
+                .filter(|(_, kind)| kind.usable)
+                .map(|(index, kind)| (index as u32, kind))
         };
-        let mut host = types()
+        let kinds = crate::topology::layout_kinds(layout);
+        let is_secondary_bar =
+            |heap: usize| seismic_topology::is_secondary_window_heap(&kinds, heap);
+        let mut host = usable_types()
             .filter(|(_, kind)| {
                 kind.mappable()
                     && !is_secondary_bar(kind.heap as usize)
@@ -547,12 +615,17 @@ impl Allocation {
         let host = host.into_iter().map(|(index, _)| index).collect::<Vec<_>>();
         let device_heaps = if memory_is_host {
             let mut heaps = (0..layout.heaps.len() as u32)
-                .filter(|&heap| !is_secondary_bar(heap as usize) && types().any(|(_, kind)| kind.heap == heap))
+                .filter(|&heap| seismic_topology::is_usable_unified_heap(&kinds, heap as usize))
                 .collect::<Vec<_>>();
             heaps.sort_by_key(|&heap| !layout.heaps[heap as usize].device_local);
             heaps
         } else {
-            types().find(|(_, kind)| kind.device_local).map(|(_, kind)| kind.heap).into_iter().collect()
+            usable_types()
+                .find(|(_, kind)| kind.device_local && !is_secondary_bar(kind.heap as usize))
+                .or_else(|| usable_types().find(|(_, kind)| kind.device_local))
+                .map(|(_, kind)| kind.heap)
+                .into_iter()
+                .collect()
         };
         Self { device_heaps, staging: host.first().copied(), host }
     }
@@ -591,6 +664,22 @@ impl DeviceInfo {
         width == SubgroupWidth::Required32
     }
 
+    /// Whether the device reports `shaderFloat16`, `RoundingModeRTE` for fp16,
+    /// and `SignedZeroInfNanPreserve` for fp16, before the `float16_arithmetic`
+    /// runtime correctness probe has run.
+    pub(crate) fn queried_float16(&self) -> bool {
+        self.queried.shader_float16
+            && self.queried.shader_rounding_mode_rte_float16
+            && self.queried.shader_signed_zero_inf_nan_preserve_float16
+    }
+
+    /// The `(min, max)` hardware subgroup sizes reported by the physical device
+    /// (`VkPhysicalDeviceVulkan13Properties`).
+    #[cfg(test)]
+    pub(crate) fn queried_subgroup_size_bounds(&self) -> (u32, u32) {
+        (self.queried.min_subgroup_size, self.queried.max_subgroup_size)
+    }
+
     /// Whether the device reports `VK_KHR_cooperative_matrix` and the
     /// `f16 x f16 -> f32` 16x16x16 subgroup shape, before the
     /// `cooperative_matrix_f16` runtime correctness probe has run.
@@ -599,17 +688,32 @@ impl DeviceInfo {
     }
 
     /// The `VK_KHR_shader_fma` widths the device reports, which opening it
-    /// enables where fp32 is among them (the `fma_32` property): then
-    /// `seismic_fma_rn` is bound to `OpFmaKHR`, so it is fused; otherwise it
-    /// is GLSL `fma`, which the driver may fuse or round twice.
+    /// enables where fp32 is among them so the `shader_fma_32` probe can run.
+    /// When the `fma_32` property holds (queried AND probed), `seismic_fma_rn`
+    /// is bound to `OpFmaKHR`, so it is fused; otherwise it is GLSL `fma`,
+    /// which the driver may fuse or round twice.
     pub(crate) fn shader_fma(&self) -> ShaderFma {
         self.queried.shader_fma
     }
 
+    /// Whether the device reports `VK_KHR_shader_maximal_reconvergence`,
+    /// before the `maximal_reconvergence` runtime correctness probe has run.
+    pub(crate) fn queried_maximal_reconvergence(&self) -> bool {
+        self.queried.shader_maximal_reconvergence
+    }
+
+    /// Whether this driver requires merging multiple returns in functions that
+    /// rely on `VK_KHR_shader_maximal_reconvergence` (Issues #469/#473/#688).
+    pub(crate) fn prefers_merged_maximal_reconvergence_returns(&self) -> bool {
+        self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw()
+            || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw()
+    }
+
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
-        let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
-        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw();
+        let merge_returns = self.prefers_merged_maximal_reconvergence_returns();
+        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
+            || self.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw();
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
             target.consistent(),
@@ -654,14 +758,95 @@ pub struct Description {
     pub floor: Result<(), String>,
 }
 
+/// Return the floor-refusal diagnostic when any floor-gating Vulkan device
+/// probe (`logical_subgroup_ops`, `compute_numerics`) failed or returned
+/// unanswerable in `probed`, or `None` when no floor probe has failed.
+///
+/// Single owner shared by [`Description::properties`] (device opening) and
+/// `seismic_runtime::probes::floor_failure` (measurement scheduling so a
+/// floor-disqualified secondary GPU does not deadlock multi-GPU hosts).
+pub fn floor_probe_failure(
+    probed: &Probed,
+    device_name: &str,
+    driver_info: &str,
+    subgroup_lanes: Option<u64>,
+) -> Option<String> {
+    let format_target = |probe_name: &str, detail: &str| match subgroup_lanes {
+        Some(lanes) => format!(
+            "{probe_name} probe failed on {device_name} ({driver_info}, {lanes} lanes): {detail}"
+        ),
+        None => format!("{probe_name} probe failed on {device_name} ({driver_info}): {detail}"),
+    };
+    for (probe_name, result, default_reason) in [
+        (
+            "logical_subgroup_ops",
+            &probed.logical_subgroup_ops,
+            "driver/compiler miscomputed logical subgroup operations",
+        ),
+        (
+            "compute_numerics",
+            &probed.compute_numerics,
+            "driver/compiler miscomputed Vulkan compute shader numerics",
+        ),
+    ] {
+        match result {
+            Some(seismic_lang::device::ProbeResult::Answer(false)) => {
+                return Some(format_target(probe_name, default_reason));
+            }
+            Some(seismic_lang::device::ProbeResult::Unanswerable(reason)) => {
+                return Some(format_target(probe_name, reason));
+            }
+            Some(seismic_lang::device::ProbeResult::Answer(true)) | None => {}
+        }
+    }
+    None
+}
+
+/// Read stored Vulkan device-property probe results for `identity` from `store`
+/// at [`crate::probe::REVISION`] and return the floor-refusal diagnostic when
+/// any floor-gating probe (`logical_subgroup_ops`, `compute_numerics`) failed
+/// or returned unanswerable, or `None` when probes have not run, passed, or
+/// stored bytes do not decode. Opens no device and runs no probes.
+///
+/// Single owner shared by discovery (`seismic_discovery::gather`), assessment
+/// (`seismic_runtime::probes::floor_failure`), and live floor-disqualification
+/// recovery so a floor-failed Vulkan GPU is consistently marked unavailable and
+/// skipped in favor of healthy peers or CPU (#717, #749, #757).
+pub fn stored_floor_probe_failure(
+    store: &dyn seismic_native_target::ArtifactStore,
+    identity: &seismic_topology::Identity,
+    device_name: &str,
+    driver_info: &str,
+    subgroup_lanes: Option<u64>,
+) -> Option<String> {
+    let identity_bytes = postcard::to_allocvec(identity).expect("an executor identity serializes");
+    let key = seismic_native_target::probe_artifact_key::<Probed>(
+        &identity_bytes,
+        crate::probe::REVISION,
+    );
+    let bytes = store.get(seismic_native_target::PROBES, &key)?;
+    let probed: Probed = postcard::from_bytes(&bytes).ok()?;
+    floor_probe_failure(&probed, device_name, driver_info, subgroup_lanes)
+}
+
 impl Description {
     /// The device's properties, its probes as `probed` holds them (each
     /// probe not run at its safe value); `Err` where it does not meet the
     /// floor.
     pub fn properties(&self, probed: &Probed) -> Result<Properties, String> {
         self.floor.clone()?;
-        Ok(seismic_lang::device::vulkan::describe(&self.info.queried, probed)
-            .expect("a device meeting the floor answers every property query"))
+        let properties = seismic_lang::device::vulkan::describe(&self.info.queried, probed)
+            .expect("a device meeting the floor answers every property query");
+        if let Some(message) = floor_probe_failure(
+            probed,
+            &self.info.name,
+            &self.info.driver_info,
+            Some(properties.subgroup_width.get()),
+        ) {
+            tracing::error!("{message}");
+            return Err(message);
+        }
+        Ok(properties)
     }
 }
 
@@ -674,6 +859,8 @@ struct Queried {
     nv_shader_sm_count: Option<u64>,
     subgroup_width: Option<SubgroupWidth>,
     min_subgroup_size: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    max_subgroup_size: u32,
     max_compute_work_group_invocations: u32,
     max_compute_shared_memory_size: u32,
     max_compute_work_group_count: [u32; 3],
@@ -783,6 +970,32 @@ pub(crate) const FLOOR_EXTENSIONS: [&CStr; 2] = [
     ash::ext::memory_budget::NAME,
 ];
 
+/// Whether `VK_KHR_workgroup_memory_explicit_layout` meets the Vulkan floor:
+/// base, 16-bit, and scalar block layout. 8-bit access is intentionally not
+/// required (e.g. Qualcomm Adreno X2-90, Issue #653) because no Vulkan kernel
+/// uses 8-bit explicit-layout workgroup blocks and `seal::contract` forbids
+/// `OpCapability WorkgroupMemoryExplicitLayout8BitAccessKHR`.
+pub(crate) fn workgroup_memory_explicit_layout_floor(
+    features: &vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR<'_>,
+) -> bool {
+    features.workgroup_memory_explicit_layout == vk::TRUE
+        && features.workgroup_memory_explicit_layout16_bit_access == vk::TRUE
+        && features.workgroup_memory_explicit_layout_scalar_block_layout == vk::TRUE
+}
+
+/// The `VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR` chained into
+/// `vkCreateDevice`: always enables the floor features (base, 16-bit, scalar)
+/// and enables 8-bit access only when the physical device reports supporting it.
+pub(crate) fn explicit_layout_features(
+    eight_bit_access: bool,
+) -> vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR<'static> {
+    vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
+        .workgroup_memory_explicit_layout(true)
+        .workgroup_memory_explicit_layout_scalar_block_layout(true)
+        .workgroup_memory_explicit_layout8_bit_access(eight_bit_access)
+        .workgroup_memory_explicit_layout16_bit_access(true)
+}
+
 fn text(raw: &[std::ffi::c_char]) -> String {
     // SAFETY: Vulkan fixed-size name arrays are NUL-terminated.
     unsafe { CStr::from_ptr(raw.as_ptr()) }
@@ -805,6 +1018,35 @@ pub(crate) enum Described {
     /// A pre-Vulkan 1.3 physical device skipped after the Vulkan 1.0 base
     /// property query so 1.1/1.2/1.3 `pNext` structs are never passed to it.
     UnsupportedVersion { name: String, api_version: u32 },
+}
+
+/// Effective `max_group_threads` reported to Seismic declarations, tuner, and
+/// launch validation.
+///
+/// Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`, fixed Wave64,
+/// `maxComputeWorkgroupSubgroups = 16`, `maxComputeWorkGroupInvocations = 1024`)
+/// cannot sustain 16 concurrent Wave64 waves (1024 threads) for real
+/// 25-32-register kernels requiring `barrier()` co-residency: `vkQueueSubmit2`
+/// either fails with `VK_ERROR_INITIALIZATION_FAILED` or deadlocks the GPU
+/// without TDR recovery (Issue #688). Cap `max_group_threads` to 512 (8 Wave64
+/// waves) on `QUALCOMM_PROPRIETARY` when `subgroup_width` is fixed Wave64 or
+/// `max_compute_workgroup_subgroups <= 16`, while keeping the hardware Vulkan
+/// floor check against the raw `max_compute_work_group_invocations`.
+fn effective_max_group_threads(
+    driver_id: vk::DriverId,
+    raw_invocations: u32,
+    subgroup_width: Option<SubgroupWidth>,
+    max_compute_workgroup_subgroups: u32,
+) -> u32 {
+    const QUALCOMM_SAFE_GROUP_THREADS: u32 = 512;
+    if driver_id == vk::DriverId::QUALCOMM_PROPRIETARY
+        && (subgroup_width == Some(SubgroupWidth::Fixed64)
+            || max_compute_workgroup_subgroups <= 16)
+    {
+        raw_invocations.min(QUALCOMM_SAFE_GROUP_THREADS)
+    } else {
+        raw_invocations
+    }
 }
 
 /// Describe one physical device.
@@ -983,7 +1225,13 @@ pub(crate) fn describe(
         nv_shader_sm_count,
         subgroup_width,
         min_subgroup_size: v13.min_subgroup_size,
-        max_compute_work_group_invocations: base.limits.max_compute_work_group_invocations,
+        max_subgroup_size: v13.max_subgroup_size,
+        max_compute_work_group_invocations: effective_max_group_threads(
+            v12.driver_id,
+            base.limits.max_compute_work_group_invocations,
+            subgroup_width,
+            v13.max_compute_workgroup_subgroups,
+        ),
         max_compute_shared_memory_size: base.limits.max_compute_shared_memory_size,
         max_compute_work_group_count: base.limits.max_compute_work_group_count,
         shader_float16: on(f12.shader_float16),
@@ -1035,6 +1283,9 @@ pub(crate) fn describe(
         side_family,
         pipeline_statistics: executables.pipeline_executable_info == vk::TRUE,
         memory_priority: memory_priority.memory_priority == vk::TRUE,
+        workgroup_memory_explicit_layout_8_bit_access: on(
+            explicit.workgroup_memory_explicit_layout8_bit_access,
+        ),
         matrix_path: has_matrix_path,
         luid: (v11.device_luid_valid == vk::TRUE).then_some(v11.device_luid),
         pci: has_pci_bus_info.then_some(PciLocation {
@@ -1080,19 +1331,26 @@ pub(crate) fn describe(
         ("subgroup operations in compute", v11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE)),
         ("basic, vote, arithmetic, ballot, shuffle, shuffle-relative, clustered and quad subgroup operations", v11.subgroup_supported_operations.contains(subgroup_operations)),
         ("VK_KHR_workgroup_memory_explicit_layout", has(FLOOR_EXTENSIONS[0])),
-        ("workgroupMemoryExplicitLayout (base, 8-bit, 16-bit, scalar)", on(explicit.workgroup_memory_explicit_layout) && on(explicit.workgroup_memory_explicit_layout8_bit_access) && on(explicit.workgroup_memory_explicit_layout16_bit_access) && on(explicit.workgroup_memory_explicit_layout_scalar_block_layout)),
+        (
+            "workgroupMemoryExplicitLayout (base, 16-bit, scalar)",
+            workgroup_memory_explicit_layout_floor(&explicit),
+        ),
         ("VK_EXT_memory_budget", has(FLOOR_EXTENSIONS[1])),
         ("RTE rounding for fp32", on(v12.shader_rounding_mode_rte_float32)),
         ("SignedZeroInfNanPreserve for fp32", on(v12.shader_signed_zero_inf_nan_preserve_float32)),
         ("32 KiB of shared memory", queries_answer.as_ref().is_ok_and(|properties| properties.shared_bytes_per_group.get() >= FLOOR_SHARED_BYTES)),
-        ("1024 invocations per workgroup", queries_answer.as_ref().is_ok_and(|properties| properties.max_group_threads.get() >= FLOOR_INVOCATIONS)),
+        ("1024 invocations per workgroup", u64::from(limits.max_compute_work_group_invocations) >= FLOOR_INVOCATIONS),
         ("65535 workgroups on every axis", limits.max_compute_work_group_count.iter().all(|count| *count >= FLOOR_GROUP_COUNT)),
         ("workgroup size (1024, 1024, 64)", limits.max_compute_work_group_size.iter().zip(FLOOR_GROUP_SIZE).all(|(size, floor)| *size >= floor)),
         ("128 bytes of push constants", limits.max_push_constants_size >= FLOOR_PUSH_CONSTANT_BYTES),
         ("a GPU or CPU device type", !matches!(info.device_type, DeviceType::Other)),
         (
             "a device-local heap",
-            info.memory.heaps.iter().any(|heap| heap.device_local && heap.bytes > 0),
+            info.memory
+                .heaps
+                .iter()
+                .enumerate()
+                .any(|(index, heap)| heap.device_local && heap.bytes > 0 && info.memory.heap_usable(index)),
         ),
         ("host-visible coherent memory", info.memory.types.iter().any(MemoryType::mappable)),
         ("device memory", !info.allocation.device_heaps.is_empty()),
@@ -1180,6 +1438,7 @@ pub(crate) fn memory_layout(properties: &vk::PhysicalDeviceMemoryProperties) -> 
                     host_visible: has(vk::MemoryPropertyFlags::HOST_VISIBLE),
                     host_coherent: has(vk::MemoryPropertyFlags::HOST_COHERENT),
                     host_cached: has(vk::MemoryPropertyFlags::HOST_CACHED),
+                    usable: !kind.property_flags.intersects(UNUSABLE_MEMORY_PROPERTIES),
                 }
             })
             .collect(),
@@ -1233,6 +1492,7 @@ mod tests {
             host_visible: mappable,
             host_coherent: mappable,
             host_cached: false,
+            usable: true,
         }
     }
 
@@ -1285,10 +1545,35 @@ mod tests {
                 MemoryHeap { bytes: 268_435_456, device_local: true },
             ],
             types: vec![
-                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
-                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+            ],
+        };
+        let allocation = Allocation::of(&layout, true);
+        assert_eq!(allocation.device_heaps, vec![0, 1]);
+        assert_eq!(allocation.host, vec![3, 1]);
+        assert_eq!(allocation.staging, Some(3));
+    }
+
+    /// Issue #539: Windows 11 Ryzen 5 7530U integrated Radeon with a 256 MiB
+    /// BIOS carve-out (`heap[0]`), 7.45 GiB shared heap (`heap[1]`), and
+    /// 256 MiB BAR window (`heap[2]`) must still exclude `heap[2]` from
+    /// `device_heaps` and `host` even though `heap[0] == WINDOW_BYTES`.
+    #[test]
+    fn windows_3heap_256mb_carveout_igpu_excludes_secondary_bar_window() {
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+                MemoryHeap { bytes: 8_000_634_880, device_local: false },
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false, usable: true },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
             ],
         };
         let allocation = Allocation::of(&layout, true);
@@ -1336,6 +1621,7 @@ mod tests {
             nv_shader_sm_count: None,
             subgroup_width: Some(SubgroupWidth::Required32),
             min_subgroup_size: 32,
+            max_subgroup_size: 64,
             max_compute_work_group_invocations: 1024,
             max_compute_shared_memory_size: 65536,
             max_compute_work_group_count: [65535; 3],
@@ -1382,6 +1668,7 @@ mod tests {
             nv_shader_sm_count: None,
             subgroup_width: Some(SubgroupWidth::Required32),
             min_subgroup_size: 32,
+            max_subgroup_size: 64,
             max_compute_work_group_invocations: 1024,
             max_compute_shared_memory_size: 65536,
             max_compute_work_group_count: [65535; 3],
@@ -1399,7 +1686,10 @@ mod tests {
             shader_subgroup_uniform_control_flow: true,
             shader_maximal_reconvergence: true,
         };
-        let properties = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        use seismic_lang::device::{ProbeResult, Probes};
+        let mut probed = Probed::default();
+        probed.record("maximal_reconvergence", ProbeResult::Answer(1)).unwrap();
+        let properties = seismic_lang::device::vulkan::describe(&queried, &probed).unwrap();
         let layout = discrete(1 << 30);
         let allocation = Allocation::of(&layout, false);
         let device_for = |driver: vk::DriverId| DeviceInfo {
@@ -1428,6 +1718,7 @@ mod tests {
             side_family: None,
             pipeline_statistics: false,
             memory_priority: false,
+            workgroup_memory_explicit_layout_8_bit_access: false,
             matrix_path: true,
             luid: None,
             pci: None,
@@ -1452,5 +1743,454 @@ mod tests {
         let nvidia = device_for(vk::DriverId::NVIDIA_PROPRIETARY).formation(&properties);
         assert!(!nvidia.merge_maximal_reconvergence_returns);
         assert!(!nvidia.inline_calls);
+
+        let qualcomm = device_for(vk::DriverId::QUALCOMM_PROPRIETARY).formation(&properties);
+        assert!(
+            qualcomm.merge_maximal_reconvergence_returns,
+            "QUALCOMM_PROPRIETARY must enable merge_maximal_reconvergence_returns (Issue #688)"
+        );
+        assert!(
+            qualcomm.inline_calls,
+            "QUALCOMM_PROPRIETARY must enable global inline_calls (Issue #688)"
+        );
+        assert!(qualcomm.identity().contains("merge_maximal_reconvergence_returns=true"));
+        assert!(qualcomm.identity().contains("inline_calls=true"));
+
+        // Without maximal_reconvergence (either unqueried or failed probe),
+        // QUALCOMM_PROPRIETARY still keeps inline_calls=true and stays
+        // consistent with merge_maximal_reconvergence_returns=false.
+        let mut no_max_reconv_queried = queried.clone();
+        no_max_reconv_queried.shader_maximal_reconvergence = false;
+        let no_max_reconv_props =
+            seismic_lang::device::vulkan::describe(&no_max_reconv_queried, &probed).unwrap();
+        let qualcomm_no_mr = device_for(vk::DriverId::QUALCOMM_PROPRIETARY).formation(&no_max_reconv_props);
+        assert!(!qualcomm_no_mr.merge_maximal_reconvergence_returns);
+        assert!(qualcomm_no_mr.inline_calls);
+        assert!(qualcomm_no_mr.consistent());
+
+        let mut failed_mr_probed = Probed::default();
+        failed_mr_probed.record("maximal_reconvergence", ProbeResult::Answer(0)).unwrap();
+        let failed_mr_props =
+            seismic_lang::device::vulkan::describe(&queried, &failed_mr_probed).unwrap();
+        assert!(!failed_mr_props.maximal_reconvergence.holds());
+        let amd_failed_mr = device_for(vk::DriverId::AMD_PROPRIETARY).formation(&failed_mr_props);
+        assert!(!amd_failed_mr.maximal_reconvergence);
+        assert!(!amd_failed_mr.merge_maximal_reconvergence_returns);
+        assert!(amd_failed_mr.consistent());
+    }
+
+    #[test]
+    fn shader_fma_32_and_maximal_reconvergence_probes_gate_optional_features() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        let queried = Queried {
+            device_type: DeviceType::Discrete,
+            amd_compute_units: Some(8),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Fixed64),
+            min_subgroup_size: 64,
+            max_subgroup_size: 64,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: false,
+            shader_rounding_mode_rte_float16: false,
+            shader_signed_zero_inf_nan_preserve_float16: false,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: false,
+            cooperative_matrix_f16_16x16x16: false,
+            integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            shader_buffer_float32_atomic_add: false,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma { float16: false, float32: true, float64: false },
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+
+        // Unrun probes take safe values: both fma_32 and maximal_reconvergence are false.
+        let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        assert!(!unprobed.fma_32.holds());
+        assert!(!unprobed.maximal_reconvergence.holds());
+
+        // Failed probes degrade gracefully without disabling the device.
+        let mut failed = Probed::default();
+        failed.record("shader_fma_32", ProbeResult::Answer(0)).unwrap();
+        failed.record("maximal_reconvergence", ProbeResult::Answer(0)).unwrap();
+        let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
+        assert!(!failed_props.fma_32.holds());
+        assert!(!failed_props.maximal_reconvergence.holds());
+        assert!(!FormationTarget::of(&failed_props, false, false, true).maximal_reconvergence);
+
+        // Passing probes enable both optional extensions when queried.
+        let mut passed = Probed::default();
+        passed.record("shader_fma_32", ProbeResult::Answer(1)).unwrap();
+        passed.record("maximal_reconvergence", ProbeResult::Answer(1)).unwrap();
+        let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
+        assert!(passed_props.fma_32.holds());
+        assert!(passed_props.maximal_reconvergence.holds());
+        assert!(FormationTarget::of(&passed_props, false, false, true).maximal_reconvergence);
+    }
+
+    #[test]
+    fn float16_probe_gates_formation_float16_and_matrix_in_sync() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        let queried = Queried {
+            device_type: DeviceType::Integrated,
+            amd_compute_units: Some(11),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Fixed64),
+            min_subgroup_size: 64,
+            max_subgroup_size: 64,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: true,
+            shader_rounding_mode_rte_float16: true,
+            shader_signed_zero_inf_nan_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: true,
+            cooperative_matrix_f16_16x16x16: true,
+            integer_dot_product_4x8_mixed_signedness_accelerated: true,
+            shader_buffer_float32_atomic_add: true,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+
+        // Unrun probe takes safe value: float16 = false.
+        let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        assert!(!unprobed.float16.holds());
+        assert!(!FormationTarget::of(&unprobed, true, false, true).float16);
+
+        // Failed float16_arithmetic probe disables float16 AND keeps matrix == false
+        // even if cooperative_matrix_f16 answered 1 (preserving the device.matrix == SEISMIC_HAS_MATRIX invariant).
+        let mut failed = Probed::default();
+        failed.record("float16_arithmetic", ProbeResult::Answer(0)).unwrap();
+        failed.record("cooperative_matrix_f16", ProbeResult::Answer(1)).unwrap();
+        let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
+        assert!(!failed_props.float16.holds());
+        assert!(!failed_props.matrix.holds());
+        let failed_target = FormationTarget::of(&failed_props, true, false, true);
+        assert!(!failed_target.float16);
+        assert!(!failed_target.matrix);
+        assert_eq!(failed_target.matrix, failed_props.matrix.holds());
+
+        // Passing float16_arithmetic probe enables float16 cleanly.
+        let mut passed = Probed::default();
+        passed.record("float16_arithmetic", ProbeResult::Answer(1)).unwrap();
+        let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
+        assert!(passed_props.float16.holds());
+        let passed_target = FormationTarget::of(&passed_props, true, false, true);
+        assert!(passed_target.float16);
+        assert_eq!(passed_target.subgroup_lanes, 64);
+    }
+
+    /// Regression for Issue #653: Qualcomm Adreno X2-90 exposes base, 16-bit,
+    /// and scalar `workgroupMemoryExplicitLayout` without 8-bit access. It must
+    /// satisfy the floor and leave `workgroupMemoryExplicitLayout8BitAccess`
+    /// disabled in `vkCreateDevice` while enabling it where supported.
+    #[test]
+    fn workgroup_memory_explicit_layout_floor_accepts_adreno_without_8bit_access() {
+        let adreno = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
+            .workgroup_memory_explicit_layout(true)
+            .workgroup_memory_explicit_layout_scalar_block_layout(true)
+            .workgroup_memory_explicit_layout16_bit_access(true)
+            .workgroup_memory_explicit_layout8_bit_access(false);
+        assert!(
+            workgroup_memory_explicit_layout_floor(&adreno),
+            "base + 16-bit + scalar explicit layout without 8-bit access must pass the floor"
+        );
+
+        let full = adreno.workgroup_memory_explicit_layout8_bit_access(true);
+        assert!(workgroup_memory_explicit_layout_floor(&full));
+
+        for missing in [
+            adreno.workgroup_memory_explicit_layout(false),
+            adreno.workgroup_memory_explicit_layout16_bit_access(false),
+            adreno.workgroup_memory_explicit_layout_scalar_block_layout(false),
+        ] {
+            assert!(
+                !workgroup_memory_explicit_layout_floor(&missing),
+                "missing base, 16-bit, or scalar explicit layout must fail the floor"
+            );
+        }
+
+        let create_without_8bit = explicit_layout_features(false);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout, vk::TRUE);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout16_bit_access, vk::TRUE);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout_scalar_block_layout, vk::TRUE);
+        assert_eq!(create_without_8bit.workgroup_memory_explicit_layout8_bit_access, vk::FALSE);
+
+        let create_with_8bit = explicit_layout_features(true);
+        assert_eq!(create_with_8bit.workgroup_memory_explicit_layout8_bit_access, vk::TRUE);
+    }
+
+    /// Regression for Issue #670: Qualcomm Adreno X2-90 exposes 11 memory types
+    /// across 3 heaps, including memory type 8 (`0x0021 = DEVICE_LOCAL |
+    /// PROTECTED`) on heap 1. `memory_layout` must mark protected, lazily
+    /// allocated, and AMD device-coherent/uncached memory types as unusable
+    /// while preserving `RDMA_CAPABLE_NV`, and `Allocation::of` /
+    /// `device_local_bytes` must exclude protected-only heaps.
+    #[test]
+    fn adreno_x2_90_memory_layout_excludes_protected_and_unusable_types_and_heaps() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 3,
+            ..Default::default()
+        };
+        props.memory_heaps[0] = vk::MemoryHeap {
+            size: 24 * GIB,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        props.memory_heaps[1] = vk::MemoryHeap {
+            size: 512 * MIB,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+        props.memory_heaps[2] = vk::MemoryHeap {
+            size: 256 * MIB,
+            flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
+        };
+
+        let raw_types: [(u32, vk::MemoryPropertyFlags); 11] = [
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED),
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED),
+            // Exact reported Adreno X2-90 type 8: heap 1, 0x0021 (DEVICE_LOCAL | PROTECTED).
+            (1, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::PROTECTED),
+            (2, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED),
+            (2, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::PROTECTED),
+        ];
+        props.memory_type_count = raw_types.len() as u32;
+        for (i, (heap_index, property_flags)) in raw_types.into_iter().enumerate() {
+            props.memory_types[i] = vk::MemoryType { property_flags, heap_index };
+        }
+
+        let layout = memory_layout(&props);
+        assert_eq!(layout.heaps.len(), 3);
+        assert_eq!(layout.types.len(), 11);
+        assert!(layout.types[0].usable);
+        assert!(layout.types[6].usable && layout.types[6].mappable() && layout.types[6].host_cached);
+        assert!(!layout.types[3].usable, "LAZILY_ALLOCATED must be unusable");
+        assert!(!layout.types[8].usable, "PROTECTED type 8 must be unusable");
+        assert!(!layout.types[9].usable, "LAZILY_ALLOCATED type 9 must be unusable");
+        assert!(!layout.types[10].usable, "PROTECTED type 10 must be unusable");
+
+        assert!(layout.heap_usable(0));
+        assert!(!layout.heap_usable(1), "protected-only heap 1 must not be usable");
+        assert!(!layout.heap_usable(2), "unusable-only heap 2 must not be usable");
+        assert_eq!(
+            layout.device_local_bytes(),
+            24 * GIB,
+            "device_local_bytes must count only usable heap 0"
+        );
+        assert!(layout.heap_supports_bits(0, 0x41));
+        assert!(!layout.heap_supports_bits(1, 0x41));
+        assert!(!layout.heap_supports_bits(2, 0x41));
+
+        let allocation = Allocation::of(&layout, true);
+        assert_eq!(allocation.device_heaps, vec![0]);
+        assert_eq!(allocation.staging, Some(6));
+        assert!(allocation.host.iter().all(|&mt| layout.types[mt as usize].usable));
+        assert!(!allocation.host.contains(&8));
+    }
+
+    #[test]
+    fn memory_layout_flags_filter_amd_device_coherent_and_keep_nv_rdma() {
+        const GIB: u64 = 1 << 30;
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 2,
+            ..Default::default()
+        };
+        props.memory_heaps[0] = vk::MemoryHeap { size: 16 * GIB, flags: vk::MemoryHeapFlags::DEVICE_LOCAL };
+        props.memory_heaps[1] = vk::MemoryHeap { size: 32 * GIB, flags: vk::MemoryHeapFlags::empty() };
+        let raw_types = [
+            // Protected first on discrete heap 0 -> must be skipped by Allocation::of.
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::PROTECTED),
+            // AMD device-coherent / device-uncached -> unusable without deviceCoherentMemory feature.
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD),
+            (1, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD),
+            // NVIDIA RDMA capability flag does not disqualify ordinary buffers.
+            (0, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::RDMA_CAPABLE_NV),
+            (1, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED),
+        ];
+        props.memory_type_count = raw_types.len() as u32;
+        for (i, (heap_index, property_flags)) in raw_types.into_iter().enumerate() {
+            props.memory_types[i] = vk::MemoryType { property_flags, heap_index };
+        }
+
+        let layout = memory_layout(&props);
+        assert!(!layout.types[0].usable);
+        assert!(!layout.types[1].usable);
+        assert!(!layout.types[2].usable);
+        assert!(!layout.types[2].mappable(), "unusable host-visible type must not report mappable");
+        assert!(layout.types[3].usable, "RDMA_CAPABLE_NV must remain usable");
+        assert!(layout.types[4].usable && layout.types[4].mappable());
+
+        let allocation = Allocation::of(&layout, false);
+        assert_eq!(allocation.device_heaps, vec![0]);
+        assert_eq!(allocation.host, vec![4]);
+        assert_eq!(allocation.staging, Some(4));
+    }
+
+    #[test]
+    fn protected_only_device_local_heap_yields_no_device_heaps() {
+        const GIB: u64 = 1 << 30;
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 4 * GIB, device_local: true },
+                MemoryHeap { bytes: 16 * GIB, device_local: false },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false, usable: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true, usable: true },
+            ],
+        };
+        assert!(!layout.heap_usable(0));
+        assert!(layout.heap_usable(1));
+        assert_eq!(layout.device_local_bytes(), 0);
+        assert!(Allocation::of(&layout, false).device_heaps.is_empty());
+        assert_eq!(Allocation::of(&layout, true).device_heaps, vec![1]);
+    }
+
+    #[test]
+    fn stored_floor_probe_failure_reads_current_revision_and_ignores_missing_passing_or_corrupt() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        use seismic_native_target::{ArtifactStore, MemoryStore, PROBES};
+        use seismic_topology::{BackendName, Identity, PhysicalIdentity};
+
+        let store = MemoryStore::default();
+        let identity = Identity {
+            physical: PhysicalIdentity::Uuid([0x42; 16]),
+            backend: BackendName::Vulkan,
+            driver: "vulkan driver 3 version 109060100".into(),
+        };
+        let identity_bytes = postcard::to_allocvec(&identity).unwrap();
+        let key = seismic_native_target::probe_artifact_key::<Probed>(
+            &identity_bytes,
+            crate::probe::REVISION,
+        );
+
+        // Missing -> None.
+        assert!(stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64)).is_none());
+
+        // Corrupt bytes -> None (measurement job re-probes).
+        store.put(PROBES, &key, b"not-valid-postcard");
+        assert!(stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64)).is_none());
+
+        // All passing -> None.
+        let mut passing = Probed::default();
+        for (name, _) in <Probed as Probes>::PROBES {
+            passing.record(name, ProbeResult::Answer(1)).unwrap();
+        }
+        store.put(PROBES, &key, &postcard::to_allocvec(&passing).unwrap());
+        assert!(stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64)).is_none());
+
+        // Failed compute_numerics with diagnostic detail -> Some(reason).
+        let mut failed = passing.clone();
+        failed
+            .record(
+                "compute_numerics",
+                ProbeResult::Unanswerable(
+                    "gemv bfly row 0: got -1.1972498e4 (clst -1.1972498e4), expected -3.6859227e1 (32 mismatches)".into(),
+                ),
+            )
+            .unwrap();
+        store.put(PROBES, &key, &postcard::to_allocvec(&failed).unwrap());
+        let reason = stored_floor_probe_failure(&store, &identity, "RADV RENOIR", "Mesa 26.2.4", Some(64))
+            .expect("failed compute_numerics must disqualify device");
+        assert!(reason.contains("compute_numerics"), "{reason}");
+        assert!(reason.contains("64 lanes"), "{reason}");
+        assert!(reason.contains("gemv bfly row 0"), "{reason}");
+    }
+
+    /// Regression for Issue #688: Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`,
+    /// fixed Wave64, `maxComputeWorkgroupSubgroups = 16`) reports 1024 raw
+    /// invocations (so it still satisfies the Vulkan floor) while capping
+    /// effective `max_group_threads` to 512 so neither defaults nor the tuner
+    /// launch 1024-thread workgroups that exceed Wave64 SP register residency.
+    #[test]
+    fn qualcomm_adreno_caps_effective_max_group_threads_to_512() {
+        assert_eq!(
+            effective_max_group_threads(
+                vk::DriverId::QUALCOMM_PROPRIETARY,
+                1024,
+                Some(SubgroupWidth::Fixed64),
+                16,
+            ),
+            512
+        );
+        assert_eq!(
+            effective_max_group_threads(
+                vk::DriverId::QUALCOMM_PROPRIETARY,
+                1024,
+                Some(SubgroupWidth::Required32),
+                16,
+            ),
+            512
+        );
+        assert_eq!(
+            effective_max_group_threads(
+                vk::DriverId::QUALCOMM_PROPRIETARY,
+                256,
+                Some(SubgroupWidth::Fixed64),
+                16,
+            ),
+            256
+        );
+        // Non-Qualcomm drivers keep their reported invocation limit unchanged.
+        for (driver, width, subgroups) in [
+            (vk::DriverId::NVIDIA_PROPRIETARY, SubgroupWidth::Required32, 32),
+            (vk::DriverId::AMD_PROPRIETARY, SubgroupWidth::Required32, 32),
+            (vk::DriverId::MESA_RADV, SubgroupWidth::Fixed64, 16),
+            (vk::DriverId::INTEL_PROPRIETARY_WINDOWS, SubgroupWidth::Required32, 32),
+        ] {
+            assert_eq!(
+                effective_max_group_threads(driver, 1024, Some(width), subgroups),
+                1024,
+                "{driver:?} must not be capped"
+            );
+        }
+
+        let queried = Queried {
+            device_type: DeviceType::Integrated,
+            amd_compute_units: None,
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Fixed64),
+            min_subgroup_size: 64,
+            max_subgroup_size: 64,
+            max_compute_work_group_invocations: effective_max_group_threads(
+                vk::DriverId::QUALCOMM_PROPRIETARY,
+                1024,
+                Some(SubgroupWidth::Fixed64),
+                16,
+            ),
+            max_compute_shared_memory_size: 32768,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: false,
+            shader_rounding_mode_rte_float16: false,
+            shader_signed_zero_inf_nan_preserve_float16: false,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: false,
+            cooperative_matrix_f16_16x16x16: false,
+            integer_dot_product_4x8_mixed_signedness_accelerated: false,
+            shader_buffer_float32_atomic_add: false,
+            shader_shared_int64_atomics: false,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+        let properties = seismic_lang::device::vulkan::describe(&queried, &Probed::default())
+            .expect("Adreno X2-90 properties describe cleanly");
+        assert_eq!(properties.max_group_threads.get(), 512);
+        assert_eq!(properties.subgroup_width.get(), 64);
     }
 }

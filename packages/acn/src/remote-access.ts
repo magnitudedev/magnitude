@@ -30,9 +30,9 @@ interface Throttle {
 }
 
 /**
- * Remote browser sessions, keyed by a digest of their token. Only container installations
- * (`allowRemoteApp: true`) admit remote browser sign-ins; native installations expose inference
- * only over the network and keep the app and `/rpc` loopback-only.
+ * Remote browser sessions, keyed by a digest of their token. Remote browser sign-ins are admitted
+ * only when `network.enabled && network.remoteApp` (always true in containers, opt-in on native
+ * installations); otherwise the app and `/rpc` stay loopback-only.
  */
 export interface RemoteAccessApi {
   readonly network: NetworkAccess
@@ -110,8 +110,8 @@ export const fileSessionStore = (path: string, network: NetworkAccess) => Effect
 export const makeRemoteAccess = (
   network: NetworkAccess,
   store: RemoteSessionStore = memorySessionStore,
-  allowRemoteApp = false,
 ) => Effect.gen(function* () {
+  const allowRemoteApp = network.enabled && network.remoteApp
   const started = yield* Clock.currentTimeMillis
   const initialSessions = allowRemoteApp
     ? new Map([...yield* store.load].filter(([, lastUsed]) => started - lastUsed <= Duration.toMillis(SESSION_IDLE_LIMIT)))
@@ -193,7 +193,7 @@ export const makeRemoteAccess = (
 })
 
 const isHttps = (request: HttpServerRequest.HttpServerRequest) =>
-  request.headers["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() === "https" || request.url.startsWith("https:")
+  request.headers["x-forwarded-proto"]?.split(",")[0]?.trim().toLowerCase() === "https" || request.originalUrl.startsWith("https:")
 
 const withSessionCookie = (response: HttpServerResponse.HttpServerResponse, request: HttpServerRequest.HttpServerRequest, token: string, maxAge: Duration.Duration) =>
   HttpServerResponse.unsafeSetCookie(response, SESSION_COOKIE, token, {
@@ -210,7 +210,7 @@ const encodeFailure = Schema.encodeSync(SignInFailure)
 const decodeSignIn = Schema.decodeUnknown(SignInRequest)
 
 const REMOTE_APP_LOCAL_ONLY_MESSAGE =
-  "The Magnitude app is available only on the computer running Magnitude, or through an SSH tunnel."
+  "The Magnitude web interface is disabled for remote devices. Enable Remote web interface in Settings → Network (or set network.remoteApp: true in config.json), or use an SSH tunnel."
 
 /** `GET` reports how this caller is admitted, `POST` signs in with the key, and `/end` signs out. */
 export const installRemoteAccessRoutes = (router: HttpLayerRouter.HttpRouter, remote: RemoteAccessApi) => Effect.gen(function* () {

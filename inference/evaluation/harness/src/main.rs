@@ -447,10 +447,12 @@ fn run(command: Command) -> Result<(), String> {
     match command {
         Command::Worker { survey } => {
             use magnitude_engine::worker::{
-                WorkerExit, serve_worker, transport::stdio_worker_transport,
+                WorkerExit, serve_worker, transport::worker_process_transport,
             };
             survey.install()?;
-            let served = serve_worker(stdio_worker_transport());
+            let transport = worker_process_transport()
+                .map_err(|error| format!("opening worker transport: {error}"))?;
+            let served = serve_worker(transport);
             let code = match &served.exit {
                 WorkerExit::Prepared | WorkerExit::Shutdown => 0,
                 exit => {

@@ -58,7 +58,8 @@ pub(crate) struct AttentionSite<'a> {
 }
 
 /// A selected read's indexer at one graph class: its static axes and its
-/// pending keys' (Window) and unit keys' (Block) history rows and slab rows.
+/// pending keys' (Window, absent at rate 1) and unit keys' (Block) history rows
+/// and slab rows.
 #[derive(Clone, Copy)]
 pub(crate) struct SelectionSite {
     pub shape: crate::SelectionShape,
@@ -66,8 +67,7 @@ pub(crate) struct SelectionSite {
     /// `top` complete units. A class without scoring appends the indexer's
     /// keys alone and reads every visible row.
     pub scored: bool,
-    pub window_rows: u64,
-    pub window_slab_rows: u32,
+    pub window: Option<PickedPlane>,
     pub block_rows: u64,
     pub block_slab_rows: u32,
 }
@@ -140,6 +140,9 @@ enum PickedReals<R> {
 /// An indexing source's reals.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct IndexedReals<R> {
+    /// Its query input's pre-projection centered LayerNorm epsilon, if present
+    /// (`IndexerQuery::pre_norm`).
+    query_pre_norm: Option<R>,
     /// Its query heads' own norm's epsilon, if they have one
     /// (`IndexerQuery::norm`).
     query_norm: Option<R>,
@@ -199,6 +202,7 @@ impl<R> Numbers<R> for IndexedReals<R> {
     type Of<E> = IndexedReals<E>;
     fn map<E>(self, f: &mut impl FnMut(R) -> E) -> IndexedReals<E> {
         IndexedReals {
+            query_pre_norm: self.query_pre_norm.map(&mut *f),
             query_norm: self.query_norm.map(&mut *f),
             key_norm: self.key_norm.map(&mut *f),
             scale: f(self.scale),
@@ -313,6 +317,7 @@ impl<D, R> Copy for PickedPart<'_, D, R> {}
 #[derive(Debug)]
 pub(in crate::operators::attention) struct IndexedPart<'a, D = Dim, R = Argument<f64>> {
     pub source: &'a IndexedSource<D>,
+    pub query_pre_norm: Option<&'a R>,
     pub query_norm: Option<&'a R>,
     pub key_norm: Option<&'a R>,
     pub scale: &'a R,
@@ -369,6 +374,7 @@ fn indexed_part<'a, D, R>(
 ) -> IndexedPart<'a, D, R> {
     IndexedPart {
         source,
+        query_pre_norm: reals.query_pre_norm.as_ref(),
         query_norm: reals.query_norm.as_ref(),
         key_norm: reals.key_norm.as_ref(),
         scale: &reals.scale,
@@ -515,7 +521,8 @@ pub(crate) struct SelectedRead<D = Dim> {
     pub query_rank: bool,
     pub block: D,
     pub words: D,
-    pub window: Plane<D>,
+    /// Pending-key Window domain; `None` at `block == 1` (`Pool::Identity`).
+    pub window: Option<Plane<D>>,
     pub keys: SelectedKeys,
     pub source: IndexedSource<D>,
 }
@@ -648,7 +655,7 @@ impl<D> Numbers<D> for AttentionBlock<D> {
                 query_rank: read.query_rank,
                 block: f(read.block),
                 words: f(read.words),
-                window: read.window.map(&mut *f),
+                window: read.window.map(|window| window.map(&mut *f)),
                 keys: read.keys,
                 source: read.source.map(&mut *f),
             }),
@@ -752,7 +759,7 @@ fn split_selected(
         query_rank: matches!(indexer.query.input, magnitude_family_contracts::IndexerInput::QueryRank),
         block: site.shape.block,
         words: site.shape.words,
-        window: Plane { rows: site.window_rows, slab_rows: u64::from(site.window_slab_rows) },
+        window: site.window.map(plane),
         keys: SelectedKeys {
             gated: matches!(read.keys.pool, Pool::SoftmaxGated { .. }),
             place: matches!(read.keys.pool, Pool::SoftmaxGated { position: Some(_), .. }),
@@ -778,6 +785,7 @@ fn split_selected(
             PoolNorm::Token { norm, .. } => norm.epsilon,
         },
         indexer: IndexedReals {
+            query_pre_norm: indexer.query.pre_norm.as_ref().map(|pre| pre.epsilon),
             query_norm: match &indexer.query.norm {
                 HeadNorm::Rms(norm) => Some(norm.epsilon),
                 HeadNorm::L2Clip { epsilon, .. } => Some(*epsilon),
@@ -832,6 +840,7 @@ fn split_picked(picked: PickedBlock<'_>) -> (PickedSource<u64>, PickedReals<f64>
         }),
     };
     let reals = IndexedReals {
+        query_pre_norm: indexer.query.pre_norm.as_ref().map(|pre| pre.epsilon),
         query_norm: match &indexer.query.norm {
             HeadNorm::Rms(norm) => Some(norm.epsilon),
             HeadNorm::L2Clip { epsilon, .. } => Some(*epsilon),

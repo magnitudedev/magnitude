@@ -91,7 +91,7 @@ fn vulkan_streaming_forms() {
     let mut route_without_shared = route;
     route_without_shared.iter_mut().find(|(name, _)| *name == "S").unwrap().1 = 0;
     requests.push(request("routed_route_shared", &route_elements, &route_without_shared));
-    let select = [("H", 2048), ("E", 64), ("K", 4), ("ES", 0)];
+    let select = [("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)];
     let select_elements = [("A", b), ("NW", b), ("RNW", b), ("RW", b)];
     requests.push(request("routed_select", &select_elements, &select));
     // Across a link (a tier, TM = E) and on unified memory (none).
@@ -201,15 +201,15 @@ fn vulkan_attention_worklist_forms_without_maximal_reconvergence() {
 ///    (`merge_maximal_reconvergence_returns: true`, `inline_calls: false`) and
 ///    `MESA_RADV` (`inline_calls: true`).
 /// 4. On Vulkan (`SEISMIC_PARKS_IN_KERNELS == 0`), `routed_round` and
-///    `routed_land` convert packed records directly via `NAME_place` (no
-///    20 KiB LDS `streaming_window_copy`, no `_place_shared`, no inner loop
-///    barriers or `LAND_ITEMS` atomics), macro-inline `streaming_land` so its
-///    two `barrier()` (`0x108`) calls live directly in `main()` without
-///    `#pragma seismic_inline_calls` / `InlineExhaustive` bloat under
-///    `AMD_PROPRIETARY`, unify onto a single Workgroup block
-///    (`seismic_shared_i32`), and — along with `routed_copy` — read their
-///    indirect dispatch dimensions from `SEISMIC_BUFFER_GRID` rather than
-///    `BuiltIn NumWorkgroups`. Meanwhile `routed_output` also keeps
+///    `routed_land` convert packed records directly via `NAME_place` (identical
+///    to `repack_weight.comp`) with zero Workgroup shared memory, zero
+///    `OpControlBarrier`, zero `OpMemoryBarrier` (`routed_round`) or exactly
+///    one Device-scope `streaming_system_fence()` `OpMemoryBarrier` before
+///    `streaming_site_publish()` (`routed_land`), zero `OpAtomic*`, zero
+///    `OpCapability Int64Atomics`, zero `OpSpecConstantOp` (`UDiv` on duplicate
+///    `SpecId 0`), and — along with `routed_copy` — read their indirect
+///    dispatch dimensions from `SEISMIC_BUFFER_GRID` rather than
+///    `BuiltIn NumWorkgroups`. Meanwhile `routed_output` keeps
 ///    `inline_calls: false` under `AMD_PROPRIETARY` and macro-inlines its
 ///    arrival barrier.
 #[test]
@@ -325,28 +325,52 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const OP_NAME: u32 = 5;
                 const OP_MEMORY_MODEL: u32 = 14;
                 const OP_ENTRY_POINT: u32 = 15;
+                const OP_CAPABILITY: u32 = 17;
                 const OP_TYPE_INT: u32 = 21;
                 const OP_TYPE_POINTER: u32 = 32;
                 const OP_CONSTANT: u32 = 43;
+                const OP_SPEC_CONSTANT_OP: u32 = 52;
                 const OP_FUNCTION: u32 = 54;
                 const OP_FUNCTION_END: u32 = 56;
                 const OP_FUNCTION_CALL: u32 = 57;
                 const OP_VARIABLE: u32 = 59;
+                const OP_LOAD: u32 = 61;
+                const OP_STORE: u32 = 62;
+                const OP_ACCESS_CHAIN: u32 = 65;
+                const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+                const OP_PTR_ACCESS_CHAIN: u32 = 67;
                 const OP_DECORATE: u32 = 71;
+                const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+                const SCOPE_DEVICE: u32 = 1;
+                const MEM_ALIGNED: u32 = 0x02;
+                const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
+                const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
+                const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
                 const OP_CONTROL_BARRIER: u32 = 224;
                 const OP_MEMORY_BARRIER: u32 = 225;
+                const OP_ATOMIC_LOAD: u32 = 227;
+                const OP_ATOMIC_STORE: u32 = 228;
+                const OP_ATOMIC_EXCHANGE: u32 = 229;
+                const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+                const OP_ATOMIC_IINCREMENT: u32 = 232;
+                const OP_ATOMIC_IDECREMENT: u32 = 233;
+                const OP_ATOMIC_IADD: u32 = 234;
+                const OP_ATOMIC_ISUB: u32 = 235;
+                const OP_ATOMIC_SMIN: u32 = 236;
+                const OP_ATOMIC_UMIN: u32 = 237;
+                const OP_ATOMIC_SMAX: u32 = 238;
+                const OP_ATOMIC_UMAX: u32 = 239;
+                const CAPABILITY_INT64_ATOMICS: u32 = 12;
                 const DECORATION_BUILT_IN: u32 = 11;
                 const BUILT_IN_NUM_WORKGROUPS: u32 = 24;
                 const MEMORY_MODEL_VULKAN: u32 = 3;
                 const STORAGE_WORKGROUP: u32 = 4;
-                const SCOPE_WORKGROUP: u32 = 2;
                 const SCOPE_QUEUE_FAMILY: u32 = 5;
                 const SEM_ACQUIRE_RELEASE: u32 = 0x8;
                 const SEM_UNIFORM_MEMORY: u32 = 0x40;
                 const SEM_WORKGROUP_MEMORY: u32 = 0x100;
                 const SEM_MAKE_AVAILABLE: u32 = 0x2000;
                 const SEM_MAKE_VISIBLE: u32 = 0x4000;
-                const WORKGROUP_BARRIER_SEMANTICS: u32 = SEM_ACQUIRE_RELEASE | SEM_WORKGROUP_MEMORY;
                 let decode_spv_str = |words: &[u32]| -> String {
                     let bytes: Vec<u8> = words
                         .iter()
@@ -373,19 +397,28 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                         ));
                     }
                     let mut names = std::collections::HashMap::<u32, String>::new();
-                    let mut entry_fn_id = None::<u32>;
                     let mut entry_interfaces = std::collections::HashSet::<u32>::new();
                     let mut ptr_types = std::collections::HashMap::<u32, (u32, u32)>::new();
                     let mut workgroup_vars = Vec::<(u32, u32)>::new();
                     let mut int32_types = std::collections::HashSet::new();
                     let mut u32_constants = std::collections::HashMap::new();
+                    let mut psb_ptr_types = std::collections::HashSet::<u32>::new();
+                    let mut psb_ptrs = std::collections::HashSet::<u32>::new();
+                    let mut device_coherent_loads = 0usize;
+                    let mut device_coherent_stores = 0usize;
+                    let mut non_private_loads = 0usize;
+                    let mut non_private_stores = 0usize;
+                    let mut qf_loads = 0usize;
+                    let mut qf_stores = 0usize;
                     let mut at = 5;
                     let mut saw_vmm = false;
                     let mut saw_num_workgroups = false;
+                    let mut saw_int64_atomics = false;
+                    let mut spec_constant_ops = 0usize;
                     let mut control_barriers = 0usize;
-                    let mut helper_control_barriers = 0usize;
+                    let mut memory_barriers = Vec::<(Option<u32>, Option<u32>)>::new();
+                    let mut atomics = 0usize;
                     let mut function_calls = 0usize;
-                    let mut in_entry = false;
                     while at < module.len() {
                         let words = (module[at] >> 16) as usize;
                         let opcode = module[at] & 0xffff;
@@ -395,8 +428,10 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 let name = decode_spv_str(&module[at + 2..at + words]);
                                 names.insert(id, name);
                             }
+                            OP_CAPABILITY if words >= 2 && module[at + 1] == CAPABILITY_INT64_ATOMICS => {
+                                saw_int64_atomics = true;
+                            }
                             OP_ENTRY_POINT if words >= 4 => {
-                                entry_fn_id = Some(module[at + 2]);
                                 // Skip execution model, entry id, and NUL-terminated name string.
                                 let mut idx = 3;
                                 while idx < words && (module[at + idx] & 0xff00_0000) != 0
@@ -420,9 +455,61 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             }
                             OP_TYPE_POINTER if words >= 4 => {
                                 ptr_types.insert(module[at + 1], (module[at + 2], module[at + 3]));
+                                if module[at + 2] == STORAGE_PHYSICAL_STORAGE_BUFFER {
+                                    psb_ptr_types.insert(module[at + 1]);
+                                }
+                            }
+                            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
+                                if words >= 4 && psb_ptr_types.contains(&module[at + 1]) =>
+                            {
+                                psb_ptrs.insert(module[at + 2]);
+                            }
+                            OP_LOAD if words >= 5 && psb_ptrs.contains(&module[at + 3]) => {
+                                let mem_operands = module[at + 4];
+                                if (mem_operands & MEM_NON_PRIVATE_POINTER) != 0 {
+                                    non_private_loads += 1;
+                                    if (mem_operands & MEM_MAKE_POINTER_VISIBLE) != 0 {
+                                        let mut op_idx = at + 5;
+                                        if (mem_operands & MEM_ALIGNED) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if op_idx < at + words {
+                                            match u32_constants.get(&module[op_idx]).copied() {
+                                                Some(SCOPE_DEVICE) => device_coherent_loads += 1,
+                                                Some(SCOPE_QUEUE_FAMILY) => qf_loads += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            OP_STORE if words >= 4 && psb_ptrs.contains(&module[at + 1]) => {
+                                let mem_operands = module[at + 3];
+                                if (mem_operands & MEM_NON_PRIVATE_POINTER) != 0 {
+                                    non_private_stores += 1;
+                                    if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                        let mut op_idx = at + 4;
+                                        if (mem_operands & MEM_ALIGNED) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if op_idx < at + words {
+                                            match u32_constants.get(&module[op_idx]).copied() {
+                                                Some(SCOPE_DEVICE) => device_coherent_stores += 1,
+                                                Some(SCOPE_QUEUE_FAMILY) => qf_stores += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
                                 u32_constants.insert(module[at + 2], module[at + 3]);
+                            }
+                            OP_SPEC_CONSTANT_OP => {
+                                spec_constant_ops += 1;
                             }
                             OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
                                 workgroup_vars.push((module[at + 2], module[at + 1]));
@@ -430,10 +517,6 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             OP_FUNCTION if words >= 5 => {
                                 let fn_id = module[at + 2];
                                 let fn_name = names.get(&fn_id).map(String::as_str);
-                                in_entry = entry_fn_id == Some(fn_id)
-                                    || fn_name.is_some_and(|n| {
-                                        n.starts_with(&format!("{}(", entry.symbol))
-                                    });
                                 if let Some(name) = fn_name {
                                     if is_landing
                                         && (name.starts_with("streaming_barrier(")
@@ -467,9 +550,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             OP_FUNCTION_CALL => {
                                 function_calls += 1;
                             }
-                            OP_FUNCTION_END => {
-                                in_entry = false;
-                            }
+                            OP_FUNCTION_END => {}
                             OP_DECORATE
                                 if words >= 4
                                     && module[at + 2] == DECORATION_BUILT_IN
@@ -480,6 +561,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             OP_MEMORY_BARRIER if words >= 3 => {
                                 let scope = u32_constants.get(&module[at + 1]).copied();
                                 let sem = u32_constants.get(&module[at + 2]).copied();
+                                memory_barriers.push((scope, sem));
                                 if scope == Some(SCOPE_QUEUE_FAMILY)
                                     && sem.is_some_and(|s| (s & SEM_WORKGROUP_MEMORY) != 0)
                                 {
@@ -500,21 +582,20 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             }
                             OP_CONTROL_BARRIER if words >= 4 && is_landing => {
                                 control_barriers += 1;
-                                if !in_entry {
-                                    helper_control_barriers += 1;
-                                }
-                                let exec_scope = u32_constants.get(&module[at + 1]).copied();
-                                let mem_scope = u32_constants.get(&module[at + 2]).copied();
-                                let sem = u32_constants.get(&module[at + 3]).copied();
-                                if exec_scope != Some(SCOPE_WORKGROUP)
-                                    || mem_scope != Some(SCOPE_WORKGROUP)
-                                    || sem != Some(WORKGROUP_BARRIER_SEMANTICS)
-                                {
-                                    return Verdict::Failed(format!(
-                                        "[{label}] {} OpControlBarrier expected Workgroup/Workgroup/0x108 (exec={exec_scope:?}, mem={mem_scope:?}, sem={sem:?})",
-                                        entry.symbol
-                                    ));
-                                }
+                            }
+                            OP_ATOMIC_LOAD
+                            | OP_ATOMIC_STORE
+                            | OP_ATOMIC_EXCHANGE
+                            | OP_ATOMIC_COMPARE_EXCHANGE
+                            | OP_ATOMIC_IINCREMENT
+                            | OP_ATOMIC_IDECREMENT
+                            | OP_ATOMIC_IADD
+                            | OP_ATOMIC_ISUB
+                            | OP_ATOMIC_SMIN
+                            | OP_ATOMIC_UMIN
+                            | OP_ATOMIC_SMAX
+                            | OP_ATOMIC_UMAX => {
+                                atomics += 1;
                             }
                             _ => {}
                         }
@@ -523,12 +604,6 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                     if !saw_vmm {
                         return Verdict::Failed(format!(
                             "[{label}] {} missing OpMemoryModel ... Vulkan",
-                            entry.symbol
-                        ));
-                    }
-                    if is_landing && control_barriers == 0 {
-                        return Verdict::Failed(format!(
-                            "[{label}] {} expected at least one Workgroup OpControlBarrier",
                             entry.symbol
                         ));
                     }
@@ -544,7 +619,7 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             .copied()
                             .filter(|(var_id, _)| entry_interfaces.contains(var_id))
                             .collect();
-                        if active_workgroup_vars.len() != 1 {
+                        if !active_workgroup_vars.is_empty() {
                             let ty_names: Vec<_> = active_workgroup_vars
                                 .iter()
                                 .map(|(_, ptr_ty)| {
@@ -555,34 +630,69 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 })
                                 .collect();
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected exactly 1 active Workgroup variable (`seismic_shared_i32_t`), found {}: {ty_names:?}",
+                                "[{label}] {} expected 0 active Workgroup variables on boundary-parked Vulkan, found {}: {ty_names:?}",
                                 entry.symbol,
                                 active_workgroup_vars.len()
                             ));
                         }
-                        let (_, ptr_ty) = active_workgroup_vars[0];
-                        let ty_name = ptr_types
-                            .get(&ptr_ty)
-                            .and_then(|&(_, pointee)| names.get(&pointee).map(String::as_str));
-                        if ty_name != Some("seismic_shared_i32_t") {
+                        if control_barriers != 0 {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected sole Workgroup block `seismic_shared_i32_t`, found `{ty_name:?}`",
+                                "[{label}] {} expected 0 OpControlBarrier instructions on boundary-parked Vulkan, found {control_barriers}",
                                 entry.symbol
                             ));
                         }
-                        if entry.symbol == "routed_round" && helper_control_barriers != 0 {
+                        if entry.symbol == "routed_land" {
+                            let expected_sem = SEM_ACQUIRE_RELEASE
+                                | SEM_UNIFORM_MEMORY
+                                | SEM_MAKE_AVAILABLE
+                                | SEM_MAKE_VISIBLE;
+                            if memory_barriers.as_slice()
+                                != [(Some(SCOPE_DEVICE), Some(expected_sem))]
+                            {
+                                return Verdict::Failed(format!(
+                                    "[{label}] {} expected exactly 1 Device-scope OpMemoryBarrier (sem={expected_sem:#x}) for streaming_system_fence() before streaming_site_publish(), found {memory_barriers:?}",
+                                    entry.symbol
+                                ));
+                            }
+                        } else if !memory_barriers.is_empty() {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected all OpControlBarrier instructions directly in `{}`/main(), found {helper_control_barriers} in helper functions",
+                                "[{label}] {} expected 0 OpMemoryBarrier instructions on boundary-parked Vulkan, found {}",
                                 entry.symbol,
-                                entry.symbol
+                                memory_barriers.len()
                             ));
                         }
-                        if entry.symbol == "routed_round" && control_barriers != 2 {
+                        if atomics != 0 || saw_int64_atomics {
                             return Verdict::Failed(format!(
-                                "[{label}] {} expected exactly 2 OpControlBarrier instructions (broadcast + arrival, zero inside conversion loop), found {control_barriers}",
+                                "[{label}] {} expected 0 OpAtomic* instructions and no Int64Atomics on boundary-parked Vulkan (atomics={atomics}, int64_atomics={saw_int64_atomics})",
                                 entry.symbol
                             ));
                         }
+                        if spec_constant_ops != 0 {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} expected 0 OpSpecConstantOp instructions (no gl_WorkGroupSize UDiv on duplicate SpecId 0), found {spec_constant_ops}",
+                                entry.symbol
+                            ));
+                        }
+                        if let Some(bad) = names.values().find(|name| {
+                            name.starts_with("land_")
+                                && (name.contains("_store(")
+                                    || name.contains("_place_unit(")
+                                    || name.contains("_place_fixed("))
+                        }) {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} unexpectedly emitted non-inlined by-value array repack helper `{bad}`",
+                                entry.symbol
+                            ));
+                        }
+                    }
+                    if (entry.symbol == "routed_output_project"
+                        || entry.symbol.starts_with("routed_output_gathered"))
+                        && (device_coherent_loads == 0 || device_coherent_stores == 0)
+                    {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} coherent scratch operands: non_private_loads={non_private_loads} device_loads={device_coherent_loads} qf_loads={qf_loads} non_private_stores={non_private_stores} device_stores={device_coherent_stores} qf_stores={qf_stores}",
+                            entry.symbol
+                        ));
                     }
                     if !target.inline_calls && function_calls == 0 {
                         return Verdict::Failed(format!(
@@ -762,6 +872,8 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
     let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
     let g3 = Element::named("gguf_q3_k").unwrap();
     let w3 = Element::named("q3k@rows16").unwrap();
+    let w4 = Element::named("q4g32@rows16").unwrap();
+    let wi = Element::named("iq1s@rows16").unwrap();
     let b = Element::bf16();
     let h = Element::f16();
     let f = Element::f32();
@@ -786,6 +898,16 @@ fn vulkan_vmm_vision_and_q3k_form_for_amd_proprietary() {
             "vision_linear",
             &[("A", h), ("W", b), ("B", f), ("Y", f)],
             &[("N", 1152), ("K", 1152), ("NB", 1), ("NR", 1), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", b), ("W", w4), ("B", f), ("Y", b)],
+            &[("N", 1536), ("K", 1536), ("NB", 1), ("NR", 0), ("NG", 0), ("NC", 0)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", b), ("W", wi), ("B", f), ("Y", b)],
+            &[("N", 1536), ("K", 256), ("NB", 1), ("NR", 0), ("NG", 0), ("NC", 0)],
         ),
         request(
             "routed_route_shared",
@@ -977,6 +1099,7 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
             const OP_TYPE_POINTER: u32 = 32;
             const OP_CONSTANT: u32 = 43;
             const OP_LOAD: u32 = 61;
+            const OP_STORE: u32 = 62;
             const OP_ACCESS_CHAIN: u32 = 65;
             const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
             const OP_PTR_ACCESS_CHAIN: u32 = 67;
@@ -984,11 +1107,13 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
             const CAP_FLOAT16: u32 = 9;
             const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
             const SCOPE_DEVICE: u32 = 1;
+            const SCOPE_QUEUE_FAMILY: u32 = 5;
             const MEM_ALIGNED: u32 = 0x02;
             const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
             const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
             const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
             const COHERENT_LOAD_OPERANDS: u32 = MEM_MAKE_POINTER_VISIBLE | MEM_NON_PRIVATE_POINTER;
+            const COHERENT_STORE_OPERANDS: u32 = MEM_MAKE_POINTER_AVAILABLE | MEM_NON_PRIVATE_POINTER;
 
             for entry in &formation.program.entries {
                 let module = match seismic_vulkan::formation::form(
@@ -1014,6 +1139,8 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                 let mut psb_ptr_types = HashSet::<u32>::new();
                 let mut psb_ptrs = HashSet::<u32>::new();
                 let mut device_coherent_loads = 0usize;
+                let mut device_coherent_stores = 0usize;
+                let mut queue_family_coherent_ops = 0usize;
                 while at < module.len() {
                     let words = (module[at] >> 16) as usize;
                     let opcode = module[at] & 0xffff;
@@ -1053,10 +1180,28 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                                 if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
                                     op_idx += 1;
                                 }
-                                if op_idx < at + words
-                                    && u32_constants.get(&module[op_idx]).copied() == Some(SCOPE_DEVICE)
-                                {
-                                    device_coherent_loads += 1;
+                                if op_idx < at + words {
+                                    match u32_constants.get(&module[op_idx]).copied() {
+                                        Some(SCOPE_DEVICE) => device_coherent_loads += 1,
+                                        Some(SCOPE_QUEUE_FAMILY) => queue_family_coherent_ops += 1,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        OP_STORE if words >= 4 && psb_ptrs.contains(&module[at + 1]) => {
+                            let mem_operands = module[at + 3];
+                            if (mem_operands & COHERENT_STORE_OPERANDS) == COHERENT_STORE_OPERANDS {
+                                let mut op_idx = at + 4;
+                                if (mem_operands & MEM_ALIGNED) != 0 {
+                                    op_idx += 1;
+                                }
+                                if op_idx < at + words {
+                                    match u32_constants.get(&module[op_idx]).copied() {
+                                        Some(SCOPE_DEVICE) => device_coherent_stores += 1,
+                                        Some(SCOPE_QUEUE_FAMILY) => queue_family_coherent_ops += 1,
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -1070,11 +1215,37 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                         entry.symbol
                     ));
                 }
-                let is_sited_combine =
-                    entry.symbol == "routed_output_combine" || entry.symbol == "routed_down_sited";
-                if is_sited_combine && device_coherent_loads == 0 {
+                if queue_family_coherent_ops > 0 {
                     return Verdict::Failed(format!(
-                        "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad for site_output",
+                        "[POLARIS_RADV] {} emitted {queue_family_coherent_ops} QueueFamily-scope coherent PhysicalStorageBuffer ops (use member `devicecoherent` instead of block-level `coherent`)",
+                        entry.symbol
+                    ));
+                }
+                let needs_device_coherent_loads = matches!(
+                    entry.symbol.as_str(),
+                    "routed_output_combine"
+                        | "routed_down_sited"
+                        | "routed_stage_host"
+                        | "routed_round"
+                        | "routed_land"
+                        | "routed_copy"
+                        | "routed_pass_map"
+                        | "routed_seed_commit"
+                        | "attention_prefill_list"
+                );
+                if needs_device_coherent_loads && device_coherent_loads == 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad",
+                        entry.symbol
+                    ));
+                }
+                let needs_device_coherent_stores = matches!(
+                    entry.symbol.as_str(),
+                    "routed_stage_host" | "routed_pass_map" | "routed_seed_commit" | "attention_prefill_list"
+                );
+                if needs_device_coherent_stores && device_coherent_stores == 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing Device-scope MakePointerAvailable|NonPrivatePointer OpStore",
                         entry.symbol
                     ));
                 }
@@ -1093,6 +1264,8 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
         request("routed_output_sited", &[("A", b)], &[("H", 2560), ("SN", 4), ("IN", 4), ("K", 8)]),
         request("routed_down_sited", &[("A", b), ("R", f)], &[("H", 2560), ("K", 8)]),
         request("routed_copy", &[("U", w)], &[]),
+        request("routed_pass_map", &[], &[]),
+        request("routed_seed_commit", &[], &[("X", 64)]),
         request("routed_stage_host", &[("UG", w), ("UU", w), ("UD", w)], &[("K", 8)]),
         request("routed_round", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w)], &[]),
         request("routed_land", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w), ("A", b)], &[("K", 8)]),
@@ -1150,5 +1323,3480 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
         "{} of {} requests failed Polaris RADV formation: {failed:#?}",
         failed.len(),
         requests.len()
+    );
+}
+
+/// Regression for Issue #688: Qualcomm Adreno X2-90 (`QUALCOMM_PROPRIETARY`,
+/// fixed Wave64 `subgroup_lanes = 64`, `max_group_threads = 512`,
+/// `float16 = false`, `matrix = false`, `maximal_reconvergence = true`,
+/// `inline_calls = true`, `merge_maximal_reconvergence_returns = true`) — plus
+/// Wave64 without `maximal_reconvergence` and Wave32 with
+/// `maximal_reconvergence` — forms Adreno's critical kernels (`dense_expand`
+/// with `Q4`/`Q6_K`/`Q8_0`, `embedding_rows`, `readout_head_rows`,
+/// `attention_prefill`, `attention_decode`, `gated_delta_step`, `shape_rows`,
+/// `rows_topk`, `routed_scratch_request`, `per_layer_inputs`) cleanly to
+/// `spirv-val`-valid SPIR-V with:
+/// - every default launch at `threads <= 512` under the Adreno X2-90 device
+///   profile (`max_group_threads = 512`), and 1024-thread overrides rejected,
+/// - zero 8-bit `OpConvertSToF` / `OpConvertUToF`,
+/// - zero `OpFunctionCall` instructions,
+/// - zero `OpCapability Float16`,
+/// - zero `WorkgroupMemoryExplicitLayoutKHR` on single-view/shared-free kernels,
+/// - at most one return per function when `maximal_reconvergence` is enabled.
+#[test]
+fn vulkan_adreno_x2_90_dense_expand_and_gated_delta_step_form() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use seismic::device::DeviceValues;
+
+    struct AdrenoX290Device;
+    impl DeviceValues for AdrenoX290Device {
+        fn value(&self, name: &str) -> u64 {
+            match name {
+                "subgroup_width" => 64,
+                "max_group_threads" => 512,
+                "float16" | "matrix" | "wide_accumulators" | "mixed_dot" => 0,
+                _ => seismic::device::BackendFloor(BackendName::Vulkan).value(name),
+            }
+        }
+        fn measured(&self, name: &str) -> Option<u64> {
+            seismic::device::BackendFloor(BackendName::Vulkan).measured(name)
+        }
+    }
+
+    const ADRENO_X2_90_WAVE64_BASE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_X2_90_WAVE64_MAX_RECONV: seismic_vulkan::FormationTarget =
+        seismic_vulkan::FormationTarget {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            ..ADRENO_X2_90_WAVE64_BASE
+        };
+    const ADRENO_X2_90_WAVE32_MAX_RECONV: seismic_vulkan::FormationTarget =
+        seismic_vulkan::FormationTarget {
+            subgroup_lanes: 32,
+            ..ADRENO_X2_90_WAVE64_MAX_RECONV
+        };
+
+    struct AdrenoVerifier;
+    impl Forming for AdrenoVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_CAPABILITY: u32 = 17;
+            const OP_TYPE_INT: u32 = 21;
+            const OP_TYPE_VECTOR: u32 = 23;
+            const OP_TYPE_FUNCTION: u32 = 33;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_VARIABLE: u32 = 59;
+            const OP_DECORATE: u32 = 71;
+            const OP_CONVERT_S_TO_F: u32 = 111;
+            const OP_CONVERT_U_TO_F: u32 = 112;
+            const OP_RETURN: u32 = 253;
+            const OP_RETURN_VALUE: u32 = 254;
+            const DEC_ALIASED: u32 = 20;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const CAP_FLOAT16: u32 = 9;
+            const CAP_WMEL: u32 = 4428;
+
+            let label = format!(
+                "ADRENO_X2_90_W{}{}",
+                facts.subgroup_lanes,
+                if facts.maximal_reconvergence { "+MR" } else { "" }
+            );
+            for entry in &formation.program.entries {
+                // Clamp group size to Adreno's 512-thread cap when forming
+                // entries whose floor default is 1024 (e.g. shape_rows_select,
+                // rows_topk, routed_scratch_request) so spirv-val validates
+                // the exact 512-thread specialization Adreno runs.
+                let mut entry = entry.clone();
+                if let Some([x, y, z]) = entry.group_size {
+                    if x * y * z > 512 {
+                        entry.group_size = Some([512, 1, 1]);
+                    }
+                }
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    &entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut at = 5;
+                let mut inst_count = 0usize;
+                let mut function_types = 0usize;
+                let mut functions = 0usize;
+                let mut function_calls = 0usize;
+                let mut current_returns = 0usize;
+                let mut max_returns = 0usize;
+                let mut workgroup_var_ids = Vec::new();
+                let mut aliased_ids = std::collections::HashSet::new();
+                let mut int8_types = std::collections::HashSet::new();
+                let mut int8_values = std::collections::HashSet::new();
+                let mut has_wmel = false;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    inst_count += 1;
+                    match opcode {
+                        OP_CAPABILITY if words >= 2 => match module[at + 1] {
+                            CAP_FLOAT16 => {
+                                return Verdict::Failed(format!(
+                                    "[{label}] {} emitted OpCapability Float16 with float16=false",
+                                    entry.symbol
+                                ));
+                            }
+                            CAP_WMEL => has_wmel = true,
+                            _ => {}
+                        },
+                        OP_TYPE_INT if words >= 4 && module[at + 2] == 8 => {
+                            int8_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_VECTOR if words >= 4 && int8_types.contains(&module[at + 2]) => {
+                            int8_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_FUNCTION => function_types += 1,
+                        OP_FUNCTION => {
+                            functions += 1;
+                            current_returns = 0;
+                        }
+                        OP_RETURN | OP_RETURN_VALUE => current_returns += 1,
+                        OP_FUNCTION_END => max_returns = max_returns.max(current_returns),
+                        OP_FUNCTION_CALL => function_calls += 1,
+                        OP_DECORATE if words >= 3 && module[at + 2] == DEC_ALIASED => {
+                            aliased_ids.insert(module[at + 1]);
+                        }
+                        OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_WORKGROUP => {
+                            workgroup_var_ids.push(module[at + 2]);
+                        }
+                        OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
+                            if words >= 4 && int8_values.contains(&module[at + 3]) =>
+                        {
+                            return Verdict::Failed(format!(
+                                "[{label}] {} emitted 8-bit OpConvert{{S,U}}ToF (opcode {opcode})",
+                                entry.symbol
+                            ));
+                        }
+                        _ => {
+                            if words >= 3 && int8_types.contains(&module[at + 1]) {
+                                int8_values.insert(module[at + 2]);
+                            }
+                        }
+                    }
+                    at += words;
+                }
+                let workgroup_vars = workgroup_var_ids.len();
+                eprintln!(
+                    "[{label}] {}: words={} insts={} fns={} fn_types={} calls={} wg_vars={} wmel={} max_returns={}",
+                    entry.symbol,
+                    module.len(),
+                    inst_count,
+                    functions,
+                    function_types,
+                    function_calls,
+                    workgroup_vars,
+                    has_wmel,
+                    max_returns
+                );
+                if function_calls != 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} left {function_calls} OpFunctionCall instructions (expected 0)",
+                        entry.symbol
+                    ));
+                }
+                if function_types != functions {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} left unreferenced OpTypeFunction declarations ({function_types} types for {functions} functions)",
+                        entry.symbol
+                    ));
+                }
+                // Single-view and shared-free kernels (e.g. `gated_delta_step`,
+                // `repack_weight`) must lower to plain Workgroup arrays with
+                // zero `WorkgroupMemoryExplicitLayoutKHR` (#688).
+                if workgroup_vars <= 1 && has_wmel {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} kept WorkgroupMemoryExplicitLayoutKHR with only {workgroup_vars} Workgroup variable(s)",
+                        entry.symbol
+                    ));
+                }
+                if workgroup_vars >= 2
+                    && !workgroup_var_ids.iter().all(|id| aliased_ids.contains(id))
+                {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} has {workgroup_vars} Workgroup blocks without Aliased decoration on every block",
+                        entry.symbol
+                    ));
+                }
+                if facts.maximal_reconvergence && max_returns > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} has {max_returns} returns in a function (expected <= 1 under merge_maximal_reconvergence_returns)",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let q4 = Element::named("q4g32s@rows16").unwrap();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let q6k = Element::named("q6k@rows16").unwrap();
+    let q8 = Element::named("q8g32s@rows16").unwrap();
+
+    // 1. Verify Adreno X2-90's `max_group_threads = 512` profile resolves
+    //    every default launch to `<= 512` threads and refuses 1024-thread
+    //    overrides across sampling, indexer, streaming, projections, and PLE.
+    {
+        use magnitude_kernels::{dense_expand, shape_rows};
+        use seismic::EntryContract;
+
+        let shape_dims = [("Sx", 1u64), ("V", 262_144), ("Hn", 64)];
+        let shape_params = shape_rows::Entry::contract_default_params(
+            BackendName::Vulkan,
+            Some(&AdrenoX290Device),
+            &[],
+            &shape_dims,
+        )
+        .expect("shape_rows defaults on Adreno 512-thread profile");
+        let select_width = shape_params
+            .iter()
+            .find(|(k, _)| *k == "SELECT_WIDTH")
+            .map(|(_, v)| *v)
+            .expect("SELECT_WIDTH param");
+        assert_eq!(select_width, 512, "shape_rows must default SELECT_WIDTH=512 on Adreno");
+        assert!(
+            shape_rows::Entry::contract_admit(
+                BackendName::Vulkan,
+                Some(&AdrenoX290Device),
+                &[],
+                &shape_dims,
+                &[("PARTS", 64), ("WIDTH", 256), ("SELECT_WIDTH", 1024)],
+            )
+            .is_err(),
+            "shape_rows must reject SELECT_WIDTH=1024 on 512-thread Adreno"
+        );
+
+        let dense_elems = [("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)];
+        let dense_dims = [
+            ("M", 1u64),
+            ("F", 15_360),
+            ("GS", 0),
+            ("H", 3840),
+            ("LB", 0),
+            ("NM", 3840),
+            ("PT", 1),
+            ("US", 0),
+            ("GB", 0),
+            ("UB", 0),
+        ];
+        let dense_params = dense_expand::Entry::contract_default_params(
+            BackendName::Vulkan,
+            Some(&AdrenoX290Device),
+            &dense_elems,
+            &dense_dims,
+        )
+        .expect("dense_expand defaults on Adreno 512-thread profile");
+        let simdgroups = dense_params
+            .iter()
+            .find(|(k, _)| *k == "SIMDGROUPS")
+            .map(|(_, v)| *v)
+            .expect("SIMDGROUPS param");
+        assert!(simdgroups * 32 <= 512, "dense_expand default SIMDGROUPS={simdgroups} exceeds 512 threads");
+        let mut illegal_dense = dense_params.clone();
+        illegal_dense
+            .iter_mut()
+            .find(|(k, _)| *k == "SIMDGROUPS")
+            .unwrap()
+            .1 = 32;
+        assert!(
+            dense_expand::Entry::contract_admit(
+                BackendName::Vulkan,
+                Some(&AdrenoX290Device),
+                &dense_elems,
+                &dense_dims,
+                &illegal_dense,
+            )
+            .is_err(),
+            "dense_expand must reject SIMDGROUPS=32 (1024 threads) on 512-thread Adreno"
+        );
+
+        // Verify evaluated launch threadgroup sizes are all <= 512 on Adreno
+        // for rows_topk, routed_scratch_request, shape_rows, embedding_rows,
+        // readout_head_rows, dense_expand, and per_layer_inputs.
+        let checked = module.checked();
+        let check_max_threads = |entry_name: &str,
+                                 elems: &[(&str, Element)],
+                                 statics: &[(&str, u64)]| {
+            let info = checked
+                .entries()
+                .iter()
+                .find(|e| e.name == entry_name)
+                .unwrap_or_else(|| panic!("missing entry {entry_name}"));
+            let native = checked
+                .native_implementation(info.id, BackendName::Vulkan)
+                .unwrap_or_else(|| panic!("missing Vulkan native for {entry_name}"));
+            let bindings = elems.iter().fold(
+                seismic_lang::entry::ElementBindings::new(),
+                |bindings, (name, element)| bindings.bind(name, element.id()),
+            );
+            let bound = native
+                .at_elements(&bindings)
+                .unwrap_or_else(|| panic!("{entry_name} at_elements failed"));
+            let on_adreno = bound.at_device(&AdrenoX290Device);
+            let static_spec = statics.iter().fold(
+                seismic::NativeSpecialization::new(),
+                |spec, (k, v)| spec.with_static(*k, *v),
+            );
+            let spec = on_adreno
+                .default_specialization(&static_spec)
+                .unwrap_or_else(|e| panic!("{entry_name} default_specialization on Adreno failed: {e}"));
+            for (launch_idx, launch) in bound.launches.iter().enumerate() {
+                if let Some(size) = on_adreno.static_group_size(&spec, launch_idx) {
+                    let threads = size[0] * size[1] * size[2];
+                    assert!(
+                        threads <= 512,
+                        "{entry_name} launch `{}` requests {threads} threads ({size:?}) on 512-thread Adreno",
+                        launch.kernel
+                    );
+                }
+            }
+        };
+        check_max_threads("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]);
+        check_max_threads("rows_topk", &[], &[]);
+        check_max_threads("routed_scratch_request", &[], &[("K", 8), ("E", 256)]);
+        check_max_threads("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]);
+        check_max_threads("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]);
+        check_max_threads(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q6k)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0)],
+        );
+        check_max_threads(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
+            &[("F", 15_360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        );
+        check_max_threads(
+            "per_layer_inputs",
+            &[("TW", q4k), ("NW", bf16)],
+            &[("L", 30), ("P", 256)],
+        );
+    }
+
+    let requests = vec![
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q4), ("UW", q4), ("A", bf16)],
+            &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        request(
+            "dense_expand",
+            &[("NW", bf16), ("GW", q8), ("UW", q6k), ("A", bf16)],
+            &[("F", 15360), ("GS", 0), ("H", 3840), ("LB", 0), ("NM", 3840), ("PT", 1), ("US", 0)],
+        ),
+        request("embedding_rows", &[("EW", q6k), ("A", bf16)], &[("D", 3840)]),
+        request("embedding_rows", &[("EW", q8), ("A", bf16)], &[("D", 3840)]),
+        request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q6k)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0)],
+        ),
+        request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", q8)],
+            &[("D", 3840), ("V", 262_144), ("PT", 1), ("NM", 3840), ("WS", 0)],
+        ),
+        request(
+            "attention_prefill",
+            &[("A", bf16)],
+            &[
+                ("KV", 4), ("G", 4), ("P", 128), ("S", 0),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request("shape_rows", &[], &[("V", 262_144), ("Hn", 64)]),
+        request("rows_topk", &[], &[]),
+        request("routed_scratch_request", &[], &[("K", 8), ("E", 256)]),
+        request(
+            "gated_delta_step",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 48), ("W", 128)],
+        ),
+        request(
+            "per_layer_inputs",
+            &[("TW", q4k), ("NW", bf16)],
+            &[("L", 30), ("P", 256)],
+        ),
+    ];
+    let configs = [
+        Configuration::Vulkan(ADRENO_X2_90_WAVE64_BASE),
+        Configuration::Vulkan(ADRENO_X2_90_WAVE64_MAX_RECONV),
+        Configuration::Vulkan(ADRENO_X2_90_WAVE32_MAX_RECONV),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &AdrenoVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed Adreno X2-90 formation: {failed:#?}",
+        failed.len(),
+        requests.len()
+    );
+}
+
+/// Regression for Issues #716 and #717: verify across Windows `AMD_PROPRIETARY`
+/// LLPC (RDNA1 Wave32 `inline_calls = false`), Linux `MESA_RADV` (Vega/Renoir
+/// Wave64 `inline_calls = true`, `!matrix`, `!mixed_dot`), and the Vulkan floor
+/// (without `MaximallyReconvergesKHR`) that MoE (`routed_output`,
+/// `routed_output_project`, `routed_output_sited`, `routed_down`,
+/// `routed_down_sited`, `routed_expand`), MTP (`draft_rows`), sampling
+/// (`sample_rows`), and norm/residual shaders form to `spirv-val`-valid SPIR-V
+/// without the LLPC miscompilation hazards proved in #500/#716:
+/// - zero `OpControlBarrier` / subgroup ops in non-inlined helper functions for
+///   all single-block norm/draft/sampling/sited kernels,
+/// - at most 1 accessed `Workgroup` `OpVariable` block in those kernels (and
+///   at most 2 in `routed_output`, eliminating the 3rd aliasing `u32` block in
+///   `ROUTED_OUTPUT_ARRIVE_LAST`),
+/// - `routed_output_gathered{2,4,8}`, `routed_output_project_gathered{2,4,8}`,
+///   and `routed_down_gathered{2,4,8}` keep their arrival/slice barriers in the
+///   entry function with zero dynamic `Function`-array `OpAccessChain`s in the
+///   entry body (`totals[r * PROJECTION_GEMV_MAX_M + i]` statically unrolled).
+#[test]
+fn vulkan_amd_llpc_moe_draft_and_norm_kernels_form_without_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct LlpcHazardVerifier;
+    impl Forming for LlpcHazardVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_SPEC_CONSTANT: u32 = 50;
+            const OP_SPEC_CONSTANT_OP: u32 = 52;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_PARAMETER: u32 = 55;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+            const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_FUNCTION: u32 = 7;
+
+            let label = if facts.matrix {
+                if facts.merge_maximal_reconvergence_returns {
+                    "W32_RDNA3_LLPC".to_owned()
+                } else if !facts.wide_accumulators {
+                    "W32_INTEL_XMX".to_owned()
+                } else {
+                    "W32_NVIDIA_MATRIX".to_owned()
+                }
+            } else if facts.subgroup_lanes == 64 {
+                if facts.float16 {
+                    "W64_RADV".to_owned()
+                } else {
+                    "W64_ADRENO".to_owned()
+                }
+            } else if facts.merge_maximal_reconvergence_returns {
+                "W32_AMD_LLPC".to_owned()
+            } else {
+                "W32_FLOOR".to_owned()
+            };
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+
+                let mut names: HashMap<u32, String> = HashMap::new();
+                let mut entry_fn_id = None;
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool_types: HashSet<u32> = HashSet::new();
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_array_types: HashSet<u32> = HashSet::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut constant_ids: HashSet<u32> = HashSet::new();
+                let mut workgroup_var_ids: HashSet<u32> = HashSet::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_NAME if words >= 3 => {
+                            let id = module[at + 1];
+                            let mut bytes = Vec::new();
+                            for &word in &module[at + 2..at + words] {
+                                for b in word.to_le_bytes() {
+                                    if b == 0 {
+                                        break;
+                                    }
+                                    bytes.push(b);
+                                }
+                            }
+                            names.insert(id, String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        OP_ENTRY_POINT if words >= 3 => {
+                            entry_fn_id = Some(module[at + 2]);
+                        }
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_ARRAY if words >= 4 => {
+                            array_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| bool_types.contains(m) || struct_with_bool_types.contains(m))
+                            {
+                                struct_with_bool_types.insert(module[at + 1]);
+                            }
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
+                            {
+                                struct_with_array_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_TYPE_POINTER if words >= 4 => {
+                            if module[at + 2] == STORAGE_FUNCTION
+                                && (array_types.contains(&module[at + 3])
+                                    || struct_with_array_types.contains(&module[at + 3]))
+                            {
+                                fn_array_ptr_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if words >= 3 => {
+                            constant_ids.insert(module[at + 2]);
+                        }
+                        OP_VARIABLE if words >= 4 => {
+                            if module[at + 3] == STORAGE_WORKGROUP {
+                                workgroup_var_ids.insert(module[at + 2]);
+                            } else if module[at + 3] == STORAGE_FUNCTION
+                                && fn_array_ptr_types.contains(&module[at + 1])
+                            {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_FUNCTION_PARAMETER if words >= 3 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let mut in_entry = false;
+                let mut current_fn = String::new();
+                let mut entry_barriers = 0usize;
+                let mut helper_barriers = 0usize;
+                let mut helper_barrier_fns: Vec<String> = Vec::new();
+                let mut helper_subgroup_ops = 0usize;
+                let mut helper_subgroup_fns: Vec<String> = Vec::new();
+                let mut accessed_wg_vars: HashSet<u32> = HashSet::new();
+                let mut dyn_fn_array_accesses = 0usize;
+                let mut dyn_fn_array_fns: Vec<String> = Vec::new();
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_FUNCTION if words >= 5 => {
+                            let fn_id = module[at + 2];
+                            let fn_name = names.get(&fn_id).map(String::as_str);
+                            current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                            in_entry = entry_fn_id == Some(fn_id)
+                                || fn_name.is_some_and(|n| {
+                                    n.starts_with(&format!("{}(", entry.symbol))
+                                });
+                        }
+                        OP_FUNCTION_END => {
+                            in_entry = false;
+                        }
+                        OP_CONTROL_BARRIER => {
+                            if in_entry {
+                                entry_barriers += 1;
+                            } else {
+                                helper_barriers += 1;
+                                if !helper_barrier_fns.contains(&current_fn) {
+                                    helper_barrier_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                        OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST => {
+                            if !in_entry {
+                                helper_subgroup_ops += 1;
+                                if !helper_subgroup_fns.contains(&current_fn) {
+                                    helper_subgroup_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            let base_ptr = module[at + 3];
+                            if workgroup_var_ids.contains(&base_ptr) {
+                                accessed_wg_vars.insert(base_ptr);
+                            }
+                            if fn_array_vars.contains(&base_ptr) {
+                                for idx in &module[at + 4..at + words] {
+                                    if !constant_ids.contains(idx) {
+                                        dyn_fn_array_accesses += 1;
+                                        if !dyn_fn_array_fns.contains(&current_fn) {
+                                            dyn_fn_array_fns.push(current_fn.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let sym = entry.symbol.as_str();
+                if !struct_with_bool_types.is_empty() {
+                    let bad: Vec<String> = struct_with_bool_types
+                        .iter()
+                        .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                        .collect();
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has OpTypeBool member in OpTypeStruct ({bad:?}); use uint instead"
+                    ));
+                }
+                if helper_barriers > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {helper_barriers} helper barrier(s) in {helper_barrier_fns:?}"
+                    ));
+                }
+                if helper_subgroup_ops > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {helper_subgroup_ops} helper subgroup op(s) in {helper_subgroup_fns:?}"
+                    ));
+                }
+                if accessed_wg_vars.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} accesses {} Workgroup OpVariable blocks (expected <= 1)",
+                        accessed_wg_vars.len()
+                    ));
+                }
+                if dyn_fn_array_accesses > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {dyn_fn_array_accesses} dynamic Function-array OpAccessChain(s) in {dyn_fn_array_fns:?}"
+                    ));
+                }
+                if matches!(
+                    sym,
+                    "routed_output_gathered2"
+                        | "routed_output_gathered4"
+                        | "routed_output_gathered8"
+                ) && entry_barriers < 2
+                {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has only {entry_barriers} entry barrier(s) (ROUTED_OUTPUT_ARRIVE_LAST must be in entry)"
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let w = Element::named("q4k@rows16").unwrap();
+    let decode = [("H", 2048u64), ("K", 8), ("F", 768)];
+    let requests = vec![
+        request(
+            "draft_rows",
+            &[
+                ("EW", w),
+                ("C", bf16),
+                ("EN", f32_el),
+                ("HN", f32_el),
+                ("CW", w),
+                ("A", bf16),
+            ],
+            &[("D", 2048)],
+        ),
+        request("sample_rows", &[], &[("V", 32000)]),
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("SN", 1), ("IN", 0), ("S", 512)])
+                .collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output_project",
+            &[("A", bf16), ("EDW", w), ("SDW", w)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output_sited",
+            &[("A", bf16)],
+            &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8)],
+        ),
+        request(
+            "routed_down",
+            &[("A", bf16), ("R", f32_el), ("EDW", w)],
+            &decode,
+        ),
+        request(
+            "routed_down_sited",
+            &[("A", bf16), ("R", f32_el)],
+            &[("H", 2048), ("K", 8)],
+        ),
+        request(
+            "routed_expand",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("SGW", w), ("SUW", w)],
+            &[
+                ("H", 2048),
+                ("K", 8),
+                ("F", 768),
+                ("S", 512),
+                ("GS", 0),
+                ("US", 0),
+            ],
+        ),
+        request("rms_concat", &[("A", bf16)], &[]),
+        request("rms_concat_project", &[("W", bf16), ("A", bf16)], &[]),
+        request("post_norm_residual", &[("NW", f32_el)], &[]),
+        request(
+            "gated_post_norm_residual",
+            &[("NW", f32_el), ("GW", f32_el)],
+            &[],
+        ),
+        request("embedding_rows", &[("EW", w), ("A", bf16)], &[("D", 2048)]),
+        request(
+            "routed_expert_norm",
+            &[("A", bf16), ("NW", f32_el)],
+            &[],
+        ),
+        request(
+            "routed_down_norm_combine",
+            &[("A", bf16), ("NW", f32_el), ("R", f32_el)],
+            &[],
+        ),
+    ];
+    let configs = [
+        Configuration::Vulkan(AMD_RDNA1_LLPC),
+        Configuration::Vulkan(RADV_RENOIR_WAVE64),
+        Configuration::Vulkan(FLOOR_NO_MR),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &LlpcHazardVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} LLPC/Wave64 kernel hazard checks failed:\n{}",
+        failed.len(),
+        requests.len(),
+        failed.join("\n")
+    );
+
+    let land_src = include_str!("../kernels/vulkan/routed_land.comp");
+    let fence_pos = land_src
+        .find("streaming_system_fence()")
+        .expect("vulkan/routed_land.comp must flush SEISMIC_OUT_SITE_ROWS with streaming_system_fence()");
+    let pub_pos = land_src
+        .find("streaming_site_publish(")
+        .expect("vulkan/routed_land.comp must call streaming_site_publish");
+    assert!(
+        fence_pos < pub_pos,
+        "vulkan/routed_land.comp must emit streaming_system_fence() before streaming_site_publish()"
+    );
+}
+
+#[test]
+fn vulkan_amd_llpc_qwen_matrix_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Mutex;
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const FLOOR_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_INTEL_XMX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: false,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const NVIDIA_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const ADRENO_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: false,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    #[derive(Default)]
+    struct Report {
+        rows: BTreeMap<(String, String), String>,
+    }
+
+    struct FullLlpcAuditVerifier {
+        report: Mutex<Report>,
+    }
+
+    impl Forming for FullLlpcAuditVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_SPEC_CONSTANT: u32 = 50;
+            const OP_SPEC_CONSTANT_OP: u32 = 52;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_PARAMETER: u32 = 55;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+            const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_FUNCTION: u32 = 7;
+
+            let label = if facts.matrix {
+                if facts.merge_maximal_reconvergence_returns {
+                    "W32_RDNA3_LLPC".to_owned()
+                } else if !facts.wide_accumulators {
+                    "W32_INTEL_XMX".to_owned()
+                } else {
+                    "W32_NVIDIA_MATRIX".to_owned()
+                }
+            } else if facts.subgroup_lanes == 64 {
+                if facts.float16 {
+                    "W64_RADV".to_owned()
+                } else {
+                    "W64_ADRENO".to_owned()
+                }
+            } else if facts.merge_maximal_reconvergence_returns {
+                "W32_AMD_LLPC".to_owned()
+            } else {
+                "W32_FLOOR".to_owned()
+            };
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+
+                let mut names: HashMap<u32, String> = HashMap::new();
+                let mut entry_fn_id = None;
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool_types: HashSet<u32> = HashSet::new();
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_array_types: HashSet<u32> = HashSet::new();
+                let mut ptr_pointee: HashMap<u32, (u32, u32)> = HashMap::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut constant_ids: HashSet<u32> = HashSet::new();
+                let mut workgroup_var_ids: HashMap<u32, u32> = HashMap::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_NAME if words >= 3 => {
+                            let id = module[at + 1];
+                            let mut bytes = Vec::new();
+                            for &word in &module[at + 2..at + words] {
+                                for b in word.to_le_bytes() {
+                                    if b == 0 {
+                                        break;
+                                    }
+                                    bytes.push(b);
+                                }
+                            }
+                            names.insert(id, String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        OP_ENTRY_POINT if words >= 3 => {
+                            entry_fn_id = Some(module[at + 2]);
+                        }
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_ARRAY if words >= 4 => {
+                            array_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| bool_types.contains(m) || struct_with_bool_types.contains(m))
+                            {
+                                struct_with_bool_types.insert(module[at + 1]);
+                            }
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
+                            {
+                                struct_with_array_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_TYPE_POINTER if words >= 4 => {
+                            ptr_pointee.insert(module[at + 1], (module[at + 2], module[at + 3]));
+                            if module[at + 2] == STORAGE_FUNCTION
+                                && (array_types.contains(&module[at + 3])
+                                    || struct_with_array_types.contains(&module[at + 3]))
+                            {
+                                fn_array_ptr_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if words >= 3 => {
+                            constant_ids.insert(module[at + 2]);
+                        }
+                        OP_VARIABLE if words >= 4 => {
+                            if module[at + 3] == STORAGE_WORKGROUP {
+                                workgroup_var_ids.insert(module[at + 2], module[at + 1]);
+                            } else if module[at + 3] == STORAGE_FUNCTION
+                                && fn_array_ptr_types.contains(&module[at + 1])
+                            {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_FUNCTION_PARAMETER if words >= 3 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let mut in_entry = false;
+                let mut current_fn = String::new();
+                let mut function_calls = 0usize;
+                let mut entry_barriers = 0usize;
+                let mut helper_barriers = 0usize;
+                let mut helper_barrier_fns: Vec<String> = Vec::new();
+                let mut helper_subgroup_ops = 0usize;
+                let mut helper_subgroup_fns: Vec<String> = Vec::new();
+                let mut accessed_wg_vars: HashSet<u32> = HashSet::new();
+                let mut entry_dyn_fn_array_accesses = 0usize;
+                let mut helper_dyn_fn_array_accesses = 0usize;
+                let mut dyn_fn_array_fns: Vec<String> = Vec::new();
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_FUNCTION if words >= 5 => {
+                            let fn_id = module[at + 2];
+                            let fn_name = names.get(&fn_id).map(String::as_str);
+                            current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                            in_entry = entry_fn_id == Some(fn_id)
+                                || fn_name.is_some_and(|n| {
+                                    n.starts_with(&format!("{}(", entry.symbol))
+                                });
+                        }
+                        OP_FUNCTION_END => {
+                            in_entry = false;
+                        }
+                        OP_FUNCTION_CALL => {
+                            function_calls += 1;
+                        }
+                        OP_CONTROL_BARRIER => {
+                            if in_entry {
+                                entry_barriers += 1;
+                            } else {
+                                helper_barriers += 1;
+                                if !helper_barrier_fns.contains(&current_fn) {
+                                    helper_barrier_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                        OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST => {
+                            if !in_entry {
+                                helper_subgroup_ops += 1;
+                                if !helper_subgroup_fns.contains(&current_fn) {
+                                    helper_subgroup_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            let base_ptr = module[at + 3];
+                            if workgroup_var_ids.contains_key(&base_ptr) {
+                                accessed_wg_vars.insert(base_ptr);
+                            }
+                            if fn_array_vars.contains(&base_ptr) {
+                                for idx in &module[at + 4..at + words] {
+                                    if !constant_ids.contains(idx) {
+                                        if in_entry {
+                                            entry_dyn_fn_array_accesses += 1;
+                                        } else {
+                                            helper_dyn_fn_array_accesses += 1;
+                                        }
+                                        if !dyn_fn_array_fns.contains(&current_fn) {
+                                            dyn_fn_array_fns.push(current_fn.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let mut wg_names: Vec<String> = accessed_wg_vars
+                    .iter()
+                    .map(|id| {
+                        workgroup_var_ids
+                            .get(id)
+                            .and_then(|ptr_ty| ptr_pointee.get(ptr_ty))
+                            .and_then(|&(_, pointee)| names.get(&pointee).cloned())
+                            .or_else(|| names.get(id).cloned())
+                            .unwrap_or_else(|| format!("%{id}"))
+                    })
+                    .collect();
+                wg_names.sort();
+
+                let summary = format!(
+                    "words={:6} calls={:3} wg={}({:?}) dyn_arr={}+{}({:?}) bar={}+{}({:?}) h_sg={}({:?})",
+                    module.len(),
+                    function_calls,
+                    accessed_wg_vars.len(),
+                    wg_names,
+                    entry_dyn_fn_array_accesses,
+                    helper_dyn_fn_array_accesses,
+                    dyn_fn_array_fns,
+                    entry_barriers,
+                    helper_barriers,
+                    helper_barrier_fns,
+                    helper_subgroup_ops,
+                    helper_subgroup_fns,
+                );
+                self.report
+                    .lock()
+                    .unwrap()
+                    .rows
+                    .insert((label.clone(), entry.symbol.clone()), summary);
+
+                // Strictly enforce all Windows AMDVLK LLPC invariants (Issue #716)
+                // and guard against #469/#473 SPIR-V word-count bloat across all 7
+                // target profiles (`MATRIX=0` enforces single Workgroup block;
+                // `MATRIX=1` requires separate `f16`/`f32` cooperative-matrix views).
+                let sym = entry.symbol.as_str();
+                if !struct_with_bool_types.is_empty() {
+                    let bad: Vec<String> = struct_with_bool_types
+                        .iter()
+                        .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                        .collect();
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has OpTypeBool member in OpTypeStruct ({bad:?}); use uint instead"
+                    ));
+                }
+                if !facts.matrix && accessed_wg_vars.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} accesses {} Workgroup OpVariable blocks ({wg_names:?}); expected <= 1",
+                        accessed_wg_vars.len()
+                    ));
+                }
+                let total_dyn_arr = entry_dyn_fn_array_accesses + helper_dyn_fn_array_accesses;
+                if total_dyn_arr > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {entry_dyn_fn_array_accesses}+{helper_dyn_fn_array_accesses} dynamic Function-array OpAccessChain(s) in {dyn_fn_array_fns:?}"
+                    ));
+                }
+                if helper_barriers > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {helper_barriers} OpControlBarrier(s) in non-entry helpers {helper_barrier_fns:?}"
+                    ));
+                }
+                if helper_subgroup_ops > 0 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has {helper_subgroup_ops} OpGroupNonUniform* op(s) in non-entry helpers {helper_subgroup_fns:?}"
+                    ));
+                }
+                let word_limit = if facts.merge_maximal_reconvergence_returns { 110_000 } else { 140_000 };
+                if !facts.inline_calls && module.len() > word_limit {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} SPIR-V word count {} exceeds {word_limit} word #469/#473 bloat guard",
+                        module.len()
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let w = Element::named("q4k@rows16").unwrap();
+    let decode = [("H", 2048u64), ("K", 8), ("F", 512)];
+    let route = [
+        ("H", 2048u64),
+        ("PT", 1),
+        ("NM", 2048),
+        ("E", 256),
+        ("K", 8),
+        ("S", 512),
+        ("ES", 0),
+    ];
+    let route_elements = [
+        ("A", bf16),
+        ("NW", bf16),
+        ("RW", bf16),
+        ("SRW", f32_el),
+        ("SGW", w),
+        ("SUW", w),
+    ];
+    let select = [("H", 2048u64), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)];
+    let select_elements = [("A", bf16), ("NW", bf16), ("RNW", bf16), ("RW", bf16)];
+
+    let requests = vec![
+        request(
+            "routed_route_streamed",
+            &route_elements,
+            &route.iter().copied().chain([("TM", 256)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_select_streamed",
+            &select_elements,
+            &select.iter().copied().chain([("TM", 64)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_route",
+            &route_elements[..4],
+            &route
+                .iter()
+                .copied()
+                .filter(|(k, _)| *k != "S")
+                .collect::<Vec<_>>(),
+        ),
+        request("routed_route_shared", &route_elements, &route),
+        request(
+            "routed_gate_up",
+            &[("A", bf16), ("EGW", w), ("EUW", w)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("GS", 0), ("US", 0), ("LB", 0)])
+                .collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_gate_up_part",
+            &[("A", bf16), ("EGW", w), ("EUW", w)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("GS", 0), ("US", 0), ("LB", 0)])
+                .collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_up",
+            &[("A", bf16), ("EUW", w)],
+            &decode.iter().copied().chain([("US", 0)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_up_part",
+            &[("A", bf16), ("EUW", w)],
+            &decode.iter().copied().chain([("US", 0)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("SN", 1), ("IN", 0), ("S", 512)])
+                .collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output_project",
+            &[("A", bf16), ("EDW", w), ("SDW", w)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ),
+        request("routed_down", &[("A", bf16), ("R", f32_el), ("EDW", w)], &decode),
+        request("routed_down_project", &[("A", bf16), ("EDW", w)], &decode),
+        request(
+            "routed_expand",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("SGW", w), ("SUW", w)],
+            &[("H", 2048), ("K", 8), ("F", 512), ("S", 512), ("GS", 0), ("US", 0)],
+        ),
+        request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("EDW", w)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "routed_combine",
+            &[("A", bf16), ("SGW", w), ("SUW", w), ("SDW", w)],
+            &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("S", 512)],
+        ),
+        request(
+            "gated_delta_step",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "gated_delta_chunk",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "gated_delta_project",
+            &[
+                ("A", bf16),
+                ("NW", bf16),
+                ("QW", w),
+                ("GW", w),
+                ("AW", bf16),
+                ("BW", bf16),
+            ],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "attention_decode",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_prefill",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        // W == 32 (ATTENTION_E == 1): regression guard for odd-E `prefill_put_row_lv`
+        // packing on `!SEISMIC_HAS_MATRIX`.
+        request(
+            "attention_prefill",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 16), ("S", 0),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_decode",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 16), ("S", 0),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+                ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+            ],
+        ),
+        request(
+            "attention_decode_k8v4",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0),
+            ],
+        ),
+        request(
+            "attention_prefill_k8v4",
+            &[("A", bf16)],
+            &[
+                ("KV", 2), ("G", 8), ("P", 32), ("S", 192),
+                ("I", 0), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+                ("B", 0), ("KC", 64), ("KP", 16), ("VC", 32), ("VP", 16),
+                ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0), ("VK", 0),
+            ],
+        ),
+        request("shape_rows", &[], &[("V", 32000), ("Hn", 64)]),
+        request("sample_rows", &[], &[("V", 32000)]),
+        request(
+            "draft_rows",
+            &[
+                ("EW", w),
+                ("C", bf16),
+                ("EN", f32_el),
+                ("HN", f32_el),
+                ("CW", w),
+                ("A", bf16),
+            ],
+            &[("D", 2048)],
+        ),
+    ];
+
+    let verifier = FullLlpcAuditVerifier {
+        report: Mutex::new(Report::default()),
+    };
+    let configs = [
+        Configuration::Vulkan(AMD_RDNA1_LLPC),
+        Configuration::Vulkan(RADV_RENOIR_WAVE64),
+        Configuration::Vulkan(FLOOR_NO_MR),
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+        Configuration::Vulkan(W32_INTEL_XMX),
+        Configuration::Vulkan(NVIDIA_MATRIX),
+        Configuration::Vulkan(ADRENO_WAVE64),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &verifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(request, result)| result.err().map(|error| format!("{request}: {error:?}")))
+        .collect::<Vec<_>>();
+    let report = verifier.report.lock().unwrap();
+    let mut target_max: BTreeMap<String, (usize, usize, String)> = BTreeMap::new();
+    for ((label, sym), line) in &report.rows {
+        if label == "W32_AMD_LLPC" || label == "W32_RDNA3_LLPC" {
+            eprintln!("[{label}] {sym:42} {line}");
+        }
+        let words: usize = line
+            .strip_prefix("words=")
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let entry = target_max
+            .entry(label.clone())
+            .or_insert_with(|| (0, 0, String::new()));
+        entry.0 += 1;
+        if words > entry.1 {
+            entry.1 = words;
+            entry.2 = sym.clone();
+        }
+    }
+    for (label, (count, max_words, max_sym)) in &target_max {
+        eprintln!("[SUMMARY] {label:18} entries={count:3} max_words={max_words:7} ({max_sym})");
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {} Qwen matrix requests failed:\n{}",
+        failed.len(),
+        requests.len(),
+        failed.join("\n")
+    );
+}
+
+/// Targeted audit of `MATRIX == 1` cooperative-matrix WY chunked delta-rule
+/// (`gated_delta_chunk_prepare`, `gated_delta_chunk_scan_wy` with `SEISMIC_TUNE_WY=1`)
+/// and matrix GEMM (`routed_experts`, `gated_delta_project`) on `W32_RDNA3_LLPC`,
+/// `W32_INTEL_XMX`, and `NVIDIA_MATRIX`: verifies 0 `spirv-val` errors, 0 dynamic
+/// `Function`-array `OpAccessChain`s, 0 helper barriers, 0 helper subgroup ops,
+/// and `<= 110k` SPIR-V words on `W32_RDNA3_LLPC`.
+#[test]
+fn vulkan_wy_chunk_and_matrix_gemm_rdna3_llpc() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_INTEL_XMX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        wide_accumulators: false,
+        merge_maximal_reconvergence_returns: false,
+        ..W32_RDNA3_LLPC
+    };
+    const NVIDIA_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        merge_maximal_reconvergence_returns: false,
+        ..W32_RDNA3_LLPC
+    };
+
+    fn audit_spv(label: &str, sym: &str, module: &[u32], word_limit: usize) -> Result<(), String> {
+        seismic_vulkan::formation::validate(module)
+            .map_err(|e| format!("[{label}] {sym} failed spirv-val: {e}"))?;
+        const OP_NAME: u32 = 5;
+        const OP_ENTRY_POINT: u32 = 15;
+        const OP_TYPE_BOOL: u32 = 20;
+        const OP_TYPE_ARRAY: u32 = 28;
+        const OP_TYPE_STRUCT: u32 = 30;
+        const OP_TYPE_POINTER: u32 = 32;
+        const OP_CONSTANT: u32 = 43;
+        const OP_SPEC_CONSTANT: u32 = 50;
+        const OP_SPEC_CONSTANT_OP: u32 = 52;
+        const OP_FUNCTION: u32 = 54;
+        const OP_FUNCTION_PARAMETER: u32 = 55;
+        const OP_FUNCTION_END: u32 = 56;
+        const OP_VARIABLE: u32 = 59;
+        const OP_ACCESS_CHAIN: u32 = 65;
+        const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+        const OP_CONTROL_BARRIER: u32 = 224;
+        const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+        const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+        const STORAGE_FUNCTION: u32 = 7;
+
+        let mut names = HashMap::<u32, String>::new();
+        let mut entry_fn_id = None;
+        let mut bool_types = HashSet::<u32>::new();
+        let mut struct_with_bool_types = HashSet::<u32>::new();
+        let mut array_types = HashSet::<u32>::new();
+        let mut struct_with_array_types = HashSet::<u32>::new();
+        let mut fn_array_ptr_types = HashSet::<u32>::new();
+        let mut constant_ids = HashSet::<u32>::new();
+        let mut fn_array_vars = HashSet::<u32>::new();
+
+        let mut at = 5;
+        while at < module.len() {
+            let words = (module[at] >> 16) as usize;
+            let opcode = module[at] & 0xffff;
+            match opcode {
+                OP_NAME if words >= 3 => {
+                    let bytes: Vec<u8> = module[at + 2..at + words]
+                        .iter()
+                        .flat_map(|w| w.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect();
+                    names.insert(module[at + 1], String::from_utf8_lossy(&bytes).into_owned());
+                }
+                OP_ENTRY_POINT if words >= 3 => entry_fn_id = Some(module[at + 2]),
+                OP_TYPE_BOOL if words >= 2 => {
+                    bool_types.insert(module[at + 1]);
+                }
+                OP_TYPE_ARRAY if words >= 4 => {
+                    array_types.insert(module[at + 1]);
+                }
+                OP_TYPE_STRUCT if words >= 3 => {
+                    if module[at + 2..at + words]
+                        .iter()
+                        .any(|m| bool_types.contains(m) || struct_with_bool_types.contains(m))
+                    {
+                        struct_with_bool_types.insert(module[at + 1]);
+                    }
+                    if module[at + 2..at + words]
+                        .iter()
+                        .any(|m| array_types.contains(m) || struct_with_array_types.contains(m))
+                    {
+                        struct_with_array_types.insert(module[at + 1]);
+                    }
+                }
+                OP_TYPE_POINTER if words >= 4 => {
+                    if module[at + 2] == STORAGE_FUNCTION
+                        && (array_types.contains(&module[at + 3])
+                            || struct_with_array_types.contains(&module[at + 3]))
+                    {
+                        fn_array_ptr_types.insert(module[at + 1]);
+                    }
+                }
+                OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if words >= 3 => {
+                    constant_ids.insert(module[at + 2]);
+                }
+                OP_VARIABLE if words >= 4 => {
+                    if module[at + 3] == STORAGE_FUNCTION
+                        && fn_array_ptr_types.contains(&module[at + 1])
+                    {
+                        fn_array_vars.insert(module[at + 2]);
+                    }
+                }
+                OP_FUNCTION_PARAMETER if words >= 3 => {
+                    if fn_array_ptr_types.contains(&module[at + 1]) {
+                        fn_array_vars.insert(module[at + 2]);
+                    }
+                }
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                    if fn_array_ptr_types.contains(&module[at + 1]) {
+                        fn_array_vars.insert(module[at + 2]);
+                    }
+                }
+                _ => {}
+            }
+            at += words;
+        }
+
+        let mut in_entry = false;
+        let mut current_fn = String::new();
+        let mut helper_barriers = 0usize;
+        let mut helper_barrier_fns = Vec::new();
+        let mut helper_subgroup_ops = 0usize;
+        let mut helper_subgroup_fns = Vec::new();
+        let mut dyn_arr = 0usize;
+        let mut dyn_arr_fns = Vec::new();
+
+        let mut at = 5;
+        while at < module.len() {
+            let words = (module[at] >> 16) as usize;
+            let opcode = module[at] & 0xffff;
+            match opcode {
+                OP_FUNCTION if words >= 5 => {
+                    let fn_id = module[at + 2];
+                    let fn_name = names.get(&fn_id).map(String::as_str);
+                    current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                    in_entry = entry_fn_id == Some(fn_id)
+                        || fn_name.is_some_and(|n| n.starts_with(&format!("{sym}(")));
+                }
+                OP_FUNCTION_END => in_entry = false,
+                OP_CONTROL_BARRIER if !in_entry => {
+                    helper_barriers += 1;
+                    if !helper_barrier_fns.contains(&current_fn) {
+                        helper_barrier_fns.push(current_fn.clone());
+                    }
+                }
+                OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST if !in_entry => {
+                    helper_subgroup_ops += 1;
+                    if !helper_subgroup_fns.contains(&current_fn) {
+                        helper_subgroup_fns.push(current_fn.clone());
+                    }
+                }
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                    if fn_array_vars.contains(&module[at + 3]) {
+                        for idx in &module[at + 4..at + words] {
+                            if !constant_ids.contains(idx) {
+                                dyn_arr += 1;
+                                if !dyn_arr_fns.contains(&current_fn) {
+                                    dyn_arr_fns.push(current_fn.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            at += words;
+        }
+        eprintln!(
+            "[{label}] {sym:32} words={:6} dyn_arr={dyn_arr}({dyn_arr_fns:?}) h_bar={helper_barriers}({helper_barrier_fns:?}) h_sg={helper_subgroup_ops}({helper_subgroup_fns:?})",
+            module.len()
+        );
+        if !struct_with_bool_types.is_empty() {
+            let bad: Vec<String> = struct_with_bool_types
+                .iter()
+                .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                .collect();
+            return Err(format!(
+                "[{label}] {sym} has OpTypeBool member in OpTypeStruct ({bad:?}); use uint instead"
+            ));
+        }
+        if dyn_arr > 0 {
+            return Err(format!("[{label}] {sym} has {dyn_arr} dynamic Function-array accesses in {dyn_arr_fns:?}"));
+        }
+        if helper_barriers > 0 {
+            return Err(format!("[{label}] {sym} has {helper_barriers} helper barriers in {helper_barrier_fns:?}"));
+        }
+        if helper_subgroup_ops > 0 {
+            return Err(format!("[{label}] {sym} has {helper_subgroup_ops} helper subgroup ops in {helper_subgroup_fns:?}"));
+        }
+        if module.len() > word_limit {
+            return Err(format!("[{label}] {sym} words {} > {word_limit}", module.len()));
+        }
+        Ok(())
+    }
+
+    struct WyAndGemmVerifier;
+    impl Forming for WyAndGemmVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let label = if facts.merge_maximal_reconvergence_returns {
+                "W32_RDNA3_LLPC"
+            } else if !facts.wide_accumulators {
+                "W32_INTEL_XMX"
+            } else {
+                "W32_NVIDIA_MATRIX"
+            };
+            let word_limit = if facts.merge_maximal_reconvergence_returns { 110_000 } else { 140_000 };
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("[{label}] {}: {e}", entry.symbol)),
+                };
+                if let Err(e) = audit_spv(label, &entry.symbol, &module, word_limit) {
+                    return Verdict::Failed(e);
+                }
+            }
+            // Exercise `SEISMIC_TUNE_WY == 1` (`gated_delta_chunk_prepare` and
+            // `gated_delta_chunk_scan_wy`) on `wide_accumulators` matrix targets.
+            if facts.wide_accumulators
+                && formation
+                    .program
+                    .entries
+                    .iter()
+                    .any(|e| e.symbol == "gated_delta_chunk_scan")
+            {
+                let wy_text = formation
+                    .program
+                    .text
+                    .replace("#define SEISMIC_TUNE_WY 0", "#define SEISMIC_TUNE_WY 1")
+                    .replace("#define SEISMIC_TUNE_ROWS 4", "#define SEISMIC_TUNE_ROWS 32");
+                for sym in ["gated_delta_chunk_prepare", "gated_delta_chunk_scan_wy"] {
+                    let module = match seismic_vulkan::formation::compile(
+                        &wy_text,
+                        sym,
+                        facts.environment(),
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return Verdict::Failed(format!("[{label}] {sym}: {e}")),
+                    };
+                    if let Err(e) = audit_spv(label, sym, &module, word_limit) {
+                        return Verdict::Failed(e);
+                    }
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let w = Element::named("q4k@rows16").unwrap();
+    let requests = vec![
+        request(
+            "gated_delta_chunk",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("EDW", w)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ),
+        request(
+            "gated_delta_project",
+            &[
+                ("A", bf16),
+                ("NW", bf16),
+                ("QW", w),
+                ("GW", w),
+                ("AW", bf16),
+                ("BW", bf16),
+            ],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+    ];
+    let configs = [
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+        Configuration::Vulkan(W32_INTEL_XMX),
+        Configuration::Vulkan(NVIDIA_MATRIX),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &WyAndGemmVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} of {} WY/GEMM matrix LLPC checks failed:\n{}",
+        failed.len(),
+        requests.len(),
+        failed.join("\n")
+    );
+}
+
+#[test]
+fn vulkan_decode_matrix_small_no_maximal_reconvergence() {
+    use seismic::coverage::{
+        Configuration, Formation, Forming, Target, Verdict, form_requests_on,
+    };
+    const FLOOR_NO_MR_MATRIX_TUNE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const NVIDIA_MATRIX_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        matrix: true,
+        matrix_hardware: true,
+        ..FLOOR_NO_MR_MATRIX_TUNE
+    };
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        ..NVIDIA_MATRIX_NO_MR
+    };
+
+    struct DecodeMatrixVerifier;
+    impl Forming for DecodeMatrixVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let label = if facts.maximal_reconvergence {
+                "W32_RDNA3_LLPC"
+            } else if facts.matrix {
+                "NVIDIA_MATRIX_NO_MR"
+            } else {
+                "FLOOR_NO_MR_TUNE_MATRIX"
+            };
+            // Mirror `attention.rs::vulkan_matrix_specialization` for SMALL:
+            // SPAN=32, PARTS=32, SIMDS=2, SLICES=1, MATRIX=1.
+            let mut text = formation.program.text.clone();
+            for (k, v) in [
+                ("SEISMIC_TUNE_MATRIX", "1"),
+                ("SEISMIC_TUNE_SPAN", "32"),
+                ("SEISMIC_TUNE_PARTS", "32"),
+                ("SEISMIC_TUNE_SIMDS", "2"),
+                ("SEISMIC_TUNE_SLICES", "1"),
+                ("SEISMIC_TUNE_GROUPS", "1"),
+            ] {
+                let prefix = format!("#define {k} ");
+                if let Some(pos) = text.find(&prefix) {
+                    let end = text[pos..].find('\n').map(|n| pos + n).unwrap_or(text.len());
+                    text.replace_range(pos..end, &format!("{prefix}{v}"));
+                } else {
+                    eprintln!("[{label}] WARNING: missing {prefix}");
+                }
+            }
+            for sym in ["attention_decode_prepare", "attention_decode_partial", "attention_decode_merge"] {
+                if let Err(e) = seismic_vulkan::formation::compile(&text, sym, facts.environment()) {
+                    return Verdict::Failed(format!("[{label}] {sym}: {e}"));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let requests = vec![request(
+        "attention_decode",
+        &[("A", bf16)],
+        &[
+            ("KV", 2), ("G", 2), ("P", 4), ("S", 24),
+            ("I", 32), ("U", 0), ("F", 1), ("NQ", 1), ("N", 1), ("NV", 0),
+            ("SK", 0), ("RA", 0), ("RT", 0), ("RO", 0),
+            ("VK", 0), ("KR", 0), ("AB", 0), ("KS", 0),
+        ],
+    )];
+    let configs = [
+        Configuration::Vulkan(FLOOR_NO_MR_MATRIX_TUNE),
+        Configuration::Vulkan(NVIDIA_MATRIX_NO_MR),
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &DecodeMatrixVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "attention_decode MATRIX=1 check failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// Regression check for NVIDIA Vulkan (`inline_calls = false`) miscompilation of
+/// `OpTypeBool` inside `OpTypeStruct` stored/copied through `Function`-class
+/// variables across non-inlined helper calls (Bug #2 on GB10 `gated_delta_step`,
+/// where `recurrent_inputs.grouped` read back as `false`). Verifies every Vulkan
+/// kernel family whose structs formerly carried `bool` fields forms cleanly and
+/// emits zero `OpTypeBool` members inside any `OpTypeStruct`.
+#[test]
+fn vulkan_no_bool_in_struct_under_non_inlined_spirv() {
+    use seismic::coverage::{
+        Configuration, Formation, Forming, Target, Verdict, form_requests_on,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    const NVIDIA_NO_INLINE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    struct NoBoolInStructVerifier;
+    impl Forming for NoBoolInStructVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_STRUCT: u32 = 30;
+            for entry in &formation.program.entries {
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("{}: {e}", entry.symbol)),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!("{} failed spirv-val: {e}", entry.symbol));
+                }
+                let mut names = HashMap::<u32, String>::new();
+                let mut bool_types = HashSet::<u32>::new();
+                let mut struct_with_bool = HashSet::<u32>::new();
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_NAME if words >= 3 => {
+                            let bytes: Vec<u8> = module[at + 2..at + words]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            names.insert(module[at + 1], String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| bool_types.contains(m) || struct_with_bool.contains(m))
+                            {
+                                struct_with_bool.insert(module[at + 1]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+                if !struct_with_bool.is_empty() {
+                    let bad: Vec<String> = struct_with_bool
+                        .iter()
+                        .map(|id| names.get(id).cloned().unwrap_or_else(|| format!("%{id}")))
+                        .collect();
+                    return Verdict::Failed(format!(
+                        "{} has OpTypeBool member in OpTypeStruct ({bad:?})",
+                        entry.symbol
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let requests = vec![
+        request(
+            "gated_delta_step",
+            &[("RN", f32_el), ("A", f32_el)],
+            &[("C", 3), ("NK", 2), ("NV", 4), ("W", 32)],
+        ),
+        request(
+            "gated_delta_chunk",
+            &[("RN", bf16), ("A", bf16)],
+            &[("C", 4), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        request(
+            "kimi_delta_step",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 4), ("NV", 4), ("W", 128)],
+        ),
+        request(
+            "kimi_delta_chunk",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 4), ("NV", 4), ("W", 128)],
+        ),
+        request(
+            "delta_product_step",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 2), ("NV", 4), ("DK", 64), ("DV", 64), ("P", 2)],
+        ),
+        request(
+            "delta_product_chunk",
+            &[("RN", f32_el), ("A", bf16)],
+            &[("C", 4), ("NK", 2), ("NV", 4), ("DK", 64), ("DV", 64), ("P", 2)],
+        ),
+        request("sample_rows", &[], &[("V", 32000)]),
+        request(
+            "indexer_keys",
+            &[("A", bf16)],
+            &[("P", 32), ("S", 64), ("RA", 0), ("RT", 0)],
+        ),
+        request(
+            "indexer_score",
+            &[("A", bf16)],
+            &[("H", 4), ("P", 32), ("S", 64), ("NQ", 1), ("HW", 4), ("RA", 0), ("RT", 0)],
+        ),
+        request(
+            "pool_rows",
+            &[("A", bf16), ("Y", bf16)],
+            &[("P", 32), ("S", 64), ("GT", 1), ("PR", 0), ("TN", 0), ("RA", 0), ("RT", 0), ("RATE", 2)],
+        ),
+        request(
+            "vision_patch_stem",
+            &[("W0", bf16), ("W1", bf16), ("B", f32_el), ("PE", f32_el)],
+            &[("C", 3), ("S", 1), ("P", 16), ("H", 1152), ("NB", 1), ("NT", 1)],
+        ),
+        request(
+            "vision_linear",
+            &[("A", bf16), ("W", bf16), ("B", f32_el), ("Y", f32_el)],
+            &[("N", 1152), ("K", 1152), ("NB", 1), ("NR", 1), ("NG", 0), ("NC", 0)],
+        ),
+    ];
+    let configs = [Configuration::Vulkan(NVIDIA_NO_INLINE)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &NoBoolInStructVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "no-bool-in-struct check failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// Regression for Issue #716 across NVFP4 (`nvfp4g16a4f@rows16`, `nvfp4g16@rows16`),
+/// MXFP8 (`mxfp8g32a8@rows16`), and table-staged quants (`iq4xs@rows16`,
+/// `iq2xs@rows16`, which exercise `packets_stage_tables()` codebook/grid staging):
+/// verifies zero non-entry `OpControlBarrier`, zero non-entry `OpGroupNonUniform*`,
+/// at most one `Workgroup` `OpVariable` block (no `seismic_shared_f32` /
+/// `seismic_shared_u32` aliasing), zero dynamic `Function`-array `OpAccessChain`,
+/// and zero `OpTypeBool` struct members on `AMD_RDNA1_LLPC`, `W32_RDNA3_LLPC`,
+/// and `RADV_RENOIR_WAVE64`.
+#[test]
+fn vulkan_amd_llpc_nvfp4_and_staged_table_quants_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const W32_RDNA3_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const RADV_RENOIR_WAVE64: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: true,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    const OP_NAME: u32 = 5;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_SPEC_CONSTANT: u32 = 50;
+    const OP_SPEC_CONSTANT_OP: u32 = 52;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_CONTROL_BARRIER: u32 = 224;
+    const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+    const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+    const STORAGE_WORKGROUP: u32 = 4;
+    const STORAGE_FUNCTION: u32 = 7;
+
+    struct QuantHazardVerifier;
+
+    impl Forming for QuantHazardVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            let label = if facts.matrix {
+                "W32_RDNA3_LLPC"
+            } else if facts.subgroup_lanes == 64 {
+                "W64_RADV_RENOIR"
+            } else {
+                "W32_AMD_LLPC"
+            };
+            for entry in &formation.program.entries {
+                let words = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(module) => module,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                if let Err(error) = seismic_vulkan::formation::validate(&words) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+                let mut names: HashMap<u32, String> = HashMap::new();
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool: Vec<u32> = Vec::new();
+                let mut struct_with_array: HashSet<u32> = HashSet::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut wg_vars: HashSet<u32> = HashSet::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+                let mut constant_ids: HashSet<u32> = HashSet::new();
+                let mut entry_fn_id: Option<u32> = None;
+
+                let mut at = 5;
+                while at < words.len() {
+                    let len = (words[at] >> 16) as usize;
+                    let op = words[at] & 0xffff;
+                    if len == 0 || at + len > words.len() {
+                        break;
+                    }
+                    match op {
+                        OP_NAME if len >= 3 => {
+                            let id = words[at + 1];
+                            let raw: Vec<u8> = words[at + 2..at + len]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            if let Ok(s) = String::from_utf8(raw) {
+                                names.insert(id, s);
+                            }
+                        }
+                        OP_ENTRY_POINT if len >= 4 => entry_fn_id = Some(words[at + 2]),
+                        OP_TYPE_BOOL if len >= 2 => {
+                            bool_types.insert(words[at + 1]);
+                        }
+                        OP_TYPE_ARRAY if len >= 4 => {
+                            array_types.insert(words[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if len >= 3 => {
+                            if words[at + 2..at + len].iter().any(|m| bool_types.contains(m)) {
+                                struct_with_bool.push(words[at + 1]);
+                            }
+                            if words[at + 2..at + len]
+                                .iter()
+                                .any(|m| array_types.contains(m) || struct_with_array.contains(m))
+                            {
+                                struct_with_array.insert(words[at + 1]);
+                            }
+                        }
+                        OP_TYPE_POINTER if len >= 4 => {
+                            if words[at + 2] == STORAGE_FUNCTION
+                                && (array_types.contains(&words[at + 3])
+                                    || struct_with_array.contains(&words[at + 3]))
+                            {
+                                fn_array_ptr_types.insert(words[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if len >= 3 => {
+                            constant_ids.insert(words[at + 2]);
+                        }
+                        OP_VARIABLE if len >= 4 => {
+                            if words[at + 3] == STORAGE_WORKGROUP {
+                                wg_vars.insert(words[at + 2]);
+                            } else if words[at + 3] == STORAGE_FUNCTION
+                                && fn_array_ptr_types.contains(&words[at + 1])
+                            {
+                                fn_array_vars.insert(words[at + 2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+
+                let mut in_entry = false;
+                let mut current_fn = String::new();
+                let mut helper_barriers: Vec<String> = Vec::new();
+                let mut helper_subgroups: Vec<String> = Vec::new();
+                let mut accessed_wg: HashSet<u32> = HashSet::new();
+                let mut dyn_fn_arrays: Vec<String> = Vec::new();
+
+                at = 5;
+                while at < words.len() {
+                    let len = (words[at] >> 16) as usize;
+                    let op = words[at] & 0xffff;
+                    match op {
+                        OP_FUNCTION if len >= 5 => {
+                            let fn_id = words[at + 2];
+                            let fn_name = names.get(&fn_id).map(String::as_str);
+                            current_fn = fn_name.unwrap_or("<unnamed>").to_owned();
+                            in_entry = entry_fn_id == Some(fn_id)
+                                || fn_name
+                                    .is_some_and(|n| n.starts_with(&format!("{}(", entry.symbol)));
+                        }
+                        OP_FUNCTION_END => in_entry = false,
+                        OP_CONTROL_BARRIER if !in_entry => {
+                            if !helper_barriers.contains(&current_fn) {
+                                helper_barriers.push(current_fn.clone());
+                            }
+                        }
+                        OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST if !in_entry => {
+                            if !helper_subgroups.contains(&current_fn) {
+                                helper_subgroups.push(current_fn.clone());
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if len >= 5 => {
+                            let base = words[at + 3];
+                            if wg_vars.contains(&base) {
+                                accessed_wg.insert(base);
+                            }
+                            if fn_array_vars.contains(&base)
+                                && words[at + 4..at + len]
+                                    .iter()
+                                    .any(|idx| !constant_ids.contains(idx))
+                                && !dyn_fn_arrays.contains(&current_fn)
+                            {
+                                dyn_fn_arrays.push(current_fn.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+
+                let sym = entry.symbol.as_str();
+                if !struct_with_bool.is_empty() {
+                    return Verdict::Failed(format!("[{label}] {sym} has OpTypeBool in struct"));
+                }
+                if !helper_barriers.is_empty() {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has helper barrier(s) in {helper_barriers:?}"
+                    ));
+                }
+                if !helper_subgroups.is_empty() {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has helper subgroup op(s) in {helper_subgroups:?}"
+                    ));
+                }
+                if !facts.matrix && accessed_wg.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} accesses {} Workgroup blocks (expected <= 1)",
+                        accessed_wg.len()
+                    ));
+                }
+                if !dyn_fn_arrays.is_empty() {
+                    return Verdict::Failed(format!(
+                        "[{label}] {sym} has dynamic Function-array access in {dyn_fn_arrays:?}"
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let decode = [("H", 2048u64), ("K", 8), ("F", 512)];
+    let mut requests = Vec::new();
+    for repr in [
+        "nvfp4g16a4f@rows16",
+        "nvfp4g16@rows16",
+        "iq4xs@rows16",
+        "iq2xs@rows16",
+        "mxfp8g32a8@rows16",
+    ] {
+        let w = Element::named(repr).unwrap();
+        requests.push(request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &decode
+                .iter()
+                .copied()
+                .chain([("SN", 1), ("IN", 0), ("S", 512)])
+                .collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_output_project",
+            &[("A", bf16), ("EDW", w), ("SDW", w)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ));
+    }
+    // Staged-table quants (codebook IQ4_XS + grid IQ2_XS) through `packets_stage_tables()`
+    // on dense/readout/grouped-MoE entries.
+    for repr in ["iq4xs@rows16", "iq2xs@rows16"] {
+        let w = Element::named(repr).unwrap();
+        requests.push(request(
+            "project_rows",
+            &[("A", bf16), ("W", w), ("Y", bf16)],
+            &[("N", 2048), ("K", 2048), ("G", 1), ("WS", 0)],
+        ));
+        requests.push(request(
+            "readout_head_rows",
+            &[("A", bf16), ("NW", bf16), ("OW", w)],
+            &[("D", 2048), ("V", 32000), ("PT", 1), ("NM", 2048), ("WS", 0)],
+        ));
+        requests.push(request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("EDW", w)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ));
+        requests.push(request(
+            "routed_combine",
+            &[("A", bf16), ("SGW", w), ("SUW", w), ("SDW", w)],
+            &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("S", 512)],
+        ));
+    }
+    let configs = [
+        Configuration::Vulkan(AMD_RDNA1_LLPC),
+        Configuration::Vulkan(W32_RDNA3_LLPC),
+        Configuration::Vulkan(RADV_RENOIR_WAVE64),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &QuantHazardVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "NVFP4 / staged-table LLPC hazard audit failed:\n{}",
+        failed.join("\n")
+    );
+}
+
+/// Issue #832: Offline Wave64 AMD_PROPRIETARY LLPC audit (Radeon Vega 8 / GCN5:
+/// `subgroup_lanes = 64`, `float16 = true`, `matrix = false`, `mixed_dot = false`,
+/// `inline_calls = false`, both `maximal_reconvergence = false` and `true`) across
+/// all `routed_*` entries and quant specializations used by Qwen3.6 / Qwen4 MoE.
+#[test]
+fn vulkan_amd_vega_wave64_llpc_routed_audit() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    const AMD_VEGA_LLPC_NO_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 64,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: false,
+        merge_maximal_reconvergence_returns: false,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+    const AMD_VEGA_LLPC_MR: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        ..AMD_VEGA_LLPC_NO_MR
+    };
+    assert!(AMD_VEGA_LLPC_NO_MR.consistent());
+    assert!(AMD_VEGA_LLPC_MR.consistent());
+
+    #[derive(Clone, Debug)]
+    struct EntryStats {
+        ms: f64,
+        words: usize,
+        insts: usize,
+        funcs: usize,
+        blocks: usize,
+        calls: usize,
+        branches: usize,
+        switches: usize,
+        fn_vars: usize,
+        max_fn_words: usize,
+        max_fn_blocks: usize,
+        max_fn_name: String,
+        wg_vars: usize,
+        dyn_arr: usize,
+        helper_barriers: usize,
+        helper_subgroups: usize,
+        bool_structs: usize,
+        spec_const_ops: usize,
+        has_unpaired_unord_dead: bool,
+    }
+
+    struct VegaAuditVerifier {
+        rows: Mutex<BTreeMap<(String, String), EntryStats>>,
+    }
+
+    impl Forming for VegaAuditVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            const OP_NAME: u32 = 5;
+            const OP_ENTRY_POINT: u32 = 15;
+            const OP_TYPE_BOOL: u32 = 20;
+            const OP_TYPE_ARRAY: u32 = 28;
+            const OP_TYPE_STRUCT: u32 = 30;
+            const OP_TYPE_POINTER: u32 = 32;
+            const OP_CONSTANT: u32 = 43;
+            const OP_SPEC_CONSTANT: u32 = 50;
+            const OP_SPEC_CONSTANT_OP: u32 = 52;
+            const OP_FUNCTION: u32 = 54;
+            const OP_FUNCTION_PARAMETER: u32 = 55;
+            const OP_FUNCTION_END: u32 = 56;
+            const OP_FUNCTION_CALL: u32 = 57;
+            const OP_VARIABLE: u32 = 59;
+            const OP_ACCESS_CHAIN: u32 = 65;
+            const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+            const OP_CONTROL_BARRIER: u32 = 224;
+            const OP_LABEL: u32 = 248;
+            const OP_BRANCH_CONDITIONAL: u32 = 250;
+            const OP_SWITCH: u32 = 251;
+            const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+            const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+            const STORAGE_WORKGROUP: u32 = 4;
+            const STORAGE_FUNCTION: u32 = 7;
+
+            let label = if facts.maximal_reconvergence {
+                "W64_VEGA_MR"
+            } else {
+                "W64_VEGA_NO_MR"
+            };
+
+            for entry in &formation.program.entries {
+                let t0 = Instant::now();
+                let module = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(error) => {
+                        return Verdict::Failed(format!("[{label}] {}: {error}", entry.symbol));
+                    }
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if let Err(error) = seismic_vulkan::formation::validate(&module) {
+                    return Verdict::Failed(format!(
+                        "[{label}] {} failed spirv-val: {error}",
+                        entry.symbol
+                    ));
+                }
+
+                let mut names: HashMap<u32, String> = HashMap::new();
+                let mut entry_fn_id = None;
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool: HashSet<u32> = HashSet::new();
+                let mut array_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_array: HashSet<u32> = HashSet::new();
+                let mut fn_array_ptr_types: HashSet<u32> = HashSet::new();
+                let mut constant_ids: HashSet<u32> = HashSet::new();
+                let mut wg_var_ids: HashSet<u32> = HashSet::new();
+                let mut fn_array_vars: HashSet<u32> = HashSet::new();
+                let mut spec_const_ops = 0usize;
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    match opcode {
+                        OP_NAME if words >= 3 => {
+                            let id = module[at + 1];
+                            let raw: Vec<u8> = module[at + 2..at + words]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            names.insert(id, String::from_utf8_lossy(&raw).into_owned());
+                        }
+                        OP_ENTRY_POINT if words >= 3 => entry_fn_id = Some(module[at + 2]),
+                        OP_TYPE_BOOL if words >= 2 => {
+                            bool_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_ARRAY if words >= 4 => {
+                            array_types.insert(module[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if words >= 3 => {
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| bool_types.contains(m) || struct_with_bool.contains(m))
+                            {
+                                struct_with_bool.insert(module[at + 1]);
+                            }
+                            if module[at + 2..at + words]
+                                .iter()
+                                .any(|m| array_types.contains(m) || struct_with_array.contains(m))
+                            {
+                                struct_with_array.insert(module[at + 1]);
+                            }
+                        }
+                        OP_TYPE_POINTER if words >= 4 => {
+                            if module[at + 2] == STORAGE_FUNCTION
+                                && (array_types.contains(&module[at + 3])
+                                    || struct_with_array.contains(&module[at + 3]))
+                            {
+                                fn_array_ptr_types.insert(module[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT | OP_SPEC_CONSTANT => {
+                            if words >= 3 {
+                                constant_ids.insert(module[at + 2]);
+                            }
+                        }
+                        OP_SPEC_CONSTANT_OP => {
+                            spec_const_ops += 1;
+                            if words >= 3 {
+                                constant_ids.insert(module[at + 2]);
+                            }
+                        }
+                        OP_VARIABLE if words >= 4 => {
+                            if module[at + 3] == STORAGE_WORKGROUP {
+                                wg_var_ids.insert(module[at + 2]);
+                            } else if module[at + 3] == STORAGE_FUNCTION
+                                && fn_array_ptr_types.contains(&module[at + 1])
+                            {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_FUNCTION_PARAMETER if words >= 3 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            if fn_array_ptr_types.contains(&module[at + 1]) {
+                                fn_array_vars.insert(module[at + 2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let mut insts = 0usize;
+                let mut funcs = 0usize;
+                let mut blocks = 0usize;
+                let mut calls = 0usize;
+                let mut branches = 0usize;
+                let mut switches = 0usize;
+                let mut fn_vars = 0usize;
+                let mut cur_fn_words = 0usize;
+                let mut cur_fn_blocks = 0usize;
+                let mut max_fn_words = 0usize;
+                let mut max_fn_blocks = 0usize;
+                let mut max_fn_name = String::new();
+                let mut cur_fn_name = String::new();
+                let mut in_fn = false;
+                let mut in_entry = false;
+                let mut accessed_wg: HashSet<u32> = HashSet::new();
+                let mut dyn_arr = 0usize;
+                let mut helper_barriers = 0usize;
+                let mut helper_subgroups = 0usize;
+
+                let mut at = 5;
+                while at < module.len() {
+                    let words = (module[at] >> 16) as usize;
+                    let opcode = module[at] & 0xffff;
+                    insts += 1;
+                    if in_fn {
+                        cur_fn_words += words;
+                    }
+                    match opcode {
+                        OP_FUNCTION if words >= 5 => {
+                            funcs += 1;
+                            in_fn = true;
+                            cur_fn_words = words;
+                            cur_fn_blocks = 0;
+                            let fn_id = module[at + 2];
+                            let fn_name = names.get(&fn_id).map(String::as_str);
+                            cur_fn_name = fn_name.unwrap_or("<unnamed>").to_owned();
+                            in_entry = entry_fn_id == Some(fn_id)
+                                || fn_name.is_some_and(|n| {
+                                    n.starts_with(&format!("{}(", entry.symbol))
+                                });
+                        }
+                        OP_FUNCTION_END => {
+                            if cur_fn_words > max_fn_words {
+                                max_fn_words = cur_fn_words;
+                                max_fn_blocks = cur_fn_blocks;
+                                max_fn_name = cur_fn_name.clone();
+                            }
+                            in_fn = false;
+                            in_entry = false;
+                        }
+                        OP_LABEL => {
+                            blocks += 1;
+                            cur_fn_blocks += 1;
+                        }
+                        OP_FUNCTION_CALL => calls += 1,
+                        OP_BRANCH_CONDITIONAL => branches += 1,
+                        OP_SWITCH => switches += 1,
+                        OP_VARIABLE if words >= 4 && module[at + 3] == STORAGE_FUNCTION => {
+                            fn_vars += 1;
+                        }
+                        OP_CONTROL_BARRIER if !in_entry => helper_barriers += 1,
+                        OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST if !in_entry => {
+                            helper_subgroups += 1;
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if words >= 5 => {
+                            let base = module[at + 3];
+                            if wg_var_ids.contains(&base) {
+                                accessed_wg.insert(base);
+                            }
+                            if fn_array_vars.contains(&base) {
+                                for idx in &module[at + 4..at + words] {
+                                    if !constant_ids.contains(idx) {
+                                        dyn_arr += 1;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += words;
+                }
+
+                let has_unpaired_unord_dead = (entry.symbol.starts_with("routed_route_shared_ordered_gemv")
+                    || entry.symbol.starts_with("routed_route_streamed_ordered_gemv"))
+                    && names.values().any(|n| n.contains("_posgm_unord_found"));
+
+                let quant_tag = {
+                    let mut parts = Vec::new();
+                    for line in formation.program.text.lines() {
+                        if let Some(rest) = line.strip_prefix("#define SEISMIC_ELEMENT_") {
+                            for prefix in [
+                                "SGW_REPRESENTATION_",
+                                "EGW_REPRESENTATION_",
+                                "EDW_REPRESENTATION_",
+                                "EUW_REPRESENTATION_",
+                                "W_REPRESENTATION_",
+                                "QW_REPRESENTATION_",
+                                "UG_REPRESENTATION_",
+                                "U_REPRESENTATION_",
+                            ] {
+                                if let Some(val) = rest.strip_prefix(prefix) {
+                                    let tok = val.split_whitespace().next().unwrap_or("");
+                                    let role = prefix.split('_').next().unwrap_or("");
+                                    parts.push(format!("{role}={tok}"));
+                                }
+                            }
+                        }
+                    }
+                    parts.truncate(2);
+                    parts.join(",")
+                };
+
+                let key = (label.to_owned(), format!("{} [{quant_tag}]", entry.symbol));
+                self.rows.lock().unwrap().insert(
+                    key,
+                    EntryStats {
+                        ms,
+                        words: module.len(),
+                        insts,
+                        funcs,
+                        blocks,
+                        calls,
+                        branches,
+                        switches,
+                        fn_vars,
+                        max_fn_words,
+                        max_fn_blocks,
+                        max_fn_name,
+                        wg_vars: accessed_wg.len(),
+                        dyn_arr,
+                        helper_barriers,
+                        helper_subgroups,
+                        bool_structs: struct_with_bool.len(),
+                        spec_const_ops,
+                        has_unpaired_unord_dead,
+                    },
+                );
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let q4_0 = Element::named("q4g32s@rows16").unwrap();
+    let iq3_xxs = Element::named("iq3xxs@rows16").unwrap();
+    let iq4_xs = Element::named("iq4xs@rows16").unwrap();
+    let q8_0 = Element::named("q8g32s@rows16").unwrap();
+    let q6k = Element::named("q6k@rows16").unwrap();
+    let gguf_q4k = Element::named("gguf_q4_k").unwrap();
+
+    let decode = [("H", 2048u64), ("K", 8), ("F", 512)];
+    let route = [
+        ("H", 2048u64),
+        ("PT", 1),
+        ("NM", 2048),
+        ("E", 256),
+        ("K", 8),
+        ("S", 512),
+        ("ES", 0),
+    ];
+
+    let mut requests = vec![
+        // Dense Qwen3.5-9B working baselines for comparison
+        request(
+            "project_rows",
+            &[("A", bf16), ("W", q4k), ("Y", bf16)],
+            &[("N", 2048), ("K", 2048), ("G", 1), ("WS", 0)],
+        ),
+        request(
+            "gated_delta_project",
+            &[("A", bf16), ("NW", bf16), ("QW", q4k), ("GW", q4k), ("AW", bf16), ("BW", bf16)],
+            &[("H", 2048), ("PT", 1), ("NM", 2048), ("NK", 16), ("NV", 32), ("W", 128)],
+        ),
+        // Core Qwen3.6 / Qwen4 MoE routed entries (Q4_K)
+        request(
+            "routed_route",
+            &[("A", bf16), ("NW", bf16), ("RW", bf16), ("SRW", f32_el)],
+            &route.iter().copied().filter(|(k, _)| *k != "S").collect::<Vec<_>>(),
+        ),
+        request("routed_group", &[], &[("E", 256), ("K", 8)]),
+        request(
+            "routed_expand",
+            &[("A", bf16), ("EGW", q4k), ("EUW", q4k), ("SGW", q4k), ("SUW", q4k)],
+            &[("H", 2048), ("K", 8), ("F", 512), ("S", 512), ("GS", 0), ("US", 0)],
+        ),
+        request(
+            "routed_gate_up_part",
+            &[("A", bf16), ("EGW", q4k), ("EUW", q4k)],
+            &decode.iter().copied().chain([("GS", 0), ("US", 0), ("LB", 0)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_up",
+            &[("A", bf16), ("EUW", q4k)],
+            &decode.iter().copied().chain([("US", 0)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output_project",
+            &[("A", bf16), ("EDW", q4k), ("SDW", q4k)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ),
+        request("routed_down", &[("A", bf16), ("R", f32_el), ("EDW", q4k)], &decode),
+        request("routed_down_project", &[("A", bf16), ("EDW", q4k)], &decode),
+        request("routed_select", &[("A", bf16), ("NW", bf16), ("RNW", bf16), ("RW", bf16)], &[("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0)]),
+        request("routed_select_streamed", &[("A", bf16), ("NW", bf16), ("RNW", bf16), ("RW", bf16)], &[("H", 2048), ("E", 64), ("K", 4), ("ES", 0), ("MB", 0), ("TM", 64)]),
+        request("routed_round", &[("SG", gguf_q4k), ("SU", gguf_q4k), ("SD", gguf_q4k), ("UG", q4k), ("UU", q4k), ("UD", q4k)], &[]),
+        request("routed_land", &[("SG", gguf_q4k), ("SU", gguf_q4k), ("SD", gguf_q4k), ("UG", q4k), ("UU", q4k), ("UD", q4k), ("A", bf16)], &[("K", 8)]),
+        request("routed_copy", &[("U", q4k)], &[]),
+        request("routed_stage_host", &[("UG", q4k), ("UU", q4k), ("UD", q4k)], &[("K", 8)]),
+        request("routed_site_request", &[("A", bf16)], &[("H", 2048), ("K", 8)]),
+        request("routed_output_sited", &[("A", bf16)], &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8)]),
+    ];
+
+    // Quant sweep across primary MoE compute kernels:
+    // Q4_K, Q4_0, IQ3_XXS, IQ4_XS, Q8_0, Q6_K.
+    for w in [q4k, q4_0, iq3_xxs, iq4_xs, q8_0, q6k] {
+        let route_els = [("A", bf16), ("NW", bf16), ("RW", bf16), ("SRW", f32_el), ("SGW", w), ("SUW", w)];
+        requests.push(request("routed_route_shared", &route_els, &route));
+        requests.push(request(
+            "routed_route_streamed",
+            &route_els,
+            &route.iter().copied().chain([("TM", 256)]).collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_gate_up",
+            &[("A", bf16), ("EGW", w), ("EUW", w)],
+            &decode.iter().copied().chain([("GS", 0), ("US", 0), ("LB", 0)]).collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_output",
+            &[("A", bf16), ("EDW", w), ("SDW", w), ("NW", bf16)],
+            &decode.iter().copied().chain([("SN", 1), ("IN", 0), ("S", 512)]).collect::<Vec<_>>(),
+        ));
+        requests.push(request(
+            "routed_experts",
+            &[("A", bf16), ("EGW", w), ("EUW", w), ("EDW", w)],
+            &[("H", 2048), ("F", 512), ("GS", 0), ("US", 0), ("LB", 0)],
+        ));
+        requests.push(request(
+            "routed_combine",
+            &[("A", bf16), ("SGW", w), ("SUW", w), ("SDW", w)],
+            &[("H", 2048), ("SN", 1), ("IN", 0), ("K", 8), ("S", 512)],
+        ));
+    }
+
+    let verifier = VegaAuditVerifier {
+        rows: Mutex::new(BTreeMap::new()),
+    };
+    let configs = [
+        Configuration::Vulkan(AMD_VEGA_LLPC_NO_MR),
+        Configuration::Vulkan(AMD_VEGA_LLPC_MR),
+    ];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &verifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(req, res)| res.err().map(|err| format!("{req}: {err:?}")))
+        .collect::<Vec<_>>();
+
+    let rows = verifier.rows.lock().unwrap();
+    let mut sorted: Vec<_> = rows.iter().collect();
+    sorted.sort_by(|a, b| b.1.words.cmp(&a.1.words));
+    eprintln!("=== TOP 60 BY SPIR-V WORDS (Wave64 AMD_VEGA_LLPC, total={} entries) ===", rows.len());
+    for ((label, key), s) in sorted.iter().take(60) {
+        eprintln!(
+            "[{label:14}] {key:68} words={:7} insts={:6} ms={:6.1} fns={:3} bbs={:4} calls={:3} br={:4} sw={:2} fvars={:4} maxfn={}({}bb,{}) wg={} dyn={} hbar={} hsg={} bool={} dead_unord={}",
+            s.words, s.insts, s.ms, s.funcs, s.blocks, s.calls, s.branches, s.switches, s.fn_vars,
+            s.max_fn_words, s.max_fn_blocks, s.max_fn_name,
+            s.wg_vars, s.dyn_arr, s.helper_barriers, s.helper_subgroups, s.bool_structs, s.has_unpaired_unord_dead
+        );
+    }
+    eprintln!("=== ALL W64_VEGA_NO_MR Q4K & BASELINES ===");
+    for ((label, key), s) in rows.iter() {
+        if label == "W64_VEGA_NO_MR"
+            && (key.contains("Q4K") || !key.contains("ROWS16"))
+            && !key.contains("Q4G32")
+            && !key.contains("IQ3")
+            && !key.contains("IQ4")
+            && !key.contains("Q8G32")
+            && !key.contains("Q6K")
+        {
+            eprintln!(
+                "[NO_MR] {key:68} words={:7} insts={:6} ms={:6.1} fns={:3} bbs={:4} calls={:3} br={:4} fvars={:4} maxfn={}({}bb)",
+                s.words, s.insts, s.ms, s.funcs, s.blocks, s.calls, s.branches, s.fn_vars,
+                s.max_fn_words, s.max_fn_blocks
+            );
+        }
+    }
+    eprintln!("=== ANY HAZARDS (wg>1, dyn>0, hbar>0, hsg>0, bool>0) ===");
+    for ((label, key), s) in rows.iter() {
+        if s.wg_vars > 1 || s.dyn_arr > 0 || s.helper_barriers > 0 || s.helper_subgroups > 0 || s.bool_structs > 0 {
+            eprintln!(
+                "[HAZARD {label:14}] {key:68} wg={} dyn={} hbar={} hsg={} bool={} spec_ops={}",
+                s.wg_vars, s.dyn_arr, s.helper_barriers, s.helper_subgroups, s.bool_structs, s.spec_const_ops
+            );
+        }
+    }
+    let mut violations = Vec::new();
+    for ((label, key), s) in rows.iter() {
+        let sym = key.split_whitespace().next().unwrap_or(key.as_str());
+        let is_repack = sym == "routed_round" || sym == "routed_land";
+        if s.bool_structs > 0 {
+            violations.push(format!("[{label}] {key}: {} OpTypeBool struct(s)", s.bool_structs));
+        }
+        if s.wg_vars > 1 {
+            violations.push(format!("[{label}] {key}: {} Workgroup blocks (expected <= 1)", s.wg_vars));
+        }
+        if s.helper_barriers > 0 {
+            violations.push(format!("[{label}] {key}: {} non-entry helper barrier(s)", s.helper_barriers));
+        }
+        if s.helper_subgroups > 0 {
+            violations.push(format!("[{label}] {key}: {} non-entry helper subgroup op(s)", s.helper_subgroups));
+        }
+        if !is_repack && s.dyn_arr > 0 {
+            violations.push(format!("[{label}] {key}: {} dynamic Function-array access(es)", s.dyn_arr));
+        }
+        if s.has_unpaired_unord_dead {
+            violations.push(format!(
+                "[{label}] {key}: dead unpaired unordered GEMV macro path `_posgm_unord_found` survived into SPIR-V"
+            ));
+        }
+        if s.words > 90_000 {
+            violations.push(format!("[{label}] {key}: SPIR-V words {} > 90000", s.words));
+        }
+        if s.max_fn_words > 36_000 {
+            violations.push(format!(
+                "[{label}] {key}: max function {} words {} > 36000",
+                s.max_fn_name, s.max_fn_words
+            ));
+        }
+        if s.max_fn_blocks > 1_350 {
+            violations.push(format!(
+                "[{label}] {key}: max function {} blocks {} > 1350",
+                s.max_fn_name, s.max_fn_blocks
+            ));
+        }
+        if sym.starts_with("routed_route_shared_ordered_gemv")
+            || sym.starts_with("routed_route_streamed_ordered_gemv")
+        {
+            if s.words > 80_000 || s.max_fn_words > 32_000 || s.max_fn_blocks > 1_350 {
+                violations.push(format!(
+                    "[{label}] {key}: ordered mixed GEMV exceeded Wave64 LLPC bound (words={}, maxfn={} / {}bb)",
+                    s.words, s.max_fn_words, s.max_fn_blocks
+                ));
+            }
+        }
+        if sym.starts_with("routed_expand_")
+            || sym.starts_with("routed_gate_up_")
+            || sym.starts_with("routed_output_")
+        {
+            if s.words > 50_000 || s.max_fn_words > 19_000 || s.max_fn_blocks > 900 {
+                violations.push(format!(
+                    "[{label}] {key}: routed decode kernel exceeded Wave64 LLPC bound (words={}, maxfn={} / {}bb)",
+                    s.words, s.max_fn_words, s.max_fn_blocks
+                ));
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {} Wave64 VEGA LLPC requests failed:\n{}",
+        failed.len(),
+        requests.len(),
+        failed.join("\n")
+    );
+    assert!(
+        violations.is_empty(),
+        "{} Wave64 VEGA LLPC hazard/size violations:\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn vulkan_amd_rdna1_llpc_routed_m5_to_16_hazards() {
+    use seismic::coverage::{form_requests_on, Configuration, Formation, Forming, Target, Verdict};
+    use std::collections::{HashMap, HashSet};
+
+    const AMD_RDNA1_LLPC: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: false,
+        matrix_hardware: false,
+        wide_accumulators: false,
+        mixed_dot: false,
+        rounding_rte_32: true,
+        denorm_preserve_32: true,
+        subgroup_uniform_control_flow: true,
+        maximal_reconvergence: true,
+        merge_maximal_reconvergence_returns: true,
+        inline_calls: false,
+        ..seismic_vulkan::FormationTarget::FLOOR
+    };
+
+    const OP_NAME: u32 = 5;
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_CONSTANT: u32 = 43;
+    const OP_SPEC_CONSTANT: u32 = 50;
+    const OP_SPEC_CONSTANT_OP: u32 = 52;
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_VARIABLE: u32 = 59;
+    const OP_ACCESS_CHAIN: u32 = 65;
+    const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const OP_CONTROL_BARRIER: u32 = 224;
+    const OP_RETURN: u32 = 253;
+    const OP_RETURN_VALUE: u32 = 254;
+    const OP_GROUP_NON_UNIFORM_FIRST: u32 = 333;
+    const OP_GROUP_NON_UNIFORM_LAST: u32 = 365;
+    const STORAGE_WORKGROUP: u32 = 4;
+    const STORAGE_FUNCTION: u32 = 7;
+    const MAX_SPIRV_WORDS: usize = 100_000;
+
+    struct Rdna1RoutedHazardVerifier;
+    impl Forming for Rdna1RoutedHazardVerifier {
+        fn form(&self, formation: Formation<'_>) -> Verdict {
+            let Target::Vulkan(facts) = formation.target else {
+                return Verdict::Failed("expected Vulkan target".into());
+            };
+            for entry in &formation.program.entries {
+                let sym = entry.symbol.as_str();
+                let words = match seismic_vulkan::formation::form(
+                    &formation.program.text,
+                    entry,
+                    facts.environment(),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return Verdict::Failed(format!("{sym}: {e}")),
+                };
+                if let Err(e) = seismic_vulkan::formation::validate(&words) {
+                    return Verdict::Failed(format!("{sym} failed spirv-val: {e}"));
+                }
+                if words.len() > MAX_SPIRV_WORDS {
+                    return Verdict::Failed(format!(
+                        "{sym} SPIR-V word count {} exceeds bound {MAX_SPIRV_WORDS}",
+                        words.len()
+                    ));
+                }
+
+                let mut names: HashMap<u32, String> = HashMap::new();
+                let mut entry_fn_id = None;
+                let mut bool_types: HashSet<u32> = HashSet::new();
+                let mut struct_with_bool: Vec<u32> = Vec::new();
+                let mut const_ids: HashSet<u32> = HashSet::new();
+                let mut wg_vars: HashSet<u32> = HashSet::new();
+                let mut fn_vars: HashSet<u32> = HashSet::new();
+                let mut fn_params: HashSet<u32> = HashSet::new();
+
+                let mut at = 5;
+                while at < words.len() {
+                    let len = (words[at] >> 16) as usize;
+                    let op = words[at] & 0xffff;
+                    if len == 0 || at + len > words.len() {
+                        break;
+                    }
+                    match op {
+                        OP_NAME if len >= 3 => {
+                            let raw: Vec<u8> = words[at + 2..at + len]
+                                .iter()
+                                .flat_map(|w| w.to_le_bytes())
+                                .take_while(|&b| b != 0)
+                                .collect();
+                            names.insert(words[at + 1], String::from_utf8_lossy(&raw).into_owned());
+                        }
+                        OP_ENTRY_POINT if len >= 3 => entry_fn_id = Some(words[at + 2]),
+                        OP_TYPE_BOOL if len >= 2 => {
+                            bool_types.insert(words[at + 1]);
+                        }
+                        OP_TYPE_STRUCT if len >= 3 => {
+                            if words[at + 2..at + len].iter().any(|m| bool_types.contains(m)) {
+                                struct_with_bool.push(words[at + 1]);
+                            }
+                        }
+                        OP_CONSTANT | OP_SPEC_CONSTANT | OP_SPEC_CONSTANT_OP if len >= 3 => {
+                            const_ids.insert(words[at + 2]);
+                        }
+                        OP_VARIABLE if len >= 4 => {
+                            if words[at + 3] == STORAGE_WORKGROUP {
+                                wg_vars.insert(words[at + 2]);
+                            } else if words[at + 3] == STORAGE_FUNCTION {
+                                fn_vars.insert(words[at + 2]);
+                            }
+                        }
+                        OP_FUNCTION_PARAMETER if len >= 3 => {
+                            fn_params.insert(words[at + 2]);
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+
+                let mut in_entry = false;
+                let mut cur_fn = String::new();
+                let mut cur_returns = 0usize;
+                let mut helper_barriers: Vec<String> = Vec::new();
+                let mut helper_subgroups: Vec<String> = Vec::new();
+                let mut helper_workgroup_lds: Vec<String> = Vec::new();
+                let mut helper_multi_return: Vec<String> = Vec::new();
+                let mut dyn_fn_access: Vec<String> = Vec::new();
+                let mut accessed_wg: HashSet<u32> = HashSet::new();
+
+                at = 5;
+                while at < words.len() {
+                    let len = (words[at] >> 16) as usize;
+                    let op = words[at] & 0xffff;
+                    match op {
+                        OP_FUNCTION if len >= 5 => {
+                            let fid = words[at + 2];
+                            let fname = names.get(&fid).map(String::as_str);
+                            cur_fn = fname.unwrap_or("<unnamed>").to_owned();
+                            cur_returns = 0;
+                            in_entry = entry_fn_id == Some(fid)
+                                || fname.is_some_and(|n| n.starts_with(&format!("{sym}(")));
+                        }
+                        OP_FUNCTION_END => {
+                            if !in_entry && cur_returns > 1 {
+                                helper_multi_return.push(cur_fn.clone());
+                            }
+                            in_entry = false;
+                        }
+                        OP_RETURN | OP_RETURN_VALUE => cur_returns += 1,
+                        OP_CONTROL_BARRIER if !in_entry => {
+                            if !helper_barriers.contains(&cur_fn) {
+                                helper_barriers.push(cur_fn.clone());
+                            }
+                        }
+                        OP_GROUP_NON_UNIFORM_FIRST..=OP_GROUP_NON_UNIFORM_LAST if !in_entry => {
+                            if !helper_subgroups.contains(&cur_fn) {
+                                helper_subgroups.push(cur_fn.clone());
+                            }
+                        }
+                        OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if len >= 5 => {
+                            let base = words[at + 3];
+                            if wg_vars.contains(&base) {
+                                accessed_wg.insert(base);
+                                if !in_entry && !helper_workgroup_lds.contains(&cur_fn) {
+                                    helper_workgroup_lds.push(cur_fn.clone());
+                                }
+                            }
+                            if (fn_vars.contains(&base) || fn_params.contains(&base))
+                                && words[at + 4..at + len]
+                                    .iter()
+                                    .any(|idx| !const_ids.contains(idx))
+                                && !dyn_fn_access.contains(&cur_fn)
+                            {
+                                dyn_fn_access.push(cur_fn.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+
+                if !struct_with_bool.is_empty() {
+                    return Verdict::Failed(format!("{sym} has OpTypeBool in struct"));
+                }
+                if !helper_barriers.is_empty() {
+                    return Verdict::Failed(format!("{sym} has helper barrier(s): {helper_barriers:?}"));
+                }
+                if !helper_subgroups.is_empty() {
+                    return Verdict::Failed(format!(
+                        "{sym} has helper subgroup op(s): {helper_subgroups:?}"
+                    ));
+                }
+                let is_gemv_entry = sym.contains("gathered")
+                    || sym.contains("ordered_gemv")
+                    || sym.contains("gemv")
+                    || sym.contains("choice")
+                    || sym.ends_with("_project")
+                    || sym.ends_with("_summed");
+                let bad_wg_lds: Vec<&String> = helper_workgroup_lds
+                    .iter()
+                    .filter(|f| {
+                        // Read-only staged codebook/grid table lookup (staged once at launch start).
+                        !f.starts_with("packets_detail_codebook(")
+                            && !f.starts_with("packets_detail_grid_point(")
+                    })
+                    .collect();
+                if is_gemv_entry && !bad_wg_lds.is_empty() {
+                    return Verdict::Failed(format!(
+                        "{sym} reads/writes Workgroup LDS in non-entry helper(s): {bad_wg_lds:?}"
+                    ));
+                }
+                if !facts.matrix && accessed_wg.len() > 1 {
+                    return Verdict::Failed(format!(
+                        "{sym} accesses {} Workgroup blocks (expected <= 1)",
+                        accessed_wg.len()
+                    ));
+                }
+                if is_gemv_entry && !dyn_fn_access.is_empty() {
+                    return Verdict::Failed(format!(
+                        "{sym} has dynamic Function-storage OpAccessChain in {dyn_fn_access:?}"
+                    ));
+                }
+                if facts.merge_maximal_reconvergence_returns && !helper_multi_return.is_empty() {
+                    return Verdict::Failed(format!(
+                        "{sym} has multi-return helper(s) under merge_maximal_reconvergence_returns: {helper_multi_return:?}"
+                    ));
+                }
+            }
+            Verdict::Formed
+        }
+    }
+
+    let module = magnitude_kernels::module().unwrap();
+    let toolchain = Toolchain::open(BackendName::Vulkan).expect("Vulkan forms on every host");
+    let bf16 = Element::bf16();
+    let f32_el = Element::f32();
+    let q4k = Element::named("q4k@rows16").unwrap();
+    let q5k = Element::named("q5k@rows16").unwrap();
+    let q6k = Element::named("q6k@rows16").unwrap();
+    let q8 = Element::named("q8g32s@rows16").unwrap();
+    let nvfp4 = Element::named("nvfp4g16a4f@rows16").unwrap();
+    let iq4xs = Element::named("iq4xs@rows16").unwrap();
+    let decode = [("H", 2048u64), ("K", 8), ("F", 512)];
+    let route = [
+        ("H", 2048u64),
+        ("PT", 1),
+        ("NM", 2048),
+        ("E", 256),
+        ("K", 8),
+        ("S", 512),
+        ("ES", 0),
+    ];
+
+    let requests = vec![
+        // Qwen3.6 35B-A3B UD-Q4_K_XL mixed-quant routed outputs (resident + streamed)
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", q5k), ("SDW", q8), ("NW", bf16)],
+            &decode.iter().copied().chain([("SN", 1), ("IN", 0), ("S", 512)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", q6k), ("SDW", q8), ("NW", bf16)],
+            &decode.iter().copied().chain([("SN", 1), ("IN", 0), ("S", 512)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output_project",
+            &[("A", bf16), ("EDW", q5k), ("SDW", q8)],
+            &decode.iter().copied().chain([("S", 512)]).collect::<Vec<_>>(),
+        ),
+        // Qwen4 35B-A3B NVFP4 & IQ4_XS routed outputs
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", nvfp4), ("SDW", nvfp4), ("NW", bf16)],
+            &decode.iter().copied().chain([("SN", 1), ("IN", 0), ("S", 512)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_output",
+            &[("A", bf16), ("EDW", iq4xs), ("SDW", iq4xs), ("NW", bf16)],
+            &decode.iter().copied().chain([("SN", 1), ("IN", 0), ("S", 512)]).collect::<Vec<_>>(),
+        ),
+        // Qwen3.6 / Qwen4 streamed & shared routing (`ordered_gemv8`)
+        request(
+            "routed_route_streamed",
+            &[("A", bf16), ("NW", bf16), ("RW", f32_el), ("SRW", f32_el), ("SGW", q8), ("SUW", q8)],
+            &route.iter().copied().chain([("TM", 256)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_route_shared",
+            &[("A", bf16), ("NW", bf16), ("RW", f32_el), ("SRW", f32_el), ("SGW", iq4xs), ("SUW", iq4xs)],
+            &route,
+        ),
+        // Gated expert expansion (`gathered8` / `choice8`)
+        request(
+            "routed_gate_up_part",
+            &[("A", bf16), ("EGW", q4k), ("EUW", q4k)],
+            &decode.iter().copied().chain([("GS", 0), ("US", 0), ("LB", 0)]).collect::<Vec<_>>(),
+        ),
+        request(
+            "routed_expand",
+            &[("A", bf16), ("EGW", q5k), ("EUW", q5k), ("SGW", q8), ("SUW", q8)],
+            &decode.iter().copied().chain([("S", 512), ("GS", 0), ("US", 0)]).collect::<Vec<_>>(),
+        ),
+        // Non-shared-expert routed down (LFM2.5)
+        request(
+            "routed_down",
+            &[("A", bf16), ("R", f32_el), ("EDW", q5k)],
+            &[("H", 2048), ("K", 4), ("F", 1792)],
+        ),
+        // Stream mix down (`projected_part_first` Workgroup LDS inverse read)
+        request(
+            "stream_mix_down",
+            &[("A", bf16), ("NW", bf16), ("DW", q8), ("IW", bf16)],
+            &[("H", 2560), ("S", 4), ("LR", 32), ("C", 1)],
+        ),
+    ];
+    let configs = [Configuration::Vulkan(AMD_RDNA1_LLPC)];
+    let results = form_requests_on(
+        &module,
+        &toolchain,
+        &Rdna1RoutedHazardVerifier,
+        &requests,
+        &configs,
+        &Progress::default(),
+    );
+    let failed: Vec<_> = requests
+        .iter()
+        .zip(results)
+        .filter_map(|(r, res)| res.err().map(|e| format!("{r}: {e:?}")))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "AMD RDNA1 LLPC routed M=5..16 hazard audit failed:\n{}",
+        failed.join("\n")
     );
 }

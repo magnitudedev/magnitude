@@ -16,7 +16,7 @@
 mod pulse;
 mod watchdog;
 
-pub(crate) use pulse::Pulse;
+pub(crate) use pulse::{Pulse, abort_all_for_process_exit as abort_pulses_for_process_exit};
 pub(in crate::experts) use watchdog::{Bound, Bounds, Kind, Park, Parked, Probe, Progress, Trip, Watchdog, Watched, Witness, abort};
 
 use super::Words;
@@ -157,6 +157,13 @@ impl ExchangeTable {
     #[cfg(test)]
     pub(crate) fn expire(&self, step: u64, lane: u64) {
         self.words.store_u64(self.at(step, lane, constants::SLOT_EXPIRED), step);
+    }
+
+    /// Whether this table's host pulse is currently starved by a test
+    /// ([`Pulse::starve`]).
+    #[cfg(test)]
+    pub(super) fn is_starved(&self) -> bool {
+        self._pulsed.is_starved()
     }
 
     /// Slot `slot`'s lane `lane` as it holds them, its request's step and

@@ -1,12 +1,15 @@
 import { useState, type ReactNode } from "react"
 import { Option } from "effect"
-import { Result } from "@effect-atom/atom-react"
+import { Result, useAtomSet } from "@effect-atom/atom-react"
 import { ArrowRightIcon, CircleNotchIcon, FolderOpenIcon, InfoIcon, PlayIcon, StopIcon } from "@phosphor-icons/react"
 import type { LocalModel } from "@magnitudedev/sdk"
 import { deriveHardwareRoles, modelDownloadFailureMessage, modelFailureLabel, useLocalInferenceHardware, useLocalModelCommandStatuses, useLocalModelMutations, useLocalModels } from "@magnitudedev/client-common"
 import { Button } from "../ui/button"
 import { ActionTooltip, TooltipProvider } from "../ui/tooltip"
 import { ErrorNotice } from "../error-notice"
+import { chatSettingsTarget } from "../chat/model-settings"
+import { useChatModels } from "../chat/served-models"
+import { useNavigate } from "../../session"
 import { ModelsSkeleton } from "./skeletons"
 import { cn } from "@/lib/utils"
 import { Badge, cardClass, fitLabel } from "./parts"
@@ -120,12 +123,18 @@ const quantSearch = (view: OwnedModel): { readonly query: string; readonly first
  * The user's visible models (`list`), or `empty` while none is visible, then those hidden and the files that can't run
  * yet, so unhiding a model brings the list back in the empty state's place.
  */
-export function OwnedModels({ list, empty, hidden, unrunnable, onUnhide }: {
-  list: ReactNode | null; empty: ReactNode; hidden: readonly OwnedModel[]; unrunnable: readonly UnrunnableFile[]; onUnhide: (model: OwnedModel) => void
+export function OwnedModels({ list, empty, hidden, unrunnable, onUnhide, onDeleteHidden, hiddenDefaultOpen = false }: {
+  list: ReactNode | null
+  empty: ReactNode
+  hidden: readonly OwnedModel[]
+  unrunnable: readonly UnrunnableFile[]
+  onUnhide: (model: OwnedModel) => void
+  onDeleteHidden?: (model: OwnedModel) => void
+  hiddenDefaultOpen?: boolean
 }) {
   return <TooltipProvider>
     {list ?? empty}
-    <Hidden models={hidden} onUnhide={onUnhide} />
+    <Hidden models={hidden} onUnhide={onUnhide} onDelete={onDeleteHidden} defaultOpen={hiddenDefaultOpen} />
     <Unrunnable files={unrunnable} />
   </TooltipProvider>
 }
@@ -140,16 +149,23 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   const hardware = useLocalInferenceHardware()
   const mutations = useLocalModelMutations()
   const commandStatuses = useLocalModelCommandStatuses()
-  const [removed, setRemoved] = useState<ReadonlySet<string>>(new Set())
+  const [pendingHidden, setPendingHidden] = useState<ReadonlySet<string>>(new Set())
+  const [deleted, setDeleted] = useState<ReadonlySet<string>>(new Set())
   const [picking, setPicking] = useState<OwnedModel | null>(null)
   const [pickingContext, setPickingContext] = useState<OwnedModel | null>(null)
+  const navigate = useNavigate()
+  const setChatSettingsTarget = useAtomSet(chatSettingsTarget)
+  // The models chat can use, the same list Settings → Chat offers, by local model id: only these get a settings shortcut.
+  const chat = useChatModels()
+  const chatModels = new Set(chat.models.flatMap(model => { const found = chat.localFor(model.id); return found ? [String(found.modelId)] : [] }))
   if (Result.isFailure(models)) return <ErrorNotice title="Couldn’t load your models" description="Model information is unavailable. Check the service in Settings." />
   if (!Result.isSuccess(models) || !Result.isSuccess(hardware)) return <ModelsSkeleton />
   const memory = deriveHardwareRoles(hardware.value).servingMemory
-  const onComputer = models.value.models.filter(model => !removed.has(model.modelId) && (Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled"))
-  const byId = new Map<string, LocalModel>(onComputer.map(model => [model.modelId, model]))
+  const onComputer = models.value.models.filter(model => !deleted.has(model.modelId) && !pendingHidden.has(model.modelId) && (Option.isSome(model.origin) || model.acquisitionState._tag !== "NotInstalled"))
+  const hiddenSource = models.value.hidden.filter(model => !deleted.has(model.modelId))
+  const byId = new Map<string, LocalModel>([...onComputer, ...hiddenSource].map(model => [model.modelId, model]))
   const owned = onComputer.map(model => ownedModel(model, memory, commandStatuses.get(model.modelId)))
-  const hidden = models.value.hidden.map(model => ownedModel(model, memory))
+  const hidden = hiddenSource.map(model => ownedModel(model, memory))
   const action = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
     if (!model) return null
@@ -161,18 +177,28 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
       onRetryInstall: () => mutations.install(model.modelId),
     })
   }
+  const hide = (view: OwnedModel) => {
+    const model = byId.get(view.modelId)
+    if (!model) return
+    mutations.hide(model.modelId)
+    setPendingHidden(current => new Set([...current, view.modelId]))
+  }
   const remove = (view: OwnedModel) => {
     const model = byId.get(view.modelId)
     if (!model) return
-    if (Option.exists(model.origin, origin => origin._tag === "Found")) mutations.hide(model.modelId)
-    else mutations.remove(model.modelId)
-    setRemoved(current => new Set([...current, view.modelId]))
+    if (Option.exists(model.origin, origin => origin._tag === "Found")) {
+      mutations.hide(model.modelId)
+      setPendingHidden(current => new Set([...current, view.modelId]))
+    } else {
+      mutations.remove(model.modelId)
+      setDeleted(current => new Set([...current, view.modelId]))
+    }
   }
   const unhide = (view: OwnedModel) => {
     const model = models.value.hidden.find(hiddenModel => hiddenModel.modelId === view.modelId)
     if (!model) return
     mutations.unhide(model.modelId)
-    setRemoved(current => new Set([...current].filter(modelId => modelId !== view.modelId)))
+    setPendingHidden(current => new Set([...current].filter(modelId => modelId !== view.modelId)))
   }
   const choosing = picking === null ? undefined : byId.get(picking.modelId)
   const choosingContext = pickingContext === null ? undefined : byId.get(pickingContext.modelId)
@@ -201,14 +227,20 @@ export function ModelsScreen({ onExplore, onOpenFolders, empty }: {
   )
   return <div>
     <OwnedModels list={owned.length === 0 ? null : <YourModels models={owned} action={action}
-        onExploreQuants={view => onExplore(quantSearch(view))} onRemove={remove} onDrafter={setPicking}
+        onExploreQuants={view => onExplore(quantSearch(view))} onHide={hide} onRemove={remove} onDrafter={setPicking}
+        onChatSettings={view => { setChatSettingsTarget(view.modelId); navigate("settings") }}
+        hasChatSettings={view => chatModels.has(view.modelId)}
         onContext={setPickingContext}
         onOpenFolders={onOpenFolders}
         onQuickContext={(view, tokens) => {
           const model = byId.get(view.modelId)
           if (model) mutations.setContext(model.modelId, { _tag: "Fixed", tokens })
         }} />}
-      empty={empty ?? defaultEmpty} hidden={hidden} unrunnable={models.value.unsupported.map(unrunnableFile)} onUnhide={unhide} />
+      empty={empty ?? defaultEmpty}
+      hidden={hidden}
+      unrunnable={models.value.unsupported.map(unrunnableFile)}
+      onUnhide={unhide}
+      onDeleteHidden={remove} />
     {owned.length > 0 && <ExploreKickoutCard onExplore={() => onExplore({ query: "", first: null })} />}
     {picking && choosing && <DrafterDialog model={choosing} bits={picking.quant.bits} onClose={() => setPicking(null)}
       onChoose={choice => mutations.setDrafter(choosing.modelId, choice)} />}

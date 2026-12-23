@@ -13,6 +13,10 @@
 //!   user-interactive class, which runs on performance cores with the
 //!   least leeway (the CPU backend's pool workers take it for the same
 //!   reason).
+//! - Windows: the default system clock tick is 15.625 ms (64 Hz), so any
+//!   sub-millisecond `Condvar::wait_timeout` or sleep quantizes to ~15.6 ms;
+//!   `timeBeginPeriod(1)` requests 1 ms resolution once per process (process-
+//!   scoped on Windows 10 2004+ / Windows 11, best-effort).
 //!
 //! Neither costs the thread any time it does not run.
 
@@ -86,6 +90,23 @@ pub fn waited_on() {
         // SAFETY: sets the calling thread's own class; no pointers.
         let status = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
         assert_eq!(status, 0, "a thread's quality of service: {}", std::io::Error::from_raw_os_error(status));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        static TIMER_PERIOD: std::sync::Once = std::sync::Once::new();
+        TIMER_PERIOD.call_once(|| {
+            // SAFETY: `timeBeginPeriod(1)` takes a plain integer millisecond
+            // period and requests 1 ms timer resolution for this process
+            // (process-scoped on Windows 10 2004+ / Windows 11, cleaned up by
+            // the OS on process exit).
+            let status = unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
+            if status != windows_sys::Win32::Media::TIMERR_NOERROR {
+                tracing::warn!(
+                    status,
+                    "timeBeginPeriod(1) unavailable; keeping default Windows timer resolution"
+                );
+            }
+        });
     }
 }
 

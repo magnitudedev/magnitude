@@ -5,6 +5,7 @@ import { join, dirname, basename } from "node:path"
 import { isNewerVersion } from "@magnitudedev/release"
 import { UpdateFailureReason, UpdateOutcome, UpdateRelease, Version, verifyUpdateRelease, updateInstallerFilename, type ReleaseTarget } from "@magnitudedev/release/hosted-update"
 import { PrivateFilePermissions } from "./private-files"
+import { retryWindowsFsEffect } from "./windows-fs"
 
 export const UpdateInstallation = Schema.Union(
   Schema.TaggedStruct("Unattempted", {}),
@@ -98,7 +99,7 @@ const makePreparedUpdateRecord = (dataDirectory: string) => Effect.gen(function*
           yield* file.writeAll(Buffer.from(text))
           yield* file.sync
         }))
-        yield* fs.rename(temporary, path)
+        yield* retryWindowsFsEffect(fs.rename(temporary, path), { platform: process.platform, operation: "rename" })
         yield* syncDirectory
       }), () => fs.remove(temporary, { force: true }).pipe(Effect.ignore))
     }).pipe(Effect.uninterruptible)
@@ -204,7 +205,7 @@ export const makePreparedUpdateStore = (options: {
             yield* fs.remove(metadata, { force: true })
             yield* syncDirectory
           }
-          yield* fs.rename(temporary, installer)
+          yield* retryWindowsFsEffect(fs.rename(temporary, installer), { platform: process.platform, operation: "rename" })
           yield* syncDirectory
           yield* write({ release, from: Option.some(from), ...(prepareOptions?.explicit ? { explicit: true } : {}), installation: { _tag: "Unattempted" } })
         }).pipe(Effect.uninterruptible)

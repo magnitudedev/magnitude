@@ -40,9 +40,10 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
     };
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    auto has_response_format = has_json_schema(inputs);
+    auto has_tool_calls      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto include_grammar     = has_response_format || has_tool_calls;
 
     const std::string GEN_PROMPT = data.generation_prompt;
     const auto think_pos         = GEN_PROMPT.rfind(THINK_START);
@@ -51,7 +52,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         thinking &&
         think_pos != std::string::npos &&
         GEN_PROMPT.find(THINK_END, think_pos + THINK_START.size()) == std::string::npos;
-    const bool require_tools     = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    const bool require_tools     = has_tool_calls && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
 
     using mm3 = common_chat_peg_minimax_m3_mapper;
 
@@ -89,20 +90,24 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
             reasoning = p.optional(p.choice({ block, p.literal(THINK_END) }));
         }
 
+        auto response_format = p.eps();
         if (has_response_format) {
-            auto response_format = p.rule("response-format",
+            response_format = p.rule("response-format",
                 p.literal("```json") + p.space() +
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                 p.space() + p.literal("```"));
-            return generation_prompt + (thinking_opened ? block : reasoning) + response_format + end;
         }
 
-        if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (has_response_format && !has_tool_calls) {
+            return generation_prompt + (thinking_opened ? block : reasoning) + p.space() + response_format + end;
+        }
+
+        if (!has_tool_calls) {
             return generation_prompt + reasoning + p.content(p.rest()) + end;
         }
 
         auto tool_choice = p.choice();
-        foreach_function(inputs.tools, [&](const json & tool) {
+        foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
             const auto & function = tool.at("function");
             std::string  name     = function.at("name");
             auto         params   = common_chat_tool_parameters(function);
@@ -172,8 +177,9 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
             members_of = [&](const common_chat_schema_object & object, const std::string & rule_prefix) -> common_peg_parser {
                 std::vector<common_peg_parser> required_elements;
                 std::vector<common_peg_parser> optional_elements;
-                for (const auto & prop : object.properties) {
-                    auto element = element_of(prop.name, *prop.schema, rule_prefix + "-" + prop.name);
+                for (size_t i = 0; i < object.properties.size(); i++) {
+                    const auto & prop    = object.properties[i];
+                    auto         element = element_of(prop.name, *prop.schema, rule_prefix + "-" + std::to_string(i));
                     (prop.required ? required_elements : optional_elements).push_back(element);
                 }
 
@@ -198,7 +204,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
 
             common_peg_parser invoke_body = p.eps();
             if (doc->root->kind() == common_chat_schema::KIND_OBJECT) {
-                invoke_body = members_of(static_cast<const common_chat_schema_object &>(*doc->root), "tool-" + name + "-arg");
+                invoke_body = members_of(static_cast<const common_chat_schema_object &>(*doc->root), "tool-" + std::to_string(tool_index) + "-arg");
             }
 
             auto func_parser = p.tool(
@@ -207,7 +213,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
                 p.space() + invoke_body + p.space() +
                 p.tool_close(p.literal(INVOKE_END)));
 
-            tool_choice |= p.rule("tool-" + name, func_parser);
+            tool_choice |= p.rule("tool-" + std::to_string(tool_index), func_parser);
         });
 
         common_peg_parser tool_calls = p.eps();
@@ -218,6 +224,10 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         } else {
             tool_calls = p.trigger_rule("tool-call",
                 p.literal(FC_START) + p.space() + tool_choice + p.space() + p.literal(FC_END));
+        }
+
+        if (has_response_format && !require_tools) {
+            return generation_prompt + (thinking_opened ? block : reasoning) + p.space() + (tool_calls | response_format) + end;
         }
 
         if (!require_tools) {
@@ -256,8 +266,7 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
         data.grammar_lazy = false;  // Enforce the whole completion, including trigger bytes.
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             parser.build_grammar(builder, data.grammar_lazy);
-            if (!has_response_format && has_tools &&
-                inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE &&
+            if (!has_response_format && has_tool_calls &&
                 !require_tools && extract_reasoning && !thinking_opened) {
                 unopened_text_grammar(builder, MINIMAX_M3_UNTHOUGHT_TEXT, THINK_START, FC_START, false);
             }
