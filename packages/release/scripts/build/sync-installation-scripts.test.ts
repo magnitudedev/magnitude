@@ -6,7 +6,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { hasPowershellSignature, hasUtf8Bom, hasWindowsCrlf, isAsciiOnly, stripPowershellSignature, syncInstallationScripts } from "./sync-installation-scripts"
+import {
+  hasPowershellSignature,
+  hasUtf8Bom,
+  hasWindowsCrlf,
+  isAsciiOnly,
+  stripPowershellSignature,
+  syncInstallationScripts,
+  SyncInstallationScriptsError,
+} from "./sync-installation-scripts"
 
 const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString()
 const sourceCommit = "a".repeat(40)
@@ -30,6 +38,9 @@ const createLandingFixture = (initial?: { readonly sh?: string; readonly ps1?: s
   git(clone, "push", "-u", "origin", "main")
   return { root, remote, clone }
 }
+
+const asFetch = (fn: (input: string | URL | Request, init?: RequestInit) => Promise<Response>): typeof fetch =>
+  fn as unknown as typeof fetch
 
 const runSync = (options: Parameters<typeof syncInstallationScripts>[0]) =>
   Effect.runPromise(syncInstallationScripts(options).pipe(Effect.provide(NodeContext.layer)))
@@ -279,5 +290,120 @@ describe("syncInstallationScripts", () => {
     })
     await expect(runSync(baseOptions(clone, { signWindowsScript: bomAddingSigner }))).rejects.toThrow("UTF-8 BOM")
     expect(git(remote, "rev-parse", "refs/heads/main")).toBe(headBefore)
+  })
+
+  it("triggers the Vercel deploy hook once after push and skips it when up-to-date", async () => {
+    const { clone } = createLandingFixture()
+    const hookUrl = "https://api.vercel.com/v1/integrations/deploy/prj_test/secret-token-123"
+    const requests: { url: string; method: string | undefined; hasSignal: boolean }[] = []
+    const fetchImpl = asFetch(async (input, init) => {
+      requests.push({
+        url: String(input),
+        method: init?.method,
+        hasSignal: init?.signal !== undefined,
+      })
+      return new Response(JSON.stringify({ job: { id: "job_123" } }), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      })
+    })
+
+    const first = await runSync(baseOptions(clone, { deployHookUrl: hookUrl, fetchImpl }))
+    expect(first.status).toBe("synced")
+    if (first.status !== "synced") throw new Error("expected synced")
+    expect(first.deployTriggered).toBe(true)
+    expect(first.deployJobId).toBe("job_123")
+    expect(requests).toEqual([{ url: hookUrl, method: "POST", hasSignal: true }])
+
+    const second = await runSync(baseOptions(clone, { deployHookUrl: hookUrl, fetchImpl }))
+    expect(second).toEqual({ status: "up-to-date", changed: [] })
+    expect(requests).toHaveLength(1)
+  })
+
+  it("does not trigger the Vercel deploy hook on dry runs (push: false)", async () => {
+    const { clone } = createLandingFixture()
+    let calls = 0
+    const fetchImpl = asFetch(async () => {
+      calls += 1
+      return new Response(JSON.stringify({ job: { id: "job_unused" } }), { status: 201 })
+    })
+
+    const result = await runSync(
+      baseOptions(clone, {
+        push: false,
+        deployHookUrl: "https://api.vercel.com/v1/integrations/deploy/prj_test/secret-token-456",
+        fetchImpl,
+      }),
+    )
+    expect(result.status).toBe("synced")
+    if (result.status !== "synced") throw new Error("expected synced")
+    expect(result.deployTriggered).toBe(false)
+    expect(result.deployJobId).toBeUndefined()
+    expect(calls).toBe(0)
+  })
+
+  it("fails with SyncInstallationScriptsError without leaking the hook URL on HTTP 500 or network failure", async () => {
+    const secretToken = "SUPER_SECRET_HOOK_TOKEN_987"
+    const hookUrl = `https://api.vercel.com/v1/integrations/deploy/prj_test/${secretToken}`
+
+    const fixture500 = createLandingFixture()
+    const fetch500 = asFetch(async () => new Response("internal error", { status: 500 }))
+    const err500 = await Effect.runPromise(
+      Effect.flip(
+        syncInstallationScripts(baseOptions(fixture500.clone, { deployHookUrl: hookUrl, fetchImpl: fetch500 })).pipe(
+          Effect.provide(NodeContext.layer),
+        ),
+      ),
+    )
+    expect(err500).toBeInstanceOf(SyncInstallationScriptsError)
+    expect(err500.message).toContain("HTTP 500")
+    expect(err500.message).not.toContain(hookUrl)
+    expect(err500.message).not.toContain(secretToken)
+
+    const fixtureNet = createLandingFixture()
+    const fetchReject = asFetch(async () => {
+      throw new Error(`connect ECONNREFUSED ${hookUrl}`)
+    })
+    const errNet = await Effect.runPromise(
+      Effect.flip(
+        syncInstallationScripts(baseOptions(fixtureNet.clone, { deployHookUrl: hookUrl, fetchImpl: fetchReject })).pipe(
+          Effect.provide(NodeContext.layer),
+        ),
+      ),
+    )
+    expect(errNet).toBeInstanceOf(SyncInstallationScriptsError)
+    expect(errNet.message).toContain("Vercel deploy hook")
+    expect(errNet.message).not.toContain(hookUrl)
+    expect(errNet.message).not.toContain(secretToken)
+  })
+
+  it("rejects invalid or non-HTTPS deployHookUrl without calling fetch or leaking the URL", async () => {
+    const secretToken = "NON_HTTPS_SECRET_TOKEN_321"
+    const invalidUrls = [
+      `http://api.vercel.com/v1/integrations/deploy/prj_test/${secretToken}`,
+      `not-a-valid-url-${secretToken}`,
+    ]
+    for (const invalidUrl of invalidUrls) {
+      const { remote, clone } = createLandingFixture()
+      const headBefore = git(remote, "rev-parse", "refs/heads/main")
+      let calls = 0
+      const fetchImpl = asFetch(async () => {
+        calls += 1
+        return new Response("ok", { status: 200 })
+      })
+      const err = await Effect.runPromise(
+        Effect.flip(
+          syncInstallationScripts(baseOptions(clone, { deployHookUrl: invalidUrl, fetchImpl })).pipe(
+            Effect.provide(NodeContext.layer),
+          ),
+        ),
+      )
+      expect(err).toBeInstanceOf(SyncInstallationScriptsError)
+      expect(err.message).toContain("https://")
+      expect(err.message).not.toContain(invalidUrl)
+      expect(err.message).not.toContain(secretToken)
+      expect(calls).toBe(0)
+      expect(git(remote, "rev-parse", "refs/heads/main")).toBe(headBefore)
+    }
   })
 })

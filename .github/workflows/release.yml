@@ -320,6 +320,7 @@ jobs:
       ref: ${{ needs.preflight.outputs.source_commit }}
     secrets:
       LANDING_REPO_DEPLOY_KEY: ${{ secrets.LANDING_REPO_DEPLOY_KEY }}
+      LANDING_VERCEL_DEPLOY_HOOK: ${{ secrets.LANDING_VERCEL_DEPLOY_HOOK }}
   register-metadata:
     needs: preflight
     if: needs.preflight.outputs.action == 'register-metadata'
