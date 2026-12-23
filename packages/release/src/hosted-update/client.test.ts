@@ -121,6 +121,16 @@ describe("hosted update client", () => {
       expect((result.left as HostedUpdateCheckFailed).status).toBe(status)
     }
   })
+  it("keeps the cause of a check that never got an answer", async () => {
+    const cause = async (fetch: () => Promise<Response>) => {
+      const failure = await Effect.runPromise(Effect.flip(check(fetch))) as HostedUpdateCheckFailed
+      return [failure.reason, failure.category, failure.detail]
+    }
+    expect(await cause(async () => { throw Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND" }) })).toEqual(["network", "dns", "DNS lookup failed (ENOTFOUND)"])
+    expect(await cause(async () => new Response(null, { status: 407 }))).toEqual(["network", "proxy-auth", "proxy authentication required (HTTP 407)"])
+    expect(await cause(async () => new Response(new ReadableStream({ pull: controller => controller.error(new Error("net::ERR_CONNECTION_RESET")) }))))
+      .toEqual(["network", "network", "request failed (ERR_CONNECTION_RESET)"])
+  })
   it("bounds the response and rejects malformed JSON", async () => {
     for (const body of ["x".repeat(33000), "not JSON", "{}"]) {
       const result = await Effect.runPromise(Effect.either(check(async () => new Response(body))))
