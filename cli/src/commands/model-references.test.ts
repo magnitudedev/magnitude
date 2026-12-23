@@ -8,6 +8,7 @@ import {
   drafterReferenceArgument,
   huggingFaceFileOfModelId,
   isLocalPathReference,
+  MODEL_REFERENCE_MESSAGE,
   parseContextArgument,
   parseDrafterArgument,
   parseHuggingFaceReference,
@@ -73,6 +74,15 @@ describe("model references", () => {
     expect(parseHuggingFaceReference("unsloth/Qwen-GGUF@")).toEqual(Option.none())
     expect(parseHuggingFaceReference("unsloth/Qwen-GGUF/not-a-gguf.bin")).toEqual(Option.none())
     expect(parseHuggingFaceReference("https://example.com/unsloth/Qwen-GGUF")).toEqual(Option.none())
+  })
+
+  it("reports malformed Hugging Face URL escapes as invalid model references", () => {
+    const input = "https://huggingface.co/owner/repo/resolve/main/model%ZZ.gguf"
+    expect(parseHuggingFaceReference(input)).toEqual(Option.none())
+    expect(pullReference(input)).toMatchObject(Either.left({ message: `${MODEL_REFERENCE_MESSAGE}: ${input}` }))
+    expect(parseHuggingFaceReference("https://hf.co/owner/repo/resolve/main/model%20name.gguf")).toMatchObject(
+      Option.some({ file: Option.some("model name.gguf") }),
+    )
   })
 
   it("tells local paths from Hugging Face references", () => {
