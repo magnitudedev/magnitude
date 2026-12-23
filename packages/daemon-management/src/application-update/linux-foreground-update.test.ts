@@ -91,6 +91,24 @@ describe("foreground Linux update completion", () => {
     expect(ran[0]!.args).toContain("--allow-downgrades")
     expect(ran[0]!.args).not.toContain("_install-application-update")
   })
+  it("refuses an explicit downgrade to a package that is not the prepared release before running sudo", async () => {
+    const f = fixture("success", true)
+    const failure = await Effect.runPromise(completeLinuxForegroundUpdate("/profile", "Terminal", "0.2.0").pipe(
+      Effect.provideService(PreparedUpdateStore, PreparedUpdateStore.of({
+        ...f.store,
+        read: Effect.succeed(Option.some({ release, from: Option.some("0.2.0"), explicit: true, installation: { _tag: "Unattempted" } })),
+        verify: () => Effect.succeed("/tmp/magnitude.deb"),
+      })),
+      Effect.provideService(CommandExecutor.CommandExecutor, {
+        ...f.executor,
+        string: () => Effect.succeed(`another-package\t0.1.6-1\t${process.arch === "arm64" ? "arm64" : "amd64"}\n`),
+      }),
+      Effect.provideService(TerminalCommand, TerminalCommand.of({ run: () => Effect.die("Must never run sudo for another package") })),
+      Effect.flip,
+    ))
+    expect(failure.message).toContain("failed verification")
+    expect(f.events).toEqual(["failure:verify"])
+  })
   it("runs an explicit pacman downgrade only after another transaction releases the lock", async () => {
     const database = mkdtempSync(join(tmpdir(), "pacman-database-"))
     const lock = join(database, "db.lck")
